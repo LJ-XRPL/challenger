@@ -5,7 +5,9 @@ use core::str::FromStr;
 use serde_json::{Map, Value};
 use xrpl_crypto::{AccountId, Hash256};
 
-use crate::amount::{parse_decimal_parts, Currency, Issue, STAmount};
+use crate::amount::{
+    parse_decimal_parts, Currency, Issue, STAmount, K_MAX_MP_TOKEN_AMOUNT, K_MP_TOKEN,
+};
 use crate::error::CodecError;
 use crate::field::{sf, SField};
 use crate::path::{Path, PathSet, PathStep};
@@ -260,15 +262,23 @@ fn stvalue_from_json(field: &SField, val: &Value) -> Result<STValue, CodecError>
         }
         STType::Number => {
             let s = json_str(val, field.name)?;
-            let (mant_u128, exp, neg) = parse_decimal_parts(s)?;
-            let mut m = mant_u128;
-            let mut e = exp;
-            while m > i64::MAX as u128 {
-                m /= 10;
-                e += 1;
+            let parsed = parse_decimal_parts(s)?;
+            if parsed.last_dropped != 0 || parsed.sticky {
+                return Err(CodecError::AmountOverflow);
             }
-            let signed_m = if neg { -(m as i64) } else { m as i64 };
-            Ok(STValue::Number(STNumber::new(signed_m, e)))
+            if parsed.mantissa == 0 {
+                return Ok(STValue::Number(STNumber::new(0, 0)));
+            }
+            if parsed.mantissa > i64::MAX as u128 {
+                return Err(CodecError::AmountOverflow);
+            }
+            let exp = i32::try_from(parsed.exponent).map_err(|_| CodecError::AmountOverflow)?;
+            let signed_m = if parsed.negative {
+                -(parsed.mantissa as i64)
+            } else {
+                parsed.mantissa as i64
+            };
+            Ok(STValue::Number(STNumber::new(signed_m, exp)))
         }
         STType::Object => Ok(STValue::Object(stobject_from_json(val)?)),
         STType::Array => {
@@ -391,10 +401,8 @@ pub fn amount_to_json(amt: &STAmount) -> Value {
 pub fn amount_from_json(val: &Value) -> Result<STAmount, CodecError> {
     match val {
         Value::String(s) => {
-            let drops = s
-                .parse::<i64>()
-                .map_err(|_| CodecError::InvalidAmount("invalid XRP drops string"))?;
-            STAmount::xrp_signed(drops)
+            let (drops, negative) = parse_integral_json_amount(s, K_MP_TOKEN - 1)?;
+            STAmount::xrp_from_parts(drops, negative)
         }
         Value::Number(n) => {
             let drops = n
@@ -403,6 +411,13 @@ pub fn amount_from_json(val: &Value) -> Result<STAmount, CodecError> {
             STAmount::xrp_signed(drops)
         }
         Value::Object(map) => {
+            if map.contains_key("mpt_issuance_id")
+                && (map.contains_key("currency") || map.contains_key("issuer"))
+            {
+                return Err(CodecError::InvalidJson(
+                    "amount object cannot contain both mpt_issuance_id and currency/issuer".into(),
+                ));
+            }
             let val_str = map
                 .get("value")
                 .and_then(Value::as_str)
@@ -410,11 +425,7 @@ pub fn amount_from_json(val: &Value) -> Result<STAmount, CodecError> {
             if let Some(mpt_val) = map.get("mpt_issuance_id") {
                 let mpt_str = json_str(mpt_val, "mpt_issuance_id")?;
                 let mpt_id = Hash192::from_str(mpt_str)?.0;
-                let signed = val_str
-                    .parse::<i64>()
-                    .map_err(|_| CodecError::InvalidAmount("invalid MPT integer value"))?;
-                let negative = signed < 0;
-                let abs = signed.unsigned_abs();
+                let (abs, negative) = parse_integral_json_amount(val_str, K_MAX_MP_TOKEN_AMOUNT)?;
                 return STAmount::mpt(abs, negative, mpt_id);
             }
             let curr_str = map
@@ -427,12 +438,43 @@ pub fn amount_from_json(val: &Value) -> Result<STAmount, CodecError> {
                 .ok_or_else(|| CodecError::InvalidJson("IOU object missing 'issuer'".into()))?;
             let currency = Currency::from_str(curr_str)?;
             let issuer = AccountId::from_base58(iss_str)?;
+            if issuer.is_zero() {
+                return Err(CodecError::InvalidAmount(
+                    "IOU issuer cannot be zero account",
+                ));
+            }
             STAmount::parse_iou_str(val_str, currency, issuer)
         }
         _ => Err(CodecError::InvalidJson(
             "invalid STAmount JSON value".into(),
         )),
     }
+}
+
+fn parse_integral_json_amount(s: &str, max_abs: u64) -> Result<(u64, bool), CodecError> {
+    let parsed = parse_decimal_parts(s)?;
+    if parsed.raw_exponent < 0 {
+        return Err(CodecError::InvalidAmount(
+            "XRP and MPT must be specified as integral amount",
+        ));
+    }
+    if parsed.mantissa == 0 {
+        return Ok((0, false));
+    }
+    if parsed.last_dropped != 0 || parsed.sticky || parsed.exponent > 20 {
+        return Err(CodecError::AmountOverflow);
+    }
+    let mut val = parsed.mantissa;
+    for _ in 0..parsed.exponent {
+        val = val.checked_mul(10).ok_or(CodecError::AmountOverflow)?;
+        if val > u128::from(max_abs) {
+            return Err(CodecError::AmountOverflow);
+        }
+    }
+    if val > u128::from(max_abs) {
+        return Err(CodecError::AmountOverflow);
+    }
+    Ok((val as u64, parsed.negative))
 }
 
 fn issue_to_json(issue: &Issue) -> Value {
@@ -460,6 +502,11 @@ fn issue_from_json(val: &Value) -> Result<Issue, CodecError> {
         .as_object()
         .ok_or_else(|| CodecError::InvalidJson("Issue must be JSON object".into()))?;
     if let Some(mpt_val) = map.get("mpt_issuance_id") {
+        if map.contains_key("currency") || map.contains_key("issuer") {
+            return Err(CodecError::InvalidIssue(
+                "MPT issue cannot contain currency or issuer",
+            ));
+        }
         let mpt_id = Hash192::from_str(json_str(mpt_val, "mpt_issuance_id")?)?.0;
         return Ok(Issue::Mpt { mpt_id });
     }
@@ -468,6 +515,9 @@ fn issue_from_json(val: &Value) -> Result<Issue, CodecError> {
         .and_then(Value::as_str)
         .ok_or_else(|| CodecError::InvalidJson("Issue missing 'currency'".into()))?;
     let currency = Currency::from_str(curr_str)?;
+    if currency.is_bad_currency() || currency == Currency::NO_CURRENCY {
+        return Err(CodecError::InvalidIssue("invalid currency for Issue"));
+    }
     if currency.is_xrp() {
         if map.contains_key("issuer") {
             return Err(CodecError::InvalidIssue("XRP issue cannot have issuer"));

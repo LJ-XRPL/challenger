@@ -46,7 +46,10 @@ pub const K_POSITIVE: u64 = 0x4000_0000_0000_0000;
 /// Wire bit 61: MPToken flag (`0x2000_0000_0000_0000`).
 pub const K_MP_TOKEN: u64 = 0x2000_0000_0000_0000;
 
-/// Mask extracting drops/value bits (`~(K_POSITIVE | K_MP_TOKEN)`).
+/// Mask matching `rippled`'s `kValueMask` (`!(K_POSITIVE | K_MP_TOKEN)`), used when decoding
+/// 8-byte XRP after confirming `K_ISSUED_CURRENCY == 0` and `K_MP_TOKEN == 0`.
+///
+/// Wire-encodable XRP drops are strictly `< K_MP_TOKEN` (61 bits, `<= 0x1FFF_FFFF_FFFF_FFFF`).
 pub const K_VALUE_MASK: u64 = !(K_POSITIVE | K_MP_TOKEN);
 
 const K_ISO_CHAR_SET: &[u8] =
@@ -252,7 +255,12 @@ pub enum Issue {
 impl Issue {
     /// Constructs an IOU `Issue`, validating that `currency` and `issuer` are consistent.
     pub fn iou(currency: Currency, issuer: AccountId) -> Result<Self, CodecError> {
-        if currency.is_xrp() || issuer.is_zero() || currency.is_bad_currency() {
+        if currency.is_xrp()
+            || currency.is_bad_currency()
+            || currency == Currency::NO_CURRENCY
+            || issuer.is_zero()
+            || issuer == AccountId::NO_ACCOUNT
+        {
             return Err(CodecError::InvalidIssue("invalid IOU currency or issuer"));
         }
         Ok(Self::Iou { currency, issuer })
@@ -269,7 +277,7 @@ impl Issue {
         match self {
             Self::Xrp => out.extend_from_slice(&[0u8; 20]),
             Self::Iou { currency, issuer } => {
-                if currency.is_xrp() || issuer.is_zero() {
+                if currency.is_xrp() || issuer.is_zero() || *issuer == AccountId::NO_ACCOUNT {
                     return Err(CodecError::InvalidIssue(
                         "currency and account native mismatch",
                     ));
@@ -402,7 +410,7 @@ pub enum STAmount {
 struct DecimalNumber {
     negative: bool,
     mantissa: u128, // 0 or [10^18, 10^19 - 1]
-    exponent: i32,
+    exponent: i64,
 }
 
 impl DecimalNumber {
@@ -415,13 +423,13 @@ impl DecimalNumber {
     fn from_parts_with_round(
         negative: bool,
         mut mantissa: u128,
-        mut exponent: i32,
+        mut exponent: i64,
         mut last_dropped: u8,
         mut sticky: bool,
         mode: RoundingMode,
-    ) -> Self {
+    ) -> Result<Self, CodecError> {
         if mantissa == 0 && last_dropped == 0 && !sticky {
-            return Self::ZERO;
+            return Ok(Self::ZERO);
         }
 
         if mantissa > 0 {
@@ -431,13 +439,13 @@ impl DecimalNumber {
                     mantissa += u128::from(last_dropped);
                     last_dropped = 0;
                 }
-                exponent -= 1;
+                exponent = exponent.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
             }
             while mantissa > MAX_NUM_MANTISSA {
                 sticky |= last_dropped != 0;
                 last_dropped = (mantissa % 10) as u8;
                 mantissa /= 10;
-                exponent += 1;
+                exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
             }
         }
 
@@ -445,24 +453,24 @@ impl DecimalNumber {
         if round_away {
             if mantissa == 0 {
                 mantissa = MIN_NUM_MANTISSA;
-                exponent -= 18;
+                exponent = exponent.checked_sub(18).ok_or(CodecError::AmountOverflow)?;
             } else {
                 mantissa += 1;
                 if mantissa > MAX_NUM_MANTISSA {
                     mantissa /= 10;
-                    exponent += 1;
+                    exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
                 }
             }
         }
 
         if mantissa == 0 {
-            Self::ZERO
+            Ok(Self::ZERO)
         } else {
-            Self {
+            Ok(Self {
                 negative,
                 mantissa,
                 exponent,
-            }
+            })
         }
     }
 
@@ -480,6 +488,7 @@ impl DecimalNumber {
                         false,
                         RoundingMode::ToNearest,
                     )
+                    .expect("XRP drops fit in DecimalNumber")
                 }
             }
             STAmount::Iou { value, .. } => {
@@ -489,11 +498,12 @@ impl DecimalNumber {
                     Self::from_parts_with_round(
                         value.negative,
                         u128::from(value.mantissa),
-                        i32::from(value.exponent),
+                        i64::from(value.exponent),
                         0,
                         false,
                         RoundingMode::ToNearest,
                     )
+                    .expect("canonical IOU fits in DecimalNumber")
                 }
             }
             STAmount::Mpt {
@@ -510,17 +520,18 @@ impl DecimalNumber {
                         false,
                         RoundingMode::ToNearest,
                     )
+                    .expect("MPT value fits in DecimalNumber")
                 }
             }
         }
     }
 
-    fn add(self, other: Self, mode: RoundingMode) -> Self {
+    fn add(self, other: Self, mode: RoundingMode) -> Result<Self, CodecError> {
         if other.mantissa == 0 {
-            return self;
+            return Ok(self);
         }
         if self.mantissa == 0 {
-            return other;
+            return Ok(other);
         }
 
         // Order so `big` has the larger exponent (or larger mantissa if equal).
@@ -547,24 +558,17 @@ impl DecimalNumber {
             } else {
                 // Subtracting a tiny opposite-sign epsilon: borrow 1 from lowest digit.
                 // Represent big.mantissa * 10 - 1 with sticky = true (since epsilon < 0.1 ULP).
-                let mut m = big.mantissa * 10;
-                let mut exp = big.exponent - 1;
-                if m < MIN_NUM_MANTISSA * 10 {
-                    // e.g. 10^18 * 10 = 10^19
-                }
-                m -= 1;
-                // Wait: if we have 10^18 - epsilon, shifting to 10^19 - 0.0001 -> 9.999...9 * 10^18
-                // with last_dropped = 9, sticky = true!
-                let last_dropped = (m % 10) as u8; // 9
+                let mut m = big.mantissa * 10 - 1;
+                let mut exp = big
+                    .exponent
+                    .checked_sub(1)
+                    .ok_or(CodecError::AmountOverflow)?;
+                let last_dropped = (m % 10) as u8;
                 m /= 10;
-                exp += 1;
-                // Wait: big.mantissa - 0.0...01 = (big.mantissa - 1) + 0.9999...
-                // So when normalized back to [10^18, 10^19-1]:
-                // If big.mantissa > 10^18, m = big.mantissa - 1, last_dropped = 9, sticky = true.
-                // If big.mantissa == 10^18, 10^18 - epsilon = 9_999...9 * 10^(exp-1) + 0.999...
+                exp = exp.checked_add(1).ok_or(CodecError::AmountOverflow)?;
                 if m < MIN_NUM_MANTISSA {
                     m = MAX_NUM_MANTISSA;
-                    exp -= 1;
+                    exp = exp.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
                 }
                 return Self::from_parts_with_round(big.negative, m, exp, last_dropped, true, mode);
             }
@@ -573,13 +577,8 @@ impl DecimalNumber {
         // Shift `small` down by `diff` digits, keeping 2 guard digits + sticky bit!
         // We compute in scale of `big.exponent - 2` (2 guard digits = * 100).
         let mut s_m = small.mantissa;
-        let mut s_dropped: u128 = 0;
-        let mut s_pow: u128 = 1;
         let mut s_sticky = false;
 
-        // If diff >= 2, we drop (diff - 2) digits into sticky, and keep 2 guard digits.
-        // Simpler: scale big by 100 (`big.mantissa * 100`, fits easily in u128: 10^21),
-        // and scale small by `10^2 / 10^diff`:
         let big_scaled: i128 = (big.mantissa as i128) * 100 * if big.negative { -1 } else { 1 };
         let small_scaled_abs: u128 = if diff == 0 {
             s_m * 100
@@ -597,18 +596,14 @@ impl DecimalNumber {
                 }
                 s_m /= 10;
             }
-            let _ = (&mut s_dropped, &mut s_pow);
             s_m
         };
 
         let small_scaled: i128 = (small_scaled_abs as i128) * if small.negative { -1 } else { 1 };
         let sum = big_scaled + small_scaled;
 
-        // Adjust for sticky if `small` had truncated digits in the opposite direction of `sum`.
-        // Note: true value is `sum + (if small.negative { -eps } else { +eps })` where `0 < eps < 1`
-        // at the `big.exponent - 2` unit!
         if sum == 0 && !s_sticky {
-            return Self::ZERO;
+            return Ok(Self::ZERO);
         }
 
         let (res_neg, res_abs, final_sticky, borrow_guard) = if !s_sticky {
@@ -618,35 +613,40 @@ impl DecimalNumber {
             if sum == 0 {
                 (eps_neg, 0, true, 0)
             } else if (sum < 0) == eps_neg {
-                // Magnitude is `|sum| + eps`
                 (sum < 0, sum.unsigned_abs(), true, 0)
             } else {
-                // Magnitude is `|sum| - eps` = `(|sum| - 1) + (1 - eps)`
-                // Since `0 < eps < 1`, `(1 - eps)` is strictly between 0 and 1,
-                // so in 1 extra decimal digit it has first digit 9 and sticky = true.
                 (sum < 0, sum.unsigned_abs() - 1, true, 9)
             }
         };
 
-        // `res_abs` is at `big.exponent - 2`. If `borrow_guard == 9`, value is `res_abs * 10 + 9` at `big.exponent - 3`.
         let (mant, exp, ld, st) = if borrow_guard != 0 {
             let m = res_abs * 10 + borrow_guard;
-            let e = big.exponent - 3;
+            let e = big
+                .exponent
+                .checked_sub(3)
+                .ok_or(CodecError::AmountOverflow)?;
             (m, e, 0u8, final_sticky)
         } else {
-            (res_abs, big.exponent - 2, 0u8, final_sticky)
+            let e = big
+                .exponent
+                .checked_sub(2)
+                .ok_or(CodecError::AmountOverflow)?;
+            (res_abs, e, 0u8, final_sticky)
         };
 
         Self::from_parts_with_round(res_neg, mant, exp, ld, st, mode)
     }
 
-    fn mul(self, other: Self, mode: RoundingMode) -> Self {
+    fn mul(self, other: Self, mode: RoundingMode) -> Result<Self, CodecError> {
         if self.mantissa == 0 || other.mantissa == 0 {
-            return Self::ZERO;
+            return Ok(Self::ZERO);
         }
         let neg = self.negative != other.negative;
         let prod = self.mantissa * other.mantissa; // < 10^38 < u128::MAX
-        let exp = self.exponent + other.exponent;
+        let exp = self
+            .exponent
+            .checked_add(other.exponent)
+            .ok_or(CodecError::AmountOverflow)?;
         Self::from_parts_with_round(neg, prod, exp, 0, false, mode)
     }
 
@@ -661,12 +661,16 @@ impl DecimalNumber {
         let scaled = self.mantissa * TEN_TO_19; // < 10^38 < u128::MAX
         let mut q = scaled / other.mantissa;
         let rem = scaled % other.mantissa;
-        let mut exp = self.exponent - other.exponent - 19;
+        let mut exp = self
+            .exponent
+            .checked_sub(other.exponent)
+            .and_then(|v| v.checked_sub(19))
+            .ok_or(CodecError::AmountOverflow)?;
 
         let (last_dropped, sticky) = if q > MAX_NUM_MANTISSA {
             let ld = (q % 10) as u8;
             q /= 10;
-            exp += 1;
+            exp = exp.checked_add(1).ok_or(CodecError::AmountOverflow)?;
             (ld, rem != 0)
         } else {
             let rem10 = rem * 10;
@@ -675,14 +679,7 @@ impl DecimalNumber {
             (ld, st)
         };
 
-        Ok(Self::from_parts_with_round(
-            neg,
-            q,
-            exp,
-            last_dropped,
-            sticky,
-            mode,
-        ))
+        Self::from_parts_with_round(neg, q, exp, last_dropped, sticky, mode)
     }
 
     fn to_iou_value(self, mode: RoundingMode) -> Result<IouValue, CodecError> {
@@ -698,25 +695,25 @@ impl DecimalNumber {
             sticky |= last_dropped != 0;
             last_dropped = (m % 10) as u8;
             m /= 10;
-            exp += 1;
+            exp = exp.checked_add(1).ok_or(CodecError::AmountOverflow)?;
         }
         while m < u128::from(MIN_IOU_MANTISSA) {
             m *= 10;
-            exp -= 1;
+            exp = exp.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
         }
 
         if should_round_away(self.negative, m, last_dropped, sticky, mode) {
             m += 1;
             if m > u128::from(MAX_IOU_MANTISSA) {
                 m /= 10;
-                exp += 1;
+                exp = exp.checked_add(1).ok_or(CodecError::AmountOverflow)?;
             }
         }
 
-        if exp > i32::from(MAX_IOU_EXP) {
+        if exp > i64::from(MAX_IOU_EXP) {
             return Err(CodecError::AmountOverflow);
         }
-        if exp < i32::from(MIN_IOU_EXP) || m == 0 {
+        if exp < i64::from(MIN_IOU_EXP) || m == 0 {
             return Ok(IouValue::ZERO);
         }
 
@@ -728,8 +725,22 @@ impl DecimalNumber {
     }
 
     fn to_integral_u64(self, max_val: u64, mode: RoundingMode) -> Result<(u64, bool), CodecError> {
-        if self.mantissa == 0 || self.exponent <= -20 {
+        if self.mantissa == 0 {
             return Ok((0, false));
+        }
+        if self.exponent <= -20 {
+            let round_away = matches!(
+                (mode, self.negative),
+                (RoundingMode::Upward, false) | (RoundingMode::Downward, true)
+            );
+            return Ok(if round_away {
+                (1, self.negative)
+            } else {
+                (0, false)
+            });
+        }
+        if self.exponent > 20 {
+            return Err(CodecError::AmountOverflow);
         }
 
         let mut m = self.mantissa;
@@ -786,9 +797,9 @@ fn should_round_away(
 
 /// Canonicalizes an unnormalized IOU `(negative, mantissa, exponent)` into `IouValue`.
 ///
-/// Scales `mantissa` into `[10^15, 10^16 - 1]`. Flushes `mantissa == 0` or normalized
-/// `exponent < -96` to `IouValue::ZERO`; errors with `AmountOverflow` if normalized
-/// `exponent > 80`.
+/// Scales `mantissa` directly into `[10^15, 10^16 - 1]` in a single rounding step.
+/// Flushes `mantissa == 0` or normalized `exponent < -96` to `IouValue::ZERO`;
+/// errors with `AmountOverflow` if normalized `exponent > 80`.
 pub fn canonicalize_iou(
     negative: bool,
     mantissa: u128,
@@ -803,11 +814,63 @@ fn canonicalize_iou_with_mode(
     exponent: i32,
     mode: RoundingMode,
 ) -> Result<IouValue, CodecError> {
-    if mantissa == 0 {
+    canonicalize_iou_parts(negative, mantissa, i64::from(exponent), 0, false, mode)
+}
+
+fn canonicalize_iou_parts(
+    negative: bool,
+    mut mantissa: u128,
+    mut exponent: i64,
+    mut last_dropped: u8,
+    mut sticky: bool,
+    mode: RoundingMode,
+) -> Result<IouValue, CodecError> {
+    if mantissa == 0 && last_dropped == 0 && !sticky {
         return Ok(IouValue::ZERO);
     }
-    let num = DecimalNumber::from_parts_with_round(negative, mantissa, exponent, 0, false, mode);
-    num.to_iou_value(mode)
+
+    if mantissa > 0 {
+        while mantissa < u128::from(MIN_IOU_MANTISSA) {
+            mantissa *= 10;
+            if last_dropped != 0 {
+                mantissa += u128::from(last_dropped);
+                last_dropped = 0;
+            }
+            exponent = exponent.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
+        }
+        while mantissa > u128::from(MAX_IOU_MANTISSA) {
+            sticky |= last_dropped != 0;
+            last_dropped = (mantissa % 10) as u8;
+            mantissa /= 10;
+            exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
+        }
+    }
+
+    if should_round_away(negative, mantissa, last_dropped, sticky, mode) {
+        if mantissa == 0 {
+            mantissa = u128::from(MIN_IOU_MANTISSA);
+            exponent = exponent.checked_sub(15).ok_or(CodecError::AmountOverflow)?;
+        } else {
+            mantissa += 1;
+            if mantissa > u128::from(MAX_IOU_MANTISSA) {
+                mantissa /= 10;
+                exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
+            }
+        }
+    }
+
+    if exponent > i64::from(MAX_IOU_EXP) {
+        return Err(CodecError::AmountOverflow);
+    }
+    if exponent < i64::from(MIN_IOU_EXP) || mantissa == 0 {
+        return Ok(IouValue::ZERO);
+    }
+
+    Ok(IouValue {
+        mantissa: mantissa as u64,
+        exponent: exponent as i16,
+        negative,
+    })
 }
 
 impl STAmount {
@@ -820,10 +883,12 @@ impl STAmount {
         }
     }
 
-    /// Constructs a non-negative XRP `STAmount` in drops.
+    /// Constructs a non-negative XRP `STAmount` in drops (`drops < K_MP_TOKEN`, 61-bit wire limit).
     pub fn xrp(drops: u64) -> Result<Self, CodecError> {
-        if drops > K_VALUE_MASK {
-            return Err(CodecError::InvalidAmount("XRP drops exceed 62-bit range"));
+        if drops >= K_MP_TOKEN {
+            return Err(CodecError::InvalidAmount(
+                "XRP drops exceed 61-bit wire range",
+            ));
         }
         Ok(Self::Xrp {
             drops,
@@ -831,23 +896,38 @@ impl STAmount {
         })
     }
 
-    /// Constructs a signed XRP `STAmount` from `i64` drops (`i64::MIN` rejected).
+    /// Constructs a signed XRP `STAmount` from `i64` drops (`abs(drops) < K_MP_TOKEN`).
     pub fn xrp_signed(drops: i64) -> Result<Self, CodecError> {
         if drops == i64::MIN {
             return Err(CodecError::AmountOverflow);
         }
-        if drops == 0 {
+        let abs = drops.unsigned_abs();
+        if abs >= K_MP_TOKEN {
+            return Err(CodecError::InvalidAmount(
+                "XRP drops exceed 61-bit wire range",
+            ));
+        }
+        if abs == 0 {
             Ok(Self::zero_xrp())
-        } else if drops < 0 {
-            Ok(Self::Xrp {
-                drops: (-drops) as u64,
-                negative: true,
-            })
         } else {
             Ok(Self::Xrp {
-                drops: drops as u64,
-                negative: false,
+                drops: abs,
+                negative: drops < 0,
             })
+        }
+    }
+
+    /// Constructs a signed XRP `STAmount` from magnitude and sign (`drops < K_MP_TOKEN`).
+    pub(crate) fn xrp_from_parts(drops: u64, negative: bool) -> Result<Self, CodecError> {
+        if drops >= K_MP_TOKEN {
+            return Err(CodecError::InvalidAmount(
+                "XRP drops exceed 61-bit wire range",
+            ));
+        }
+        if drops == 0 {
+            Ok(Self::zero_xrp())
+        } else {
+            Ok(Self::Xrp { drops, negative })
         }
     }
 
@@ -1047,13 +1127,7 @@ impl STAmount {
     /// Re-canonicalizes this `STAmount`.
     pub fn canonicalize(&self) -> Result<Self, CodecError> {
         match *self {
-            Self::Xrp { drops, negative } => {
-                if drops == 0 {
-                    Ok(Self::zero_xrp())
-                } else {
-                    Ok(Self::Xrp { drops, negative })
-                }
-            }
+            Self::Xrp { drops, negative } => Self::xrp_from_parts(drops, negative),
             Self::Iou {
                 value,
                 currency,
@@ -1082,8 +1156,10 @@ impl STAmount {
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
             Self::Xrp { drops, negative } => {
-                if *drops > K_VALUE_MASK {
-                    return Err(CodecError::InvalidAmount("XRP drops out of 62-bit range"));
+                if *drops >= K_MP_TOKEN {
+                    return Err(CodecError::InvalidAmount(
+                        "XRP drops out of 61-bit wire range",
+                    ));
                 }
                 let wire = if *drops == 0 || !*negative {
                     *drops | K_POSITIVE
@@ -1294,7 +1370,7 @@ impl STAmount {
                 let s2 = signed_u64_to_i128(d2, n2);
                 let sum = s1 + s2;
                 let abs = sum.unsigned_abs();
-                if abs > u128::from(i64::MAX as u64) {
+                if abs >= u128::from(K_MP_TOKEN) {
                     return Err(CodecError::AmountOverflow);
                 }
                 Ok(Self::Xrp {
@@ -1322,7 +1398,7 @@ impl STAmount {
                 }
                 let n1 = DecimalNumber::from_amount(self);
                 let n2 = DecimalNumber::from_amount(other);
-                let sum = n1.add(n2, mode);
+                let sum = n1.add(n2, mode)?;
                 let value = sum.to_iou_value(mode)?;
                 Ok(Self::Iou {
                     value,
@@ -1374,17 +1450,15 @@ impl STAmount {
         }
 
         if self.is_native() && other.is_native() && matches!(target, Issue::Xrp) {
-            let v1 = self.mantissa();
-            let v2 = other.mantissa();
-            let min_v = v1.min(v2);
-            let max_v = v1.max(v2);
-            if min_v > 3_000_000_000 || ((max_v >> 32) * min_v) > 2_095_475_792 {
+            let v1 = u128::from(self.mantissa());
+            let v2 = u128::from(other.mantissa());
+            let prod = v1 * v2;
+            if prod >= u128::from(K_MP_TOKEN) {
                 return Err(CodecError::AmountOverflow);
             }
-            let prod = min_v * max_v;
             let neg = self.is_negative() != other.is_negative();
             return Ok(Self::Xrp {
-                drops: prod,
+                drops: prod as u64,
                 negative: prod != 0 && neg,
             });
         }
@@ -1414,7 +1488,7 @@ impl STAmount {
 
         let n1 = DecimalNumber::from_amount(self);
         let n2 = DecimalNumber::from_amount(other);
-        let prod = n1.mul(n2, RoundingMode::ToNearest);
+        let prod = n1.mul(n2, RoundingMode::ToNearest)?;
         from_decimal_number(target, prod, RoundingMode::ToNearest)
     }
 
@@ -1523,7 +1597,7 @@ impl STAmount {
             let mode = directed_round_mode(result_negative, round_up);
             let n1 = DecimalNumber::from_amount(self);
             let n2 = DecimalNumber::from_amount(other);
-            let r = n1.mul(n2, mode);
+            let r = n1.mul(n2, mode)?;
             return round_number_result(target, result_negative, round_up, r);
         }
 
@@ -1829,17 +1903,24 @@ impl STAmount {
         ret
     }
 
-    /// Parses an IOU decimal/scientific string (e.g., `"12.34"`, `"-1e-5"`, `"100"`) into `(mantissa, exponent, negative)`.
+    /// Parses an IOU decimal/scientific string (e.g., `"12.34"`, `"-1e-5"`, `"100"`) into canonical `STAmount::Iou`.
     pub fn parse_iou_str(
         s: &str,
         currency: Currency,
         issuer: AccountId,
     ) -> Result<Self, CodecError> {
-        let (mantissa, exp, negative) = parse_decimal_parts(s)?;
+        let parsed = parse_decimal_parts(s)?;
         if currency.is_xrp() || currency.is_bad_currency() {
             return Err(CodecError::InvalidAmount("IOU cannot use XRP currency"));
         }
-        let value = canonicalize_iou(negative, mantissa, exp)?;
+        let value = canonicalize_iou_parts(
+            parsed.negative,
+            parsed.mantissa,
+            parsed.exponent,
+            parsed.last_dropped,
+            parsed.sticky,
+            RoundingMode::ToNearest,
+        )?;
         Ok(Self::Iou {
             value,
             currency,
@@ -1975,7 +2056,14 @@ fn from_raw_parts(
     if mantissa == 0 {
         return Ok(STAmount::zero_for_issue(issue));
     }
-    let num = DecimalNumber::from_parts_with_round(negative, mantissa, exponent, 0, false, mode);
+    let num = DecimalNumber::from_parts_with_round(
+        negative,
+        mantissa,
+        i64::from(exponent),
+        0,
+        false,
+        mode,
+    )?;
     from_decimal_number(issue, num, mode)
 }
 
@@ -2017,56 +2105,70 @@ fn smallest_positive_for_issue(issue: Issue) -> STAmount {
 }
 
 fn canonicalize_round_legacy(integral: bool, value: &mut u64, offset: &mut i32) {
+    let mut v = u128::from(*value);
     if integral {
         if *offset < 0 {
             let mut loops = 0;
             while *offset < -1 {
-                *value /= 10;
+                v /= 10;
                 *offset += 1;
                 loops += 1;
             }
-            *value += if loops >= 2 { 9 } else { 10 };
-            *value /= 10;
+            v += if loops >= 2 { 9 } else { 10 };
+            v /= 10;
             *offset += 1;
         }
-    } else if *value > MAX_IOU_MANTISSA {
-        while *value > 10 * MAX_IOU_MANTISSA {
-            *value /= 10;
+    } else if v > u128::from(MAX_IOU_MANTISSA) {
+        while v > 10 * u128::from(MAX_IOU_MANTISSA) {
+            v /= 10;
             *offset += 1;
         }
-        *value += 9;
-        *value /= 10;
+        v += 9;
+        v /= 10;
         *offset += 1;
     }
+    *value = v as u64;
 }
 
 fn canonicalize_round_strict(integral: bool, value: &mut u64, offset: &mut i32, round_up: bool) {
+    let mut v = u128::from(*value);
     if integral {
         if *offset < 0 {
             let mut had_remainder = false;
             while *offset < -1 {
-                let new_val = *value / 10;
-                had_remainder |= *value != new_val * 10;
-                *value = new_val;
+                let new_val = v / 10;
+                had_remainder |= v != new_val * 10;
+                v = new_val;
                 *offset += 1;
             }
-            *value += if had_remainder && round_up { 10 } else { 9 };
-            *value /= 10;
+            v += if had_remainder && round_up { 10 } else { 9 };
+            v /= 10;
             *offset += 1;
         }
-    } else if *value > MAX_IOU_MANTISSA {
-        while *value > 10 * MAX_IOU_MANTISSA {
-            *value /= 10;
+    } else if v > u128::from(MAX_IOU_MANTISSA) {
+        while v > 10 * u128::from(MAX_IOU_MANTISSA) {
+            v /= 10;
             *offset += 1;
         }
-        *value += 9;
-        *value /= 10;
+        v += 9;
+        v /= 10;
         *offset += 1;
     }
+    *value = v as u64;
 }
 
-/// Parses a decimal/scientific number string into `(mantissa, exponent, negative)`.
-pub(crate) fn parse_decimal_parts(s: &str) -> Result<(u128, i32, bool), CodecError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParsedDecimal {
+    pub negative: bool,
+    pub mantissa: u128,
+    pub exponent: i64,
+    pub raw_exponent: i64,
+    pub last_dropped: u8,
+    pub sticky: bool,
+}
+
+/// Parses a decimal/scientific number string matching `rippled`'s `kReNumber` grammar.
+pub(crate) fn parse_decimal_parts(s: &str) -> Result<ParsedDecimal, CodecError> {
     if s.is_empty() {
         return Err(CodecError::InvalidAmount("empty amount string"));
     }
@@ -2086,10 +2188,27 @@ pub(crate) fn parse_decimal_parts(s: &str) -> Result<(u128, i32, bool), CodecErr
         None => (rest, None),
     };
 
-    let explicit_exp: i32 = match exp_part {
-        Some(ep) => ep
-            .parse::<i32>()
-            .map_err(|_| CodecError::InvalidAmount("invalid exponent"))?,
+    let explicit_exp: i64 = match exp_part {
+        Some(ep) => {
+            let (exp_neg, exp_digits) = if let Some(r) = ep.strip_prefix('-') {
+                (true, r)
+            } else if let Some(r) = ep.strip_prefix('+') {
+                (false, r)
+            } else {
+                (false, ep)
+            };
+            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(CodecError::InvalidAmount("invalid exponent"));
+            }
+            let mag: i32 = exp_digits
+                .parse::<i32>()
+                .map_err(|_| CodecError::AmountOverflow)?;
+            if exp_neg {
+                -i64::from(mag)
+            } else {
+                i64::from(mag)
+            }
+        }
         None => 0,
     };
 
@@ -2098,43 +2217,79 @@ pub(crate) fn parse_decimal_parts(s: &str) -> Result<(u128, i32, bool), CodecErr
         None => (mant_part, None),
     };
 
-    if int_digits.is_empty() && frac_digits.is_none_or(str::is_empty) {
-        return Err(CodecError::InvalidAmount("no digits in amount"));
-    }
-    if !int_digits.bytes().all(|b| b.is_ascii_digit()) {
+    if int_digits.is_empty() || !int_digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(CodecError::InvalidAmount("invalid integer digit"));
     }
+    if int_digits.len() > 1 && int_digits.starts_with('0') {
+        return Err(CodecError::InvalidAmount("leading zeros are not allowed"));
+    }
     if let Some(fd) = frac_digits {
-        if !fd.bytes().all(|b| b.is_ascii_digit()) {
+        if fd.is_empty() || !fd.bytes().all(|b| b.is_ascii_digit()) {
             return Err(CodecError::InvalidAmount("invalid fractional digit"));
         }
     }
 
-    let mut digits = String::with_capacity(int_digits.len() + frac_digits.map_or(0, str::len));
-    digits.push_str(int_digits);
-    let frac_len = frac_digits.map_or(0, |fd| {
-        digits.push_str(fd);
-        fd.len() as i32
-    });
+    let frac_str = frac_digits.unwrap_or("");
+    let frac_len_i64 = i64::try_from(frac_str.len()).map_err(|_| CodecError::AmountOverflow)?;
+    let raw_exponent = explicit_exp
+        .checked_sub(frac_len_i64)
+        .ok_or(CodecError::AmountOverflow)?;
 
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return Ok((0, 0, false));
+    let int_bytes = int_digits.as_bytes();
+    let frac_bytes = frac_str.as_bytes();
+    let total_len = int_bytes.len() + frac_bytes.len();
+    let byte_at = |i: usize| -> u8 {
+        if i < int_bytes.len() {
+            int_bytes[i]
+        } else {
+            frac_bytes[i - int_bytes.len()]
+        }
+    };
+
+    let Some(sig_start) = (0..total_len).find(|&i| byte_at(i) != b'0') else {
+        return Ok(ParsedDecimal {
+            negative: false,
+            mantissa: 0,
+            exponent: 0,
+            raw_exponent,
+            last_dropped: 0,
+            sticky: false,
+        });
+    };
+    let sig_end = (sig_start..total_len)
+        .rfind(|&i| byte_at(i) != b'0')
+        .unwrap();
+
+    let trailing_zeros = (total_len - 1) - sig_end;
+    let sig_len = sig_end - sig_start + 1;
+    let keep = sig_len.min(38);
+    let mut mantissa: u128 = 0;
+    for i in sig_start..(sig_start + keep) {
+        mantissa = mantissa * 10 + u128::from(byte_at(i) - b'0');
     }
 
-    // Strip trailing zeros into exponent so huge precision strings don't overflow u128 unnecessarily
-    let without_trailing = trimmed.trim_end_matches('0');
-    let stripped_trailing = (trimmed.len() - without_trailing.len()) as i32;
+    let (last_dropped, sticky, dropped_sig) = if sig_len > 38 {
+        let ld = byte_at(sig_start + 38) - b'0';
+        let st = ((sig_start + 39)..=sig_end).any(|i| byte_at(i) != b'0');
+        (ld, st, sig_len - 38)
+    } else {
+        (0, false, 0)
+    };
 
-    if without_trailing.len() > 38 {
-        return Err(CodecError::AmountOverflow);
-    }
+    let adj =
+        i64::try_from(trailing_zeros + dropped_sig).map_err(|_| CodecError::AmountOverflow)?;
+    let exponent = raw_exponent
+        .checked_add(adj)
+        .ok_or(CodecError::AmountOverflow)?;
 
-    let mantissa: u128 = without_trailing
-        .parse()
-        .map_err(|_| CodecError::AmountOverflow)?;
-    let exponent = explicit_exp - frac_len + stripped_trailing;
-    Ok((mantissa, exponent, neg))
+    Ok(ParsedDecimal {
+        negative: neg,
+        mantissa,
+        exponent,
+        raw_exponent,
+        last_dropped,
+        sticky,
+    })
 }
 
 #[cfg(test)]

@@ -2,15 +2,15 @@
 
 use serde_json::json;
 use xrpl_codec::{
-    amount_from_json, amount_to_json, decode_header, decode_vl_len, deserialize,
+    amount_from_json, amount_to_json, canonicalize_iou, decode_header, decode_vl_len, deserialize,
     deserialize_with_options, encode_vl_len, multisign_bytes, multisign_digest,
     multisign_transaction, proposal_signing_bytes, proposal_signing_digest, serialize,
     serialize_for_signing, sf, sign_transaction, sign_validation, signing_bytes, signing_digest,
     stobject_from_json, stobject_to_json, transaction_id, verify_multisigner,
     verify_transaction_signature, verify_validation_signature, CodecError, Currency, Issue,
     LedgerEntryType, PathSet, PathStep, RoundingMode, STAmount, STArray, STObject, TransactionType,
-    K_MAX_NATIVE, K_MAX_NATIVE_N, MAX_IOU_EXP, MAX_IOU_MANTISSA, MIN_IOU_EXP, MIN_IOU_MANTISSA,
-    VF_FULLY_CANONICAL_SIG, VF_FULL_VALIDATION,
+    K_MAX_NATIVE, K_MAX_NATIVE_N, K_MP_TOKEN, MAX_IOU_EXP, MAX_IOU_MANTISSA, MIN_IOU_EXP,
+    MIN_IOU_MANTISSA, VF_FULLY_CANONICAL_SIG, VF_FULL_VALIDATION,
 };
 use xrpl_crypto::{AccountId, Hash256, HashPrefix, KeyType, Seed};
 
@@ -309,7 +309,7 @@ fn vector_4_stamount_get_rate_round_to_scale_and_underflow() {
     }
 
     // Underflow tests
-    let big_native = STAmount::xrp(K_MAX_NATIVE / 2).unwrap();
+    let big_native = STAmount::xrp(K_MP_TOKEN - 1).unwrap();
     let big_val = STAmount::iou_from_u64(
         (MIN_IOU_MANTISSA + MAX_IOU_MANTISSA) / 2,
         i32::from(MAX_IOU_EXP - 1),
@@ -715,4 +715,324 @@ fn comprehensive_objects_and_json_roundtrips() {
         proposal_signing_digest(5, 750_000_000, &prev, &pos),
         Hash256::sha512_half(&prp_bytes)
     );
+}
+
+#[test]
+fn regression_extreme_exponents_do_not_panic() {
+    let usd = Currency::from_iso("USD").unwrap();
+    let alice = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+    let alice_str = alice.to_base58();
+
+    for extreme in [
+        "1.5e-2147483648",
+        "1e-2147483648",
+        "10000000000000000000e2147483647",
+        "9223372036854775808e2147483647",
+        "1e2147483648",
+        "1e99999999999999999999",
+    ] {
+        assert!(amount_from_json(&json!(extreme)).is_err(), "{extreme}");
+        assert!(
+            amount_from_json(&json!({
+                "value": extreme,
+                "currency": "USD",
+                "issuer": alice_str,
+            }))
+            .is_err(),
+            "{extreme}"
+        );
+        assert!(
+            STAmount::parse_iou_str(extreme, usd, alice).is_err(),
+            "{extreme}"
+        );
+        assert!(
+            stobject_from_json(&json!({ "Number": extreme })).is_err(),
+            "{extreme}"
+        );
+    }
+
+    // Valid i32::MAX / -i32::MAX exponent strings must not panic: IOU flushes to zero on underflow.
+    let tiny = STAmount::parse_iou_str("1.5e-2147483647", usd, alice).unwrap();
+    assert!(tiny.is_zero());
+    let tiny2 = STAmount::parse_iou_str("1e-2147483647", usd, alice).unwrap();
+    assert!(tiny2.is_zero());
+
+    let num_obj = stobject_from_json(&json!({ "Number": "1e-2147483647" })).unwrap();
+    assert_eq!(
+        num_obj.get_number(&sf::NUMBER).unwrap().exponent,
+        -2_147_483_647
+    );
+}
+
+#[test]
+fn regression_xrp_61bit_wire_bounds_and_mul_overflow() {
+    let max_wire = K_MP_TOKEN - 1; // 0x1FFF_FFFF_FFFF_FFFF
+    let ok_xrp = STAmount::xrp(max_wire).unwrap();
+
+    let mut obj = STObject::new();
+    obj.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+        .unwrap();
+    obj.set_amount(sf::FEE, ok_xrp).unwrap();
+    obj.set_h256(sf::PARENT_HASH, Hash256::from([0xAA; 32]))
+        .unwrap();
+    let wire = serialize(&obj).unwrap();
+    assert_eq!(deserialize(&wire).unwrap(), obj);
+
+    let ok_neg = STAmount::xrp_signed(-(max_wire as i64)).unwrap();
+    let mut neg_wire = Vec::new();
+    ok_neg.encode(&mut neg_wire).unwrap();
+    assert_eq!(STAmount::decode(&mut neg_wire.as_slice()).unwrap(), ok_neg);
+
+    // Reject >= K_MP_TOKEN across constructors, encode, add, and mul
+    for bad in [
+        K_MP_TOKEN,
+        K_MP_TOKEN + 1,
+        K_MAX_NATIVE,
+        0x8000_0000_0000_0001,
+    ] {
+        assert!(STAmount::xrp(bad).is_err());
+        let raw = STAmount::Xrp {
+            drops: bad,
+            negative: false,
+        };
+        let mut buf = Vec::new();
+        assert!(raw.encode(&mut buf).is_err());
+        assert!(raw.canonicalize().is_err());
+    }
+    assert!(STAmount::xrp_signed(i64::MAX).is_err());
+    assert!(STAmount::xrp_signed(-(K_MP_TOKEN as i64)).is_err());
+
+    // STAmount::mul overflow check (`2_095_475_792 * 8_589_934_591 > K_MAX_NATIVE > K_MP_TOKEN`)
+    let a = STAmount::xrp(2_095_475_792).unwrap();
+    let b = STAmount::xrp(8_589_934_591).unwrap();
+    assert_eq!(a.mul(&b, None), Err(CodecError::AmountOverflow));
+    assert_eq!(
+        ok_xrp.add(&STAmount::xrp(1).unwrap()),
+        Err(CodecError::AmountOverflow)
+    );
+}
+
+#[test]
+fn regression_negative_directed_rounding_underflow() {
+    let usd = Currency::from_iso("USD").unwrap();
+    let alice = AccountId::from_bytes([0x01; 20]);
+    let mut mpt_id = [0u8; 24];
+    mpt_id[3] = 7;
+    mpt_id[4..24].copy_from_slice(alice.as_bytes());
+    let mpt_issue = Some(Issue::mpt(mpt_id));
+
+    let neg_one_mpt = STAmount::mpt(1, true, mpt_id).unwrap();
+    let pos_one_mpt = STAmount::mpt(1, false, mpt_id).unwrap();
+    let tiny_iou = STAmount::iou(1, -25, usd, alice).unwrap();
+    let huge_iou = STAmount::iou(1, 25, usd, alice).unwrap();
+
+    // Negative * positive with round_up=true (away from zero -> -1)
+    assert_eq!(
+        neg_one_mpt.mul_round(&tiny_iou, mpt_issue, true).unwrap(),
+        neg_one_mpt
+    );
+    assert_eq!(
+        neg_one_mpt
+            .mul_round_strict(&tiny_iou, mpt_issue, true)
+            .unwrap(),
+        neg_one_mpt
+    );
+    assert_eq!(
+        neg_one_mpt.div_round(&huge_iou, mpt_issue, true).unwrap(),
+        neg_one_mpt
+    );
+    assert_eq!(
+        neg_one_mpt
+            .div_round_strict(&huge_iou, mpt_issue, true)
+            .unwrap(),
+        neg_one_mpt
+    );
+
+    // Negative * positive with round_up=false (toward +inf -> 0)
+    assert!(neg_one_mpt
+        .mul_round(&tiny_iou, mpt_issue, false)
+        .unwrap()
+        .is_zero());
+    assert!(neg_one_mpt
+        .div_round(&huge_iou, mpt_issue, false)
+        .unwrap()
+        .is_zero());
+
+    // Positive with round_up=true -> +1, round_up=false -> 0
+    assert_eq!(
+        pos_one_mpt.mul_round(&tiny_iou, mpt_issue, true).unwrap(),
+        pos_one_mpt
+    );
+    assert!(pos_one_mpt
+        .mul_round(&tiny_iou, mpt_issue, false)
+        .unwrap()
+        .is_zero());
+
+    // Also exercise u128 intermediate in canonicalize_round_legacy / strict
+    let max_net_xrp = STAmount::xrp(K_MAX_NATIVE_N).unwrap();
+    let iou_one = STAmount::iou(1, 0, usd, alice).unwrap();
+    // Legacy mul_round adds +10 when offset == -1, pushing K_MAX_NATIVE_N to K_MAX_NATIVE_N + 1 (overflow),
+    // while mul_round_strict adds +9 when had_remainder == false, preserving exact K_MAX_NATIVE_N.
+    assert_eq!(
+        max_net_xrp.mul_round(&iou_one, Some(Issue::Xrp), true),
+        Err(CodecError::AmountOverflow)
+    );
+    assert_eq!(
+        max_net_xrp
+            .mul_round_strict(&iou_one, Some(Issue::Xrp), true)
+            .unwrap(),
+        max_net_xrp
+    );
+    // Near u64::MAX intermediate before /10 must not overflow u64 in +9/+10 step
+    let near_u64_div10 = STAmount::xrp(1_844_674_407_370_955_161).unwrap();
+    let tenth = STAmount::iou(1, -1, usd, alice).unwrap();
+    assert_eq!(
+        near_u64_div10.mul_round(&tenth, Some(Issue::Xrp), true),
+        Err(CodecError::AmountOverflow)
+    );
+    assert_eq!(
+        near_u64_div10.mul_round_strict(&tenth, Some(Issue::Xrp), true),
+        Err(CodecError::AmountOverflow)
+    );
+}
+
+#[test]
+fn regression_single_step_iou_canonicalization() {
+    let usd = Currency::from_iso("USD").unwrap();
+    let alice = AccountId::from_bytes([0x11; 20]);
+
+    let a = STAmount::parse_iou_str("1000000000000001.49999", usd, alice).unwrap();
+    assert_eq!(a.mantissa(), 1_000_000_000_000_001);
+    assert_eq!(a.exponent(), 0);
+    assert!(!a.is_negative());
+
+    let b = STAmount::parse_iou_str("-1000000000000003.499999", usd, alice).unwrap();
+    assert_eq!(b.mantissa(), 1_000_000_000_000_003);
+    assert_eq!(b.exponent(), 0);
+    assert!(b.is_negative());
+
+    let c = STAmount::parse_iou_str("9999999999999999.4999", usd, alice).unwrap();
+    assert_eq!(c.mantissa(), 9_999_999_999_999_999);
+    assert_eq!(c.exponent(), 0);
+
+    // > 38 significant digits: still single-step rounded accurately
+    let d = STAmount::parse_iou_str(
+        "1000000000000001.4999999999999999999999999999999999999999",
+        usd,
+        alice,
+    )
+    .unwrap();
+    assert_eq!(d.mantissa(), 1_000_000_000_000_001);
+    assert_eq!(d.exponent(), 0);
+
+    // > 38 digits just above tie (even mantissa + trailing nonzero sticky bit)
+    let e = STAmount::parse_iou_str(
+        "1000000000000000.5000000000000000000000000000000000000001",
+        usd,
+        alice,
+    )
+    .unwrap();
+    assert_eq!(e.mantissa(), 1_000_000_000_000_001);
+    assert_eq!(e.exponent(), 0);
+
+    // Exact ties: tie-to-even
+    let even_tie = STAmount::parse_iou_str("1000000000000000.5", usd, alice).unwrap();
+    assert_eq!(even_tie.mantissa(), 1_000_000_000_000_000);
+    let odd_tie = STAmount::parse_iou_str("1000000000000001.5", usd, alice).unwrap();
+    assert_eq!(odd_tie.mantissa(), 1_000_000_000_000_002);
+
+    // Direct u128 canonicalize_iou
+    let u = canonicalize_iou(false, 10_000_000_000_000_014_999, 0).unwrap();
+    assert_eq!(u.mantissa, 1_000_000_000_000_001);
+    assert_eq!(u.exponent, 4);
+}
+
+#[test]
+fn regression_json_amount_and_stissue_parity() {
+    let usd = Currency::from_iso("USD").unwrap();
+    let alice = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+
+    // Scientific integral XRP strings
+    assert_eq!(
+        amount_from_json(&json!("3.14e2")).unwrap(),
+        STAmount::xrp(314).unwrap()
+    );
+    assert_eq!(
+        amount_from_json(&json!("-3.14e2")).unwrap(),
+        STAmount::xrp_signed(-314).unwrap()
+    );
+    assert_eq!(amount_from_json(&json!("0")).unwrap(), STAmount::zero_xrp());
+    assert_eq!(
+        amount_from_json(&json!("-0")).unwrap(),
+        STAmount::zero_xrp()
+    );
+
+    // Reject fractional XRP strings
+    for frac_xrp in ["0.0", "1000e-2", "3.14", "1.5e-1"] {
+        assert!(amount_from_json(&json!(frac_xrp)).is_err(), "{frac_xrp}");
+    }
+
+    // Reject kReNumber grammar violations (leading zeros, dangling dots, malformed exponents)
+    for bad_num in ["001", "000.0", ".1", "1.", "1.e3", "", "e", "1e", "e2"] {
+        assert!(amount_from_json(&json!(bad_num)).is_err(), "{bad_num}");
+        assert!(
+            STAmount::parse_iou_str(bad_num, usd, alice).is_err(),
+            "{bad_num}"
+        );
+    }
+
+    // Reject zero-account IOU issuer in amount_from_json
+    assert!(amount_from_json(&json!({
+        "value": "10",
+        "currency": "USD",
+        "issuer": AccountId::ZERO.to_base58(),
+    }))
+    .is_err());
+
+    // Reject mixed mpt_issuance_id + currency/issuer in amount_from_json
+    let mpt_hex = "00000001AE123A8556F3CF91154711376AFB0F894F832B3D";
+    assert!(amount_from_json(&json!({
+        "value": "10",
+        "mpt_issuance_id": mpt_hex,
+        "currency": "USD",
+        "issuer": alice.to_base58(),
+    }))
+    .is_err());
+
+    // STIssue JSON validation: mixed keys, noAccount, zero account, noCurrency, badCurrency
+    assert!(stobject_from_json(&json!({
+        "Asset": {
+            "mpt_issuance_id": mpt_hex,
+            "currency": "USD"
+        }
+    }))
+    .is_err());
+    assert!(stobject_from_json(&json!({
+        "Asset": {
+            "mpt_issuance_id": mpt_hex,
+            "issuer": alice.to_base58()
+        }
+    }))
+    .is_err());
+    assert!(stobject_from_json(&json!({
+        "Asset": {
+            "currency": "USD",
+            "issuer": AccountId::NO_ACCOUNT.to_base58()
+        }
+    }))
+    .is_err());
+    assert!(stobject_from_json(&json!({
+        "Asset": {
+            "currency": "USD",
+            "issuer": AccountId::ZERO.to_base58()
+        }
+    }))
+    .is_err());
+    assert!(stobject_from_json(&json!({
+        "Asset": {
+            "currency": "1",
+            "issuer": alice.to_base58()
+        }
+    }))
+    .is_err());
 }
