@@ -1,0 +1,14 @@
+[package]
+name = "xrpl-tx-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+xrpl-crypto.workspace = true
+xrpl-codec.workspace = true
+xrpl-shamap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

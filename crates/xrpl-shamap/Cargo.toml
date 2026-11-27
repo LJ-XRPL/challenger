@@ -1,0 +1,11 @@
+[package]
+name = "xrpl-shamap"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+xrpl-crypto.workspace = true
+xrpl-codec.workspace = true
+hex.workspace = true
+serde.workspace = true
+thiserror.workspace = true

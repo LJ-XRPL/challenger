@@ -1,0 +1,12 @@
+[package]
+name = "xrpl-codec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+xrpl-crypto.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+bytes.workspace = true

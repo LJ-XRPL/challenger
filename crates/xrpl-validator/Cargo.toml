@@ -1,0 +1,24 @@
+[package]
+name = "xrpl-validator"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "xrpl-validator"
+path = "src/main.rs"
+
+[dependencies]
+xrpl-crypto.workspace = true
+xrpl-codec.workspace = true
+xrpl-shamap.workspace = true
+xrpl-nodestore.workspace = true
+xrpl-overlay.workspace = true
+xrpl-consensus.workspace = true
+xrpl-tx-engine.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

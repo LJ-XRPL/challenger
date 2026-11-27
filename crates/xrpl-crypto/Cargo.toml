@@ -1,0 +1,17 @@
+[package]
+name = "xrpl-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sha2.workspace = true
+ripemd.workspace = true
+k256.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+hex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

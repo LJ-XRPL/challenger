@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xrpl-crypto",
+    "crates/xrpl-codec",
+    "crates/xrpl-shamap",
+    "crates/xrpl-nodestore",
+    "crates/xrpl-overlay",
+    "crates/xrpl-consensus",
+    "crates/xrpl-tx-engine",
+    "crates/xrpl-validator",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "ISC"
+authors = ["xrpl-rs swarm"]
+
+[workspace.dependencies]
+sha2 = "0.10"
+ripemd = "0.1"
+k256 = { version = "0.13", features = ["ecdsa", "sha256"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+bytes = "1.6"
+tokio = { version = "1.38", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+xrpl-crypto = { path = "crates/xrpl-crypto" }
+xrpl-codec = { path = "crates/xrpl-codec" }
+xrpl-shamap = { path = "crates/xrpl-shamap" }
+xrpl-nodestore = { path = "crates/xrpl-nodestore" }
+xrpl-overlay = { path = "crates/xrpl-overlay" }
+xrpl-consensus = { path = "crates/xrpl-consensus" }
+xrpl-tx-engine = { path = "crates/xrpl-tx-engine" }
