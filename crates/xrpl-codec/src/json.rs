@@ -1,0 +1,500 @@
+//! Canonical `rippled` JSON <-> `STObject` conversion helpers.
+
+use core::str::FromStr;
+
+use serde_json::{Map, Value};
+use xrpl_crypto::{AccountId, Hash256};
+
+use crate::amount::{parse_decimal_parts, Currency, Issue, STAmount};
+use crate::error::CodecError;
+use crate::field::{sf, SField};
+use crate::path::{Path, PathSet, PathStep};
+use crate::types::{
+    ter_code_to_name, ter_name_to_code, Hash128, Hash160, Hash192, LedgerEntryType, STNumber,
+    STType, TransactionType,
+};
+use crate::value::{STArray, STObject, STValue};
+
+/// Converts an `STObject` into its canonical `rippled` `serde_json::Value` object.
+pub fn stobject_to_json(obj: &STObject) -> Result<Value, CodecError> {
+    let mut map = Map::new();
+    for (field, val) in obj.iter() {
+        map.insert(field.name.to_string(), stvalue_to_json(field, val)?);
+    }
+    Ok(Value::Object(map))
+}
+
+/// Parses a `serde_json::Value` object into an `STObject`.
+pub fn stobject_from_json(val: &Value) -> Result<STObject, CodecError> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| CodecError::InvalidJson("expected JSON object".to_string()))?;
+    let mut obj = STObject::new();
+    for (name, field_val) in map {
+        let field =
+            SField::from_name(name).ok_or_else(|| CodecError::UnknownFieldName(name.clone()))?;
+        let parsed = stvalue_from_json(field, field_val)?;
+        obj.insert_unique(*field, parsed)?;
+    }
+    Ok(obj)
+}
+
+fn stvalue_to_json(field: &SField, val: &STValue) -> Result<Value, CodecError> {
+    match val {
+        STValue::UInt8(v) => {
+            if *field == sf::TRANSACTION_RESULT {
+                if let Some(tok) = ter_code_to_name(*v) {
+                    return Ok(Value::String(tok.to_string()));
+                }
+            }
+            Ok(Value::Number((*v).into()))
+        }
+        STValue::UInt16(v) => {
+            if *field == sf::LEDGER_ENTRY_TYPE {
+                if let Some(let_ty) = LedgerEntryType::from_u16(*v) {
+                    return Ok(Value::String(let_ty.name().to_string()));
+                }
+            } else if *field == sf::TRANSACTION_TYPE {
+                if let Some(tx_ty) = TransactionType::from_u16(*v) {
+                    return Ok(Value::String(tx_ty.name().to_string()));
+                }
+            }
+            Ok(Value::Number((*v).into()))
+        }
+        STValue::UInt32(v) => Ok(Value::Number((*v).into())),
+        STValue::UInt64(v) => {
+            if field.base10_json {
+                Ok(Value::String(v.to_string()))
+            } else {
+                Ok(Value::String(format!("{v:x}")))
+            }
+        }
+        STValue::Int32(v) => Ok(Value::Number((*v).into())),
+        STValue::Hash128(h) => Ok(Value::String(h.to_string())),
+        STValue::Hash160(h) => Ok(Value::String(h.to_string())),
+        STValue::Hash192(h) => Ok(Value::String(h.to_string())),
+        STValue::Hash256(h) => Ok(Value::String(h.to_string())),
+        STValue::Amount(amt) => Ok(amount_to_json(amt)),
+        STValue::Vl(bytes) => Ok(Value::String(hex::encode_upper(bytes))),
+        STValue::Account(opt) => match opt {
+            Some(acc) => Ok(Value::String(acc.to_base58())),
+            None => Ok(Value::String(String::new())),
+        },
+        STValue::Number(num) => {
+            if num.mantissa == 0 {
+                Ok(Value::String("0".to_string()))
+            } else if num.exponent == 0 {
+                Ok(Value::String(num.mantissa.to_string()))
+            } else {
+                Ok(Value::String(format!("{}e{}", num.mantissa, num.exponent)))
+            }
+        }
+        STValue::Object(inner) => stobject_to_json(inner),
+        STValue::Array(arr) => {
+            let mut items = Vec::with_capacity(arr.len());
+            for (elem_field, elem_obj) in arr.iter() {
+                let mut wrapper = Map::new();
+                wrapper.insert(elem_field.name.to_string(), stobject_to_json(elem_obj)?);
+                items.push(Value::Object(wrapper));
+            }
+            Ok(Value::Array(items))
+        }
+        STValue::PathSet(ps) => {
+            let mut paths_json = Vec::with_capacity(ps.0.len());
+            for path in &ps.0 {
+                let mut steps_json = Vec::with_capacity(path.len());
+                for step in path {
+                    let mut m = Map::new();
+                    m.insert("type".to_string(), Value::Number(step.node_type().into()));
+                    if let Some(acc) = step.account {
+                        m.insert("account".to_string(), Value::String(acc.to_base58()));
+                    }
+                    if let Some(curr) = step.currency {
+                        m.insert("currency".to_string(), Value::String(curr.to_string()));
+                    }
+                    if let Some(mpt) = step.mpt_id {
+                        m.insert(
+                            "mpt_issuance_id".to_string(),
+                            Value::String(hex::encode_upper(mpt)),
+                        );
+                    }
+                    if let Some(iss) = step.issuer {
+                        m.insert("issuer".to_string(), Value::String(iss.to_base58()));
+                    }
+                    steps_json.push(Value::Object(m));
+                }
+                paths_json.push(Value::Array(steps_json));
+            }
+            Ok(Value::Array(paths_json))
+        }
+        STValue::Vector256(hashes) => Ok(Value::Array(
+            hashes
+                .iter()
+                .map(|h| Value::String(h.to_string()))
+                .collect(),
+        )),
+        STValue::Issue(issue) => Ok(issue_to_json(issue)),
+        STValue::Currency(curr) => Ok(Value::String(curr.to_string())),
+    }
+}
+
+fn stvalue_from_json(field: &SField, val: &Value) -> Result<STValue, CodecError> {
+    match field.st_type {
+        STType::UInt8 => {
+            if *field == sf::TRANSACTION_RESULT {
+                if let Some(s) = val.as_str() {
+                    let code = ter_name_to_code(s).ok_or_else(|| {
+                        CodecError::InvalidJson(format!("unknown TransactionResult '{s}'"))
+                    })?;
+                    return Ok(STValue::UInt8(code));
+                }
+            }
+            let n = json_to_u64(val)?;
+            let v =
+                u8::try_from(n).map_err(|_| CodecError::InvalidJson("UInt8 overflow".into()))?;
+            Ok(STValue::UInt8(v))
+        }
+        STType::UInt16 => {
+            if *field == sf::LEDGER_ENTRY_TYPE {
+                if let Some(s) = val.as_str() {
+                    let ty = LedgerEntryType::from_name(s).ok_or_else(|| {
+                        CodecError::InvalidJson(format!("unknown LedgerEntryType '{s}'"))
+                    })?;
+                    return Ok(STValue::UInt16(ty.as_u16()));
+                }
+            } else if *field == sf::TRANSACTION_TYPE {
+                if let Some(s) = val.as_str() {
+                    let ty = TransactionType::from_name(s).ok_or_else(|| {
+                        CodecError::InvalidJson(format!("unknown TransactionType '{s}'"))
+                    })?;
+                    return Ok(STValue::UInt16(ty.as_u16()));
+                }
+            }
+            let n = json_to_u64(val)?;
+            let v =
+                u16::try_from(n).map_err(|_| CodecError::InvalidJson("UInt16 overflow".into()))?;
+            Ok(STValue::UInt16(v))
+        }
+        STType::UInt32 => {
+            let n = json_to_u64(val)?;
+            let v =
+                u32::try_from(n).map_err(|_| CodecError::InvalidJson("UInt32 overflow".into()))?;
+            Ok(STValue::UInt32(v))
+        }
+        STType::UInt64 => {
+            let v = match val {
+                Value::String(s) => {
+                    if field.base10_json {
+                        s.parse::<u64>().map_err(|e| {
+                            CodecError::InvalidJson(format!("invalid base-10 UInt64: {e}"))
+                        })?
+                    } else {
+                        let stripped = s
+                            .strip_prefix("0x")
+                            .or_else(|| s.strip_prefix("0X"))
+                            .unwrap_or(s);
+                        u64::from_str_radix(stripped, 16).map_err(|e| {
+                            CodecError::InvalidJson(format!("invalid hex UInt64: {e}"))
+                        })?
+                    }
+                }
+                Value::Number(n) => n
+                    .as_u64()
+                    .ok_or_else(|| CodecError::InvalidJson("invalid UInt64 number".into()))?,
+                _ => {
+                    return Err(CodecError::InvalidJson(
+                        "expected string or number for UInt64".into(),
+                    ))
+                }
+            };
+            Ok(STValue::UInt64(v))
+        }
+        STType::Int32 => {
+            let n = val
+                .as_i64()
+                .ok_or_else(|| CodecError::InvalidJson("expected integer for Int32".into()))?;
+            let v =
+                i32::try_from(n).map_err(|_| CodecError::InvalidJson("Int32 overflow".into()))?;
+            Ok(STValue::Int32(v))
+        }
+        STType::Hash128 => {
+            let s = json_str(val, field.name)?;
+            Ok(STValue::Hash128(Hash128::from_str(s)?))
+        }
+        STType::Hash160 => {
+            let s = json_str(val, field.name)?;
+            Ok(STValue::Hash160(Hash160::from_str(s)?))
+        }
+        STType::UInt192 => {
+            let s = json_str(val, field.name)?;
+            Ok(STValue::Hash192(Hash192::from_str(s)?))
+        }
+        STType::Hash256 => {
+            let s = json_str(val, field.name)?;
+            let h = Hash256::from_str(s)?;
+            Ok(STValue::Hash256(h))
+        }
+        STType::Amount => Ok(STValue::Amount(amount_from_json(val)?)),
+        STType::Vl => {
+            let s = json_str(val, field.name)?;
+            let bytes = hex::decode(s).map_err(|e| {
+                CodecError::InvalidJson(format!("invalid hex for {}: {e}", field.name))
+            })?;
+            Ok(STValue::Vl(bytes))
+        }
+        STType::Account => {
+            let s = json_str(val, field.name)?;
+            if s.is_empty() {
+                Ok(STValue::Account(None))
+            } else {
+                let acc = if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    let mut raw = [0u8; 20];
+                    hex::decode_to_slice(s, &mut raw)
+                        .map_err(|e| CodecError::InvalidJson(e.to_string()))?;
+                    AccountId::from_bytes(raw)
+                } else {
+                    AccountId::from_base58(s)?
+                };
+                Ok(STValue::Account(Some(acc)))
+            }
+        }
+        STType::Number => {
+            let s = json_str(val, field.name)?;
+            let (mant_u128, exp, neg) = parse_decimal_parts(s)?;
+            let mut m = mant_u128;
+            let mut e = exp;
+            while m > i64::MAX as u128 {
+                m /= 10;
+                e += 1;
+            }
+            let signed_m = if neg { -(m as i64) } else { m as i64 };
+            Ok(STValue::Number(STNumber::new(signed_m, e)))
+        }
+        STType::Object => Ok(STValue::Object(stobject_from_json(val)?)),
+        STType::Array => {
+            let items = val.as_array().ok_or_else(|| {
+                CodecError::InvalidJson(format!("{} must be JSON array", field.name))
+            })?;
+            let mut arr = STArray::new();
+            for item in items {
+                let obj_map = item.as_object().ok_or_else(|| {
+                    CodecError::InvalidJson(format!("{} element must be JSON object", field.name))
+                })?;
+                if obj_map.len() != 1 {
+                    return Err(CodecError::InvalidJson(format!(
+                        "{} element must have exactly 1 wrapper key",
+                        field.name
+                    )));
+                }
+                let (wrapper_name, inner_val) = obj_map.iter().next().unwrap();
+                let wrapper_field = SField::from_name(wrapper_name)
+                    .ok_or_else(|| CodecError::UnknownFieldName(wrapper_name.clone()))?;
+                let inner_obj = stobject_from_json(inner_val)?;
+                arr.push(*wrapper_field, inner_obj)?;
+            }
+            Ok(STValue::Array(arr))
+        }
+        STType::PathSet => {
+            let outer = val
+                .as_array()
+                .ok_or_else(|| CodecError::InvalidJson("Paths must be JSON array".into()))?;
+            let mut paths = Vec::with_capacity(outer.len());
+            for path_val in outer {
+                let steps_arr = path_val
+                    .as_array()
+                    .ok_or_else(|| CodecError::InvalidJson("path must be JSON array".into()))?;
+                let mut path: Path = Vec::with_capacity(steps_arr.len());
+                for step_val in steps_arr {
+                    let step_obj = step_val.as_object().ok_or_else(|| {
+                        CodecError::InvalidJson("path step must be JSON object".into())
+                    })?;
+                    let account = match step_obj.get("account") {
+                        Some(v) => Some(AccountId::from_base58(json_str(v, "account")?)?),
+                        None => None,
+                    };
+                    let currency = match step_obj.get("currency") {
+                        Some(v) => Some(Currency::from_str(json_str(v, "currency")?)?),
+                        None => None,
+                    };
+                    let issuer = match step_obj.get("issuer") {
+                        Some(v) => Some(AccountId::from_base58(json_str(v, "issuer")?)?),
+                        None => None,
+                    };
+                    let mpt_id = match step_obj.get("mpt_issuance_id") {
+                        Some(v) => {
+                            let h = Hash192::from_str(json_str(v, "mpt_issuance_id")?)?;
+                            Some(h.0)
+                        }
+                        None => None,
+                    };
+                    if currency.is_some() && mpt_id.is_some() {
+                        return Err(CodecError::InvalidPathSet(
+                            "step cannot contain both currency and mpt_issuance_id",
+                        ));
+                    }
+                    path.push(PathStep {
+                        account,
+                        currency,
+                        issuer,
+                        mpt_id,
+                    });
+                }
+                paths.push(path);
+            }
+            Ok(STValue::PathSet(PathSet(paths)))
+        }
+        STType::Vector256 => {
+            let items = val.as_array().ok_or_else(|| {
+                CodecError::InvalidJson(format!("{} must be JSON array", field.name))
+            })?;
+            let mut hashes = Vec::with_capacity(items.len());
+            for item in items {
+                hashes.push(Hash256::from_str(json_str(item, field.name)?)?);
+            }
+            Ok(STValue::Vector256(hashes))
+        }
+        STType::Issue => Ok(STValue::Issue(issue_from_json(val)?)),
+        STType::Currency => {
+            let s = json_str(val, field.name)?;
+            Ok(STValue::Currency(Currency::from_str(s)?))
+        }
+    }
+}
+
+/// Converts an `STAmount` to its canonical `rippled` JSON value (string drops for XRP, object for IOU/MPT).
+#[must_use]
+pub fn amount_to_json(amt: &STAmount) -> Value {
+    match amt {
+        STAmount::Xrp { .. } => Value::String(amt.value_text()),
+        STAmount::Iou {
+            currency, issuer, ..
+        } => {
+            let mut m = Map::new();
+            m.insert("value".to_string(), Value::String(amt.value_text()));
+            m.insert("currency".to_string(), Value::String(currency.to_string()));
+            m.insert("issuer".to_string(), Value::String(issuer.to_base58()));
+            Value::Object(m)
+        }
+        STAmount::Mpt { mpt_id, .. } => {
+            let mut m = Map::new();
+            m.insert("value".to_string(), Value::String(amt.value_text()));
+            m.insert(
+                "mpt_issuance_id".to_string(),
+                Value::String(hex::encode_upper(mpt_id)),
+            );
+            Value::Object(m)
+        }
+    }
+}
+
+/// Parses an `STAmount` from canonical `rippled` JSON.
+pub fn amount_from_json(val: &Value) -> Result<STAmount, CodecError> {
+    match val {
+        Value::String(s) => {
+            let drops = s
+                .parse::<i64>()
+                .map_err(|_| CodecError::InvalidAmount("invalid XRP drops string"))?;
+            STAmount::xrp_signed(drops)
+        }
+        Value::Number(n) => {
+            let drops = n
+                .as_i64()
+                .ok_or(CodecError::InvalidAmount("invalid XRP drops number"))?;
+            STAmount::xrp_signed(drops)
+        }
+        Value::Object(map) => {
+            let val_str = map
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CodecError::InvalidJson("amount object missing 'value'".into()))?;
+            if let Some(mpt_val) = map.get("mpt_issuance_id") {
+                let mpt_str = json_str(mpt_val, "mpt_issuance_id")?;
+                let mpt_id = Hash192::from_str(mpt_str)?.0;
+                let signed = val_str
+                    .parse::<i64>()
+                    .map_err(|_| CodecError::InvalidAmount("invalid MPT integer value"))?;
+                let negative = signed < 0;
+                let abs = signed.unsigned_abs();
+                return STAmount::mpt(abs, negative, mpt_id);
+            }
+            let curr_str = map
+                .get("currency")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CodecError::InvalidJson("IOU object missing 'currency'".into()))?;
+            let iss_str = map
+                .get("issuer")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CodecError::InvalidJson("IOU object missing 'issuer'".into()))?;
+            let currency = Currency::from_str(curr_str)?;
+            let issuer = AccountId::from_base58(iss_str)?;
+            STAmount::parse_iou_str(val_str, currency, issuer)
+        }
+        _ => Err(CodecError::InvalidJson(
+            "invalid STAmount JSON value".into(),
+        )),
+    }
+}
+
+fn issue_to_json(issue: &Issue) -> Value {
+    let mut m = Map::new();
+    match issue {
+        Issue::Xrp => {
+            m.insert("currency".to_string(), Value::String("XRP".to_string()));
+        }
+        Issue::Iou { currency, issuer } => {
+            m.insert("currency".to_string(), Value::String(currency.to_string()));
+            m.insert("issuer".to_string(), Value::String(issuer.to_base58()));
+        }
+        Issue::Mpt { mpt_id } => {
+            m.insert(
+                "mpt_issuance_id".to_string(),
+                Value::String(hex::encode_upper(mpt_id)),
+            );
+        }
+    }
+    Value::Object(m)
+}
+
+fn issue_from_json(val: &Value) -> Result<Issue, CodecError> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| CodecError::InvalidJson("Issue must be JSON object".into()))?;
+    if let Some(mpt_val) = map.get("mpt_issuance_id") {
+        let mpt_id = Hash192::from_str(json_str(mpt_val, "mpt_issuance_id")?)?.0;
+        return Ok(Issue::Mpt { mpt_id });
+    }
+    let curr_str = map
+        .get("currency")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CodecError::InvalidJson("Issue missing 'currency'".into()))?;
+    let currency = Currency::from_str(curr_str)?;
+    if currency.is_xrp() {
+        if map.contains_key("issuer") {
+            return Err(CodecError::InvalidIssue("XRP issue cannot have issuer"));
+        }
+        return Ok(Issue::Xrp);
+    }
+    let iss_str = map
+        .get("issuer")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CodecError::InvalidJson("IOU Issue missing 'issuer'".into()))?;
+    let issuer = AccountId::from_base58(iss_str)?;
+    Issue::iou(currency, issuer)
+}
+
+fn json_str<'a>(val: &'a Value, field: &str) -> Result<&'a str, CodecError> {
+    val.as_str()
+        .ok_or_else(|| CodecError::InvalidJson(format!("expected string for '{field}'")))
+}
+
+fn json_to_u64(val: &Value) -> Result<u64, CodecError> {
+    match val {
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| CodecError::InvalidJson("expected unsigned integer".into())),
+        Value::String(s) => s
+            .parse::<u64>()
+            .map_err(|e| CodecError::InvalidJson(format!("invalid integer string: {e}"))),
+        _ => Err(CodecError::InvalidJson("expected integer".into())),
+    }
+}
