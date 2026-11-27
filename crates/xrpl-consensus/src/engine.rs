@@ -165,6 +165,8 @@ pub struct ConsensusConfig {
     pub require_trusted_proposals: bool,
     /// Validation cookie included in `STValidation` (`sfCookie`).
     pub validation_cookie: u64,
+    /// Optional explicit UNL validation quorum override (`None` = standard `80%`/`60%` rule).
+    pub quorum_override: Option<usize>,
 }
 
 impl Default for ConsensusConfig {
@@ -176,6 +178,7 @@ impl Default for ConsensusConfig {
             proposing: false,
             require_trusted_proposals: false,
             validation_cookie: 1,
+            quorum_override: None,
         }
     }
 }
@@ -238,10 +241,15 @@ impl ConsensusEngine {
     ) -> Self {
         let mut validation_tracker =
             ValidationTracker::new(config.trusted_unl.clone(), config.parms.clone());
+        validation_tracker.set_quorum_override(config.quorum_override);
         validation_tracker.register_ledger_header(initial_lcl.clone());
 
         let prev_ledger_id = initial_lcl.hash256();
-        let prev_close_time_s = initial_lcl.close_time;
+        let prev_close_time_s = if initial_lcl.close_time == 0 {
+            now_s
+        } else {
+            initial_lcl.close_time
+        };
         let close_resolution = get_next_ledger_time_resolution(
             initial_lcl.close_time_resolution,
             initial_lcl.close_agree(),
@@ -398,8 +406,10 @@ impl ConsensusEngine {
 
         if self.raw_close_times.self_time != 0 {
             self.prev_close_time_s = self.raw_close_times.self_time;
-        } else {
+        } else if prev_ledger.close_time != 0 {
             self.prev_close_time_s = prev_ledger.close_time;
+        } else {
+            self.prev_close_time_s = now_s;
         }
 
         for id in now_untrusted {
@@ -1005,9 +1015,14 @@ impl ConsensusEngine {
     fn phase_open(&mut self, now_s: u32, now_mono_ms: u64, actions: &mut Vec<ConsensusAction>) {
         let any_txs = !self.open_txs.is_empty();
         let proposers_closed = self.curr_peer_positions.len();
+        let self_id = self
+            .config
+            .validator_keys
+            .as_ref()
+            .map(|(pk, _)| pk.node_id());
         let proposers_validated = self
             .validation_tracker
-            .proposers_validated(&self.prev_ledger_id);
+            .trusted_peer_full_count(&self.prev_ledger_id, self_id.as_ref());
 
         self.open_time.tick(now_mono_ms);
 
@@ -1016,6 +1031,7 @@ impl ConsensusEngine {
         let prev_parent_plus_1 = self.prev_ledger.parent_close_time.saturating_add(1);
         let previous_close_correct = (self.mode != ConsensusMode::WrongLedger)
             && prev_close_agree
+            && prev_ct != 0
             && (prev_ct != prev_parent_plus_1);
         let last_close_time = if previous_close_correct {
             prev_ct
@@ -1024,11 +1040,14 @@ impl ConsensusEngine {
         };
 
         let since_close_ms = (i64::from(now_s) - i64::from(last_close_time)).saturating_mul(1_000);
-        let idle_interval_ms = self
-            .config
-            .parms
-            .ledger_idle_interval_ms
-            .max(u64::from(self.prev_ledger.close_time_resolution).saturating_mul(2_000));
+        let idle_interval_ms = if self.config.parms.enforce_resolution_idle_floor {
+            self.config
+                .parms
+                .ledger_idle_interval_ms
+                .max(u64::from(self.prev_ledger.close_time_resolution).saturating_mul(2_000))
+        } else {
+            self.config.parms.ledger_idle_interval_ms
+        };
 
         if should_close_ledger(
             any_txs,
@@ -1634,6 +1653,7 @@ mod tests {
             proposing: true,
             require_trusted_proposals: false,
             validation_cookie: 77,
+            quorum_override: None,
         };
         let mut engine = ConsensusEngine::new(cfg, genesis, 110, 1_000);
         engine.submit_open_tx(make_valid_tx(1, 1)).unwrap();
@@ -1676,6 +1696,7 @@ mod tests {
             proposing: true,
             require_trusted_proposals: false,
             validation_cookie: 1,
+            quorum_override: None,
         };
         let mut engine = ConsensusEngine::new(cfg, genesis.clone(), 120, 1_000);
         engine.register_ledger_header(l2.clone());
@@ -1748,6 +1769,7 @@ mod tests {
             proposing: true,
             require_trusted_proposals: false,
             validation_cookie: 1,
+            quorum_override: None,
         };
         let mut engine = ConsensusEngine::new(cfg, genesis.clone(), now, 1_000);
         engine.submit_open_tx(make_valid_tx(1, 1)).unwrap();
@@ -1893,6 +1915,7 @@ mod tests {
             proposing: true,
             require_trusted_proposals: true,
             validation_cookie: 5,
+            quorum_override: None,
         };
         let mut engine = ConsensusEngine::new(cfg, genesis, now - 10, 1_000);
         engine.register_ledger_header(l_main.clone());
@@ -1951,5 +1974,69 @@ mod tests {
             .count();
         assert_eq!(relay_count, 1);
         assert_eq!(acq_tx_count, 1);
+    }
+
+    #[test]
+    fn enforce_resolution_idle_floor_controls_empty_ledger_close_delay() {
+        let genesis = make_genesis(); // close_time = 100, close_time_resolution = 10 => 20s floor
+        let (pk, sk) = make_key("idle-floor");
+
+        // Default (`enforce_resolution_idle_floor = true`): 3s idle does NOT close at +3s
+        let mut cfg_default = ConsensusConfig {
+            validator_keys: Some((pk, sk.clone())),
+            parms: ConsensusParms {
+                ledger_idle_interval_ms: 3_000,
+                ..ConsensusParms::default()
+            },
+            trusted_unl: vec![pk],
+            proposing: true,
+            require_trusted_proposals: false,
+            validation_cookie: 1,
+            quorum_override: None,
+        };
+        assert!(cfg_default.parms.enforce_resolution_idle_floor);
+        let mut eng_floor = ConsensusEngine::new(cfg_default.clone(), genesis.clone(), 100, 1_000);
+        let _ = eng_floor.timer_entry(103, 4_000);
+        assert_eq!(eng_floor.phase(), ConsensusPhase::Open);
+
+        // `enforce_resolution_idle_floor = false`: 3s idle DOES close at +3s
+        cfg_default.parms.enforce_resolution_idle_floor = false;
+        let mut eng_fast = ConsensusEngine::new(cfg_default, genesis, 100, 1_000);
+        let actions = eng_fast.timer_entry(103, 4_000);
+        assert_eq!(eng_fast.phase(), ConsensusPhase::Establish);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::BroadcastProposal(_))));
+    }
+
+    #[test]
+    fn genesis_zero_close_time_does_not_force_immediate_close() {
+        let mut genesis = make_genesis();
+        genesis.close_time = 0;
+        genesis.update_hash();
+        let (pk, sk) = make_key("gen-zero-ct");
+        let cfg = ConsensusConfig {
+            validator_keys: Some((pk, sk)),
+            parms: ConsensusParms {
+                ledger_idle_interval_ms: 3_000,
+                enforce_resolution_idle_floor: false,
+                ..ConsensusParms::default()
+            },
+            trusted_unl: vec![pk],
+            proposing: true,
+            require_trusted_proposals: false,
+            validation_cookie: 1,
+            quorum_override: None,
+        };
+        let mut engine = ConsensusEngine::new(cfg, genesis, 850_000_000, 0);
+        let actions = engine.timer_entry(850_000_000, 250);
+        assert!(actions.is_empty());
+        assert_eq!(engine.phase(), ConsensusPhase::Open);
+
+        let actions2 = engine.timer_entry(850_000_003, 3_000);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+        assert!(actions2
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::BroadcastProposal(_))));
     }
 }

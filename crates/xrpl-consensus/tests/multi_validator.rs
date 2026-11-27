@@ -128,6 +128,7 @@ fn build_cluster(
                 proposing: true,
                 require_trusted_proposals: true,
                 validation_cookie: (id as u64) + 100,
+                quorum_override: None,
             };
             SimNode {
                 id,
@@ -565,6 +566,7 @@ fn minority_wrong_ledger_recovery_bows_out_acquires_and_converges() {
                 proposing: true,
                 require_trusted_proposals: true,
                 validation_cookie: id as u64 + 1,
+                quorum_override: None,
             };
             let mut engine =
                 ConsensusEngine::new(cfg, genesis.clone(), clock_s - 10, mono_ms - 5_000);

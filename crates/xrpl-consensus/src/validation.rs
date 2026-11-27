@@ -327,6 +327,7 @@ pub struct ValidationTracker {
     parms: ConsensusParms,
     trusted_unl: BTreeMap<[u8; 20], NodePublicKey>,
     negative_unl: HashSet<[u8; 20]>,
+    quorum_override: Option<usize>,
     known_ledgers: HashMap<Hash256, LedgerHeader>,
     current: HashMap<[u8; 20], SignedValidation>,
     by_ledger: HashMap<Hash256, HashMap<[u8; 20], SignedValidation>>,
@@ -352,6 +353,7 @@ impl ValidationTracker {
             parms,
             trusted_unl: unl_map,
             negative_unl: HashSet::new(),
+            quorum_override: None,
             known_ledgers: HashMap::new(),
             current: HashMap::new(),
             by_ledger: HashMap::new(),
@@ -384,9 +386,13 @@ impl ValidationTracker {
         self.trusted_unl.contains_key(node_id)
     }
 
-    /// Returns the current UNL validation quorum (`>= 80%` effective, `>= 60%` absolute).
+    /// Returns the current UNL validation quorum (`>= 80%` effective, `>= 60%` absolute),
+    /// or the configured explicit `--quorum` override when set.
     #[must_use]
     pub fn quorum(&self) -> usize {
+        if let Some(q) = self.quorum_override {
+            return q;
+        }
         let total = self.trusted_unl.len();
         let disabled = self
             .negative_unl
@@ -394,6 +400,11 @@ impl ValidationTracker {
             .filter(|id| self.trusted_unl.contains_key(*id))
             .count();
         calculate_quorum(total, total.saturating_sub(disabled))
+    }
+
+    /// Sets an explicit validation quorum override (`None` restores standard UNL calculation).
+    pub fn set_quorum_override(&mut self, quorum: Option<usize>) {
+        self.quorum_override = quorum;
     }
 
     /// Updates Negative UNL membership.
@@ -718,6 +729,27 @@ impl ValidationTracker {
         map.iter()
             .filter(|(node_id, val)| {
                 val.is_full
+                    && self.trusted_unl.contains_key(*node_id)
+                    && !self.negative_unl.contains(*node_id)
+            })
+            .count()
+    }
+
+    /// Returns the number of trusted **full** peer validations for `ledger_hash`,
+    /// excluding `self_id` when provided.
+    #[must_use]
+    pub fn trusted_peer_full_count(
+        &self,
+        ledger_hash: &Hash256,
+        self_id: Option<&[u8; 20]>,
+    ) -> usize {
+        let Some(map) = self.by_ledger.get(ledger_hash) else {
+            return 0;
+        };
+        map.iter()
+            .filter(|(node_id, val)| {
+                self_id.is_none_or(|sid| *node_id != sid)
+                    && val.is_full
                     && self.trusted_unl.contains_key(*node_id)
                     && !self.negative_unl.contains(*node_id)
             })
@@ -1360,5 +1392,37 @@ mod tests {
         // Advance past validation_set_expires_s (600s): by_ledger also expires
         tracker.expire(t0 + 601, None, None);
         assert_eq!(tracker.proposers_validated(&l2.hash256()), 0);
+    }
+
+    #[test]
+    fn quorum_override_and_trusted_peer_full_count_exclude_self() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..4)
+            .map(|i| make_key(&format!("qov-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl, ConsensusParms::default());
+        assert_eq!(tracker.quorum(), 4);
+        tracker.set_quorum_override(Some(3));
+        assert_eq!(tracker.quorum(), 3);
+
+        let l2 = make_header(2, [0u8; 32], 110);
+        tracker.register_ledger_header(l2.clone());
+        let l2_hash = l2.hash256();
+        let t0 = 1_000u32;
+        for (i, (pk, sk)) in keys.iter().take(3).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(2, l2_hash, t0, true, (i + 1) as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(t0, v), ValStatus::Current);
+        }
+
+        assert!(tracker.is_quorum_met(&l2_hash));
+        let self_id = keys[0].0.node_id();
+        assert_eq!(tracker.trusted_full_count(&l2_hash), 3);
+        assert_eq!(tracker.trusted_peer_full_count(&l2_hash, Some(&self_id)), 2);
+        assert_eq!(tracker.trusted_peer_full_count(&l2_hash, None), 3);
     }
 }

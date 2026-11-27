@@ -331,21 +331,20 @@ pub fn sign_session_cookie(
     Ok(encode_base64(sig.as_bytes()))
 }
 
-/// Verifies a Base64 (or hex) `Session-Signature` against a Secp256k1 `NodePublicKey`
-/// and 32-byte `shared_cookie` using `verify_digest(..., false)`.
+/// Verifies a Base64 (or hex) `Session-Signature` against a Secp256k1 or Ed25519
+/// `NodePublicKey` and 32-byte `shared_cookie`.
 pub fn verify_session_cookie(
     public_key: &NodePublicKey,
     shared_cookie: &Hash256,
     signature_header: &str,
 ) -> Result<bool, OverlayError> {
-    if public_key.key_type() != KeyType::Secp256k1 {
-        return Err(OverlayError::Handshake(
-            "unsupported public key type (Secp256k1 required)".to_owned(),
-        ));
-    }
+    let verify_raw = |raw: &[u8]| match public_key.key_type() {
+        KeyType::Secp256k1 => public_key.verify_digest(shared_cookie.as_bytes(), raw, false),
+        KeyType::Ed25519 => public_key.verify(shared_cookie.as_bytes(), raw),
+    };
     let trimmed = signature_header.trim();
     if let Ok(raw) = decode_base64(trimmed) {
-        if public_key.verify_digest(shared_cookie.as_bytes(), &raw, false) {
+        if verify_raw(&raw) {
             return Ok(true);
         }
     }
@@ -354,7 +353,7 @@ pub fn verify_session_cookie(
         && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
     {
         if let Ok(raw) = hex::decode(trimmed) {
-            return Ok(public_key.verify_digest(shared_cookie.as_bytes(), &raw, false));
+            return Ok(verify_raw(&raw));
         }
     }
     Ok(false)
@@ -975,11 +974,6 @@ fn verify_peer_headers(
         .ok_or_else(|| OverlayError::Handshake("missing Public-Key header".to_owned()))?;
     let public_key = NodePublicKey::from_base58(pk_str.trim())
         .map_err(|e| OverlayError::Handshake(format!("invalid Public-Key `{pk_str}`: {e}")))?;
-    if public_key.key_type() != KeyType::Secp256k1 {
-        return Err(OverlayError::Handshake(
-            "unsupported peer Public-Key type (Secp256k1 required)".to_owned(),
-        ));
-    }
 
     let sig_str = get_header(headers, "session-signature")
         .ok_or_else(|| OverlayError::Handshake("missing Session-Signature header".to_owned()))?;
@@ -1552,5 +1546,73 @@ mod tests {
         let (ty2, payload2) = try_decode_frame(&mut outcome2.leftover).unwrap().unwrap();
         assert_eq!(ty2, MessageType::MtPing);
         assert_eq!(TMPing::decode_proto(&payload2).unwrap().seq, Some(777));
+    }
+
+    #[tokio::test]
+    async fn inbound_handshake_accepts_ed25519_peer_and_rejects_bad_ed25519_sig() {
+        use xrpl_crypto::Seed;
+
+        let (pk_client, sk_client) = Seed::from_passphrase("ed25519-peer-client")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (pk_server, sk_server) = Seed::from_passphrase("secp-server")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let shared_cookie = Hash256(sha512_half(b"XRPL-PLAIN-TCP"));
+        let mut server_cfg = HandshakeConfig::new(pk_server, sk_server);
+        server_cfg.shared_cookie = Some(shared_cookie);
+
+        let ed_sig = sk_client
+            .as_secret_key()
+            .sign_with_type(KeyType::Ed25519, shared_cookie.as_bytes())
+            .unwrap();
+        let sig_b64 = encode_base64(ed_sig.as_bytes());
+        let sig_hex = hex::encode_upper(ed_sig.as_bytes());
+
+        assert!(verify_session_cookie(&pk_client, &shared_cookie, &sig_b64).unwrap());
+        assert!(verify_session_cookie(&pk_client, &shared_cookie, &sig_hex).unwrap());
+        assert!(!verify_session_cookie(&pk_client, &Hash256([0x11; 32]), &sig_b64).unwrap());
+
+        let now = ripple_epoch_now();
+        let addr_a: SocketAddr = "127.0.0.1:51235".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+
+        let req = format!(
+            "GET / HTTP/1.1\r\n\
+             Upgrade: XRPL/2.2\r\n\
+             Connection: Upgrade\r\n\
+             Connect-As: Peer\r\n\
+             Public-Key: {pk_client}\r\n\
+             Session-Signature: {sig_b64}\r\n\
+             Network-Time: {now}\r\n\r\n"
+        );
+        let (mut cs, mut ss) = tokio::io::duplex(4096);
+        cs.write_all(req.as_bytes()).await.unwrap();
+        cs.flush().await.unwrap();
+        let outcome = perform_inbound_handshake(&mut ss, addr_a, addr_b, &server_cfg)
+            .await
+            .unwrap();
+        assert_eq!(outcome.peer.public_key, pk_client);
+
+        let mut bad_bytes = ed_sig.as_bytes().to_vec();
+        bad_bytes[0] ^= 0xFF;
+        let bad_sig_b64 = encode_base64(&bad_bytes);
+        let bad_req = format!(
+            "GET / HTTP/1.1\r\n\
+             Upgrade: XRPL/2.2\r\n\
+             Connection: Upgrade\r\n\
+             Connect-As: Peer\r\n\
+             Public-Key: {pk_client}\r\n\
+             Session-Signature: {bad_sig_b64}\r\n\
+             Network-Time: {now}\r\n\r\n"
+        );
+        let (mut cs2, mut ss2) = tokio::io::duplex(4096);
+        cs2.write_all(bad_req.as_bytes()).await.unwrap();
+        cs2.flush().await.unwrap();
+        assert!(matches!(
+            perform_inbound_handshake(&mut ss2, addr_a, addr_b, &server_cfg).await,
+            Err(OverlayError::Handshake(_))
+        ));
     }
 }

@@ -1,0 +1,628 @@
+//! Overlay `TMGetLedger` / `TMLedgerData` server, `TxSet` acquisition,
+//! active ledger catchup, ancestor backfill, and `WrongLedger` fork recovery.
+
+use std::collections::HashMap;
+
+use tracing::debug;
+use xrpl_consensus::TxSet;
+use xrpl_crypto::Hash256;
+use xrpl_overlay::handshake::ProtocolVersion;
+use xrpl_overlay::messages::{TMLedgerData, TMLedgerInfoType, TMLedgerType, TMReplyError};
+use xrpl_overlay::{OverlayHandle, PeerId, TMGetLedger};
+use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
+
+use crate::error::ValidatorError;
+use crate::ledger_store::LedgerManager;
+
+const SYNC_RETRY_INTERVAL_MS: u64 = 1_200;
+const SYNC_MAX_MISSING_BATCH: usize = 64;
+
+/// Completion event produced by [`SyncEngine::handle_ledger_data`].
+#[derive(Debug, Clone)]
+pub enum CompletedSync {
+    /// A full closed ledger (`LedgerHeader` + `State` + `TransactionWithMeta`) completed syncing.
+    Ledger(LedgerHeader),
+    /// A candidate transaction set (`TxSet`) completed syncing.
+    TxSet(TxSet),
+}
+
+#[derive(Debug)]
+enum LedgerSyncStage {
+    AwaitingBase,
+    FetchingNodes {
+        header: Box<LedgerHeader>,
+        state_map: SHAMap,
+        tx_map: SHAMap,
+    },
+}
+
+#[derive(Debug)]
+struct PendingLedgerSync {
+    ledger_seq: Option<u32>,
+    stage: LedgerSyncStage,
+    last_request_ms: u64,
+    attempts: u32,
+}
+
+#[derive(Debug)]
+struct PendingTxSetSync {
+    map: SHAMap,
+    last_request_ms: u64,
+    attempts: u32,
+}
+
+/// Coordinates inbound `TMGetLedger` serving and outbound `TxSet` / `LedgerSnapshot` syncing.
+#[derive(Debug)]
+pub struct SyncEngine {
+    next_cookie: u32,
+    pending_ledgers: HashMap<Hash256, PendingLedgerSync>,
+    pending_tx_sets: HashMap<Hash256, PendingTxSetSync>,
+    peer_versions: HashMap<PeerId, ProtocolVersion>,
+    peer_ledger_seqs: HashMap<PeerId, u32>,
+}
+
+impl Default for SyncEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyncEngine {
+    /// Creates an empty [`SyncEngine`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_cookie: 1,
+            pending_ledgers: HashMap::new(),
+            pending_tx_sets: HashMap::new(),
+            peer_versions: HashMap::new(),
+            peer_ledger_seqs: HashMap::new(),
+        }
+    }
+
+    /// Registers a newly connected peer's protocol version and announced ledger seq.
+    pub fn on_peer_connected(
+        &mut self,
+        peer_id: PeerId,
+        version: ProtocolVersion,
+        ledger_seq: Option<u32>,
+    ) {
+        self.peer_versions.insert(peer_id, version);
+        if let Some(seq) = ledger_seq {
+            self.peer_ledger_seqs.insert(peer_id, seq);
+        }
+    }
+
+    /// Updates a peer's announced ledger sequence (from `TMStatusChange`).
+    pub fn update_peer_seq(&mut self, peer_id: PeerId, ledger_seq: u32) {
+        self.peer_ledger_seqs.insert(peer_id, ledger_seq);
+    }
+
+    /// Removes peer tracking metadata on disconnect.
+    pub fn on_peer_disconnected(&mut self, peer_id: PeerId) {
+        self.peer_versions.remove(&peer_id);
+        self.peer_ledger_seqs.remove(&peer_id);
+    }
+
+    fn alloc_cookie(&mut self) -> u32 {
+        let c = self.next_cookie;
+        self.next_cookie = self.next_cookie.wrapping_add(1).max(1);
+        c
+    }
+
+    /// Serves an inbound [`TMGetLedger`] request from local [`LedgerManager`] state.
+    pub fn build_get_ledger_reply(
+        &self,
+        peer_id: PeerId,
+        req: &TMGetLedger,
+        ledger_mgr: &mut LedgerManager,
+    ) -> TMLedgerData {
+        let cookie = req.request_cookie.map(|c| c as u32);
+        let fallback_hash = req.ledger_hash.unwrap_or(Hash256::ZERO);
+        let fallback_seq = req.ledger_seq.unwrap_or(0);
+
+        if let Err(e) = req.validate() {
+            debug!(?peer_id, error = %e, "invalid TMGetLedger request");
+            return TMLedgerData {
+                ledger_hash: fallback_hash,
+                ledger_seq: fallback_seq,
+                info_type: req.itype,
+                nodes: Vec::new(),
+                request_cookie: cookie,
+                error: Some(TMReplyError::ReBadRequest),
+            };
+        }
+
+        let use_v2_3 = self
+            .peer_versions
+            .get(&peer_id)
+            .is_some_and(|v| *v >= ProtocolVersion::V2_3);
+
+        if req.itype == TMLedgerInfoType::LiTsCandidate {
+            let Some(tx_set_hash) = req.ledger_hash else {
+                return TMLedgerData {
+                    ledger_hash: Hash256::ZERO,
+                    ledger_seq: 0,
+                    info_type: TMLedgerInfoType::LiTsCandidate,
+                    nodes: Vec::new(),
+                    request_cookie: cookie,
+                    error: Some(TMReplyError::ReBadRequest),
+                };
+            };
+            let Some(tx_set) = ledger_mgr.get_tx_set_cached(&tx_set_hash) else {
+                return TMLedgerData {
+                    ledger_hash: tx_set_hash,
+                    ledger_seq: 0,
+                    info_type: TMLedgerInfoType::LiTsCandidate,
+                    nodes: Vec::new(),
+                    request_cookie: cookie,
+                    error: Some(TMReplyError::ReNoLedger),
+                };
+            };
+            let Ok(node_ids) = req.parsed_node_ids() else {
+                return TMLedgerData {
+                    ledger_hash: tx_set_hash,
+                    ledger_seq: 0,
+                    info_type: TMLedgerInfoType::LiTsCandidate,
+                    nodes: Vec::new(),
+                    request_cookie: cookie,
+                    error: Some(TMReplyError::ReBadRequest),
+                };
+            };
+            let depth = req.query_depth.unwrap_or(0);
+            return match TMLedgerData::from_shamap_nodes(
+                tx_set_hash,
+                0,
+                TMLedgerInfoType::LiTsCandidate,
+                tx_set.shamap(),
+                &node_ids,
+                depth,
+                use_v2_3,
+            ) {
+                Ok(data) => data.with_request_cookie(cookie),
+                Err(_) => TMLedgerData {
+                    ledger_hash: tx_set_hash,
+                    ledger_seq: 0,
+                    info_type: TMLedgerInfoType::LiTsCandidate,
+                    nodes: Vec::new(),
+                    request_cookie: cookie,
+                    error: Some(TMReplyError::ReNoNode),
+                },
+            };
+        }
+
+        let snap_opt = if let Some(hash) = req.ledger_hash {
+            ledger_mgr.get_snapshot(&hash).ok().flatten()
+        } else if let Some(seq) = req.ledger_seq {
+            ledger_mgr.get_snapshot_by_seq(seq).ok().flatten()
+        } else if req.ltype == Some(TMLedgerType::LtClosed) {
+            ledger_mgr.lcl_snapshot().ok()
+        } else {
+            None
+        };
+
+        let Some(snap) = snap_opt else {
+            return TMLedgerData {
+                ledger_hash: fallback_hash,
+                ledger_seq: fallback_seq,
+                info_type: req.itype,
+                nodes: Vec::new(),
+                request_cookie: cookie,
+                error: Some(TMReplyError::ReNoLedger),
+            };
+        };
+
+        let hash = snap.header.hash256();
+        let seq = snap.header.ledger_seq;
+
+        match req.itype {
+            TMLedgerInfoType::LiBase => match TMLedgerData::from_ledger_base(
+                &snap.header,
+                Some(&snap.state_map),
+                Some(&snap.tx_map),
+                cookie,
+            ) {
+                Ok(data) => data,
+                Err(_) => TMLedgerData {
+                    ledger_hash: hash,
+                    ledger_seq: seq,
+                    info_type: TMLedgerInfoType::LiBase,
+                    nodes: Vec::new(),
+                    request_cookie: cookie,
+                    error: Some(TMReplyError::ReNoLedger),
+                },
+            },
+            TMLedgerInfoType::LiAsNode | TMLedgerInfoType::LiTxNode => {
+                let Ok(node_ids) = req.parsed_node_ids() else {
+                    return TMLedgerData {
+                        ledger_hash: hash,
+                        ledger_seq: seq,
+                        info_type: req.itype,
+                        nodes: Vec::new(),
+                        request_cookie: cookie,
+                        error: Some(TMReplyError::ReBadRequest),
+                    };
+                };
+                let map = if req.itype == TMLedgerInfoType::LiAsNode {
+                    &snap.state_map
+                } else {
+                    &snap.tx_map
+                };
+                let depth = req.query_depth.unwrap_or(0);
+                match TMLedgerData::from_shamap_nodes(
+                    hash, seq, req.itype, map, &node_ids, depth, use_v2_3,
+                ) {
+                    Ok(data) => data.with_request_cookie(cookie),
+                    Err(_) => TMLedgerData {
+                        ledger_hash: hash,
+                        ledger_seq: seq,
+                        info_type: req.itype,
+                        nodes: Vec::new(),
+                        request_cookie: cookie,
+                        error: Some(TMReplyError::ReNoNode),
+                    },
+                }
+            }
+            TMLedgerInfoType::LiTsCandidate => unreachable!(),
+        }
+    }
+
+    /// Initiates acquisition of a candidate [`TxSet`] if not already pending.
+    pub async fn start_acquire_tx_set(
+        &mut self,
+        tx_set_hash: Hash256,
+        now_ms: u64,
+        overlay: &OverlayHandle,
+    ) {
+        if self.pending_tx_sets.contains_key(&tx_set_hash) || tx_set_hash.is_zero() {
+            return;
+        }
+        let map = SHAMap::new_syncing(SHAMapKind::TransactionNoMeta, tx_set_hash.0);
+        self.pending_tx_sets.insert(
+            tx_set_hash,
+            PendingTxSetSync {
+                map,
+                last_request_ms: now_ms,
+                attempts: 0,
+            },
+        );
+        self.send_tx_set_requests(tx_set_hash, now_ms, overlay)
+            .await;
+    }
+
+    /// Initiates acquisition of a closed ledger if not already local or pending.
+    pub async fn start_acquire_ledger(
+        &mut self,
+        ledger_hash: Hash256,
+        ledger_seq: Option<u32>,
+        now_ms: u64,
+        ledger_mgr: &LedgerManager,
+        overlay: &OverlayHandle,
+    ) {
+        if ledger_hash.is_zero()
+            || ledger_mgr.has_ledger(&ledger_hash)
+            || self.pending_ledgers.contains_key(&ledger_hash)
+        {
+            return;
+        }
+        self.pending_ledgers.insert(
+            ledger_hash,
+            PendingLedgerSync {
+                ledger_seq,
+                stage: LedgerSyncStage::AwaitingBase,
+                last_request_ms: now_ms,
+                attempts: 0,
+            },
+        );
+        self.send_ledger_requests(ledger_hash, now_ms, overlay)
+            .await;
+    }
+
+    /// Processes an incoming [`TMLedgerData`] response, returning any completed ledger or `TxSet`.
+    pub async fn handle_ledger_data(
+        &mut self,
+        ldata: &TMLedgerData,
+        now_ms: u64,
+        ledger_mgr: &mut LedgerManager,
+        overlay: &OverlayHandle,
+    ) -> Result<Option<CompletedSync>, ValidatorError> {
+        if ldata.error.is_some() {
+            return Ok(None);
+        }
+
+        if ldata.info_type == TMLedgerInfoType::LiTsCandidate {
+            return self
+                .handle_tx_set_data(ldata, now_ms, ledger_mgr, overlay)
+                .await;
+        }
+
+        let hash = ldata.ledger_hash;
+        let Some(entry) = self.pending_ledgers.get_mut(&hash) else {
+            return Ok(None);
+        };
+
+        match ldata.info_type {
+            TMLedgerInfoType::LiBase => {
+                let (header, state_root_wire, tx_root_wire) = match ldata.decode_base_header() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        debug!(%hash, error = %e, "ignoring malformed LiBase response");
+                        return Ok(None);
+                    }
+                };
+                let mut state_map = SHAMap::new_syncing(SHAMapKind::State, header.account_hash);
+                let mut tx_map =
+                    SHAMap::new_syncing(SHAMapKind::TransactionWithMeta, header.tx_hash);
+
+                if let Some(root_wire) = state_root_wire {
+                    let _ = state_map.add_root_node_wire(root_wire);
+                }
+                if let Some(root_wire) = tx_root_wire {
+                    let _ = tx_map.add_root_node_wire(root_wire);
+                }
+
+                entry.ledger_seq = Some(header.ledger_seq);
+                entry.stage = LedgerSyncStage::FetchingNodes {
+                    header: Box::new(header),
+                    state_map,
+                    tx_map,
+                };
+                entry.last_request_ms = now_ms;
+            }
+            TMLedgerInfoType::LiAsNode => {
+                if let LedgerSyncStage::FetchingNodes { state_map, .. } = &mut entry.stage {
+                    let _ = ldata.apply_to_shamap(state_map);
+                    entry.last_request_ms = now_ms;
+                }
+            }
+            TMLedgerInfoType::LiTxNode => {
+                if let LedgerSyncStage::FetchingNodes { tx_map, .. } = &mut entry.stage {
+                    let _ = ldata.apply_to_shamap(tx_map);
+                    entry.last_request_ms = now_ms;
+                }
+            }
+            TMLedgerInfoType::LiTsCandidate => unreachable!(),
+        }
+
+        let is_complete = matches!(
+            &self.pending_ledgers.get(&hash).map(|p| &p.stage),
+            Some(LedgerSyncStage::FetchingNodes {
+                state_map,
+                tx_map,
+                ..
+            }) if state_map.is_complete() && tx_map.is_complete()
+        );
+
+        if is_complete {
+            let Some(PendingLedgerSync {
+                stage:
+                    LedgerSyncStage::FetchingNodes {
+                        header,
+                        mut state_map,
+                        mut tx_map,
+                    },
+                ..
+            }) = self.pending_ledgers.remove(&hash)
+            else {
+                return Ok(None);
+            };
+            let mut header = *header;
+
+            state_map.set_immutable();
+            tx_map.set_immutable();
+            if state_map.root_hash() != header.account_hash || tx_map.root_hash() != header.tx_hash
+            {
+                debug!(%hash, "acquired ledger SHAMap root hash mismatch");
+                return Ok(None);
+            }
+            header.accepted = true;
+            let parent_hash = Hash256(header.parent_hash);
+            let parent_seq = header.ledger_seq.saturating_sub(1);
+
+            ledger_mgr.store_acquired_ledger(header.clone(), state_map, tx_map)?;
+
+            // Backfill missing ancestors down to local chain so `ledger(seq)` & `complete_ledgers` are contiguous.
+            if parent_seq >= 1 && !parent_hash.is_zero() && !ledger_mgr.has_ledger(&parent_hash) {
+                self.start_acquire_ledger(
+                    parent_hash,
+                    Some(parent_seq),
+                    now_ms,
+                    ledger_mgr,
+                    overlay,
+                )
+                .await;
+            }
+
+            return Ok(Some(CompletedSync::Ledger(header)));
+        }
+
+        self.send_ledger_requests(hash, now_ms, overlay).await;
+        Ok(None)
+    }
+
+    async fn handle_tx_set_data(
+        &mut self,
+        ldata: &TMLedgerData,
+        now_ms: u64,
+        ledger_mgr: &mut LedgerManager,
+        overlay: &OverlayHandle,
+    ) -> Result<Option<CompletedSync>, ValidatorError> {
+        let hash = ldata.ledger_hash;
+        let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
+            return Ok(None);
+        };
+        let _ = ldata.apply_to_shamap(&mut entry.map);
+        entry.last_request_ms = now_ms;
+
+        if entry.map.is_complete() {
+            let mut completed = self.pending_tx_sets.remove(&hash).expect("checked");
+            completed.map.set_immutable();
+            if completed.map.root_hash256() != hash {
+                debug!(%hash, "acquired TxSet root hash mismatch");
+                return Ok(None);
+            }
+            let tx_set = TxSet::from_shamap(completed.map)?;
+            ledger_mgr.insert_tx_set(tx_set.clone());
+            return Ok(Some(CompletedSync::TxSet(tx_set)));
+        }
+
+        self.send_tx_set_requests(hash, now_ms, overlay).await;
+        Ok(None)
+    }
+
+    /// Re-sends requests for any stalled in-flight ledger or `TxSet` acquisitions.
+    pub async fn poll_retries(&mut self, now_ms: u64, overlay: &OverlayHandle) {
+        let stalled_ledgers: Vec<Hash256> = self
+            .pending_ledgers
+            .iter()
+            .filter_map(|(&h, p)| {
+                if now_ms.saturating_sub(p.last_request_ms) >= SYNC_RETRY_INTERVAL_MS {
+                    Some(h)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for hash in stalled_ledgers {
+            self.send_ledger_requests(hash, now_ms, overlay).await;
+        }
+
+        let stalled_sets: Vec<Hash256> = self
+            .pending_tx_sets
+            .iter()
+            .filter_map(|(&h, p)| {
+                if now_ms.saturating_sub(p.last_request_ms) >= SYNC_RETRY_INTERVAL_MS {
+                    Some(h)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for hash in stalled_sets {
+            self.send_tx_set_requests(hash, now_ms, overlay).await;
+        }
+    }
+
+    async fn send_tx_set_requests(&mut self, hash: Hash256, now_ms: u64, overlay: &OverlayHandle) {
+        let peers = overlay.peers().await;
+        if peers.is_empty() {
+            return;
+        }
+        let cookie = self.alloc_cookie();
+        let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
+            return;
+        };
+        let missing = entry.map.missing_nodes(SYNC_MAX_MISSING_BATCH);
+        if missing.is_empty() {
+            return;
+        }
+        let node_ids: Vec<[u8; 33]> = missing.into_iter().map(|(id, _)| id.to_bytes()).collect();
+        entry.last_request_ms = now_ms;
+        let idx = (entry.attempts as usize) % peers.len();
+        entry.attempts = entry.attempts.saturating_add(1);
+
+        let req = TMGetLedger {
+            itype: TMLedgerInfoType::LiTsCandidate,
+            ltype: None,
+            ledger_hash: Some(hash),
+            ledger_seq: None,
+            node_ids,
+            request_cookie: Some(u64::from(cookie)),
+            query_type: None,
+            query_depth: Some(3),
+        };
+        let _ = overlay.request_ledger(peers[idx].id, req).await;
+    }
+
+    async fn send_ledger_requests(&mut self, hash: Hash256, now_ms: u64, overlay: &OverlayHandle) {
+        let peers = overlay.peers().await;
+        if peers.is_empty() {
+            return;
+        }
+        let cookie_a = self.alloc_cookie();
+        let cookie_b = self.alloc_cookie();
+
+        let Some(entry) = self.pending_ledgers.get_mut(&hash) else {
+            return;
+        };
+        entry.last_request_ms = now_ms;
+        let attempt = entry.attempts as usize;
+        entry.attempts = entry.attempts.saturating_add(1);
+
+        let mut reqs = Vec::new();
+        match &entry.stage {
+            LedgerSyncStage::AwaitingBase => {
+                reqs.push(TMGetLedger {
+                    itype: TMLedgerInfoType::LiBase,
+                    ltype: Some(TMLedgerType::LtClosed),
+                    ledger_hash: Some(hash),
+                    ledger_seq: entry.ledger_seq,
+                    node_ids: Vec::new(),
+                    request_cookie: Some(u64::from(cookie_a)),
+                    query_type: None,
+                    query_depth: None,
+                });
+            }
+            LedgerSyncStage::FetchingNodes {
+                header,
+                state_map,
+                tx_map,
+            } => {
+                let state_missing = state_map.missing_nodes(SYNC_MAX_MISSING_BATCH);
+                if !state_missing.is_empty() {
+                    reqs.push(TMGetLedger {
+                        itype: TMLedgerInfoType::LiAsNode,
+                        ltype: Some(TMLedgerType::LtClosed),
+                        ledger_hash: Some(hash),
+                        ledger_seq: Some(header.ledger_seq),
+                        node_ids: state_missing
+                            .into_iter()
+                            .map(|(id, _)| id.to_bytes())
+                            .collect(),
+                        request_cookie: Some(u64::from(cookie_a)),
+                        query_type: None,
+                        query_depth: Some(3),
+                    });
+                }
+                let tx_missing = tx_map.missing_nodes(SYNC_MAX_MISSING_BATCH);
+                if !tx_missing.is_empty() {
+                    reqs.push(TMGetLedger {
+                        itype: TMLedgerInfoType::LiTxNode,
+                        ltype: Some(TMLedgerType::LtClosed),
+                        ledger_hash: Some(hash),
+                        ledger_seq: Some(header.ledger_seq),
+                        node_ids: tx_missing
+                            .into_iter()
+                            .map(|(id, _)| id.to_bytes())
+                            .collect(),
+                        request_cookie: Some(u64::from(cookie_b)),
+                        query_type: None,
+                        query_depth: Some(3),
+                    });
+                }
+            }
+        }
+
+        if reqs.is_empty() {
+            return;
+        }
+
+        // On first LiBase request or retry, target peers most likely to have the ledger
+        // (and on LiBase attempt 0, send to all peers if <= 4 so WrongLedger/mock tests
+        // always observe the request deterministically).
+        if matches!(entry.stage, LedgerSyncStage::AwaitingBase) && attempt == 0 && peers.len() <= 4
+        {
+            for p in &peers {
+                for r in &reqs {
+                    let _ = overlay.request_ledger(p.id, r.clone()).await;
+                }
+            }
+            return;
+        }
+
+        let target_peer = peers[attempt % peers.len()].id;
+        for r in &reqs {
+            let _ = overlay.request_ledger(target_peer, r.clone()).await;
+        }
+    }
+}

@@ -80,6 +80,9 @@ pub struct ConsensusParms {
 
     /// Maximum idle ledger open interval (`15_000ms`).
     pub ledger_idle_interval_ms: u64,
+    /// Whether `phase_open` enforces `idle_interval_ms >= 2 * close_time_resolution`
+    /// (`20s` at genesis `10s` resolution). Defaults to `true` for strict `rippled` parity.
+    pub enforce_resolution_idle_floor: bool,
     /// Minimum duration of `Establish` phase before consensus (`1_950ms`).
     pub ledger_min_consensus_ms: u64,
     /// Maximum duration to pause for laggards or wait solo (`15_000ms`).
@@ -132,6 +135,7 @@ impl Default for ConsensusParms {
             propose_interval_s: PROPOSE_INTERVAL_S,
             min_consensus_pct: MIN_CONSENSUS_PCT,
             ledger_idle_interval_ms: 15_000,
+            enforce_resolution_idle_floor: true,
             ledger_min_consensus_ms: 1_950,
             ledger_max_consensus_ms: 15_000,
             ledger_min_close_ms: 2_000,

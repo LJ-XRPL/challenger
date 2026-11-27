@@ -1,0 +1,881 @@
+//! Deterministic Genesis Ledger 1, `FileNodeStore` persistence, `LedgerManager`,
+//! and `LedgerExecutor` / `ConsensusAdaptor` backed by `xrpl-tx-engine`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_NATIVE_N};
+use xrpl_consensus::{CloseLedgerRequest, ConsensusAdaptor, ConsensusError, LedgerExecutor, TxSet};
+use xrpl_crypto::{AccountId, Hash256, KeyType, Seed};
+use xrpl_nodestore::{
+    load_ledger, save_ledger, save_ledger_with_base, FileNodeStore, LedgerSnapshot,
+    MemoryNodeStore, NodeStore,
+};
+use xrpl_shamap::{LedgerHeader, SHAMap, LCF_NO_CONSENSUS_TIME};
+use xrpl_tx_engine::flags::{TF_GOT_MAJORITY, TF_LOST_MAJORITY};
+use xrpl_tx_engine::{
+    build_amendments_sle, create_account_root, feature_ids, read_enabled_amendments,
+    read_majorities, AmendmentTable, ApplyFlags, FeeSettings, Keylet, OpenView, ReadView, Rules,
+    TransactionEngine,
+};
+
+use crate::config::ValidatorConfig;
+use crate::error::ValidatorError;
+
+const MAX_IN_MEMORY_SNAPSHOTS: usize = 128;
+
+/// Returns the deterministic XRPL genesis account ID (`rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh`).
+#[must_use]
+pub fn genesis_account_id() -> AccountId {
+    let seed = Seed::from_passphrase("masterpassphrase");
+    let (pk, _) = seed
+        .derive_account_keypair(KeyType::Secp256k1)
+        .expect("masterpassphrase derives valid secp256k1 keypair");
+    pk.account_id()
+}
+
+/// Manages closed/validated ledger snapshots, `NodeStore` persistence, `AmendmentTable`,
+/// and `FeeSettings`, implementing `LedgerExecutor` and `ConsensusAdaptor`.
+pub struct LedgerManager {
+    store: Arc<dyn NodeStore>,
+    snapshots_by_hash: HashMap<Hash256, LedgerSnapshot>,
+    snapshot_order: VecDeque<Hash256>,
+    seq_to_hash: BTreeMap<u32, Hash256>,
+    validated_seqs: BTreeSet<u32>,
+    lcl_hash: Hash256,
+    lcl_seq: u32,
+    validated_hash: Hash256,
+    validated_seq: u32,
+    amendment_table: AmendmentTable,
+    fees: FeeSettings,
+    network_id: Option<u32>,
+    tx_sets_cache: HashMap<Hash256, TxSet>,
+    pending_flag_votes: Vec<Vec<Hash256>>,
+}
+
+impl std::fmt::Debug for LedgerManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LedgerManager")
+            .field("lcl_seq", &self.lcl_seq)
+            .field("lcl_hash", &self.lcl_hash)
+            .field("validated_seq", &self.validated_seq)
+            .field("validated_hash", &self.validated_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LedgerManager {
+    /// Initializes a fresh Genesis Ledger 1 (`--start`) or loads persisted state (`!--start`)
+    /// from `FileNodeStore`.
+    pub fn open_or_init(cfg: &ValidatorConfig) -> Result<Self, ValidatorError> {
+        let mut amendment_table = build_amendment_table(cfg);
+        let db_dir = &cfg.resolved_node_db_path;
+
+        if cfg.start_fresh {
+            reset_node_db_dir(db_dir)?;
+            let store: Arc<dyn NodeStore> = Arc::new(FileNodeStore::open(db_dir)?);
+            Self::init_genesis_with_store(store, amendment_table, cfg.fees, cfg.network_id)
+        } else {
+            let log_path = db_dir.join("nodes.log");
+            let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            if log_len == 0 {
+                return Err(ValidatorError::Database(format!(
+                    "no existing ledger database at `{}`; pass --start to initialize genesis",
+                    db_dir.display()
+                )));
+            }
+            let store: Arc<dyn NodeStore> = Arc::new(FileNodeStore::open(db_dir)?);
+            Self::load_existing_from_store(store, &mut amendment_table, cfg.fees, cfg.network_id)
+        }
+    }
+
+    /// Creates an in-memory `LedgerManager` anchored at Genesis Ledger 1 (useful in unit tests).
+    pub fn new_in_memory_genesis(
+        amendments: &[(Hash256, String)],
+        fees: FeeSettings,
+        network_id: Option<u32>,
+    ) -> Result<Self, ValidatorError> {
+        let mut table = AmendmentTable::new();
+        table.apply_config_amendments(amendments);
+        let store: Arc<dyn NodeStore> = Arc::new(MemoryNodeStore::new());
+        Self::init_genesis_with_store(store, table, fees, network_id)
+    }
+
+    fn init_genesis_with_store(
+        store: Arc<dyn NodeStore>,
+        amendment_table: AmendmentTable,
+        fees: FeeSettings,
+        network_id: Option<u32>,
+    ) -> Result<Self, ValidatorError> {
+        let rules = amendment_table.rules();
+        let mut view = OpenView::genesis(rules.clone(), fees, false);
+
+        let genesis_id = genesis_account_id();
+        let acct_sle = create_account_root(genesis_id, K_MAX_NATIVE_N, 1)?;
+        view.raw_insert(Keylet::account(&genesis_id).key, &acct_sle)?;
+
+        let fees_sle = fees.to_sle(rules.enabled(&feature_ids::XRP_FEES))?;
+        view.raw_insert(Keylet::fees().key, &fees_sle)?;
+
+        let enabled_ids: Vec<Hash256> = amendment_table
+            .all_states()
+            .into_iter()
+            .filter(|e| e.enabled)
+            .map(|e| e.id)
+            .collect();
+        let amend_sle = build_amendments_sle(&enabled_ids, &[])?;
+        view.raw_insert(Keylet::amendments().key, &amend_sle)?;
+
+        let mut header = view.close(0, 10, 0);
+        header.accepted = true;
+        header.validated = true;
+
+        let mut state_map = view.state_map().clone();
+        let mut tx_map = view.tx_map().clone();
+        state_map.set_immutable();
+        tx_map.set_immutable();
+
+        save_ledger(store.as_ref(), &header, &state_map, &tx_map)?;
+        store.sync()?;
+
+        let lcl_hash = header.hash256();
+        let snap = LedgerSnapshot {
+            header,
+            state_map,
+            tx_map,
+        };
+
+        let mut mgr = Self {
+            store,
+            snapshots_by_hash: HashMap::new(),
+            snapshot_order: VecDeque::new(),
+            seq_to_hash: BTreeMap::new(),
+            validated_seqs: BTreeSet::new(),
+            lcl_hash,
+            lcl_seq: 1,
+            validated_hash: lcl_hash,
+            validated_seq: 1,
+            amendment_table,
+            fees,
+            network_id,
+            tx_sets_cache: HashMap::new(),
+            pending_flag_votes: Vec::new(),
+        };
+        mgr.seq_to_hash.insert(1, lcl_hash);
+        mgr.validated_seqs.insert(1);
+        mgr.cache_snapshot(lcl_hash, snap);
+        Ok(mgr)
+    }
+
+    fn load_existing_from_store(
+        store: Arc<dyn NodeStore>,
+        amendment_table: &mut AmendmentTable,
+        default_fees: FeeSettings,
+        network_id: Option<u32>,
+    ) -> Result<Self, ValidatorError> {
+        let mut seq_to_hash = BTreeMap::new();
+        let mut seq = 1u32;
+        let mut consecutive_misses = 0u32;
+        while consecutive_misses < 16 {
+            if let Some(raw_hash) = store.fetch_ledger_hash_by_seq(seq)? {
+                seq_to_hash.insert(seq, Hash256(raw_hash));
+                consecutive_misses = 0;
+            } else {
+                consecutive_misses += 1;
+                if seq == 1 {
+                    break;
+                }
+            }
+            seq = seq.saturating_add(1);
+        }
+
+        let Some((&max_seq, &max_hash)) = seq_to_hash.iter().next_back() else {
+            return Err(ValidatorError::Database(
+                "persisted database contains no ledgers; pass --start to initialize genesis"
+                    .to_owned(),
+            ));
+        };
+
+        let mut snap = load_ledger(store.as_ref(), &max_hash.0)?.ok_or_else(|| {
+            ValidatorError::Database(format!(
+                "highest indexed ledger seq {max_seq} ({max_hash}) is missing from NodeStore"
+            ))
+        })?;
+        // M4f carryover note #1: LedgerHeader::decode_raw clears in-memory accepted/validated flags.
+        snap.header.accepted = true;
+        snap.header.validated = true;
+
+        let tmp_view = OpenView::from_maps(
+            snap.header.clone(),
+            snap.state_map.clone(),
+            snap.tx_map.clone(),
+            amendment_table.rules(),
+            default_fees,
+            false,
+        );
+        amendment_table.sync_from_ledger(&tmp_view)?;
+        let fees = match tmp_view.read(&Keylet::fees())? {
+            Some(sle) => FeeSettings::from_sle(&sle)?,
+            None => default_fees,
+        };
+
+        let validated_seqs: BTreeSet<u32> = seq_to_hash.keys().copied().collect();
+
+        let mut mgr = Self {
+            store,
+            snapshots_by_hash: HashMap::new(),
+            snapshot_order: VecDeque::new(),
+            seq_to_hash,
+            validated_seqs,
+            lcl_hash: max_hash,
+            lcl_seq: max_seq,
+            validated_hash: max_hash,
+            validated_seq: max_seq,
+            amendment_table: amendment_table.clone(),
+            fees,
+            network_id,
+            tx_sets_cache: HashMap::new(),
+            pending_flag_votes: Vec::new(),
+        };
+        mgr.cache_snapshot(max_hash, snap);
+        Ok(mgr)
+    }
+
+    fn cache_snapshot(&mut self, hash: Hash256, snap: LedgerSnapshot) {
+        if !self.snapshots_by_hash.contains_key(&hash) {
+            if self.snapshot_order.len() >= MAX_IN_MEMORY_SNAPSHOTS {
+                if let Some(evict) = self.snapshot_order.pop_front() {
+                    if evict != self.lcl_hash && evict != self.validated_hash {
+                        self.snapshots_by_hash.remove(&evict);
+                    }
+                }
+            }
+            self.snapshot_order.push_back(hash);
+        }
+        self.snapshots_by_hash.insert(hash, snap);
+    }
+
+    /// Returns a reference to the active [`AmendmentTable`].
+    #[must_use]
+    pub const fn amendment_table(&self) -> &AmendmentTable {
+        &self.amendment_table
+    }
+
+    /// Returns a mutable reference to the active [`AmendmentTable`].
+    pub fn amendment_table_mut(&mut self) -> &mut AmendmentTable {
+        &mut self.amendment_table
+    }
+
+    /// Returns the current [`Rules`] derived from enabled amendments.
+    #[must_use]
+    pub fn rules(&self) -> Rules {
+        self.amendment_table.rules()
+    }
+
+    /// Returns the active [`FeeSettings`].
+    #[must_use]
+    pub const fn fees(&self) -> FeeSettings {
+        self.fees
+    }
+
+    /// Returns the configured optional network ID.
+    #[must_use]
+    pub const fn network_id(&self) -> Option<u32> {
+        self.network_id
+    }
+
+    /// Returns `(lcl_seq, lcl_hash)`.
+    #[must_use]
+    pub const fn lcl(&self) -> (u32, Hash256) {
+        (self.lcl_seq, self.lcl_hash)
+    }
+
+    /// Returns `(validated_seq, validated_hash)`.
+    #[must_use]
+    pub const fn validated(&self) -> (u32, Hash256) {
+        (self.validated_seq, self.validated_hash)
+    }
+
+    /// Returns `true` if `seq` has been marked validated.
+    #[must_use]
+    pub fn is_seq_validated(&self, seq: u32) -> bool {
+        self.validated_seqs.contains(&seq)
+    }
+
+    /// Returns `true` if `hash` is persisted or cached locally.
+    #[must_use]
+    pub fn has_ledger(&self, hash: &Hash256) -> bool {
+        if self.snapshots_by_hash.contains_key(hash) {
+            return true;
+        }
+        self.store.contains(&hash.0).unwrap_or(false)
+    }
+
+    /// Returns the `LedgerSnapshot` for `hash` (loading from `NodeStore` on cache miss and
+    /// restoring in-memory `accepted`/`validated` flags).
+    pub fn get_snapshot(
+        &mut self,
+        hash: &Hash256,
+    ) -> Result<Option<LedgerSnapshot>, ValidatorError> {
+        if let Some(snap) = self.snapshots_by_hash.get(hash) {
+            return Ok(Some(snap.clone()));
+        }
+        let Some(mut snap) = load_ledger(self.store.as_ref(), &hash.0)? else {
+            return Ok(None);
+        };
+        snap.header.accepted = true;
+        snap.header.validated = self.validated_seqs.contains(&snap.header.ledger_seq)
+            && self.seq_to_hash.get(&snap.header.ledger_seq) == Some(hash);
+        self.cache_snapshot(*hash, snap.clone());
+        Ok(Some(snap))
+    }
+
+    /// Returns the `LedgerSnapshot` for `seq`.
+    pub fn get_snapshot_by_seq(
+        &mut self,
+        seq: u32,
+    ) -> Result<Option<LedgerSnapshot>, ValidatorError> {
+        let hash = if let Some(h) = self.seq_to_hash.get(&seq).copied() {
+            h
+        } else if let Some(raw) = self.store.fetch_ledger_hash_by_seq(seq)? {
+            let h = Hash256(raw);
+            self.seq_to_hash.insert(seq, h);
+            h
+        } else {
+            return Ok(None);
+        };
+        self.get_snapshot(&hash)
+    }
+
+    /// Returns the current LCL `LedgerSnapshot`.
+    pub fn lcl_snapshot(&mut self) -> Result<LedgerSnapshot, ValidatorError> {
+        let h = self.lcl_hash;
+        self.get_snapshot(&h)?
+            .ok_or_else(|| ValidatorError::Database("current LCL missing from store".to_owned()))
+    }
+
+    /// Returns the current validated `LedgerSnapshot`.
+    pub fn validated_snapshot(&mut self) -> Result<LedgerSnapshot, ValidatorError> {
+        let h = self.validated_hash;
+        self.get_snapshot(&h)?.ok_or_else(|| {
+            ValidatorError::Database("current validated ledger missing from store".to_owned())
+        })
+    }
+
+    /// Creates a new `OpenView` anchored on the current LCL.
+    pub fn new_open_view(&mut self) -> Result<OpenView, ValidatorError> {
+        let lcl = self.lcl_snapshot()?;
+        Ok(OpenView::new_open(
+            &lcl.header,
+            &lcl.state_map,
+            self.rules(),
+            self.fees,
+        ))
+    }
+
+    /// Stores trusted amendment votes for the next flag-ledger close (`seq % 256 == 0`).
+    pub fn set_pending_flag_votes(&mut self, votes: Vec<Vec<Hash256>>) {
+        self.pending_flag_votes = votes;
+    }
+
+    /// Marks `ledger_hash` (and its verified ancestor chain) as validated.
+    pub fn mark_validated(&mut self, ledger_hash: Hash256, ledger_seq: u32) {
+        if ledger_seq >= self.validated_seq {
+            self.validated_seq = ledger_seq;
+            self.validated_hash = ledger_hash;
+        }
+        let mut cur_hash = ledger_hash;
+        for _ in 0..4096 {
+            let Ok(Some(mut snap)) = self.get_snapshot(&cur_hash) else {
+                break;
+            };
+            let seq = snap.header.ledger_seq;
+            snap.header.accepted = true;
+            snap.header.validated = true;
+            self.seq_to_hash.insert(seq, cur_hash);
+            self.validated_seqs.insert(seq);
+            self.cache_snapshot(cur_hash, snap.clone());
+
+            if cur_hash == self.lcl_hash || seq > self.lcl_seq {
+                self.lcl_hash = cur_hash;
+                self.lcl_seq = seq;
+            }
+            if seq <= 1 || snap.header.parent_hash == [0u8; 32] {
+                break;
+            }
+            cur_hash = Hash256(snap.header.parent_hash);
+        }
+
+        if let Ok(Some(snap)) = self.get_snapshot(&ledger_hash) {
+            let view = OpenView::from_maps(
+                snap.header,
+                snap.state_map,
+                snap.tx_map,
+                self.rules(),
+                self.fees,
+                false,
+            );
+            let _ = self.amendment_table.sync_from_ledger(&view);
+            if let Ok(Some(sle)) = view.read(&Keylet::fees()) {
+                if let Ok(parsed_fees) = FeeSettings::from_sle(&sle) {
+                    self.fees = parsed_fees;
+                }
+            }
+        }
+    }
+
+    /// Persists an externally acquired closed ledger snapshot (`TMGetLedger`/`TMLedgerData`).
+    pub fn store_acquired_ledger(
+        &mut self,
+        mut header: LedgerHeader,
+        mut state_map: SHAMap,
+        mut tx_map: SHAMap,
+    ) -> Result<(), ValidatorError> {
+        state_map.set_immutable();
+        tx_map.set_immutable();
+        header.accepted = true;
+        let hash = header.hash256();
+        let seq = header.ledger_seq;
+
+        save_ledger(self.store.as_ref(), &header, &state_map, &tx_map)?;
+
+        let snap = LedgerSnapshot {
+            header,
+            state_map,
+            tx_map,
+        };
+        self.seq_to_hash.insert(seq, hash);
+        self.cache_snapshot(hash, snap);
+        if seq > self.lcl_seq {
+            self.lcl_seq = seq;
+            self.lcl_hash = hash;
+        }
+
+        // If a child ledger (seq + 1) is already validated and links to `hash`, mark this
+        // backfilled ancestor chain validated as well.
+        if let Ok(Some(child)) = self.get_snapshot_by_seq(seq.saturating_add(1)) {
+            if self.validated_seqs.contains(&(seq + 1)) && child.header.parent_hash == hash.0 {
+                self.mark_validated(hash, seq);
+            }
+        }
+        Ok(())
+    }
+
+    /// Switches LCL to an already-acquired preferred ledger (`SwitchedLedger`).
+    pub fn switch_lcl(&mut self, hash: Hash256, seq: u32) {
+        self.lcl_hash = hash;
+        self.lcl_seq = seq;
+        self.seq_to_hash.insert(seq, hash);
+    }
+
+    /// Caches a candidate `TxSet` for serving `TMGetLedger(LiTsCandidate)`.
+    pub fn insert_tx_set(&mut self, tx_set: TxSet) {
+        self.tx_sets_cache.insert(tx_set.id(), tx_set);
+    }
+
+    /// Looks up a cached candidate `TxSet`.
+    #[must_use]
+    pub fn get_tx_set_cached(&self, hash: &Hash256) -> Option<TxSet> {
+        self.tx_sets_cache.get(hash).cloned()
+    }
+
+    /// Returns the `(first_seq, last_seq)` bounds of validated ledgers.
+    #[must_use]
+    pub fn validated_seq_bounds(&self) -> (u32, u32) {
+        match (
+            self.validated_seqs.iter().next().copied(),
+            self.validated_seqs.iter().next_back().copied(),
+        ) {
+            (Some(lo), Some(hi)) => (lo, hi),
+            _ => (0, 0),
+        }
+    }
+
+    /// Formats `complete_ledgers` in `rippled` range notation (`"1"`, `"1-7"`, `"1-3,5-7"`).
+    #[must_use]
+    pub fn complete_ledgers(&self) -> String {
+        if self.validated_seqs.is_empty() {
+            return "empty".to_owned();
+        }
+        let mut ranges = Vec::new();
+        let mut iter = self.validated_seqs.iter().copied();
+        let mut start = iter.next().expect("non-empty");
+        let mut prev = start;
+
+        for seq in iter {
+            if seq == prev + 1 {
+                prev = seq;
+            } else {
+                ranges.push(format_seq_range(start, prev));
+                start = seq;
+                prev = seq;
+            }
+        }
+        ranges.push(format_seq_range(start, prev));
+        ranges.join(",")
+    }
+
+    /// Flushes `FileNodeStore` cleanly on node shutdown.
+    pub fn sync_on_shutdown(&self) -> Result<(), ValidatorError> {
+        self.store.sync()?;
+        Ok(())
+    }
+
+    fn apply_flag_ledger_voting(
+        &mut self,
+        view: &mut OpenView,
+        close_time: u32,
+    ) -> Result<(), ValidatorError> {
+        if !view.seq().is_multiple_of(256) || self.pending_flag_votes.is_empty() {
+            return Ok(());
+        }
+        let sle = view.read(&Keylet::amendments())?;
+        let mut enabled_vec = sle
+            .as_ref()
+            .map(read_enabled_amendments)
+            .unwrap_or_default();
+        let mut majorities_map: BTreeMap<Hash256, u32> = sle
+            .as_ref()
+            .map(read_majorities)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let enabled_set: BTreeSet<Hash256> = enabled_vec.iter().copied().collect();
+
+        let actions = self.amendment_table.do_voting(
+            close_time,
+            &enabled_set,
+            &majorities_map,
+            &self.pending_flag_votes,
+        );
+        if actions.is_empty() {
+            return Ok(());
+        }
+
+        for act in actions {
+            match act.flags {
+                TF_GOT_MAJORITY => {
+                    majorities_map.entry(act.amendment).or_insert(close_time);
+                }
+                TF_LOST_MAJORITY => {
+                    majorities_map.remove(&act.amendment);
+                }
+                0 => {
+                    majorities_map.remove(&act.amendment);
+                    if !enabled_vec.contains(&act.amendment) {
+                        enabled_vec.push(act.amendment);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let majorities_vec: Vec<(Hash256, u32)> = majorities_map.into_iter().collect();
+        let new_sle = build_amendments_sle(&enabled_vec, &majorities_vec)?;
+        view.raw_replace(Keylet::amendments().key, &new_sle)?;
+        self.amendment_table.sync_from_sle(&new_sle);
+        Ok(())
+    }
+}
+
+impl LedgerExecutor for LedgerManager {
+    fn close_ledger(&mut self, req: &CloseLedgerRequest) -> Result<LedgerHeader, ConsensusError> {
+        let parent_hash = Hash256(req.parent_header.hash);
+        let parent_snap = self
+            .get_snapshot(&parent_hash)
+            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
+            .ok_or_else(|| {
+                ConsensusError::ExecutionFailed(format!(
+                    "parent ledger {parent_hash} not found in NodeStore"
+                ))
+            })?;
+
+        let mut view = OpenView::new_closing(
+            &req.parent_header,
+            &parent_snap.state_map,
+            self.rules(),
+            self.fees,
+        );
+
+        update_skip_list(&mut view, &req.parent_header)
+            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+
+        let mut engine = TransactionEngine::new();
+        if let Some(nid) = self.network_id {
+            engine = engine.with_network_id(nid);
+        }
+
+        for otx in &req.ordered_txs {
+            let Ok(tx_obj) = xrpl_codec::deserialize(&otx.raw_tx) else {
+                continue;
+            };
+            let _ = engine
+                .apply(&mut view, &tx_obj, ApplyFlags::NONE)
+                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+        }
+
+        self.apply_flag_ledger_voting(&mut view, req.close_time)
+            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+
+        let close_flags = if req.close_time_agreed {
+            0
+        } else {
+            LCF_NO_CONSENSUS_TIME
+        };
+        let mut header = view.close(req.close_time, req.close_time_resolution, close_flags);
+        header.accepted = true;
+        header.validated = false;
+
+        let mut state_map = view.state_map().clone();
+        let mut tx_map = view.tx_map().clone();
+        state_map.set_immutable();
+        tx_map.set_immutable();
+
+        // M4f carryover note #2: Do NOT spin FileNodeStore::compact()/sync() on hot close path.
+        save_ledger_with_base(
+            self.store.as_ref(),
+            &header,
+            &state_map,
+            Some(&parent_snap.state_map),
+            &tx_map,
+        )
+        .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+
+        let closed_hash = header.hash256();
+        let closed_seq = header.ledger_seq;
+        let snap = LedgerSnapshot {
+            header: header.clone(),
+            state_map,
+            tx_map,
+        };
+        self.seq_to_hash.insert(closed_seq, closed_hash);
+        self.cache_snapshot(closed_hash, snap);
+        self.lcl_hash = closed_hash;
+        self.lcl_seq = closed_seq;
+
+        Ok(header)
+    }
+}
+
+impl ConsensusAdaptor for LedgerManager {
+    fn get_ledger(&self, hash: &Hash256) -> Option<LedgerHeader> {
+        if let Some(snap) = self.snapshots_by_hash.get(hash) {
+            return Some(snap.header.clone());
+        }
+        load_ledger(self.store.as_ref(), &hash.0)
+            .ok()
+            .flatten()
+            .map(|mut s| {
+                s.header.accepted = true;
+                s.header.validated = self.validated_seqs.contains(&s.header.ledger_seq)
+                    && self.seq_to_hash.get(&s.header.ledger_seq) == Some(hash);
+                s.header
+            })
+    }
+
+    fn get_tx_set(&self, hash: &Hash256) -> Option<TxSet> {
+        self.tx_sets_cache.get(hash).cloned()
+    }
+}
+
+fn update_skip_list(
+    view: &mut OpenView,
+    parent_header: &LedgerHeader,
+) -> Result<(), ValidatorError> {
+    if view.seq() <= 1 || parent_header.hash == [0u8; 32] {
+        return Ok(());
+    }
+    let prev_index = parent_header.ledger_seq;
+    let prev_hash = Hash256(parent_header.hash);
+
+    if (prev_index & 0xFF) == 0 {
+        let keylet = Keylet::skip(prev_index);
+        let mut hashes: Vec<Hash256> = match view.read(&keylet)? {
+            Some(sle) => sle
+                .get_vector256(&sf::HASHES)
+                .map(<[Hash256]>::to_vec)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        hashes.push(prev_hash);
+        let sle = build_skip_sle(hashes, prev_index)?;
+        view.raw_replace(keylet.key, &sle)?;
+    }
+
+    let short_keylet = Keylet::skip_list();
+    let mut hashes: Vec<Hash256> = match view.read(&short_keylet)? {
+        Some(sle) => sle
+            .get_vector256(&sf::HASHES)
+            .map(<[Hash256]>::to_vec)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if hashes.len() >= 256 {
+        let drain_count = hashes.len() - 255;
+        hashes.drain(0..drain_count);
+    }
+    hashes.push(prev_hash);
+    let sle = build_skip_sle(hashes, prev_index)?;
+    view.raw_replace(short_keylet.key, &sle)?;
+    Ok(())
+}
+
+fn build_skip_sle(hashes: Vec<Hash256>, prev_index: u32) -> Result<STObject, ValidatorError> {
+    let mut sle = STObject::new();
+    sle.set_u16(
+        sf::LEDGER_ENTRY_TYPE,
+        LedgerEntryType::LedgerHashes.as_u16(),
+    )?;
+    sle.set_u32(sf::FLAGS, 0)?;
+    sle.set_vector256(sf::HASHES, hashes)?;
+    sle.set_u32(sf::LAST_LEDGER_SEQUENCE, prev_index)?;
+    Ok(sle)
+}
+
+fn build_amendment_table(cfg: &ValidatorConfig) -> AmendmentTable {
+    let mut table = AmendmentTable::new();
+    table.apply_config_amendments(&cfg.amendments);
+    for (id, name) in &cfg.veto_amendments {
+        table.apply_veto(*id, Some(name));
+    }
+    table
+}
+
+fn reset_node_db_dir(db_dir: &Path) -> Result<(), ValidatorError> {
+    fs::create_dir_all(db_dir)?;
+    for fname in ["nodes.log", "nodes.idx", "nodes.log.tmp", "nodes.idx.tmp"] {
+        let path = db_dir.join(fname);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn format_seq_range(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_codec::{serialize, sign_transaction, transaction_id, TransactionType};
+    use xrpl_consensus::canonical_tx_order;
+    use xrpl_tx_engine::load_mainnet_features_str;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/validator_unit_tmp")
+            .join(format!(
+                "{}_{}_{}",
+                name,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn genesis_account_and_96_amendments_are_deterministic() {
+        assert_eq!(
+            genesis_account_id().to_base58(),
+            "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+        );
+        let features_txt = include_str!("/home/luke/xrpl-local/mainnet-features.txt");
+        let pairs: Vec<(Hash256, String)> = load_mainnet_features_str(features_txt)
+            .into_iter()
+            .map(|(name, id)| (id, name))
+            .collect();
+        assert_eq!(pairs.len(), 96);
+
+        let m1 =
+            LedgerManager::new_in_memory_genesis(&pairs, FeeSettings::default(), None).unwrap();
+        let m2 =
+            LedgerManager::new_in_memory_genesis(&pairs, FeeSettings::default(), None).unwrap();
+        assert_eq!(m1.lcl(), m2.lcl());
+        assert_eq!(m1.complete_ledgers(), "1");
+    }
+
+    #[test]
+    fn restart_restores_flags_complete_ledgers_and_state() {
+        let dir = temp_dir("restart_flags");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+
+        let l2_hash;
+        {
+            let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+            let (l1_seq, l1_hash) = mgr.lcl();
+            assert_eq!(l1_seq, 1);
+
+            // Build signed payment from genesis
+            let genesis_seed = Seed::from_passphrase("masterpassphrase");
+            let (pk, sk) = genesis_seed
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let dst = Seed::from_passphrase("dst")
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+                .0
+                .account_id();
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+            tx.set_account(sf::DESTINATION, dst).unwrap();
+            tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(25_000_000).unwrap())
+                .unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            tx.set_u32(sf::SEQUENCE, 1).unwrap();
+            tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+                .unwrap();
+            let mut tx_signed = tx.clone();
+            sign_transaction(&mut tx_signed, pk.as_public_key(), sk.as_secret_key()).unwrap();
+            let raw_tx = serialize(&tx_signed).unwrap();
+            let _txid = transaction_id(&tx_signed).unwrap();
+
+            let mut tx_set = TxSet::new();
+            tx_set.insert_raw(raw_tx).unwrap();
+            let ordered_txs = canonical_tx_order(&tx_set).unwrap();
+            let l1_hdr = mgr.get_snapshot(&l1_hash).unwrap().unwrap().header;
+            let req = CloseLedgerRequest {
+                parent_header: l1_hdr,
+                tx_set,
+                ordered_txs,
+                close_time: 100,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let closed = mgr.close_ledger(&req).unwrap();
+            l2_hash = closed.hash256();
+            assert_eq!(closed.drops, K_MAX_NATIVE_N - 10);
+            mgr.mark_validated(l2_hash, 2);
+            mgr.sync_on_shutdown().unwrap();
+        }
+
+        // Restart without --start
+        cfg.start_fresh = false;
+        let mut mgr2 = LedgerManager::open_or_init(&cfg).unwrap();
+        assert_eq!(mgr2.lcl(), (2, l2_hash));
+        assert_eq!(mgr2.validated(), (2, l2_hash));
+        assert_eq!(mgr2.complete_ledgers(), "1-2");
+        let snap2 = mgr2.get_snapshot_by_seq(2).unwrap().unwrap();
+        assert!(snap2.header.accepted);
+        assert!(snap2.header.validated);
+        assert_eq!(snap2.header.drops, K_MAX_NATIVE_N - 10);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}
