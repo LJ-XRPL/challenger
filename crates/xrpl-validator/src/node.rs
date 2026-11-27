@@ -541,7 +541,8 @@ impl NodeRuntime {
                         let actions = self.engine.on_ledger_acquired(now_s, now_ms, hdr);
                         self.process_actions(actions).await;
                         if self.engine.prev_ledger_id() == hdr_hash {
-                            self.sync_open_view_to_engine();
+                            let promoted = self.sync_open_view_to_engine();
+                            self.broadcast_promoted_txs(promoted).await;
                         }
                     }
                     Ok(Some(CompletedSync::TxSet(ts))) => {
@@ -740,7 +741,8 @@ impl NodeRuntime {
                                             self.proposing,
                                         );
                                         queue.extend(next_actions);
-                                        self.sync_open_view_to_engine();
+                                        let promoted = self.sync_open_view_to_engine();
+                                        self.broadcast_promoted_txs(promoted).await;
                                     }
                                 }
                                 Err(e) => warn!(error = %e, "on_ledger_closed error"),
@@ -783,7 +785,8 @@ impl NodeRuntime {
                                 self.proposing,
                             );
                             queue.extend(next_actions);
-                            self.sync_open_view_to_engine();
+                            let promoted = self.sync_open_view_to_engine();
+                            self.broadcast_promoted_txs(promoted).await;
                         }
                     }
                 }
@@ -810,14 +813,34 @@ impl NodeRuntime {
                     if after == ConsensusMode::SwitchedLedger {
                         let hdr = self.engine.prev_ledger().clone();
                         self.ledger_mgr.switch_lcl(hdr.hash256(), hdr.ledger_seq);
-                        self.sync_open_view_to_engine();
+                        let promoted = self.sync_open_view_to_engine();
+                        self.broadcast_promoted_txs(promoted).await;
                     }
                 }
             }
         }
     }
 
-    fn sync_open_view_to_engine(&mut self) {
+    async fn broadcast_promoted_txs(&self, promoted: Vec<(Hash256, Vec<u8>)>) {
+        if promoted.is_empty() {
+            return;
+        }
+        let now_s = self.now_s();
+        for (_tx_id, raw_tx) in promoted {
+            let _ = self
+                .overlay
+                .broadcast_transaction(TMTransaction {
+                    raw_transaction: raw_tx,
+                    status: TransactionStatus::TsCurrent,
+                    receive_timestamp: Some(u64::from(now_s)),
+                    deferred: Some(false),
+                })
+                .await;
+        }
+    }
+
+    fn sync_open_view_to_engine(&mut self) -> Vec<(Hash256, Vec<u8>)> {
+        let mut promoted = Vec::new();
         let prev = self.engine.prev_ledger().clone();
         let prev_hash = prev.hash256();
         self.ledger_mgr.switch_lcl(prev_hash, prev.ledger_seq);
@@ -874,6 +897,9 @@ impl NodeRuntime {
                     if res.applied {
                         insert_bounded(&mut self.seen_txs, cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
+                        if cand.held_ttl.is_some() {
+                            promoted.push((cand.tx_id, cand.raw_tx.clone()));
+                        }
                         self.deferred_txs.insert(cand.tx_id, cand.raw_tx);
                     } else if res.ter.is_ter_retry() && self.held_txs.len() < 1024 {
                         match cand.held_ttl {
@@ -889,6 +915,7 @@ impl NodeRuntime {
                 }
             }
         }
+        promoted
     }
 
     async fn handle_command(&mut self, cmd: NodeCommand) {
@@ -1403,14 +1430,15 @@ impl NodeRuntime {
 
         let mut broadcast = false;
         let mut kept = false;
-        if apply_res.applied {
+        let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
+        if apply_res.applied && !enforce_fail_hard {
             insert_bounded(&mut self.seen_txs, tx_id);
             self.held_txs.remove(&tx_id);
             self.deferred_txs.insert(tx_id, raw_tx.clone());
             if is_open_phase {
                 let _ = self.engine.submit_open_tx(raw_tx.clone());
             }
-            kept = !fail_hard || apply_res.ter.is_tes_success();
+            kept = true;
             let sent = self
                 .overlay
                 .broadcast_transaction(TMTransaction {
@@ -1755,8 +1783,9 @@ mod tests {
         // sync_open_view_to_engine applies seq 1 -> seq 2 -> seq 3 deterministically.
         rt.deferred_txs.insert(id2, raw2);
         rt.deferred_txs.insert(id1, raw1);
-        rt.held_txs.insert(id3, (raw3, 6));
-        rt.sync_open_view_to_engine();
+        rt.held_txs.insert(id3, (raw3.clone(), 6));
+        let promoted = rt.sync_open_view_to_engine();
+        assert_eq!(promoted, vec![(id3, raw3)]);
 
         assert!(rt.deferred_txs.contains_key(&id1));
         assert!(rt.deferred_txs.contains_key(&id2));
@@ -1825,6 +1854,55 @@ mod tests {
         assert!(!rt.deferred_txs.contains_key(&id1));
         assert!(!rt.deferred_txs.contains_key(&id_future));
         assert!(rt.held_txs.contains_key(&id_future));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn sync_open_view_returns_newly_promoted_held_txs_and_keeps_still_retried() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-promoted-unit")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        let (id1, raw1) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+        let (id2, raw2) = make_signed_payment("masterpassphrase", dst, 15_000_000, 2);
+        let (id_future, raw_future) = make_signed_payment("masterpassphrase", dst, 10_000_000, 50);
+
+        rt.deferred_txs.insert(id1, raw1);
+        rt.held_txs.insert(id2, (raw2.clone(), 6));
+        rt.held_txs.insert(id_future, (raw_future.clone(), 6));
+
+        let promoted = rt.sync_open_view_to_engine();
+        assert_eq!(promoted, vec![(id2, raw2)]);
+        assert!(rt.deferred_txs.contains_key(&id1));
+        assert!(rt.deferred_txs.contains_key(&id2));
+        assert!(rt.seen_txs.contains(&id2));
+        assert_eq!(rt.held_txs.get(&id_future), Some(&(raw_future, 5)));
+
+        // fail_hard=true on tecNO_DST_INSUF_XRP returns applied=false, kept=false, accepted=false
+        let unfunded_dst = Seed::from_passphrase("dst-unfunded-fail-hard")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let (_id_tec, raw_tec) = make_signed_payment("masterpassphrase", unfunded_dst, 1_000, 3);
+        let res_tec = rt
+            .handle_submit_rpc(
+                &json!({ "tx_blob": hex::encode_upper(&raw_tec), "fail_hard": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_tec["engine_result"], "tecNO_DST_INSUF_XRP");
+        assert_eq!(res_tec["applied"], Value::Bool(false));
+        assert_eq!(res_tec["kept"], Value::Bool(false));
+        assert_eq!(res_tec["broadcast"], Value::Bool(false));
+        assert_eq!(res_tec["accepted"], Value::Bool(false));
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);

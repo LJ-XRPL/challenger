@@ -815,6 +815,15 @@ pub fn apply_with_transactor<T: Transactor + ?Sized>(
     );
 
     if result == TER::TecInvariantFailed {
+        if flags.contains(ApplyFlags::FAIL_HARD) {
+            sandbox.discard();
+            return Ok(ApplyResult {
+                ter: result,
+                applied: false,
+                meta: None,
+                tx_id,
+            });
+        }
         sandbox.discard();
         let (_, reset_fee) =
             consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?;
@@ -845,4 +854,104 @@ pub fn apply_with_transactor<T: Transactor + ?Sized>(
 
     let commit = sandbox.into_commit();
     commit.apply_to_open_view(open_view, tx, tx_id, result, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+    use crate::helpers::{create_account_root, read_account};
+    use xrpl_codec::{sign_transaction, TransactionType};
+    use xrpl_crypto::{KeyType, Seed};
+
+    struct MintXrpViolationTx;
+
+    impl Transactor for MintXrpViolationTx {
+        fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+            let acct = ctx.tx.get_account(&sf::ACCOUNT).unwrap();
+            let key = Keylet::account(&acct);
+            let mut sle = ctx.view.peek(&key)?.unwrap();
+            let bal = match sle.get_amount(&sf::BALANCE) {
+                Some(STAmount::Xrp { drops, .. }) => drops,
+                _ => 0,
+            };
+            sle.set_amount(sf::BALANCE, STAmount::xrp(bal + 1_000_000)?)?;
+            ctx.view.update(key.key, sle)?;
+            Ok(TER::TesSuccess)
+        }
+    }
+
+    fn make_setup() -> (OpenView, STObject, AccountId) {
+        let seed = Seed::from_bytes([7u8; 16]);
+        let (apk, ask) = seed.derive_account_keypair(KeyType::Secp256k1).unwrap();
+        let acct = apk.account_id();
+
+        let mut view = OpenView::genesis(
+            Rules::from_ids([feature_ids::ENFORCE_INVARIANTS]),
+            FeeSettings::default(),
+            true,
+        );
+        let sle = create_account_root(acct, 100_000_000, 1).unwrap();
+        view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+        view.header_mut().drops = 100_000_000;
+        view.header_mut().ledger_seq = 2;
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        tx.set_u32(sf::FLAGS, crate::flags::TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        sign_transaction(&mut tx, &apk.0, ask.as_secret_key()).unwrap();
+
+        (view, tx, acct)
+    }
+
+    #[test]
+    fn fail_hard_discards_tec_invariant_failed_without_claiming_fee() {
+        let (mut view_hard, tx, acct) = make_setup();
+        let res_hard = apply_with_transactor(
+            &MintXrpViolationTx,
+            &mut view_hard,
+            &tx,
+            ApplyFlags::FAIL_HARD,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_hard.ter, TER::TecInvariantFailed);
+        assert!(!res_hard.applied);
+        assert!(res_hard.meta.is_none());
+
+        let sle_hard = read_account(&view_hard, &acct).unwrap().unwrap();
+        assert_eq!(sle_hard.get_u32(&sf::SEQUENCE), Some(1));
+        assert_eq!(
+            sle_hard.get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(100_000_000).unwrap())
+        );
+
+        // Contrast with ApplyFlags::NONE, which charges the fee and applies tecINVARIANT_FAILED.
+        let (mut view_soft, tx_soft, acct_soft) = make_setup();
+        let res_soft = apply_with_transactor(
+            &MintXrpViolationTx,
+            &mut view_soft,
+            &tx_soft,
+            ApplyFlags::NONE,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_soft.ter, TER::TecInvariantFailed);
+        assert!(res_soft.applied);
+
+        let sle_soft = read_account(&view_soft, &acct_soft).unwrap().unwrap();
+        assert_eq!(sle_soft.get_u32(&sf::SEQUENCE), Some(2));
+        assert_eq!(
+            sle_soft.get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(100_000_000 - 10).unwrap())
+        );
+    }
 }
