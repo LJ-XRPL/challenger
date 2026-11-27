@@ -16,8 +16,8 @@ pub mod trie;
 pub mod validation;
 
 pub use adaptor::{
-    CloseLedgerRequest, ConsensusAction, ConsensusAdaptor, ConsensusInfo, ConsensusMode,
-    ConsensusPhase, LedgerExecutor,
+    CloseLedgerRequest, CloseLedgerResult, ConsensusAction, ConsensusAdaptor, ConsensusInfo,
+    ConsensusMode, ConsensusPhase, LedgerExecutor,
 };
 pub use dispute::{canonical_tx_order, DisputedTx, OrderedTx, SeqProxy, TxSet};
 pub use engine::{

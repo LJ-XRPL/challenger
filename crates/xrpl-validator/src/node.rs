@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
 use xrpl_consensus::{
     ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusMode, ConsensusParms,
-    ConsensusPhase, LedgerExecutor, PeerProposal, Proposal, SignedValidation, TxSet,
+    ConsensusPhase, LedgerExecutor, PeerProposal, Proposal, SeqProxy, SignedValidation, TxSet,
 };
 use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
 use xrpl_nodestore::LedgerSnapshot;
@@ -27,7 +27,7 @@ use xrpl_tx_engine::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
     LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
 };
-use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TransactionEngine, TER};
+use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TransactionEngine};
 
 use crate::config::ValidatorConfig;
 use crate::error::{RpcError, ValidatorError};
@@ -585,7 +585,7 @@ impl NodeRuntime {
             Ok(r) if r.applied => {
                 self.held_txs.remove(&tx_id);
             }
-            Ok(r) if r.ter == TER::TerPreSeq => {
+            Ok(r) if r.ter.is_ter_retry() => {
                 if self.held_txs.len() < 1024 {
                     self.held_txs
                         .entry(tx_id)
@@ -680,11 +680,27 @@ impl NodeRuntime {
                         self.amendment_votes_by_node.values().cloned().collect();
                     self.ledger_mgr.set_pending_flag_votes(votes);
 
-                    match self.ledger_mgr.close_ledger(&req) {
-                        Ok(closed) => {
-                            for (included_id, _) in req.tx_set.iter() {
-                                self.deferred_txs.remove(&included_id);
-                                self.held_txs.remove(&included_id);
+                    match self.ledger_mgr.close_ledger_with_outcome(&req) {
+                        Ok(outcome) => {
+                            let closed = outcome.header;
+                            for tx_id in &outcome.applied_txs {
+                                self.deferred_txs.remove(tx_id);
+                                self.held_txs.remove(tx_id);
+                            }
+                            for tx_id in &outcome.failed_txs {
+                                self.deferred_txs.remove(tx_id);
+                                self.held_txs.remove(tx_id);
+                            }
+                            for tx_id in &outcome.retried_txs {
+                                let removed_deferred = self.deferred_txs.remove(tx_id);
+                                if !self.held_txs.contains_key(tx_id) && self.held_txs.len() < 1024
+                                {
+                                    if let Some(raw_tx) = removed_deferred
+                                        .or_else(|| req.tx_set.get(tx_id).map(|s| s.to_vec()))
+                                    {
+                                        self.held_txs.insert(*tx_id, (raw_tx, 6));
+                                    }
+                                }
                             }
                             let closed_hash = closed.hash256();
                             let closed_seq = closed.ledger_seq;
@@ -706,7 +722,12 @@ impl NodeRuntime {
                             );
                             self.overlay.broadcast_status(status).await;
 
-                            match self.engine.on_ledger_closed(now_s, now_ms, closed.clone()) {
+                            match self.engine.on_ledger_closed_with_amendments(
+                                now_s,
+                                now_ms,
+                                closed.clone(),
+                                outcome.validation_amendments,
+                            ) {
                                 Ok(post) => {
                                     queue.extend(post);
                                     if self.engine.phase() == ConsensusPhase::Accepted {
@@ -729,6 +750,14 @@ impl NodeRuntime {
                     }
                 }
                 ConsensusAction::BroadcastValidation(val) => {
+                    if self.engine.validation_tracker().is_trusted(&val.node_id) {
+                        let votes = val
+                            .stobject
+                            .get_vector256(&sf::AMENDMENTS)
+                            .map(<[Hash256]>::to_vec)
+                            .unwrap_or_default();
+                        self.amendment_votes_by_node.insert(val.node_id, votes);
+                    }
                     let tm_val = TMValidation {
                         validation: val.raw_bytes.clone(),
                         checked_signature: Some(true),
@@ -800,32 +829,61 @@ impl NodeRuntime {
         if !self.deferred_txs.is_empty() || !self.held_txs.is_empty() {
             let pending = std::mem::take(&mut self.deferred_txs);
             let held = std::mem::take(&mut self.held_txs);
-            let mut engine = TransactionEngine::new();
-            if let Some(nid) = self.cfg.network_id {
-                engine = engine.with_network_id(nid);
+
+            struct CandidateTx {
+                sort_key: ([u8; 20], SeqProxy, bool, Hash256),
+                tx_id: Hash256,
+                raw_tx: Vec<u8>,
+                tx_obj: xrpl_codec::STObject,
+                held_ttl: Option<u8>,
             }
+
+            let mut candidates: Vec<CandidateTx> = Vec::with_capacity(pending.len() + held.len());
             for (tx_id, raw_tx) in pending {
                 if let Ok(tx_obj) = deserialize(&raw_tx) {
-                    if let Ok(res) = engine.apply(&mut self.open_view, &tx_obj, ApplyFlags::NONE) {
-                        if res.applied {
-                            let _ = self.engine.submit_open_tx(raw_tx.clone());
-                            self.deferred_txs.insert(tx_id, raw_tx);
-                        } else if res.ter == TER::TerPreSeq && self.held_txs.len() < 1024 {
-                            self.held_txs.insert(tx_id, (raw_tx, 6));
-                        }
-                    }
+                    let sort_key = tx_order_key(&tx_obj, tx_id, false);
+                    candidates.push(CandidateTx {
+                        sort_key,
+                        tx_id,
+                        raw_tx,
+                        tx_obj,
+                        held_ttl: None,
+                    });
                 }
             }
             for (tx_id, (raw_tx, ttl)) in held {
                 if let Ok(tx_obj) = deserialize(&raw_tx) {
-                    if let Ok(res) = engine.apply(&mut self.open_view, &tx_obj, ApplyFlags::NONE) {
-                        if res.applied {
-                            insert_bounded(&mut self.seen_txs, tx_id);
-                            let _ = self.engine.submit_open_tx(raw_tx.clone());
-                            self.deferred_txs.insert(tx_id, raw_tx);
-                        } else if res.ter == TER::TerPreSeq && ttl > 1 && self.held_txs.len() < 1024
-                        {
-                            self.held_txs.insert(tx_id, (raw_tx, ttl - 1));
+                    let sort_key = tx_order_key(&tx_obj, tx_id, true);
+                    candidates.push(CandidateTx {
+                        sort_key,
+                        tx_id,
+                        raw_tx,
+                        tx_obj,
+                        held_ttl: Some(ttl),
+                    });
+                }
+            }
+            candidates.sort_by_key(|a| a.sort_key);
+
+            let mut engine = TransactionEngine::new();
+            if let Some(nid) = self.cfg.network_id {
+                engine = engine.with_network_id(nid);
+            }
+            for cand in candidates {
+                if let Ok(res) = engine.apply(&mut self.open_view, &cand.tx_obj, ApplyFlags::NONE) {
+                    if res.applied {
+                        insert_bounded(&mut self.seen_txs, cand.tx_id);
+                        let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
+                        self.deferred_txs.insert(cand.tx_id, cand.raw_tx);
+                    } else if res.ter.is_ter_retry() && self.held_txs.len() < 1024 {
+                        match cand.held_ttl {
+                            None => {
+                                self.held_txs.insert(cand.tx_id, (cand.raw_tx, 6));
+                            }
+                            Some(ttl) if ttl > 1 => {
+                                self.held_txs.insert(cand.tx_id, (cand.raw_tx, ttl - 1));
+                            }
+                            Some(_) => {}
                         }
                     }
                 }
@@ -948,6 +1006,7 @@ impl NodeRuntime {
                 "proposing": cinfo.proposing,
                 "proposers": cinfo.peer_proposals,
                 "peer_proposals": cinfo.peer_proposals,
+                "previous_proposers": cinfo.prev_proposers,
                 "synched": cinfo.synched,
                 "validating": cinfo.proposing && cinfo.synched,
                 "ledger_seq": cinfo.ledger_seq,
@@ -1343,6 +1402,7 @@ impl NodeRuntime {
         .map_err(|e| RpcError::invalid_transaction(format!("Execution error: {e}")))?;
 
         let mut broadcast = false;
+        let mut kept = false;
         if apply_res.applied {
             insert_bounded(&mut self.seen_txs, tx_id);
             self.held_txs.remove(&tx_id);
@@ -1350,6 +1410,7 @@ impl NodeRuntime {
             if is_open_phase {
                 let _ = self.engine.submit_open_tx(raw_tx.clone());
             }
+            kept = !fail_hard || apply_res.ter.is_tes_success();
             let sent = self
                 .overlay
                 .broadcast_transaction(TMTransaction {
@@ -1360,8 +1421,16 @@ impl NodeRuntime {
                 })
                 .await;
             broadcast = sent > 0;
+        } else if !fail_hard && apply_res.ter.is_ter_retry() {
+            if self.held_txs.len() < 1024 {
+                self.held_txs
+                    .entry(tx_id)
+                    .or_insert_with(|| (raw_tx.clone(), 6));
+            }
+            kept = self.held_txs.contains_key(&tx_id);
         }
 
+        let accepted = apply_res.applied || broadcast || kept;
         let (val_seq, _) = self.ledger_mgr.validated();
         Ok(json!({
             "status": "success",
@@ -1370,11 +1439,11 @@ impl NodeRuntime {
             "engine_result_message": apply_res.ter.human(),
             "tx_json": tx_json,
             "tx_blob": hex::encode_upper(&raw_tx),
-            "accepted": apply_res.applied,
+            "accepted": accepted,
             "applied": apply_res.applied,
             "broadcast": broadcast,
             "queued": false,
-            "kept": false,
+            "kept": kept,
             "validated_ledger_index": val_seq,
         }))
     }
@@ -1545,4 +1614,219 @@ fn insert_bounded(set: &mut HashSet<Hash256>, key: Hash256) -> bool {
         set.clear();
     }
     set.insert(key)
+}
+
+fn tx_order_key(
+    tx_obj: &xrpl_codec::STObject,
+    tx_id: Hash256,
+    is_held: bool,
+) -> ([u8; 20], SeqProxy, bool, Hash256) {
+    let account = tx_obj.get_account(&sf::ACCOUNT).map_or([0u8; 20], |a| a.0);
+    let seq = tx_obj.get_u32(&sf::SEQUENCE).unwrap_or(0);
+    let seq_proxy = if seq == 0 {
+        if let Some(ticket) = tx_obj.get_u32(&sf::TICKET_SEQUENCE) {
+            SeqProxy::ticket(ticket)
+        } else {
+            SeqProxy::seq(0)
+        }
+    } else {
+        SeqProxy::seq(seq)
+    };
+    (account, seq_proxy, is_held, tx_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_codec::{serialize, sign_transaction, STAmount, STObject, TransactionType};
+    use xrpl_crypto::{KeyType, Seed};
+
+    fn make_signed_payment(
+        seed_phrase: &str,
+        dst: AccountId,
+        drops: u64,
+        seq: u32,
+    ) -> (Hash256, Vec<u8>) {
+        let (pk, sk) = Seed::from_passphrase(seed_phrase)
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        tx.set_account(sf::DESTINATION, dst).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        let mut signed = tx;
+        sign_transaction(&mut signed, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let raw = serialize(&signed).unwrap();
+        let id = transaction_id(&signed).unwrap();
+        (id, raw)
+    }
+
+    async fn build_test_runtime(standalone: bool) -> NodeRuntime {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/node_unit_tmp")
+            .join(format!(
+                "{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.standalone = standalone;
+        cfg.start_fresh = true;
+        cfg.rpc_addr = None;
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir;
+        let mut ledger_mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let lcl_snap = ledger_mgr.lcl_snapshot().unwrap();
+        let mut overlay_cfg = OverlayConfig::new(
+            cfg.node_public_key,
+            cfg.node_private_key.clone(),
+            cfg.peer_addr,
+        );
+        overlay_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let (overlay, overlay_rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let consensus_cfg = ConsensusConfig {
+            validator_keys: Some((cfg.node_public_key, cfg.node_private_key.clone())),
+            parms: ConsensusParms::default(),
+            trusted_unl: vec![cfg.node_public_key],
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: Some(1),
+        };
+        let engine = ConsensusEngine::new(
+            consensus_cfg,
+            lcl_snap.header.clone(),
+            ripple_epoch_now_u32(),
+            0,
+        );
+        let open_view = ledger_mgr.new_open_view().unwrap();
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        NodeRuntime {
+            cfg,
+            proposing: true,
+            effective_quorum: 1,
+            boot_instant: Instant::now(),
+            ledger_mgr,
+            engine,
+            open_view,
+            sync: SyncEngine::new(),
+            overlay,
+            overlay_rx,
+            cmd_rx,
+            shutdown_rx,
+            open_started: Instant::now(),
+            deferred_txs: BTreeMap::new(),
+            held_txs: BTreeMap::new(),
+            seen_txs: HashSet::new(),
+            seen_proposals: HashSet::new(),
+            seen_validations: HashSet::new(),
+            last_self_validation: None,
+            amendment_votes_by_node: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_open_view_orders_by_account_sequence_and_submit_holds_pre_seq_in_establish() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-node-unit")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        let (id1, raw1) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+        let (id2, raw2) = make_signed_payment("masterpassphrase", dst, 15_000_000, 2);
+        let (id3, raw3) = make_signed_payment("masterpassphrase", dst, 12_000_000, 3);
+
+        // Even if raw3 is in held_txs and raw1/raw2 are inserted regardless of hash order,
+        // sync_open_view_to_engine applies seq 1 -> seq 2 -> seq 3 deterministically.
+        rt.deferred_txs.insert(id2, raw2);
+        rt.deferred_txs.insert(id1, raw1);
+        rt.held_txs.insert(id3, (raw3, 6));
+        rt.sync_open_view_to_engine();
+
+        assert!(rt.deferred_txs.contains_key(&id1));
+        assert!(rt.deferred_txs.contains_key(&id2));
+        assert!(rt.deferred_txs.contains_key(&id3));
+        assert!(rt.held_txs.is_empty());
+
+        // Move engine to Establish (non-Open phase) and submit seq=5 (TerPreSeq) via RPC
+        let now_s = rt.now_s();
+        let _ = rt.engine.timer_entry(now_s + 25, 25_000);
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Establish);
+
+        let (id5, raw5) = make_signed_payment("masterpassphrase", dst, 11_000_000, 5);
+        let res_pre = rt
+            .handle_submit_rpc(&json!({ "tx_blob": hex::encode_upper(&raw5) }))
+            .await
+            .unwrap();
+        assert_eq!(res_pre["engine_result"], "terPRE_SEQ");
+        assert_eq!(res_pre["kept"], Value::Bool(true));
+        assert_eq!(res_pre["accepted"], Value::Bool(true));
+        assert_eq!(res_pre["applied"], Value::Bool(false));
+        assert!(rt.held_txs.contains_key(&id5));
+
+        // fail_hard=true must NOT hold terPRE_SEQ
+        let (id6, raw6) = make_signed_payment("masterpassphrase", dst, 11_000_000, 6);
+        let res_hard = rt
+            .handle_submit_rpc(&json!({ "tx_blob": hex::encode_upper(&raw6), "fail_hard": true }))
+            .await
+            .unwrap();
+        assert_eq!(res_hard["engine_result"], "terPRE_SEQ");
+        assert_eq!(res_hard["kept"], Value::Bool(false));
+        assert_eq!(res_hard["accepted"], Value::Bool(false));
+        assert!(!rt.held_txs.contains_key(&id6));
+
+        // Verify consensus_info includes previous_proposers
+        let cinfo = rt.build_consensus_info();
+        assert!(cinfo["info"].get("previous_proposers").is_some());
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn close_ledger_action_retains_retried_txs_in_held_txs() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let dst = Seed::from_passphrase("dst-retried")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        let (id1, raw1) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+        let (id_future, raw_future) = make_signed_payment("masterpassphrase", dst, 10_000_000, 50);
+
+        rt.deferred_txs.insert(id1, raw1.clone());
+        rt.deferred_txs.insert(id_future, raw_future.clone());
+        rt.engine.submit_open_tx(raw1).unwrap();
+        rt.engine.submit_open_tx(raw_future).unwrap();
+
+        let now_s = rt.now_s();
+        let actions = rt.engine.simulate(now_s, 1_000, Some(100));
+        rt.process_actions(actions).await;
+
+        // Applied tx1 removed from both; retried tx_future moved to held_txs (ttl decremented by sync_open_view_to_engine)
+        assert!(!rt.deferred_txs.contains_key(&id1));
+        assert!(!rt.deferred_txs.contains_key(&id_future));
+        assert!(rt.held_txs.contains_key(&id_future));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
 }

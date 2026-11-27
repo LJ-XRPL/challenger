@@ -124,11 +124,43 @@ pub enum ConsensusAction {
     },
 }
 
+/// Full outcome of executing and closing a consensus ledger via [`LedgerExecutor::close_ledger_with_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseLedgerResult {
+    /// Resulting closed ledger header (`accepted = true`, `validated = false`).
+    pub header: LedgerHeader,
+    /// Transaction IDs from `CloseLedgerRequest::ordered_txs` that applied (`tesSUCCESS`/`tec*`).
+    pub applied_txs: Vec<Hash256>,
+    /// Transaction IDs that permanently failed (`tef*`/`tem*`/`tel*`/malformed).
+    pub failed_txs: Vec<Hash256>,
+    /// Transaction IDs that remained unapplied with retryable `ter*` after the final pass.
+    pub retried_txs: Vec<Hash256>,
+    /// Amendment IDs to include in `sfAmendments` when validating a voting ledger
+    /// (`(header.ledger_seq + 1) % 256 == 0`).
+    pub validation_amendments: Vec<Hash256>,
+}
+
 /// Decoupled ledger execution boundary implemented downstream (e.g. by `xrpl-validator`
 /// using `xrpl-tx-engine`) without `xrpl-consensus` depending on `xrpl-tx-engine`.
 pub trait LedgerExecutor {
     /// Executes `req.ordered_txs` against `req.parent_header` and returns the closed [`LedgerHeader`].
     fn close_ledger(&mut self, req: &CloseLedgerRequest) -> Result<LedgerHeader, ConsensusError>;
+
+    /// Executes `req` and returns full close outcome (closed header, per-tx disposition lists,
+    /// and flag-ledger amendment validation votes).
+    fn close_ledger_with_outcome(
+        &mut self,
+        req: &CloseLedgerRequest,
+    ) -> Result<CloseLedgerResult, ConsensusError> {
+        let header = self.close_ledger(req)?;
+        Ok(CloseLedgerResult {
+            header,
+            applied_txs: req.ordered_txs.iter().map(|t| t.tx_id).collect(),
+            failed_txs: Vec::new(),
+            retried_txs: Vec::new(),
+            validation_amendments: Vec::new(),
+        })
+    }
 }
 
 /// Full synchronous adaptor boundary combining ledger execution and local cache lookups.
@@ -159,6 +191,8 @@ pub struct ConsensusInfo {
     pub propose_seq: Option<u32>,
     /// Number of active peer proposals in the current round.
     pub peer_proposals: usize,
+    /// Number of peer proposals in the previous consensus round (`previous_proposers`).
+    pub prev_proposers: usize,
     /// Number of disputed transactions in the current round.
     pub disputed_txs: usize,
     /// Current close-time rounding resolution in seconds.

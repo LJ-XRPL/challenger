@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_NATIVE_N};
-use xrpl_consensus::{CloseLedgerRequest, ConsensusAdaptor, ConsensusError, LedgerExecutor, TxSet};
+use xrpl_consensus::{
+    CloseLedgerRequest, CloseLedgerResult, ConsensusAdaptor, ConsensusError, LedgerExecutor,
+    OrderedTx, TxSet,
+};
 use xrpl_crypto::{AccountId, Hash256, KeyType, Seed};
 use xrpl_nodestore::{
     load_ledger, save_ledger, save_ledger_with_base, FileNodeStore, LedgerSnapshot,
@@ -581,6 +584,16 @@ impl LedgerManager {
 
 impl LedgerExecutor for LedgerManager {
     fn close_ledger(&mut self, req: &CloseLedgerRequest) -> Result<LedgerHeader, ConsensusError> {
+        self.close_ledger_with_outcome(req).map(|res| res.header)
+    }
+
+    fn close_ledger_with_outcome(
+        &mut self,
+        req: &CloseLedgerRequest,
+    ) -> Result<CloseLedgerResult, ConsensusError> {
+        const LEDGER_TOTAL_PASSES: usize = 3;
+        const LEDGER_RETRY_PASSES: usize = 1;
+
         let parent_hash = Hash256(req.parent_header.hash);
         let parent_snap = self
             .get_snapshot(&parent_hash)
@@ -606,17 +619,69 @@ impl LedgerExecutor for LedgerManager {
             engine = engine.with_network_id(nid);
         }
 
-        for otx in &req.ordered_txs {
-            let Ok(tx_obj) = xrpl_codec::deserialize(&otx.raw_tx) else {
-                continue;
+        // Align with rippled BuildLedger.cpp::applyTransactions: retry passes with
+        // ApplyFlags::RETRY followed by a final non-retry pass.
+        let mut remaining: Vec<OrderedTx> = req.ordered_txs.clone();
+        let mut applied_txs = Vec::new();
+        let mut failed_txs = Vec::new();
+        let mut certain_retry = true;
+
+        for pass in 0..LEDGER_TOTAL_PASSES {
+            let flags = if certain_retry {
+                ApplyFlags::RETRY
+            } else {
+                ApplyFlags::NONE
             };
-            let _ = engine
-                .apply(&mut view, &tx_obj, ApplyFlags::NONE)
-                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+            let mut changes = 0usize;
+            let mut next_remaining = Vec::with_capacity(remaining.len());
+
+            for otx in remaining {
+                let Ok(tx_obj) = xrpl_codec::deserialize(&otx.raw_tx) else {
+                    failed_txs.push(otx.tx_id);
+                    continue;
+                };
+                let res = engine
+                    .apply(&mut view, &tx_obj, flags)
+                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                if res.applied {
+                    applied_txs.push(otx.tx_id);
+                    changes += 1;
+                } else if res.ter.is_tef_failure()
+                    || res.ter.is_tem_malformed()
+                    || res.ter.is_tel_local()
+                {
+                    failed_txs.push(otx.tx_id);
+                } else {
+                    next_remaining.push(otx);
+                }
+            }
+
+            remaining = next_remaining;
+            if changes == 0 && !certain_retry {
+                break;
+            }
+            if changes == 0 || pass >= LEDGER_RETRY_PASSES {
+                certain_retry = false;
+            }
         }
+        let retried_txs: Vec<Hash256> = remaining.into_iter().map(|otx| otx.tx_id).collect();
 
         self.apply_flag_ledger_voting(&mut view, req.close_time)
             .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+
+        let validation_amendments = if view.seq().saturating_add(1).is_multiple_of(256) {
+            let enabled_set: BTreeSet<Hash256> = view
+                .read(&Keylet::amendments())
+                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
+                .as_ref()
+                .map(read_enabled_amendments)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            self.amendment_table.do_validation(&enabled_set)
+        } else {
+            Vec::new()
+        };
 
         let close_flags = if req.close_time_agreed {
             0
@@ -654,7 +719,13 @@ impl LedgerExecutor for LedgerManager {
         self.lcl_hash = closed_hash;
         self.lcl_seq = closed_seq;
 
-        Ok(header)
+        Ok(CloseLedgerResult {
+            header,
+            applied_txs,
+            failed_txs,
+            retried_txs,
+            validation_amendments,
+        })
     }
 }
 
@@ -877,5 +948,150 @@ mod tests {
         assert_eq!(snap2.header.drops, K_MAX_NATIVE_N - 10);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn sign_payment(
+        pk: &xrpl_crypto::AccountPublicKey,
+        sk: &xrpl_crypto::AccountPrivateKey,
+        dst: AccountId,
+        drops: u64,
+        seq: u32,
+    ) -> (Hash256, Vec<u8>) {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        tx.set_account(sf::DESTINATION, dst).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        let mut tx_signed = tx;
+        sign_transaction(&mut tx_signed, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let raw_tx = serialize(&tx_signed).unwrap();
+        let tx_id = transaction_id(&tx_signed).unwrap();
+        (tx_id, raw_tx)
+    }
+
+    #[test]
+    fn close_ledger_multipass_retries_unfunded_dependency_and_tracks_outcomes() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let (l1_seq, l1_hash) = mgr.lcl();
+        assert_eq!(l1_seq, 1);
+        let l1_hdr = mgr.get_snapshot(&l1_hash).unwrap().unwrap().header;
+
+        let (gpk, gsk) = Seed::from_passphrase("masterpassphrase")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (apk, ask) = Seed::from_passphrase("alice-multipass")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (bpk, _) = Seed::from_passphrase("bob-multipass")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        // Ordered deliberately with Alice -> Bob BEFORE Genesis -> Alice:
+        // Pass 0 (ApplyFlags::RETRY): Alice->Bob gets TerNoAccount -> retried; Genesis->Alice applies (creates Alice at seq=2).
+        // Pass 1: Alice->Bob now succeeds!
+        // Also include a future-seq tx from Genesis (seq=99 -> TerPreSeq -> retried_txs)
+        // and a stale-seq tx from Genesis (seq=1 duplicate or seq=0 without ticket -> failed_txs).
+        let (id_alice_to_bob, raw_alice_to_bob) =
+            sign_payment(&apk, &ask, bpk.account_id(), 20_000_000, 2);
+        let (id_gen_to_alice, raw_gen_to_alice) =
+            sign_payment(&gpk, &gsk, apk.account_id(), 50_000_000, 1);
+        let (id_future, raw_future) = sign_payment(&gpk, &gsk, bpk.account_id(), 10_000_000, 99);
+        let (id_self_tem, raw_self_tem) = sign_payment(&gpk, &gsk, gpk.account_id(), 10_000_000, 2);
+
+        let mut tx_set = TxSet::new();
+        for (id, raw) in [
+            (id_alice_to_bob, &raw_alice_to_bob),
+            (id_gen_to_alice, &raw_gen_to_alice),
+            (id_future, &raw_future),
+            (id_self_tem, &raw_self_tem),
+        ] {
+            tx_set.insert(id, raw.clone()).unwrap();
+        }
+        let ordered_txs = vec![
+            OrderedTx {
+                tx_id: id_alice_to_bob,
+                account_key: [0x01; 32],
+                seq_proxy: xrpl_consensus::SeqProxy::seq(2),
+                raw_tx: raw_alice_to_bob,
+            },
+            OrderedTx {
+                tx_id: id_gen_to_alice,
+                account_key: [0x02; 32],
+                seq_proxy: xrpl_consensus::SeqProxy::seq(1),
+                raw_tx: raw_gen_to_alice,
+            },
+            OrderedTx {
+                tx_id: id_future,
+                account_key: [0x03; 32],
+                seq_proxy: xrpl_consensus::SeqProxy::seq(99),
+                raw_tx: raw_future,
+            },
+            OrderedTx {
+                tx_id: id_self_tem,
+                account_key: [0x04; 32],
+                seq_proxy: xrpl_consensus::SeqProxy::seq(2),
+                raw_tx: raw_self_tem,
+            },
+        ];
+
+        let req = CloseLedgerRequest {
+            parent_header: l1_hdr,
+            tx_set,
+            ordered_txs,
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let outcome = mgr.close_ledger_with_outcome(&req).unwrap();
+        assert!(outcome.applied_txs.contains(&id_gen_to_alice));
+        assert!(outcome.applied_txs.contains(&id_alice_to_bob));
+        assert_eq!(outcome.applied_txs.len(), 2);
+        assert_eq!(outcome.failed_txs, vec![id_self_tem]);
+        assert_eq!(outcome.retried_txs, vec![id_future]);
+        assert!(outcome.validation_amendments.is_empty());
+        // Two transactions applied with Fee=10 each
+        assert_eq!(outcome.header.drops, K_MAX_NATIVE_N - 20);
+    }
+
+    #[test]
+    fn close_ledger_with_outcome_supplies_amendments_on_voting_ledger_255() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        // Seed a supported DefaultYes, unenabled amendment so do_validation returns >= 1 vote
+        let unenabled_id = feature_ids::FIX_CLEANUP3_1_3;
+        assert!(!mgr.rules().enabled(&unenabled_id));
+
+        let mut hdr = mgr.lcl_snapshot().unwrap().header;
+        for seq in 2..=255u32 {
+            let req = CloseLedgerRequest {
+                parent_header: hdr,
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 100 + seq * 10,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let outcome = mgr.close_ledger_with_outcome(&req).unwrap();
+            assert_eq!(outcome.header.ledger_seq, seq);
+            if seq == 255 {
+                assert!(
+                    outcome.validation_amendments.contains(&unenabled_id),
+                    "voting ledger 255 must supply do_validation votes"
+                );
+            } else {
+                assert!(outcome.validation_amendments.is_empty());
+            }
+            hdr = outcome.header;
+        }
     }
 }

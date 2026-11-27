@@ -367,6 +367,7 @@ impl ConsensusEngine {
             prev_ledger_hash: self.prev_ledger_id,
             propose_seq: self.round.as_ref().map(|r| r.position.propose_seq),
             peer_proposals: self.curr_peer_positions.len(),
+            prev_proposers: self.prev_proposers,
             disputed_txs: self.round.as_ref().map_or(0, |r| r.disputes.len()),
             close_resolution: self.close_resolution,
             have_time_consensus: self.have_close_time_consensus,
@@ -720,8 +721,20 @@ impl ConsensusEngine {
     pub fn on_ledger_closed(
         &mut self,
         now_s: u32,
+        now_mono_ms: u64,
+        closed_header: LedgerHeader,
+    ) -> Result<Vec<ConsensusAction>, ConsensusError> {
+        self.on_ledger_closed_with_amendments(now_s, now_mono_ms, closed_header, Vec::new())
+    }
+
+    /// Completes `Processing -> Accepted` with optional flag-ledger amendment votes
+    /// (`sfAmendments` attached when `(closed_header.ledger_seq + 1) % 256 == 0`).
+    pub fn on_ledger_closed_with_amendments(
+        &mut self,
+        now_s: u32,
         _now_mono_ms: u64,
         mut closed_header: LedgerHeader,
+        validation_amendments: Vec<Hash256>,
     ) -> Result<Vec<ConsensusAction>, ConsensusError> {
         if self.phase != ConsensusPhase::Processing {
             return Err(ConsensusError::InvalidPhase {
@@ -752,6 +765,13 @@ impl ConsensusEngine {
             if let Some((pk, sk)) = &self.config.validator_keys {
                 let sign_time = now_s.max(self.last_validation_time_s.saturating_add(1));
                 self.last_validation_time_s = sign_time;
+                let amendments = if ledger_seq.saturating_add(1).is_multiple_of(256)
+                    && !validation_amendments.is_empty()
+                {
+                    Some(validation_amendments)
+                } else {
+                    None
+                };
 
                 let payload = ValidationPayload {
                     ledger_seq,
@@ -767,7 +787,7 @@ impl ConsensusEngine {
                     base_fee_drops: None,
                     reserve_base_drops: None,
                     reserve_increment_drops: None,
-                    amendments: None,
+                    amendments,
                 };
                 let mut signed_val = SignedValidation::build_and_sign(&payload, pk, sk)?;
                 signed_val.seen_time = now_s;
@@ -850,9 +870,14 @@ impl ConsensusEngine {
         for action in actions {
             match action {
                 ConsensusAction::CloseLedger(req) => {
-                    let closed = executor.close_ledger(&req)?;
+                    let outcome = executor.close_ledger_with_outcome(&req)?;
                     out.push(ConsensusAction::CloseLedger(req));
-                    let mut post = self.on_ledger_closed(now_s, now_mono_ms, closed)?;
+                    let mut post = self.on_ledger_closed_with_amendments(
+                        now_s,
+                        now_mono_ms,
+                        outcome.header,
+                        outcome.validation_amendments,
+                    )?;
                     out.append(&mut post);
                 }
                 other => out.push(other),
@@ -2038,5 +2063,128 @@ mod tests {
         assert!(actions2
             .iter()
             .any(|a| matches!(a, ConsensusAction::BroadcastProposal(_))));
+    }
+
+    #[test]
+    fn flag_ledger_validation_attaches_amendments_only_on_voting_ledger_and_tracks_prev_proposers()
+    {
+        let mut parent_254 = make_genesis();
+        parent_254.ledger_seq = 254;
+        parent_254.update_hash();
+
+        let (pk, sk) = make_key("flag-val");
+        let (peer1_pk, peer1_sk) = make_key("flag-peer-1");
+        let (peer2_pk, peer2_sk) = make_key("flag-peer-2");
+        let vote_id = Hash256([0x42; 32]);
+
+        struct VotingMockExecutor {
+            amendments: Vec<Hash256>,
+        }
+        impl LedgerExecutor for VotingMockExecutor {
+            fn close_ledger(
+                &mut self,
+                req: &CloseLedgerRequest,
+            ) -> Result<LedgerHeader, ConsensusError> {
+                MockExecutor.close_ledger(req)
+            }
+
+            fn close_ledger_with_outcome(
+                &mut self,
+                req: &CloseLedgerRequest,
+            ) -> Result<crate::adaptor::CloseLedgerResult, ConsensusError> {
+                let header = self.close_ledger(req)?;
+                let validation_amendments = if (header.ledger_seq + 1) % 256 == 0 {
+                    self.amendments.clone()
+                } else {
+                    Vec::new()
+                };
+                Ok(crate::adaptor::CloseLedgerResult {
+                    header,
+                    applied_txs: Vec::new(),
+                    failed_txs: Vec::new(),
+                    retried_txs: Vec::new(),
+                    validation_amendments,
+                })
+            }
+        }
+
+        let cfg = ConsensusConfig {
+            validator_keys: Some((pk, sk)),
+            parms: ConsensusParms {
+                ledger_idle_interval_ms: 1_000,
+                enforce_resolution_idle_floor: false,
+                ..ConsensusParms::default()
+            },
+            trusted_unl: vec![pk, peer1_pk, peer2_pk],
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 7,
+            quorum_override: None,
+        };
+
+        let mut engine = ConsensusEngine::new(cfg, parent_254.clone(), 100, 0);
+        assert_eq!(engine.consensus_info().prev_proposers, 0);
+
+        // Enter Establish on ledger 255
+        let _ = engine.timer_entry(102, 2_000);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+
+        // Two peers propose matching empty tx_set at rounded close_time
+        for (ppk, psk) in [(&peer1_pk, &peer1_sk), (&peer2_pk, &peer2_sk)] {
+            let prop = PeerProposal::sign_new(
+                Proposal::new_initial(ppk.node_id(), parent_254.hash256(), Hash256::ZERO, 100, 102),
+                ppk,
+                psk,
+            )
+            .unwrap();
+            let _ = engine.peer_proposal(102, prop).unwrap();
+        }
+        assert_eq!(engine.consensus_info().peer_proposals, 2);
+
+        let actions = engine.timer_entry(105, 5_000);
+        let mut exec = VotingMockExecutor {
+            amendments: vec![vote_id],
+        };
+        let post = engine
+            .drive_with_executor(actions, 105, 5_000, &mut exec)
+            .unwrap();
+
+        // prev_proposers updated to 2
+        assert_eq!(engine.consensus_info().prev_proposers, 2);
+
+        // Ledger 255 ((255 + 1) % 256 == 0) validation carries sfAmendments
+        let val_255 = post
+            .iter()
+            .find_map(|a| match a {
+                ConsensusAction::BroadcastValidation(v) => Some(v),
+                _ => None,
+            })
+            .expect("must broadcast validation for ledger 255");
+        assert_eq!(val_255.ledger_seq, 255);
+        assert_eq!(
+            val_255.stobject.get_vector256(&sf::AMENDMENTS),
+            Some(&[vote_id][..])
+        );
+
+        // Advance to ledger 256 (non-voting ledger): sfAmendments must be omitted
+        let l255 = engine
+            .validation_tracker()
+            .get_ledger(&val_255.ledger_hash)
+            .unwrap()
+            .clone();
+        let _ = engine.start_round(106, 6_000, l255.hash256(), l255, &[], true);
+        let sim_actions = engine.simulate(107, 7_000, Some(100));
+        let post_256 = engine
+            .drive_with_executor(sim_actions, 107, 7_000, &mut exec)
+            .unwrap();
+        let val_256 = post_256
+            .iter()
+            .find_map(|a| match a {
+                ConsensusAction::BroadcastValidation(v) => Some(v),
+                _ => None,
+            })
+            .expect("must broadcast validation for ledger 256");
+        assert_eq!(val_256.ledger_seq, 256);
+        assert!(val_256.stobject.get_vector256(&sf::AMENDMENTS).is_none());
     }
 }
