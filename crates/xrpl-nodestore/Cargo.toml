@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 xrpl-crypto.workspace = true
-xrpl-codec.workspace = true
 xrpl-shamap.workspace = true
 hex.workspace = true
 serde.workspace = true

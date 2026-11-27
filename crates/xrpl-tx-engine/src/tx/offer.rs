@@ -1,0 +1,574 @@
+//! `OfferCreate` (`ttOFFER_CREATE = 7`) and `OfferCancel` (`ttOFFER_CANCEL = 8`)
+//! transactor implementations.
+//!
+//! Matches `rippled`'s `OfferCreate.h/.cpp` and `OfferCancel.h/.cpp`.
+
+use xrpl_codec::{
+    sf, Currency, Issue, LedgerEntryType, PathSet, PathStep, STAmount, STArray, STObject,
+    K_MAX_NATIVE_N, MAX_IOU_EXP, MAX_IOU_MANTISSA,
+};
+use xrpl_crypto::{AccountId, Hash256};
+
+use crate::amendments::feature_ids;
+use crate::directory::{adjust_owner_count, book_dir_add, owner_dir_add};
+use crate::error::TxEngineError;
+use crate::flags::{
+    ApplyFlags, LSF_HIGH_AUTH, LSF_HIGH_DEEP_FREEZE, LSF_HYBRID, LSF_LOW_AUTH, LSF_LOW_DEEP_FREEZE,
+    LSF_PASSIVE, LSF_REQUIRE_AUTH, LSF_SELL, TF_FILL_OR_KILL, TF_HYBRID, TF_IMMEDIATE_OR_CANCEL,
+    TF_OFFER_CREATE_MASK, TF_PASSIVE, TF_SELL,
+};
+use crate::helpers::{
+    account_funds, account_reserve_apply, divide_rate, is_global_frozen, multiply_rate,
+    offer_delete, read_account, transfer_rate, FreezeHandling, QUALITY_ONE,
+};
+use crate::keylet::Keylet;
+use crate::ter::TER;
+use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::tx::flow::{account_in_domain, flow, OfferCrossing, Quality, K_MAX_TICK_SIZE};
+use crate::view::{ApplyView, PaymentSandbox, ReadView};
+
+/// `OfferCancel` (`ttOFFER_CANCEL = 8`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OfferCancel;
+
+impl Transactor for OfferCancel {
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.get_u32(&sf::OFFER_SEQUENCE).unwrap_or(0) == 0 {
+            return TER::TemBadSequence;
+        }
+        TER::TesSuccess
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemBadSrcAccount;
+        };
+        let offer_seq = ctx.tx.get_u32(&sf::OFFER_SEQUENCE).unwrap_or(0);
+        let Ok(Some(sle)) = read_account(ctx.view, &acct) else {
+            return TER::TerNoAccount;
+        };
+        if sle.get_u32(&sf::SEQUENCE).unwrap_or(0) <= offer_seq {
+            return TER::TemBadSequence;
+        }
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let acct = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let offer_seq = ctx
+            .tx
+            .get_u32(&sf::OFFER_SEQUENCE)
+            .ok_or(TxEngineError::MissingField("OfferSequence"))?;
+
+        let offer_k = Keylet::offer(&acct, offer_seq);
+        if let Some(sle_offer) = ctx.view.peek(&offer_k)? {
+            offer_delete(ctx.view, offer_k.key, sle_offer)
+        } else {
+            Ok(TER::TesSuccess)
+        }
+    }
+}
+
+/// `OfferCreate` (`ttOFFER_CREATE = 7`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OfferCreate;
+
+fn check_accept_asset(
+    view: &dyn ReadView,
+    flags: ApplyFlags,
+    acct: &AccountId,
+    issue: &Issue,
+) -> Result<TER, TxEngineError> {
+    let Issue::Iou { currency, issuer } = issue else {
+        return Ok(TER::TesSuccess);
+    };
+    let Some(issuer_sle) = read_account(view, issuer)? else {
+        return Ok(if flags.contains(ApplyFlags::RETRY) {
+            TER::TerNoAccount
+        } else {
+            TER::TecNoIssuer
+        });
+    };
+    if issuer == acct {
+        return Ok(TER::TesSuccess);
+    }
+    let trust_line = view.read(&Keylet::ripple_state(acct, issuer, currency))?;
+    if issuer_sle.is_flag(LSF_REQUIRE_AUTH) {
+        let Some(ref line) = trust_line else {
+            return Ok(if flags.contains(ApplyFlags::RETRY) {
+                TER::TerNoLine
+            } else {
+                TER::TecNoLine
+            });
+        };
+        let auth_flag = if acct > issuer {
+            LSF_LOW_AUTH
+        } else {
+            LSF_HIGH_AUTH
+        };
+        if !line.is_flag(auth_flag) {
+            return Ok(if flags.contains(ApplyFlags::RETRY) {
+                TER::TerNoAuth
+            } else {
+                TER::TecNoAuth
+            });
+        }
+    }
+    if let Some(line) = trust_line {
+        if line.is_flag(LSF_LOW_DEEP_FREEZE) || line.is_flag(LSF_HIGH_DEEP_FREEZE) {
+            return Ok(TER::TecFrozen);
+        }
+    }
+    Ok(TER::TesSuccess)
+}
+
+fn read_tick_size(view: &dyn ReadView, issuer: &AccountId) -> Result<u8, TxEngineError> {
+    let Some(sle) = read_account(view, issuer)? else {
+        return Ok(K_MAX_TICK_SIZE);
+    };
+    match sle.get_u8(&sf::TICK_SIZE) {
+        Some(t) if t > 0 => Ok(t),
+        _ => Ok(K_MAX_TICK_SIZE),
+    }
+}
+
+fn replay_unfunded_deletes(
+    view: &mut dyn ApplyView,
+    keys: &[Hash256],
+) -> Result<(), TxEngineError> {
+    for &key in keys {
+        if let Some(sle) = view.peek(&Keylet::offer_by_key(key))? {
+            let _ = offer_delete(view, key, sle)?;
+        }
+    }
+    Ok(())
+}
+
+impl Transactor for OfferCreate {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.contains(&sf::DOMAIN_ID) && !ctx.rules.enabled(&feature_ids::PERMISSIONED_DEX) {
+            return TER::TemDisabled;
+        }
+        TER::TesSuccess
+    }
+
+    fn flags_mask(&self, ctx: &PreflightContext<'_>) -> u32 {
+        if ctx.rules.enabled(&feature_ids::PERMISSIONED_DEX) {
+            TF_OFFER_CREATE_MASK
+        } else {
+            TF_OFFER_CREATE_MASK | TF_HYBRID
+        }
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        let tx = ctx.tx;
+
+        if tx.is_flag(TF_HYBRID) && !tx.contains(&sf::DOMAIN_ID) {
+            return TER::TemInvalidFlag;
+        }
+        if let Some(dom) = tx.get_h256(&sf::DOMAIN_ID) {
+            if ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_2_0) && dom.is_zero() {
+                return TER::TemMalformed;
+            }
+        }
+
+        if tx.is_flag(TF_IMMEDIATE_OR_CANCEL) && tx.is_flag(TF_FILL_OR_KILL) {
+            return TER::TemInvalidFlag;
+        }
+
+        if tx.get_u32(&sf::EXPIRATION) == Some(0) {
+            return TER::TemBadExpiration;
+        }
+        if tx.get_u32(&sf::OFFER_SEQUENCE) == Some(0) {
+            return TER::TemBadSequence;
+        }
+
+        let (Some(pays), Some(gets)) = (
+            tx.get_amount(&sf::TAKER_PAYS),
+            tx.get_amount(&sf::TAKER_GETS),
+        ) else {
+            return TER::TemBadAmount;
+        };
+
+        if !pays.is_legal_net() || !gets.is_legal_net() {
+            return TER::TemBadAmount;
+        }
+        if pays.is_native() && gets.is_native() {
+            return TER::TemBadOffer;
+        }
+        if pays.is_zero() || pays.is_negative() || gets.is_zero() || gets.is_negative() {
+            return TER::TemBadOffer;
+        }
+        if pays.issue() == gets.issue() {
+            return TER::TemRedundant;
+        }
+        if pays.currency().is_some_and(|c| c.is_bad_currency())
+            || gets.currency().is_some_and(|c| c.is_bad_currency())
+        {
+            return TER::TemBadCurrency;
+        }
+
+        if let Issue::Iou { issuer, .. } = pays.issue() {
+            if issuer.is_zero() || issuer == AccountId::NO_ACCOUNT {
+                return TER::TemBadIssuer;
+            }
+        }
+        if let Issue::Iou { issuer, .. } = gets.issue() {
+            if issuer.is_zero() || issuer == AccountId::NO_ACCOUNT {
+                return TER::TemBadIssuer;
+            }
+        }
+
+        TER::TesSuccess
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemBadSrcAccount;
+        };
+        let (Some(pays), Some(gets)) = (
+            ctx.tx.get_amount(&sf::TAKER_PAYS),
+            ctx.tx.get_amount(&sf::TAKER_GETS),
+        ) else {
+            return TER::TemBadAmount;
+        };
+        let Ok(Some(sle_creator)) = read_account(ctx.view, &acct) else {
+            return TER::TerNoAccount;
+        };
+
+        if let Issue::Iou { issuer, .. } = pays.issue() {
+            if is_global_frozen(ctx.view, &issuer).unwrap_or(false) {
+                return TER::TecFrozen;
+            }
+        }
+        if let Issue::Iou { issuer, .. } = gets.issue() {
+            if is_global_frozen(ctx.view, &issuer).unwrap_or(false) {
+                return TER::TecFrozen;
+            }
+        }
+
+        let psb = PaymentSandbox::from_read_view(ctx.view, ctx.flags);
+        let Ok(funds) = account_funds(&psb, &acct, &gets, FreezeHandling::ZeroIfFrozen) else {
+            return TER::TefInternal;
+        };
+        if funds.is_zero() || funds.is_negative() {
+            return TER::TecUnfundedOffer;
+        }
+
+        if let Some(cancel_seq) = ctx.tx.get_u32(&sf::OFFER_SEQUENCE) {
+            if sle_creator.get_u32(&sf::SEQUENCE).unwrap_or(0) <= cancel_seq {
+                return TER::TemBadSequence;
+            }
+        }
+
+        if let Some(exp) = ctx.tx.get_u32(&sf::EXPIRATION) {
+            if ctx.view.parent_close_time() >= exp {
+                return TER::TecExpired;
+            }
+        }
+
+        if !pays.is_native() {
+            match check_accept_asset(ctx.view, ctx.flags, &acct, &pays.issue()) {
+                Ok(ter) if !ter.is_tes_success() => return ter,
+                Err(_) => return TER::TefInternal,
+                Ok(_) => {}
+            }
+        }
+
+        if let Some(dom) = ctx.tx.get_h256(&sf::DOMAIN_ID) {
+            match account_in_domain(ctx.view, &acct, dom) {
+                Ok(true) => {}
+                Ok(false) => return TER::TecNoPermission,
+                Err(_) => return TER::TefInternal,
+            }
+        }
+
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let acct = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let mut sa_taker_pays = ctx
+            .tx
+            .get_amount(&sf::TAKER_PAYS)
+            .ok_or(TxEngineError::MissingField("TakerPays"))?;
+        let mut sa_taker_gets = ctx
+            .tx
+            .get_amount(&sf::TAKER_GETS)
+            .ok_or(TxEngineError::MissingField("TakerGets"))?;
+
+        let b_passive = ctx.tx.is_flag(TF_PASSIVE);
+        let b_ioc = ctx.tx.is_flag(TF_IMMEDIATE_OR_CANCEL);
+        let b_fok = ctx.tx.is_flag(TF_FILL_OR_KILL);
+        let b_sell = ctx.tx.is_flag(TF_SELL);
+        let b_hybrid = ctx.tx.is_flag(TF_HYBRID);
+        let domain_id = ctx.tx.get_h256(&sf::DOMAIN_ID);
+        let cancel_seq = ctx.tx.get_u32(&sf::OFFER_SEQUENCE);
+        let expiration = ctx.tx.get_u32(&sf::EXPIRATION);
+        let offer_seq = ctx
+            .tx
+            .get_u32(&sf::TICKET_SEQUENCE)
+            .unwrap_or_else(|| ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0));
+
+        let mut u_rate = STAmount::get_rate(&sa_taker_gets, &sa_taker_pays);
+        let mut psb = PaymentSandbox::new(ctx.view);
+
+        if let Some(cseq) = cancel_seq {
+            let cancel_k = Keylet::offer(&acct, cseq);
+            if let Some(sle_cancel) = psb.peek(&cancel_k)? {
+                let del_ter = offer_delete(&mut psb, cancel_k.key, sle_cancel)?;
+                if !del_ter.is_tes_success() {
+                    return Ok(del_ter);
+                }
+            }
+        }
+
+        if let Some(exp) = expiration {
+            if psb.parent_close_time() >= exp {
+                return Ok(TER::TecExpired);
+            }
+        }
+
+        if psb.rules().enabled(&feature_ids::TICK_SIZE) {
+            let mut u_tick_size = K_MAX_TICK_SIZE;
+            if let Issue::Iou { issuer, .. } = sa_taker_pays.issue() {
+                u_tick_size = u_tick_size.min(read_tick_size(&psb, &issuer)?);
+            }
+            if let Issue::Iou { issuer, .. } = sa_taker_gets.issue() {
+                u_tick_size = u_tick_size.min(read_tick_size(&psb, &issuer)?);
+            }
+            if u_tick_size < K_MAX_TICK_SIZE {
+                let rate_amt = Quality::from_amounts(&sa_taker_gets, &sa_taker_pays)
+                    .round(u_tick_size)
+                    .rate()?;
+                if b_sell {
+                    sa_taker_pays = sa_taker_gets.mul(&rate_amt, Some(sa_taker_pays.issue()))?;
+                } else {
+                    sa_taker_gets = sa_taker_pays.div(&rate_amt, Some(sa_taker_gets.issue()))?;
+                }
+                if sa_taker_gets.is_zero() || sa_taker_pays.is_zero() {
+                    psb.into_commit().apply_to_parent(ctx.view)?;
+                    return Ok(TER::TesSuccess);
+                }
+                u_rate = STAmount::get_rate(&sa_taker_gets, &sa_taker_pays);
+            }
+        }
+
+        let taker_in = sa_taker_gets;
+        let taker_out = sa_taker_pays;
+
+        let in_start_balance = account_funds(&psb, &acct, &taker_in, FreezeHandling::ZeroIfFrozen)?;
+        if in_start_balance.is_zero() || in_start_balance.is_negative() {
+            return Ok(TER::TecUnfundedOffer);
+        }
+
+        let gateway_xfer_rate = match taker_in.issue() {
+            Issue::Iou { issuer, .. } if issuer != acct => transfer_rate(&psb, &issuer)?,
+            _ => QUALITY_ONE,
+        };
+        let mut send_max = multiply_rate(&taker_in, gateway_xfer_rate, true)?;
+        let threshold_in = send_max;
+        let mut threshold = Quality::from_amounts(&taker_out, &threshold_in);
+        if b_passive {
+            threshold = threshold.next_better();
+        }
+        if send_max > in_start_balance {
+            send_max = in_start_balance;
+        }
+
+        let paths = if !taker_in.is_native() && !taker_out.is_native() {
+            PathSet(vec![vec![PathStep::currency_issuer(Currency::XRP, None)]])
+        } else {
+            PathSet::new()
+        };
+
+        let (offer_crossing, deliver) = if b_sell {
+            let max_deliv = match taker_out.issue() {
+                Issue::Xrp => STAmount::xrp(K_MAX_NATIVE_N)?,
+                Issue::Iou { currency, issuer } => STAmount::iou_from_u64(
+                    MAX_IOU_MANTISSA / 2,
+                    i32::from(MAX_IOU_EXP),
+                    false,
+                    currency,
+                    issuer,
+                )?,
+                Issue::Mpt { .. } => return Ok(TER::TemDisabled),
+            };
+            (OfferCrossing::Sell, max_deliv)
+        } else {
+            (OfferCrossing::Yes, taker_out)
+        };
+
+        let mut flow_sb = PaymentSandbox::new(&psb);
+        let flow_out = flow(
+            &mut flow_sb,
+            deliver,
+            acct,
+            acct,
+            if paths.is_empty() { None } else { Some(&paths) },
+            true,
+            !b_fok,
+            true,
+            offer_crossing,
+            Some(threshold),
+            Some(send_max),
+            domain_id,
+        )?;
+        flow_sb.into_commit().apply_to_parent(&mut psb)?;
+        let unfunded_deletes = flow_out.removable_offers;
+
+        for &rm_key in &unfunded_deletes {
+            if let Some(sle) = psb.peek(&Keylet::offer_by_key(rm_key))? {
+                let _ = offer_delete(&mut psb, rm_key, sle)?;
+            }
+        }
+
+        let (mut after_in, mut after_out) = (taker_in, taker_out);
+        if flow_out.ter.is_tes_success() {
+            let taker_in_balance =
+                account_funds(&psb, &acct, &taker_in, FreezeHandling::ZeroIfFrozen)?;
+            if taker_in_balance.is_zero() || taker_in_balance.is_negative() {
+                after_in = STAmount::zero_for_issue(taker_in.issue());
+                after_out = STAmount::zero_for_issue(taker_out.issue());
+            } else {
+                let rate_amt = Quality::from_amounts(&taker_out, &taker_in).rate()?;
+                if b_sell {
+                    let non_gateway_in = divide_rate(&flow_out.actual_in, gateway_xfer_rate, true)?;
+                    after_in = taker_in.sub(&non_gateway_in)?;
+                    if after_in.is_negative() {
+                        after_in = STAmount::zero_for_issue(taker_in.issue());
+                    }
+                    after_out =
+                        after_in.div_round_strict(&rate_amt, Some(taker_out.issue()), false)?;
+                } else {
+                    after_out = taker_out.sub(&flow_out.actual_out)?;
+                    if after_out.is_negative() {
+                        after_out = STAmount::zero_for_issue(taker_out.issue());
+                    }
+                    after_in = after_out.mul_round(&rate_amt, Some(taker_in.issue()), true)?;
+                }
+            }
+        }
+
+        let crossed = after_in != taker_in || after_out != taker_out;
+        if after_in.is_negative() || after_out.is_negative() {
+            return Ok(TER::TefInternal);
+        }
+        if after_in.is_zero() || after_out.is_zero() {
+            psb.into_commit().apply_to_parent(ctx.view)?;
+            return Ok(TER::TesSuccess);
+        }
+
+        sa_taker_pays = after_out;
+        sa_taker_gets = after_in;
+
+        if b_fok || (b_ioc && !crossed) {
+            drop(psb);
+            replay_unfunded_deletes(ctx.view, &unfunded_deletes)?;
+            return Ok(TER::TecKilled);
+        }
+        if b_ioc {
+            psb.into_commit().apply_to_parent(ctx.view)?;
+            return Ok(TER::TesSuccess);
+        }
+
+        let sle_creator = psb
+            .peek(&Keylet::account(&acct))?
+            .ok_or(TxEngineError::MissingField("AccountRoot"))?;
+        let reserve = account_reserve_apply(&psb, &sle_creator, 1);
+        if ctx.pre_fee_balance < reserve {
+            if !crossed {
+                return Ok(TER::TecInsufReserveOffer);
+            }
+            psb.into_commit().apply_to_parent(ctx.view)?;
+            return Ok(TER::TesSuccess);
+        }
+
+        let offer_keylet = Keylet::offer(&acct, offer_seq);
+        let Some(owner_node) = owner_dir_add(&mut psb, &acct, offer_keylet.key)? else {
+            return Ok(TER::TecDirFull);
+        };
+        let _ = adjust_owner_count(&mut psb, &acct, 1)?;
+
+        let pays_issue = sa_taker_pays.issue();
+        let gets_issue = sa_taker_gets.issue();
+        let book_dir = Keylet::quality(&Keylet::book(&pays_issue, &gets_issue, domain_id), u_rate);
+        let Some(book_node) = book_dir_add(
+            &mut psb,
+            &book_dir,
+            offer_keylet.key,
+            &pays_issue,
+            &gets_issue,
+            u_rate,
+            domain_id,
+        )?
+        else {
+            return Ok(TER::TecDirFull);
+        };
+
+        let mut sle_offer = STObject::new();
+        sle_offer.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())?;
+        let mut offer_flags = 0u32;
+        if b_passive {
+            offer_flags |= LSF_PASSIVE;
+        }
+        if b_sell {
+            offer_flags |= LSF_SELL;
+        }
+        if b_hybrid {
+            offer_flags |= LSF_HYBRID;
+        }
+        sle_offer.set_u32(sf::FLAGS, offer_flags)?;
+        sle_offer.set_account(sf::ACCOUNT, acct)?;
+        sle_offer.set_u32(sf::SEQUENCE, offer_seq)?;
+        sle_offer.set_h256(sf::BOOK_DIRECTORY, book_dir.key)?;
+        sle_offer.set_amount(sf::TAKER_PAYS, sa_taker_pays)?;
+        sle_offer.set_amount(sf::TAKER_GETS, sa_taker_gets)?;
+        sle_offer.set_u64(sf::OWNER_NODE, owner_node)?;
+        sle_offer.set_u64(sf::BOOK_NODE, book_node)?;
+        if let Some(exp) = expiration {
+            sle_offer.set_u32(sf::EXPIRATION, exp)?;
+        }
+        if let Some(dom) = domain_id {
+            sle_offer.set_h256(sf::DOMAIN_ID, dom)?;
+        }
+
+        if b_hybrid {
+            let open_rate = if psb.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0) {
+                u_rate
+            } else {
+                STAmount::get_rate(&sa_taker_gets, &sa_taker_pays)
+            };
+            let open_dir =
+                Keylet::quality(&Keylet::book(&pays_issue, &gets_issue, None), open_rate);
+            let Some(open_node) = book_dir_add(
+                &mut psb,
+                &open_dir,
+                offer_keylet.key,
+                &pays_issue,
+                &gets_issue,
+                open_rate,
+                None,
+            )?
+            else {
+                return Ok(TER::TecDirFull);
+            };
+            let mut book_arr = STArray::new();
+            let mut book_info = STObject::new();
+            book_info.set_h256(sf::BOOK_DIRECTORY, open_dir.key)?;
+            book_info.set_u64(sf::BOOK_NODE, open_node)?;
+            book_arr.push(sf::BOOK, book_info)?;
+            sle_offer.set_array(sf::ADDITIONAL_BOOKS, book_arr)?;
+        }
+
+        psb.insert(offer_keylet.key, sle_offer)?;
+        psb.into_commit().apply_to_parent(ctx.view)?;
+        Ok(TER::TesSuccess)
+    }
+}

@@ -879,7 +879,6 @@ dependencies = [
  "hex",
  "serde",
  "thiserror",
- "xrpl-codec",
  "xrpl-crypto",
  "xrpl-shamap",
 ]

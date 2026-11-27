@@ -1,0 +1,273 @@
+//! Closed-ledger snapshot persistence (`LedgerHeader` + `State` / `TransactionWithMeta` `SHAMap`s).
+
+use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapError, SHAMapKind};
+
+use crate::error::NodeStoreError;
+use crate::object::{NodeObject, NodeObjectType};
+use crate::store::NodeStore;
+
+/// Hydrated immutable closed-ledger snapshot loaded from a [`NodeStore`].
+#[derive(Debug, Clone)]
+pub struct LedgerSnapshot {
+    /// Canonical `LedgerHeader` decoded from `HotLedger` (`LWR\0 || 118B`).
+    pub header: LedgerHeader,
+    /// Immutable account state `SHAMap` (`SHAMapKind::State`).
+    pub state_map: SHAMap,
+    /// Immutable transaction-with-metadata `SHAMap` (`SHAMapKind::TransactionWithMeta`).
+    pub tx_map: SHAMap,
+}
+
+/// Persists all nodes of `map` (or only nodes differing from `base` when `base` is `Some`)
+/// into `store`, returning the number of [`NodeObject`]s written.
+///
+/// Empty `State` leaves (`info.hash == [0u8; 32]`) are skipped because `DecodedNode`
+/// rejects 0-byte leaf payloads and empty branches are represented by `[0u8; 32]`
+/// in parent inner nodes.
+pub fn save_shamap(
+    store: &dyn NodeStore,
+    map: &SHAMap,
+    base: Option<&SHAMap>,
+) -> Result<usize, NodeStoreError> {
+    let mut objs = Vec::new();
+    collect_shamap_objects(map, base, &mut objs)?;
+    let count = objs.len();
+    if !objs.is_empty() {
+        store.store_batch(&objs)?;
+    }
+    Ok(count)
+}
+
+/// Hydrates an immutable [`SHAMap`] of `kind` rooted at `root_hash` from `store`.
+///
+/// If `root_hash == [0u8; 32]`, returns an immediately complete empty immutable [`SHAMap`]
+/// without querying `store`.
+///
+/// Accepts the expected SHAMap node type (`HotAccountNode` for `State`,
+/// `HotTransactionNode` for transaction trees) or `HotUnknown (0)` (matching
+/// `rippled` NuDB v1 inner-node decompression), while rejecting unrelated types
+/// such as `HotLedger`, `HotTransaction`, or cross-tree node types.
+pub fn load_shamap(
+    store: &dyn NodeStore,
+    kind: SHAMapKind,
+    root_hash: [u8; 32],
+) -> Result<SHAMap, NodeStoreError> {
+    let mut map = SHAMap::new_syncing(kind, root_hash);
+    if root_hash == [0u8; 32] {
+        map.set_immutable();
+        return Ok(map);
+    }
+
+    let expected_type = expected_node_object_type(kind);
+    let root_obj = store
+        .fetch(&root_hash)?
+        .ok_or(NodeStoreError::MissingNode { hash: root_hash })?;
+    validate_shamap_object_type(root_obj.object_type, expected_type)?;
+    map.add_root_node_prefixed(&root_obj.data)?;
+
+    while !map.is_complete() {
+        let missing = map.missing_nodes(256);
+        if missing.is_empty() {
+            return Err(NodeStoreError::InvalidObject(
+                "incomplete SHAMap reported no missing nodes".to_owned(),
+            ));
+        }
+        for (id, hash) in missing {
+            let obj = store
+                .fetch(&hash)?
+                .ok_or(NodeStoreError::MissingNode { hash })?;
+            validate_shamap_object_type(obj.object_type, expected_type)?;
+            map.add_known_node_prefixed(&id, &obj.data)?;
+        }
+    }
+
+    map.set_immutable();
+    Ok(map)
+}
+
+/// Persists a full closed ledger (`state_map`, `tx_map`, and `HotLedger` header)
+/// into `store`, returning the total number of [`NodeObject`]s submitted.
+///
+/// Tree nodes are always persisted *before* the `HotLedger` header and `seq -> hash`
+/// mapping so a visible ledger header never points to unpersisted tree nodes.
+pub fn save_ledger(
+    store: &dyn NodeStore,
+    header: &LedgerHeader,
+    state_map: &SHAMap,
+    tx_map: &SHAMap,
+) -> Result<usize, NodeStoreError> {
+    save_ledger_with_base(store, header, state_map, None, tx_map)
+}
+
+/// Incrementally persists a closed ledger into `store`, writing only `state_map`
+/// nodes that differ from `prev_state_map` (via `SHAMap::visit_new_nodes`), plus
+/// `tx_map` nodes and the `HotLedger` header.
+pub fn save_ledger_with_base(
+    store: &dyn NodeStore,
+    header: &LedgerHeader,
+    state_map: &SHAMap,
+    prev_state_map: Option<&SHAMap>,
+    tx_map: &SHAMap,
+) -> Result<usize, NodeStoreError> {
+    validate_ledger_header_and_maps(header, state_map, prev_state_map, tx_map)?;
+
+    let mut tree_objs = Vec::new();
+    collect_shamap_objects(state_map, prev_state_map, &mut tree_objs)?;
+    collect_shamap_objects(tx_map, None, &mut tree_objs)?;
+
+    if !tree_objs.is_empty() {
+        store.store_batch(&tree_objs)?;
+    }
+
+    let ledger_obj = NodeObject::from_ledger_header(header);
+    store.store(ledger_obj)?;
+    store.record_ledger_seq(header.ledger_seq, header.hash)?;
+
+    Ok(tree_objs.len() + 1)
+}
+
+/// Loads a closed [`LedgerSnapshot`] by `ledger_hash`, returning `Ok(None)` if
+/// the `HotLedger` object is not present in `store`.
+///
+/// Returns `Err` if the header is corrupt/wrong-type, or if any referenced node in
+/// `state_map` or `tx_map` is missing, corrupt, wrong-type, or fails hash verification.
+pub fn load_ledger(
+    store: &dyn NodeStore,
+    ledger_hash: &[u8; 32],
+) -> Result<Option<LedgerSnapshot>, NodeStoreError> {
+    let Some(obj) = store.fetch(ledger_hash)? else {
+        return Ok(None);
+    };
+    if obj.object_type != NodeObjectType::HotLedger {
+        return Err(NodeStoreError::UnexpectedObjectType {
+            expected: "HotLedger",
+            actual: obj.object_type,
+        });
+    }
+
+    let header = LedgerHeader::decode_prefixed(&obj.data, false)?;
+    if header.hash != *ledger_hash {
+        return Err(NodeStoreError::SHAMap(SHAMapError::HashMismatch {
+            expected: *ledger_hash,
+            actual: header.hash,
+        }));
+    }
+
+    let state_map = load_shamap(store, SHAMapKind::State, header.account_hash)?;
+    let tx_map = load_shamap(store, SHAMapKind::TransactionWithMeta, header.tx_hash)?;
+
+    Ok(Some(LedgerSnapshot {
+        header,
+        state_map,
+        tx_map,
+    }))
+}
+
+/// Loads a closed [`LedgerSnapshot`] by ledger sequence number using `store`'s
+/// sequence index, returning `Ok(None)` if the sequence is unknown or absent.
+pub fn load_ledger_by_seq(
+    store: &dyn NodeStore,
+    seq: u32,
+) -> Result<Option<LedgerSnapshot>, NodeStoreError> {
+    let Some(hash) = store.fetch_ledger_hash_by_seq(seq)? else {
+        return Ok(None);
+    };
+    load_ledger(store, &hash)
+}
+
+fn validate_ledger_header_and_maps(
+    header: &LedgerHeader,
+    state_map: &SHAMap,
+    prev_state_map: Option<&SHAMap>,
+    tx_map: &SHAMap,
+) -> Result<(), NodeStoreError> {
+    let computed_hash = compute_ledger_header_hash(header);
+    if header.hash != computed_hash {
+        return Err(NodeStoreError::InvalidObject(format!(
+            "LedgerHeader hash mismatch: header has {}, computed {}",
+            hex::encode_upper(header.hash),
+            hex::encode_upper(computed_hash)
+        )));
+    }
+    if state_map.kind() != SHAMapKind::State {
+        return Err(NodeStoreError::InvalidObject(format!(
+            "expected SHAMapKind::State for state_map, got {:?}",
+            state_map.kind()
+        )));
+    }
+    if let Some(prev) = prev_state_map {
+        if prev.kind() != SHAMapKind::State {
+            return Err(NodeStoreError::InvalidObject(format!(
+                "expected SHAMapKind::State for prev_state_map, got {:?}",
+                prev.kind()
+            )));
+        }
+    }
+    if tx_map.kind() != SHAMapKind::TransactionWithMeta {
+        return Err(NodeStoreError::InvalidObject(format!(
+            "expected SHAMapKind::TransactionWithMeta for tx_map, got {:?}",
+            tx_map.kind()
+        )));
+    }
+
+    let state_root = state_map.root_hash();
+    if header.account_hash != state_root {
+        return Err(NodeStoreError::InvalidObject(format!(
+            "LedgerHeader account_hash {} does not match state_map root {}",
+            hex::encode_upper(header.account_hash),
+            hex::encode_upper(state_root)
+        )));
+    }
+
+    let tx_root = tx_map.root_hash();
+    if header.tx_hash != tx_root {
+        return Err(NodeStoreError::InvalidObject(format!(
+            "LedgerHeader tx_hash {} does not match tx_map root {}",
+            hex::encode_upper(header.tx_hash),
+            hex::encode_upper(tx_root)
+        )));
+    }
+
+    Ok(())
+}
+
+fn collect_shamap_objects(
+    map: &SHAMap,
+    base: Option<&SHAMap>,
+    out: &mut Vec<NodeObject>,
+) -> Result<(), NodeStoreError> {
+    let kind = map.kind();
+    map.visit_new_nodes(base, |info| {
+        if info.hash != [0u8; 32] {
+            out.push(NodeObject::from_shamap_node(kind, info));
+        }
+        true
+    })?;
+    Ok(())
+}
+
+const fn expected_node_object_type(kind: SHAMapKind) -> NodeObjectType {
+    match kind {
+        SHAMapKind::State => NodeObjectType::HotAccountNode,
+        SHAMapKind::TransactionNoMeta | SHAMapKind::TransactionWithMeta => {
+            NodeObjectType::HotTransactionNode
+        }
+    }
+}
+
+fn validate_shamap_object_type(
+    actual: NodeObjectType,
+    expected: NodeObjectType,
+) -> Result<(), NodeStoreError> {
+    if actual == expected || actual == NodeObjectType::HotUnknown {
+        return Ok(());
+    }
+    let expected_str = match expected {
+        NodeObjectType::HotAccountNode => "HotAccountNode or HotUnknown",
+        NodeObjectType::HotTransactionNode => "HotTransactionNode or HotUnknown",
+        _ => "SHAMap node type",
+    };
+    Err(NodeStoreError::UnexpectedObjectType {
+        expected: expected_str,
+        actual,
+    })
+}

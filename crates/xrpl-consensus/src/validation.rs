@@ -1,0 +1,1364 @@
+//! Canonical `STValidation` (`VAL\0`), `SeqEnforcer` Byzantine checks, UNL quorum, and `ValidationTracker`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use xrpl_codec::{
+    deserialize, serialize, sf, sign_validation, verify_validation_signature, STAmount, STObject,
+    VF_FULLY_CANONICAL_SIG, VF_FULL_VALIDATION,
+};
+use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, NodePublicKey};
+use xrpl_shamap::LedgerHeader;
+
+use crate::error::ConsensusError;
+use crate::parms::ConsensusParms;
+use crate::trie::{LedgerHistory, LedgerTrie};
+
+/// Minimum serialized byte size accepted for a peer validation (`PeerImp.cpp:2466`).
+pub const MIN_VALIDATION_WIRE_BYTES: usize = 50;
+
+/// Outcome of submitting a validation to [`ValidationTracker::add`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ValStatus {
+    /// Validation is current and was accepted as the latest from this validator.
+    Current,
+    /// Validation is outside freshness bounds or older than an already-seen validation.
+    Stale,
+    /// Validation sequence is `<=` the largest sequence previously seen from this validator.
+    BadSeq,
+    /// Duplicate validation for the same `(seq, ledger_hash, sign_time)` with a different `cookie`.
+    Multiple,
+    /// Conflicting validation for the same `seq` (different `ledger_hash` or different `sign_time`).
+    Conflicting,
+}
+
+/// Checks whether a validation with `(sign_time_s, seen_time_s)` is current at `now_s`
+/// (`rippled::isCurrent`), using signed arithmetic to avoid underflow/overflow.
+#[must_use]
+pub fn is_current_validation(
+    parms: &ConsensusParms,
+    now_s: u32,
+    sign_time_s: u32,
+    seen_time_s: u32,
+) -> bool {
+    let now = i64::from(now_s);
+    let sign = i64::from(sign_time_s);
+    let seen = i64::from(seen_time_s);
+    let early = i64::from(parms.validation_valid_early_s);
+    let wall = i64::from(parms.validation_valid_wall_s);
+    let local = i64::from(parms.validation_valid_local_s);
+
+    sign > (now - early) && sign < (now + wall) && (seen == 0 || seen < (now + local))
+}
+
+/// Computes the UNL validation quorum (`rippled::ValidatorList::calculateQuorum`):
+/// `max(ceil(0.8 * effective_unl_size), ceil(0.6 * unl_size))`.
+#[must_use]
+pub const fn calculate_quorum(unl_size: usize, effective_unl_size: usize) -> usize {
+    if unl_size == 0 {
+        return 0;
+    }
+    let eff = (effective_unl_size.saturating_mul(80)).saturating_add(99) / 100;
+    let abs_min = (unl_size.saturating_mul(60)).saturating_add(99) / 100;
+    let q = if eff > abs_min { eff } else { abs_min };
+    if q == 0 {
+        1
+    } else {
+        q
+    }
+}
+
+/// Enforces monotonically increasing validation sequence numbers per validator within
+/// the `validation_set_expires_s` window (`rippled::SeqEnforcer`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeqEnforcer {
+    largest: u32,
+    when_s: u32,
+    initialized: bool,
+}
+
+impl SeqEnforcer {
+    /// Returns the largest sequence number recorded (or `0` if none/expired).
+    #[must_use]
+    pub const fn largest(&self) -> u32 {
+        self.largest
+    }
+
+    /// Attempts to advance the sequence watermark to `seq` at `now_s`.
+    ///
+    /// Resets the watermark if `now_s > when_s + expires_s`. Returns `false` if
+    /// `seq <= largest` (after any expiration reset).
+    pub fn try_advance(&mut self, now_s: u32, seq: u32, expires_s: u32) -> bool {
+        if self.initialized && now_s > self.when_s.saturating_add(expires_s) {
+            self.largest = 0;
+        }
+        if seq <= self.largest {
+            return false;
+        }
+        self.largest = seq;
+        self.when_s = now_s;
+        self.initialized = true;
+        true
+    }
+}
+
+/// Builder payload for constructing and signing a canonical `STValidation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationPayload {
+    /// Ledger sequence number (`sfLedgerSequence`).
+    pub ledger_seq: u32,
+    /// Canonical `LWR\0` ledger hash (`sfLedgerHash`).
+    pub ledger_hash: Hash256,
+    /// Validation signing timestamp in Ripple seconds (`sfSigningTime`).
+    pub signing_time: u32,
+    /// Whether this is a full validation (`VF_FULL_VALIDATION` flag).
+    pub is_full: bool,
+    /// Consensus transaction set root hash (`sfConsensusHash`).
+    pub consensus_hash: Option<Hash256>,
+    /// Ledger close time (`sfCloseTime`).
+    pub close_time: Option<u32>,
+    /// Ephemeral validation cookie (`sfCookie`).
+    pub cookie: Option<u64>,
+    /// Most recent validated ledger hash (`sfValidatedHash`).
+    pub validated_hash: Option<Hash256>,
+    /// Local load fee multiplier (`sfLoadFee`).
+    pub load_fee: Option<u32>,
+    /// Server software version (`sfServerVersion`).
+    pub server_version: Option<u64>,
+    /// Proposed base fee in drops (`sfBaseFeeDrops`).
+    pub base_fee_drops: Option<u64>,
+    /// Proposed base reserve in drops (`sfReserveBaseDrops`).
+    pub reserve_base_drops: Option<u64>,
+    /// Proposed owner reserve increment in drops (`sfReserveIncrementDrops`).
+    pub reserve_increment_drops: Option<u64>,
+    /// Proposed enabled amendment hashes (`sfAmendments`).
+    pub amendments: Option<Vec<Hash256>>,
+}
+
+/// Canonical, signed `STValidation` (`VAL\0`) wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedValidation {
+    /// Underlying canonical `STObject`.
+    pub stobject: STObject,
+    /// Canonical binary serialization of `stobject`.
+    pub raw_bytes: Vec<u8>,
+    /// `sfFlags` value.
+    pub flags: u32,
+    /// `sfLedgerSequence`.
+    pub ledger_seq: u32,
+    /// `sfLedgerHash`.
+    pub ledger_hash: Hash256,
+    /// `sfSigningTime`.
+    pub signing_time: u32,
+    /// Optional `sfConsensusHash`.
+    pub consensus_hash: Option<Hash256>,
+    /// Optional `sfCloseTime`.
+    pub close_time: Option<u32>,
+    /// Optional `sfValidatedHash`.
+    pub validated_hash: Option<Hash256>,
+    /// Optional `sfCookie`.
+    pub cookie: u64,
+    /// Signer 33-byte node public key (`sfSigningPubKey`).
+    pub signer_pub_key: NodePublicKey,
+    /// Derived 20-byte node ID (`RIPEMD160(SHA256(signer_pub_key))`).
+    pub node_id: [u8; 20],
+    /// Whether `VF_FULL_VALIDATION` is set.
+    pub is_full: bool,
+    /// Whether this validation is currently trusted (in UNL).
+    pub trusted: bool,
+    /// Local Ripple time (seconds) when this validation was received
+    /// (initialized to `signing_time` when self-signed).
+    pub seen_time: u32,
+}
+
+impl SignedValidation {
+    /// Builds, signs (`VAL\0`), and serializes a canonical `STValidation`.
+    pub fn build_and_sign(
+        payload: &ValidationPayload,
+        pk: &NodePublicKey,
+        sk: &NodePrivateKey,
+    ) -> Result<Self, ConsensusError> {
+        let derived = sk.derive_public_key(pk.key_type())?;
+        if derived != *pk {
+            return Err(ConsensusError::InvalidValidation(
+                "private key does not match validation public key".to_owned(),
+            ));
+        }
+
+        let mut obj = STObject::new();
+        let flags = if payload.is_full {
+            VF_FULL_VALIDATION
+        } else {
+            0
+        };
+        obj.set_u32(sf::FLAGS, flags)?;
+        obj.set_u32(sf::LEDGER_SEQUENCE, payload.ledger_seq)?;
+        obj.set_h256(sf::LEDGER_HASH, payload.ledger_hash)?;
+        obj.set_u32(sf::SIGNING_TIME, payload.signing_time)?;
+
+        if let Some(ch) = payload.consensus_hash {
+            obj.set_h256(sf::CONSENSUS_HASH, ch)?;
+        }
+        if let Some(ct) = payload.close_time {
+            obj.set_u32(sf::CLOSE_TIME, ct)?;
+        }
+        if let Some(cookie) = payload.cookie {
+            obj.set_u64(sf::COOKIE, cookie)?;
+        }
+        if let Some(vh) = payload.validated_hash {
+            obj.set_h256(sf::VALIDATED_HASH, vh)?;
+        }
+        if let Some(lf) = payload.load_fee {
+            obj.set_u32(sf::LOAD_FEE, lf)?;
+        }
+        if let Some(sv) = payload.server_version {
+            obj.set_u64(sf::SERVER_VERSION, sv)?;
+        }
+        if let Some(bf) = payload.base_fee_drops {
+            obj.set_amount(sf::BASE_FEE_DROPS, STAmount::xrp(bf)?)?;
+        }
+        if let Some(rb) = payload.reserve_base_drops {
+            obj.set_amount(sf::RESERVE_BASE_DROPS, STAmount::xrp(rb)?)?;
+        }
+        if let Some(ri) = payload.reserve_increment_drops {
+            obj.set_amount(sf::RESERVE_INCREMENT_DROPS, STAmount::xrp(ri)?)?;
+        }
+        if let Some(ref amendments) = payload.amendments {
+            obj.set_vector256(sf::AMENDMENTS, amendments.clone())?;
+        }
+
+        sign_validation(&mut obj, pk.as_public_key(), sk.as_secret_key())?;
+        Self::from_stobject(obj, payload.signing_time)
+    }
+
+    /// Parses canonical wire bytes, verifies the `VAL\0` signature, and wraps into [`SignedValidation`].
+    pub fn from_bytes(bytes: &[u8], seen_time: u32) -> Result<Self, ConsensusError> {
+        if bytes.len() < MIN_VALIDATION_WIRE_BYTES {
+            return Err(ConsensusError::InvalidValidation(format!(
+                "validation too short: {} bytes (minimum {})",
+                bytes.len(),
+                MIN_VALIDATION_WIRE_BYTES
+            )));
+        }
+        let obj = deserialize(bytes)?;
+        let mut val = Self::from_stobject(obj, seen_time)?;
+        val.raw_bytes = bytes.to_vec();
+        Ok(val)
+    }
+
+    /// Validates required fields and `VAL\0` signature on an already-deserialized `STObject`.
+    pub fn from_stobject(stobject: STObject, seen_time: u32) -> Result<Self, ConsensusError> {
+        let flags = stobject
+            .get_u32(&sf::FLAGS)
+            .ok_or_else(|| ConsensusError::InvalidValidation("missing sfFlags".to_owned()))?;
+        let ledger_seq = stobject.get_u32(&sf::LEDGER_SEQUENCE).ok_or_else(|| {
+            ConsensusError::InvalidValidation("missing sfLedgerSequence".to_owned())
+        })?;
+        let ledger_hash = stobject
+            .get_h256(&sf::LEDGER_HASH)
+            .ok_or_else(|| ConsensusError::InvalidValidation("missing sfLedgerHash".to_owned()))?;
+        let signing_time = stobject
+            .get_u32(&sf::SIGNING_TIME)
+            .ok_or_else(|| ConsensusError::InvalidValidation("missing sfSigningTime".to_owned()))?;
+        let pk_bytes = stobject.get_vl(&sf::SIGNING_PUB_KEY).ok_or_else(|| {
+            ConsensusError::InvalidValidation("missing sfSigningPubKey".to_owned())
+        })?;
+        let _sig_bytes = stobject
+            .get_vl(&sf::SIGNATURE)
+            .ok_or_else(|| ConsensusError::InvalidValidation("missing sfSignature".to_owned()))?;
+
+        let signer_pub_key = NodePublicKey::from_slice(pk_bytes)?;
+        if signer_pub_key.key_type() == KeyType::Secp256k1 && (flags & VF_FULLY_CANONICAL_SIG) == 0
+        {
+            return Err(ConsensusError::InvalidValidation(
+                "secp256k1 validation missing VF_FULLY_CANONICAL_SIG flag".to_owned(),
+            ));
+        }
+
+        if !verify_validation_signature(&stobject)? {
+            return Err(ConsensusError::InvalidValidation(
+                "VAL\\0 signature verification failed".to_owned(),
+            ));
+        }
+
+        let raw_bytes = serialize(&stobject)?;
+        let node_id = signer_pub_key.node_id();
+        let consensus_hash = stobject.get_h256(&sf::CONSENSUS_HASH);
+        let close_time = stobject.get_u32(&sf::CLOSE_TIME);
+        let validated_hash = stobject.get_h256(&sf::VALIDATED_HASH);
+        let cookie = stobject.get_u64(&sf::COOKIE).unwrap_or(0);
+        let is_full = (flags & VF_FULL_VALIDATION) != 0;
+
+        Ok(Self {
+            stobject,
+            raw_bytes,
+            flags,
+            ledger_seq,
+            ledger_hash,
+            signing_time,
+            consensus_hash,
+            close_time,
+            validated_hash,
+            cookie,
+            signer_pub_key,
+            node_id,
+            is_full,
+            trusted: false,
+            seen_time,
+        })
+    }
+
+    /// Re-verifies the `VAL\0` cryptographic signature of this validation.
+    pub fn verify(&self) -> Result<bool, ConsensusError> {
+        Ok(verify_validation_signature(&self.stobject)?)
+    }
+
+    /// Returns the canonical serialized wire bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> &[u8] {
+        &self.raw_bytes
+    }
+}
+
+/// Tracks trusted and untrusted peer validations, Byzantine anomalies (`SeqEnforcer`),
+/// ledger ancestry (`LedgerTrie`), and UNL quorum status.
+#[derive(Debug, Clone)]
+pub struct ValidationTracker {
+    parms: ConsensusParms,
+    trusted_unl: BTreeMap<[u8; 20], NodePublicKey>,
+    negative_unl: HashSet<[u8; 20]>,
+    known_ledgers: HashMap<Hash256, LedgerHeader>,
+    current: HashMap<[u8; 20], SignedValidation>,
+    by_ledger: HashMap<Hash256, HashMap<[u8; 20], SignedValidation>>,
+    by_ledger_last_access: HashMap<Hash256, u32>,
+    by_seq: HashMap<u32, HashMap<[u8; 20], SignedValidation>>,
+    by_seq_last_access: HashMap<u32, u32>,
+    seq_enforcers: HashMap<[u8; 20], SeqEnforcer>,
+    local_seq_enforcer: SeqEnforcer,
+    trie: LedgerTrie,
+    acquiring: HashMap<(u32, Hash256), HashSet<[u8; 20]>>,
+    last_ledger: HashMap<[u8; 20], LedgerHistory>,
+}
+
+impl ValidationTracker {
+    /// Creates a new [`ValidationTracker`] with the given trusted UNL keys and parameters.
+    #[must_use]
+    pub fn new(trusted_unl: Vec<NodePublicKey>, parms: ConsensusParms) -> Self {
+        let unl_map = trusted_unl
+            .into_iter()
+            .map(|pk| (pk.node_id(), pk))
+            .collect();
+        Self {
+            parms,
+            trusted_unl: unl_map,
+            negative_unl: HashSet::new(),
+            known_ledgers: HashMap::new(),
+            current: HashMap::new(),
+            by_ledger: HashMap::new(),
+            by_ledger_last_access: HashMap::new(),
+            by_seq: HashMap::new(),
+            by_seq_last_access: HashMap::new(),
+            seq_enforcers: HashMap::new(),
+            local_seq_enforcer: SeqEnforcer::default(),
+            trie: LedgerTrie::new(),
+            acquiring: HashMap::new(),
+            last_ledger: HashMap::new(),
+        }
+    }
+
+    /// Returns the number of validators in the active UNL.
+    #[must_use]
+    pub fn unl_size(&self) -> usize {
+        self.trusted_unl.len()
+    }
+
+    /// Returns the list of trusted validator `node_id`s.
+    #[must_use]
+    pub fn trusted_node_ids(&self) -> Vec<[u8; 20]> {
+        self.trusted_unl.keys().copied().collect()
+    }
+
+    /// Returns `true` if `node_id` is in the trusted UNL.
+    #[must_use]
+    pub fn is_trusted(&self, node_id: &[u8; 20]) -> bool {
+        self.trusted_unl.contains_key(node_id)
+    }
+
+    /// Returns the current UNL validation quorum (`>= 80%` effective, `>= 60%` absolute).
+    #[must_use]
+    pub fn quorum(&self) -> usize {
+        let total = self.trusted_unl.len();
+        let disabled = self
+            .negative_unl
+            .iter()
+            .filter(|id| self.trusted_unl.contains_key(*id))
+            .count();
+        calculate_quorum(total, total.saturating_sub(disabled))
+    }
+
+    /// Updates Negative UNL membership.
+    pub fn set_negative_unl(&mut self, negative: HashSet<[u8; 20]>) {
+        self.negative_unl = negative;
+    }
+
+    /// Updates trusted UNL membership (`added` / `removed`) and refreshes trie state.
+    pub fn trust_changed(&mut self, added: &[NodePublicKey], removed: &[[u8; 20]]) {
+        let mut added_ids = HashSet::new();
+        for pk in added {
+            let id = pk.node_id();
+            self.trusted_unl.insert(id, *pk);
+            added_ids.insert(id);
+        }
+        let removed_ids: HashSet<[u8; 20]> = removed.iter().copied().collect();
+        for id in &removed_ids {
+            self.trusted_unl.remove(id);
+        }
+
+        let current_updates: Vec<([u8; 20], u32, Hash256, bool)> = self
+            .current
+            .iter_mut()
+            .filter_map(|(&node_id, val)| {
+                if added_ids.contains(&node_id) {
+                    val.trusted = true;
+                    Some((node_id, val.ledger_seq, val.ledger_hash, true))
+                } else if removed_ids.contains(&node_id) {
+                    val.trusted = false;
+                    Some((node_id, val.ledger_seq, val.ledger_hash, false))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for (node_id, seq, hash, now_trusted) in current_updates {
+            if now_trusted {
+                self.insert_trie_for(node_id, seq, hash, None);
+            } else {
+                self.remove_trie_for(node_id, seq, hash);
+            }
+        }
+
+        for vals in self.by_ledger.values_mut() {
+            for (&node_id, val) in vals.iter_mut() {
+                if added_ids.contains(&node_id) {
+                    val.trusted = true;
+                } else if removed_ids.contains(&node_id) {
+                    val.trusted = false;
+                }
+            }
+        }
+    }
+
+    /// Checks whether the local node may sign a validation for `seq` at `now_s`.
+    pub fn can_validate_seq(&mut self, now_s: u32, seq: u32) -> bool {
+        self.local_seq_enforcer
+            .try_advance(now_s, seq, self.parms.validation_set_expires_s)
+    }
+
+    /// Registers a known closed [`LedgerHeader`] and promotes any acquiring validations
+    /// waiting on it into the [`LedgerTrie`].
+    pub fn register_ledger_header(&mut self, header: LedgerHeader) {
+        let hash = header.hash256();
+        let seq = header.ledger_seq;
+        self.known_ledgers.insert(hash, header);
+
+        if let Some(waiting_nodes) = self.acquiring.remove(&(seq, hash)) {
+            if let Some(history) = self.build_history(&hash) {
+                for node_id in waiting_nodes {
+                    if let Some(cur) = self.current.get(&node_id) {
+                        if cur.trusted && cur.ledger_seq == seq && cur.ledger_hash == hash {
+                            self.trie.insert(&history, 1);
+                            self.last_ledger.insert(node_id, history.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `ledger_hash` is known in `known_ledgers`.
+    #[must_use]
+    pub fn has_ledger(&self, ledger_hash: &Hash256) -> bool {
+        self.known_ledgers.contains_key(ledger_hash)
+    }
+
+    /// Returns a known [`LedgerHeader`] by hash, if registered.
+    #[must_use]
+    pub fn get_ledger(&self, ledger_hash: &Hash256) -> Option<&LedgerHeader> {
+        self.known_ledgers.get(ledger_hash)
+    }
+
+    /// Builds a [`LedgerHistory`] for `ledger_hash` by walking `parent_hash` through
+    /// `known_ledgers` (up to 256 ancestors).
+    #[must_use]
+    pub fn build_history(&self, ledger_hash: &Hash256) -> Option<LedgerHistory> {
+        let head = self.known_ledgers.get(ledger_hash)?;
+        let mut ancestors = BTreeMap::new();
+        ancestors.insert(0, Hash256::ZERO);
+        ancestors.insert(head.ledger_seq, *ledger_hash);
+
+        let mut curr = head;
+        for _ in 0..256 {
+            if curr.ledger_seq <= 1 {
+                break;
+            }
+            let p_hash = Hash256(curr.parent_hash);
+            if p_hash.is_zero() {
+                break;
+            }
+            let p_seq = curr.ledger_seq - 1;
+            ancestors.insert(p_seq, p_hash);
+            let Some(parent) = self.known_ledgers.get(&p_hash) else {
+                break;
+            };
+            curr = parent;
+        }
+
+        Some(LedgerHistory::new(head.ledger_seq, *ledger_hash, ancestors))
+    }
+
+    /// Adds a verified [`SignedValidation`] at local time `now_s`, running freshness
+    /// checks, `SeqEnforcer` Byzantine checks, and `LedgerTrie` updates.
+    pub fn add(&mut self, now_s: u32, mut val: SignedValidation) -> ValStatus {
+        if !is_current_validation(&self.parms, now_s, val.signing_time, val.seen_time) {
+            return ValStatus::Stale;
+        }
+
+        val.trusted = self.trusted_unl.contains_key(&val.node_id);
+        let node_id = val.node_id;
+        let seq = val.ledger_seq;
+        let ledger_hash = val.ledger_hash;
+
+        // Track in by_seq for Byzantine duplicate/conflict inspection
+        let seq_map = self.by_seq.entry(seq).or_default();
+        self.by_seq_last_access.insert(seq, now_s);
+
+        if let Some(existing) = seq_map.get(&node_id) {
+            let diff = existing.signing_time.abs_diff(val.signing_time);
+            if diff > self.parms.validation_valid_wall_s && val.signing_time > existing.signing_time
+            {
+                seq_map.insert(node_id, val.clone());
+            }
+        } else {
+            seq_map.insert(node_id, val.clone());
+        }
+
+        let enforcer = self.seq_enforcers.entry(node_id).or_default();
+        if !enforcer.try_advance(now_s, seq, self.parms.validation_set_expires_s) {
+            if let Some(tracked) = self.by_seq.get(&seq).and_then(|m| m.get(&node_id)) {
+                if tracked.ledger_seq == seq {
+                    if tracked.ledger_hash != ledger_hash
+                        || tracked.signing_time != val.signing_time
+                    {
+                        return ValStatus::Conflicting;
+                    }
+                    if tracked.cookie != val.cookie {
+                        return ValStatus::Multiple;
+                    }
+                }
+            }
+            return ValStatus::BadSeq;
+        }
+
+        self.by_ledger
+            .entry(ledger_hash)
+            .or_default()
+            .insert(node_id, val.clone());
+        self.by_ledger_last_access.insert(ledger_hash, now_s);
+
+        if let Some(old) = self.current.get(&node_id).cloned() {
+            if val.signing_time > old.signing_time {
+                self.current.insert(node_id, val.clone());
+                if val.trusted {
+                    self.insert_trie_for(
+                        node_id,
+                        seq,
+                        ledger_hash,
+                        Some((old.ledger_seq, old.ledger_hash)),
+                    );
+                }
+                ValStatus::Current
+            } else {
+                ValStatus::Stale
+            }
+        } else {
+            self.current.insert(node_id, val.clone());
+            if val.trusted {
+                self.insert_trie_for(node_id, seq, ledger_hash, None);
+            }
+            ValStatus::Current
+        }
+    }
+
+    fn insert_trie_for(
+        &mut self,
+        node_id: [u8; 20],
+        new_seq: u32,
+        new_hash: Hash256,
+        old: Option<(u32, Hash256)>,
+    ) {
+        if let Some((old_seq, old_hash)) = old {
+            self.remove_trie_for(node_id, old_seq, old_hash);
+        }
+
+        if let Some(history) = self.build_history(&new_hash) {
+            self.trie.insert(&history, 1);
+            self.last_ledger.insert(node_id, history);
+        } else {
+            self.acquiring
+                .entry((new_seq, new_hash))
+                .or_default()
+                .insert(node_id);
+        }
+    }
+
+    fn remove_trie_for(&mut self, node_id: [u8; 20], seq: u32, hash: Hash256) {
+        if let Some(set) = self.acquiring.get_mut(&(seq, hash)) {
+            set.remove(&node_id);
+            if set.is_empty() {
+                self.acquiring.remove(&(seq, hash));
+            }
+        }
+        if let Some(history) = self.build_history(&hash) {
+            self.trie.remove(&history, 1);
+        }
+        if let Some(last) = self.last_ledger.get(&node_id) {
+            if last.id == hash {
+                self.last_ledger.remove(&node_id);
+            }
+        }
+    }
+
+    /// Expires validation caches older than `validation_set_expires_s` outside `[keep_low, keep_high)`.
+    pub fn expire(&mut self, now_s: u32, keep_low: Option<u32>, keep_high: Option<u32>) {
+        let ttl = self.parms.validation_set_expires_s;
+        let in_keep = |seq: u32| -> bool {
+            match (keep_low, keep_high) {
+                (Some(lo), Some(hi)) => seq >= lo && seq < hi,
+                _ => false,
+            }
+        };
+
+        let expired_ledgers: Vec<Hash256> = self
+            .by_ledger_last_access
+            .iter()
+            .filter_map(|(&hash, &last)| {
+                let seq = self
+                    .by_ledger
+                    .get(&hash)
+                    .and_then(|m| m.values().next())
+                    .map_or(0, |v| v.ledger_seq);
+                if now_s > last.saturating_add(ttl) && !in_keep(seq) {
+                    Some(hash)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for hash in expired_ledgers {
+            self.by_ledger.remove(&hash);
+            self.by_ledger_last_access.remove(&hash);
+        }
+
+        let expired_seqs: Vec<u32> = self
+            .by_seq_last_access
+            .iter()
+            .filter_map(|(&seq, &last)| {
+                if now_s > last.saturating_add(ttl) && !in_keep(seq) {
+                    Some(seq)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for seq in expired_seqs {
+            self.by_seq.remove(&seq);
+            self.by_seq_last_access.remove(&seq);
+        }
+
+        let stale_current: Vec<([u8; 20], u32, Hash256, bool)> = self
+            .current
+            .iter()
+            .filter_map(|(&node_id, val)| {
+                if !is_current_validation(&self.parms, now_s, val.signing_time, val.seen_time) {
+                    Some((node_id, val.ledger_seq, val.ledger_hash, val.trusted))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (node_id, seq, hash, trusted) in stale_current {
+            self.current.remove(&node_id);
+            if trusted {
+                self.remove_trie_for(node_id, seq, hash);
+            } else {
+                self.last_ledger.remove(&node_id);
+            }
+        }
+
+        self.acquiring.retain(|&(seq, hash), peers| {
+            peers.retain(|node_id| {
+                self.current.get(node_id).is_some_and(|cur| {
+                    cur.trusted && cur.ledger_seq == seq && cur.ledger_hash == hash
+                })
+            });
+            !peers.is_empty()
+        });
+        self.last_ledger
+            .retain(|node_id, _| self.current.contains_key(node_id));
+    }
+
+    /// Returns the number of trusted **full** validations for `ledger_hash`
+    /// (excluding Negative UNL validators).
+    #[must_use]
+    pub fn trusted_full_count(&self, ledger_hash: &Hash256) -> usize {
+        let Some(map) = self.by_ledger.get(ledger_hash) else {
+            return 0;
+        };
+        map.iter()
+            .filter(|(node_id, val)| {
+                val.is_full
+                    && self.trusted_unl.contains_key(*node_id)
+                    && !self.negative_unl.contains(*node_id)
+            })
+            .count()
+    }
+
+    /// Returns `true` if `ledger_hash` has reached UNL quorum (`>= 80%`).
+    #[must_use]
+    pub fn is_quorum_met(&self, ledger_hash: &Hash256) -> bool {
+        let q = self.quorum();
+        q > 0 && self.trusted_full_count(ledger_hash) >= q
+    }
+
+    /// Returns the list of unknown `(seq, hash)` ledgers that trusted validators are
+    /// currently validating (candidates for `AcquireLedger`).
+    #[must_use]
+    pub fn acquiring_ledgers(&self) -> Vec<(u32, Hash256, usize)> {
+        self.acquiring
+            .iter()
+            .map(|(&(seq, hash), peers)| (seq, hash, peers.len()))
+            .collect()
+    }
+
+    /// Determines the preferred working ledger `(seq, hash)` relative to `curr_lcl`,
+    /// using [`LedgerTrie::get_preferred`] and `acquiring` validations (`rippled::Validations::getPreferred`).
+    #[must_use]
+    pub fn get_preferred(&self, curr_lcl: &LedgerHeader) -> Option<(u32, Hash256)> {
+        let curr_hash = curr_lcl.hash256();
+        let curr_history = self.build_history(&curr_hash).unwrap_or_else(|| {
+            let mut m = BTreeMap::new();
+            m.insert(0, Hash256::ZERO);
+            if curr_lcl.ledger_seq > 1 && !Hash256(curr_lcl.parent_hash).is_zero() {
+                m.insert(curr_lcl.ledger_seq - 1, Hash256(curr_lcl.parent_hash));
+            }
+            LedgerHistory::new(curr_lcl.ledger_seq, curr_hash, m)
+        });
+
+        let q = self.quorum();
+        let acq_preempt = self
+            .acquiring
+            .iter()
+            .filter(|(&(acq_seq, acq_hash), peers)| {
+                acq_hash != curr_hash
+                    && q > 0
+                    && peers.len() >= q
+                    && (acq_seq == curr_lcl.ledger_seq
+                        || acq_seq > curr_lcl.ledger_seq.saturating_add(1))
+            })
+            .max_by_key(|(&(seq, hash), peers)| (peers.len(), hash, seq))
+            .map(|(&(seq, hash), _)| (seq, hash));
+
+        // Only allow unacquired `acquiring` entries to preempt `curr_lcl` when UNL quorum
+        // agrees on a same-sequence fork (`acq_seq == curr_seq`) or a ledger >= 2 ahead
+        // (`acq_seq > curr_seq + 1`). Never preempt on unacquired `curr_seq + 1` (possible
+        // direct child) or `< curr_seq`; wait for `on_ledger_acquired` -> `LedgerTrie`.
+        if let Some((acq_seq, acq_hash)) = acq_preempt {
+            return Some((acq_seq, acq_hash));
+        }
+
+        let preferred = self.trie.get_preferred(self.local_seq_enforcer.largest())?;
+
+        // Stick with curr if we are the immediate parent of the preferred ledger
+        if preferred.seq == curr_lcl.ledger_seq.saturating_add(1)
+            && preferred.ancestor(curr_lcl.ledger_seq) == curr_hash
+        {
+            return Some((curr_lcl.ledger_seq, curr_hash));
+        }
+
+        if preferred.seq > curr_lcl.ledger_seq {
+            return Some((preferred.seq, preferred.id));
+        }
+
+        if curr_history.ancestor_at(preferred.seq) != preferred.id {
+            return Some((preferred.seq, preferred.id));
+        }
+
+        Some((curr_lcl.ledger_seq, curr_hash))
+    }
+
+    /// Determines the preferred last-closed ledger hash before starting a round
+    /// (`rippled::Validations::getPreferredLCL`).
+    #[must_use]
+    pub fn get_preferred_lcl(
+        &self,
+        curr_lcl: &LedgerHeader,
+        min_seq: u32,
+        peer_counts: &HashMap<Hash256, u32>,
+    ) -> Hash256 {
+        if let Some((pref_seq, pref_hash)) = self.get_preferred(curr_lcl) {
+            return if pref_seq >= min_seq {
+                pref_hash
+            } else {
+                curr_lcl.hash256()
+            };
+        }
+        peer_counts
+            .iter()
+            .max_by_key(|(hash, count)| (**count, **hash))
+            .map_or_else(|| curr_lcl.hash256(), |(hash, _)| *hash)
+    }
+
+    /// Counts current trusted validators working on a descendant of `target_hash`
+    /// (`rippled::Validations::getNodesAfter`).
+    #[must_use]
+    pub fn get_nodes_after(&self, working: &LedgerHeader, target_hash: &Hash256) -> usize {
+        if working.hash256() == *target_hash {
+            if let Some(history) = self.build_history(target_hash) {
+                return self
+                    .trie
+                    .branch_support(&history)
+                    .saturating_sub(self.trie.tip_support(&history))
+                    as usize;
+            }
+        }
+
+        self.last_ledger
+            .values()
+            .filter(|hist| hist.seq > 0 && hist.ancestor_at(hist.seq - 1) == *target_hash)
+            .count()
+    }
+
+    /// Counts `(online_laggards, offline_validators)` relative to `working_seq` among `trusted_keys`
+    /// (`rippled::Validations::laggards`).
+    #[must_use]
+    pub fn laggards(
+        &self,
+        working_seq: u32,
+        trusted_keys: &[[u8; 20]],
+        now_s: u32,
+    ) -> (usize, usize) {
+        let mut laggards = 0usize;
+        let mut offline = 0usize;
+        for node_id in trusted_keys {
+            match self.current.get(node_id) {
+                Some(val)
+                    if val
+                        .seen_time
+                        .saturating_add(self.parms.validation_freshness_s)
+                        > now_s =>
+                {
+                    if val.ledger_seq < working_seq {
+                        laggards += 1;
+                    }
+                }
+                _ => {
+                    offline += 1;
+                }
+            }
+        }
+        (laggards, offline)
+    }
+
+    /// Returns the number of trusted **full** validations recorded for `ledger_hash`
+    /// (excluding Negative UNL validators), matching `rippled::RCLConsensus::Adaptor::proposersValidated`.
+    #[must_use]
+    pub fn proposers_validated(&self, ledger_hash: &Hash256) -> usize {
+        self.trusted_full_count(ledger_hash)
+    }
+
+    /// Returns a reference to the current latest validation per node ID.
+    #[must_use]
+    pub const fn current_validations(&self) -> &HashMap<[u8; 20], SignedValidation> {
+        &self.current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_crypto::Seed;
+
+    fn make_key(name: &str, kt: KeyType) -> (NodePublicKey, NodePrivateKey) {
+        let seed = Seed::from_passphrase(name);
+        seed.derive_node_keypair(kt).expect("derive keypair")
+    }
+
+    fn make_header(seq: u32, parent_hash: [u8; 32], close_time: u32) -> LedgerHeader {
+        let mut h = LedgerHeader {
+            ledger_seq: seq,
+            drops: 100_000_000_000_000_000,
+            parent_hash,
+            tx_hash: [0u8; 32],
+            account_hash: [seq as u8; 32],
+            parent_close_time: close_time.saturating_sub(10),
+            close_time,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: false,
+        };
+        h.update_hash();
+        h
+    }
+
+    #[test]
+    fn validation_sign_deserialize_verify_and_tamper_rejection() {
+        for kt in [KeyType::Secp256k1, KeyType::Ed25519] {
+            let (pk, sk) = make_key(&format!("val-{kt:?}"), kt);
+            let payload = ValidationPayload {
+                ledger_seq: 42,
+                ledger_hash: Hash256([0x33; 32]),
+                signing_time: 700_000_000,
+                is_full: true,
+                consensus_hash: Some(Hash256([0x44; 32])),
+                close_time: Some(700_000_000),
+                cookie: Some(0xDEAD_BEEF_CAFE_BABEu64),
+                validated_hash: Some(Hash256([0x55; 32])),
+                load_fee: None,
+                server_version: Some(2),
+                base_fee_drops: Some(10),
+                reserve_base_drops: Some(10_000_000),
+                reserve_increment_drops: Some(2_000_000),
+                amendments: None,
+            };
+            let signed = SignedValidation::build_and_sign(&payload, &pk, &sk).expect("sign");
+            assert!(signed.is_full);
+            assert_eq!(signed.node_id, pk.node_id());
+            assert_eq!(signed.ledger_seq, 42);
+            assert!(signed.verify().expect("verify"));
+
+            let mut bytes = signed.to_bytes().to_vec();
+            let parsed = SignedValidation::from_bytes(&bytes, 700_000_001).expect("parse");
+            assert_eq!(parsed.ledger_hash, payload.ledger_hash);
+            assert_eq!(parsed.consensus_hash, payload.consensus_hash);
+            assert_eq!(parsed.cookie, 0xDEAD_BEEF_CAFE_BABEu64);
+
+            // Corrupt trailing signature byte
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0x01;
+            assert!(SignedValidation::from_bytes(&bytes, 700_000_001).is_err());
+        }
+    }
+
+    #[test]
+    fn is_current_boundary_conditions() {
+        let parms = ConsensusParms::default();
+        let now = 1_000_000u32;
+        assert!(is_current_validation(&parms, now, now, now));
+        assert!(!is_current_validation(&parms, now, now - 180, now));
+        assert!(is_current_validation(&parms, now, now - 179, now));
+        assert!(!is_current_validation(&parms, now, now + 300, now));
+        assert!(is_current_validation(&parms, now, now + 299, now));
+        assert!(!is_current_validation(&parms, now, now, now + 180));
+        assert!(is_current_validation(&parms, now, now, 0));
+    }
+
+    #[test]
+    fn seq_enforcer_and_byzantine_conflict_detection() {
+        let (pk, sk) = make_key("byzantine-node", KeyType::Secp256k1);
+        let mut tracker = ValidationTracker::new(vec![pk], ConsensusParms::default());
+        let now = 10_000u32;
+
+        let v1 = SignedValidation::build_and_sign(
+            &ValidationPayload {
+                ledger_seq: 10,
+                ledger_hash: Hash256([0x10; 32]),
+                signing_time: now,
+                is_full: true,
+                consensus_hash: None,
+                close_time: None,
+                cookie: Some(1),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: None,
+            },
+            &pk,
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now, v1), ValStatus::Current);
+
+        // Same seq, different ledger hash -> Conflicting
+        let v_conflict = SignedValidation::build_and_sign(
+            &ValidationPayload {
+                ledger_seq: 10,
+                ledger_hash: Hash256([0x11; 32]),
+                signing_time: now,
+                is_full: true,
+                consensus_hash: None,
+                close_time: None,
+                cookie: Some(1),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: None,
+            },
+            &pk,
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now, v_conflict), ValStatus::Conflicting);
+
+        // Same seq, same hash, same signTime, different cookie -> Multiple
+        let v_multiple = SignedValidation::build_and_sign(
+            &ValidationPayload {
+                ledger_seq: 10,
+                ledger_hash: Hash256([0x10; 32]),
+                signing_time: now,
+                is_full: true,
+                consensus_hash: None,
+                close_time: None,
+                cookie: Some(2),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: None,
+            },
+            &pk,
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now, v_multiple), ValStatus::Multiple);
+
+        // Lower seq -> BadSeq
+        let v_bad_seq = SignedValidation::build_and_sign(
+            &ValidationPayload {
+                ledger_seq: 9,
+                ledger_hash: Hash256([0x09; 32]),
+                signing_time: now + 1,
+                is_full: true,
+                consensus_hash: None,
+                close_time: None,
+                cookie: Some(1),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: None,
+            },
+            &pk,
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now + 1, v_bad_seq), ValStatus::BadSeq);
+    }
+
+    #[test]
+    fn quorum_and_preferred_fork_detection() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..5)
+            .map(|i| make_key(&format!("unl-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl, ConsensusParms::default());
+        assert_eq!(tracker.quorum(), 4);
+
+        let genesis = make_header(1, [0u8; 32], 100);
+        let l_fork = make_header(2, genesis.hash, 110);
+        let l_main = make_header(2, genesis.hash, 120);
+        tracker.register_ledger_header(genesis);
+        tracker.register_ledger_header(l_fork.clone());
+        // Intentionally do NOT register l_main yet to test acquiring-fork detection!
+
+        let now = 200u32;
+        for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 2,
+                    ledger_hash: l_main.hash256(),
+                    signing_time: now,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(120),
+                    cookie: Some(idx as u64),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+
+        assert!(tracker.is_quorum_met(&l_main.hash256()));
+        assert!(!tracker.is_quorum_met(&l_fork.hash256()));
+        assert_eq!(tracker.get_preferred(&l_fork), Some((2, l_main.hash256())));
+
+        // Registering l_main promotes acquiring validations into LedgerTrie
+        tracker.register_ledger_header(l_main.clone());
+        assert!(tracker.acquiring_ledgers().is_empty());
+        assert_eq!(tracker.get_preferred(&l_fork), Some((2, l_main.hash256())));
+    }
+
+    fn make_payload(
+        ledger_seq: u32,
+        ledger_hash: Hash256,
+        signing_time: u32,
+        is_full: bool,
+        cookie: u64,
+    ) -> ValidationPayload {
+        ValidationPayload {
+            ledger_seq,
+            ledger_hash,
+            signing_time,
+            is_full,
+            consensus_hash: None,
+            close_time: Some(signing_time),
+            cookie: Some(cookie),
+            validated_hash: None,
+            load_fee: None,
+            server_version: None,
+            base_fee_drops: None,
+            reserve_base_drops: None,
+            reserve_increment_drops: None,
+            amendments: None,
+        }
+    }
+
+    #[test]
+    fn tracker_past_seq_256_preserves_ancestry_nodes_after_and_preferred() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..3)
+            .map(|i| make_key(&format!("deep-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl, ConsensusParms::default());
+
+        let mut chain = Vec::with_capacity(305);
+        let genesis = make_header(1, [0u8; 32], 100);
+        tracker.register_ledger_header(genesis.clone());
+        chain.push(genesis);
+
+        for seq in 2..=305u32 {
+            let prev = chain.last().unwrap();
+            let h = make_header(seq, prev.hash, 100 + seq * 10);
+            tracker.register_ledger_header(h.clone());
+            chain.push(h);
+        }
+
+        let l300 = &chain[299];
+        let l301 = &chain[300];
+        assert_eq!(l300.ledger_seq, 300);
+        assert_eq!(l301.ledger_seq, 301);
+
+        let h300 = tracker.build_history(&l300.hash256()).unwrap();
+        let h301 = tracker.build_history(&l301.hash256()).unwrap();
+        assert_eq!(h300.min_seq(), 44);
+        assert_eq!(h301.min_seq(), 45);
+        assert_eq!(h300.mismatch(&h301), 301);
+
+        let now = 5_000u32;
+        let v0 = SignedValidation::build_and_sign(
+            &make_payload(300, l300.hash256(), now, true, 1),
+            &keys[0].0,
+            &keys[0].1,
+        )
+        .unwrap();
+        let v1 = SignedValidation::build_and_sign(
+            &make_payload(301, l301.hash256(), now, true, 2),
+            &keys[1].0,
+            &keys[1].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now, v0), ValStatus::Current);
+        assert_eq!(tracker.add(now, v1), ValStatus::Current);
+
+        assert_eq!(tracker.get_nodes_after(l300, &l300.hash256()), 1);
+        assert_eq!(tracker.get_preferred(l300), Some((300, l300.hash256())));
+    }
+
+    #[test]
+    fn build_and_sign_sets_seen_time_and_laggards_counts_self_online() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..5)
+            .map(|i| make_key(&format!("seen-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl, ConsensusParms::default());
+        let trusted_ids = tracker.trusted_node_ids();
+
+        let now = 10_000u32;
+        let l3_hash = Hash256([0x33; 32]);
+        let l2_hash = Hash256([0x22; 32]);
+
+        let self_val = SignedValidation::build_and_sign(
+            &make_payload(3, l3_hash, now, true, 1),
+            &keys[0].0,
+            &keys[0].1,
+        )
+        .unwrap();
+        assert_eq!(self_val.seen_time, now);
+        assert_eq!(tracker.add(now, self_val), ValStatus::Current);
+
+        for (idx, (pk, sk)) in keys.iter().enumerate().skip(1).take(3) {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(3, l3_hash, now, true, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+
+        // Peer 4 is online (fresh) but lagging at seq 2
+        let lag_v = SignedValidation::build_and_sign(
+            &make_payload(2, l2_hash, now, true, 4),
+            &keys[4].0,
+            &keys[4].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now, lag_v), ValStatus::Current);
+
+        assert_eq!(tracker.laggards(3, &trusted_ids, now + 5), (1, 0));
+    }
+
+    #[test]
+    fn get_preferred_does_not_preempt_on_unacquired_child_or_older_seq() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..5)
+            .map(|i| make_key(&format!("acq-guard-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+
+        let genesis = make_header(1, [0u8; 32], 100);
+        let l2 = make_header(2, genesis.hash, 110);
+        let l3_child = make_header(3, l2.hash, 120);
+        let l3_fork = make_header(3, genesis.hash, 120);
+
+        // Case A: 4/5 validate unacquired L3_child while curr_lcl = L2 -> must NOT preempt
+        let mut tracker = ValidationTracker::new(unl.clone(), ConsensusParms::default());
+        tracker.register_ledger_header(genesis.clone());
+        tracker.register_ledger_header(l2.clone());
+        let now = 200u32;
+        for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(3, l3_child.hash256(), now, true, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+        assert_eq!(tracker.get_preferred(&l2), None);
+
+        // Once acquired, direct child still sticks with l2
+        tracker.register_ledger_header(l3_child);
+        assert_eq!(tracker.get_preferred(&l2), Some((2, l2.hash256())));
+
+        // Case B: if acquired L3_fork is NOT a child of l2, it switches to L3_fork
+        let mut tracker_fork = ValidationTracker::new(unl.clone(), ConsensusParms::default());
+        tracker_fork.register_ledger_header(genesis);
+        tracker_fork.register_ledger_header(l2.clone());
+        for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(3, l3_fork.hash256(), now, true, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker_fork.add(now, v), ValStatus::Current);
+        }
+        assert_eq!(tracker_fork.get_preferred(&l2), None);
+        tracker_fork.register_ledger_header(l3_fork.clone());
+        assert_eq!(
+            tracker_fork.get_preferred(&l2),
+            Some((3, l3_fork.hash256()))
+        );
+
+        // Case C: 4/5 validate unacquired older seq (1 < 2) -> must NOT switch backwards
+        let mut tracker_old = ValidationTracker::new(unl, ConsensusParms::default());
+        let h_old = Hash256([0x01; 32]);
+        for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(1, h_old, now, true, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker_old.add(now, v), ValStatus::Current);
+        }
+        assert_eq!(tracker_old.get_preferred(&l2), None);
+    }
+
+    #[test]
+    fn expire_prunes_stale_current_trie_acquiring_and_proposers_validated_checks_full() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..3)
+            .map(|i| make_key(&format!("exp-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl, ConsensusParms::default());
+
+        let genesis = make_header(1, [0u8; 32], 100);
+        let l2 = make_header(2, genesis.hash, 110);
+        let l_unacq = Hash256([0xAA; 32]);
+        tracker.register_ledger_header(genesis);
+        tracker.register_ledger_header(l2.clone());
+
+        let t0 = 1_000u32;
+        // Node 0: full validation on acquired l2
+        let v0 = SignedValidation::build_and_sign(
+            &make_payload(2, l2.hash256(), t0, true, 1),
+            &keys[0].0,
+            &keys[0].1,
+        )
+        .unwrap();
+        // Node 1: partial (is_full = false) validation on l2 -> must NOT count in proposers_validated
+        let v1 = SignedValidation::build_and_sign(
+            &make_payload(2, l2.hash256(), t0, false, 2),
+            &keys[1].0,
+            &keys[1].1,
+        )
+        .unwrap();
+        // Node 2: full validation on unacquired ledger -> goes to acquiring
+        let v2 = SignedValidation::build_and_sign(
+            &make_payload(2, l_unacq, t0, true, 3),
+            &keys[2].0,
+            &keys[2].1,
+        )
+        .unwrap();
+
+        assert_eq!(tracker.add(t0, v0), ValStatus::Current);
+        assert_eq!(tracker.add(t0, v1), ValStatus::Current);
+        assert_eq!(tracker.add(t0, v2), ValStatus::Current);
+
+        assert_eq!(tracker.proposers_validated(&l2.hash256()), 1);
+        assert_eq!(tracker.current_validations().len(), 3);
+        assert_eq!(tracker.acquiring_ledgers().len(), 1);
+
+        // Advance past validation_valid_early_s (180s): current, trie, acquiring, last_ledger expire
+        tracker.expire(t0 + 200, None, None);
+        assert!(tracker.current_validations().is_empty());
+        assert!(tracker.acquiring_ledgers().is_empty());
+        assert_eq!(tracker.get_nodes_after(&l2, &l2.hash256()), 0);
+
+        // Advance past validation_set_expires_s (600s): by_ledger also expires
+        tracker.expire(t0 + 601, None, None);
+        assert_eq!(tracker.proposers_validated(&l2.hash256()), 0);
+    }
+}

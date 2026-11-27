@@ -1,0 +1,1359 @@
+//! Ledger views (`ReadView`, `OpenView`, `ApplyView`), `Sandbox`, and `PaymentSandbox`.
+//!
+//! Matches `rippled`'s `ReadView.h`, `OpenView.cpp`, `ApplyStateTable.cpp`,
+//! and `PaymentSandbox.cpp`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use xrpl_codec::{serialize, sf, Currency, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N};
+use xrpl_crypto::{AccountId, Hash256};
+use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
+
+use crate::amendments::Rules;
+use crate::error::TxEngineError;
+use crate::fees::FeeSettings;
+use crate::flags::ApplyFlags;
+use crate::keylet::Keylet;
+use crate::metadata::{build_metadata, encode_tx_node_data, TransactionMetaData};
+use crate::ter::TER;
+
+/// Read-only view of an XRPL ledger (`rippled::ReadView`).
+pub trait ReadView {
+    /// Returns `true` if this view represents an open (mutable candidate) ledger.
+    fn is_open(&self) -> bool;
+    /// Returns the ledger sequence number.
+    fn seq(&self) -> u32;
+    /// Returns the parent ledger close time (Ripple epoch seconds).
+    fn parent_close_time(&self) -> u32;
+    /// Returns this ledger's close time (Ripple epoch seconds).
+    fn close_time(&self) -> u32;
+    /// Returns the parent ledger hash.
+    fn parent_hash(&self) -> Hash256;
+    /// Returns the active amendment [`Rules`] for this ledger.
+    fn rules(&self) -> &Rules;
+    /// Returns the active [`FeeSettings`] for this ledger.
+    fn fees(&self) -> &FeeSettings;
+    /// Reads and verifies the ledger entry identified by `keylet`.
+    fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError>;
+    /// Returns `true` if `keylet` exists and matches its expected `LedgerEntryType`.
+    fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError>;
+    /// Returns the smallest state key strictly greater than `key` (and strictly less than `limit`, if `Some`).
+    fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256>;
+    /// Returns `true` if `tx_id` is already present in this ledger's transaction map.
+    fn tx_exists(&self, tx_id: &Hash256) -> bool;
+    /// Returns the number of transactions currently in this ledger.
+    fn tx_count(&self) -> u32;
+}
+
+/// Overlay mutation tracked inside an [`ApplyTable`].
+#[derive(Debug, Clone)]
+pub(crate) enum OverlayAction {
+    /// Read from base view without modification.
+    Cache(STObject),
+    /// Newly created SLE (absent from base view).
+    Insert(STObject),
+    /// Modified SLE (`orig` = state in base view, `cur` = current state).
+    Modify { orig: STObject, cur: STObject },
+    /// Deleted SLE (`orig` = state in base view, `final_sle` = state at erasure time).
+    Erase { orig: STObject, final_sle: STObject },
+}
+
+/// Per-IOU pair deferred-credit state (`DeferredCredits::ValueIOU` in `PaymentSandbox.h`).
+#[derive(Debug, Clone)]
+pub struct IouCreditEntry {
+    /// Total debits sent by the low account (`low < high`).
+    pub low_debits: STAmount,
+    /// Total debits sent by the high account.
+    pub high_debits: STAmount,
+    /// Low account's balance prior to the first credit in this sandbox.
+    pub low_orig_balance: STAmount,
+}
+
+/// Extracted IOU deferred-credit adjustment from one sandbox frame (`DeferredCredits::AdjustmentIOU`).
+#[derive(Debug, Clone)]
+pub struct IouAdjustment {
+    /// Debits sent by the queried account.
+    pub debits: STAmount,
+    /// Credits received by the queried account.
+    pub credits: STAmount,
+    /// Balance of the queried account prior to the first credit in this frame.
+    pub orig_balance: STAmount,
+}
+
+/// Deferred-credit & owner-count table for [`PaymentSandbox`] (`rippled::detail::DeferredCredits`).
+#[derive(Debug, Clone, Default)]
+pub struct DeferredCredits {
+    iou: BTreeMap<(AccountId, AccountId, Currency), IouCreditEntry>,
+    owner_counts: BTreeMap<AccountId, u32>,
+}
+
+impl DeferredCredits {
+    fn make_iou_key(
+        a1: &AccountId,
+        a2: &AccountId,
+        currency: Currency,
+    ) -> (AccountId, AccountId, Currency) {
+        if a1 < a2 {
+            (*a1, *a2, currency)
+        } else {
+            (*a2, *a1, currency)
+        }
+    }
+
+    /// Records an IOU transfer from `sender` to `receiver` (`creditIOU`).
+    pub fn credit_iou(
+        &mut self,
+        sender: &AccountId,
+        receiver: &AccountId,
+        amount: &STAmount,
+        pre_credit_sender_balance: &STAmount,
+    ) {
+        let Some(currency) = amount.currency() else {
+            return;
+        };
+        let key = Self::make_iou_key(sender, receiver, currency);
+        if let Some(entry) = self.iou.get_mut(&key) {
+            if sender < receiver {
+                if let Ok(sum) = entry.low_debits.add(amount) {
+                    entry.low_debits = sum;
+                }
+            } else if let Ok(sum) = entry.high_debits.add(amount) {
+                entry.high_debits = sum;
+            }
+        } else {
+            let zero = STAmount::zero_for_issue(amount.issue());
+            let entry = if sender < receiver {
+                IouCreditEntry {
+                    low_debits: *amount,
+                    high_debits: zero,
+                    low_orig_balance: *pre_credit_sender_balance,
+                }
+            } else {
+                IouCreditEntry {
+                    low_debits: zero,
+                    high_debits: *amount,
+                    low_orig_balance: pre_credit_sender_balance.neg(),
+                }
+            };
+            self.iou.insert(key, entry);
+        }
+    }
+
+    /// Returns the IOU adjustment from `main`'s perspective relative to `other`.
+    #[must_use]
+    pub fn adjustments_iou(
+        &self,
+        main: &AccountId,
+        other: &AccountId,
+        currency: Currency,
+    ) -> Option<IouAdjustment> {
+        let key = Self::make_iou_key(main, other, currency);
+        let entry = self.iou.get(&key)?;
+        if main < other {
+            Some(IouAdjustment {
+                debits: entry.low_debits,
+                credits: entry.high_debits,
+                orig_balance: entry.low_orig_balance,
+            })
+        } else {
+            Some(IouAdjustment {
+                debits: entry.high_debits,
+                credits: entry.low_debits,
+                orig_balance: entry.low_orig_balance.neg(),
+            })
+        }
+    }
+
+    /// Records `max(cur, next)` owner count for `account` (`DeferredCredits::ownerCount`).
+    pub fn record_owner_count(&mut self, account: &AccountId, cur: u32, next: u32) {
+        let v = cur.max(next);
+        self.owner_counts
+            .entry(*account)
+            .and_modify(|existing| *existing = (*existing).max(v))
+            .or_insert(v);
+    }
+
+    /// Returns the highest remembered owner count for `account`, if any.
+    #[must_use]
+    pub fn owner_count(&self, account: &AccountId) -> Option<u32> {
+        self.owner_counts.get(account).copied()
+    }
+
+    /// Merges child deferred credits into `self` (`DeferredCredits::apply`).
+    pub fn merge_from(&mut self, child: &Self) {
+        for (k, from_val) in &child.iou {
+            if let Some(to_val) = self.iou.get_mut(k) {
+                if let Ok(sum) = to_val.low_debits.add(&from_val.low_debits) {
+                    to_val.low_debits = sum;
+                }
+                if let Ok(sum) = to_val.high_debits.add(&from_val.high_debits) {
+                    to_val.high_debits = sum;
+                }
+            } else {
+                self.iou.insert(*k, from_val.clone());
+            }
+        }
+        for (acct, &cnt) in &child.owner_counts {
+            self.owner_counts
+                .entry(*acct)
+                .and_modify(|existing| *existing = (*existing).max(cnt))
+                .or_insert(cnt);
+        }
+    }
+}
+
+/// Mutable transactional overlay over a ledger view (`rippled::ApplyView`).
+pub trait ApplyView: ReadView {
+    /// Returns the execution [`ApplyFlags`] for this sandbox.
+    fn apply_flags(&self) -> ApplyFlags;
+    /// Peeks (reads and caches) an SLE for inspection or subsequent mutation.
+    fn peek(&mut self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError>;
+    /// Inserts a newly created SLE at `key`.
+    fn insert(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError>;
+    /// Records a modification to an existing SLE at `key`.
+    fn update(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError>;
+    /// Records deletion of an SLE at `key`.
+    fn erase(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError>;
+    /// Records `drops` of XRP destroyed (e.g. transaction fee burn).
+    fn destroy_xrp(&mut self, drops: u64);
+    /// Returns total XRP drops destroyed in this sandbox.
+    fn drops_destroyed(&self) -> u64;
+    /// Sets the `sfDeliveredAmount` metadata override.
+    fn set_delivered_amount(&mut self, amount: Option<STAmount>);
+    /// Returns the `sfDeliveredAmount` override, if set.
+    fn delivered_amount(&self) -> Option<STAmount>;
+    /// Discards all buffered mutations and balance adjustments.
+    fn discard(&mut self);
+    /// Returns the count of non-cache entries touched in this sandbox.
+    fn modified_count(&self) -> usize;
+
+    /// Hook called by balance readers to adjust IOU balances for deferred credits.
+    fn balance_hook_iou(
+        &self,
+        _account: &AccountId,
+        _issuer: &AccountId,
+        amount: &STAmount,
+    ) -> STAmount {
+        *amount
+    }
+
+    /// Hook called when an IOU transfer occurs inside this view.
+    fn credit_hook_iou(
+        &mut self,
+        _from: &AccountId,
+        _to: &AccountId,
+        _amount: &STAmount,
+        _pre_credit_sender_balance: &STAmount,
+    ) {
+    }
+
+    /// Hook called by reserve checks to clamp downward owner count changes inside payments.
+    fn owner_count_hook(&self, _account: &AccountId, count: u32) -> u32 {
+        count
+    }
+
+    /// Hook called when an account's owner count changes inside this view.
+    fn adjust_owner_count_hook(&mut self, _account: &AccountId, _cur: u32, _next: u32) {}
+
+    /// Collects nested IOU adjustments from inner-to-outer `PaymentSandbox` layers.
+    fn collect_iou_adjustments(
+        &self,
+        _account: &AccountId,
+        _issuer: &AccountId,
+        _currency: Currency,
+        _out: &mut Vec<IouAdjustment>,
+    ) {
+    }
+
+    /// Collects the maximum remembered owner count across nested `PaymentSandbox` layers.
+    fn collect_owner_count_max(&self, _account: &AccountId, _max_count: &mut Option<u32>) {}
+
+    /// Merges child [`DeferredCredits`] into this view (no-op on non-`PaymentSandbox`).
+    fn merge_deferred_credits(&mut self, _credits: &DeferredCredits) {}
+}
+
+/// Result of applying a transaction via [`Sandbox`] or the `Transactor` pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyResult {
+    /// Final transaction engine result code.
+    pub ter: TER,
+    /// `true` if the transaction was applied to the ledger (`tesSUCCESS` or non-fail-hard `tec*`).
+    pub applied: bool,
+    /// Built transaction metadata (present when ledger is closed or `ApplyFlags::DRY_RUN`).
+    pub meta: Option<TransactionMetaData>,
+    /// Canonical `TXN\0` transaction hash.
+    pub tx_id: Hash256,
+}
+
+/// Concrete `SHAMap`-backed ledger view (`rippled::OpenView` / `Ledger`).
+#[derive(Debug, Clone)]
+pub struct OpenView {
+    header: LedgerHeader,
+    state_map: SHAMap,
+    tx_map: SHAMap,
+    key_index: BTreeSet<[u8; 32]>,
+    tx_ids: BTreeSet<[u8; 32]>,
+    tx_count: u32,
+    rules: Rules,
+    fees: FeeSettings,
+    open: bool,
+}
+
+impl OpenView {
+    /// Creates an empty genesis ledger (sequence 1, 100B XRP, closed by default or open if `open`).
+    #[must_use]
+    pub fn genesis(rules: Rules, fees: FeeSettings, open: bool) -> Self {
+        let mut header = LedgerHeader {
+            ledger_seq: 1,
+            drops: K_MAX_NATIVE_N,
+            parent_hash: [0u8; 32],
+            tx_hash: [0u8; 32],
+            account_hash: [0u8; 32],
+            parent_close_time: 0,
+            close_time: 0,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: false,
+        };
+        header.update_hash();
+        let tx_kind = if open {
+            SHAMapKind::TransactionNoMeta
+        } else {
+            SHAMapKind::TransactionWithMeta
+        };
+        Self {
+            header,
+            state_map: SHAMap::new(SHAMapKind::State),
+            tx_map: SHAMap::new(tx_kind),
+            key_index: BTreeSet::new(),
+            tx_ids: BTreeSet::new(),
+            tx_count: 0,
+            rules,
+            fees,
+            open,
+        }
+    }
+
+    /// Creates a new open child ledger (`open = true`, `seq = parent.ledger_seq + 1`).
+    #[must_use]
+    pub fn new_open(
+        parent_header: &LedgerHeader,
+        parent_state_map: &SHAMap,
+        rules: Rules,
+        fees: FeeSettings,
+    ) -> Self {
+        Self::new_child(parent_header, parent_state_map, rules, fees, true)
+    }
+
+    /// Creates a new closing ledger (`open = false`, `TransactionWithMeta`) for deterministic
+    /// consensus ledger execution (`TxMeta` + `SND\0` emitted, `drops` burned).
+    #[must_use]
+    pub fn new_closing(
+        parent_header: &LedgerHeader,
+        parent_state_map: &SHAMap,
+        rules: Rules,
+        fees: FeeSettings,
+    ) -> Self {
+        Self::new_child(parent_header, parent_state_map, rules, fees, false)
+    }
+
+    fn new_child(
+        parent_header: &LedgerHeader,
+        parent_state_map: &SHAMap,
+        rules: Rules,
+        fees: FeeSettings,
+        open: bool,
+    ) -> Self {
+        let state_map = parent_state_map.snapshot();
+        let key_index = state_map.iter().map(|(k, _)| *k).collect();
+        let header = LedgerHeader {
+            ledger_seq: parent_header.ledger_seq.saturating_add(1),
+            drops: parent_header.drops,
+            parent_hash: parent_header.hash,
+            tx_hash: [0u8; 32],
+            account_hash: state_map.root_hash(),
+            parent_close_time: parent_header.close_time,
+            close_time: 0,
+            close_time_resolution: parent_header.close_time_resolution,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: false,
+        };
+        let tx_kind = if open {
+            SHAMapKind::TransactionNoMeta
+        } else {
+            SHAMapKind::TransactionWithMeta
+        };
+        Self {
+            header,
+            state_map,
+            tx_map: SHAMap::new(tx_kind),
+            key_index,
+            tx_ids: BTreeSet::new(),
+            tx_count: 0,
+            rules,
+            fees,
+            open,
+        }
+    }
+
+    /// Wraps existing state and transaction `SHAMap`s into an `OpenView`.
+    #[must_use]
+    pub fn from_maps(
+        header: LedgerHeader,
+        state_map: SHAMap,
+        tx_map: SHAMap,
+        rules: Rules,
+        fees: FeeSettings,
+        open: bool,
+    ) -> Self {
+        let key_index = state_map.iter().map(|(k, _)| *k).collect();
+        let mut tx_ids = BTreeSet::new();
+        let mut tx_count = 0u32;
+        for (k, _) in tx_map.iter() {
+            tx_ids.insert(*k);
+            tx_count = tx_count.saturating_add(1);
+        }
+        Self {
+            header,
+            state_map,
+            tx_map,
+            key_index,
+            tx_ids,
+            tx_count,
+            rules,
+            fees,
+            open,
+        }
+    }
+
+    /// Returns a reference to the [`LedgerHeader`].
+    #[must_use]
+    pub const fn header(&self) -> &LedgerHeader {
+        &self.header
+    }
+
+    /// Returns a mutable reference to the [`LedgerHeader`].
+    pub fn header_mut(&mut self) -> &mut LedgerHeader {
+        &mut self.header
+    }
+
+    /// Returns a reference to the state `SHAMap`.
+    #[must_use]
+    pub const fn state_map(&self) -> &SHAMap {
+        &self.state_map
+    }
+
+    /// Returns a reference to the transaction `SHAMap`.
+    #[must_use]
+    pub const fn tx_map(&self) -> &SHAMap {
+        &self.tx_map
+    }
+
+    /// Updates active amendment [`Rules`].
+    pub fn set_rules(&mut self, rules: Rules) {
+        self.rules = rules;
+    }
+
+    /// Updates active [`FeeSettings`].
+    pub fn set_fees(&mut self, fees: FeeSettings) {
+        self.fees = fees;
+    }
+
+    /// Inserts a new SLE directly into the state `SHAMap` (`rawInsert`).
+    pub fn raw_insert(&mut self, key: Hash256, sle: &STObject) -> Result<(), TxEngineError> {
+        let bytes = serialize(sle)?;
+        self.state_map.insert(*key.as_bytes(), bytes)?;
+        self.key_index.insert(*key.as_bytes());
+        Ok(())
+    }
+
+    /// Inserts or replaces an SLE directly in the state `SHAMap` (`rawReplace`).
+    pub fn raw_replace(&mut self, key: Hash256, sle: &STObject) -> Result<(), TxEngineError> {
+        let bytes = serialize(sle)?;
+        self.state_map.upsert(*key.as_bytes(), bytes)?;
+        self.key_index.insert(*key.as_bytes());
+        Ok(())
+    }
+
+    /// Deletes an SLE directly from the state `SHAMap` (`rawErase`).
+    pub fn raw_erase(&mut self, key: &Hash256) -> Result<bool, TxEngineError> {
+        let deleted = self.state_map.try_delete(key.as_bytes())?;
+        if deleted {
+            self.key_index.remove(key.as_bytes());
+        }
+        Ok(deleted)
+    }
+
+    /// Inserts a transaction (and optional metadata) into the transaction `SHAMap`.
+    pub fn raw_tx_insert(
+        &mut self,
+        tx_id: Hash256,
+        tx_bytes: &[u8],
+        meta_bytes: Option<&[u8]>,
+    ) -> Result<(), TxEngineError> {
+        if self.tx_ids.contains(tx_id.as_bytes()) {
+            return Err(TxEngineError::InvalidViewOperation(
+                "duplicate transaction id in ledger",
+            ));
+        }
+        let payload = match self.tx_map.kind() {
+            SHAMapKind::TransactionWithMeta => {
+                encode_tx_node_data(tx_bytes, meta_bytes.unwrap_or(&[]))?
+            }
+            SHAMapKind::TransactionNoMeta => tx_bytes.to_vec(),
+            SHAMapKind::State => {
+                return Err(TxEngineError::InvalidViewOperation(
+                    "tx_map cannot have State kind",
+                ));
+            }
+        };
+        self.tx_map.insert(*tx_id.as_bytes(), payload)?;
+        self.tx_ids.insert(*tx_id.as_bytes());
+        self.tx_count = self.tx_count.saturating_add(1);
+        Ok(())
+    }
+
+    /// Burns `drops` from `LedgerHeader.drops`.
+    pub fn raw_destroy_xrp(&mut self, drops: u64) {
+        self.header.drops = self.header.drops.saturating_sub(drops);
+    }
+
+    /// Finalizes `account_hash`, `tx_hash`, `close_time`, `close_flags`, and `hash`,
+    /// marks the ledger closed (`open = false`, `accepted = true`), and returns a clone of the header.
+    pub fn close(
+        &mut self,
+        close_time: u32,
+        close_time_resolution: u8,
+        close_flags: u8,
+    ) -> LedgerHeader {
+        self.header.close_time = close_time;
+        self.header.close_time_resolution = close_time_resolution;
+        self.header.close_flags = close_flags;
+        self.header.account_hash = self.state_map.root_hash();
+        self.header.tx_hash = self.tx_map.root_hash();
+        self.header.accepted = true;
+        self.header.update_hash();
+        self.open = false;
+        self.header.clone()
+    }
+}
+
+impl ReadView for OpenView {
+    fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn seq(&self) -> u32 {
+        self.header.ledger_seq
+    }
+
+    fn parent_close_time(&self) -> u32 {
+        self.header.parent_close_time
+    }
+
+    fn close_time(&self) -> u32 {
+        self.header.close_time
+    }
+
+    fn parent_hash(&self) -> Hash256 {
+        Hash256(self.header.parent_hash)
+    }
+
+    fn rules(&self) -> &Rules {
+        &self.rules
+    }
+
+    fn fees(&self) -> &FeeSettings {
+        &self.fees
+    }
+
+    fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+        let Some(bytes) = self.state_map.try_get(keylet.key.as_bytes())? else {
+            return Ok(None);
+        };
+        let sle = STObject::from_bytes(bytes)?;
+        if !keylet.check(&sle) {
+            let actual = sle
+                .get_u16(&sf::LEDGER_ENTRY_TYPE)
+                .and_then(LedgerEntryType::from_u16)
+                .unwrap_or(LedgerEntryType::Any);
+            return Err(TxEngineError::LedgerEntryTypeMismatch {
+                key: keylet.key,
+                expected: keylet.entry_type,
+                actual,
+            });
+        }
+        Ok(Some(sle))
+    }
+
+    fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
+        Ok(self.read(keylet)?.is_some())
+    }
+
+    fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
+        let next = self
+            .key_index
+            .range((Bound::Excluded(*key.as_bytes()), Bound::Unbounded))
+            .next()
+            .copied()?;
+        if let Some(lim) = limit {
+            if &next >= lim.as_bytes() {
+                return None;
+            }
+        }
+        Some(Hash256(next))
+    }
+
+    fn tx_exists(&self, tx_id: &Hash256) -> bool {
+        self.tx_ids.contains(tx_id.as_bytes())
+    }
+
+    fn tx_count(&self) -> u32 {
+        self.tx_count
+    }
+}
+
+/// Shared overlay table used by [`Sandbox`] and [`PaymentSandbox`] (`rippled::ApplyStateTable`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ApplyTable {
+    pub(crate) entries: BTreeMap<Hash256, OverlayAction>,
+    pub(crate) drops_destroyed: u64,
+    pub(crate) delivered_amount: Option<STAmount>,
+}
+
+impl ApplyTable {
+    fn peek(
+        &mut self,
+        base: &dyn ReadView,
+        keylet: &Keylet,
+    ) -> Result<Option<STObject>, TxEngineError> {
+        if let Some(action) = self.entries.get(&keylet.key) {
+            return match action {
+                OverlayAction::Cache(sle)
+                | OverlayAction::Insert(sle)
+                | OverlayAction::Modify { cur: sle, .. } => {
+                    if !keylet.check(sle) {
+                        let actual = sle
+                            .get_u16(&sf::LEDGER_ENTRY_TYPE)
+                            .and_then(LedgerEntryType::from_u16)
+                            .unwrap_or(LedgerEntryType::Any);
+                        return Err(TxEngineError::LedgerEntryTypeMismatch {
+                            key: keylet.key,
+                            expected: keylet.entry_type,
+                            actual,
+                        });
+                    }
+                    Ok(Some(sle.clone()))
+                }
+                OverlayAction::Erase { .. } => Ok(None),
+            };
+        }
+        let Some(sle) = base.read(keylet)? else {
+            return Ok(None);
+        };
+        self.entries
+            .insert(keylet.key, OverlayAction::Cache(sle.clone()));
+        Ok(Some(sle))
+    }
+
+    fn read(
+        &self,
+        base: &dyn ReadView,
+        keylet: &Keylet,
+    ) -> Result<Option<STObject>, TxEngineError> {
+        if let Some(action) = self.entries.get(&keylet.key) {
+            return match action {
+                OverlayAction::Cache(sle)
+                | OverlayAction::Insert(sle)
+                | OverlayAction::Modify { cur: sle, .. } => {
+                    if !keylet.check(sle) {
+                        let actual = sle
+                            .get_u16(&sf::LEDGER_ENTRY_TYPE)
+                            .and_then(LedgerEntryType::from_u16)
+                            .unwrap_or(LedgerEntryType::Any);
+                        return Err(TxEngineError::LedgerEntryTypeMismatch {
+                            key: keylet.key,
+                            expected: keylet.entry_type,
+                            actual,
+                        });
+                    }
+                    Ok(Some(sle.clone()))
+                }
+                OverlayAction::Erase { .. } => Ok(None),
+            };
+        }
+        base.read(keylet)
+    }
+
+    fn insert(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
+        match self.entries.remove(&key) {
+            None => {
+                self.entries.insert(key, OverlayAction::Insert(sle));
+            }
+            Some(OverlayAction::Erase { orig, .. }) => {
+                self.entries
+                    .insert(key, OverlayAction::Modify { orig, cur: sle });
+            }
+            Some(OverlayAction::Cache(_)) => {
+                return Err(TxEngineError::InvalidViewOperation(
+                    "insert into existing cached key",
+                ));
+            }
+            Some(OverlayAction::Insert(_)) | Some(OverlayAction::Modify { .. }) => {
+                return Err(TxEngineError::InvalidViewOperation(
+                    "insert into already inserted/modified key",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        base: &dyn ReadView,
+        key: Hash256,
+        sle: STObject,
+    ) -> Result<(), TxEngineError> {
+        match self.entries.remove(&key) {
+            Some(OverlayAction::Cache(orig)) => {
+                self.entries
+                    .insert(key, OverlayAction::Modify { orig, cur: sle });
+            }
+            Some(OverlayAction::Insert(_)) => {
+                self.entries.insert(key, OverlayAction::Insert(sle));
+            }
+            Some(OverlayAction::Modify { orig, .. }) => {
+                self.entries
+                    .insert(key, OverlayAction::Modify { orig, cur: sle });
+            }
+            Some(OverlayAction::Erase { orig, final_sle }) => {
+                self.entries
+                    .insert(key, OverlayAction::Erase { orig, final_sle });
+                return Err(TxEngineError::InvalidViewOperation(
+                    "cannot update erased key",
+                ));
+            }
+            None => {
+                let Some(orig) = base.read(&Keylet::unchecked(key))? else {
+                    return Err(TxEngineError::InvalidViewOperation(
+                        "cannot update non-existent key",
+                    ));
+                };
+                self.entries
+                    .insert(key, OverlayAction::Modify { orig, cur: sle });
+            }
+        }
+        Ok(())
+    }
+
+    fn erase(
+        &mut self,
+        base: &dyn ReadView,
+        key: Hash256,
+        sle: STObject,
+    ) -> Result<(), TxEngineError> {
+        match self.entries.remove(&key) {
+            Some(OverlayAction::Cache(orig)) | Some(OverlayAction::Modify { orig, .. }) => {
+                self.entries.insert(
+                    key,
+                    OverlayAction::Erase {
+                        orig,
+                        final_sle: sle,
+                    },
+                );
+            }
+            Some(OverlayAction::Insert(_)) => {
+                // Insert followed by Erase cancels completely.
+            }
+            Some(OverlayAction::Erase { orig, final_sle }) => {
+                self.entries
+                    .insert(key, OverlayAction::Erase { orig, final_sle });
+                return Err(TxEngineError::InvalidViewOperation(
+                    "cannot erase already erased key",
+                ));
+            }
+            None => {
+                let Some(orig) = base.read(&Keylet::unchecked(key))? else {
+                    return Err(TxEngineError::InvalidViewOperation(
+                        "cannot erase non-existent key",
+                    ));
+                };
+                self.entries.insert(
+                    key,
+                    OverlayAction::Erase {
+                        orig,
+                        final_sle: sle,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn succ(&self, base: &dyn ReadView, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
+        let mut base_cursor = *key;
+        let base_next = loop {
+            let Some(candidate) = base.succ(&base_cursor, limit) else {
+                break None;
+            };
+            if matches!(
+                self.entries.get(&candidate),
+                Some(OverlayAction::Erase { .. })
+            ) {
+                base_cursor = candidate;
+                continue;
+            }
+            break Some(candidate);
+        };
+
+        let overlay_next = self
+            .entries
+            .range((Bound::Excluded(*key), Bound::Unbounded))
+            .find_map(|(k, act)| match act {
+                OverlayAction::Insert(_) | OverlayAction::Modify { .. } => {
+                    if let Some(lim) = limit {
+                        if k >= lim {
+                            return None;
+                        }
+                    }
+                    Some(*k)
+                }
+                OverlayAction::Cache(_) | OverlayAction::Erase { .. } => None,
+            });
+
+        match (base_next, overlay_next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn modified_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|act| !matches!(act, OverlayAction::Cache(_)))
+            .count()
+    }
+
+    fn discard(&mut self) {
+        self.entries.clear();
+        self.drops_destroyed = 0;
+        self.delivered_amount = None;
+    }
+}
+
+/// Owned, borrow-free commit payload extracted from a [`Sandbox`].
+pub struct SandboxCommit {
+    flags: ApplyFlags,
+    table: ApplyTable,
+}
+
+impl SandboxCommit {
+    /// Commits buffered mutations into a parent [`ApplyView`].
+    pub fn apply_to_parent(self, parent: &mut dyn ApplyView) -> Result<(), TxEngineError> {
+        for (key, action) in self.table.entries {
+            match action {
+                OverlayAction::Cache(_) => {}
+                OverlayAction::Insert(sle) => parent.insert(key, sle)?,
+                OverlayAction::Modify { cur, .. } => parent.update(key, cur)?,
+                OverlayAction::Erase { final_sle, .. } => parent.erase(key, final_sle)?,
+            }
+        }
+        if self.table.drops_destroyed > 0 {
+            parent.destroy_xrp(self.table.drops_destroyed);
+        }
+        if let Some(amt) = self.table.delivered_amount {
+            parent.set_delivered_amount(Some(amt));
+        }
+        Ok(())
+    }
+
+    /// Builds `TransactionMetaData` (when `!open || DRY_RUN`), writes the `SND\0` transaction
+    /// leaf, and flushes all mutations and burned XRP into `to` (unless `DRY_RUN`).
+    pub fn apply_to_open_view(
+        mut self,
+        to: &mut OpenView,
+        tx: &STObject,
+        tx_id: Hash256,
+        ter: TER,
+        parent_batch_id: Option<Hash256>,
+    ) -> Result<ApplyResult, TxEngineError> {
+        let is_dry_run = self.flags.contains(ApplyFlags::DRY_RUN);
+        let tx_bytes = serialize(tx)?;
+
+        let (meta, new_mods) = if !to.is_open() || is_dry_run {
+            let (m, mods) = build_metadata(
+                to,
+                &mut self.table.entries,
+                tx_id,
+                ter,
+                self.table.delivered_amount,
+                parent_batch_id,
+            )?;
+            (Some(m), mods)
+        } else {
+            (None, BTreeMap::new())
+        };
+
+        if !is_dry_run {
+            let meta_bytes = match &meta {
+                Some(m) => Some(m.to_bytes()?),
+                None => None,
+            };
+            to.raw_tx_insert(tx_id, &tx_bytes, meta_bytes.as_deref())?;
+            for (k, sle) in new_mods {
+                to.raw_replace(k, &sle)?;
+            }
+            for (key, action) in self.table.entries {
+                match action {
+                    OverlayAction::Cache(_) => {}
+                    OverlayAction::Insert(sle) => to.raw_insert(key, &sle)?,
+                    OverlayAction::Modify { cur, .. } => to.raw_replace(key, &cur)?,
+                    OverlayAction::Erase { .. } => {
+                        let _ = to.raw_erase(&key)?;
+                    }
+                }
+            }
+            if self.table.drops_destroyed > 0 {
+                to.raw_destroy_xrp(self.table.drops_destroyed);
+            }
+        }
+
+        Ok(ApplyResult {
+            ter,
+            applied: !is_dry_run,
+            meta,
+            tx_id,
+        })
+    }
+}
+
+/// Transactional execution sandbox over a [`ReadView`] (`rippled::ApplyViewImpl`).
+pub struct Sandbox<'a> {
+    base: &'a dyn ReadView,
+    flags: ApplyFlags,
+    table: ApplyTable,
+}
+
+impl<'a> Sandbox<'a> {
+    /// Creates a new [`Sandbox`] over `base` with `flags`.
+    #[must_use]
+    pub fn new(base: &'a dyn ReadView, flags: ApplyFlags) -> Self {
+        Self {
+            base,
+            flags,
+            table: ApplyTable::default(),
+        }
+    }
+
+    /// Consumes this sandbox and releases its borrow of `base`, returning an owned [`SandboxCommit`].
+    #[must_use]
+    pub fn into_commit(self) -> SandboxCommit {
+        SandboxCommit {
+            flags: self.flags,
+            table: self.table,
+        }
+    }
+
+    /// Visits every modified, inserted, or deleted entry in this sandbox (`visit_changes`).
+    ///
+    /// Callback arguments: `(key, is_delete, before_sle, after_sle)`.
+    pub fn visit_changes<F>(&self, mut visitor: F)
+    where
+        F: FnMut(&Hash256, bool, Option<&STObject>, Option<&STObject>),
+    {
+        for (key, action) in &self.table.entries {
+            match action {
+                OverlayAction::Cache(_) => {}
+                OverlayAction::Insert(after) => visitor(key, false, None, Some(after)),
+                OverlayAction::Modify { orig, cur } => {
+                    visitor(key, false, Some(orig), Some(cur));
+                }
+                OverlayAction::Erase { orig, final_sle } => {
+                    visitor(key, true, Some(orig), Some(final_sle));
+                }
+            }
+        }
+    }
+
+    /// Commits buffered mutations into a parent [`ApplyView`].
+    pub fn apply_to_parent(self, parent: &mut dyn ApplyView) -> Result<(), TxEngineError> {
+        self.into_commit().apply_to_parent(parent)
+    }
+
+    /// Builds `TransactionMetaData` (when `!open || DRY_RUN`), writes the `SND\0` transaction
+    /// leaf, and flushes all mutations and burned XRP into `to` (unless `DRY_RUN`).
+    pub fn apply_to_open_view(
+        self,
+        to: &mut OpenView,
+        tx: &STObject,
+        tx_id: Hash256,
+        ter: TER,
+        parent_batch_id: Option<Hash256>,
+    ) -> Result<ApplyResult, TxEngineError> {
+        self.into_commit()
+            .apply_to_open_view(to, tx, tx_id, ter, parent_batch_id)
+    }
+}
+
+impl ReadView for Sandbox<'_> {
+    fn is_open(&self) -> bool {
+        self.base.is_open()
+    }
+    fn seq(&self) -> u32 {
+        self.base.seq()
+    }
+    fn parent_close_time(&self) -> u32 {
+        self.base.parent_close_time()
+    }
+    fn close_time(&self) -> u32 {
+        self.base.close_time()
+    }
+    fn parent_hash(&self) -> Hash256 {
+        self.base.parent_hash()
+    }
+    fn rules(&self) -> &Rules {
+        self.base.rules()
+    }
+    fn fees(&self) -> &FeeSettings {
+        self.base.fees()
+    }
+    fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+        self.table.read(self.base, keylet)
+    }
+    fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
+        Ok(self.read(keylet)?.is_some())
+    }
+    fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
+        self.table.succ(self.base, key, limit)
+    }
+    fn tx_exists(&self, tx_id: &Hash256) -> bool {
+        self.base.tx_exists(tx_id)
+    }
+    fn tx_count(&self) -> u32 {
+        self.base.tx_count()
+    }
+}
+
+impl ApplyView for Sandbox<'_> {
+    fn apply_flags(&self) -> ApplyFlags {
+        self.flags
+    }
+    fn peek(&mut self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+        self.table.peek(self.base, keylet)
+    }
+    fn insert(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
+        self.table.insert(key, sle)
+    }
+    fn update(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
+        self.table.update(self.base, key, sle)
+    }
+    fn erase(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
+        self.table.erase(self.base, key, sle)
+    }
+    fn destroy_xrp(&mut self, drops: u64) {
+        self.table.drops_destroyed = self.table.drops_destroyed.saturating_add(drops);
+    }
+    fn drops_destroyed(&self) -> u64 {
+        self.table.drops_destroyed
+    }
+    fn set_delivered_amount(&mut self, amount: Option<STAmount>) {
+        self.table.delivered_amount = amount;
+    }
+    fn delivered_amount(&self) -> Option<STAmount> {
+        self.table.delivered_amount
+    }
+    fn discard(&mut self) {
+        self.table.discard();
+    }
+    fn modified_count(&self) -> usize {
+        self.table.modified_count()
+    }
+}
+
+enum PaymentBase<'a> {
+    Read(&'a dyn ReadView),
+    Apply(&'a dyn ApplyView),
+}
+
+impl PaymentBase<'_> {
+    fn as_read(&self) -> &dyn ReadView {
+        match self {
+            Self::Read(r) => *r,
+            Self::Apply(a) => *a,
+        }
+    }
+}
+
+/// Owned, borrow-free commit payload extracted from a [`PaymentSandbox`].
+pub struct PaymentSandboxCommit {
+    inner: SandboxCommit,
+    credits: DeferredCredits,
+}
+
+impl PaymentSandboxCommit {
+    /// Commits buffered mutations and deferred credits into `parent`.
+    pub fn apply_to_parent(self, parent: &mut dyn ApplyView) -> Result<(), TxEngineError> {
+        self.inner.apply_to_parent(parent)?;
+        parent.merge_deferred_credits(&self.credits);
+        Ok(())
+    }
+
+    /// Applies this `PaymentSandboxCommit` directly to an `OpenView`.
+    pub fn apply_to_open_view(
+        self,
+        to: &mut OpenView,
+        tx: &STObject,
+        tx_id: Hash256,
+        ter: TER,
+        parent_batch_id: Option<Hash256>,
+    ) -> Result<ApplyResult, TxEngineError> {
+        self.inner
+            .apply_to_open_view(to, tx, tx_id, ter, parent_batch_id)
+    }
+}
+
+/// Payment execution sandbox that defers incoming credits until commit (`rippled::PaymentSandbox`).
+pub struct PaymentSandbox<'a> {
+    base: PaymentBase<'a>,
+    flags: ApplyFlags,
+    table: ApplyTable,
+    credits: DeferredCredits,
+}
+
+impl<'a> PaymentSandbox<'a> {
+    /// Creates a [`PaymentSandbox`] over a parent [`ApplyView`].
+    #[must_use]
+    pub fn new(base: &'a dyn ApplyView) -> Self {
+        Self {
+            flags: base.apply_flags(),
+            base: PaymentBase::Apply(base),
+            table: ApplyTable::default(),
+            credits: DeferredCredits::default(),
+        }
+    }
+
+    /// Creates a [`PaymentSandbox`] directly over a [`ReadView`].
+    #[must_use]
+    pub fn from_read_view(base: &'a dyn ReadView, flags: ApplyFlags) -> Self {
+        Self {
+            base: PaymentBase::Read(base),
+            flags,
+            table: ApplyTable::default(),
+            credits: DeferredCredits::default(),
+        }
+    }
+
+    /// Consumes this payment sandbox and releases its borrow of `base`.
+    #[must_use]
+    pub fn into_commit(self) -> PaymentSandboxCommit {
+        PaymentSandboxCommit {
+            inner: SandboxCommit {
+                flags: self.flags,
+                table: self.table,
+            },
+            credits: self.credits,
+        }
+    }
+
+    /// Commits buffered mutations and deferred credits into `parent`.
+    pub fn apply_to_parent(self, parent: &mut dyn ApplyView) -> Result<(), TxEngineError> {
+        self.into_commit().apply_to_parent(parent)
+    }
+
+    /// Applies this `PaymentSandbox` directly to an `OpenView` (like `PaymentSandbox::apply(RawView&)`).
+    pub fn apply_to_open_view(
+        self,
+        to: &mut OpenView,
+        tx: &STObject,
+        tx_id: Hash256,
+        ter: TER,
+        parent_batch_id: Option<Hash256>,
+    ) -> Result<ApplyResult, TxEngineError> {
+        self.into_commit()
+            .apply_to_open_view(to, tx, tx_id, ter, parent_batch_id)
+    }
+}
+
+impl ReadView for PaymentSandbox<'_> {
+    fn is_open(&self) -> bool {
+        self.base.as_read().is_open()
+    }
+    fn seq(&self) -> u32 {
+        self.base.as_read().seq()
+    }
+    fn parent_close_time(&self) -> u32 {
+        self.base.as_read().parent_close_time()
+    }
+    fn close_time(&self) -> u32 {
+        self.base.as_read().close_time()
+    }
+    fn parent_hash(&self) -> Hash256 {
+        self.base.as_read().parent_hash()
+    }
+    fn rules(&self) -> &Rules {
+        self.base.as_read().rules()
+    }
+    fn fees(&self) -> &FeeSettings {
+        self.base.as_read().fees()
+    }
+    fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+        self.table.read(self.base.as_read(), keylet)
+    }
+    fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
+        Ok(self.read(keylet)?.is_some())
+    }
+    fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
+        self.table.succ(self.base.as_read(), key, limit)
+    }
+    fn tx_exists(&self, tx_id: &Hash256) -> bool {
+        self.base.as_read().tx_exists(tx_id)
+    }
+    fn tx_count(&self) -> u32 {
+        self.base.as_read().tx_count()
+    }
+}
+
+impl ApplyView for PaymentSandbox<'_> {
+    fn apply_flags(&self) -> ApplyFlags {
+        self.flags
+    }
+    fn peek(&mut self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+        self.table.peek(self.base.as_read(), keylet)
+    }
+    fn insert(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
+        self.table.insert(key, sle)
+    }
+    fn update(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
+        self.table.update(self.base.as_read(), key, sle)
+    }
+    fn erase(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
+        self.table.erase(self.base.as_read(), key, sle)
+    }
+    fn destroy_xrp(&mut self, drops: u64) {
+        self.table.drops_destroyed = self.table.drops_destroyed.saturating_add(drops);
+    }
+    fn drops_destroyed(&self) -> u64 {
+        self.table.drops_destroyed
+    }
+    fn set_delivered_amount(&mut self, amount: Option<STAmount>) {
+        self.table.delivered_amount = amount;
+    }
+    fn delivered_amount(&self) -> Option<STAmount> {
+        self.table.delivered_amount
+    }
+    fn discard(&mut self) {
+        self.table.discard();
+        self.credits = DeferredCredits::default();
+    }
+    fn modified_count(&self) -> usize {
+        self.table.modified_count()
+    }
+
+    fn collect_iou_adjustments(
+        &self,
+        account: &AccountId,
+        issuer: &AccountId,
+        currency: Currency,
+        out: &mut Vec<IouAdjustment>,
+    ) {
+        if let Some(adj) = self.credits.adjustments_iou(account, issuer, currency) {
+            out.push(adj);
+        }
+        if let PaymentBase::Apply(parent) = self.base {
+            parent.collect_iou_adjustments(account, issuer, currency, out);
+        }
+    }
+
+    fn balance_hook_iou(
+        &self,
+        account: &AccountId,
+        issuer: &AccountId,
+        amount: &STAmount,
+    ) -> STAmount {
+        let Some(currency) = amount.currency() else {
+            return *amount;
+        };
+        let mut adjustments = Vec::new();
+        self.collect_iou_adjustments(account, issuer, currency, &mut adjustments);
+
+        let mut delta = STAmount::zero_for_issue(amount.issue());
+        let mut last_bal = *amount;
+        let mut min_bal = *amount;
+
+        for adj in adjustments {
+            if let Ok(sum) = delta.add(&adj.debits) {
+                delta = sum;
+            }
+            last_bal = adj.orig_balance;
+            if last_bal < min_bal {
+                min_bal = last_bal;
+            }
+        }
+
+        let candidate = last_bal.sub(&delta).unwrap_or(last_bal);
+        let mut adjusted = if *amount < candidate {
+            *amount
+        } else {
+            candidate
+        };
+        if min_bal < adjusted {
+            adjusted = min_bal;
+        }
+
+        // Preserve original issuer on result.
+        match adjusted {
+            STAmount::Iou {
+                value, currency, ..
+            } => STAmount::Iou {
+                value,
+                currency,
+                issuer: *issuer,
+            },
+            STAmount::Xrp { .. } if issuer.is_zero() && adjusted.is_negative() => {
+                STAmount::zero_xrp()
+            }
+            other => other,
+        }
+    }
+
+    fn credit_hook_iou(
+        &mut self,
+        from: &AccountId,
+        to: &AccountId,
+        amount: &STAmount,
+        pre_credit_sender_balance: &STAmount,
+    ) {
+        self.credits
+            .credit_iou(from, to, amount, pre_credit_sender_balance);
+    }
+
+    fn collect_owner_count_max(&self, account: &AccountId, max_count: &mut Option<u32>) {
+        if let Some(cnt) = self.credits.owner_count(account) {
+            *max_count = Some(max_count.map_or(cnt, |m| m.max(cnt)));
+        }
+        if let PaymentBase::Apply(parent) = self.base {
+            parent.collect_owner_count_max(account, max_count);
+        }
+    }
+
+    fn owner_count_hook(&self, account: &AccountId, count: u32) -> u32 {
+        let mut max_count = Some(count);
+        self.collect_owner_count_max(account, &mut max_count);
+        max_count.unwrap_or(count)
+    }
+
+    fn adjust_owner_count_hook(&mut self, account: &AccountId, cur: u32, next: u32) {
+        self.credits.record_owner_count(account, cur, next);
+    }
+
+    fn merge_deferred_credits(&mut self, credits: &DeferredCredits) {
+        self.credits.merge_from(credits);
+    }
+}
