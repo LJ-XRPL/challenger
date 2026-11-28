@@ -1290,8 +1290,10 @@ impl ConsensusEngine {
             )
         };
 
-        let ordered_txs = canonical_tx_order(&round.txns).unwrap_or_else(|_| {
-            // Fallback ordering for synthetic non-STObject unit test payloads
+        let decoded = canonical_tx_order(&round.txns).unwrap_or_default();
+        let ordered_txs = if decoded.is_empty() && !round.txns.is_empty() {
+            // Synthetic unit-test payloads are not STObjects. Real sets that
+            // contain one bad tx keep canonical order for the ones that decode.
             let salt = round.txns.id().0;
             let mut v: Vec<OrderedTx> = round
                 .txns
@@ -1311,7 +1313,9 @@ impl ConsensusEngine {
                 .collect();
             v.sort_by_key(|a| (a.account_key, a.tx_id));
             v
-        });
+        } else {
+            decoded
+        };
 
         self.phase = ConsensusPhase::Processing;
         actions.push(ConsensusAction::CloseLedger(CloseLedgerRequest {

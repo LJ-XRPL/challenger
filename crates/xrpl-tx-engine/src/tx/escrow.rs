@@ -476,8 +476,14 @@ impl Transactor for EscrowCreate {
             return TER::TemDstNeeded;
         }
         match tx.get_amount(&sf::AMOUNT) {
-            Some(STAmount::Xrp { drops, negative })
-                if !negative && drops > 0 && drops <= K_MAX_NATIVE_N => {}
+            Some(STAmount::Xrp { drops, negative }) if !negative && drops > 0 => {
+                // Before fixCleanup3_2_0, rippled does not reject XRP above
+                // 1e17 drops in preflight. It applies the tx and returns
+                // tecUNFUNDED. Rejecting here as temBAD_AMOUNT forks the ledger.
+                if drops > K_MAX_NATIVE_N && ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_2_0) {
+                    return TER::TemBadAmount;
+                }
+            }
             _ => return TER::TemBadAmount,
         }
 

@@ -247,7 +247,7 @@ impl ValidatorNode {
         let parms = ConsensusParms {
             ledger_idle_interval_ms: cfg.idle_interval_ms,
             enforce_resolution_idle_floor: cfg.enforce_resolution_idle_floor,
-            ..ConsensusParms::default()
+            ..ConsensusParms::rippled_modern()
         };
         let consensus_cfg = ConsensusConfig {
             validator_keys: validator_keys.clone(),

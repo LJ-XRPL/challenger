@@ -192,10 +192,15 @@ pub fn canonical_tx_order(tx_set: &TxSet) -> Result<Vec<OrderedTx>, ConsensusErr
     let mut ordered = Vec::with_capacity(tx_set.len());
 
     for (tx_id, raw_slice) in tx_set.iter() {
-        let obj = deserialize(raw_slice)?;
-        let account = obj
-            .get_account(&sf::ACCOUNT)
-            .ok_or_else(|| ConsensusError::InvalidTxSet("transaction missing sfAccount".into()))?;
+        // rippled inserts undecodable txs into a failed set and keeps canonical
+        // order for the rest (RCLConsensus.cpp). Failing the whole set makes the
+        // engine fall back to a different order and forks the ledger.
+        let Ok(obj) = deserialize(raw_slice) else {
+            continue;
+        };
+        let Some(account) = obj.get_account(&sf::ACCOUNT) else {
+            continue;
+        };
 
         let seq = obj.get_u32(&sf::SEQUENCE).unwrap_or(0);
         let seq_proxy = if seq == 0 {
