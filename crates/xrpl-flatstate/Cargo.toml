@@ -1,0 +1,23 @@
+[package]
+name = "xrpl-flatstate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Flat XRP Ledger state store: append-only object log, in-RAM SHAMap hash tree as index, per-ledger journal."
+
+[dependencies]
+xrpl-shamap.workspace = true
+thiserror.workspace = true
+# Parallel leaf/inner hashing for bulk load and per-ledger rehash.
+rayon.workspace = true
+# CRC32C (hardware accelerated) on every log record, journal entry and checkpoint chunk.
+crc32c.workspace = true
+# `HashTable<u32>`: by-hash index that stores only 4-byte node references (hashes stay in the arena).
+hashbrown.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+hex.workspace = true

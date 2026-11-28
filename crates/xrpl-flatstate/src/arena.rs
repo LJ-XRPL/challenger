@@ -1,0 +1,499 @@
+//! Compact node arena for the in-RAM SHAMap-shaped hash tree.
+//!
+//! Nodes are not individually heap allocated. Every node lives in a chunked byte
+//! slab and is named by a 32-bit reference, so a leaf costs 40 bytes and an inner
+//! node `36 + 4 * children` bytes:
+//!
+//! ```text
+//! leaf  (40 B)      : hash[32] | loc u64 LE
+//! inner (36 + 4n B) : hash[32] | mask u16 LE | leaf_mask u16 LE | n x child u32 LE
+//! ```
+//!
+//! `mask` has one bit per occupied branch, `leaf_mask` marks which of those are
+//! leaves; children are stored densely in branch order. There is one slab per
+//! child count (`1..=16`) so no space is wasted on empty branches. Nodes are
+//! immutable once hashed (path copying), which is what lets many ledger versions
+//! share them. Freed entries are chained through an intrusive free list.
+
+use crate::log::Loc;
+use crate::util::{le_u16, le_u32, le_u64};
+use crate::Hash;
+
+/// "No node" reference.
+pub(crate) const NIL: u32 = u32::MAX;
+
+/// Bytes per leaf entry.
+pub(crate) const LEAF_ENTRY: usize = 40;
+/// Bytes of an inner node before its child array.
+const INNER_HEADER: usize = 36;
+/// Byte offset of the free marker word (zero = free) shared by leaf and inner layouts.
+const MARK_OFF: usize = 32;
+
+const LEAF_CHUNK_SHIFT: u32 = 14;
+const INNER_CHUNK_SHIFT: u32 = 12;
+const CLASS_SHIFT: u32 = 28;
+const INDEX_MASK: u32 = (1 << CLASS_SHIFT) - 1;
+
+/// One child position of an inner node.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Slot {
+    Empty,
+    Leaf(u32),
+    Inner(u32),
+}
+
+/// Fixed-size-entry slab stored in equally sized chunks (no reallocation on growth).
+pub(crate) struct Slab {
+    entry: usize,
+    shift: u32,
+    max_len: u32,
+    chunks: Vec<Box<[u8]>>,
+    len: u32,
+    free_head: u32,
+    free_count: u32,
+}
+
+/// Serializable description of a slab (checkpoint metadata).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlabMeta {
+    pub entry: u32,
+    pub len: u32,
+    pub free_head: u32,
+    pub free_count: u32,
+}
+
+impl Slab {
+    fn new(entry: usize, shift: u32, max_len: u32) -> Self {
+        Self {
+            entry,
+            shift,
+            max_len,
+            chunks: Vec::new(),
+            len: 0,
+            free_head: NIL,
+            free_count: 0,
+        }
+    }
+
+    #[inline]
+    fn chunk_entries(&self) -> usize {
+        1usize << self.shift
+    }
+
+    #[inline]
+    fn chunk_bytes(&self) -> usize {
+        self.entry << self.shift
+    }
+
+    #[inline]
+    pub(crate) fn slot(&self, idx: u32) -> &[u8] {
+        let chunk = &self.chunks[(idx >> self.shift) as usize];
+        let off = (idx as usize & (self.chunk_entries() - 1)) * self.entry;
+        &chunk[off..off + self.entry]
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, idx: u32) -> &mut [u8] {
+        let entries = self.chunk_entries();
+        let entry = self.entry;
+        let chunk = &mut self.chunks[(idx >> self.shift) as usize];
+        let off = (idx as usize & (entries - 1)) * entry;
+        &mut chunk[off..off + entry]
+    }
+
+    fn alloc(&mut self) -> u32 {
+        if self.free_head != NIL {
+            let idx = self.free_head;
+            self.free_head = le_u32(&self.slot(idx)[..4]);
+            self.free_count -= 1;
+            return idx;
+        }
+        let idx = self.len;
+        assert!(
+            idx < self.max_len,
+            "xrpl-flatstate arena slab full ({} entries of {} bytes)",
+            self.max_len,
+            self.entry
+        );
+        if (idx >> self.shift) as usize == self.chunks.len() {
+            self.chunks
+                .push(vec![0u8; self.chunk_bytes()].into_boxed_slice());
+        }
+        self.len += 1;
+        idx
+    }
+
+    fn free(&mut self, idx: u32) {
+        debug_assert!(!self.is_free(idx), "double free of arena entry {idx}");
+        let head = self.free_head;
+        let s = self.slot_mut(idx);
+        s[..4].copy_from_slice(&head.to_le_bytes());
+        s[MARK_OFF..MARK_OFF + 4].fill(0);
+        self.free_head = idx;
+        self.free_count += 1;
+    }
+
+    /// `true` if `idx` is on the free list (its marker word is zero).
+    #[inline]
+    pub(crate) fn is_free(&self, idx: u32) -> bool {
+        le_u32(&self.slot(idx)[MARK_OFF..MARK_OFF + 4]) == 0
+    }
+
+    /// Entries handed out so far, including freed ones (high-water mark).
+    pub(crate) fn len(&self) -> u32 {
+        self.len
+    }
+
+    /// Entries currently in use.
+    pub(crate) fn live(&self) -> u64 {
+        u64::from(self.len - self.free_count)
+    }
+
+    /// Bytes of RAM held by this slab (whole chunks plus the chunk table).
+    pub(crate) fn capacity_bytes(&self) -> u64 {
+        (self.chunks.len() * self.chunk_bytes()
+            + self.chunks.capacity() * std::mem::size_of::<Box<[u8]>>()) as u64
+    }
+
+    pub(crate) fn meta(&self) -> SlabMeta {
+        SlabMeta {
+            entry: self.entry as u32,
+            len: self.len,
+            free_head: self.free_head,
+            free_count: self.free_count,
+        }
+    }
+
+    /// Used bytes of chunk `i` (the last chunk may be partially used).
+    pub(crate) fn used_chunk(&self, i: usize) -> &[u8] {
+        let used = self.used_in_chunk(i, self.len);
+        &self.chunks[i][..used * self.entry]
+    }
+
+    fn used_in_chunk(&self, i: usize, len: u32) -> usize {
+        let per = self.chunk_entries();
+        let before = i * per;
+        (len as usize).saturating_sub(before).min(per)
+    }
+
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Rebuilds a slab from checkpoint metadata, pulling each chunk's used bytes
+    /// from `fill` (which must fill the whole slice it is given).
+    pub(crate) fn restore<E>(
+        &mut self,
+        meta: SlabMeta,
+        mut fill: impl FnMut(&mut [u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        debug_assert_eq!(meta.entry as usize, self.entry);
+        self.chunks.clear();
+        self.len = meta.len;
+        self.free_head = meta.free_head;
+        self.free_count = meta.free_count;
+        let per = self.chunk_entries();
+        let n_chunks = (meta.len as usize).div_ceil(per);
+        self.chunks.reserve_exact(n_chunks);
+        for i in 0..n_chunks {
+            let mut chunk = vec![0u8; self.chunk_bytes()].into_boxed_slice();
+            let used = self.used_in_chunk(i, meta.len) * self.entry;
+            fill(&mut chunk[..used])?;
+            self.chunks.push(chunk);
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.chunks = Vec::new();
+        self.len = 0;
+        self.free_head = NIL;
+        self.free_count = 0;
+    }
+}
+
+/// Read-only view of one inner node's bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct InnerView<'a>(&'a [u8]);
+
+impl InnerView<'_> {
+    #[inline]
+    pub(crate) fn hash(&self) -> Hash {
+        self.0[..32].try_into().expect("32-byte hash")
+    }
+
+    #[inline]
+    pub(crate) fn mask(&self) -> u16 {
+        le_u16(&self.0[32..34])
+    }
+
+    #[inline]
+    pub(crate) fn leaf_mask(&self) -> u16 {
+        le_u16(&self.0[34..36])
+    }
+
+    /// The `i`-th occupied child (dense index, not branch number).
+    #[inline]
+    pub(crate) fn child(&self, i: usize) -> u32 {
+        let o = INNER_HEADER + 4 * i;
+        le_u32(&self.0[o..o + 4])
+    }
+
+    /// The child on `branch` (`0..16`).
+    #[inline]
+    pub(crate) fn branch(&self, branch: usize) -> Slot {
+        let mask = self.mask();
+        let bit = 1u16 << branch;
+        if mask & bit == 0 {
+            return Slot::Empty;
+        }
+        let c = self.child((mask & (bit - 1)).count_ones() as usize);
+        if self.leaf_mask() & bit != 0 {
+            Slot::Leaf(c)
+        } else {
+            Slot::Inner(c)
+        }
+    }
+
+    /// All sixteen branches.
+    pub(crate) fn expand(&self) -> [Slot; 16] {
+        let mut out = [Slot::Empty; 16];
+        let mask = self.mask();
+        let leaf_mask = self.leaf_mask();
+        let mut i = 0;
+        for (b, slot) in out.iter_mut().enumerate() {
+            let bit = 1u16 << b;
+            if mask & bit != 0 {
+                let c = self.child(i);
+                i += 1;
+                *slot = if leaf_mask & bit != 0 {
+                    Slot::Leaf(c)
+                } else {
+                    Slot::Inner(c)
+                };
+            }
+        }
+        out
+    }
+}
+
+/// All tree nodes of every retained ledger version.
+pub(crate) struct Arena {
+    pub(crate) leaves: Slab,
+    pub(crate) inner: [Slab; 16],
+}
+
+impl Arena {
+    pub(crate) fn new() -> Self {
+        Self {
+            leaves: Slab::new(LEAF_ENTRY, LEAF_CHUNK_SHIFT, NIL),
+            inner: std::array::from_fn(|i| {
+                Slab::new(INNER_HEADER + 4 * (i + 1), INNER_CHUNK_SHIFT, INDEX_MASK)
+            }),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.leaves.clear();
+        for s in &mut self.inner {
+            s.clear();
+        }
+    }
+
+    // ---- leaves -----------------------------------------------------------
+
+    #[inline]
+    pub(crate) fn leaf_hash(&self, l: u32) -> Hash {
+        self.leaves.slot(l)[..32].try_into().expect("32-byte hash")
+    }
+
+    #[inline]
+    pub(crate) fn leaf_loc(&self, l: u32) -> Loc {
+        Loc(le_u64(&self.leaves.slot(l)[32..40]))
+    }
+
+    pub(crate) fn alloc_leaf(&mut self, hash: &Hash, loc: Loc) -> u32 {
+        debug_assert!(
+            loc.0 as u32 != 0,
+            "leaf location must have a non-zero marker"
+        );
+        let l = self.leaves.alloc();
+        let s = self.leaves.slot_mut(l);
+        s[..32].copy_from_slice(hash);
+        s[32..40].copy_from_slice(&loc.0.to_le_bytes());
+        l
+    }
+
+    pub(crate) fn set_leaf_loc(&mut self, l: u32, loc: Loc) {
+        self.leaves.slot_mut(l)[32..40].copy_from_slice(&loc.0.to_le_bytes());
+    }
+
+    pub(crate) fn free_leaf(&mut self, l: u32) {
+        self.leaves.free(l);
+    }
+
+    // ---- inner nodes ------------------------------------------------------
+
+    #[inline]
+    pub(crate) fn inner(&self, n: u32) -> InnerView<'_> {
+        InnerView(self.inner[(n >> CLASS_SHIFT) as usize].slot(n & INDEX_MASK))
+    }
+
+    /// Allocates an inner node with a zero (not yet computed) hash.
+    pub(crate) fn alloc_inner(&mut self, slots: &[Slot; 16]) -> u32 {
+        let mut mask = 0u16;
+        let mut leaf_mask = 0u16;
+        let mut children = [0u32; 16];
+        let mut n = 0usize;
+        for (b, slot) in slots.iter().enumerate() {
+            match *slot {
+                Slot::Empty => {}
+                Slot::Leaf(c) => {
+                    mask |= 1 << b;
+                    leaf_mask |= 1 << b;
+                    children[n] = c;
+                    n += 1;
+                }
+                Slot::Inner(c) => {
+                    mask |= 1 << b;
+                    children[n] = c;
+                    n += 1;
+                }
+            }
+        }
+        assert!(n >= 1, "inner node must have at least one child");
+        let class = n - 1;
+        let idx = self.inner[class].alloc();
+        let s = self.inner[class].slot_mut(idx);
+        s[..32].fill(0);
+        s[32..34].copy_from_slice(&mask.to_le_bytes());
+        s[34..36].copy_from_slice(&leaf_mask.to_le_bytes());
+        for (i, c) in children[..n].iter().enumerate() {
+            let o = INNER_HEADER + 4 * i;
+            s[o..o + 4].copy_from_slice(&c.to_le_bytes());
+        }
+        ((class as u32) << CLASS_SHIFT) | idx
+    }
+
+    pub(crate) fn set_inner_hash(&mut self, n: u32, hash: &Hash) {
+        self.inner[(n >> CLASS_SHIFT) as usize].slot_mut(n & INDEX_MASK)[..32]
+            .copy_from_slice(hash);
+    }
+
+    pub(crate) fn free_inner(&mut self, n: u32) {
+        self.inner[(n >> CLASS_SHIFT) as usize].free(n & INDEX_MASK);
+    }
+
+    /// The sixteen child hashes of inner node `n` (zero for empty branches).
+    pub(crate) fn child_hashes(&self, n: u32) -> [Hash; 16] {
+        let view = self.inner(n);
+        let mask = view.mask();
+        let leaf_mask = view.leaf_mask();
+        let mut out = [[0u8; 32]; 16];
+        let mut i = 0;
+        for (b, h) in out.iter_mut().enumerate() {
+            let bit = 1u16 << b;
+            if mask & bit != 0 {
+                let c = view.child(i);
+                i += 1;
+                *h = if leaf_mask & bit != 0 {
+                    self.leaf_hash(c)
+                } else {
+                    self.inner(c).hash()
+                };
+            }
+        }
+        out
+    }
+
+    /// Recomputes the `MIN\0` hash of inner node `n` from its children.
+    pub(crate) fn compute_inner_hash(&self, n: u32) -> Hash {
+        xrpl_shamap::compute_inner_hash(&self.child_hashes(n))
+    }
+
+    /// Bytes of RAM held by all slabs.
+    pub(crate) fn capacity_bytes(&self) -> u64 {
+        self.leaves.capacity_bytes() + self.inner.iter().map(Slab::capacity_bytes).sum::<u64>()
+    }
+
+    /// Inner nodes currently allocated (across all retained versions).
+    pub(crate) fn live_inner(&self) -> u64 {
+        self.inner.iter().map(Slab::live).sum()
+    }
+
+    /// Visits every allocated inner node reference.
+    pub(crate) fn for_each_inner(&self, mut f: impl FnMut(u32)) {
+        for (class, slab) in self.inner.iter().enumerate() {
+            for idx in 0..slab.len() {
+                if !slab.is_free(idx) {
+                    f(((class as u32) << CLASS_SHIFT) | idx);
+                }
+            }
+        }
+    }
+
+    /// Visits every allocated leaf reference.
+    pub(crate) fn for_each_leaf(&self, mut f: impl FnMut(u32)) {
+        for idx in 0..self.leaves.len() {
+            if !self.leaves.is_free(idx) {
+                f(idx);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_alloc_free_reuse() {
+        let mut a = Arena::new();
+        let l1 = a.alloc_leaf(&[1u8; 32], Loc::new(1, 32, 48));
+        let l2 = a.alloc_leaf(&[2u8; 32], Loc::new(1, 80, 52));
+        assert_ne!(l1, l2);
+        assert_eq!(a.leaf_hash(l1), [1u8; 32]);
+        assert_eq!(a.leaf_loc(l2), Loc::new(1, 80, 52));
+        assert_eq!(a.leaves.live(), 2);
+        a.free_leaf(l1);
+        assert!(a.leaves.is_free(l1));
+        assert!(!a.leaves.is_free(l2));
+        assert_eq!(a.leaves.live(), 1);
+        let l3 = a.alloc_leaf(&[3u8; 32], Loc::new(2, 32, 48));
+        assert_eq!(l3, l1, "freed entry is reused");
+        assert_eq!(a.leaf_hash(l3), [3u8; 32]);
+        let mut seen = Vec::new();
+        a.for_each_leaf(|l| seen.push(l));
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn inner_layout_roundtrip() {
+        let mut a = Arena::new();
+        let l = a.alloc_leaf(&[9u8; 32], Loc::new(1, 32, 48));
+        let mut slots = [Slot::Empty; 16];
+        slots[3] = Slot::Leaf(l);
+        let child = a.alloc_inner(&slots);
+        let mut top = [Slot::Empty; 16];
+        top[0] = Slot::Inner(child);
+        top[15] = Slot::Leaf(l);
+        let n = a.alloc_inner(&top);
+        let v = a.inner(n);
+        assert_eq!(v.mask(), 0x8001);
+        assert_eq!(v.leaf_mask(), 0x8000);
+        assert_eq!(v.branch(0), Slot::Inner(child));
+        assert_eq!(v.branch(15), Slot::Leaf(l));
+        assert_eq!(v.branch(7), Slot::Empty);
+        assert_eq!(v.expand(), top);
+        let h = a.compute_inner_hash(child);
+        a.set_inner_hash(child, &h);
+        let hashes = a.child_hashes(n);
+        assert_eq!(hashes[0], h);
+        assert_eq!(hashes[15], [9u8; 32]);
+        assert_eq!(hashes[1], [0u8; 32]);
+        a.free_inner(child);
+        let mut count = 0;
+        a.for_each_inner(|_| count += 1);
+        assert_eq!(count, 1);
+    }
+}

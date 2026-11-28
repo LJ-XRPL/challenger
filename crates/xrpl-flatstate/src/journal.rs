@@ -1,0 +1,354 @@
+//! Ledger journal: one entry per validated ledger.
+//!
+//! ```text
+//! journal.log
+//!   header (16 B): "XFSJNL01" | reserved[8]
+//!   entry        : "XFJE" | body_len u32 | body | crc32c(body) u32
+//!   body         : kind u8 | flags u8 | seq u32 | prev_seq u32 | root[32] | prev_root[32]
+//!                  | objects u64 | inner_nodes u64
+//!                  | start_seg u32 | start_off u64 | end_seg u32 | end_off u64
+//!                  | header_len u32 | header_raw
+//!                  | n_undo u32 | n_undo x ( key[32] | prev_loc u64 )
+//! ```
+//!
+//! `start..end` is where the ledger's records sit in the object log, so the log
+//! doubles as the redo log. The undo list holds, for every key the ledger
+//! changed, where the previous version of that key lives (`0` = the key did not
+//! exist). Because the log is append-only those are pointers, not copies.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::error::FlatStateError;
+use crate::log::Loc;
+use crate::util::{le_u32, Dec, Enc};
+use crate::{Hash, Key};
+
+const JOURNAL_MAGIC: &[u8; 8] = b"XFSJNL01";
+const JOURNAL_HEADER_LEN: u64 = 16;
+const ENTRY_MAGIC: &[u8; 4] = b"XFJE";
+/// Sanity bound on one entry (a ledger changing ~50M keys would exceed it).
+const MAX_ENTRY_BODY: usize = 1 << 31;
+
+pub(crate) const JOURNAL_FILE: &str = "journal.log";
+const JOURNAL_TMP: &str = "journal.tmp";
+
+/// The state loaded by `bulk_load` (no undo list; its records span whole segments).
+pub(crate) const KIND_BASE: u8 = 1;
+/// One applied ledger.
+pub(crate) const KIND_LEDGER: u8 = 2;
+/// Marker written before a bulk load starts; without a following base entry the load never finished.
+pub(crate) const KIND_BULK_START: u8 = 3;
+
+/// The undo list was dropped (its targets may have been compacted away).
+pub(crate) const FLAG_UNDO_DROPPED: u8 = 0x01;
+/// The log range is stale (compaction moved the ledger's records).
+pub(crate) const FLAG_RANGE_DROPPED: u8 = 0x02;
+
+/// One journal entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub kind: u8,
+    pub flags: u8,
+    pub seq: u32,
+    pub prev_seq: u32,
+    pub root: Hash,
+    pub prev_root: Hash,
+    pub objects: u64,
+    pub inner_nodes: u64,
+    pub start: (u32, u64),
+    pub end: (u32, u64),
+    pub header: Vec<u8>,
+    pub undo: Vec<(Key, Loc)>,
+}
+
+impl Entry {
+    fn encode(&self) -> Vec<u8> {
+        let mut e = Enc(Vec::with_capacity(
+            160 + self.header.len() + self.undo.len() * 40,
+        ));
+        e.u8(self.kind);
+        e.u8(self.flags);
+        e.u32(self.seq);
+        e.u32(self.prev_seq);
+        e.bytes(&self.root);
+        e.bytes(&self.prev_root);
+        e.u64(self.objects);
+        e.u64(self.inner_nodes);
+        e.u32(self.start.0);
+        e.u64(self.start.1);
+        e.u32(self.end.0);
+        e.u64(self.end.1);
+        e.var_bytes(&self.header);
+        e.u32(self.undo.len() as u32);
+        for (key, loc) in &self.undo {
+            e.bytes(key);
+            e.u64(loc.0);
+        }
+        e.0
+    }
+
+    fn decode(body: &[u8]) -> Option<Self> {
+        let mut d = Dec::new(body);
+        let kind = d.u8()?;
+        let flags = d.u8()?;
+        let seq = d.u32()?;
+        let prev_seq = d.u32()?;
+        let root = d.key()?;
+        let prev_root = d.key()?;
+        let objects = d.u64()?;
+        let inner_nodes = d.u64()?;
+        let start = (d.u32()?, d.u64()?);
+        let end = (d.u32()?, d.u64()?);
+        let header = d.var_bytes()?.to_vec();
+        let n = d.u32()? as usize;
+        let mut undo = Vec::with_capacity(n.min(1 << 20));
+        for _ in 0..n {
+            undo.push((d.key()?, Loc(d.u64()?)));
+        }
+        if !d.is_empty() || !matches!(kind, KIND_BASE | KIND_LEDGER | KIND_BULK_START) {
+            return None;
+        }
+        Some(Self {
+            kind,
+            flags,
+            seq,
+            prev_seq,
+            root,
+            prev_root,
+            objects,
+            inner_nodes,
+            start,
+            end,
+            header,
+            undo,
+        })
+    }
+
+    fn frame(&self) -> Vec<u8> {
+        let body = self.encode();
+        let mut out = Vec::with_capacity(body.len() + 12);
+        out.extend_from_slice(ENTRY_MAGIC);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
+        out
+    }
+}
+
+/// Parses every valid entry at the front of `bytes` (the journal body after its
+/// header). Returns the entries and the number of bytes they occupy; parsing
+/// stops silently at the first torn or corrupt entry.
+fn parse_entries(bytes: &[u8]) -> (Vec<Entry>, usize) {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while bytes.len() - pos >= 12 {
+        if &bytes[pos..pos + 4] != ENTRY_MAGIC {
+            break;
+        }
+        let len = le_u32(&bytes[pos + 4..pos + 8]) as usize;
+        if len > MAX_ENTRY_BODY || bytes.len() - pos - 12 < len {
+            break;
+        }
+        let body = &bytes[pos + 8..pos + 8 + len];
+        if crc32c::crc32c(body) != le_u32(&bytes[pos + 8 + len..pos + 12 + len]) {
+            break;
+        }
+        let Some(entry) = Entry::decode(body) else {
+            break;
+        };
+        entries.push(entry);
+        pos += 12 + len;
+    }
+    (entries, pos)
+}
+
+/// The append-only journal file.
+pub(crate) struct Journal {
+    dir: PathBuf,
+    file: File,
+    /// Append position; bytes past it are not part of the journal.
+    pub(crate) len: u64,
+    dirty: AtomicBool,
+}
+
+impl Journal {
+    fn header() -> [u8; JOURNAL_HEADER_LEN as usize] {
+        let mut h = [0u8; JOURNAL_HEADER_LEN as usize];
+        h[..8].copy_from_slice(JOURNAL_MAGIC);
+        h
+    }
+
+    /// Creates (or replaces) an empty journal in `dir`.
+    pub(crate) fn create(dir: &Path) -> Result<Self, FlatStateError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dir.join(JOURNAL_FILE))?;
+        file.write_all_at(&Self::header(), 0)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            file,
+            len: JOURNAL_HEADER_LEN,
+            dirty: AtomicBool::new(true),
+        })
+    }
+
+    /// Opens the journal in `dir` and returns every valid entry in file order.
+    ///
+    /// Returns `Ok(None)` when the file is missing or its header is unreadable.
+    /// A torn tail is not an error: the entries before it are returned and the
+    /// append position is set right after the last valid one.
+    pub(crate) fn open(dir: &Path) -> Result<Option<(Self, Vec<Entry>)>, FlatStateError> {
+        let path = dir.join(JOURNAL_FILE);
+        let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if bytes.len() < JOURNAL_HEADER_LEN as usize || &bytes[..8] != JOURNAL_MAGIC {
+            return Ok(None);
+        }
+        let (entries, used) = parse_entries(&bytes[JOURNAL_HEADER_LEN as usize..]);
+        Ok(Some((
+            Self {
+                dir: dir.to_path_buf(),
+                file,
+                len: JOURNAL_HEADER_LEN + used as u64,
+                dirty: AtomicBool::new(false),
+            },
+            entries,
+        )))
+    }
+
+    /// Appends one entry at the current position.
+    pub(crate) fn append(&mut self, entry: &Entry) -> Result<(), FlatStateError> {
+        let frame = entry.frame();
+        self.dirty.store(true, Ordering::Release);
+        self.file.write_all_at(&frame, self.len)?;
+        self.len += frame.len() as u64;
+        Ok(())
+    }
+
+    /// Re-reads every valid entry from disk.
+    pub(crate) fn read_all(&self) -> Result<Vec<Entry>, FlatStateError> {
+        let body_len = (self.len - JOURNAL_HEADER_LEN) as usize;
+        let mut bytes = vec![0u8; body_len];
+        self.file.read_exact_at(&mut bytes, JOURNAL_HEADER_LEN)?;
+        let (entries, used) = parse_entries(&bytes);
+        if used != body_len {
+            return Err(FlatStateError::corrupt(
+                "journal changed underneath the store",
+            ));
+        }
+        Ok(entries)
+    }
+
+    /// Cuts the file at the current append position (drops a torn tail).
+    pub(crate) fn truncate_to_len(&mut self) -> Result<(), FlatStateError> {
+        if self.file.metadata()?.len() != self.len {
+            self.file.set_len(self.len)?;
+            self.dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Atomically replaces the journal with exactly `entries`.
+    pub(crate) fn rewrite(
+        &mut self,
+        entries: &[Entry],
+        durable: bool,
+    ) -> Result<(), FlatStateError> {
+        let tmp = self.dir.join(JOURNAL_TMP);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        let mut buf = Self::header().to_vec();
+        for e in entries {
+            buf.extend_from_slice(&e.frame());
+        }
+        file.write_all_at(&buf, 0)?;
+        if durable {
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, self.dir.join(JOURNAL_FILE))?;
+        if durable {
+            sync_dir(&self.dir)?;
+        }
+        self.file = file;
+        self.len = buf.len() as u64;
+        self.dirty.store(!durable, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            if let Err(e) = self.file.sync_data() {
+                self.dirty.store(true, Ordering::Release);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `fsync`s a directory so renames and creations inside it are durable.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(seq: u32) -> Entry {
+        Entry {
+            kind: KIND_LEDGER,
+            flags: 0,
+            seq,
+            prev_seq: seq - 1,
+            root: [seq as u8; 32],
+            prev_root: [(seq - 1) as u8; 32],
+            objects: 10,
+            inner_nodes: 3,
+            start: (1, 32),
+            end: (1, 512),
+            header: vec![7u8; 118],
+            undo: vec![([1u8; 32], Loc::NONE), ([2u8; 32], Loc::new(1, 32, 48))],
+        }
+    }
+
+    #[test]
+    fn entries_roundtrip_and_torn_tail() {
+        let a = sample(5);
+        let b = sample(6);
+        let mut bytes = a.frame();
+        bytes.extend_from_slice(&b.frame());
+        let (got, used) = parse_entries(&bytes);
+        assert_eq!(got, vec![a.clone(), b]);
+        assert_eq!(used, bytes.len());
+        for cut in 0..bytes.len() {
+            let (got, used) = parse_entries(&bytes[..cut]);
+            assert!(got.len() <= 1);
+            assert!(used <= cut);
+            if cut >= a.frame().len() {
+                assert_eq!(got.len(), 1);
+            } else {
+                assert!(got.is_empty());
+            }
+        }
+        let mut flipped = bytes.clone();
+        flipped[20] ^= 0x40;
+        assert!(parse_entries(&flipped).0.is_empty());
+    }
+}
