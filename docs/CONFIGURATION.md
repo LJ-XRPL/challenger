@@ -139,7 +139,7 @@ Accepted spellings (also accepted by `--peer-tls=` and by a port `tls` value):
 | tls | `tls`, `1`, `true`, `yes`, `on`, `required` |
 | auto | `auto`, `autodetect`, `auto_detect`, `opportunistic` |
 
-`auto`: inbound may be a TLS ClientHello (`0x16 0x03`) or plain HTTP; outbound dials use TLS 1.3.
+`tls` requires TLS 1.2 or newer in both directions. `auto` accepts either a TLS ClientHello (`0x16 0x03`) or plain HTTP inbound; outbound dials always use TLS. For TLS peers, the HTTP Upgrade authenticates the node key against the TLS Finished messages, not a certificate authority.
 
 Default when the section is absent and no port key selected TLS: `plain`. `init` writes `tls`.
 

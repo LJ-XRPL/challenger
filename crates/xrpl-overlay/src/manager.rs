@@ -58,7 +58,8 @@ pub struct OverlayConfig {
     pub previous_ledger: Option<Hash256>,
     /// Local closed ledger sequence used for peer tracking state.
     pub closed_ledger_seq: Option<u32>,
-    /// Optional explicit 32-byte shared cookie (overrides deterministic TCP cookie derivation).
+    /// Optional explicit 32-byte shared cookie for plaintext connections (overrides the
+    /// deterministic TCP cookie derivation). Never used on a TLS connection.
     pub shared_cookie: Option<Hash256>,
     /// `User-Agent` / `Server` string advertised in HTTP Upgrade headers.
     pub user_agent: String,
@@ -67,6 +68,9 @@ pub struct OverlayConfig {
     /// Supported protocol versions in preference order (default `[XRPL/2.3, XRPL/2.2]`).
     pub supported_versions: Vec<ProtocolVersion>,
     /// Peer transport security mode (`Plain`, `Tls`, or `Auto`; default `Plain`).
+    ///
+    /// On a TLS connection the session cookie is derived from the TLS Finished messages
+    /// and [`OverlayConfig::shared_cookie`] is ignored.
     pub transport_mode: TransportMode,
 }
 
@@ -242,19 +246,22 @@ impl OverlayHandle {
         let peer_tcp_addr = tcp_stream.peer_addr()?;
         let mut hs_cfg = current_handshake_config(&self.inner);
 
+        let mut tls_version = None;
         let mut peer_stream = match mode {
             TransportMode::Plain => PeerStream::Plain(tcp_stream),
             TransportMode::Tls | TransportMode::Auto => {
-                let connector = match &self.inner.tls {
-                    Some(tls) => tls.connector.clone(),
-                    None => TlsMaterial::generate_ephemeral()?.connector,
+                let context = match &self.inner.tls {
+                    Some(tls) => tls.context.clone(),
+                    None => TlsMaterial::generate_ephemeral()?.context,
                 };
-                let (stream, tls_cookie) =
-                    tokio::time::timeout_at(deadline, connect_tls(&connector, addr, tcp_stream))
+                let (stream, session) =
+                    tokio::time::timeout_at(deadline, connect_tls(&context, tcp_stream))
                         .await
                         .map_err(|_| OverlayError::Timeout("TLS handshake"))??;
-                // Override any static plain-TCP cookie with the TLS 1.3 exporter cookie.
-                hs_cfg.shared_cookie = Some(tls_cookie);
+                // On TLS the session cookie is always the value derived from this session's
+                // Finished messages; a configured static plain-TCP cookie never applies.
+                hs_cfg.shared_cookie = Some(session.cookie);
+                tls_version = Some(session.version);
                 stream
             }
         };
@@ -265,10 +272,12 @@ impl OverlayHandle {
         )
         .await
         .map_err(|_| OverlayError::Timeout("outbound handshake"))??;
+        log_verified_handshake("outbound", peer_tcp_addr, &outcome.peer, tls_version);
 
         register_authenticated_peer(
             &self.inner,
             peer_stream,
+            tls_version,
             peer_tcp_addr,
             PeerDirection::Outbound,
             outcome.peer,
@@ -570,7 +579,7 @@ async fn handle_inbound_owned(
                 };
                 if use_tls {
                     if let Some(tls) = &inner.tls {
-                        if let Ok((mut tls_stream, _)) = accept_tls(&tls.acceptor, stream).await {
+                        if let Ok((mut tls_stream, _)) = accept_tls(&tls.context, stream).await {
                             let _ = write_service_unavailable(&mut tls_stream, &addrs).await;
                             let _ = tls_stream.shutdown().await;
                         }
@@ -587,7 +596,7 @@ async fn handle_inbound_owned(
         return;
     };
     let mut hs_cfg = current_handshake_config(&inner);
-    let (peer_stream, outcome) = tokio::select! {
+    let (peer_stream, tls_version, outcome) = tokio::select! {
         biased;
         changed = shutdown_rx.changed() => {
             if changed.is_err() || *shutdown_rx.borrow() {
@@ -605,23 +614,26 @@ async fn handle_inbound_owned(
                     looks_like_tls_client_hello(&peek_buf[..n])
                 }
             };
+            let mut tls_version = None;
             let mut peer_stream = if use_tls {
                 let tls = inner.tls.as_ref().ok_or_else(|| {
                     OverlayError::Tls("TLS material missing for inbound connection".to_owned())
                 })?;
-                let (tls_stream, tls_cookie) = accept_tls(&tls.acceptor, stream).await?;
-                // Override any static plain-TCP cookie with the TLS 1.3 exporter cookie.
-                hs_cfg.shared_cookie = Some(tls_cookie);
+                let (tls_stream, session) = accept_tls(&tls.context, stream).await?;
+                // On TLS the session cookie is always the value derived from this session's
+                // Finished messages; a configured static plain-TCP cookie never applies.
+                hs_cfg.shared_cookie = Some(session.cookie);
+                tls_version = Some(session.version);
                 tls_stream
             } else {
                 PeerStream::Plain(stream)
             };
             let outcome =
                 perform_inbound_handshake(&mut peer_stream, local_addr, peer_addr, &hs_cfg).await?;
-            Ok::<_, OverlayError>((peer_stream, outcome))
+            Ok::<_, OverlayError>((peer_stream, tls_version, outcome))
         }) => {
             match res {
-                Ok(Ok(pair)) => pair,
+                Ok(Ok(triple)) => triple,
                 Ok(Err(e)) => {
                     tracing::debug!("inbound handshake failed from {peer_addr}: {e}");
                     return;
@@ -634,9 +646,12 @@ async fn handle_inbound_owned(
         }
     };
 
+    log_verified_handshake("inbound", peer_addr, &outcome.peer, tls_version);
+
     if let Err(e) = register_authenticated_peer(
         &inner,
         peer_stream,
+        tls_version,
         peer_addr,
         PeerDirection::Inbound,
         outcome.peer,
@@ -649,9 +664,31 @@ async fn handle_inbound_owned(
     }
 }
 
+/// Records that a peer's `Session-Signature` verified against its `Public-Key` and the
+/// session cookie (the Finished-message value on TLS).
+fn log_verified_handshake(
+    direction: &str,
+    addr: SocketAddr,
+    peer: &crate::handshake::PeerHandshakeInfo,
+    tls_version: Option<&'static str>,
+) {
+    tracing::debug!(
+        direction,
+        %addr,
+        public_key = %peer.public_key,
+        protocol = %peer.protocol_version,
+        tls = tls_version.unwrap_or("none"),
+        cookie = if tls_version.is_some() { "tls-finished" } else { "plain-tcp" },
+        user_agent = peer.user_agent.as_deref().unwrap_or(""),
+        "peer handshake accepted: Session-Signature verified against Public-Key and session cookie"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn register_authenticated_peer(
     inner: &Arc<OverlayInner>,
     stream: PeerStream,
+    tls_version: Option<&'static str>,
     addr: SocketAddr,
     direction: PeerDirection,
     handshake: crate::handshake::PeerHandshakeInfo,
@@ -708,6 +745,7 @@ async fn register_authenticated_peer(
                 addr,
                 direction,
                 tls: is_tls,
+                tls_version,
                 handshake,
                 leftover,
                 stream,

@@ -53,7 +53,7 @@ pub enum OverlayError {
     #[error("handshake error: {0}")]
     Handshake(String),
 
-    /// TLS 1.3 transport, certificate, or exporter binding failure.
+    /// TLS transport, certificate, or session-cookie derivation failure.
     #[error("TLS error: {0}")]
     Tls(String),
 

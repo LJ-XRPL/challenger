@@ -201,7 +201,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       <a href="#overview" aria-current="page"><span>Overview</span><span class="count" id="navSeq">—</span></a>
       <a href="#consensus"><span>RCPA Consensus</span><span class="count" id="navPhase">—</span></a>
       <a href="#ledger"><span>Ledger &amp; SHAMap</span><span class="count" id="navDrops">—</span></a>
-      <a href="#overlay"><span>Overlay &amp; TLS 1.3</span><span class="count" id="navPeers">—</span></a>
+      <a href="#overlay"><span>Overlay &amp; TLS</span><span class="count" id="navPeers">—</span></a>
       <a href="#amendments"><span>96 Amendments</span><span class="count" id="navAmends">—</span></a>
       <a href="#nodestore"><span>NodeStore Stats</span><span class="count" id="navStore">—</span></a>
       <h6>Operator Tools</h6>
@@ -265,7 +265,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
             <div class="s" id="kpiRoundMeta">mode: —</div>
           </div>
           <div>
-            <div class="k">Overlay &amp; TLS 1.3</div>
+            <div class="k">Overlay &amp; TLS</div>
             <div class="v" id="kpiPeers">—</div>
             <div class="s" id="kpiMsgTotals">rx 0 / tx 0</div>
           </div>
@@ -357,7 +357,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 
       <section id="overlay" class="section">
         <div class="section-head">
-          <h2 class="h2">P2P Overlay &amp; TLS 1.3 Peer Table</h2>
+          <h2 class="h2">P2P Overlay &amp; TLS Peer Table</h2>
           <span class="chip chip--soft mono" id="syncCountsBadge">sync: —</span>
         </div>
 
@@ -365,7 +365,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
           <h3 class="h3">Connected Peers</h3>
           <div class="tbl-wrap" style="margin-top:10px">
             <table class="t">
-              <thead><tr><th>ID</th><th>Node Public Key (n9...)</th><th>Remote Addr</th><th>Dir</th><th>TLS 1.3 &amp; Binding</th><th>Proto</th><th>Tracking</th><th class="r">Seq</th><th class="r">RTT</th></tr></thead>
+              <thead><tr><th>ID</th><th>Node Public Key (n9...)</th><th>Remote Addr</th><th>Dir</th><th>TLS &amp; Binding</th><th>Proto</th><th>Tracking</th><th class="r">Seq</th><th class="r">RTT</th></tr></thead>
               <tbody id="peersBody"></tbody>
             </table>
           </div>
@@ -543,7 +543,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     byId("kpiRoundMeta").textContent = "mode: " + (cons.mode || "—") + " | " + (cons.round_duration_ms || 0) + "ms";
     byId("navPhase").textContent = cons.phase || "—";
 
-    byId("kpiPeers").textContent = (ov.peer_count || 0) + " (" + (ov.tls_peer_count || 0) + " TLS 1.3)";
+    byId("kpiPeers").textContent = (ov.peer_count || 0) + " (" + (ov.tls_peer_count || 0) + " TLS)";
     const mc = ov.message_counters || {};
     byId("kpiMsgTotals").textContent = "rx " + (mc.rx_total || 0) + " / tx " + (mc.tx_total || 0);
     byId("navPeers").textContent = String(ov.peer_count || 0);
@@ -679,7 +679,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       histBody.appendChild(tr);
     });
 
-    // Overlay & TLS 1.3
+    // Overlay & TLS
     const syncInfo = ov.sync || {};
     byId("syncCountsBadge").textContent = "sync pending: " + (syncInfo.pending_ledgers_count || 0) + " ledgers / " + (syncInfo.pending_tx_sets_count || 0) + " txsets";
     const peersBody = byId("peersBody");
@@ -694,7 +694,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
         tr.appendChild(el("td", "mono", shortHex(p.public_key, 12, 6)));
         tr.appendChild(el("td", "mono", p.addr));
         tr.appendChild(el("td", "", p.direction));
-        const tdTls = el("td"); tdTls.appendChild(statusSpan(p.tls ? "st--on" : "st--warn", p.tls ? "TLS 1.3 · " + p.session_cookie_binding : p.session_cookie_binding)); tr.appendChild(tdTls);
+        const tdTls = el("td"); tdTls.appendChild(statusSpan(p.tls ? "st--on" : "st--warn", p.tls ? (p.tls_version || "TLS") + " · " + p.session_cookie_binding : p.session_cookie_binding)); tr.appendChild(tdTls);
         tr.appendChild(el("td", "mono", p.protocol_version));
         tr.appendChild(el("td", "", p.tracking));
         tr.appendChild(el("td", "r", p.ledger_seq !== null && p.ledger_seq !== undefined ? String(p.ledger_seq) : "—"));

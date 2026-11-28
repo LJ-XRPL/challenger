@@ -1,10 +1,10 @@
 # xrpl-overlay
 
-Peer-to-peer overlay for an XRPL node: 6-byte big-endian framing, a hand-written protobuf wire codec, an HTTP/1.1 `Upgrade: XRPL/2.2` / `XRPL/2.3` handshake authenticated with `Public-Key` and `Session-Signature`, an async peer manager, and an optional TLS 1.3 transport.
+Peer-to-peer overlay for an XRPL node: 6-byte big-endian framing, a hand-written protobuf wire codec, an HTTP/1.1 `Upgrade: XRPL/2.2` / `XRPL/2.3` handshake authenticated with `Public-Key` and `Session-Signature`, an async peer manager, and an optional TLS 1.2/1.3 transport.
 
-It sits on layer 3 of the workspace. `Cargo.toml` depends only on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap` (plus Tokio, rustls, and rcgen). It does not depend on `xrpl-nodestore`, `xrpl-consensus`, `xrpl-tx-engine`, or `xrpl-validator`. The validator crate is the layer-4 binary that drives `OverlayManager` and consumes `OverlayEvent`.
+It sits on layer 3 of the workspace. `Cargo.toml` depends only on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap` (plus Tokio, vendored OpenSSL, and tokio-openssl). It does not depend on `xrpl-nodestore`, `xrpl-consensus`, `xrpl-tx-engine`, or `xrpl-validator`. The validator crate is the layer-4 binary that drives `OverlayManager` and consumes `OverlayEvent`.
 
-Status: verified locally only (unit tests, handshake and wire vectors, and local multi-node TCP/TLS clusters). Not proven against XRPL mainnet or testnet, and not shown to peer with rippled. See [Known limits](#known-limits).
+Outbound TLS peering was verified live against `rippled` on testnet and devnet on 2026-11-28. Inbound TLS is locally verified only. See [the live results and their scope](../../docs/STATUS.md#a-peer-tls-and-session-cookie--outbound-to-rippled-verified-live-inbound-from-rippled-untested). See [Known limits](#known-limits).
 
 ## Module map
 
@@ -14,8 +14,8 @@ Status: verified locally only (unit tests, handshake and wire vectors, and local
 | `src/framing.rs` | 6-byte (and 10-byte compressed) frame headers, `MessageType`, `encode_frame`, `try_decode_header`, `try_decode_frame`. |
 | `src/wire.rs` | Hand-written protobuf wire codec (`ProtoReader`, `ProtoWriter`, `WireType`). No `protoc` or `prost`. |
 | `src/messages.rs` | Typed overlay messages (`TMPing`, `TMProposeSet`, `TMValidation`, `TMGetLedger`, `TMLedgerData`, and the rest) and the `PeerMessage` enum. |
-| `src/handshake.rs` | HTTP/1.1 Upgrade handshake, Base64, protocol-version negotiation, session-cookie signing, and the rippled Finished-message cookie function (not used by the live TLS path). |
-| `src/tls.rs` | `TransportMode`, ephemeral self-signed TLS 1.3, `PeerStream`, and the RFC 8446 session-cookie exporter. |
+| `src/handshake.rs` | HTTP/1.1 Upgrade handshake, Base64, protocol-version negotiation, session-cookie signing, and the Finished-message cookie used on TLS connections. |
+| `src/tls.rs` | `TransportMode`, OpenSSL context, ephemeral self-signed certificate, `PeerStream`, and Finished-message extraction. |
 | `src/peer.rs` | `PeerId`, `PeerState`, `TrackingState`, `PeerInfo`, `OverlayEvent`, and the per-connection read/write loop. |
 | `src/manager.rs` | `OverlayConfig`, `OverlayManager`, `OverlayHandle`: accept loop, dial, broadcast, ledger-hash advertisement. |
 | `src/error.rs` | `OverlayError`. |
@@ -81,19 +81,17 @@ Two derivations exist. Only one is used on a live TLS socket.
 
 Plaintext TCP, when `HandshakeConfig::shared_cookie` is `None`: `derive_tcp_session_cookie` sorts the two socket addresses (address family byte, address bytes, big-endian port) and returns `sha512Half("XRPL/TCP-SESSION" || first || second)`. Both sides compute the same value, so two xrpl-rs nodes on plain TCP can authenticate each other. This is not rippled's cookie.
 
-TLS 1.3, on the live path: `accept_tls` / `connect_tls` call `export_tls_session_cookie`, which requires the negotiated version to be TLS 1.3 and calls rustls `export_keying_material` for 32 bytes with label `EXPORTER-XRPL-SESSION-COOKIE` (`TLS_EXPORTER_LABEL`) and no context. An all-zero export is rejected. `OverlayHandle` then sets `HandshakeConfig.shared_cookie` to that value before the HTTP Upgrade, overriding any static cookie. Both ends of an xrpl-rs TLS session export the same material, so `Session-Signature` verifies between xrpl-rs nodes.
-
-rippled does not do that. `make_shared_value_from_tls_finished` implements rippled's `sharedValue` (`Handshake.cpp`): both TLS Finished messages must be at least 12 bytes; each is SHA-512'd; the two 64-byte digests are XORed; an all-zero XOR is rejected; the result is `sha512Half(xor)`. That function is public and unit-tested. The live `accept_tls` / `connect_tls` path never calls it. TLS peering is only verified between xrpl-rs nodes. Interoperability with rippled peers is not established.
+On TLS, `accept_tls` and `connect_tls` read the local and peer Finished messages from the negotiated OpenSSL session. `make_shared_value_from_tls_finished` follows `rippled`: reject messages shorter than 12 bytes, XOR their SHA-512 digests, reject an all-zero XOR, then take `sha512Half` of the result. This cookie replaces any configured static cookie before the HTTP Upgrade. The peer must sign it with the key identified by its `Public-Key` header.
 
 ### Peer manager and transport
 
 `TransportMode` parses `plain` / `tls` / `auto` (and a few aliases). Default is `Plain`.
 
 - `Plain`: raw TCP, then the HTTP Upgrade. Cookie is the TCP endpoint hash unless `shared_cookie` is set.
-- `Tls`: mandatory TLS 1.3 before the HTTP Upgrade. Inbound non-TLS peers are not treated as TLS. Outbound always starts TLS. Cookie is the exporter value.
-- `Auto`: inbound peeks 1–2 bytes and treats `0x16 0x03` as a TLS ClientHello, otherwise as plain HTTP. Outbound uses TLS 1.3. A TLS connection still replaces the cookie with the exporter value.
+- `Tls`: mandatory TLS before the HTTP Upgrade (minimum TLS 1.2). Plaintext and older TLS are rejected.
+- `Auto`: inbound peeks 1–2 bytes and treats `0x16 0x03` as a TLS ClientHello, otherwise as plain HTTP. Outbound always uses TLS. Both directions use the Finished-message cookie on TLS connections.
 
-TLS material is an ephemeral self-signed certificate from rcgen (name `xrpl.local`), rustls restricted to TLS 1.3, server with no client auth, client with a `verify_none` verifier: any server certificate is accepted, TLS 1.2 signatures are rejected, and the TLS 1.3 `CertificateVerify` signature is still checked. Peer identity is the XRPL `Public-Key`, not the X.509 certificate.
+OpenSSL generates an ephemeral self-signed RSA-2048 certificate once per process. As in `rippled`, `SSL_VERIFY_NONE` disables certificate-chain verification, not peer authentication: the HTTP Upgrade verifies the signature over this TLS session’s cookie.
 
 After the handshake the peer is `PeerState::Active`. The session loop frames messages, answers `PtPing` with `PtPong`, and disconnects if a pong does not arrive within `ping_timeout` (default 60s). Pings are sent every `ping_interval` (default 60s). `TrackingState` is `Converged` when the peer's ledger sequence is within 24 of the local sequence, and `Diverged` when the difference is greater than 128. `OverlayEvent` is `PeerConnected`, `PeerDisconnected`, or `Message`.
 
@@ -103,14 +101,13 @@ After the handshake the peer is `PeerState::Active`. The session loop frames mes
 | --- | --- |
 | `tests/wire_vectors.rs` | Frame bounds for every `MessageType`; hand-computed protobuf bytes; round-trip of every typed message; proposal, validation, and transaction signature round-trips; SHAMap ledger sync on protocol 2.2 and 2.3; handshake accept and reject cases; `TMLedgerNode` oneof last-value-wins. |
 | `tests/overlay_tcp.rs` | Plain TCP handshake, self-connect and duplicate rejection, three-node broadcast and status tracking, ping/pong RTT, full SHAMap sync, max-peers `503`, shutdown with a full event channel, simultaneous bidirectional dial, inbound stampede, ping timeout. |
-| `tests/tls_overlay.rs` | TLS 1.3 two- and three-node handshake, broadcast, ping, and sync; `Tls` rejects plaintext and TLS 1.2; `Auto` accepts TLS and plain together and rejects a static cookie on a TLS session; max-peers `503` and shutdown cancellation. |
+| `tests/tls_overlay.rs` | TLS 1.3 two- and three-node handshake, broadcast, ping, and sync; `Tls` rejects plaintext and TLS 1.0/1.1 and accepts TLS 1.2/1.3; a wrong cookie, bad server signature, or relayed Upgrade is rejected; `Auto` accepts TLS and plain together and rejects a static cookie on a TLS session; max-peers `503` and shutdown cancellation. |
 | `src/framing.rs`, `src/handshake.rs`, `src/wire.rs` | Unit tests for header masks, Base64, the Finished-message cookie function, and the TCP cookie. |
 
 ## Known limits
 
-- TLS `Session-Signature` is bound to the RFC 8446 exporter cookie (`EXPORTER-XRPL-SESSION-COOKIE`), not to rippled's hash of the TLS Finished messages. `make_shared_value_from_tls_finished` is not on the live path. TLS peering is only verified between xrpl-rs nodes. Interoperability with rippled peers is not established.
+- The live probes cover outbound peering, not inbound from `rippled`, mainnet, peer discovery, or consensus with public validators. Both public peers negotiated TLS 1.3; TLS 1.2 is locally verified only.
 - Plaintext cookies are derived from the socket-address pair, which rippled does not do.
 - Compressed (LZ4) frames are recognized and then rejected (`UnsupportedCompression`). This crate never emits them.
 - Certificates are ephemeral and not authenticated. A peer is authenticated only by the node key and the session cookie both sides happened to derive.
 - Default `max_peers` is 21. Handshake timeout default is 15 seconds.
-- Not proven against XRPL mainnet or testnet.

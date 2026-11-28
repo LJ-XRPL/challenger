@@ -70,8 +70,12 @@ pub struct PeerInfo {
     pub addr: SocketAddr,
     /// Inbound or outbound connection.
     pub direction: PeerDirection,
-    /// Whether this connection is secured by TLS 1.3.
+    /// Whether this connection is secured by TLS.
     pub tls: bool,
+    /// Negotiated TLS protocol version (`TLSv1.2` or `TLSv1.3`); `None` on plain TCP.
+    pub tls_version: Option<String>,
+    /// Peer's `Server` (outbound) or `User-Agent` (inbound) handshake header, if sent.
+    pub user_agent: Option<String>,
     /// Current lifecycle state.
     pub state: PeerState,
     /// Negotiated XRPL protocol version.
@@ -182,6 +186,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) addr: SocketAddr,
     pub(crate) direction: PeerDirection,
     pub(crate) tls: bool,
+    pub(crate) tls_version: Option<&'static str>,
     pub(crate) handshake: PeerHandshakeInfo,
     pub(crate) leftover: BytesMut,
     pub(crate) stream: S,
@@ -208,6 +213,8 @@ where
         addr: args.addr,
         direction: args.direction,
         tls: args.tls,
+        tls_version: args.tls_version.map(str::to_owned),
+        user_agent: args.handshake.user_agent.clone(),
         state: PeerState::Active,
         protocol_version: args.handshake.protocol_version,
         public_key: args.handshake.public_key,

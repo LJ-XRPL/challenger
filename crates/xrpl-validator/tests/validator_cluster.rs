@@ -1805,10 +1805,10 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
 }
 
 #[tokio::test]
-async fn five_validator_tls13_consensus_tx_submission_and_catchup() {
+async fn five_validator_tls_consensus_tx_submission_and_catchup() {
     use xrpl_validator::TransportMode;
 
-    let dir = TempClusterDir::new("cluster_5_tls13");
+    let dir = TempClusterDir::new("cluster_5_tls");
     let mut configs = Vec::with_capacity(5);
     for i in 0..5 {
         let mut cfg = make_node_config(
@@ -1827,7 +1827,7 @@ async fn five_validator_tls13_consensus_tx_submission_and_catchup() {
         cfg.validators = unl.clone();
     }
 
-    // Boot first 4 validators over TLS 1.3 and interconnect them.
+    // Boot first 4 validators over TLS and interconnect them.
     let mut running = Vec::new();
     for cfg in configs.iter().take(4) {
         running.push(ValidatorNode::start(cfg.clone()).await.unwrap());
@@ -1845,7 +1845,7 @@ async fn five_validator_tls13_consensus_tx_submission_and_catchup() {
         assert_eq!(si["info"]["peers"], 3);
     }
 
-    // Plaintext OverlayManager must be rejected by the TLS 1.3 validator peer port.
+    // Plaintext OverlayManager must be rejected by the TLS validator peer port.
     let (plain_pk, plain_sk) = Seed::from_passphrase("plain-probe-peer")
         .derive_node_keypair(KeyType::Secp256k1)
         .unwrap();
@@ -1857,11 +1857,11 @@ async fn five_validator_tls13_consensus_tx_submission_and_catchup() {
         .unwrap();
     assert!(
         plain_probe.connect(handles_4[0].peer_addr()).await.is_err(),
-        "plaintext overlay must not connect to TLS 1.3 validator"
+        "plaintext overlay must not connect to TLS validator"
     );
     plain_probe.shutdown().await;
 
-    // Submit transactions and verify multi-ledger TLS 1.3 convergence on 4 nodes.
+    // Submit transactions and verify multi-ledger TLS convergence on 4 nodes.
     let (gpk, gsk) = genesis_kp();
     let gid = gpk.account_id();
     let (apk, ask, aid) = make_acct("tls-alice");
@@ -1905,7 +1905,7 @@ async fn five_validator_tls13_consensus_tx_submission_and_catchup() {
     let conv4 = wait_cluster_converged(&handles_4, 4, 30).await;
     let base_seq = conv4[0]["ledger_index"].as_u64().unwrap() as u32;
 
-    // Start 5th TLS 1.3 validator and verify catchup + 5-node convergence.
+    // Start 5th TLS validator and verify catchup + 5-node convergence.
     configs[4].ips_fixed = handles_4.iter().map(ValidatorHandle::peer_addr).collect();
     running.push(ValidatorNode::start(configs[4].clone()).await.unwrap());
     let handles_5: Vec<_> = running.iter().map(RunningValidator::handle).collect();
@@ -1931,7 +1931,7 @@ async fn five_validator_tls13_consensus_tx_submission_and_catchup() {
 }
 
 #[tokio::test]
-async fn init_cluster_tls13_telemetry_dashboard_and_metrics_end_to_end() {
+async fn init_cluster_tls_telemetry_dashboard_and_metrics_end_to_end() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use xrpl_validator::{run_init, InitArgs, TransportMode};
@@ -2059,7 +2059,8 @@ async fn init_cluster_tls13_telemetry_dashboard_and_metrics_end_to_end() {
     assert_eq!(tel["overlay"]["tls_peer_count"], 2);
     for peer in tel["overlay"]["peers"].as_array().unwrap() {
         assert_eq!(peer["tls"], Value::Bool(true));
-        assert_eq!(peer["session_cookie_binding"], "tls13_exporter_verified");
+        assert_eq!(peer["tls_version"], "TLSv1.3");
+        assert_eq!(peer["session_cookie_binding"], "tls_finished_verified");
     }
     assert!(
         tel["overlay"]["message_counters"]["rx"]["mtPROPOSE_LEDGER"]

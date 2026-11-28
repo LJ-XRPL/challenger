@@ -679,7 +679,7 @@ Absent optional values are JSON `null`. Empty lists are `[]`. Maps are JSON obje
 |---|---|---|
 | `transport_mode` | string | `plain`, `tls`, or `auto`. |
 | `peer_count` | number | Active peers. |
-| `tls_peer_count` | number | Peers whose connection is TLS 1.3. |
+| `tls_peer_count` | number | Peers connected using TLS. |
 | `peers` | array | `PeerTelemetry`. |
 | `message_counters` | object | `rx` and `tx` objects (type name → count), plus `rx_total` and `tx_total`. |
 | `sync` | object | `pending_ledgers_count`, `pending_tx_sets_count`. |
@@ -693,8 +693,9 @@ Seven types are pre-seeded at 0 in both `rx` and `tx`: `mtPING`, `mtSTATUS_CHANG
 | `id` | string | Local id, `peer-1` style. |
 | `addr` | string | Remote socket address. |
 | `direction` | string | `inbound` or `outbound`. |
-| `tls` | bool | TLS 1.3. |
-| `session_cookie_binding` | string | `tls13_exporter_verified` or `plain_tcp`. |
+| `tls` | bool | Whether the connection uses TLS. |
+| `tls_version` | string or null | Negotiated TLS version on a TLS connection. |
+| `session_cookie_binding` | string | `tls_finished_verified` or `plain_tcp`. |
 | `state` | string | `Connecting`, `Handshaking`, `Active`, or `Disconnected`. |
 | `protocol_version` | string | `XRPL/2.2` or `XRPL/2.3`. |
 | `public_key` | string | Peer node public key. |
@@ -786,7 +787,7 @@ The HELP text below is the string the process emits.
 | `xrpl_total_drops` | gauge | `ledger.total_drops` | Total XRP drops remaining in the last closed ledger. |
 | `xrpl_burned_drops_total` | counter | `ledger.total_burned_drops` | Cumulative XRP drops burned by transaction fees since genesis. |
 | `xrpl_peer_count` | gauge | peer count | Number of active connected P2P overlay peers. |
-| `xrpl_tls_peer_count` | gauge | TLS peer count | Number of active P2P overlay peers secured by TLS 1.3. |
+| `xrpl_tls_peer_count` | gauge | TLS peer count | Number of active P2P overlay peers secured by TLS. |
 | `xrpl_consensus_proposers` | gauge | `peer_proposals_count` | Active peer proposers in the current consensus round. |
 | `xrpl_consensus_disputes` | gauge | `disputed_txs_count` | Number of disputed transactions in the current consensus round. |
 | `xrpl_consensus_round_elapsed_ms` | gauge | `round_duration_ms` | HELP text says "Elapsed milliseconds in the current consensus round." The number written is `consensus.round_duration_ms` (wall clock in the current Open or Establish phase), not `round_elapsed_ms`. |

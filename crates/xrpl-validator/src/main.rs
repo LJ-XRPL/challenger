@@ -6,7 +6,8 @@ use std::process::ExitCode;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 use xrpl_validator::{
-    dashboard_host, run_init, CliArgs, CliCommand, InitArgs, ValidatorConfig, ValidatorNode,
+    dashboard_host, run_init, run_peer_probe, CliArgs, CliCommand, InitArgs, PeerProbeArgs,
+    ValidatorConfig, ValidatorNode,
 };
 
 #[tokio::main]
@@ -55,6 +56,28 @@ async fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
+        }
+        CliCommand::PeerProbe(probe_args) => {
+            if probe_args.help {
+                print!("{}", PeerProbeArgs::help_text());
+                return ExitCode::SUCCESS;
+            }
+            // Overlay debug lines carry the TLS version, cipher and handshake verdict.
+            let filter = EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("warn,xrpl_overlay=debug"));
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .try_init();
+            return match run_peer_probe(&probe_args).await {
+                Ok(report) if report.passed() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::from(2),
+                Err(e) => {
+                    eprintln!("xrpl-validator peer-probe error: {e}");
+                    ExitCode::from(1)
+                }
+            };
         }
         CliCommand::Run(c) => c,
     };

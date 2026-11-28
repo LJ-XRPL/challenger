@@ -2021,8 +2021,9 @@ impl NodeRuntime {
                     PeerDirection::Outbound => "outbound".to_owned(),
                 },
                 tls: p.tls,
+                tls_version: p.tls_version,
                 session_cookie_binding: if p.tls {
-                    "tls13_exporter_verified".to_owned()
+                    "tls_finished_verified".to_owned()
                 } else {
                     "plain_tcp".to_owned()
                 },

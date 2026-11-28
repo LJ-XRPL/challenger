@@ -171,6 +171,6 @@ A single node writes `xrpld.cfg` and `db/nudb` directly under `--dir`. A cluster
 
 - JSON-RPC is the six methods above. WebSocket is parsed and not served.
 - `server_info` reports `io_latency_ms: 0`.
-- Overlay TLS uses the exporter cookie described in `xrpl-overlay`. A cluster of these nodes can complete a TLS handshake with each other. Interoperability with rippled peers is not established.
+- The production overlay’s outbound peer handshake was verified live against `rippled` on testnet and devnet. This does not establish public-network consensus or inbound peering from `rippled`. See [the live results](../../docs/STATUS.md).
 - Idle interval is 3 seconds and the resolution idle floor is off, which is faster than `ConsensusParms::default()` (15 seconds, floor on). That is a local-cluster default, not a claim about mainnet timing.
 - Not proven against XRPL mainnet or testnet.

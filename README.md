@@ -3,7 +3,7 @@
 A Rust implementation of the XRP Ledger server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, and a validator binary that ties them together.
 
 > **Status: experimental. Locally verified, not proven.**
-> Everything here has been checked against this repository's own tests, vectors taken from `rippled`, and local clusters of this binary. It has **not** been run against XRPL mainnet or testnet, has **not** been shown to agree with a `rippled` node on a shared network, and has **not** had an external security review. Do not use it with real funds or mainnet keys. [docs/STATUS.md](docs/STATUS.md) lists exactly what exists, what is missing, and the evidence for each.
+> Everything here has been checked against this repository's own tests, vectors taken from `rippled`, and local clusters of this binary. The outbound peer handshake has also been verified live against testnet and devnet. This validator has **not** been run against XRPL mainnet, has **not** been shown to agree with a `rippled` node on a shared network, and has **not** had an external security review. Do not use it with real funds or mainnet keys. [docs/STATUS.md](docs/STATUS.md) lists exactly what exists, what is missing, and the evidence for each.
 
 ## Try it
 
@@ -33,7 +33,7 @@ The HTTP port has no authentication and generated configs bind it to all interfa
 | [`xrpl-codec`](crates/xrpl-codec) | Canonical binary serialization, field registry, `STAmount` arithmetic, signing digests |
 | [`xrpl-shamap`](crates/xrpl-shamap) | The 16-way Merkle radix tree, snapshots, diffs, proofs, ledger header hashing |
 | [`xrpl-nodestore`](crates/xrpl-nodestore) | Content-addressed object store (memory and append-only file) and ledger persistence |
-| [`xrpl-overlay`](crates/xrpl-overlay) | Peer framing, protobuf wire codec, `XRPL/2.2` handshake, TLS 1.3 transport, peer manager |
+| [`xrpl-overlay`](crates/xrpl-overlay) | Peer framing, protobuf wire codec, `XRPL/2.2` and `XRPL/2.3` handshake, TLS 1.2/1.3 transport, peer manager |
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
 | [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 51 transaction types, invariant checks, the amendment table |
 | [`xrpl-validator`](crates/xrpl-validator) | The node: config, ledger manager, sync, JSON-RPC, dashboard, `init` |

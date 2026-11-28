@@ -59,7 +59,7 @@ pub struct TelemetrySnapshot {
     pub consensus: ConsensusTelemetry,
     /// LCL, validated ledger, 16-way SHAMap roots, drops conservation, and open ledger.
     pub ledger: LedgerTelemetry,
-    /// P2P overlay, TLS 1.3 peer table, message counters, and sync engine state.
+    /// P2P overlay, TLS peer table, message counters, and sync engine state.
     pub overlay: OverlayTelemetry,
     /// All 96+ amendments and 256-ledger flag countdown.
     pub amendments: AmendmentsTelemetry,
@@ -415,14 +415,14 @@ pub struct LedgerHistoryEntry {
     pub tx_leaf_count: usize,
 }
 
-/// P2P overlay, TLS 1.3 peer table, message counters, and sync state.
+/// P2P overlay, TLS peer table, message counters, and sync state.
 #[derive(Debug, Clone, Serialize)]
 pub struct OverlayTelemetry {
     /// Active transport mode (`plain`, `tls`, `auto`).
     pub transport_mode: String,
     /// Total connected active peers.
     pub peer_count: usize,
-    /// Number of connected peers secured by TLS 1.3.
+    /// Number of connected peers secured by TLS.
     pub tls_peer_count: usize,
     /// Connected peer rows.
     pub peers: Vec<PeerTelemetry>,
@@ -441,9 +441,12 @@ pub struct PeerTelemetry {
     pub addr: String,
     /// Connection direction (`inbound` or `outbound`).
     pub direction: String,
-    /// Whether connection uses TLS 1.3.
+    /// Whether connection uses TLS.
     pub tls: bool,
-    /// Session cookie binding method (`tls13_exporter_verified` vs `plain_tcp`).
+    /// Negotiated TLS protocol version (`TLSv1.2` or `TLSv1.3`); `null` on plain TCP.
+    pub tls_version: Option<String>,
+    /// Session cookie binding method: `tls_finished_verified` (cookie derived from the TLS
+    /// Finished messages, as `rippled` does) or `plain_tcp`.
     pub session_cookie_binding: String,
     /// Lifecycle state (`Connecting`, `Handshaking`, `Active`, `Disconnected`).
     pub state: String,
@@ -677,7 +680,7 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
     write_metric_u64(
         &mut out,
         "xrpl_tls_peer_count",
-        "Number of active P2P overlay peers secured by TLS 1.3.",
+        "Number of active P2P overlay peers secured by TLS.",
         "gauge",
         snap.overlay.tls_peer_count as u64,
     );

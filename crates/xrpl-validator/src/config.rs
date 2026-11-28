@@ -13,6 +13,7 @@ use xrpl_overlay::TransportMode;
 use xrpl_tx_engine::{parse_amendments_cfg, FeeSettings};
 
 use crate::error::ValidatorError;
+use crate::probe::PeerProbeArgs;
 
 /// Parsed command-line arguments for `xrpl-validator`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -125,7 +126,8 @@ impl CliArgs {
     #[must_use]
     pub fn help_text() -> &'static str {
         "Usage: xrpl-validator [OPTIONS]\n\
-         \x20      xrpl-validator init [INIT_OPTIONS]\n\n\
+         \x20      xrpl-validator init [INIT_OPTIONS]\n\
+         \x20      xrpl-validator peer-probe <host:port> [PROBE_OPTIONS]\n\n\
          Run Options:\n\
          \x20 --conf <path>     Path to xrpld.cfg (alias: --config)\n\
          \x20 -a, --standalone  Run in single-node standalone mode\n\
@@ -323,17 +325,20 @@ impl InitArgs {
     }
 }
 
-/// Top-level CLI dispatch command (`Run` or `Init`).
+/// Top-level CLI dispatch command (`Run`, `Init`, or `PeerProbe`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Run a validator node.
     Run(CliArgs),
     /// Initialize validator keypair(s), `xrpld.cfg`, and `db/nudb` directories.
     Init(InitArgs),
+    /// Dial one peer over TLS with a throwaway key and report what it sends.
+    PeerProbe(PeerProbeArgs),
 }
 
 impl CliCommand {
-    /// Parses CLI arguments into either [`CliCommand::Init`] or [`CliCommand::Run`].
+    /// Parses CLI arguments into [`CliCommand::Init`], [`CliCommand::PeerProbe`], or
+    /// [`CliCommand::Run`].
     pub fn parse_from<I, S>(args: I) -> Result<Self, ValidatorError>
     where
         I: IntoIterator<Item = S>,
@@ -342,6 +347,7 @@ impl CliCommand {
         let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
         match items.first().map(String::as_str) {
             Some("init") => Ok(Self::Init(InitArgs::parse_from(&items[1..])?)),
+            Some("peer-probe") => Ok(Self::PeerProbe(PeerProbeArgs::parse_from(&items[1..])?)),
             Some("--init") => {
                 let mut rest = items[1..].to_vec();
                 if let Some(first) = rest.first() {

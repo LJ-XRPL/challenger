@@ -32,10 +32,11 @@ bytes = "1.6"
 tokio = { version = "1.38", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-rustls-pki-types = { version = "1.16", features = ["std"] }
+# `vendored` builds OpenSSL from source (needs a C compiler, perl and make), so no system
+# libssl headers are required. rippled's peer handshake needs SSL_get_finished, which
+# only OpenSSL exposes.
+openssl = { version = "0.10", features = ["vendored"] }
+tokio-openssl = "0.6"
 
 xrpl-crypto = { path = "crates/xrpl-crypto" }
 xrpl-codec = { path = "crates/xrpl-codec" }

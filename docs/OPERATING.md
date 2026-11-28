@@ -12,7 +12,7 @@ Configuration keys and CLI flags are specified in [CONFIGURATION.md](CONFIGURATI
 
 `xrpl-validator` is one process:
 
-- a P2P overlay listener (plain TCP, TLS 1.3, or inbound auto-detect)
+- a P2P overlay listener (plain TCP, TLS 1.2/1.3, or inbound auto-detect)
 - an optional HTTP/1.1 listener that serves JSON-RPC, a telemetry dashboard, and Prometheus text
 - a NuDB-style `FileNodeStore` under `db/nudb` (`nodes.log`, `nodes.idx`, plus `validated.dat`)
 
@@ -297,10 +297,10 @@ The side nav jumps to the sections below and shows a short count (validated sequ
 
 | Section | What it shows |
 |---|---|
-| Overview | Server state, transport mode, uptime. Four counters: validated ledger sequence and `complete_ledgers`; consensus phase, mode, and round duration; peer count split into TLS 1.3 vs total, plus overlay rx/tx totals; enabled mainnet-96 amendments and the next flag-ledger sequence. |
+| Overview | Server state, transport mode, uptime. Four counters: validated ledger sequence and `complete_ledgers`; consensus phase, mode, and round duration; TLS peer count and total peer count, plus overlay rx/tx totals; enabled mainnet-96 amendments and the next flag-ledger sequence. |
 | RCPA Consensus | Synced vs `WrongLedger`. Round fields: phase, optional consensus decision, target sequence, previous ledger hash, propose sequence, round duration, converge percent, close resolution, time-consensus flag, clock offset, UNL validations vs quorum, laggards, offline. Avalanche stages at 50%, 65%, 75%, 85% agreement. Tables of peer proposals (key, sequence or `LEAVE`, close time, tx-set position), disputed transactions (id, local YES/NO, yays, nays, stage), and the trusted UNL (key, online/stale, latest sequence and hash, full vs partial, seen time). |
 | Ledger & SHAMap | Last-closed and validated sequence and hashes, parent hash, account-state root (`MLN\0`) and tx-set root (`SND\0`) with leaf counts, close time and resolution. XRP conservation: genesis drops `100000000000000000`, current drops, burned drops, open-ledger sequence, open/deferred/held/seen counts, fee schedule. A table of recent closed ledgers (up to 20, newest first) with burned drops. |
-| Overlay & TLS 1.3 | Connected peers: id, `n…` key, remote address, inbound/outbound, TLS and session-cookie binding, protocol (`XRPL/2.2` or `XRPL/2.3`), tracking, ledger sequence, smoothed RTT. Per-type overlay rx/tx counters. A badge with pending ledger and tx-set sync counts. |
+| Overlay & TLS | Connected peers: id, `n…` key, remote address, inbound/outbound, TLS and session-cookie binding, protocol (`XRPL/2.2` or `XRPL/2.3`), tracking, ledger sequence, smoothed RTT. Per-type overlay rx/tx counters. A badge with pending ledger and tx-set sync counts. |
 | 96 Amendments | Flag-ledger countdown (next sequence where `seq % 256 == 0`, ledgers remaining, progress in the 256-ledger window). Filter chips: All, Enabled, Majority, Vetoed, Pending. Table of amendment name, id, status, whether it is in the 96-set, votes/threshold, majority time. |
 | NodeStore | Backend name (`FileNodeStore` on a normal run), path, indexed object count, LRU hits/misses/ratio/size/capacity, `nodes.log` and `nodes.idx` sizes, in-memory snapshot count, cached tx-set count. Link to `/metrics`. |
 | JSON-RPC Inspector | A form that `POST`s to `/` on this same origin. Presets: `server_info`, `consensus_info`, `ledger`, `account_info` (genesis account), `feature`, `submit`. This is not authenticated. |
@@ -354,10 +354,10 @@ Set at init with `--peer-tls`, in the config with `[peer_tls]` or `[port_peer]` 
 | Mode | When to use it |
 |---|---|
 | `plain` | Local tests that speak raw TCP and `Upgrade: XRPL/2.2` (or `2.3`) with no TLS handshake. This is the default if you start with no config file. The one-click script and `init` default to `tls`, not `plain`. |
-| `tls` | Local clusters. Listener requires TLS 1.3. Plaintext peers are rejected. This is the generated-config default. |
-| `auto` | Inbound connections may be either a TLS ClientHello or plain HTTP. Outbound connections use TLS 1.3. Use this only if some peers cannot do TLS and some can. |
+| `tls` | Listener requires TLS 1.2 or newer. Plaintext peers are rejected. This is the generated-config default. |
+| `auto` | Inbound connections may be either a TLS ClientHello or plain HTTP. Outbound connections require TLS 1.2 or newer. Use this only if some peers cannot do TLS and some can. |
 
-TLS here is encryption of the overlay byte stream, not a private CA. The process generates an ephemeral self-signed certificate (name `xrpl.local`) and accepts any peer certificate (`verify_none`). `[ssl_verify]` does not change that. Peer identity is the node public key checked during the HTTP upgrade, not the certificate. On a TLS connection the session cookie is the TLS 1.3 exporter. On a plain connection this binary uses a fixed cookie, `SHA-512Half` of the bytes `XRPL-PLAIN-TCP`, so a plain peer must do the same.
+TLS here is encryption of the overlay byte stream, not a private CA. The process generates an ephemeral self-signed RSA-2048 certificate and accepts any peer certificate (`verify_none`). `[ssl_verify]` does not change that. Peer identity is the node public key checked during the HTTP upgrade, not the certificate. On a TLS connection the session cookie is derived from both TLS Finished messages. On a plain connection this binary uses a fixed cookie, `SHA-512Half` of the bytes `XRPL-PLAIN-TCP`, so a plain peer must do the same.
 
 Supported upgrade versions, in preference order, are `XRPL/2.3` then `XRPL/2.2`.
 
@@ -412,7 +412,7 @@ The config parser stores `admin = ...` on each port and defines an RPC error `no
 
 **Seeds are plaintext in `xrpld.cfg`.** `[validation_seed]` is the validator signing seed. `[validator_token]`, if you write one yourself, contains `validation_secret_key` as hex inside base64. `init` does not chmod the file. Telemetry and `server_info` do not include the seed; anyone who can read the file or the directory has it. Restrict the directory yourself (`chmod 600` on the cfg is a reasonable start) and do not copy it into logs or tickets.
 
-**Peer TLS does not authenticate certificates.** Mode `tls` encrypts with TLS 1.3 and rejects older TLS, but the certificate is ephemeral and self-signed, and peers are not checked against a CA or a hostname. `[ssl_verify]` is ignored. Do not treat overlay TLS as a trust boundary. The overlay bind default (`127.0.0.1`) is the actual isolation for a local cluster.
+**Peer TLS does not authenticate certificates.** Mode `tls` requires TLS 1.2 or newer, but the certificate is ephemeral and self-signed, and peers are not checked against a CA or a hostname. `[ssl_verify]` is ignored. Do not treat overlay TLS as a trust boundary. The overlay bind default (`127.0.0.1`) is the actual isolation for a local cluster.
 
 Practical minimum for a machine that is not only yours:
 

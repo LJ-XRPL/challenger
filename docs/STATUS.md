@@ -1,6 +1,6 @@
 # Status
 
-Locally verified against this repository's own tests and against local clusters of this binary. Not proven against XRPL mainnet or testnet. Not for use with real funds, mainnet keys, or as a production validator.
+Locally verified against this repository's own tests and against local clusters of this binary. One thing has also been run against a public network: the outbound peer connection (TLS, handshake, and decoding of what the peer relays) was verified live against XRPL testnet and devnet on 2026-11-28; see gap (a). Nothing has been run against mainnet, and this node has not followed or agreed with any public ledger. Not for use with real funds, mainnet keys, or as a production validator.
 
 There are no throughput, latency, or capacity figures in this document. None have been measured against a public network.
 
@@ -26,7 +26,7 @@ Content-addressed `NodeObject` values with a 9-byte header the crate documents a
 
 ### `xrpl-overlay`
 
-6-byte big-endian framing, a pure-Rust Protobuf codec (no `protoc`), HTTP/1.1 `Upgrade: XRPL/2.2` and `XRPL/2.3`, `Session-Signature` over a 32-byte shared cookie, and a Tokio `OverlayManager` (`crates/xrpl-overlay/src/lib.rs`). Message types include transaction, proposal, validation, status, get-ledger, ledger-data, ping, and also manifests, endpoints, and validator-list collection (`src/framing.rs`, `src/messages.rs`). Compressed (LZ4) frames are parsed as headers and then rejected (`OverlayError::UnsupportedCompression` in `src/framing.rs`). TLS 1.3 is optional (`TransportMode::Plain`, `Tls`, `Auto`) via rustls, with an ephemeral self-signed certificate and a verifier that accepts any peer certificate (`src/tls.rs`).
+6-byte big-endian framing, a pure-Rust Protobuf codec (no `protoc`), HTTP/1.1 `Upgrade: XRPL/2.2` and `XRPL/2.3`, `Session-Signature` over a 32-byte shared cookie, and a Tokio `OverlayManager` (`crates/xrpl-overlay/src/lib.rs`). Message types include transaction, proposal, validation, status, get-ledger, ledger-data, ping, and also manifests, endpoints, and validator-list collection (`src/framing.rs`, `src/messages.rs`). Compressed (LZ4) frames are parsed as headers and then rejected (`OverlayError::UnsupportedCompression` in `src/framing.rs`). TLS is optional (`TransportMode::Plain`, `Tls`, `Auto`) and uses OpenSSL through the `openssl` crate (built from source by its `vendored` feature), configured like `rippled`'s peer context: TLS 1.2 minimum, `rippled`'s default cipher list, renegotiation off, an ephemeral self-signed RSA-2048 certificate, and no peer-certificate verification. On a TLS connection the session cookie is derived from the TLS Finished messages, as `rippled` does (`src/tls.rs`).
 
 ### `xrpl-consensus`
 
@@ -50,18 +50,19 @@ Depends on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap` only.
 
 The node process (`crates/xrpl-validator/src/main.rs`, `src/node.rs`):
 
-- CLI (`--conf`, `--standalone`, `--start`, `--quorum`, `--peer-tls`, `init`, and the other flags in `CliArgs::help_text`) and an `xrpld.cfg` INI parser (`src/config.rs`).
+- CLI (`--conf`, `--standalone`, `--start`, `--quorum`, `--peer-tls`, `init`, `peer-probe`, and the other flags in `CliArgs::help_text`) and an `xrpld.cfg` INI parser (`src/config.rs`).
 - Genesis ledger 1 with the standard genesis account, or reload of an existing `FileNodeStore` (`src/ledger_store.rs`, `open_or_init`).
 - Overlay plus consensus loop, signed validations, flag-ledger amendment voting, and a sync engine that can fetch a ledger or tx-set by hash from already-connected peers and backfill missing ancestors (`src/sync.rs`).
 - JSON-RPC on `[port_rpc_admin_local]` only: `server_info`, `consensus_info`, `ledger`, `account_info`, `submit`, `feature` (`ValidatorHandle::call_rpc` in `src/node.rs`).
 - On that same HTTP port: `GET /` and `GET /dashboard` (HTML), `GET /api/telemetry`, `GET /metrics` (`src/rpc.rs`).
 - `xrpl-validator init` writes a config and key material for one node or a local mesh (`src/init.rs`).
+- `xrpl-validator peer-probe <host:port>` dials one peer over TLS with a throwaway node key, listens, and reports the handshake, message counts, decode errors, and signature checks (`src/probe.rs`). It is a diagnostic. It does not sync, relay, or submit.
 
 Outbound peers are the addresses in `[ips]` and `[ips_fixed]`, redialed by `run_peer_connector`. There is no other peer source.
 
 ## How it has been verified
 
-All of the following are local. None of them is a public-network run.
+All of the following are local except the last row, which is the only public-network run.
 
 | Check | What it covers |
 |---|---|
@@ -69,14 +70,17 @@ All of the following are local. None of them is a public-network run.
 | `crates/xrpl-crypto/tests/rippled_vectors.rs`, `crates/xrpl-codec/tests/rippled_vectors.rs`, `crates/xrpl-shamap/tests/rippled_vectors.rs` | Vectors the test files attribute to `rippled` unit tests (hashes, keys, canonical DER, SHAMap cumulative hashes, ledger header). Not a live `rippled` process. |
 | `crates/xrpl-tx-engine/tests/foundation_vectors.rs` | The 96 amendment names and `sha512_half` ids match `fixtures/mainnet-features.txt` and `fixtures/xrpld.cfg`. |
 | `crates/xrpl-consensus/tests/multi_validator.rs` | In-process multi-validator RCPA, including avalanche and wrong-ledger recovery signals. |
-| `crates/xrpl-validator/tests/validator_cluster.rs` | Several processes of this binary: standalone submit, five-node agreement, restart, fork recovery, flag-ledger votes, TLS 1.3 between these nodes. |
+| `crates/xrpl-overlay/tests/tls_overlay.rs` | The OpenSSL transport against peers written with the `openssl` crate directly: TLS 1.0 and 1.1 refused, TLS 1.2 and 1.3 accepted, plaintext refused in `Tls` mode, and `Session-Signature` rejected when it covers anything but the Finished-message cookie of that session (inbound, outbound, and through a TLS-terminating proxy). |
+| `crates/xrpl-validator/tests/validator_cluster.rs` | Several processes of this binary: standalone submit, five-node agreement, restart, fork recovery, flag-ledger votes, TLS between these nodes. |
 | `python3 e2e/run_e2e.py --tier all` | 22 harness self-tests plus 114 live tests (tiers 1–4) against `target/debug/xrpl-validator`. Opaque-box only. Roughly 12 minutes. |
+| `xrpl-validator peer-probe`, verified live against testnet and devnet on 2026-11-28 | One outbound TLS peer connection per network to a public `rippled` hub, 200 seconds each. Handshake, keepalive, decoding of relayed traffic, and signature checks on it. Details and limits under gap (a). |
 
 ## What has not been verified
 
-- Connecting to XRPL mainnet or testnet, or to any `rippled` node.
-- Agreement of a ledger hash, transaction hash, or validation with a `rippled` node on a shared network.
-- TLS `Session-Signature` interoperability with `rippled` (gap (a); the algorithms differ, and no interop run exists in this tree).
+- Anything on XRPL mainnet.
+- A `rippled` node dialing this node. Only the outbound direction has been run against `rippled` (gap (a)).
+- Staying connected to a `rippled` peer for longer than the 200-second probe window, TLS 1.2 against `rippled` (both live sessions negotiated TLS 1.3), and compressed frames from `rippled`.
+- Agreement of a ledger, transaction result, or validation produced by this node with a `rippled` node on a shared network. The probe checks signatures on what the network relays and re-hashes one ledger header. It does not build or validate a network ledger.
 - Fetching a UNL from a publisher, applying manifests, or discovering peers (gaps (b) and (c)).
 - Starting from a published network ledger instead of this program's own genesis (gap (d)).
 - The `rippled` JSON-RPC and WebSocket surface beyond the six methods above (gap (e)).
@@ -90,17 +94,61 @@ All of the following are local. None of them is a public-network run.
 
 Verdicts are against the source as it is, not against a roadmap. "Partial" means some of the mechanism exists and the rest does not.
 
-### (a) TLS session cookie — partial
+### (a) Peer TLS and session cookie — outbound to `rippled` verified live, inbound from `rippled` untested
 
-`rippled` derives the shared value from the TLS Finished messages. This tree implements that function and does not use it on the connection.
+`rippled` derives the shared value from the TLS Finished messages (`makeSharedValue` in `src/xrpld/overlay/detail/Handshake.cpp`): SHA-512 of `SSL_get_finished`, SHA-512 of `SSL_get_peer_finished`, XOR, reject all-zero, `sha512Half`. This tree now does the same on every TLS connection, inbound and outbound.
 
 | Piece | Where | Used on the wire? |
 |---|---|---|
-| `make_shared_value_from_tls_finished` | `crates/xrpl-overlay/src/handshake.rs` | No. Comment cites `rippled` `Handshake.cpp` (`SSL_get_finished` / `SSL_get_peer_finished`, SHA-512 each, XOR, `sha512_half`). Callers are the unit test in that file and `crates/xrpl-overlay/tests/wire_vectors.rs`. |
-| `export_tls_session_cookie` | `crates/xrpl-overlay/src/tls.rs` | Yes, for TLS. rustls `export_keying_material` with label `EXPORTER-XRPL-SESSION-COOKIE`, 32 bytes. `accept_tls` / `connect_tls` return that cookie. |
-| Plain-TCP cookie | `crates/xrpl-validator/src/node.rs` (`sha512_half` of the ASCII bytes `XRPL-PLAIN-TCP`) and `derive_tcp_session_cookie` in `handshake.rs` | The validator sets the static hash before `OverlayManager::start`. `crates/xrpl-overlay/src/manager.rs` replaces `shared_cookie` with the exporter value only after a TLS handshake. |
+| OpenSSL context shaped like `rippled`'s `makeSslContext` | `crates/xrpl-overlay/src/tls.rs` | Yes. TLS 1.2 minimum (SSLv2, SSLv3, TLS 1.0, TLS 1.1 disabled), cipher list `TLSv1.2:!CBC:!DSS:!PSK:!eNULL:!aNULL`, `SSL_OP_NO_RENEGOTIATION`, `rippled`'s default DH parameters, an ephemeral self-signed RSA-2048 certificate generated once per process, `SSL_VERIFY_NONE`. rustls, tokio-rustls, and rcgen are no longer dependencies: rustls does not expose the Finished messages. |
+| `tls_finished_session_cookie`, which calls `make_shared_value_from_tls_finished` | `src/tls.rs`, `src/handshake.rs` | Yes. `accept_tls` and `connect_tls` return the cookie, and `src/manager.rs` sets `HandshakeConfig::shared_cookie` to it before the HTTP upgrade in both directions. The peer's `Session-Signature` is verified against its `Public-Key` and that cookie. The RFC 5705 exporter cookie (`EXPORTER-XRPL-SESSION-COOKIE`) has been removed. |
+| Plain-TCP cookie | `crates/xrpl-validator/src/node.rs` (`sha512_half` of the ASCII bytes `XRPL-PLAIN-TCP`) and `derive_tcp_session_cookie` in `handshake.rs` | Plain connections only. It is never used on a TLS connection, and a TLS peer that signs it is rejected (`tests/tls_overlay.rs`). This is not a `rippled` cookie. |
 
-A peer that uses the Finished-message derivation will not compute the same 32 bytes, so `Session-Signature` verification cannot succeed in either direction. That interop failure has not been executed against a `rippled` process; it follows from the two algorithms. Whether a given `rippled` build still accepts plaintext peers is not determined from this source. This node's plaintext cookie is not the Finished-message value either.
+#### Live evidence
+
+Verified live against testnet and devnet on 2026-11-28 with `xrpl-validator peer-probe` (`crates/xrpl-validator/src/probe.rs`): the production `OverlayManager` in `Tls` mode, a node key generated for the run, one outbound connection per network, 200 seconds each. Both peers answered `HTTP/1.1 101 Switching Protocols`.
+
+| | testnet (`s.altnet.rippletest.net:51235`, `Network-ID: 1`) | devnet (`s.devnet.rippletest.net:51235`, `Network-ID: 2`) |
+|---|---|---|
+| Peer `Server` header | `xrpld-3.5.0-rc6` | `xrpld-3.5.0-rc6` |
+| Negotiated | `XRPL/2.3`, TLS 1.3, `TLS_AES_256_GCM_SHA384` | `XRPL/2.3`, TLS 1.3, `TLS_AES_256_GCM_SHA384` |
+| Connected | 200 s, still up when the probe stopped | 200 s, still up when the probe stopped |
+| Keepalive | 3 pings from the peer answered, 3 pongs for this node's pings | 3 pings from the peer answered, 3 pongs for this node's pings |
+| Overlay messages decoded | 1,614 | 4,415 |
+| Overlay decode errors | 0 | 0 |
+| `mtVALIDATION` | 358, all decoded and signature-verified | 424, all decoded and signature-verified |
+| `mtPROPOSE_LEDGER` | 489, all signature-verified | 406, all signature-verified |
+| `mtTRANSACTION` | 472, all decoded, all single signatures verified | 3,266, all decoded; 3,262 single signatures verified, 4 multi-signed and not checked |
+| Manifests (in one `mtMANIFESTS`) | 6, master and ephemeral signatures verified | 95, master and ephemeral signatures verified; 1 not in canonical field order |
+| Other types | `mtHAVE_SET` 166, `mtSTATUS_CHANGE` 119, `mtPING` 6, `mtENDPOINTS` 1, `mtVALIDATOR_LIST_COLLECTION` 1, `mtLEDGER_DATA` 1 | `mtHAVE_SET` 188, `mtSTATUS_CHANGE` 121, `mtPING` 6, `mtENDPOINTS` 1, `mtVALIDATOR_LIST_COLLECTION` 1, `mtLEDGER_DATA` 1 |
+| One `TMGetLedger` (`liBASE`, closed ledger) | Reply for ledger 61056; recomputed `LWR\0` header hash equals the peer's | Reply for ledger 65177; recomputed header hash equals the peer's |
+
+What this shows:
+
+- A `rippled` 3.5.0-rc6 peer accepted this node's `Session-Signature`, so both sides derived the same cookie from the Finished messages, and this node verified the peer's signature the same way.
+- The connection outlived `rippled`'s ping timeout. `rippled` pings every 60 seconds and drops a peer whose pong is still outstanding at the next tick, so a connection alive after 120 seconds has had a pong accepted.
+- Every frame those two peers sent in the window decoded with the overlay's protobuf codec, and every `STValidation`, proposal, single-signed transaction, and manifest that `xrpl-codec` decoded also verified with `xrpl-crypto`. All of those except one manifest re-serialized to the exact bytes received.
+
+What it does not show:
+
+- **Inbound from `rippled`.** No `rippled` node has dialed this node. The accepting side is verified locally only, against xrpl-rs peers and against clients written with the `openssl` crate directly.
+- **TLS 1.2 against `rippled`.** Both live sessions negotiated TLS 1.3. TLS 1.2 is exercised locally only.
+- **Mainnet**, and connections longer than 200 seconds.
+- **Compressed frames.** This node does not offer `X-Protocol-Ctl: compr=lz4`, so the peers sent none. `try_decode_frame` still rejects a compressed frame.
+- **Following the network.** The probe listens. It does not apply manifests, fetch a UNL, use the endpoints it is told about, or acquire a ledger beyond that one header. A validator pointed at a `rippled` peer through `[ips_fixed]` with `[peer_tls] tls` can now complete the handshake, and that is all it can do there: gaps (b), (c), and (d) are unchanged.
+
+Two things the live runs turned up:
+
+- One of the 95 devnet manifests is serialized with its fields out of canonical order. `rippled` enforces canonical order only where the caller asks for it: it does for a validation received from a peer (`PeerImp.cpp`, `requireCanonicalOrder = true`) and does not for a manifest (`deserializeManifest`) or a transaction (`STTx(SerialIter&)`). `xrpl_codec::deserialize` always enforces it (`NonCanonicalFieldOrder`) unless enforcement is switched off with `deserialize_with_options`, which the probe does for that case; the manifest's signatures then verified. The validator parses a transaction from a peer with the strict `deserialize`, so a transaction serialized that way would be dropped by this node and accepted by `rippled`. None appeared in either run.
+- The devnet peer relayed validations whose signed `LedgerSequence` values range from 61062 to 108624720, from 79 signing keys, 57 of which are named by a manifest the peer sent. The probe counts every validation it is sent, whichever ledger it is for.
+
+To repeat the run:
+
+```bash
+cargo build -p xrpl-validator
+target/debug/xrpl-validator peer-probe s.altnet.rippletest.net:51235 --network-id 1 --seconds 200
+target/debug/xrpl-validator peer-probe s.devnet.rippletest.net:51235 --network-id 2 --seconds 200
+```
 
 ### (b) Validator list fetch and manifests — partial
 

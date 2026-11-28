@@ -1,29 +1,51 @@
-//! Integration tests for TLS 1.3 overlay transport (`CARD-12`):
-//! 2-node & 3-node TLS 1.3 handshakes, `PeerInfo::tls`, bidirectional broadcasts &
-//! SHAMap ledger sync, TLS 1.3 enforcement (rejecting plaintext, TLS 1.2, and
-//! tampered/static-cookie `Session-Signature`), `TransportMode::Auto`, `max_peers` 503
-//! over TLS, and `shutdown()` cancellation during stalled TLS handshakes.
+//! Integration tests for the OpenSSL peer transport (`rippled`-compatible TLS context and
+//! Finished-message session cookie):
+//!
+//! - two- and three-node TLS handshakes, `PeerInfo::tls` / `tls_version` / `user_agent`,
+//!   broadcasts, ping/pong and SHAMap ledger sync over TLS;
+//! - protocol floor: plaintext, TLS 1.0 and TLS 1.1 are refused, TLS 1.2 and TLS 1.3 work,
+//!   in both the accepting and the dialing direction;
+//! - `Session-Signature` binding: a peer that signs a static cookie, a made-up cookie, or the
+//!   cookie of a different TLS session is rejected, inbound and outbound, and a
+//!   TLS-terminating proxy cannot relay the upgrade;
+//! - `TransportMode::Auto`, `max_peers` 503 over TLS, and `shutdown()` during a stalled
+//!   TLS handshake.
+//!
+//! The hand-rolled peers in this file use the `openssl` crate directly and compute the cookie
+//! from `SSL_get_finished` / `SSL_get_peer_finished` with OpenSSL's own SHA-512, so they do
+//! not share the transport code under test.
 
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::verify_tls13_signature;
-use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme};
-use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use openssl::asn1::Asn1Time;
+use openssl::bn::{BigNum, MsbOption};
+use openssl::hash::MessageDigest;
+use openssl::pkey::{PKey, Private};
+use openssl::rsa::Rsa;
+use openssl::ssl::{
+    Ssl, SslContext, SslContextBuilder, SslMethod, SslRef, SslVerifyMode, SslVersion,
+};
+use openssl::x509::{X509Name, X509};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_rustls::TlsConnector;
+use tokio_openssl::SslStream;
 use xrpl_crypto::{sha512_half, Hash256, KeyType, NodePrivateKey, NodePublicKey, Seed};
 use xrpl_overlay::{
-    export_tls_session_cookie, perform_outbound_handshake, HandshakeConfig, NodeEvent, NodeStatus,
-    OverlayConfig, OverlayError, OverlayEvent, OverlayHandle, OverlayManager, PeerMessage,
-    PeerState, PingType, TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerType, TMPing,
-    TMProposeSet, TMStatusChange, TransportMode,
+    perform_outbound_handshake, ripple_epoch_now, sign_session_cookie, tls_finished_session_cookie,
+    HandshakeConfig, NodeEvent, NodeStatus, OverlayConfig, OverlayError, OverlayEvent,
+    OverlayHandle, OverlayManager, PeerMessage, PeerState, PingType, TMGetLedger, TMLedgerData,
+    TMLedgerInfoType, TMLedgerType, TMPing, TMProposeSet, TMStatusChange, TransportMode,
 };
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
+
+/// Cipher string that lets an OpenSSL 3 test peer speak TLS 1.0 / 1.1 at all.
+const LEGACY_CIPHERS: &str = "ALL:@SECLEVEL=0";
 
 fn make_node_keys(passphrase: &str) -> (NodePublicKey, NodePrivateKey) {
     Seed::from_passphrase(passphrase)
@@ -63,64 +85,202 @@ where
     .expect("timed out waiting for expected OverlayEvent")
 }
 
-#[derive(Debug)]
-struct TestNoVerify(Arc<rustls::crypto::CryptoProvider>);
-
-impl ServerCertVerifier for TestNoVerify {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, RustlsError> {
-        Ok(ServerCertVerified::assertion())
+/// `rippled`'s `makeSharedValue`, recomputed here from the raw Finished messages with
+/// OpenSSL's SHA-512: `sha512Half(SHA512(local) XOR SHA512(peer))`.
+fn finished_cookie(ssl: &SslRef) -> Hash256 {
+    let mut local = [0u8; 1024];
+    let mut peer = [0u8; 1024];
+    let local_len = ssl.finished(&mut local);
+    let peer_len = ssl.peer_finished(&mut peer);
+    assert!(local_len >= 12 && peer_len >= 12, "handshake not complete");
+    let a = openssl::sha::sha512(&local[..local_len]);
+    let b = openssl::sha::sha512(&peer[..peer_len]);
+    let mut xored = [0u8; 64];
+    for (out, (x, y)) in xored.iter_mut().zip(a.iter().zip(b.iter())) {
+        *out = x ^ y;
     }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Err(RustlsError::PeerIncompatible(
-            rustls::PeerIncompatible::Tls12NotOffered,
-        ))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
+    assert_ne!(xored, [0u8; 64]);
+    Hash256(sha512_half(&xored))
 }
 
-fn test_tls_connector() -> TlsConnector {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TestNoVerify(provider)))
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(cfg))
+/// OpenSSL client context that is not the one under test: any certificate accepted,
+/// protocol range and TLS 1.2 cipher list chosen by the caller.
+fn test_client_context(
+    min: Option<SslVersion>,
+    max: Option<SslVersion>,
+    ciphers: Option<&str>,
+) -> SslContext {
+    let mut builder = SslContextBuilder::new(SslMethod::tls()).unwrap();
+    builder.set_verify(SslVerifyMode::NONE);
+    if let Some(list) = ciphers {
+        builder.set_cipher_list(list).unwrap();
+    }
+    builder.set_min_proto_version(min).unwrap();
+    builder.set_max_proto_version(max).unwrap();
+    builder.build()
+}
+
+fn test_identity() -> &'static (PKey<Private>, X509) {
+    static IDENTITY: OnceLock<(PKey<Private>, X509)> = OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509Name::builder().unwrap();
+        name.append_entry_by_text("CN", "tls-overlay-test-peer")
+            .unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(2).unwrap())
+            .unwrap();
+        let mut serial = BigNum::new().unwrap();
+        serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
+        cert.set_serial_number(&serial.to_asn1_integer().unwrap())
+            .unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        (key, cert.build())
+    })
+}
+
+/// OpenSSL server context that is not the one under test.
+fn test_server_context(
+    min: Option<SslVersion>,
+    max: Option<SslVersion>,
+    ciphers: Option<&str>,
+) -> SslContext {
+    let (key, cert) = test_identity();
+    let mut builder = SslContextBuilder::new(SslMethod::tls()).unwrap();
+    builder.set_verify(SslVerifyMode::NONE);
+    if let Some(list) = ciphers {
+        builder.set_cipher_list(list).unwrap();
+    }
+    builder.set_min_proto_version(min).unwrap();
+    builder.set_max_proto_version(max).unwrap();
+    builder.set_certificate(cert).unwrap();
+    builder.set_private_key(key).unwrap();
+    builder.build()
+}
+
+async fn tls_dial(ctx: &SslContext, addr: SocketAddr) -> Result<SslStream<TcpStream>, String> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut stream = SslStream::new(Ssl::new(ctx).unwrap(), tcp).unwrap();
+    Pin::new(&mut stream)
+        .connect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+async fn tls_accept_one(
+    ctx: &SslContext,
+    listener: &TcpListener,
+) -> Result<SslStream<TcpStream>, String> {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut stream = SslStream::new(Ssl::new(ctx).unwrap(), tcp).unwrap();
+    Pin::new(&mut stream)
+        .accept()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// What a hand-rolled server puts under its `Session-Signature`.
+#[derive(Clone, Copy)]
+enum ServerSigns {
+    /// The Finished-message cookie of this very TLS session (what `rippled` does).
+    FinishedCookie,
+    /// A fixed value unrelated to the session.
+    FixedCookie(Hash256),
+}
+
+/// Minimal peer server that is not xrpl-rs: accepts one TLS connection with `ctx`, swallows
+/// the Upgrade request without checking it, and answers `101` with a `Session-Signature`
+/// over whatever `signs` selects. Holds the connection until the client goes away.
+async fn spawn_handrolled_tls_server(
+    ctx: SslContext,
+    passphrase: &'static str,
+    signs: ServerSigns,
+) -> (SocketAddr, JoinHandle<Result<&'static str, String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut stream = tls_accept_one(&ctx, &listener).await?;
+        let version = stream.ssl().version_str();
+
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).await.map_err(|e| e.to_string())? == 0 {
+                return Err("client closed before sending an Upgrade request".to_owned());
+            }
+            head.push(byte[0]);
+        }
+
+        let cookie = match signs {
+            ServerSigns::FinishedCookie => finished_cookie(stream.ssl()),
+            ServerSigns::FixedCookie(c) => c,
+        };
+        let (pk, sk) = make_node_keys(passphrase);
+        let sig = sign_session_cookie(&sk, &cookie).unwrap();
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: XRPL/2.2\r\n\
+             Connect-As: Peer\r\n\
+             Server: handrolled-xrpld-0.0.0\r\n\
+             Crawl: private\r\n\
+             Network-Time: {}\r\n\
+             Public-Key: {pk}\r\n\
+             Session-Signature: {sig}\r\n\r\n",
+            ripple_epoch_now()
+        );
+        stream
+            .write_all(resp.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stream.flush().await.map_err(|e| e.to_string())?;
+
+        let mut sink = [0u8; 256];
+        while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+        Ok(version)
+    });
+    (addr, task)
+}
+
+/// Sends a bare ClientHello that offers only `version` (no `supported_versions` extension)
+/// and returns the server's first bytes.
+async fn raw_client_hello_reply(addr: SocketAddr, version: [u8; 2]) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(&version); // ClientVersion
+    body.extend_from_slice(&[0x11; 32]); // Random
+    body.push(0x00); // SessionID len = 0
+    body.extend_from_slice(&[0x00, 0x02, 0x00, 0x2f]); // TLS_RSA_WITH_AES_128_CBC_SHA
+    body.extend_from_slice(&[0x01, 0x00]); // CompressionMethods: null
+    body.extend_from_slice(&[0x00, 0x00]); // Extensions len = 0
+    assert_eq!(body.len(), 43);
+
+    // Handshake header (ClientHello, 24-bit length) inside one TLS record.
+    let mut hello: Vec<u8> = vec![0x16, 0x03, 0x01, 0x00, body.len() as u8 + 4];
+    hello.extend_from_slice(&[0x01, 0x00, 0x00, body.len() as u8]);
+    hello.extend_from_slice(&body);
+
+    let mut raw = TcpStream::connect(addr).await.unwrap();
+    raw.write_all(&hello).await.unwrap();
+    raw.flush().await.unwrap();
+    let mut resp = [0u8; 64];
+    let n = timeout(Duration::from_secs(2), raw.read(&mut resp))
+        .await
+        .expect("legacy ClientHello should be answered promptly")
+        .unwrap_or(0);
+    resp[..n].to_vec()
 }
 
 #[tokio::test]
-async fn tls13_two_and_three_node_handshake_broadcast_ping_and_sync() {
+async fn tls_two_and_three_node_handshake_broadcast_ping_and_sync() {
     let (node_a, mut rx_a) =
         start_node_with_mode("tls-a", Some(11), TransportMode::Tls, true).await;
     let (node_b, mut rx_b) =
@@ -130,7 +290,7 @@ async fn tls13_two_and_three_node_handshake_broadcast_ping_and_sync() {
 
     assert_eq!(node_a.transport_mode(), TransportMode::Tls);
 
-    // Self-connection rejected cleanly over TLS 1.3
+    // Self-connection rejected cleanly over TLS
     let self_err = node_a.connect(node_a.local_addr()).await.unwrap_err();
     assert!(matches!(
         self_err,
@@ -168,10 +328,15 @@ async fn tls13_two_and_three_node_handshake_broadcast_ping_and_sync() {
         ev_c.tls,
         "inbound TLS peer C must report PeerInfo::tls == true"
     );
+    // Two OpenSSL 3 ends negotiate TLS 1.3; the handshake headers surface as user_agent.
+    for info in [&ev_ab, &ev_b, &ev_c] {
+        assert_eq!(info.tls_version.as_deref(), Some("TLSv1.3"));
+        assert_eq!(info.user_agent.as_deref(), Some("xrpl-rs/0.1.0"));
+    }
     assert_eq!(ev_ab.state, PeerState::Active);
     assert!(node_a.peers().await.iter().all(|p| p.tls));
 
-    // Bidirectional TMPing / PtPong over TLS 1.3
+    // Bidirectional TMPing / PtPong over TLS
     node_a
         .send_to(
             peer_ab,
@@ -194,7 +359,7 @@ async fn tls13_two_and_three_node_handshake_broadcast_ping_and_sync() {
     .await;
     assert_eq!(pong.seq, Some(0x1357_2468));
 
-    // Broadcast TMProposeSet + TMStatusChange from A -> B & C over TLS 1.3
+    // Broadcast TMProposeSet + TMStatusChange from A -> B & C over TLS
     let (_pk_a, sk_a) = make_node_keys("tls-a");
     let mut prop = TMProposeSet {
         propose_seq: 0,
@@ -251,7 +416,7 @@ async fn tls13_two_and_three_node_handshake_broadcast_ping_and_sync() {
     })
     .await;
 
-    // Ledger sync (TMGetLedger / TMLedgerData) over TLS 1.3 between A and C
+    // Ledger sync (TMGetLedger / TMLedgerData) over TLS between A and C
     let mut state_a = SHAMap::new(SHAMapKind::State);
     for i in 1u8..=8 {
         let mut key = [0u8; 32];
@@ -336,16 +501,17 @@ async fn tls13_two_and_three_node_handshake_broadcast_ping_and_sync() {
 }
 
 #[tokio::test]
-async fn tls_mode_enforces_tls13_and_rejects_plaintext_and_tls12() {
-    let (tls_srv, _rx_tls) =
+async fn tls_listener_rejects_plaintext_tls10_and_tls11_and_accepts_tls12_and_tls13() {
+    let (tls_srv, mut rx_tls) =
         start_node_with_mode("tls-enforce-srv", None, TransportMode::Tls, false).await;
     let (plain_srv, _rx_plain) =
         start_node_with_mode("plain-enforce-srv", None, TransportMode::Plain, false).await;
+    let srv_addr = tls_srv.local_addr();
 
-    // 1. Plaintext client rejected by TransportMode::Tls server
+    // 1. Plaintext overlay client rejected by the TransportMode::Tls listener.
     let (plain_cli, _rx_pc) =
         start_node_with_mode("plain-cli", None, TransportMode::Plain, false).await;
-    let err_plain_to_tls = plain_cli.connect(tls_srv.local_addr()).await.unwrap_err();
+    let err_plain_to_tls = plain_cli.connect(srv_addr).await.unwrap_err();
     assert!(
         matches!(
             err_plain_to_tls,
@@ -355,7 +521,27 @@ async fn tls_mode_enforces_tls13_and_rejects_plaintext_and_tls12() {
     );
     assert_eq!(tls_srv.peer_count().await, 0);
 
-    // 2. TLS client rejected by TransportMode::Plain server
+    // 1b. A raw plaintext HTTP Upgrade never gets an HTTP answer from the TLS listener.
+    let mut raw_http = TcpStream::connect(srv_addr).await.unwrap();
+    raw_http
+        .write_all(b"GET / HTTP/1.1\r\nUpgrade: XRPL/2.2\r\nConnection: Upgrade\r\n\r\n")
+        .await
+        .unwrap();
+    let mut http_reply = Vec::new();
+    let _ = timeout(
+        Duration::from_secs(2),
+        raw_http.read_to_end(&mut http_reply),
+    )
+    .await
+    .expect("TLS listener must drop a plaintext client promptly");
+    assert!(
+        !http_reply.starts_with(b"HTTP/"),
+        "TLS listener answered plaintext HTTP: {:?}",
+        String::from_utf8_lossy(&http_reply)
+    );
+    assert_eq!(tls_srv.peer_count().await, 0);
+
+    // 2. TLS client rejected by a TransportMode::Plain listener.
     let err_tls_to_plain = plain_cli
         .connect_with_mode(plain_srv.local_addr(), TransportMode::Tls)
         .await
@@ -366,63 +552,184 @@ async fn tls_mode_enforces_tls13_and_rejects_plaintext_and_tls12() {
     );
     assert_eq!(plain_srv.peer_count().await, 0);
 
-    // 3. Raw TLS 1.2 ClientHello rejected by TransportMode::Tls server
-    let mut raw = TcpStream::connect(tls_srv.local_addr()).await.unwrap();
-    // Minimal TLS 1.2 ClientHello record (record version 0x0301, handshake version 0x0303, no supported_versions ext)
-    let tls12_client_hello: Vec<u8> = vec![
-        0x16, 0x03, 0x01, 0x00, 0x2d, // TLS record header (len = 45)
-        0x01, 0x00, 0x00, 0x29, // Handshake ClientHello (len = 41)
-        0x03, 0x03, // ClientVersion TLS 1.2
-        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
-        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
-        0x11, 0x11, // 32B Random
-        0x00, // SessionID len = 0
-        0x00, 0x02, 0xc0, 0x2f, // CipherSuites: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-        0x01, 0x00, // CompressionMethods: null
-        0x00, 0x00, // Extensions len = 0 (no TLS 1.3 supported_versions)
-    ];
-    raw.write_all(&tls12_client_hello).await.unwrap();
-    raw.flush().await.unwrap();
-    let mut resp_buf = [0u8; 64];
-    let n = timeout(Duration::from_secs(2), raw.read(&mut resp_buf))
-        .await
-        .expect("TLS 1.2 ClientHello should fail promptly")
-        .unwrap_or(0);
-    // Server must either send a TLS fatal alert (0x15 0x03 ...) or close the socket (n == 0).
-    assert!(
-        n == 0 || resp_buf[0] == 0x15,
-        "expected TLS alert (0x15) or EOF for TLS 1.2 ClientHello, got {:?}",
-        &resp_buf[..n]
-    );
-    assert_eq!(tls_srv.peer_count().await, 0);
-
-    // 4. Client with TLS 1.3-only NoCertVerify rejects a server offering TLS 1.2
-    let tls12_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tls12_addr = tls12_listener.local_addr().unwrap();
-    let fake_tls12_srv = tokio::spawn(async move {
-        if let Ok((mut s, _)) = tls12_listener.accept().await {
-            let mut buf = [0u8; 512];
-            let _ = s.read(&mut buf).await;
-            // Send a synthetic TLS 1.2 ServerHello (record 0x16 0x03 0x03, ServerVersion 0x0303)
-            let tls12_server_hello: [u8; 49] = [
-                0x16, 0x03, 0x03, 0x00, 0x2c, 0x02, 0x00, 0x00, 0x28, 0x03, 0x03, 0x22, 0x22, 0x22,
-                0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
-                0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
-                0x22, 0x00, 0x13, 0x01, 0x00, 0x00, 0x00,
-            ];
-            let _ = s.write_all(&tls12_server_hello).await;
+    // 3. Bare TLS 1.0 and TLS 1.1 ClientHellos get a fatal protocol_version alert (or EOF).
+    for (label, version) in [("TLS 1.0", [0x03, 0x01]), ("TLS 1.1", [0x03, 0x02])] {
+        let reply = raw_client_hello_reply(srv_addr, version).await;
+        assert!(
+            reply.is_empty() || reply[0] == 0x15,
+            "expected a TLS alert or EOF for a {label} ClientHello, got {reply:02x?}"
+        );
+        if reply.len() >= 7 {
+            assert_eq!(
+                &reply[5..7],
+                &[0x02, 0x46],
+                "{label}: expected fatal(2) protocol_version(70), got {reply:02x?}"
+            );
         }
-    });
-    let err_client_tls12 = plain_cli
-        .connect_with_mode(tls12_addr, TransportMode::Tls)
-        .await
-        .unwrap_err();
-    assert!(matches!(err_client_tls12, OverlayError::Tls(_)));
-    fake_tls12_srv.abort();
+        assert_eq!(tls_srv.peer_count().await, 0);
+    }
+
+    // 4. Real OpenSSL clients pinned to TLS 1.0 / TLS 1.1 are refused by the listener...
+    for (label, version) in [
+        ("TLS 1.0", SslVersion::TLS1),
+        ("TLS 1.1", SslVersion::TLS1_1),
+    ] {
+        let legacy_ctx = test_client_context(Some(version), Some(version), Some(LEGACY_CIPHERS));
+        let err = tls_dial(&legacy_ctx, srv_addr)
+            .await
+            .map(|s| s.ssl().version_str())
+            .expect_err("legacy TLS must not complete a handshake with the overlay listener");
+        assert!(
+            err.contains("protocol version"),
+            "{label}: expected the listener's protocol_version alert, got `{err}`"
+        );
+        assert_eq!(tls_srv.peer_count().await, 0);
+
+        // ...while the same client completes a handshake with a server that allows legacy
+        // TLS, so the refusal above is the listener's doing, not the test client's.
+        let permissive = test_server_context(Some(SslVersion::TLS1), None, Some(LEGACY_CIPHERS));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let permissive_addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            tls_accept_one(&permissive, &listener)
+                .await
+                .map(|s| s.ssl().version_str())
+        });
+        let dialed = tls_dial(&legacy_ctx, permissive_addr)
+            .await
+            .map(|s| s.ssl().version_str());
+        let expected = if version == SslVersion::TLS1 {
+            "TLSv1"
+        } else {
+            "TLSv1.1"
+        };
+        assert_eq!(dialed.as_deref(), Ok(expected), "{label} control dial");
+        assert_eq!(accept.await.unwrap().as_deref(), Ok(expected));
+    }
+
+    // 5. TLS 1.2 (rippled's floor) and TLS 1.3 clients complete the TLS handshake and the
+    //    XRPL upgrade, with the cookie taken from the Finished messages of that session.
+    for (label, version, passphrase) in [
+        ("TLSv1.2", SslVersion::TLS1_2, "tls12-handrolled-client"),
+        ("TLSv1.3", SslVersion::TLS1_3, "tls13-handrolled-client"),
+    ] {
+        let ctx = test_client_context(Some(version), Some(version), None);
+        let mut stream = tls_dial(&ctx, srv_addr).await.unwrap();
+        assert_eq!(stream.ssl().version_str(), label);
+        let local = stream.get_ref().local_addr().unwrap();
+        let cookie = finished_cookie(stream.ssl());
+        assert_eq!(tls_finished_session_cookie(stream.ssl()).unwrap(), cookie);
+
+        let (pk, sk) = make_node_keys(passphrase);
+        let mut cfg = HandshakeConfig::new(pk, sk);
+        cfg.shared_cookie = Some(cookie);
+        cfg.user_agent = format!("handrolled-{label}");
+        let outcome = perform_outbound_handshake(&mut stream, local, srv_addr, &cfg)
+            .await
+            .unwrap_or_else(|e| panic!("{label} upgrade failed: {e}"));
+        assert_eq!(outcome.peer.public_key, tls_srv.local_public_key());
+
+        let info = recv_until(&mut rx_tls, |ev| match ev {
+            OverlayEvent::PeerConnected(i) if i.public_key == pk => Some(i),
+            _ => None,
+        })
+        .await;
+        assert!(info.tls);
+        assert_eq!(info.tls_version.as_deref(), Some(label));
+        assert_eq!(
+            info.user_agent.as_deref(),
+            Some(format!("handrolled-{label}").as_str())
+        );
+        drop(stream);
+    }
 
     plain_cli.shutdown().await;
     plain_srv.shutdown().await;
     tls_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn tls_dialer_refuses_legacy_servers_and_verifies_server_session_signature() {
+    let (client, mut rx_client) =
+        start_node_with_mode("dialer-under-test", None, TransportMode::Tls, true).await;
+
+    // 1. Servers that top out at TLS 1.0 or TLS 1.1 are refused during the TLS handshake.
+    for (label, max) in [
+        ("TLS 1.0", SslVersion::TLS1),
+        ("TLS 1.1", SslVersion::TLS1_1),
+    ] {
+        let ctx = test_server_context(Some(SslVersion::TLS1), Some(max), Some(LEGACY_CIPHERS));
+        let (addr, server) =
+            spawn_handrolled_tls_server(ctx, "legacy-server", ServerSigns::FinishedCookie).await;
+        let err = client.connect(addr).await.unwrap_err();
+        assert!(
+            matches!(err, OverlayError::Tls(_)),
+            "{label}: expected a TLS error dialing a legacy-only server, got {err:?}"
+        );
+        assert!(
+            server.await.unwrap().is_err(),
+            "{label} server must not see a completed handshake"
+        );
+        assert_eq!(client.peer_count().await, 0);
+    }
+
+    // 2. A TLS 1.2-only server that signs its Finished-message cookie is accepted. The
+    //    client's own static plain-TCP cookie is configured and must not be what it checks.
+    let ctx = test_server_context(Some(SslVersion::TLS1_2), Some(SslVersion::TLS1_2), None);
+    let (addr12, server12) =
+        spawn_handrolled_tls_server(ctx, "honest-tls12-server", ServerSigns::FinishedCookie).await;
+    let peer12 = client.connect(addr12).await.unwrap();
+    let info12 = recv_until(&mut rx_client, |ev| match ev {
+        OverlayEvent::PeerConnected(i) if i.id == peer12 => Some(i),
+        _ => None,
+    })
+    .await;
+    assert_eq!(info12.tls_version.as_deref(), Some("TLSv1.2"));
+    assert_eq!(info12.user_agent.as_deref(), Some("handrolled-xrpld-0.0.0"));
+    assert_eq!(
+        info12.public_key,
+        make_node_keys("honest-tls12-server").0,
+        "peer identity is the Public-Key header, not the certificate"
+    );
+    client.disconnect(peer12).await.unwrap();
+    assert_eq!(server12.await.unwrap().as_deref(), Ok("TLSv1.2"));
+
+    // 3. Same for a TLS 1.3 server.
+    let ctx = test_server_context(Some(SslVersion::TLS1_3), None, None);
+    let (addr13, server13) =
+        spawn_handrolled_tls_server(ctx, "honest-tls13-server", ServerSigns::FinishedCookie).await;
+    let peer13 = client.connect(addr13).await.unwrap();
+    let info13 = recv_until(&mut rx_client, |ev| match ev {
+        OverlayEvent::PeerConnected(i) if i.id == peer13 => Some(i),
+        _ => None,
+    })
+    .await;
+    assert_eq!(info13.tls_version.as_deref(), Some("TLSv1.3"));
+    client.disconnect(peer13).await.unwrap();
+    assert_eq!(server13.await.unwrap().as_deref(), Ok("TLSv1.3"));
+
+    // 4. A server whose Session-Signature covers anything else is rejected: the static
+    //    plain-TCP cookie this client has configured, or an arbitrary value.
+    for (label, wrong) in [
+        (
+            "static plain-TCP cookie",
+            Hash256(sha512_half(b"XRPL-PLAIN-TCP")),
+        ),
+        ("arbitrary cookie", Hash256([0x5A; 32])),
+    ] {
+        let ctx = test_server_context(None, None, None);
+        let (addr, server) =
+            spawn_handrolled_tls_server(ctx, "lying-server", ServerSigns::FixedCookie(wrong)).await;
+        let err = client.connect(addr).await.unwrap_err();
+        assert!(
+            matches!(err, OverlayError::Handshake(ref m) if m.contains("Session-Signature verification failed")),
+            "{label}: expected Session-Signature rejection, got {err:?}"
+        );
+        assert_eq!(client.peer_count().await, 0);
+        assert!(server.await.unwrap().is_ok());
+    }
+
+    client.shutdown().await;
 }
 
 #[tokio::test]
@@ -458,6 +765,7 @@ async fn auto_mode_accepts_tls_and_plain_concurrently_and_rejects_static_cookie_
     })
     .await;
     assert!(!ev_plain.tls);
+    assert_eq!(ev_plain.tls_version, None);
     assert!(
         !plain_peer
             .peers()
@@ -470,19 +778,20 @@ async fn auto_mode_accepts_tls_and_plain_concurrently_and_rejects_static_cookie_
     assert_eq!(auto_srv.peer_count().await, 2);
 
     // Crucial security test: even though auto_srv has `XRPL-PLAIN-TCP` configured for plain
-    // peers, a TLS peer that attempts to sign Session-Signature with the static `XRPL-PLAIN-TCP`
-    // cookie instead of the TLS 1.3 `export_tls_session_cookie` MUST be rejected!
+    // peers, a TLS peer that signs Session-Signature over the static `XRPL-PLAIN-TCP` cookie
+    // instead of the Finished-message cookie of its TLS session MUST be rejected.
+    let client_ctx = test_client_context(None, None, None);
     let (pk_bad, sk_bad) = make_node_keys("bad-static-cookie-tls");
-    let tcp = TcpStream::connect(auto_srv.local_addr()).await.unwrap();
-    let local_addr = tcp.local_addr().unwrap();
-    let peer_addr = tcp.peer_addr().unwrap();
-    let mut tls_stream = test_tls_connector()
-        .connect(ServerName::from(auto_srv.local_addr().ip()), tcp)
-        .await
-        .unwrap();
+    let mut tls_stream = tls_dial(&client_ctx, auto_srv.local_addr()).await.unwrap();
+    let local_addr = tls_stream.get_ref().local_addr().unwrap();
+    let peer_addr = tls_stream.get_ref().peer_addr().unwrap();
 
-    // Confirm real TLS cookie differs from static XRPL-PLAIN-TCP cookie
-    let real_cookie = export_tls_session_cookie(tls_stream.get_ref().1).unwrap();
+    // Confirm the real TLS cookie differs from the static XRPL-PLAIN-TCP cookie
+    let real_cookie = finished_cookie(tls_stream.ssl());
+    assert_eq!(
+        tls_finished_session_cookie(tls_stream.ssl()).unwrap(),
+        real_cookie
+    );
     let static_cookie = Hash256(sha512_half(b"XRPL-PLAIN-TCP"));
     assert_ne!(real_cookie, static_cookie);
 
@@ -500,14 +809,10 @@ async fn auto_mode_accepts_tls_and_plain_concurrently_and_rejects_static_cookie_
 
     // Also verify forged/wrong Session-Signature is rejected
     let (pk_forged, sk_forged) = make_node_keys("forged-sig-tls");
-    let tcp2 = TcpStream::connect(auto_srv.local_addr()).await.unwrap();
-    let local2 = tcp2.local_addr().unwrap();
-    let peer2 = tcp2.peer_addr().unwrap();
-    let mut tls2 = test_tls_connector()
-        .connect(ServerName::from(auto_srv.local_addr().ip()), tcp2)
-        .await
-        .unwrap();
-    let mut forged_cfg = HandshakeConfig::new(pk_forged, sk_forged);
+    let mut tls2 = tls_dial(&client_ctx, auto_srv.local_addr()).await.unwrap();
+    let local2 = tls2.get_ref().local_addr().unwrap();
+    let peer2 = tls2.get_ref().peer_addr().unwrap();
+    let mut forged_cfg = HandshakeConfig::new(pk_forged, sk_forged.clone());
     forged_cfg.network_id = Some(5);
     forged_cfg.shared_cookie = Some(Hash256([0xAA; 32]));
     let err_forged = perform_outbound_handshake(&mut tls2, local2, peer2, &forged_cfg)
@@ -518,9 +823,91 @@ async fn auto_mode_accepts_tls_and_plain_concurrently_and_rejects_static_cookie_
         "expected 400 Bad Request for mismatched Session-Signature over TLS, got {err_forged:?}"
     );
 
+    // A cookie from one TLS session does not verify on another: replaying the first
+    // connection's Finished cookie on a fresh connection is rejected.
+    let mut tls3 = tls_dial(&client_ctx, auto_srv.local_addr()).await.unwrap();
+    let local3 = tls3.get_ref().local_addr().unwrap();
+    let peer3 = tls3.get_ref().peer_addr().unwrap();
+    let mut replay_cfg = HandshakeConfig::new(pk_forged, sk_forged.clone());
+    replay_cfg.network_id = Some(5);
+    replay_cfg.shared_cookie = Some(real_cookie);
+    let err_replay = perform_outbound_handshake(&mut tls3, local3, peer3, &replay_cfg)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_replay, OverlayError::Handshake(ref m) if m.contains("400 Bad Request")),
+        "expected 400 Bad Request for another session's cookie, got {err_replay:?}"
+    );
+    assert_eq!(auto_srv.peer_count().await, 2);
+
+    // Control: the same hand-rolled client is accepted once it signs this session's cookie.
+    let mut tls4 = tls_dial(&client_ctx, auto_srv.local_addr()).await.unwrap();
+    let local4 = tls4.get_ref().local_addr().unwrap();
+    let peer4 = tls4.get_ref().peer_addr().unwrap();
+    let mut good_cfg = HandshakeConfig::new(pk_forged, sk_forged);
+    good_cfg.network_id = Some(5);
+    good_cfg.shared_cookie = Some(finished_cookie(tls4.ssl()));
+    let accepted = perform_outbound_handshake(&mut tls4, local4, peer4, &good_cfg)
+        .await
+        .expect("the Finished-message cookie must be accepted");
+    assert_eq!(accepted.peer.public_key, auto_srv.local_public_key());
+    recv_until(&mut rx_auto, |ev| match ev {
+        OverlayEvent::PeerConnected(i) if i.public_key == pk_forged => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(auto_srv.peer_count().await, 3);
+
     plain_peer.shutdown().await;
     tls_peer.shutdown().await;
     auto_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn tls_terminating_proxy_cannot_relay_the_upgrade() {
+    let (server, _rx_server) =
+        start_node_with_mode("mitm-server", Some(9), TransportMode::Tls, false).await;
+    let (client, _rx_client) =
+        start_node_with_mode("mitm-client", Some(9), TransportMode::Tls, false).await;
+
+    // A proxy that terminates TLS towards the client, opens its own TLS session to the
+    // server, and forwards the plaintext both ways untouched.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let upstream_addr = server.local_addr();
+    let proxy = tokio::spawn(async move {
+        let mut downstream = tls_accept_one(&test_server_context(None, None, None), &listener)
+            .await
+            .unwrap();
+        let mut upstream = tls_dial(&test_client_context(None, None, None), upstream_addr)
+            .await
+            .unwrap();
+        let cookies = (
+            finished_cookie(downstream.ssl()),
+            finished_cookie(upstream.ssl()),
+        );
+        let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+        cookies
+    });
+
+    // The client signs the cookie of its session with the proxy; the server checks the
+    // signature against the cookie of the proxy's session with it. They cannot match.
+    let err = client.connect(proxy_addr).await.unwrap_err();
+    assert!(
+        matches!(err, OverlayError::Handshake(ref m) if m.contains("Session-Signature verification failed")),
+        "expected the relayed upgrade to fail Session-Signature verification, got {err:?}"
+    );
+    assert_eq!(server.peer_count().await, 0);
+    assert_eq!(client.peer_count().await, 0);
+
+    let (downstream_cookie, upstream_cookie) = timeout(Duration::from_secs(5), proxy)
+        .await
+        .expect("proxy task must finish once both ends hang up")
+        .unwrap();
+    assert_ne!(downstream_cookie, upstream_cookie);
+
+    client.shutdown().await;
+    server.shutdown().await;
 }
 
 #[tokio::test]

@@ -37,5 +37,8 @@ pub use messages::{
     HARD_MAX_REPLY_NODES, MAX_QUERY_DEPTH, SOFT_MAX_REPLY_NODES,
 };
 pub use peer::{OverlayEvent, PeerDirection, PeerId, PeerInfo, PeerState, TrackingState};
-pub use tls::{export_tls_session_cookie, PeerStream, TransportMode, TLS_EXPORTER_LABEL};
+pub use tls::{
+    tls_finished_session_cookie, PeerStream, TransportMode, EPHEMERAL_RSA_KEY_BITS,
+    RIPPLED_DEFAULT_CIPHER_LIST,
+};
 pub use wire::{ProtoReader, ProtoWriter, WireType};
