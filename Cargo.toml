@@ -9,7 +9,9 @@ members = [
     "crates/xrpl-consensus",
     "crates/xrpl-tx-engine",
     "crates/xrpl-validator",
+    "crates/xrpl-flatstate",
 ]
+exclude = ["bench"]
 
 [workspace.package]
 version = "0.1.0"
@@ -36,6 +38,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }
+rayon = "1.10"
+crc32c = "0.6"
+hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
 
 xrpl-crypto = { path = "crates/xrpl-crypto" }
 xrpl-codec = { path = "crates/xrpl-codec" }
@@ -44,3 +49,4 @@ xrpl-nodestore = { path = "crates/xrpl-nodestore" }
 xrpl-overlay = { path = "crates/xrpl-overlay" }
 xrpl-consensus = { path = "crates/xrpl-consensus" }
 xrpl-tx-engine = { path = "crates/xrpl-tx-engine" }
+xrpl-flatstate = { path = "crates/xrpl-flatstate" }

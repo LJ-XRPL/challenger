@@ -1,0 +1,1082 @@
+//! `FlatState`: the store itself (create, reads, `apply_ledger`, `bulk_load`,
+//! version retention). Restart lives in `recover.rs`, snapshots in
+//! `checkpoint.rs`, segment compaction in `compact.rs`.
+
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+
+use rayon::prelude::*;
+use xrpl_shamap::{compute_leaf_hash, SHAMapKind};
+
+use crate::arena::{Arena, Slot, NIL};
+use crate::checkpoint::CHECKPOINT_FILE;
+use crate::error::FlatStateError;
+use crate::hashindex::{HashIndex, Indexed};
+use crate::journal::{
+    sync_dir, Entry, Journal, JOURNAL_FILE, KIND_BASE, KIND_BULK_START, KIND_LEDGER,
+};
+use crate::log::{
+    encode_record, list_segment_files, padded_len, Loc, Log, FLAG_TOMBSTONE, MAX_BLOB_LEN,
+    MAX_SEGMENT_BYTES, SEG_HEADER_LEN,
+};
+use crate::tree::{BulkBuilder, LeafOp, UpdateOut};
+use crate::util::mask_key;
+use crate::{
+    FlatStateConfig, FlatStats, Hash, HashIndexMode, Key, NodeId, RecoveryReport, SyncMode,
+};
+
+/// Batches at least this large are resolved and hashed on the rayon pool.
+const PAR_MIN_OPS: usize = 128;
+/// Bulk load: records hashed per parallel batch.
+const BULK_BATCH: usize = 1 << 15;
+/// Bulk load: blob bytes per parallel batch.
+const BULK_BATCH_BYTES: usize = 32 << 20;
+/// Bulk load: bytes buffered before a write to the segment file.
+const BULK_WRITE_BUF: usize = 8 << 20;
+/// Largest ledger header blob stored in the journal.
+const MAX_HEADER_LEN: usize = 4096;
+
+pub(crate) const ZERO_HASH: Hash = [0u8; 32];
+
+/// Where the walk towards a key ends: `(leaf, that leaf's key, its record location)`.
+pub(crate) type Hit = (u32, Key, Loc);
+
+/// One retained ledger version of the tree.
+pub(crate) struct Version {
+    pub seq: u32,
+    /// Root inner node (`NIL` when the ledger has no state objects).
+    pub root: u32,
+    pub root_hash: Hash,
+    pub objects: u64,
+    pub inner_nodes: u64,
+    pub header: Vec<u8>,
+    /// Nodes referenced by the previous retained version but not by this one.
+    /// They are freed when that previous version leaves the retention window.
+    pub garbage_inner: Vec<u32>,
+    pub garbage_leaf: Vec<u32>,
+    /// Nodes created by this ledger that are in the by-hash index
+    /// ([`HashIndexMode::Recent`] only).
+    pub created_inner: Vec<u32>,
+    pub created_leaf: Vec<u32>,
+}
+
+/// Flat state store: append-only object log + in-RAM SHAMap-shaped hash tree.
+///
+/// See the crate documentation for the data layout and guarantees. Reads take
+/// `&self` and may run from any number of threads at once; writes take
+/// `&mut self`.
+pub struct FlatState {
+    pub(crate) cfg: FlatStateConfig,
+    pub(crate) arena: Arena,
+    /// Retained versions, oldest first.
+    pub(crate) versions: VecDeque<Version>,
+    pub(crate) log: Log,
+    pub(crate) journal: Journal,
+    pub(crate) index: HashIndex,
+    pub(crate) since_sync: u32,
+    pub(crate) since_checkpoint: u32,
+    pub(crate) checkpoint_seq: Option<u32>,
+    pub(crate) checkpoint_bytes: u64,
+    pub(crate) recovery: RecoveryReport,
+    /// Exclusive advisory lock on the directory, held for the store's lifetime.
+    _lock: File,
+}
+
+/// Name of the lock file inside the store directory.
+const LOCK_FILE: &str = "LOCK";
+
+/// Takes the exclusive advisory lock of the store directory. `open` repairs
+/// what it finds (it truncates torn tails and deletes unreferenced segment
+/// files), so two instances on one directory would destroy each other's data.
+pub(crate) fn lock_dir(dir: &Path) -> Result<File, FlatStateError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(FlatStateError::Locked(dir.to_path_buf())),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// `account_hash` and sequence carried by a raw `rippled` ledger header
+/// (118 bytes, or 150 with the trailing ledger hash). Other lengths are stored
+/// opaquely and not checked.
+pub(crate) fn parse_header(header_raw: &[u8]) -> Option<(u32, Hash)> {
+    if header_raw.len() != xrpl_shamap::LEDGER_HEADER_RAW_LEN
+        && header_raw.len() != xrpl_shamap::LEDGER_HEADER_HASHED_LEN
+    {
+        return None;
+    }
+    let seq = u32::from_be_bytes(header_raw[0..4].try_into().expect("4 bytes"));
+    let account_hash: Hash = header_raw[76..108].try_into().expect("32 bytes");
+    Some((seq, account_hash))
+}
+
+fn check_header(seq: u32, header_raw: &[u8]) -> Result<Option<Hash>, FlatStateError> {
+    if header_raw.len() > MAX_HEADER_LEN {
+        return Err(FlatStateError::invalid(format!(
+            "ledger header of {} bytes exceeds {MAX_HEADER_LEN}",
+            header_raw.len()
+        )));
+    }
+    match parse_header(header_raw) {
+        Some((hseq, _)) if hseq != seq => Err(FlatStateError::invalid(format!(
+            "ledger header carries sequence {hseq}, expected {seq}"
+        ))),
+        Some((_, account_hash)) => Ok(Some(account_hash)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn store_exists(dir: &Path) -> std::io::Result<bool> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    Ok(dir.join(JOURNAL_FILE).exists()
+        || dir.join(CHECKPOINT_FILE).exists()
+        || !list_segment_files(dir)?.is_empty())
+}
+
+impl FlatState {
+    pub(crate) fn empty(mut cfg: FlatStateConfig, journal: Journal, lock: File) -> Self {
+        cfg.retention = cfg.retention.max(1);
+        let log = Log::new(&cfg.dir, cfg.segment_bytes);
+        Self {
+            cfg,
+            arena: Arena::new(),
+            versions: VecDeque::new(),
+            log,
+            journal,
+            index: HashIndex::default(),
+            since_sync: 0,
+            since_checkpoint: 0,
+            checkpoint_seq: None,
+            checkpoint_bytes: 0,
+            recovery: RecoveryReport::default(),
+            _lock: lock,
+        }
+    }
+
+    /// Creates a new, empty store in `cfg.dir` (the directory is created if
+    /// needed). Fails with [`FlatStateError::AlreadyExists`] if a store is
+    /// already there.
+    pub fn create(cfg: FlatStateConfig) -> Result<Self, FlatStateError> {
+        std::fs::create_dir_all(&cfg.dir)?;
+        if store_exists(&cfg.dir)? {
+            return Err(FlatStateError::AlreadyExists(cfg.dir));
+        }
+        let lock = lock_dir(&cfg.dir)?;
+        // Again under the lock: another instance may have created one meanwhile.
+        if store_exists(&cfg.dir)? {
+            return Err(FlatStateError::AlreadyExists(cfg.dir));
+        }
+        let journal = Journal::create(&cfg.dir)?;
+        if cfg.sync != SyncMode::Never {
+            journal.sync()?;
+            sync_dir(&cfg.dir)?;
+        }
+        Ok(Self::empty(cfg, journal, lock))
+    }
+
+    /// `true` when writes should be made durable with `fsync`.
+    pub(crate) fn durable(&self) -> bool {
+        self.cfg.sync != SyncMode::Never
+    }
+
+    // ---- versions -----------------------------------------------------------
+
+    pub(crate) fn latest(&self) -> Option<&Version> {
+        self.versions.back()
+    }
+
+    pub(crate) fn version(&self, seq: u32) -> Option<&Version> {
+        let i = self.versions.partition_point(|v| v.seq < seq);
+        self.versions.get(i).filter(|v| v.seq == seq)
+    }
+
+    pub(crate) fn current_root(&self) -> u32 {
+        self.latest().map_or(NIL, |v| v.root)
+    }
+
+    pub(crate) fn hash_of_root(&self, root: u32) -> Hash {
+        if root == NIL {
+            ZERO_HASH
+        } else {
+            self.arena.inner(root).hash()
+        }
+    }
+
+    /// State root of the latest committed ledger (all zero when empty).
+    pub fn root_hash(&self) -> Hash {
+        self.latest().map_or(ZERO_HASH, |v| v.root_hash)
+    }
+
+    /// Sequence of the latest committed ledger (`0` when the store is empty).
+    pub fn latest_seq(&self) -> u32 {
+        self.latest().map_or(0, |v| v.seq)
+    }
+
+    /// State root of retained ledger `seq`, or `None` if it is not retained.
+    pub fn root_at(&self, seq: u32) -> Option<Hash> {
+        self.version(seq).map(|v| v.root_hash)
+    }
+
+    /// `true` if ledger `seq` is inside the retention window.
+    pub fn is_retained(&self, seq: u32) -> bool {
+        self.version(seq).is_some()
+    }
+
+    /// Oldest and newest retained ledger sequences.
+    pub fn retained_range(&self) -> Option<(u32, u32)> {
+        Some((self.versions.front()?.seq, self.versions.back()?.seq))
+    }
+
+    /// Raw ledger header stored for retained ledger `seq`.
+    pub fn header_at(&self, seq: u32) -> Option<&[u8]> {
+        self.version(seq).map(|v| v.header.as_slice())
+    }
+
+    /// What the last [`FlatState::open`] had to do to bring the store back.
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        &self.recovery
+    }
+
+    /// Current append position of the object log as `(segment id, byte offset)`.
+    pub fn log_position(&self) -> (u32, u64) {
+        self.log.position()
+    }
+
+    // ---- reads --------------------------------------------------------------
+
+    fn get_in(&self, root: u32, key: &Key) -> Result<Option<Vec<u8>>, FlatStateError> {
+        let Some(leaf) = self.arena.find_leaf(root, key) else {
+            return Ok(None);
+        };
+        let rec = self.log.read(self.arena.leaf_loc(leaf))?;
+        if rec.key != *key {
+            return Ok(None);
+        }
+        if rec.is_tombstone() {
+            return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+        }
+        Ok(Some(rec.into_blob()))
+    }
+
+    /// Reads the object stored under `key` in the latest ledger.
+    ///
+    /// One tree walk in RAM, then one positioned read of the log.
+    pub fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, FlatStateError> {
+        self.get_in(self.current_root(), key)
+    }
+
+    /// Reads `key` as of retained ledger `seq`. Returns `Ok(None)` both when the
+    /// key is absent and when `seq` is not retained (see [`FlatState::is_retained`]).
+    pub fn get_at(&self, seq: u32, key: &Key) -> Result<Option<Vec<u8>>, FlatStateError> {
+        match self.version(seq) {
+            Some(v) => self.get_in(v.root, key),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn leaf_key(&self, leaf: u32) -> Result<Key, FlatStateError> {
+        Ok(self.log.read(self.arena.leaf_loc(leaf))?.key)
+    }
+
+    fn succ_in(
+        &self,
+        root: u32,
+        key: &Key,
+        limit: Option<&Key>,
+    ) -> Result<Option<Key>, FlatStateError> {
+        self.arena
+            .succ(root, key, limit, |leaf| self.leaf_key(leaf))
+    }
+
+    /// `ReadView::succ`: the smallest key strictly greater than `key` and, when
+    /// `limit` is given, strictly less than `limit`, in the latest ledger.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the object log cannot be read (leaf keys live on disk). Use
+    /// [`FlatState::try_succ`] to handle that as an error.
+    pub fn succ(&self, key: &Key, limit: Option<&Key>) -> Option<Key> {
+        self.try_succ(key, limit)
+            .expect("xrpl-flatstate: object log read failed during succ()")
+    }
+
+    /// Fallible form of [`FlatState::succ`].
+    pub fn try_succ(&self, key: &Key, limit: Option<&Key>) -> Result<Option<Key>, FlatStateError> {
+        self.succ_in(self.current_root(), key, limit)
+    }
+
+    /// [`FlatState::try_succ`] as of retained ledger `seq` (`Ok(None)` if not retained).
+    pub fn succ_at(
+        &self,
+        seq: u32,
+        key: &Key,
+        limit: Option<&Key>,
+    ) -> Result<Option<Key>, FlatStateError> {
+        match self.version(seq) {
+            Some(v) => self.succ_in(v.root, key, limit),
+            None => Ok(None),
+        }
+    }
+
+    fn leaf_wire(&self, leaf: u32) -> Result<Vec<u8>, FlatStateError> {
+        let rec = self.log.read(self.arena.leaf_loc(leaf))?;
+        let key = rec.key;
+        let mut out = rec.into_blob();
+        out.reserve_exact(33);
+        out.extend_from_slice(&key);
+        out.push(xrpl_shamap::WIRE_TYPE_ACCOUNT_STATE);
+        Ok(out)
+    }
+
+    /// Serves the tree node at `id` of retained ledger `seq` in `rippled` wire
+    /// format (what `TMLedgerData` carries in `TMLedgerNode.nodedata`): inner
+    /// nodes compressed or full, leaves as `blob || key || 0x01`.
+    ///
+    /// `Ok(None)` when the ledger is not retained, when `id` is malformed, or
+    /// when no node has exactly that id (same as `rippled`'s `getNodeFat`).
+    pub fn node_by_id(&self, seq: u32, id: &NodeId) -> Result<Option<Vec<u8>>, FlatStateError> {
+        let Some(v) = self.version(seq) else {
+            return Ok(None);
+        };
+        if !id.is_valid() {
+            return Ok(None);
+        }
+        match self.arena.node_at(v.root, usize::from(id.depth), &id.path) {
+            Slot::Empty => Ok(None),
+            Slot::Inner(n) => Ok(Some(self.arena.inner_wire(n))),
+            Slot::Leaf(l) => {
+                let wire = self.leaf_wire(l)?;
+                // The walk only checked `depth` nibbles; they are the leaf's own prefix.
+                debug_assert!({
+                    let key: Key = wire[wire.len() - 33..wire.len() - 1]
+                        .try_into()
+                        .expect("key");
+                    mask_key(usize::from(id.depth), &key) == id.path
+                });
+                Ok(Some(wire))
+            }
+        }
+    }
+
+    /// Serves a tree node by its hash, in the same wire format as
+    /// [`FlatState::node_by_id`]. Which nodes can be found depends on
+    /// [`HashIndexMode`]; unknown hashes return `Ok(None)`.
+    pub fn node_by_hash(&self, hash: &Hash) -> Result<Option<Vec<u8>>, FlatStateError> {
+        if self.cfg.hash_index == HashIndexMode::Off || *hash == ZERO_HASH {
+            return Ok(None);
+        }
+        match self.index.find(&self.arena, hash) {
+            None => Ok(None),
+            Some(Indexed::Inner(n)) => Ok(Some(self.arena.inner_wire(n))),
+            Some(Indexed::Leaf(l)) => Ok(Some(self.leaf_wire(l)?)),
+        }
+    }
+
+    // ---- stats / sync -------------------------------------------------------
+
+    /// Current size and memory figures.
+    pub fn stats(&self) -> FlatStats {
+        let lists: usize = self
+            .versions
+            .iter()
+            .map(|v| {
+                (v.garbage_inner.capacity()
+                    + v.garbage_leaf.capacity()
+                    + v.created_inner.capacity()
+                    + v.created_leaf.capacity())
+                    * 4
+                    + v.header.capacity()
+                    + std::mem::size_of::<Version>()
+            })
+            .sum();
+        FlatStats {
+            objects: self.latest().map_or(0, |v| v.objects),
+            inner_nodes: self.latest().map_or(0, |v| v.inner_nodes),
+            tree_ram_bytes: self.arena.capacity_bytes(),
+            index_ram_bytes: self.index.ram_bytes() + lists as u64,
+            disk_bytes: self.log.total_bytes() + self.journal.len + self.checkpoint_bytes,
+            live_bytes: self.log.live_bytes(),
+            retained_ledgers: self.versions.len() as u32,
+        }
+    }
+
+    /// Finer-grained counters than [`FlatState::stats`].
+    pub fn detail(&self) -> crate::FlatDetail {
+        crate::FlatDetail {
+            arena_leaf_entries: self.arena.leaves.live(),
+            arena_inner_nodes: self.arena.live_inner(),
+            hash_index_entries: self.index.len() as u64,
+            segments: self.log.iter().count() as u32,
+            log_bytes: self.log.total_bytes(),
+            tombstone_bytes: self.log.tomb_bytes(),
+            journal_bytes: self.journal.len,
+            checkpoint_bytes: self.checkpoint_bytes,
+            checkpoint_seq: self.checkpoint_seq,
+        }
+    }
+
+    /// Flushes everything written so far to stable storage (`fdatasync` on every
+    /// dirty segment, then on the journal).
+    pub fn sync(&self) -> Result<(), FlatStateError> {
+        self.log.sync_dirty()?;
+        self.journal.sync()?;
+        Ok(())
+    }
+
+    // ---- version bookkeeping ------------------------------------------------
+
+    /// Adds `bytes` of dead data to the segment holding `loc`.
+    fn account_dead(&mut self, loc: Loc) {
+        let size = match loc.len_hint() {
+            Some(n) => n,
+            None => self.log.read(loc).map(|r| r.padded_len()).unwrap_or(0),
+        };
+        if let Some(seg) = self.log.seg_mut(loc.seg()) {
+            seg.live_bytes = seg.live_bytes.saturating_sub(size as u64);
+        }
+    }
+
+    /// Makes `version` the latest one and expires versions beyond the retention window.
+    pub(crate) fn publish(
+        &mut self,
+        mut version: Version,
+        created_inner: Vec<u32>,
+        created_leaf: Vec<u32>,
+    ) {
+        match self.cfg.hash_index {
+            HashIndexMode::Off => {}
+            HashIndexMode::Recent => {
+                for &n in &created_inner {
+                    self.index.insert_inner(&self.arena, n);
+                }
+                for &l in &created_leaf {
+                    self.index.insert_leaf(&self.arena, l);
+                }
+                version.created_inner = created_inner;
+                version.created_leaf = created_leaf;
+            }
+            HashIndexMode::Full => {
+                for &n in &created_inner {
+                    self.index.insert_inner(&self.arena, n);
+                }
+                for &l in &created_leaf {
+                    self.index.insert_leaf(&self.arena, l);
+                }
+            }
+        }
+        self.versions.push_back(version);
+        while self.versions.len() > self.cfg.retention as usize {
+            self.drop_oldest();
+        }
+    }
+
+    /// Drops the oldest retained version and frees every node only it referenced.
+    pub(crate) fn drop_oldest(&mut self) {
+        let Some(old) = self.versions.pop_front() else {
+            return;
+        };
+        if self.cfg.hash_index == HashIndexMode::Recent {
+            let shared_root = match self.versions.front() {
+                Some(next) if next.root == old.root => old.root,
+                _ => NIL,
+            };
+            for &n in &old.created_inner {
+                if n == shared_root {
+                    // A ledger without state changes shares its root with the next
+                    // one: hand the index entry over instead of dropping it.
+                    self.versions
+                        .front_mut()
+                        .expect("next version")
+                        .created_inner
+                        .push(n);
+                    continue;
+                }
+                self.index.remove_inner(&self.arena, n);
+            }
+            for &l in &old.created_leaf {
+                self.index.remove_leaf(&self.arena, l);
+            }
+        }
+        let full = self.cfg.hash_index == HashIndexMode::Full;
+        let (garbage_inner, garbage_leaf) = match self.versions.front_mut() {
+            Some(next) => (
+                std::mem::take(&mut next.garbage_inner),
+                std::mem::take(&mut next.garbage_leaf),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        for n in garbage_inner {
+            if full {
+                self.index.remove_inner(&self.arena, n);
+            }
+            self.arena.free_inner(n);
+        }
+        for l in garbage_leaf {
+            let loc = self.arena.leaf_loc(l);
+            self.account_dead(loc);
+            if full {
+                self.index.remove_leaf(&self.arena, l);
+            }
+            self.arena.free_leaf(l);
+        }
+    }
+
+    /// Resolves, for each key, the leaf its walk ends on in the tree at `root`
+    /// together with that leaf's real key and location (one log read each).
+    pub(crate) fn resolve_hits(
+        &self,
+        root: u32,
+        keys: &[Key],
+    ) -> Result<Vec<Option<Hit>>, FlatStateError> {
+        let one = |key: &Key| -> Result<Option<Hit>, FlatStateError> {
+            match self.arena.find_leaf(root, key) {
+                None => Ok(None),
+                Some(l) => {
+                    let loc = self.arena.leaf_loc(l);
+                    Ok(Some((l, self.log.read(loc)?.key, loc)))
+                }
+            }
+        };
+        if keys.len() >= PAR_MIN_OPS {
+            keys.par_iter().with_min_len(16).map(one).collect()
+        } else {
+            keys.iter().map(one).collect()
+        }
+    }
+
+    // ---- apply_ledger -------------------------------------------------------
+
+    /// Commits validated ledger `seq`: `changes` holds every state object the
+    /// ledger created or modified (`Some(new blob)`) or deleted (`None`).
+    /// Returns the new state root.
+    ///
+    /// `seq` must be greater than the latest committed sequence. When
+    /// `header_raw` is a raw `rippled` ledger header (118 or 150 bytes) its
+    /// `account_hash` must equal the computed root, otherwise nothing is
+    /// committed and [`FlatStateError::RootMismatch`] is returned. Deleting a key
+    /// that does not exist is a no-op.
+    ///
+    /// Commit order: object records, journal entry, `fsync` (per
+    /// [`SyncMode`]), then the new root becomes visible.
+    pub fn apply_ledger(
+        &mut self,
+        seq: u32,
+        header_raw: &[u8],
+        changes: &[(Key, Option<Vec<u8>>)],
+    ) -> Result<Hash, FlatStateError> {
+        let prev_seq = self.latest_seq();
+        if seq == 0 || (!self.versions.is_empty() && seq <= prev_seq) {
+            return Err(FlatStateError::invalid(format!(
+                "ledger sequence {seq} is not above the latest committed sequence {prev_seq}"
+            )));
+        }
+        let expected_root = check_header(seq, header_raw)?;
+
+        // Sort by key; reject duplicates and unusable blobs.
+        let mut order: Vec<usize> = (0..changes.len()).collect();
+        order.sort_unstable_by(|a, b| changes[*a].0.cmp(&changes[*b].0));
+        for w in order.windows(2) {
+            if changes[w[0]].0 == changes[w[1]].0 {
+                return Err(FlatStateError::invalid("duplicate key in ledger changes"));
+            }
+        }
+        for (_, value) in changes {
+            if let Some(blob) = value {
+                if blob.is_empty() || blob.len() > MAX_BLOB_LEN {
+                    return Err(FlatStateError::invalid(format!(
+                        "object blob of {} bytes is not storable",
+                        blob.len()
+                    )));
+                }
+            }
+        }
+
+        // Locate what each key currently maps to and hash the new blobs.
+        let root = self.current_root();
+        let keys: Vec<Key> = order.iter().map(|&i| changes[i].0).collect();
+        let hits = self.resolve_hits(root, &keys)?;
+        let hash_one = |&i: &usize| -> Option<Hash> {
+            let (key, value) = &changes[i];
+            value
+                .as_ref()
+                .map(|blob| compute_leaf_hash(SHAMapKind::State, key, blob))
+        };
+        let hashes: Vec<Option<Hash>> = if order.len() >= PAR_MIN_OPS {
+            order.par_iter().with_min_len(16).map(hash_one).collect()
+        } else {
+            order.iter().map(hash_one).collect()
+        };
+
+        // Lay the records out as one contiguous batch.
+        let mut batch_len = 0u64;
+        for (&i, hit) in order.iter().zip(&hits) {
+            let (key, value) = &changes[i];
+            match value {
+                Some(blob) => batch_len += padded_len(blob.len()) as u64,
+                None if matches!(hit, Some((_, k, _)) if k == key) => {
+                    batch_len += padded_len(0) as u64
+                }
+                None => {}
+            }
+        }
+        let (seg, start) = self.log.reserve(batch_len, seq)?;
+        let mut buf: Vec<u8> = Vec::with_capacity(batch_len as usize);
+        let mut ops: Vec<LeafOp> = Vec::with_capacity(order.len());
+        let mut undo: Vec<(Key, Loc)> = Vec::with_capacity(order.len());
+        let mut live_added = 0u64;
+        let mut tomb_added = 0u64;
+        for ((&i, hit), hash) in order.iter().zip(&hits).zip(&hashes) {
+            let (key, value) = &changes[i];
+            let prev = match hit {
+                Some((_, k, loc)) if k == key => Some(*loc),
+                _ => None,
+            };
+            let op_hit = hit.map(|(l, k, _)| (l, k));
+            let off = start + buf.len() as u64;
+            match value {
+                Some(blob) => {
+                    let n = encode_record(&mut buf, 0, key, seq, blob);
+                    live_added += n as u64;
+                    ops.push(LeafOp {
+                        key: *key,
+                        new: Some((hash.expect("hash for put"), Loc::new(seg, off, n))),
+                        hit: op_hit,
+                    });
+                    undo.push((*key, prev.unwrap_or(Loc::NONE)));
+                }
+                None => {
+                    let Some(prev) = prev else { continue };
+                    tomb_added += encode_record(&mut buf, FLAG_TOMBSTONE, key, seq, &[]) as u64;
+                    ops.push(LeafOp {
+                        key: *key,
+                        new: None,
+                        hit: op_hit,
+                    });
+                    undo.push((*key, prev));
+                }
+            }
+        }
+        debug_assert_eq!(buf.len() as u64, batch_len);
+        let end = start + batch_len;
+
+        // New tree version in RAM (the previous one is untouched).
+        let out = self.arena.apply(root, &ops);
+        let root_hash = self.hash_of_root(out.root);
+        if let Some(expected) = expected_root {
+            if expected != root_hash {
+                self.arena.rollback(&out);
+                return Err(FlatStateError::RootMismatch {
+                    seq,
+                    expected,
+                    actual: root_hash,
+                });
+            }
+        }
+        let (prev_objects, prev_inner, prev_root_hash) =
+            self.latest().map_or((0, 0, ZERO_HASH), |v| {
+                (v.objects, v.inner_nodes, v.root_hash)
+            });
+        let objects = prev_objects + out.created_leaf.len() as u64 - out.garbage_leaf.len() as u64;
+        let inner_nodes =
+            prev_inner + out.created_inner.len() as u64 - out.garbage_inner.len() as u64;
+
+        // Records, then journal entry, then fsync.
+        let entry = Entry {
+            kind: KIND_LEDGER,
+            flags: 0,
+            seq,
+            prev_seq,
+            root: root_hash,
+            prev_root: prev_root_hash,
+            objects,
+            inner_nodes,
+            start: (seg, start),
+            end: (seg, end),
+            header: header_raw.to_vec(),
+            undo,
+        };
+        let journal_mark = self.journal.len;
+        let sync_now = match self.cfg.sync {
+            SyncMode::PerLedger => true,
+            SyncMode::EveryN(n) => self.since_sync + 1 >= n.max(1),
+            SyncMode::Never => false,
+        };
+        let written = (|| -> Result<(), FlatStateError> {
+            if !buf.is_empty() {
+                self.log.write_at(seg, start, &buf)?;
+            }
+            self.journal.append(&entry)?;
+            if sync_now {
+                self.log.sync_dirty()?;
+                self.journal.sync()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = written {
+            self.arena.rollback(&out);
+            // Cut the entry off again so a later restart cannot adopt a ledger
+            // whose commit was reported as failed.
+            self.journal.len = journal_mark;
+            let _ = self.journal.truncate_to_len();
+            return Err(e);
+        }
+        self.since_sync = if sync_now { 0 } else { self.since_sync + 1 };
+
+        // Publish.
+        if batch_len > 0 {
+            let s = self.log.seg_mut(seg).expect("reserved segment");
+            s.len = end;
+            s.live_bytes += live_added;
+            s.tomb_bytes += tomb_added;
+        }
+        let UpdateOut {
+            root: new_root,
+            created_inner,
+            created_leaf,
+            garbage_inner,
+            garbage_leaf,
+            ..
+        } = out;
+        self.publish(
+            Version {
+                seq,
+                root: new_root,
+                root_hash,
+                objects,
+                inner_nodes,
+                header: header_raw.to_vec(),
+                garbage_inner,
+                garbage_leaf,
+                created_inner: Vec::new(),
+                created_leaf: Vec::new(),
+            },
+            created_inner,
+            created_leaf,
+        );
+
+        self.since_checkpoint += 1;
+        if self.cfg.checkpoint_every > 0 && self.since_checkpoint >= self.cfg.checkpoint_every {
+            self.checkpoint()?;
+        }
+        Ok(root_hash)
+    }
+
+    // ---- bulk_load ----------------------------------------------------------
+
+    /// Loads a complete ledger state into an empty store. `sorted` must yield
+    /// `(key, blob)` strictly ascending by key. Streaming: memory use does not
+    /// depend on the number of objects beyond the tree itself. Returns the state
+    /// root, which is checked against `header_raw` the same way
+    /// [`FlatState::apply_ledger`] does. Ends with a checkpoint.
+    ///
+    /// On any error the store is reset to empty.
+    pub fn bulk_load<I: Iterator<Item = (Key, Vec<u8>)>>(
+        &mut self,
+        seq: u32,
+        header_raw: &[u8],
+        sorted: I,
+    ) -> Result<Hash, FlatStateError> {
+        if !self.versions.is_empty() {
+            return Err(FlatStateError::invalid("bulk_load requires an empty store"));
+        }
+        if seq == 0 {
+            return Err(FlatStateError::invalid("ledger sequence 0 is reserved"));
+        }
+        let expected_root = check_header(seq, header_raw)?;
+        let journal_mark = self.journal.len;
+        let result = self.bulk_load_inner(seq, header_raw, expected_root, sorted);
+        if result.is_err() {
+            // Best effort: leave an empty, usable store behind.
+            let _ = self.reset_empty(journal_mark);
+        }
+        result
+    }
+
+    fn bulk_load_inner<I: Iterator<Item = (Key, Vec<u8>)>>(
+        &mut self,
+        seq: u32,
+        header_raw: &[u8],
+        expected_root: Option<Hash>,
+        mut sorted: I,
+    ) -> Result<Hash, FlatStateError> {
+        let durable = self.durable();
+        self.journal.append(&Entry {
+            kind: KIND_BULK_START,
+            flags: 0,
+            seq,
+            prev_seq: 0,
+            root: ZERO_HASH,
+            prev_root: ZERO_HASH,
+            objects: 0,
+            inner_nodes: 0,
+            start: (0, 0),
+            end: (0, 0),
+            header: Vec::new(),
+            undo: Vec::new(),
+        })?;
+        if durable {
+            self.journal.sync()?;
+        }
+
+        let mut seg = self.log.create_segment(seq)?;
+        self.log.active = seg;
+        let start = (seg, SEG_HEADER_LEN);
+        let mut off = SEG_HEADER_LEN; // next record offset in `seg`
+        let mut flushed = SEG_HEADER_LEN; // file offset of buf[0]
+        let mut seg_live = 0u64;
+        let mut buf: Vec<u8> = Vec::with_capacity(BULK_WRITE_BUF + (1 << 16));
+        let mut builder = BulkBuilder::new();
+        let mut batch: Vec<(Key, Vec<u8>)> = Vec::with_capacity(BULK_BATCH);
+        let segment_bytes = self.log.segment_bytes;
+
+        loop {
+            batch.clear();
+            let mut bytes = 0usize;
+            while batch.len() < BULK_BATCH && bytes < BULK_BATCH_BYTES {
+                match sorted.next() {
+                    Some(item) => {
+                        bytes += item.1.len();
+                        batch.push(item);
+                    }
+                    None => break,
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let mut prev = builder.last_key().copied();
+            for (key, blob) in &batch {
+                if prev.is_some_and(|p| *key <= p) {
+                    return Err(FlatStateError::invalid(
+                        "bulk_load input is not strictly ascending by key",
+                    ));
+                }
+                if blob.is_empty() || blob.len() > MAX_BLOB_LEN {
+                    return Err(FlatStateError::invalid(format!(
+                        "object blob of {} bytes is not storable",
+                        blob.len()
+                    )));
+                }
+                prev = Some(*key);
+            }
+            let hashes: Vec<Hash> = batch
+                .par_iter()
+                .with_min_len(64)
+                .map(|(key, blob)| compute_leaf_hash(SHAMapKind::State, key, blob))
+                .collect();
+            for ((key, blob), hash) in batch.iter().zip(&hashes) {
+                let n = padded_len(blob.len());
+                if off + n as u64 > segment_bytes && off > SEG_HEADER_LEN {
+                    // Seal this segment and continue in a fresh one.
+                    self.log.write_at(seg, flushed, &buf)?;
+                    buf.clear();
+                    let s = self.log.seg_mut(seg).expect("bulk segment");
+                    s.len = off;
+                    s.live_bytes = seg_live;
+                    seg = self.log.create_segment(seq)?;
+                    self.log.active = seg;
+                    off = SEG_HEADER_LEN;
+                    flushed = SEG_HEADER_LEN;
+                    seg_live = 0;
+                }
+                if off + n as u64 >= MAX_SEGMENT_BYTES {
+                    return Err(FlatStateError::Limit(format!(
+                        "record of {n} bytes does not fit a segment"
+                    )));
+                }
+                encode_record(&mut buf, 0, key, seq, blob);
+                let leaf = self.arena.alloc_leaf(hash, Loc::new(seg, off, n));
+                builder.push(&mut self.arena, *key, leaf);
+                off += n as u64;
+                seg_live += n as u64;
+                if buf.len() >= BULK_WRITE_BUF {
+                    self.log.write_at(seg, flushed, &buf)?;
+                    flushed += buf.len() as u64;
+                    buf.clear();
+                }
+            }
+        }
+        self.log.write_at(seg, flushed, &buf)?;
+        drop(buf);
+        let s = self.log.seg_mut(seg).expect("bulk segment");
+        s.len = off;
+        s.live_bytes = seg_live;
+
+        let built = builder.finish(&mut self.arena);
+        let root_hash = self.hash_of_root(built.root);
+        if let Some(expected) = expected_root {
+            if expected != root_hash {
+                return Err(FlatStateError::RootMismatch {
+                    seq,
+                    expected,
+                    actual: root_hash,
+                });
+            }
+        }
+
+        if durable {
+            self.log.sync_dirty()?;
+        }
+        self.journal.append(&Entry {
+            kind: KIND_BASE,
+            flags: 0,
+            seq,
+            prev_seq: 0,
+            root: root_hash,
+            prev_root: ZERO_HASH,
+            objects: built.leaves,
+            inner_nodes: built.inner,
+            start,
+            end: (seg, off),
+            header: header_raw.to_vec(),
+            undo: Vec::new(),
+        })?;
+        if durable {
+            self.journal.sync()?;
+            sync_dir(&self.cfg.dir)?;
+        }
+
+        let version = Version {
+            seq,
+            root: built.root,
+            root_hash,
+            objects: built.leaves,
+            inner_nodes: built.inner,
+            header: header_raw.to_vec(),
+            garbage_inner: Vec::new(),
+            garbage_leaf: Vec::new(),
+            created_inner: Vec::new(),
+            created_leaf: Vec::new(),
+        };
+        match self.cfg.hash_index {
+            HashIndexMode::Full => {
+                self.index_everything();
+                self.publish(version, Vec::new(), Vec::new());
+            }
+            // The base ledger's nodes are not "recent"; only its root is reachable by hash.
+            HashIndexMode::Recent if built.root != NIL => {
+                self.publish(version, vec![built.root], Vec::new());
+            }
+            _ => self.publish(version, Vec::new(), Vec::new()),
+        }
+        self.checkpoint()?;
+        Ok(root_hash)
+    }
+
+    /// Puts every allocated node into the by-hash index ([`HashIndexMode::Full`]).
+    pub(crate) fn index_everything(&mut self) {
+        let Self { arena, index, .. } = self;
+        let arena: &Arena = arena;
+        index.clear();
+        index.reserve(
+            arena,
+            arena.live_inner() as usize,
+            arena.leaves.live() as usize,
+        );
+        arena.for_each_inner(|n| index.insert_inner(arena, n));
+        arena.for_each_leaf(|l| index.insert_leaf(arena, l));
+    }
+
+    /// Throws away all state and log segments, cutting the journal back to `journal_len`.
+    pub(crate) fn reset_empty(&mut self, journal_len: u64) -> Result<(), FlatStateError> {
+        self.arena.clear();
+        self.versions.clear();
+        self.index.clear();
+        for id in self.log.ids() {
+            self.log.remove_segment(id)?;
+        }
+        self.log.forget_all();
+        match std::fs::remove_file(self.cfg.dir.join(CHECKPOINT_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        self.checkpoint_seq = None;
+        self.checkpoint_bytes = 0;
+        self.journal.len = journal_len;
+        self.journal.truncate_to_len()?;
+        self.since_checkpoint = 0;
+        self.since_sync = 0;
+        Ok(())
+    }
+}
+
+impl NodeId {
+    /// The root position.
+    #[must_use]
+    pub const fn root() -> Self {
+        Self {
+            depth: 0,
+            path: [0u8; 32],
+        }
+    }
+
+    /// The position at `depth` (`0..=64`) on the way to `key` (nibbles past
+    /// `depth` are cleared, as `rippled`'s `SHAMapNodeID::createID` does).
+    #[must_use]
+    pub fn new(depth: u8, key: &Key) -> Self {
+        let depth = depth.min(64);
+        Self {
+            depth,
+            path: mask_key(usize::from(depth), key),
+        }
+    }
+
+    /// The child position on `branch` (`0..16`), or `None` at depth 64 or for a
+    /// branch out of range.
+    #[must_use]
+    pub fn child(&self, branch: u8) -> Option<Self> {
+        if self.depth >= 64 || branch >= 16 {
+            return None;
+        }
+        let mut path = self.path;
+        crate::util::set_nibble(&mut path, usize::from(self.depth), usize::from(branch));
+        Some(Self {
+            depth: self.depth + 1,
+            path,
+        })
+    }
+
+    /// `true` if `depth <= 64` and no bits are set below `depth`
+    /// (`rippled`'s `deserializeSHAMapNodeID` acceptance rule).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.depth <= 64 && mask_key(usize::from(self.depth), &self.path) == self.path
+    }
+
+    /// The 33-byte wire form: `path || depth`.
+    #[must_use]
+    pub fn to_wire(&self) -> [u8; 33] {
+        let mut out = [0u8; 33];
+        out[..32].copy_from_slice(&self.path);
+        out[32] = self.depth;
+        out
+    }
+
+    /// Parses the 33-byte wire form; `None` if malformed.
+    #[must_use]
+    pub fn from_wire(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 33 {
+            return None;
+        }
+        let id = Self {
+            depth: bytes[32],
+            path: bytes[..32].try_into().ok()?,
+        };
+        id.is_valid().then_some(id)
+    }
+}
+
+// `FlatState` must be shareable across threads for concurrent reads.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<FlatState>();
+};

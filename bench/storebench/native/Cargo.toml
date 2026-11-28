@@ -1,0 +1,16 @@
+[package]
+name = "storebench-native"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "C++ shims for storebench: real NuDB 2.0.9 with rippled's nodeobject codec, and RocksDB 10.5.1 with rippled's backend options."
+links = "storebench_native"
+build = "build.rs"
+
+[features]
+default = ["nudb", "rocksdb"]
+nudb = []
+rocksdb = []
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
