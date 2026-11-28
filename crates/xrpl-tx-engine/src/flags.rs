@@ -283,6 +283,16 @@ pub const TF_MPT_UNAUTHORIZE: u32 = 0x0000_0001;
 /// Disallowed-bit mask for `MPTokenAuthorize` (`tfMPTokenAuthorizeMask`).
 pub const TF_MPTOKEN_AUTHORIZE_MASK: u32 = !(TF_UNIVERSAL | TF_MPT_UNAUTHORIZE);
 
+/// Rotate the holder's ElGamal key (`tfHolderKeyRotation`, `ConfidentialMPTHolderKeyUpdate`).
+pub const TF_HOLDER_KEY_ROTATION: u32 = 0x0001_0000;
+/// Record a pending recovery key (`tfHolderKeyRecovery`, `ConfidentialMPTHolderKeyUpdate`).
+pub const TF_HOLDER_KEY_RECOVERY: u32 = 0x0002_0000;
+/// Cancel a pending recovery (`tfCancelRecovery`, `ConfidentialMPTHolderKeyUpdate`).
+pub const TF_CANCEL_RECOVERY: u32 = 0x0004_0000;
+/// Disallowed-bit mask for `ConfidentialMPTHolderKeyUpdate` (`tfConfidentialMPTHolderKeyUpdateMask`).
+pub const TF_CONFIDENTIAL_MPT_HOLDER_KEY_UPDATE_MASK: u32 =
+    !(TF_UNIVERSAL | TF_HOLDER_KEY_ROTATION | TF_HOLDER_KEY_RECOVERY | TF_CANCEL_RECOVERY);
+
 // ---- AMM tx flags ----
 
 /// Deposit/withdraw exact `LPToken` amount (`tfLPToken`).

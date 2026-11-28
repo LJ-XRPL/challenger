@@ -499,7 +499,9 @@ impl InvariantCheck for AccountRootsNotDeleted {
         let tt = tx_type(tx);
         let must_delete = matches!(
             tt,
-            Some(TransactionType::AccountDelete) | Some(TransactionType::AMMDelete)
+            Some(TransactionType::AccountDelete)
+                | Some(TransactionType::AMMDelete)
+                | Some(TransactionType::VaultDelete)
         );
         let may_delete = matches!(
             tt,
@@ -1203,6 +1205,23 @@ impl InvariantCheck for ValidMPTIssuance {
                 Some(TransactionType::MPTokenIssuanceDestroy) | Some(TransactionType::VaultDelete)
             ) {
                 return self.issuances_created == 0 && self.issuances_deleted == 1;
+            }
+            if tt == Some(TransactionType::LoanBrokerSet) {
+                // `Privilege::MayAuthorizeMpt` (MPTInvariant.cpp:297-385), non-AMM branch.
+                if self.issuances_created > 0 || self.issuances_deleted > 0 {
+                    return false;
+                }
+                if rules.enabled(&feature_ids::LENDING_PROTOCOL)
+                    && self.mptokens_created + self.mptokens_deleted > 1
+                {
+                    return false;
+                }
+                if tx.contains(&sf::HOLDER)
+                    && (self.mptokens_created > 0 || self.mptokens_deleted > 0)
+                {
+                    return false;
+                }
+                return true;
             }
             if matches!(
                 tt,

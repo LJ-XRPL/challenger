@@ -1120,6 +1120,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "xrpl-bonneville",
  "xrpl-codec",
  "xrpl-consensus",
  "xrpl-crypto",

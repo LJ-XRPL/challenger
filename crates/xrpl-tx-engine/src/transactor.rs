@@ -227,6 +227,13 @@ pub fn is_delegable_tx(permission_value: u32, rules: &Rules) -> bool {
                 | TransactionType::PermissionedDomainDelete => {
                     rules.enabled(&feature_ids::PERMISSIONED_DOMAINS)
                 }
+                TransactionType::SponsorshipSet => rules.enabled(&feature_ids::SPONSOR),
+                TransactionType::ConfidentialMPTMergeInbox => {
+                    rules.enabled(&feature_ids::CONFIDENTIAL_TRANSFER)
+                }
+                TransactionType::ConfidentialMPTMirrorUpdate => {
+                    rules.enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
+                }
                 _ => false,
             }
         }

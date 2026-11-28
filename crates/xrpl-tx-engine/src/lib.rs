@@ -73,7 +73,9 @@ pub use tx::{
     NFTokenAcceptOffer, NFTokenBurn, NFTokenCancelOffer, NFTokenCreateOffer, NFTokenMint,
     NFTokenModify, OfferCancel, OfferCreate, OracleDelete, OracleSet, Payment, PaymentChannelClaim,
     PaymentChannelCreate, PaymentChannelFund, PermissionedDomainDelete, PermissionedDomainSet,
-    SetFee, SetRegularKey, SignerListSet, TicketCreate, TransactionEngine, TrustSet, UNLModify,
+    SetFee, SetRegularKey, SignerListSet, SponsorshipSet, TicketCreate, TransactionEngine,
+    TrustSet, UNLModify, VaultCreate, VaultDelete, VaultSet, LoanBrokerSet,
+    ConfidentialMPTHolderKeyUpdate, ConfidentialMPTMergeInbox, ConfidentialMPTMirrorUpdate,
 };
 pub use view::{
     ApplyResult, ApplyView, DeferredCredits, IouAdjustment, IouCreditEntry, OpenView,

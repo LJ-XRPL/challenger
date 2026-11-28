@@ -4,6 +4,7 @@
 
 pub mod account;
 pub mod base58;
+pub mod elgamal;
 pub mod error;
 pub mod hash;
 pub mod keys;

@@ -1,6 +1,6 @@
 //! XRPL transaction transactors and unified dispatch engine.
 //!
-//! Declares all 51 wired XRPL transaction modules and exposes [`TransactionEngine`],
+//! Declares 59 wired XRPL transaction types and exposes [`TransactionEngine`],
 //! [`apply_transaction`], and batch/delegation dispatch helpers.
 
 pub mod account_delete;
@@ -11,12 +11,14 @@ pub mod batch;
 pub mod change;
 pub mod check;
 pub mod clawback;
+pub mod confidential;
 pub mod credential;
 pub mod delegate;
 pub mod deposit_preauth;
 pub mod did;
 pub mod escrow;
 pub mod flow;
+pub mod lending;
 pub mod mptoken;
 pub mod nftoken;
 pub mod offer;
@@ -27,8 +29,10 @@ pub mod permissioned_domain;
 pub mod pseudo;
 pub mod set_regular_key;
 pub mod signer_list_set;
+pub mod sponsor;
 pub mod ticket_create;
 pub mod trust_set;
+pub mod vault;
 
 pub use account_delete::AccountDelete;
 pub use account_set::AccountSet;
@@ -37,11 +41,15 @@ pub use batch::Batch;
 pub use change::{build_enable_amendment_pseudo_tx, is_pseudo_tx, Change};
 pub use check::{CheckCancel, CheckCash, CheckCreate};
 pub use clawback::Clawback;
+pub use confidential::{
+    ConfidentialMPTHolderKeyUpdate, ConfidentialMPTMergeInbox, ConfidentialMPTMirrorUpdate,
+};
 pub use credential::{CredentialAccept, CredentialCreate, CredentialDelete};
 pub use delegate::DelegateSet;
 pub use deposit_preauth::DepositPreauth;
 pub use did::{DIDDelete, DIDSet};
 pub use escrow::{EscrowCancel, EscrowCreate, EscrowFinish};
+pub use lending::LoanBrokerSet;
 pub use mptoken::{
     MPTokenAuthorize, MPTokenIssuanceCreate, MPTokenIssuanceDestroy, MPTokenIssuanceSet,
 };
@@ -57,8 +65,10 @@ pub use permissioned_domain::{PermissionedDomainDelete, PermissionedDomainSet};
 pub use pseudo::{is_flag_ledger, update_negative_unl, SetFee, UNLModify};
 pub use set_regular_key::SetRegularKey;
 pub use signer_list_set::SignerListSet;
+pub use sponsor::SponsorshipSet;
 pub use ticket_create::TicketCreate;
 pub use trust_set::TrustSet;
+pub use vault::{VaultCreate, VaultDelete, VaultSet};
 
 use xrpl_codec::{sf, transaction_id, CodecError, STObject, TransactionType};
 use xrpl_crypto::Hash256;
@@ -126,10 +136,18 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
         TransactionType::PermissionedDomainSet => Some(&PermissionedDomainSet),
         TransactionType::PermissionedDomainDelete => Some(&PermissionedDomainDelete),
         TransactionType::DelegateSet => Some(&DelegateSet),
+        TransactionType::VaultCreate => Some(&VaultCreate),
+        TransactionType::VaultSet => Some(&VaultSet),
+        TransactionType::VaultDelete => Some(&VaultDelete),
+        TransactionType::LoanBrokerSet => Some(&LoanBrokerSet),
+        TransactionType::SponsorshipSet => Some(&SponsorshipSet),
         TransactionType::Batch => Some(&Batch),
         TransactionType::EnableAmendment => Some(&Change),
         TransactionType::SetFee => Some(&SetFee),
         TransactionType::UNLModify => Some(&UNLModify),
+        TransactionType::ConfidentialMPTMergeInbox => Some(&ConfidentialMPTMergeInbox),
+        TransactionType::ConfidentialMPTMirrorUpdate => Some(&ConfidentialMPTMirrorUpdate),
+        TransactionType::ConfidentialMPTHolderKeyUpdate => Some(&ConfidentialMPTHolderKeyUpdate),
         _ => None,
     }
 }
