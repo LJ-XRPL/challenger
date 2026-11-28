@@ -9,7 +9,7 @@ members = [
     "crates/xrpl-consensus",
     "crates/xrpl-tx-engine",
     "crates/xrpl-validator",
-    "crates/xrpl-flatstate",
+    "crates/xrpl-bonneville",
 ]
 exclude = ["bench"]
 
@@ -50,4 +50,4 @@ xrpl-nodestore = { path = "crates/xrpl-nodestore" }
 xrpl-overlay = { path = "crates/xrpl-overlay" }
 xrpl-consensus = { path = "crates/xrpl-consensus" }
 xrpl-tx-engine = { path = "crates/xrpl-tx-engine" }
-xrpl-flatstate = { path = "crates/xrpl-flatstate" }
+xrpl-bonneville = { path = "crates/xrpl-bonneville" }

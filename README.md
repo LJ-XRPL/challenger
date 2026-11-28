@@ -37,6 +37,7 @@ The HTTP port has no authentication and generated configs bind it to all interfa
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
 | [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 51 transaction types, invariant checks, the amendment table |
 | [`xrpl-validator`](crates/xrpl-validator) | The node: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
+| [`xrpl-bonneville`](crates/xrpl-bonneville) | State store: each object written once, SHAMap kept in RAM. Not yet what the validator opens |
 
 ```text
                     xrpl-validator
@@ -53,10 +54,10 @@ The four middle crates do not depend on each other. In particular consensus know
 
 The short version of [docs/STATUS.md](docs/STATUS.md):
 
-- **It cannot join a public network.** An outbound TLS handshake with `rippled` on testnet and devnet has been verified; a `rippled` node dialing this one has not. There is no validator-list fetch, no peer discovery, and no way to start from a network's ledger instead of local genesis.
+- **It cannot join a public network.** An outbound TLS handshake with `rippled` on testnet and devnet has been verified. A `rippled` node has not dialed this one. There is no validator-list fetch, no peer discovery, and no way to start from a network ledger instead of local genesis.
 - **Six JSON-RPC methods**, no WebSocket server, no path-finding or history queries.
 - **No transaction queue** or fee escalation.
-- **Its own storage format**, not NuDB or RocksDB.
+- **The validator opens its own log**, not NuDB, not RocksDB, and not `xrpl-bonneville`. The Bonneville crate is in this branch. The node does not open it.
 - **No authentication** on the HTTP port.
 
 ## Verify it yourself

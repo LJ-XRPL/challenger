@@ -1,6 +1,27 @@
-# Flat state store (`xrpl-flatstate`): design
+# Bonneville (`xrpl-bonneville`): design
 
-Status: proposal. Being built on branch `flat-state` and benchmarked against `rippled`'s NuDB and RocksDB node-store layouts on real mainnet data (`bench/storebench`). Nothing here is measured yet; every number below marked "estimate" must be replaced by a measured value before it is quoted.
+Status: the crate is `xrpl-bonneville`. A local benchmark against NuDB and RocksDB has been run on one machine; it is not a proof about mainnet operation. Numbers in this note that are still marked "estimate" are not measurements.
+
+Diagram: [xrpl-bonneville-architecture.html](xrpl-bonneville-architecture.html).
+
+```mermaid
+flowchart TB
+  close[Validated ledger close]
+  tree[RAM SHAMap index]
+  log[Object log]
+  journal[Ledger journal]
+  ckpt[Tree checkpoint]
+  peer[Peer request by node id or hash]
+
+  close -->|changed objects, once| log
+  close -->|undo pointers| journal
+  close -->|rehash path| tree
+  tree -->|every 1000 ledgers| ckpt
+  peer -->|walk| tree
+  tree -->|one read of the leaf| log
+  ckpt -->|restart| tree
+  journal -->|replay after checkpoint| tree
+```
 
 ## Problem
 

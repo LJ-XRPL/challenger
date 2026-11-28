@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore};
-use xrpl_flatstate::{FlatState, FlatStateConfig, Hash, HashIndexMode, Key, NodeId, SyncMode};
+use xrpl_bonneville::{FlatState, FlatStateConfig, Hash, HashIndexMode, Key, NodeId, SyncMode};
 use xrpl_shamap::{DecodedNode, LedgerHeader, SHAMap, SHAMapKind};
 
 /// The reference model of a ledger state.
@@ -22,7 +22,7 @@ impl TempDir {
     pub fn new(tag: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "xrpl-flatstate-test-{tag}-{}-{n}",
+            "xrpl-bonneville-test-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

@@ -7,19 +7,19 @@ name = "storebench"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Storage benchmark: xrpl-flatstate vs rippled's SHAMap node-store layout on real NuDB and RocksDB."
+description = "Storage benchmark: xrpl-bonneville vs rippled's SHAMap node-store layout on real NuDB and RocksDB."
 publish = false
 
 [features]
 default = ["nudb", "rocksdb", "flat"]
 nudb = ["storebench-native/nudb"]
 rocksdb = ["storebench-native/rocksdb"]
-flat = ["dep:xrpl-flatstate"]
+flat = ["dep:xrpl-bonneville"]
 
 [dependencies]
 xrpl-shamap = { path = "../../crates/xrpl-shamap" }
 xrpl-crypto = { path = "../../crates/xrpl-crypto" }
-xrpl-flatstate = { path = "../../crates/xrpl-flatstate", optional = true }
+xrpl-bonneville = { path = "../../crates/xrpl-bonneville", optional = true }
 storebench-native = { path = "native", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

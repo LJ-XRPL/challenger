@@ -15,7 +15,7 @@
 //! root against that ledger's `account_hash`.
 //!
 //! ```text
-//! XRPL_BENCH_DATA=/path/to/dataset cargo test -p xrpl-flatstate --release \
+//! XRPL_BENCH_DATA=/path/to/dataset cargo test -p xrpl-bonneville --release \
 //!     --test mainnet_replay -- --nocapture
 //! ```
 //!
@@ -35,7 +35,7 @@ use std::time::Instant;
 use common::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use xrpl_flatstate::{FlatState, FlatStateConfig, FlatStateError, Hash, Key, NodeId, SyncMode};
+use xrpl_bonneville::{FlatState, FlatStateConfig, FlatStateError, Hash, Key, NodeId, SyncMode};
 use xrpl_shamap::{DecodedNode, LedgerHeader, SHAMap, SHAMapKind};
 
 /// Streaming reader of `[key 32][len u32 LE][blob]` records.

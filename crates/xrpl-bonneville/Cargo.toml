@@ -1,12 +1,12 @@
 [package]
-name = "xrpl-flatstate"
+name = "xrpl-bonneville"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Flat XRP Ledger state store: append-only object log, in-RAM SHAMap hash tree as index, per-ledger journal."
+description = "Bonneville, the XRP Ledger state store: append-only object log, in-RAM SHAMap hash tree as index, per-ledger journal."
 
 [dependencies]
 xrpl-shamap.workspace = true

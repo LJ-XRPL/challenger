@@ -5,7 +5,7 @@
 //! `SOAK_ROUNDS` (default 120) and `SOAK_SEED` (default 1) control the run:
 //!
 //! ```text
-//! SOAK_ROUNDS=5000 SOAK_SEED=42 cargo test -p xrpl-flatstate --release --test soak -- --nocapture
+//! SOAK_ROUNDS=5000 SOAK_SEED=42 cargo test -p xrpl-bonneville --release --test soak -- --nocapture
 //! ```
 
 mod common;
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use common::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use xrpl_flatstate::{CompactOptions, FlatState, FlatStateConfig, Hash, HashIndexMode, SyncMode};
+use xrpl_bonneville::{CompactOptions, FlatState, FlatStateConfig, Hash, HashIndexMode, SyncMode};
 
 struct Snap {
     root: Hash,

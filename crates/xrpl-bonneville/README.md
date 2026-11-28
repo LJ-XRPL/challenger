@@ -1,8 +1,9 @@
-# xrpl-flatstate
+# xrpl-bonneville
 
 Flat state store for the XRP Ledger: state objects are stored once, in an
 append-only log, and the SHAMap lives in RAM as a compact hash tree that doubles
 as the index. Design: [`docs/design/FLAT_STATE.md`](../../docs/design/FLAT_STATE.md).
+Diagram: [`docs/design/xrpl-bonneville-architecture.html`](../../docs/design/xrpl-bonneville-architecture.html).
 
 **Status: locally verified, not production software.** Roots are checked
 against `xrpl-shamap` (which mirrors `rippled`'s `SHAMap`) by property tests,
@@ -53,7 +54,7 @@ an existing one).
 ## API sketch
 
 ```rust,ignore
-use xrpl_flatstate::{FlatState, FlatStateConfig, HashIndexMode, NodeId, SyncMode};
+use xrpl_bonneville::{FlatState, FlatStateConfig, HashIndexMode, NodeId, SyncMode};
 
 let mut cfg = FlatStateConfig::new("/var/lib/xrpl/flat");   // retention 256, fsync per ledger,
 cfg.hash_index = HashIndexMode::Recent;                      // 256 MiB segments, checkpoint every 1000
@@ -180,7 +181,7 @@ hashes stay in the tree).
 ## Tests
 
 ```text
-CARGO_BUILD_JOBS=4 cargo test -p xrpl-flatstate --release
+CARGO_BUILD_JOBS=4 cargo test -p xrpl-bonneville --release
 ```
 
 - `tests/props.rs`: random inserts, updates and deletes (thousands of keys,
@@ -220,7 +221,7 @@ restarts the store.
 
 ```text
 XRPL_BENCH_DATA=/path/to/dataset CARGO_BUILD_JOBS=4 \
-  cargo test -p xrpl-flatstate --release --test mainnet_replay -- --nocapture
+  cargo test -p xrpl-bonneville --release --test mainnet_replay -- --nocapture
 ```
 
 Optional environment: `XRPL_BENCH_STORE` (store directory, default: a temp
@@ -235,7 +236,7 @@ and compares the roots after the load and after every diff. A partial state
 cannot reproduce an `account_hash`, so this compares two implementations on
 real data; it checks nothing against mainnet.
 
-`examples/flatstate_probe.rs` bulk-loads sorted record files and times the
+`examples/bonneville_probe.rs` bulk-loads sorted record files and times the
 main operations; it is a development probe, not a benchmark.
 
 ## Measured so far
@@ -253,7 +254,7 @@ final 4,005,060 objects passed. A prefix of the state cannot reproduce an
 `account_hash`, so this says the two implementations agree on real data, not
 that either matches mainnet.
 
-**Probe on a larger prefix** (`examples/flatstate_probe.rs`, 9,993,851 real
+**Probe on a larger prefix** (`examples/bonneville_probe.rs`, 9,993,851 real
 objects, 2.0 GB of blobs, `SyncMode::Never`, one run, roots not compared with
 anything; an earlier run on a busier machine took 15.1 s for the load):
 

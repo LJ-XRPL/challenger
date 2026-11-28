@@ -1,4 +1,4 @@
-//! Adapter for the flat state engine (`crates/xrpl-flatstate`).
+//! Adapter for the flat state engine (`crates/xrpl-bonneville`).
 //!
 //! Integration notes (from the engine's A-READY hand-off):
 //! * a 118-byte header makes the engine itself check the computed root against
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use xrpl_flatstate::{FlatState, FlatStateConfig, FlatStateError, HashIndexMode, NodeId, SyncMode};
+use xrpl_bonneville::{FlatState, FlatStateConfig, FlatStateError, HashIndexMode, NodeId, SyncMode};
 
 use crate::data::Change;
 use crate::engine::{Engine, EngineKind, EngineOpts, NodeFormat};
