@@ -306,7 +306,7 @@ impl FlatState {
     /// [`FlatState::try_succ`] to handle that as an error.
     pub fn succ(&self, key: &Key, limit: Option<&Key>) -> Option<Key> {
         self.try_succ(key, limit)
-            .expect("xrpl-flatstate: object log read failed during succ()")
+            .expect("xrpl-bonneville: object log read failed during succ()")
     }
 
     /// Fallible form of [`FlatState::succ`].

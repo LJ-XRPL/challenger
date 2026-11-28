@@ -1316,6 +1316,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrpl-bonneville"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "hashbrown",
+ "hex",
+ "rand",
+ "rayon",
+ "thiserror 1.0.69",
+ "xrpl-shamap",
+]
+
+[[package]]
 name = "xrpl-codec"
 version = "0.1.0"
 dependencies = [
@@ -1352,19 +1365,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "xrpl-flatstate"
-version = "0.1.0"
-dependencies = [
- "crc32c",
- "hashbrown",
- "hex",
- "rand",
- "rayon",
- "thiserror 1.0.69",
- "xrpl-shamap",
 ]
 
 [[package]]

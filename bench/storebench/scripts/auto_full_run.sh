@@ -39,8 +39,8 @@ else
   say "rebuild FAILED; using the existing binary (see $LOG)"
 fi
 mkdir -p "$RUN"
-( cd "$HERE/../.." && sha256sum crates/xrpl-flatstate/Cargo.toml crates/xrpl-flatstate/src/*.rs ) > "$RUN/flatstate.sha256" 2>/dev/null
-sha256sum "$HERE/target/release/storebench" >> "$RUN/flatstate.sha256"
+( cd "$HERE/../.." && sha256sum crates/xrpl-bonneville/Cargo.toml crates/xrpl-bonneville/src/*.rs ) > "$RUN/xrpl-bonneville.sha256" 2>/dev/null
+sha256sum "$HERE/target/release/storebench" >> "$RUN/xrpl-bonneville.sha256"
 
 # Keep the report current while the run is in progress.
 ( while [ ! -e "$RUN/DONE" ]; do

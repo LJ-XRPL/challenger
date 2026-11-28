@@ -1,8 +1,8 @@
-//! Scale probe for `xrpl-flatstate`: bulk-loads sorted record files and times
+//! Scale probe for `xrpl-bonneville`: bulk-loads sorted record files and times
 //! the main operations. A development tool, not a benchmark harness.
 //!
 //! ```text
-//! cargo run -p xrpl-flatstate --release --example flatstate_probe -- <store_dir> <records.bin>...
+//! cargo run -p xrpl-bonneville --release --example bonneville_probe -- <store_dir> <records.bin>...
 //! ```
 //!
 //! Each input file holds `[key 32][len u32 LE][blob]` records; the files, taken
@@ -18,7 +18,7 @@ use std::io::{BufReader, Read};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use xrpl_flatstate::{FlatState, FlatStateConfig, HashIndexMode, Key, NodeId, SyncMode};
+use xrpl_bonneville::{FlatState, FlatStateConfig, HashIndexMode, Key, NodeId, SyncMode};
 
 /// Minimal xorshift generator so the probe needs no extra dependencies.
 struct Rng(u64);
@@ -124,12 +124,12 @@ fn report(what: &str, fs: &FlatState) {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let Some(store_dir) = args.next().map(PathBuf::from) else {
-        eprintln!("usage: flatstate_probe <store_dir> <records.bin>...");
+        eprintln!("usage: bonneville_probe <store_dir> <records.bin>...");
         std::process::exit(2);
     };
     let files: Vec<PathBuf> = args.map(PathBuf::from).collect();
     if files.is_empty() {
-        eprintln!("usage: flatstate_probe <store_dir> <records.bin>...");
+        eprintln!("usage: bonneville_probe <store_dir> <records.bin>...");
         std::process::exit(2);
     }
     let ledgers: u32 = std::env::var("PROBE_LEDGERS")

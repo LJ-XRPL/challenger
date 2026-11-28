@@ -9,7 +9,7 @@ use std::ops::Bound;
 use common::*;
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
-use xrpl_flatstate::{
+use xrpl_bonneville::{
     CompactOptions, FlatState, FlatStateError, HashIndexMode, Key, NodeId, SyncMode,
 };
 use xrpl_shamap::{DecodedNode, SHAMapKind, SHAMapNodeID};

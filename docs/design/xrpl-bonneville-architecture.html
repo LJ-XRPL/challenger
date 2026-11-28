@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>xrpl-bonneville Architecture</title>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: 'JetBrains Mono', monospace;
+      background: #020617;
+      min-height: 100vh;
+      padding: 2rem;
+      color: white;
+    }
+    .container { max-width: 1100px; margin: 0 auto; }
+    .header { margin-bottom: 2rem; }
+    .header-row { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.5rem; }
+    .pulse-dot {
+      width: 12px; height: 12px; background: #34d399; border-radius: 50%;
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+    h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.025em; }
+    .subtitle { color: #94a3b8; font-size: 0.875rem; margin-left: 1.75rem; }
+    .diagram-container {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 1rem;
+      border: 1px solid #1e293b;
+      padding: 1.5rem;
+      overflow-x: auto;
+    }
+    svg { width: 100%; min-width: 920px; display: block; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1rem;
+      margin-top: 2rem;
+    }
+    .card {
+      background: rgba(15, 23, 42, 0.5);
+      border-radius: 0.75rem;
+      border: 1px solid #1e293b;
+      padding: 1.25rem;
+    }
+    .card-header { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
+    .card-dot { width: 8px; height: 8px; border-radius: 50%; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.violet { background: #a78bfa; }
+    .card-dot.cyan { background: #22d3ee; }
+    .card h3 { font-size: 0.875rem; font-weight: 600; }
+    .card ul { list-style: none; color: #94a3b8; font-size: 0.75rem; }
+    .card li { margin-bottom: 0.375rem; }
+    .footer { text-align: center; margin-top: 1.5rem; color: #475569; font-size: 0.75rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="header-row">
+        <div class="pulse-dot"></div>
+        <h1>xrpl-bonneville</h1>
+      </div>
+      <p class="subtitle">Objects written once. The hash tree stays in RAM. The ledger hash does not change.</p>
+    </div>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 1000 640">
+        <defs>
+          <marker id="arrow" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#64748b" />
+          </marker>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/>
+          </pattern>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#grid)" />
+
+        <rect x="40" y="36" width="920" height="500" rx="12" fill="rgba(251, 191, 36, 0.04)" stroke="#fbbf24" stroke-width="1" stroke-dasharray="8,4"/>
+        <text x="56" y="56" fill="#fbbf24" font-size="10" font-weight="600">one process · tree must fit in RAM</text>
+
+        <!-- arrows first -->
+        <line x1="250" y1="150" x2="318" y2="210" stroke="#34d399" stroke-width="1.5" marker-end="url(#arrow)"/>
+        <line x1="250" y1="168" x2="430" y2="248" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrow)"/>
+        <line x1="250" y1="186" x2="690" y2="248" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arrow)"/>
+        <line x1="500" y1="300" x2="640" y2="300" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#arrow)"/>
+        <line x1="160" y1="360" x2="318" y2="300" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
+        <line x1="760" y1="360" x2="500" y2="300" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+        <line x1="560" y1="400" x2="430" y2="320" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+
+        <text x="270" y="168" fill="#94a3b8" font-size="8">rehash path</text>
+        <text x="300" y="200" fill="#94a3b8" font-size="8">objects once</text>
+        <text x="520" y="200" fill="#94a3b8" font-size="8">undo pointers</text>
+        <text x="545" y="292" fill="#22d3ee" font-size="8">leaf read</text>
+        <text x="175" y="330" fill="#94a3b8" font-size="8">walk</text>
+        <text x="600" y="340" fill="#fbbf24" font-size="8">every 1000 ledgers</text>
+        <text x="500" y="390" fill="#fbbf24" font-size="8">replay</text>
+
+        <!-- close -->
+        <rect x="70" y="118" width="180" height="72" rx="6" fill="#0f172a"/>
+        <rect x="70" y="118" width="180" height="72" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="160" y="146" fill="white" font-size="12" font-weight="600" text-anchor="middle">Validated close</text>
+        <text x="160" y="164" fill="#94a3b8" font-size="9" text-anchor="middle">changed objects only</text>
+        <text x="160" y="178" fill="#94a3b8" font-size="9" text-anchor="middle">same account_hash</text>
+
+        <!-- tree -->
+        <rect x="320" y="210" width="180" height="110" rx="6" fill="#0f172a"/>
+        <rect x="320" y="210" width="180" height="110" rx="6" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1.5"/>
+        <text x="410" y="246" fill="white" font-size="12" font-weight="600" text-anchor="middle">RAM SHAMap</text>
+        <text x="410" y="264" fill="#94a3b8" font-size="9" text-anchor="middle">hashes and locations</text>
+        <text x="410" y="280" fill="#94a3b8" font-size="9" text-anchor="middle">~61 bytes / object</text>
+        <text x="410" y="300" fill="#34d399" font-size="8" text-anchor="middle">the index, not the store</text>
+
+        <!-- peer -->
+        <rect x="40" y="330" width="160" height="64" rx="6" fill="#0f172a"/>
+        <rect x="40" y="330" width="160" height="64" rx="6" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1.5"/>
+        <text x="120" y="356" fill="white" font-size="12" font-weight="600" text-anchor="middle">Peer</text>
+        <text x="120" y="374" fill="#94a3b8" font-size="9" text-anchor="middle">node id or hash</text>
+
+        <!-- disk boundary -->
+        <rect x="560" y="200" width="360" height="250" rx="10" fill="transparent" stroke="#a78bfa" stroke-width="1" stroke-dasharray="4,4"/>
+        <text x="574" y="218" fill="#a78bfa" font-size="9" font-weight="600">disk · survives restart</text>
+
+        <rect x="580" y="236" width="150" height="70" rx="6" fill="#0f172a"/>
+        <rect x="580" y="236" width="150" height="70" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="655" y="262" fill="white" font-size="11" font-weight="600" text-anchor="middle">Object log</text>
+        <text x="655" y="280" fill="#94a3b8" font-size="8" text-anchor="middle">objects-NNNNNN.log</text>
+        <text x="655" y="294" fill="#94a3b8" font-size="8" text-anchor="middle">append only, CRC32C</text>
+
+        <rect x="750" y="236" width="150" height="70" rx="6" fill="#0f172a"/>
+        <rect x="750" y="236" width="150" height="70" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="825" y="262" fill="white" font-size="11" font-weight="600" text-anchor="middle">Journal</text>
+        <text x="825" y="280" fill="#94a3b8" font-size="8" text-anchor="middle">one entry / ledger</text>
+        <text x="825" y="294" fill="#94a3b8" font-size="8" text-anchor="middle">undo pointers</text>
+
+        <rect x="665" y="340" width="150" height="70" rx="6" fill="#0f172a"/>
+        <rect x="665" y="340" width="150" height="70" rx="6" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="740" y="366" fill="white" font-size="11" font-weight="600" text-anchor="middle">Checkpoint</text>
+        <text x="740" y="384" fill="#94a3b8" font-size="8" text-anchor="middle">checkpoint.bin</text>
+        <text x="740" y="398" fill="#94a3b8" font-size="8" text-anchor="middle">tree arena dump</text>
+
+        <!-- legend outside the boundary -->
+        <text x="40" y="560" fill="white" font-size="10" font-weight="600">Legend</text>
+        <rect x="40" y="572" width="14" height="10" rx="2" fill="rgba(6, 78, 59, 0.4)" stroke="#34d399" stroke-width="1"/>
+        <text x="60" y="581" fill="#94a3b8" font-size="8">in process</text>
+        <rect x="140" y="572" width="14" height="10" rx="2" fill="rgba(76, 29, 149, 0.4)" stroke="#a78bfa" stroke-width="1"/>
+        <text x="160" y="581" fill="#94a3b8" font-size="8">on disk</text>
+        <rect x="230" y="572" width="14" height="10" rx="2" fill="rgba(30, 41, 59, 0.5)" stroke="#94a3b8" stroke-width="1"/>
+        <text x="250" y="581" fill="#94a3b8" font-size="8">peer</text>
+        <line x1="310" y1="577" x2="330" y2="577" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="4,3"/>
+        <text x="336" y="581" fill="#94a3b8" font-size="8">restart only</text>
+      </svg>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot emerald"></div>
+          <h3>What a close writes</h3>
+        </div>
+        <ul>
+          <li>• The objects that changed, once</li>
+          <li>• A journal entry of undo pointers</li>
+          <li>• Not a path of inner nodes</li>
+          <li>• The tree is updated in RAM</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot violet"></div>
+          <h3>What survives a restart</h3>
+        </div>
+        <ul>
+          <li>• The object log</li>
+          <li>• The journal</li>
+          <li>• The last checkpoint</li>
+          <li>• Open maps the checkpoint, then replays</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>What a peer gets</h3>
+        </div>
+        <ul>
+          <li>• A walk of the RAM tree</li>
+          <li>• Inner nodes from memory</li>
+          <li>• The leaf read from the log</li>
+          <li>• Same wire format, same hash</li>
+        </ul>
+      </div>
+    </div>
+
+    <p class="footer">xrpl-bonneville · design note in FLAT_STATE.md · locally verified, not a mainnet proof</p>
+  </div>
+</body>
+</html>

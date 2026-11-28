@@ -37,6 +37,7 @@ The HTTP port has no authentication and generated configs bind it to all interfa
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
 | [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 51 transaction types, invariant checks, the amendment table |
 | [`xrpl-validator`](crates/xrpl-validator) | The node: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
+| [`xrpl-bonneville`](crates/xrpl-bonneville) | State store: each object written once, SHAMap kept in RAM. Not yet what the validator opens |
 
 ```text
                     xrpl-validator

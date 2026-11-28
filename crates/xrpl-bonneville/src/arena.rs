@@ -111,7 +111,7 @@ impl Slab {
         let idx = self.len;
         assert!(
             idx < self.max_len,
-            "xrpl-flatstate arena slab full ({} entries of {} bytes)",
+            "xrpl-bonneville arena slab full ({} entries of {} bytes)",
             self.max_len,
             self.entry
         );

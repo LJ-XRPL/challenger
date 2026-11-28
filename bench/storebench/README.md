@@ -6,7 +6,7 @@ through three engines on one machine, one after the other.
 
 | engine | what it is |
 |---|---|
-| `flat` | `crates/xrpl-flatstate`: in-RAM SHAMap hash tree as index, append-only object log |
+| `flat` | `crates/xrpl-bonneville`: in-RAM SHAMap hash tree as index, append-only object log |
 | `nudb` | rippled's layout (every SHAMap node, inner and leaf, a content-addressed node object keyed by its hash) stored in the real NuDB 2.0.9 C++ library, encoded by rippled's own `nodeobjectCompress` |
 | `rocksdb` | the same layout in RocksDB 10.5.1, opened with the option handling of rippled's `RocksDBBackend` |
 

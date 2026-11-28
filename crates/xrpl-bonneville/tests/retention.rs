@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use common::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use xrpl_flatstate::{CompactOptions, FlatState, FlatStateConfig, Hash, Key, NodeId};
+use xrpl_bonneville::{CompactOptions, FlatState, FlatStateConfig, Hash, Key, NodeId};
 use xrpl_shamap::DecodedNode;
 
 type Snapshots = BTreeMap<u32, (Hash, Model)>;

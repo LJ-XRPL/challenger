@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use common::*;
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
-use xrpl_flatstate::{CompactOptions, FlatState, FlatStateConfig, FlatStateError, Hash, Key};
+use xrpl_bonneville::{CompactOptions, FlatState, FlatStateConfig, FlatStateError, Hash, Key};
 
 const BASE_SEQ: u32 = 10;
 const LAST_SEQ: u32 = 34;

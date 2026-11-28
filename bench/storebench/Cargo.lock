@@ -591,8 +591,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "storebench-native",
+ "xrpl-bonneville",
  "xrpl-crypto",
- "xrpl-flatstate",
  "xrpl-shamap",
 ]
 
@@ -676,6 +676,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "xrpl-bonneville"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "hashbrown",
+ "rayon",
+ "thiserror",
+ "xrpl-shamap",
+]
+
+[[package]]
 name = "xrpl-crypto"
 version = "0.1.0"
 dependencies = [
@@ -687,17 +698,6 @@ dependencies = [
  "serde",
  "sha2",
  "thiserror",
-]
-
-[[package]]
-name = "xrpl-flatstate"
-version = "0.1.0"
-dependencies = [
- "crc32c",
- "hashbrown",
- "rayon",
- "thiserror",
- "xrpl-shamap",
 ]
 
 [[package]]
