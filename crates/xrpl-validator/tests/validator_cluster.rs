@@ -1169,3 +1169,493 @@ fn restart_without_validated_dat_does_not_promote_unvalidated_tip() {
             .validated
     );
 }
+
+#[test]
+fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_returns_tef_exception_and_closes_ledger(
+) {
+    use xrpl_codec::{MAX_IOU_EXP, MAX_IOU_MANTISSA};
+    use xrpl_consensus::{canonical_tx_order, CloseLedgerRequest, LedgerExecutor, TxSet};
+    use xrpl_tx_engine::flags::{ASF_DEFAULT_RIPPLE, TF_SELL};
+    use xrpl_tx_engine::{
+        feature_ids, read_account, ApplyFlags, FeeSettings, Keylet, OpenView, ReadView,
+        TransactionEngine, TER,
+    };
+    use xrpl_validator::LedgerManager;
+
+    let (gpk, gsk) = genesis_kp();
+    let genesis_acct = gpk.account_id();
+
+    let (gw_pk, gw_sk) = Seed::from_passphrase("offer-overflow-gw")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gw = gw_pk.account_id();
+
+    let (alice_pk, alice_sk) = Seed::from_passphrase("offer-overflow-alice")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let alice = alice_pk.account_id();
+
+    let mut mgr = LedgerManager::new_in_memory_genesis(
+        &[(feature_ids::TICK_SIZE, "TickSize".to_owned())],
+        FeeSettings::default(),
+        None,
+    )
+    .unwrap();
+
+    let sign_and_raw =
+        |mut tx: STObject, pk: &AccountPublicKey, sk: &AccountPrivateKey| -> (Hash256, Vec<u8>) {
+            tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+                .unwrap();
+            sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+            let id = transaction_id(&tx).unwrap();
+            let raw = serialize(&tx).unwrap();
+            (id, raw)
+        };
+
+    // Ledger 2: fund gw and alice.
+    let mut hdr = mgr.lcl_snapshot().unwrap().header;
+    let mut tx_set2 = TxSet::new();
+    for (idx, dst) in [gw, alice].into_iter().enumerate() {
+        let mut p = STObject::new();
+        p.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        p.set_account(sf::ACCOUNT, genesis_acct).unwrap();
+        p.set_account(sf::DESTINATION, dst).unwrap();
+        p.set_amount(sf::AMOUNT, STAmount::xrp(100_000_000).unwrap())
+            .unwrap();
+        p.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        p.set_u32(sf::SEQUENCE, (idx + 1) as u32).unwrap();
+        let (_, raw) = sign_and_raw(p, &gpk, &gsk);
+        tx_set2.insert_raw(raw).unwrap();
+    }
+    let out2 = mgr
+        .close_ledger_with_outcome(&CloseLedgerRequest {
+            parent_header: hdr,
+            ordered_txs: canonical_tx_order(&tx_set2).unwrap(),
+            tx_set: tx_set2,
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        })
+        .unwrap();
+    assert_eq!(out2.applied_txs.len(), 2);
+    hdr = out2.header;
+
+    // Ledger 3: gw sets DefaultRipple + TransferRate=2_000_000_000 + TickSize=3;
+    // alice creates trustline for max-exp USD.
+    let usd = Currency::from_iso("USD").unwrap();
+    let max_usd =
+        STAmount::iou_from_u64(MAX_IOU_MANTISSA, i32::from(MAX_IOU_EXP), false, usd, gw).unwrap();
+    let mut tx_set3 = TxSet::new();
+    {
+        let mut aset = STObject::new();
+        aset.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        aset.set_account(sf::ACCOUNT, gw).unwrap();
+        aset.set_u32(sf::SET_FLAG, ASF_DEFAULT_RIPPLE).unwrap();
+        aset.set_u32(sf::TRANSFER_RATE, 2_000_000_000).unwrap();
+        aset.set_u8(sf::TICK_SIZE, 3).unwrap();
+        aset.set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        aset.set_u32(sf::SEQUENCE, 2).unwrap();
+        let (_, raw) = sign_and_raw(aset, &gw_pk, &gw_sk);
+        tx_set3.insert_raw(raw).unwrap();
+
+        let mut tset = STObject::new();
+        tset.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet.as_u16())
+            .unwrap();
+        tset.set_account(sf::ACCOUNT, alice).unwrap();
+        tset.set_amount(sf::LIMIT_AMOUNT, max_usd).unwrap();
+        tset.set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        tset.set_u32(sf::SEQUENCE, 2).unwrap();
+        let (_, raw) = sign_and_raw(tset, &alice_pk, &alice_sk);
+        tx_set3.insert_raw(raw).unwrap();
+    }
+    let out3 = mgr
+        .close_ledger_with_outcome(&CloseLedgerRequest {
+            parent_header: hdr,
+            ordered_txs: canonical_tx_order(&tx_set3).unwrap(),
+            tx_set: tx_set3,
+            close_time: 110,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        })
+        .unwrap();
+    assert_eq!(out3.applied_txs.len(), 2);
+    hdr = out3.header;
+
+    // Ledger 4: gw sends 9999999999999999e80 USD to alice.
+    let mut tx_set4 = TxSet::new();
+    {
+        let mut pay = STObject::new();
+        pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        pay.set_account(sf::ACCOUNT, gw).unwrap();
+        pay.set_account(sf::DESTINATION, alice).unwrap();
+        pay.set_amount(sf::AMOUNT, max_usd).unwrap();
+        pay.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        pay.set_u32(sf::SEQUENCE, 3).unwrap();
+        let (_, raw) = sign_and_raw(pay, &gw_pk, &gw_sk);
+        tx_set4.insert_raw(raw).unwrap();
+    }
+    let out4 = mgr
+        .close_ledger_with_outcome(&CloseLedgerRequest {
+            parent_header: hdr,
+            ordered_txs: canonical_tx_order(&tx_set4).unwrap(),
+            tx_set: tx_set4,
+            close_time: 120,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        })
+        .unwrap();
+    assert_eq!(out4.applied_txs.len(), 1);
+    hdr = out4.header;
+
+    // Build Case 1A (TransferRate=2.0 overflow) and Case 1B (TickSize=3 + TF_SELL overflow).
+    let make_offer = |seq: u32, flags: u32| -> (Hash256, Vec<u8>, STObject) {
+        let mut oc = STObject::new();
+        oc.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate.as_u16())
+            .unwrap();
+        oc.set_u32(sf::FLAGS, flags).unwrap();
+        oc.set_account(sf::ACCOUNT, alice).unwrap();
+        oc.set_amount(sf::TAKER_GETS, max_usd).unwrap();
+        oc.set_amount(sf::TAKER_PAYS, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        oc.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        oc.set_u32(sf::SEQUENCE, seq).unwrap();
+        oc.set_vl(sf::SIGNING_PUB_KEY, alice_pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut oc, alice_pk.as_public_key(), alice_sk.as_secret_key()).unwrap();
+        let id = transaction_id(&oc).unwrap();
+        let raw = serialize(&oc).unwrap();
+        (id, raw, oc)
+    };
+    let (id_a, raw_a, obj_a) = make_offer(3, 0);
+    let (id_b, raw_b, obj_b) = make_offer(3, TF_SELL);
+
+    // Direct TransactionEngine::apply checks on OpenView.
+    let snap4 = mgr.lcl_snapshot().unwrap();
+    let rules4 = mgr.rules_for_snapshot(&snap4).unwrap();
+    let mut open_probe = OpenView::new_open(&snap4.header, &snap4.state_map, rules4, mgr.fees());
+    let alice_before = read_account(&open_probe, &alice).unwrap().unwrap();
+    let res_a = TransactionEngine::new()
+        .apply(&mut open_probe, &obj_a, ApplyFlags::NONE)
+        .unwrap();
+    assert_eq!(res_a.ter, TER::TefException);
+    assert!(!res_a.applied);
+    let res_b = TransactionEngine::new()
+        .apply(&mut open_probe, &obj_b, ApplyFlags::NONE)
+        .unwrap();
+    assert_eq!(res_b.ter, TER::TefException);
+    assert!(!res_b.applied);
+    assert_eq!(
+        read_account(&open_probe, &alice)
+            .unwrap()
+            .unwrap()
+            .get_u32(&sf::SEQUENCE),
+        alice_before.get_u32(&sf::SEQUENCE)
+    );
+    assert_eq!(
+        read_account(&open_probe, &alice)
+            .unwrap()
+            .unwrap()
+            .get_amount(&sf::BALANCE),
+        alice_before.get_amount(&sf::BALANCE)
+    );
+
+    // LedgerManager::close_ledger_with_outcome must complete cleanly without Err(ExecutionFailed).
+    for (tx_id, raw_tx) in [(id_a, raw_a), (id_b, raw_b)] {
+        let mut tx_set5 = TxSet::new();
+        tx_set5.insert_raw(raw_tx).unwrap();
+        let out5 = mgr
+            .close_ledger_with_outcome(&CloseLedgerRequest {
+                parent_header: hdr.clone(),
+                ordered_txs: canonical_tx_order(&tx_set5).unwrap(),
+                tx_set: tx_set5,
+                close_time: 130,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            })
+            .expect("close_ledger_with_outcome must map overflow to TefException and close ledger");
+        assert_eq!(out5.header.ledger_seq, 5);
+        assert!(out5.applied_txs.is_empty());
+        assert_eq!(out5.failed_txs, vec![tx_id]);
+        assert!(out5.retried_txs.is_empty());
+
+        let snap5 = mgr.get_snapshot(&out5.header.hash256()).unwrap().unwrap();
+        let view5 = OpenView::from_maps(
+            snap5.header,
+            snap5.state_map,
+            snap5.tx_map,
+            mgr.rules(),
+            mgr.fees(),
+            false,
+        );
+        let alice_after = read_account(&view5, &alice).unwrap().unwrap();
+        assert_eq!(alice_after.get_u32(&sf::SEQUENCE), Some(3));
+        assert_eq!(
+            alice_after.get_amount(&sf::BALANCE),
+            alice_before.get_amount(&sf::BALANCE)
+        );
+        assert!(!view5.exists(&Keylet::offer(&alice, 3)).unwrap());
+    }
+}
+
+#[test]
+fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
+    use xrpl_consensus::{
+        CloseLedgerRequest, ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusParms,
+        ConsensusPhase, LedgerExecutor, TxSet,
+    };
+    use xrpl_tx_engine::{feature_ids, read_majorities, FeeSettings, Keylet, ReadView};
+    use xrpl_validator::LedgerManager;
+
+    fn run_skew_case(num_early_4_of_4: usize) {
+        let target_amendment = feature_ids::FIX_DIRECTORY_LIMIT;
+        let keys: Vec<_> = (0..5)
+            .map(|i| {
+                Seed::from_passphrase(&format!("flag-skew-val-{i}"))
+                    .derive_node_keypair(KeyType::Secp256k1)
+                    .unwrap()
+            })
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+
+        let mut mgrs: Vec<LedgerManager> = (0..5)
+            .map(|i| {
+                let mut mgr =
+                    LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+                        .unwrap();
+                if i < 4 {
+                    mgr.amendment_table_mut()
+                        .apply_upvote(target_amendment, Some("fixDirectoryLimit"));
+                } else {
+                    mgr.amendment_table_mut()
+                        .apply_veto(target_amendment, Some("fixDirectoryLimit"));
+                }
+                mgr
+            })
+            .collect();
+
+        // Advance all 5 validators identically through ledger 255.
+        let mut hdrs: Vec<_> = mgrs
+            .iter_mut()
+            .map(|m| m.lcl_snapshot().unwrap().header)
+            .collect();
+        let mut votes_255 = Vec::new();
+        for seq in 2..=255u32 {
+            let ct = 100 + seq * 10;
+            for (i, mgr) in mgrs.iter_mut().enumerate() {
+                let out = mgr
+                    .close_ledger_with_outcome(&CloseLedgerRequest {
+                        parent_header: hdrs[i].clone(),
+                        tx_set: TxSet::new(),
+                        ordered_txs: Vec::new(),
+                        close_time: ct,
+                        close_time_agreed: true,
+                        close_time_resolution: 10,
+                        consensus_fail: false,
+                    })
+                    .unwrap();
+                if seq == 255 {
+                    votes_255.push(out.validation_amendments.clone());
+                }
+                hdrs[i] = out.header;
+            }
+        }
+        assert!(votes_255[0].contains(&target_amendment));
+        assert!(votes_255[3].contains(&target_amendment));
+        assert!(!votes_255[4].contains(&target_amendment));
+        for mgr in &mut mgrs {
+            mgr.mark_validated(hdrs[0].hash256(), 255).unwrap();
+        }
+
+        // Skewed TMValidation(255) snapshots:
+        // - `num_early_4_of_4` nodes saw only [V1..V4] (4/4 -> proposes EnableAmendment(fixDirectoryLimit, TF_GOT_MAJORITY))
+        // - remaining nodes saw all 5 [V1..V4, V5] (4/5 -> omits fixDirectoryLimit)
+        let mut engines: Vec<ConsensusEngine> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, (pk, sk))| {
+                let cfg = ConsensusConfig {
+                    validator_keys: Some((*pk, sk.clone())),
+                    parms: ConsensusParms::default(),
+                    trusted_unl: unl.clone(),
+                    proposing: true,
+                    require_trusted_proposals: true,
+                    validation_cookie: 1,
+                    quorum_override: Some(4),
+                };
+                ConsensusEngine::new(cfg, hdrs[i].clone(), 2_660, 0)
+            })
+            .collect();
+
+        let expected_target_tx = xrpl_codec::serialize(
+            &xrpl_tx_engine::build_enable_amendment_pseudo_tx(
+                target_amendment,
+                256,
+                xrpl_tx_engine::flags::TF_GOT_MAJORITY,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut queues: Vec<Vec<ConsensusAction>> = (0..5)
+            .map(|i| {
+                let local_votes = if i < num_early_4_of_4 {
+                    votes_255[..4].to_vec()
+                } else {
+                    votes_255.clone()
+                };
+                let pseudo = mgrs[i]
+                    .build_flag_amendment_pseudo_txs(&hdrs[i], &local_votes)
+                    .unwrap();
+                if i < num_early_4_of_4 {
+                    assert!(
+                        pseudo.contains(&expected_target_tx),
+                        "4/4 snapshot must propose EnableAmendment for target_amendment"
+                    );
+                } else {
+                    assert!(
+                        !pseudo.contains(&expected_target_tx),
+                        "4/5 snapshot must omit EnableAmendment for target_amendment"
+                    );
+                }
+                engines[i].start_round_with_pseudo_txs(
+                    2_660,
+                    0,
+                    hdrs[i].hash256(),
+                    hdrs[i].clone(),
+                    &[],
+                    true,
+                    pseudo,
+                )
+            })
+            .collect();
+
+        let mut closed_256 = vec![None; 5];
+        let mut now_s = 2_660u32;
+        let mut now_ms = 0u64;
+        for step in 0..80 {
+            if closed_256.iter().all(Option::is_some) {
+                break;
+            }
+            if step == 1 {
+                // Force Open -> Establish at idle interval boundary on all 5 validators.
+                now_s += 20;
+                now_ms += 20_000;
+            } else {
+                now_s += 1;
+                now_ms += 500;
+            }
+            for i in 0..5 {
+                if engines[i].phase() != ConsensusPhase::Processing
+                    && engines[i].phase() != ConsensusPhase::Accepted
+                {
+                    let actions = engines[i].timer_entry(now_s, now_ms);
+                    queues[i].extend(actions);
+                }
+            }
+
+            // Deliver all pending ConsensusActions across the 5-validator cluster.
+            let mut progress = true;
+            while progress {
+                progress = false;
+                for src in 0..5 {
+                    let batch = std::mem::take(&mut queues[src]);
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    progress = true;
+                    for action in batch {
+                        match action {
+                            ConsensusAction::ShareTxSet(ts) => {
+                                mgrs[src].insert_tx_set(ts);
+                            }
+                            ConsensusAction::BroadcastProposal(pp)
+                            | ConsensusAction::RelayProposal(pp) => {
+                                for dst in 0..5 {
+                                    if dst != src {
+                                        if let Ok(sub) =
+                                            engines[dst].peer_proposal(now_s, pp.clone())
+                                        {
+                                            queues[dst].extend(sub);
+                                        }
+                                    }
+                                }
+                            }
+                            ConsensusAction::AcquireTxSet(hash) => {
+                                if hash.is_zero() {
+                                    let sub = engines[src].got_tx_set(now_s, TxSet::new());
+                                    queues[src].extend(sub);
+                                } else if let Some(ts) =
+                                    (0..5).find_map(|p| mgrs[p].get_tx_set_cached(&hash))
+                                {
+                                    let sub = engines[src].got_tx_set(now_s, ts);
+                                    queues[src].extend(sub);
+                                }
+                            }
+                            ConsensusAction::CloseLedger(req) => {
+                                let out = mgrs[src].close_ledger_with_outcome(&req).unwrap();
+                                closed_256[src] = Some(out.clone());
+                                let post = engines[src]
+                                    .on_ledger_closed_with_amendments(
+                                        now_s,
+                                        now_ms,
+                                        out.header,
+                                        out.validation_amendments,
+                                    )
+                                    .unwrap();
+                                queues[src].extend(post);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let results: Vec<_> = closed_256
+            .into_iter()
+            .map(|o| o.expect("validator must close flag ledger 256"))
+            .collect();
+        let ref_hdr = &results[0].header;
+        assert_eq!(ref_hdr.ledger_seq, 256);
+        for (i, res) in results.iter().enumerate() {
+            assert_eq!(
+                res.header.account_hash, ref_hdr.account_hash,
+                "validator {i} account_hash diverged at flag ledger 256 (early_4_of_4={num_early_4_of_4})"
+            );
+            assert_eq!(
+                res.header.tx_hash, ref_hdr.tx_hash,
+                "validator {i} tx_hash diverged at flag ledger 256 (early_4_of_4={num_early_4_of_4})"
+            );
+            assert_eq!(
+                res.header.hash, ref_hdr.hash,
+                "validator {i} ledger_hash diverged at flag ledger 256 (early_4_of_4={num_early_4_of_4})"
+            );
+        }
+
+        // Verify expected majority outcome for both skew ratios:
+        // - 4 early (4/4) vs 1 late (4/5): RCPA converges on including EnableAmendment -> target_amendment has majority.
+        // - 2 early (4/4) vs 3 late (4/5): RCPA converges on excluding EnableAmendment -> target_amendment has no majority.
+        let view_256 = mgrs[4].new_open_view().unwrap();
+        let sle_256 = view_256.read(&Keylet::amendments()).unwrap().unwrap();
+        let maj_256 = read_majorities(&sle_256);
+        if num_early_4_of_4 == 4 {
+            assert!(maj_256.contains(&(target_amendment, ref_hdr.parent_close_time)));
+        } else {
+            assert!(!maj_256.iter().any(|(id, _)| *id == target_amendment));
+        }
+    }
+
+    // Skew direction A: 4 supporters enter Establish with 4/4 before V5's veto arrives (4 vs 1).
+    run_skew_case(4);
+    // Skew direction B: 2 nodes enter Establish with 4/4 while 3 nodes already got V5's veto (2 vs 3).
+    run_skew_case(2);
+}

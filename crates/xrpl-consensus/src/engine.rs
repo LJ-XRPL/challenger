@@ -206,6 +206,7 @@ pub struct ConsensusEngine {
     prev_ledger: LedgerHeader,
     close_resolution: u8,
     open_txs: TxSet,
+    open_pseudo_txs: Vec<Vec<u8>>,
     open_time: ConsensusTimer,
     now_s: u32,
     round: Option<RoundState>,
@@ -272,6 +273,7 @@ impl ConsensusEngine {
             prev_ledger: initial_lcl,
             close_resolution,
             open_txs: TxSet::new(),
+            open_pseudo_txs: Vec::new(),
             open_time: ConsensusTimer::new(now_mono_ms),
             now_s,
             round: None,
@@ -390,6 +392,12 @@ impl ConsensusEngine {
         self.open_txs = tx_set;
     }
 
+    /// Sets pre-consensus pseudo-transactions (e.g., flag-ledger `EnableAmendment`)
+    /// to inject into the initial `TxSet` when transitioning `Open -> Establish`.
+    pub fn set_open_pseudo_txs(&mut self, pseudo_txs: Vec<Vec<u8>>) {
+        self.open_pseudo_txs = pseudo_txs;
+    }
+
     /// Registers a known closed [`LedgerHeader`] in the validation tracker.
     pub fn register_ledger_header(&mut self, header: LedgerHeader) {
         self.validation_tracker.register_ledger_header(header);
@@ -401,9 +409,32 @@ impl ConsensusEngine {
         now_s: u32,
         now_mono_ms: u64,
         prev_ledger_id: Hash256,
+        prev_ledger: LedgerHeader,
+        now_untrusted: &[[u8; 20]],
+        proposing: bool,
+    ) -> Vec<ConsensusAction> {
+        self.start_round_with_pseudo_txs(
+            now_s,
+            now_mono_ms,
+            prev_ledger_id,
+            prev_ledger,
+            now_untrusted,
+            proposing,
+            Vec::new(),
+        )
+    }
+
+    /// Starts a new consensus round with pre-populated open-phase pseudo-transactions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_round_with_pseudo_txs(
+        &mut self,
+        now_s: u32,
+        now_mono_ms: u64,
+        prev_ledger_id: Hash256,
         mut prev_ledger: LedgerHeader,
         now_untrusted: &[[u8; 20]],
         proposing: bool,
+        pseudo_txs: Vec<Vec<u8>>,
     ) -> Vec<ConsensusAction> {
         let mut actions = Vec::new();
 
@@ -449,6 +480,7 @@ impl ConsensusEngine {
         }
 
         self.open_txs = TxSet::new();
+        self.open_pseudo_txs = pseudo_txs;
         self.start_round_internal(
             now_s,
             now_mono_ms,
@@ -820,6 +852,7 @@ impl ConsensusEngine {
 
         if self.mode == ConsensusMode::WrongLedger && hash == self.prev_ledger_id {
             info!(%hash, seq, "acquired preferred ledger; switching from WrongLedger to SwitchedLedger");
+            self.open_pseudo_txs.clear();
             self.start_round_internal(
                 now_s,
                 now_mono_ms,
@@ -1003,6 +1036,7 @@ impl ConsensusEngine {
             .get_ledger(&self.prev_ledger_id)
             .cloned()
         {
+            self.open_pseudo_txs.clear();
             self.start_round_internal(
                 now_s,
                 now_mono_ms,
@@ -1097,7 +1131,10 @@ impl ConsensusEngine {
         self.peer_unchanged_counter = 0;
         self.establish_counter = 0;
 
-        let txns = self.open_txs.snapshot();
+        let mut txns = self.open_txs.snapshot();
+        for raw_tx in &self.open_pseudo_txs {
+            let _ = txns.insert_raw(raw_tx.clone());
+        }
         let tx_hash = txns.id();
         let rounded_close = round_close_time(now_s, self.close_resolution);
         let position = Proposal::new_initial(

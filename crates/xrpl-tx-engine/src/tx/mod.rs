@@ -5,6 +5,7 @@
 //! `TrustSet`, `OfferCreate`, `OfferCancel`) are all implemented and wired.
 
 pub mod account_set;
+pub mod change;
 pub mod escrow;
 pub mod flow;
 pub mod offer;
@@ -15,6 +16,7 @@ pub mod ticket_create;
 pub mod trust_set;
 
 pub use account_set::AccountSet;
+pub use change::{build_enable_amendment_pseudo_tx, is_pseudo_tx, Change};
 pub use escrow::{EscrowCancel, EscrowCreate, EscrowFinish};
 pub use offer::{OfferCancel, OfferCreate};
 pub use payment::Payment;
@@ -23,7 +25,7 @@ pub use signer_list_set::SignerListSet;
 pub use ticket_create::TicketCreate;
 pub use trust_set::TrustSet;
 
-use xrpl_codec::{sf, transaction_id, STObject, TransactionType};
+use xrpl_codec::{sf, transaction_id, CodecError, STObject, TransactionType};
 
 use crate::error::TxEngineError;
 use crate::fees::LoadFeeTrack;
@@ -82,7 +84,7 @@ impl TransactionEngine {
 
         let track = self.load_fee_track.as_ref();
 
-        match TransactionType::from_u16(raw_tt) {
+        let res = match TransactionType::from_u16(raw_tt) {
             Some(TransactionType::AccountSet) => {
                 apply_with_transactor(&AccountSet, view, tx, flags, track, self.network_id)
             }
@@ -116,6 +118,9 @@ impl TransactionEngine {
             Some(TransactionType::OfferCancel) => {
                 apply_with_transactor(&OfferCancel, view, tx, flags, track, self.network_id)
             }
+            Some(TransactionType::EnableAmendment) => {
+                apply_with_transactor(&Change, view, tx, flags, track, self.network_id)
+            }
             Some(_) => Ok(ApplyResult {
                 ter: TER::TemDisabled,
                 applied: false,
@@ -128,6 +133,18 @@ impl TransactionEngine {
                 meta: None,
                 tx_id,
             }),
+        };
+        match res {
+            Ok(outcome) => Ok(outcome),
+            Err(TxEngineError::Codec(CodecError::AmountOverflow | CodecError::DivisionByZero)) => {
+                Ok(ApplyResult {
+                    ter: TER::TefException,
+                    applied: false,
+                    meta: None,
+                    tx_id,
+                })
+            }
+            Err(err) => Err(err),
         }
     }
 }

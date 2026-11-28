@@ -27,7 +27,7 @@ use xrpl_tx_engine::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
     LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
 };
-use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TransactionEngine};
+use xrpl_tx_engine::{is_pseudo_tx, ApplyFlags, Keylet, OpenView, ReadView, TransactionEngine};
 
 use crate::config::ValidatorConfig;
 use crate::error::{RpcError, ValidatorError};
@@ -352,6 +352,31 @@ impl NodeRuntime {
         while self.amendment_votes_by_seq.len() > 8 {
             self.amendment_votes_by_seq.pop_first();
         }
+        self.refresh_flag_pseudo_txs();
+    }
+
+    fn build_flag_pseudo_txs_for(&mut self, prev_header: &LedgerHeader) -> Vec<Vec<u8>> {
+        let target_seq = prev_header.ledger_seq.saturating_add(1);
+        if !target_seq.is_multiple_of(256) {
+            return Vec::new();
+        }
+        let votes: Vec<Vec<Hash256>> = self
+            .amendment_votes_by_seq
+            .get(&prev_header.ledger_seq)
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        self.ledger_mgr
+            .build_flag_amendment_pseudo_txs(prev_header, &votes)
+            .unwrap_or_default()
+    }
+
+    fn refresh_flag_pseudo_txs(&mut self) {
+        if self.engine.phase() != ConsensusPhase::Open {
+            return;
+        }
+        let prev_header = self.engine.prev_ledger().clone();
+        let txs = self.build_flag_pseudo_txs_for(&prev_header);
+        self.engine.set_open_pseudo_txs(txs);
     }
 
     fn now_s(&self) -> u32 {
@@ -411,12 +436,14 @@ impl NodeRuntime {
                 ConsensusPhase::Processing | ConsensusPhase::Accepted => false,
             };
             if should_sim {
+                self.refresh_flag_pseudo_txs();
                 let actions = self.engine.simulate(now_s, now_ms, Some(100));
                 self.process_actions(actions).await;
             }
             return;
         }
 
+        self.refresh_flag_pseudo_txs();
         let actions = self.engine.timer_entry(now_s, now_ms);
         self.process_actions(actions).await;
         self.sync.poll_retries(now_ms, &self.overlay).await;
@@ -585,6 +612,9 @@ impl NodeRuntime {
         let Ok(tx_obj) = tx_msg.decode_stobject() else {
             return;
         };
+        if is_pseudo_tx(&tx_obj) {
+            return;
+        }
 
         let mut engine = TransactionEngine::new();
         if let Some(nid) = self.cfg.network_id {
@@ -693,17 +723,6 @@ impl NodeRuntime {
                         .await;
                 }
                 ConsensusAction::CloseLedger(req) => {
-                    let target_seq = req.parent_header.ledger_seq.saturating_add(1);
-                    let votes = if target_seq.is_multiple_of(256) {
-                        self.amendment_votes_by_seq
-                            .get(&req.parent_header.ledger_seq)
-                            .map(|m| m.values().cloned().collect())
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    self.ledger_mgr.set_pending_flag_votes(votes);
-
                     match self.ledger_mgr.close_ledger_with_outcome(&req) {
                         Ok(outcome) => {
                             let closed = outcome.header;
@@ -755,13 +774,15 @@ impl NodeRuntime {
                                 Ok(post) => {
                                     queue.extend(post);
                                     if self.engine.phase() == ConsensusPhase::Accepted {
-                                        let next_actions = self.engine.start_round(
+                                        let pseudo_txs = self.build_flag_pseudo_txs_for(&closed);
+                                        let next_actions = self.engine.start_round_with_pseudo_txs(
                                             now_s,
                                             now_ms,
                                             closed_hash,
                                             closed,
                                             &[],
                                             self.proposing,
+                                            pseudo_txs,
                                         );
                                         queue.extend(next_actions);
                                         let promoted = self.sync_open_view_to_engine();
@@ -771,7 +792,28 @@ impl NodeRuntime {
                                 Err(e) => warn!(error = %e, "on_ledger_closed error"),
                             }
                         }
-                        Err(e) => warn!(error = %e, "close_ledger failed"),
+                        Err(e) => {
+                            warn!(error = %e, "close_ledger failed");
+                            if self.engine.phase() == ConsensusPhase::Processing {
+                                if let Ok(lcl_snap) = self.ledger_mgr.lcl_snapshot() {
+                                    let lcl_hash = lcl_snap.header.hash256();
+                                    let pseudo_txs =
+                                        self.build_flag_pseudo_txs_for(&lcl_snap.header);
+                                    let next_actions = self.engine.start_round_with_pseudo_txs(
+                                        now_s,
+                                        now_ms,
+                                        lcl_hash,
+                                        lcl_snap.header,
+                                        &[],
+                                        self.proposing,
+                                        pseudo_txs,
+                                    );
+                                    queue.extend(next_actions);
+                                    let promoted = self.sync_open_view_to_engine();
+                                    self.broadcast_promoted_txs(promoted).await;
+                                }
+                            }
+                        }
                     }
                 }
                 ConsensusAction::BroadcastValidation(val) => {
@@ -810,13 +852,15 @@ impl NodeRuntime {
                             )
                             .await;
                         if self.engine.phase() == ConsensusPhase::Accepted {
-                            let next_actions = self.engine.start_round(
+                            let pseudo_txs = self.build_flag_pseudo_txs_for(&snap.header);
+                            let next_actions = self.engine.start_round_with_pseudo_txs(
                                 now_s,
                                 now_ms,
                                 ledger_hash,
                                 snap.header,
                                 &[],
                                 self.proposing,
+                                pseudo_txs,
                             );
                             queue.extend(next_actions);
                             let promoted = self.sync_open_view_to_engine();
@@ -890,6 +934,7 @@ impl NodeRuntime {
             self.open_view = view;
             self.open_started = Instant::now();
         }
+        self.refresh_flag_pseudo_txs();
 
         if !self.deferred_txs.is_empty() || !self.held_txs.is_empty() {
             let pending = std::mem::take(&mut self.deferred_txs);
@@ -2078,6 +2123,49 @@ mod tests {
             .unwrap();
         assert_eq!(res["status"], "success");
         assert_eq!(res["validated"], Value::Bool(true));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn external_enable_amendment_rpc_submit_and_inbound_tm_tx_are_rejected() {
+        use xrpl_tx_engine::flags::TF_GOT_MAJORITY;
+        use xrpl_tx_engine::{build_enable_amendment_pseudo_tx, feature_ids};
+
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let pseudo =
+            build_enable_amendment_pseudo_tx(feature_ids::AMM, 256, TF_GOT_MAJORITY).unwrap();
+        let raw = serialize(&pseudo).unwrap();
+        let tx_id = transaction_id(&pseudo).unwrap();
+
+        // 1. RPC submit against open ledger must reject pseudo-tx with temINVALID.
+        let rpc_res = rt
+            .handle_submit_rpc(&json!({ "tx_blob": hex::encode_upper(&raw) }))
+            .await
+            .unwrap();
+        assert_eq!(rpc_res["engine_result"], "temINVALID");
+        assert_eq!(rpc_res["accepted"], Value::Bool(false));
+        assert_eq!(rpc_res["applied"], Value::Bool(false));
+        assert_eq!(rpc_res["broadcast"], Value::Bool(false));
+        assert_eq!(rpc_res["kept"], Value::Bool(false));
+
+        // 2. Inbound peer TMTransaction carrying pseudo-tx must be ignored cleanly.
+        rt.handle_inbound_transaction(
+            Some(PeerId(1)),
+            TMTransaction {
+                raw_transaction: raw,
+                status: TransactionStatus::TsCurrent,
+                receive_timestamp: Some(100),
+                deferred: Some(false),
+            },
+        )
+        .await;
+        assert!(!rt.deferred_txs.contains_key(&tx_id));
+        assert!(!rt.held_txs.contains_key(&tx_id));
+        assert!(!rt.seen_txs.contains(&tx_id));
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);

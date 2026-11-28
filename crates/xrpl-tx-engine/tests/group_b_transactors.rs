@@ -3593,3 +3593,117 @@ fn offer_create_extreme_ratio_urate_zero_with_tick_size_does_not_error() {
     assert_eq!(res3.ter, TER::TecKilled);
     assert!(res3.applied);
 }
+
+#[test]
+fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_rolls_back_to_tef_exception() {
+    use xrpl_codec::{MAX_IOU_EXP, MAX_IOU_MANTISSA};
+    use xrpl_tx_engine::{build_enable_amendment_pseudo_tx, TransactionEngine};
+
+    let (apk, ask, alice) = keypair(90, KeyType::Ed25519);
+    let (gpk, gsk, gw) = keypair(91, KeyType::Ed25519);
+
+    let mut rules = Rules::default();
+    rules.enable(feature_ids::TICK_SIZE);
+    let mut view = setup_ledger(&[(alice, 1000 * XRP, 1), (gw, 1000 * XRP, 1)], rules, false);
+
+    // Gateway sets DefaultRipple + TransferRate=2_000_000_000 + TickSize=3.
+    let mut g_seq = 1u32;
+    let mut gw_set = base_tx(TransactionType::AccountSet, gw, g_seq, BASE_FEE);
+    gw_set.set_u32(sf::SET_FLAG, ASF_DEFAULT_RIPPLE).unwrap();
+    gw_set.set_u32(sf::TRANSFER_RATE, 2_000_000_000).unwrap();
+    gw_set.set_u8(sf::TICK_SIZE, 3).unwrap();
+    assert_eq!(
+        apply_signed(&mut view, gw_set, &gpk, &gsk, ApplyFlags::NONE).ter,
+        TER::TesSuccess
+    );
+    g_seq += 1;
+
+    // Alice trusts max-exponent USD from gw and receives 9999999999999999e80 USD.
+    let mut a_seq = 1u32;
+    let max_usd = iou(
+        i128::from(MAX_IOU_MANTISSA),
+        i32::from(MAX_IOU_EXP),
+        usd(),
+        gw,
+    );
+    assert_eq!(
+        apply_signed(
+            &mut view,
+            trust_set_tx(alice, a_seq, max_usd, 0),
+            &apk,
+            &ask,
+            ApplyFlags::NONE
+        )
+        .ter,
+        TER::TesSuccess
+    );
+    a_seq += 1;
+    assert_eq!(
+        apply_signed(
+            &mut view,
+            payment_tx(gw, g_seq, alice, max_usd, 0),
+            &gpk,
+            &gsk,
+            ApplyFlags::NONE
+        )
+        .ter,
+        TER::TesSuccess
+    );
+
+    let bal_before = read_account(&view, &alice)
+        .unwrap()
+        .unwrap()
+        .get_amount(&sf::BALANCE)
+        .unwrap();
+
+    // Case A: TransferRate=2.0 overflow on multiply_rate(max_usd) -> TefException, rolled back.
+    let mut offer_xfer =
+        offer_create_tx(alice, a_seq, STAmount::xrp(1_000_000).unwrap(), max_usd, 0);
+    offer_xfer
+        .set_vl(sf::SIGNING_PUB_KEY, apk.as_bytes().to_vec())
+        .unwrap();
+    sign_transaction(&mut offer_xfer, &apk, &ask).unwrap();
+    let res_xfer = TransactionEngine::new()
+        .apply(&mut view, &offer_xfer, ApplyFlags::NONE)
+        .unwrap();
+    assert_eq!(res_xfer.ter, TER::TefException);
+    assert!(!res_xfer.applied);
+
+    // Case B: TickSize=3 + TF_SELL overflow on sa_taker_gets.mul(&rate_amt) -> TefException, rolled back.
+    let mut offer_tick = offer_create_tx(
+        alice,
+        a_seq,
+        STAmount::xrp(1_000_000).unwrap(),
+        max_usd,
+        TF_SELL,
+    );
+    offer_tick
+        .set_vl(sf::SIGNING_PUB_KEY, apk.as_bytes().to_vec())
+        .unwrap();
+    sign_transaction(&mut offer_tick, &apk, &ask).unwrap();
+    let res_tick = TransactionEngine::new()
+        .apply(&mut view, &offer_tick, ApplyFlags::NONE)
+        .unwrap();
+    assert_eq!(res_tick.ter, TER::TefException);
+    assert!(!res_tick.applied);
+
+    // Sequence and XRP balance must be completely unchanged.
+    let alice_after = read_account(&view, &alice).unwrap().unwrap();
+    assert_eq!(alice_after.get_u32(&sf::SEQUENCE), Some(a_seq));
+    assert_eq!(alice_after.get_amount(&sf::BALANCE), Some(bal_before));
+    assert!(!view.exists(&Keylet::offer(&alice, a_seq)).unwrap());
+
+    // EnableAmendment pseudo-tx is rejected on an open view (`is_open() == true`) with TemInvalid.
+    let mut open_view = OpenView::genesis(Rules::default(), FeeSettings::default(), true);
+    let pseudo = build_enable_amendment_pseudo_tx(
+        feature_ids::AMM,
+        256,
+        xrpl_tx_engine::flags::TF_GOT_MAJORITY,
+    )
+    .unwrap();
+    let res_open = TransactionEngine::new()
+        .apply(&mut open_view, &pseudo, ApplyFlags::NONE)
+        .unwrap();
+    assert_eq!(res_open.ter, TER::TemInvalid);
+    assert!(!res_open.applied);
+}

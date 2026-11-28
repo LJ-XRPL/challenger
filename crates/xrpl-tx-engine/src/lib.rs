@@ -58,8 +58,9 @@ pub use transactor::{
     PreflightContext, Transactor,
 };
 pub use tx::{
-    apply_transaction, AccountSet, EscrowCancel, EscrowCreate, EscrowFinish, OfferCancel,
-    OfferCreate, Payment, SetRegularKey, SignerListSet, TicketCreate, TransactionEngine, TrustSet,
+    apply_transaction, build_enable_amendment_pseudo_tx, is_pseudo_tx, AccountSet, Change,
+    EscrowCancel, EscrowCreate, EscrowFinish, OfferCancel, OfferCreate, Payment, SetRegularKey,
+    SignerListSet, TicketCreate, TransactionEngine, TrustSet,
 };
 pub use view::{
     ApplyResult, ApplyView, DeferredCredits, IouAdjustment, IouCreditEntry, OpenView,

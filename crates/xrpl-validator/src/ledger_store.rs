@@ -20,9 +20,9 @@ use xrpl_nodestore::{
 use xrpl_shamap::{LedgerHeader, SHAMap, LCF_NO_CONSENSUS_TIME};
 use xrpl_tx_engine::flags::{TF_GOT_MAJORITY, TF_LOST_MAJORITY};
 use xrpl_tx_engine::{
-    build_amendments_sle, create_account_root, feature_ids, read_enabled_amendments,
-    read_majorities, AmendmentTable, ApplyFlags, FeeSettings, Keylet, OpenView, ReadView, Rules,
-    TransactionEngine,
+    build_amendments_sle, build_enable_amendment_pseudo_tx, create_account_root, feature_ids,
+    read_enabled_amendments, read_majorities, AmendmentTable, ApplyFlags, FeeSettings, Keylet,
+    OpenView, ReadView, Rules, TransactionEngine,
 };
 
 use crate::config::ValidatorConfig;
@@ -59,7 +59,7 @@ pub struct LedgerManager {
     fees: FeeSettings,
     network_id: Option<u32>,
     tx_sets_cache: HashMap<Hash256, TxSet>,
-    pending_flag_votes: Vec<Vec<Hash256>>,
+    pending_flag_votes: Option<Vec<Vec<Hash256>>>,
     validated_meta_path: Option<PathBuf>,
 }
 
@@ -184,7 +184,7 @@ impl LedgerManager {
             fees,
             network_id,
             tx_sets_cache: HashMap::new(),
-            pending_flag_votes: Vec::new(),
+            pending_flag_votes: None,
             validated_meta_path,
         };
         mgr.seq_to_hash.insert(1, lcl_hash);
@@ -307,7 +307,7 @@ impl LedgerManager {
             fees,
             network_id,
             tx_sets_cache: HashMap::new(),
-            pending_flag_votes: Vec::new(),
+            pending_flag_votes: None,
             validated_meta_path,
         };
         mgr.cache_snapshot(max_hash, snap);
@@ -470,7 +470,53 @@ impl LedgerManager {
 
     /// Stores trusted amendment votes for the next flag-ledger close (`seq % 256 == 0`).
     pub fn set_pending_flag_votes(&mut self, votes: Vec<Vec<Hash256>>) {
-        self.pending_flag_votes = votes;
+        self.pending_flag_votes = Some(votes);
+    }
+
+    /// Generates serialized `EnableAmendment` pseudo-transactions pre-consensus for a
+    /// flag ledger (`(parent_header.ledger_seq + 1) % 256 == 0`) from UNL validation votes.
+    pub fn build_flag_amendment_pseudo_txs(
+        &mut self,
+        parent_header: &LedgerHeader,
+        votes: &[Vec<Hash256>],
+    ) -> Result<Vec<Vec<u8>>, ValidatorError> {
+        let target_seq = parent_header.ledger_seq.saturating_add(1);
+        if !target_seq.is_multiple_of(256) {
+            return Ok(Vec::new());
+        }
+        let Some(parent_snap) = self.get_snapshot(&parent_header.hash256())? else {
+            return Ok(Vec::new());
+        };
+        let sle = parent_snap
+            .state_map
+            .try_get(Keylet::amendments().key.as_bytes())?
+            .map(xrpl_codec::deserialize)
+            .transpose()?;
+        let enabled_set: BTreeSet<Hash256> = sle
+            .as_ref()
+            .map(read_enabled_amendments)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let majorities_map: BTreeMap<Hash256, u32> = sle
+            .as_ref()
+            .map(read_majorities)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+        let actions = self.amendment_table.do_unl_voting(
+            parent_header.close_time,
+            &enabled_set,
+            &majorities_map,
+            votes,
+        );
+        let mut out = Vec::with_capacity(actions.len());
+        for act in actions {
+            let tx = build_enable_amendment_pseudo_tx(act.amendment, target_seq, act.flags)?;
+            out.push(xrpl_codec::serialize(&tx)?);
+        }
+        Ok(out)
     }
 
     /// Marks `ledger_hash` (and its verified ancestor chain) as validated.
@@ -624,6 +670,14 @@ impl LedgerManager {
 
     /// Switches LCL to an already-acquired preferred ledger (`SwitchedLedger`).
     pub fn switch_lcl(&mut self, hash: Hash256, seq: u32) {
+        if self.validated_seqs.contains(&seq) && self.seq_to_hash.get(&seq) != Some(&hash) {
+            tracing::warn!(
+                %hash,
+                seq,
+                "refusing switch_lcl onto conflicting branch at already-validated seq"
+            );
+            return;
+        }
         self.lcl_hash = hash;
         self.lcl_seq = seq;
         self.seq_to_hash
@@ -716,9 +770,12 @@ impl LedgerManager {
         close_time: u32,
     ) -> Result<(), ValidatorError> {
         if !view.seq().is_multiple_of(256) {
+            self.pending_flag_votes = None;
             return Ok(());
         }
-        let votes = std::mem::take(&mut self.pending_flag_votes);
+        let Some(votes) = self.pending_flag_votes.take() else {
+            return Ok(());
+        };
         let sle = view.read(&Keylet::amendments())?;
         let mut enabled_vec = sle
             .as_ref()
@@ -1559,6 +1616,7 @@ mod tests {
             .unwrap();
         mgr.switch_lcl(fork_hash, 2);
 
+        assert_eq!(mgr.lcl(), (2, h2));
         assert_eq!(
             mgr.get_snapshot_by_seq(2).unwrap().unwrap().header.hash,
             h2.0

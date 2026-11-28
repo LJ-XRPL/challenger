@@ -4,7 +4,7 @@
 
 use xrpl_codec::{
     multisign_digest, serialize_for_signing, sf, transaction_id, verify_multisigner,
-    verify_transaction_signature, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N,
+    verify_transaction_signature, CodecError, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N,
 };
 use xrpl_crypto::{AccountId, Hash256, PublicKey};
 
@@ -20,6 +20,7 @@ use crate::helpers::{
 use crate::invariants::{enforce_invariants, InvariantScope, TxInvariantCheck};
 use crate::keylet::Keylet;
 use crate::ter::TER;
+use crate::tx::is_pseudo_tx;
 use crate::view::{ApplyResult, ApplyView, OpenView, ReadView, Sandbox};
 
 /// Stateless validation context (`rippled::PreflightContext`).
@@ -251,21 +252,28 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         return feat_ter;
     }
 
+    let pseudo = is_pseudo_tx(ctx.tx);
+    if pseudo && (ctx.tx.flags() & TF_INNER_BATCH_TXN) != 0 {
+        return TER::TemInvalidFlag;
+    }
+
     // preflight0
     if ctx.tx_id.is_zero() {
         return TER::TemInvalid;
     }
-    if let Some(node_nid) = ctx.network_id {
-        let tx_nid = ctx.tx.get_u32(&sf::NETWORK_ID);
-        if node_nid <= 1024 {
-            if tx_nid.is_some() {
-                return TER::TelNetworkIdMakesTxNonCanonical;
-            }
-        } else {
-            match tx_nid {
-                None => return TER::TelRequiresNetworkId,
-                Some(n) if n != node_nid => return TER::TelWrongNetwork,
-                Some(_) => {}
+    if !pseudo || ctx.tx.contains(&sf::NETWORK_ID) {
+        if let Some(node_nid) = ctx.network_id {
+            let tx_nid = ctx.tx.get_u32(&sf::NETWORK_ID);
+            if node_nid <= 1024 {
+                if tx_nid.is_some() {
+                    return TER::TelNetworkIdMakesTxNonCanonical;
+                }
+            } else {
+                match tx_nid {
+                    None => return TER::TelRequiresNetworkId,
+                    Some(n) if n != node_nid => return TER::TelWrongNetwork,
+                    Some(_) => {}
+                }
             }
         }
     }
@@ -274,23 +282,25 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
     }
 
     // preflight1
-    match ctx.tx.get_account(&sf::ACCOUNT) {
-        Some(a) if !a.is_zero() => {}
-        _ => return TER::TemBadSrcAccount,
-    }
-    match ctx.tx.get_amount(&sf::FEE) {
-        Some(STAmount::Xrp { drops, negative }) if !negative && drops <= K_MAX_NATIVE_N => {}
-        _ => return TER::TemBadFee,
-    }
-    if let Some(pk) = ctx.tx.get_vl(&sf::SIGNING_PUB_KEY) {
-        if !pk.is_empty() && PublicKey::from_slice(pk).is_err() {
-            return TER::TemBadSignature;
+    if !pseudo {
+        match ctx.tx.get_account(&sf::ACCOUNT) {
+            Some(a) if !a.is_zero() => {}
+            _ => return TER::TemBadSrcAccount,
         }
-    }
-    let is_ticket =
-        ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0) == 0 && ctx.tx.contains(&sf::TICKET_SEQUENCE);
-    if is_ticket && ctx.tx.contains(&sf::ACCOUNT_TXN_ID) {
-        return TER::TemInvalid;
+        match ctx.tx.get_amount(&sf::FEE) {
+            Some(STAmount::Xrp { drops, negative }) if !negative && drops <= K_MAX_NATIVE_N => {}
+            _ => return TER::TemBadFee,
+        }
+        if let Some(pk) = ctx.tx.get_vl(&sf::SIGNING_PUB_KEY) {
+            if !pk.is_empty() && PublicKey::from_slice(pk).is_err() {
+                return TER::TemBadSignature;
+            }
+        }
+        let is_ticket = ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0) == 0
+            && ctx.tx.contains(&sf::TICKET_SEQUENCE);
+        if is_ticket && ctx.tx.contains(&sf::ACCOUNT_TXN_ID) {
+            return TER::TemInvalid;
+        }
     }
 
     let tx_pf = transactor.preflight(ctx);
@@ -299,9 +309,11 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
     }
 
     // preflight2
-    let sig_ter = check_preflight_signatures(ctx.tx, ctx.flags, ctx.rules);
-    if !sig_ter.is_tes_success() {
-        return sig_ter;
+    if !pseudo {
+        let sig_ter = check_preflight_signatures(ctx.tx, ctx.flags, ctx.rules);
+        if !sig_ter.is_tes_success() {
+            return sig_ter;
+        }
     }
 
     transactor.preflight_sig_validated(ctx)
@@ -666,6 +678,38 @@ pub fn apply_with_transactor<T: Transactor + ?Sized>(
     network_id: Option<u32>,
 ) -> Result<ApplyResult, TxEngineError> {
     let tx_id = transaction_id(tx)?;
+    match apply_with_transactor_inner(
+        transactor,
+        open_view,
+        tx,
+        tx_id,
+        flags,
+        load_fee_track,
+        network_id,
+    ) {
+        Ok(res) => Ok(res),
+        Err(TxEngineError::Codec(CodecError::AmountOverflow | CodecError::DivisionByZero)) => {
+            Ok(ApplyResult {
+                ter: TER::TefException,
+                applied: false,
+                meta: None,
+                tx_id,
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn apply_with_transactor_inner<T: Transactor + ?Sized>(
+    transactor: &T,
+    open_view: &mut OpenView,
+    tx: &STObject,
+    tx_id: Hash256,
+    flags: ApplyFlags,
+    load_fee_track: Option<&LoadFeeTrack>,
+    network_id: Option<u32>,
+) -> Result<ApplyResult, TxEngineError> {
+    let pseudo = is_pseudo_tx(tx);
 
     // ---- Stage 1: Preflight ----
     let pf_ctx = PreflightContext {
@@ -693,16 +737,25 @@ pub fn apply_with_transactor<T: Transactor + ?Sized>(
         flags,
     };
 
-    let mut preclaim_ter = check_seq_proxy(open_view, tx)?;
-    if preclaim_ter.is_tes_success() {
-        preclaim_ter = check_prior_tx_and_last_ledger(open_view, tx, &tx_id)?;
-    }
-    if preclaim_ter.is_tes_success() {
-        preclaim_ter = check_sign(open_view, tx, flags)?;
-    }
+    let mut preclaim_ter = if pseudo {
+        if open_view.tx_exists(&tx_id) {
+            TER::TefAlready
+        } else {
+            TER::TesSuccess
+        }
+    } else {
+        let mut ter = check_seq_proxy(open_view, tx)?;
+        if ter.is_tes_success() {
+            ter = check_prior_tx_and_last_ledger(open_view, tx, &tx_id)?;
+        }
+        if ter.is_tes_success() {
+            ter = check_sign(open_view, tx, flags)?;
+        }
+        ter
+    };
 
     let base_fee = transactor.calculate_base_fee(&pc_ctx);
-    if preclaim_ter.is_tes_success() {
+    if !pseudo && preclaim_ter.is_tes_success() {
         preclaim_ter = check_fee(open_view, tx, base_fee, flags, load_fee_track)?;
     }
     if preclaim_ter.is_tes_success() {
@@ -730,8 +783,11 @@ pub fn apply_with_transactor<T: Transactor + ?Sized>(
     };
 
     let mut sandbox = Sandbox::new(open_view, flags);
-    let (pre_fee_balance, mut fee_charged) =
-        consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?;
+    let (pre_fee_balance, mut fee_charged) = if pseudo {
+        (0, 0)
+    } else {
+        consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?
+    };
 
     let mut result = if preclaim_ter.is_tes_success() {
         let mut apply_ctx = ApplyContext {
