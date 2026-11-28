@@ -112,9 +112,12 @@ async fn main() -> ExitCode {
 
     if let Some(rpc_addr) = running.handle().rpc_addr() {
         eprintln!(
-            "xrpl-validator dashboard: http://{}:{}/dashboard",
-            dashboard_host(),
-            rpc_addr.port()
+            "xrpl-validator dashboard: http://{}/dashboard",
+            if rpc_addr.ip().is_unspecified() {
+                format!("{}:{}", dashboard_host(), rpc_addr.port())
+            } else {
+                rpc_addr.to_string()
+            }
         );
     }
 

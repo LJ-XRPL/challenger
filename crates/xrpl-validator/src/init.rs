@@ -70,7 +70,7 @@ pub struct InitNodeInfo {
     pub rpc_addr: SocketAddr,
     /// Bound P2P overlay socket address.
     pub peer_addr: SocketAddr,
-    /// Operator dashboard URL (`http://<dashboard_host()>:<rpc_port>/dashboard`).
+    /// Operator dashboard URL at the configured bind address.
     pub dashboard_url: String,
 }
 
@@ -92,6 +92,11 @@ pub struct InitSummary {
 pub fn run_init(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
     if args.cluster == 0 {
         return Err(ValidatorError::Config("--cluster must be >= 1".to_owned()));
+    }
+    if args.rpc_ip.is_unspecified() {
+        return Err(ValidatorError::Config(
+            "--rpc-ip must name a specific bind address".to_owned(),
+        ));
     }
 
     let count_u16 = u16::try_from(args.cluster - 1).map_err(|_| {
@@ -189,7 +194,7 @@ pub fn run_init(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
             public_key: pubkeys[i],
             rpc_addr,
             peer_addr,
-            dashboard_url: format!("http://{}:{rpc_port}/dashboard", dashboard_host()),
+            dashboard_url: format!("http://{rpc_addr}/dashboard"),
         });
     }
 
@@ -222,7 +227,12 @@ fn render_xrpld_cfg(
     let _ = writeln!(out, "[port_rpc_admin_local]");
     let _ = writeln!(out, "port = {}", rpc_addr.port());
     let _ = writeln!(out, "ip = {}", rpc_addr.ip());
-    let _ = writeln!(out, "admin = 127.0.0.1");
+    let admin_ip = if rpc_addr.is_ipv4() {
+        "127.0.0.1"
+    } else {
+        "::1"
+    };
+    let _ = writeln!(out, "admin = {admin_ip}");
     let _ = writeln!(out, "protocol = http");
     let _ = writeln!(out);
     let _ = writeln!(out, "[port_peer]");
@@ -316,12 +326,13 @@ mod tests {
         assert!(summary.nodes[0].dir.join("db").join("nudb").is_dir());
         assert_eq!(
             summary.nodes[0].dashboard_url,
-            format!("http://{}:5505/dashboard", dashboard_host())
+            "http://127.0.0.1:5505/dashboard"
         );
 
         let raw = fs::read_to_string(&summary.nodes[0].config_path).unwrap();
         let cfg = ValidatorConfig::from_ini_str(&raw, &summary.nodes[0].dir).unwrap();
-        assert_eq!(cfg.rpc_addr, Some("0.0.0.0:5505".parse().unwrap()));
+        assert_eq!(cfg.rpc_addr, Some("127.0.0.1:5505".parse().unwrap()));
+        assert_eq!(cfg.rpc_admin, ["127.0.0.1"]);
         assert_eq!(cfg.peer_addr, "127.0.0.1:52235".parse().unwrap());
         assert_eq!(cfg.peer_transport, TransportMode::Tls);
         assert_eq!(cfg.amendments.len(), 96);
@@ -371,7 +382,7 @@ mod tests {
             let cfg = ValidatorConfig::from_ini_str(&raw, &node.dir).unwrap();
             assert_eq!(
                 cfg.rpc_addr,
-                Some(format!("0.0.0.0:{}", 15000 + i).parse().unwrap())
+                Some(format!("127.0.0.1:{}", 15000 + i).parse().unwrap())
             );
             assert_eq!(
                 cfg.peer_addr,
@@ -384,7 +395,7 @@ mod tests {
             assert_eq!(cfg.amendments.len(), 96);
             assert_eq!(
                 node.dashboard_url,
-                format!("http://{}:{}/dashboard", dashboard_host(), 15000 + i)
+                format!("http://127.0.0.1:{}/dashboard", 15000 + i)
             );
         }
 

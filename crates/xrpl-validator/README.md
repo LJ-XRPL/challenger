@@ -67,7 +67,7 @@ let summary = run_init(&InitArgs {
 | --- | --- |
 | `[server]` | Names of `[port_*]` sections to bind. |
 | `[port_*]` | `port`, `ip`, `admin`, `protocol` (`http` / `peer` / `ws`), optional `tls`. |
-| `[peer_tls]` | `plain`, `tls`, or `auto`. Default if absent: `Plain`. |
+| `[peer_tls]` | `plain`, `tls`, or `auto`. Default if absent: `Tls`. |
 | `[node_db]` | `type`, `path`, `online_delete`, `advisory_delete`, `fast_load`. |
 | `[database_path]` | Database directory. |
 | `[debug_logfile]` | Tracing file (binary falls back to stderr). |
@@ -129,7 +129,7 @@ The HTTP listener (the RPC port) also serves:
 | `GET /api/telemetry` | JSON `TelemetrySnapshot` (node, consensus, ledger, peers, overlay counters). |
 | `GET /metrics` | Prometheus 0.0.4 text from `render_prometheus_metrics`. |
 
-The host printed in dashboard URLs is not necessarily the bind address. `dashboard_host()` reads `XRPL_DASHBOARD_HOST` (`DASHBOARD_HOST_ENV`), then, if that is unset or empty, this machine's Tailscale DNS name when the `tailscale` CLI is installed and logged in, then `127.0.0.1`. That string is only for printed URLs. Write them as `http://<host>:<rpc_port>/dashboard`. The server still binds `rpc_ip` from the config (`0.0.0.0` by default from `init`).
+The generated HTTP listener and its admin allowlist default to loopback, and `init` rejects unspecified RPC bind addresses. HTTP `submit`, `feature` (including reads), and `consensus_info` require a TCP client address matching the selected HTTP port's `admin` IP or CIDR list. An empty list grants no admin privileges. Forwarded headers are not used for authorization: do not expose this listener through a proxy on an allowed address. Read-only public ledger RPCs and dashboard routes do not require an admin match.
 
 ## `init` subcommand
 

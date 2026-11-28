@@ -380,6 +380,11 @@ impl ValidationTracker {
         self.trusted_unl.keys().copied().collect()
     }
 
+    /// Returns the public keys in the active UNL (master keys when manifests are used).
+    pub fn trusted_keys(&self) -> impl Iterator<Item = &NodePublicKey> {
+        self.trusted_unl.values()
+    }
+
     /// Returns `true` if `node_id` is in the trusted UNL.
     #[must_use]
     pub fn is_trusted(&self, node_id: &[u8; 20]) -> bool {
@@ -717,6 +722,25 @@ impl ValidationTracker {
         });
         self.last_ledger
             .retain(|node_id, _| self.current.contains_key(node_id));
+    }
+
+    /// Returns voting validations for the exact ledger, excluding the Negative UNL.
+    pub fn voting_validations<'a>(
+        &'a self,
+        ledger_hash: &Hash256,
+        ledger_seq: u32,
+    ) -> impl Iterator<Item = &'a SignedValidation> {
+        self.by_ledger
+            .get(ledger_hash)
+            .into_iter()
+            .flatten()
+            .filter_map(move |(node_id, val)| {
+                (val.ledger_seq == ledger_seq
+                    && val.is_full
+                    && self.is_trusted(node_id)
+                    && !self.negative_unl.contains(node_id))
+                .then_some(val)
+            })
     }
 
     /// Returns the number of trusted **full** validations for `ledger_hash`

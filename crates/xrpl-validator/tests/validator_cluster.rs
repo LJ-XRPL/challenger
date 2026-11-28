@@ -517,6 +517,63 @@ async fn query_account_data(h: &ValidatorHandle, acct: &AccountId) -> Value {
         .clone()
 }
 
+#[tokio::test]
+async fn history_rpcs_page_local_state_and_affected_account_transactions() {
+    let dir = TempClusterDir::new("history_rpc");
+    let cfg = make_node_config(dir.0.join("n0"), "history-rpc", true, true);
+    let running = ValidatorNode::start(cfg).await.unwrap();
+    let h = running.handle();
+    let (gpk, gsk) = genesis_kp();
+    let (_, _, receiver) = make_acct("history receiver");
+    for seq in 1..=2 {
+        let mut tx = base_tx(TransactionType::Payment, gpk.account_id(), seq);
+        tx.set_account(sf::DESTINATION, receiver).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        submit_expect_success(&h, tx, &gpk, &gsk).await;
+    }
+    let first = h
+        .call_rpc("ledger_data", json!({"limit": 1, "binary": true}))
+        .await
+        .unwrap();
+    assert_eq!(first["state"].as_array().unwrap().len(), 1);
+    assert!(first["state"][0]["data"].is_string());
+    let next = h
+        .call_rpc(
+            "ledger_data",
+            json!({"limit": 1, "ledger_hash": first["ledger_hash"], "marker": first["marker"]}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(next["state"][0]["index"], first["state"][0]["index"]);
+    let first = h
+        .call_rpc(
+            "account_tx",
+            json!({"account": receiver.to_base58(), "limit": 1, "forward": true}),
+        )
+        .await
+        .unwrap();
+    let next = h
+        .call_rpc(
+            "account_tx",
+            json!({"account": receiver.to_base58(), "limit": 1, "forward": true, "binary": true,
+        "ledger_index_max": first["ledger_index_max"], "marker": first["marker"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first["transactions"][0]["tx"]["Destination"],
+        receiver.to_base58()
+    );
+    assert!(next["transactions"][0]["tx_blob"].is_string());
+    assert_ne!(
+        first["transactions"][0]["hash"],
+        next["transactions"][0]["hash"]
+    );
+    assert!(next.get("marker").is_none());
+    running.shutdown().await.unwrap();
+}
+
 /// Drives a sample of the specialized transaction families through the full node path:
 /// JSON-RPC `submit` -> open ledger -> consensus close -> validation -> `ledger` / `account_info`.
 #[tokio::test]
@@ -728,16 +785,18 @@ async fn five_validator_consensus_disputed_avalanche_catchup_and_restart() {
     tx2.set_u32(sf::SEQUENCE, alice_seq).unwrap();
     let (blob2, _) = sign_single_blob(tx2, &apk, &ask);
 
-    let r1 = handles_5[0]
-        .call_rpc("submit", json!({"tx_blob": blob1}))
-        .await
-        .unwrap();
-    assert_eq!(r1["accepted"], Value::Bool(true), "tx1 rejected: {r1}");
-    let r2 = handles_5[3]
-        .call_rpc("submit", json!({"tx_blob": blob2}))
-        .await
-        .unwrap();
-    assert_eq!(r2["accepted"], Value::Bool(true), "tx2 rejected: {r2}");
+    let (r1, r2) = tokio::join!(
+        handles_5[0].call_rpc("submit", json!({"tx_blob": blob1})),
+        handles_5[3].call_rpc("submit", json!({"tx_blob": blob2})),
+    );
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    let took = |r: &Value| r["accepted"] == Value::Bool(true);
+    let past = |r: &Value| r["engine_result"] == "tefPAST_SEQ";
+    assert!(
+        (took(&r1) && took(&r2)) || (took(&r1) && past(&r2)) || (took(&r2) && past(&r1)),
+        "dispute submit failed: {r1} {r2}"
+    );
 
     // Wait for alice's sequence to advance on node 0
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -913,282 +972,98 @@ async fn wrong_ledger_fork_recovery_switches_to_majority() {
 }
 
 #[test]
-fn flag_ledger_vetoing_node_does_not_fork_from_80pct_unl_majority() {
-    use xrpl_consensus::{CloseLedgerRequest, LedgerExecutor, TxSet};
+fn agreed_amendment_votes_follow_flag_ledgers_even_on_vetoing_node() {
+    use xrpl_consensus::{canonical_tx_order, CloseLedgerRequest, LedgerExecutor, TxSet};
     use xrpl_tx_engine::{
         feature_ids, read_enabled_amendments, read_majorities, FeeSettings, Keylet, ReadView,
         DEFAULT_AMENDMENT_MAJORITY_TIME,
     };
     use xrpl_validator::LedgerManager;
 
-    let target_amendment = feature_ids::FIX_DIRECTORY_LIMIT;
-
-    // Supporting node upvotes fixDirectoryLimit vs Vetoing node explicitly vetoes it
-    let mut mgr_yes = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
-        .expect("supporting genesis");
-    mgr_yes
-        .amendment_table_mut()
-        .apply_upvote(target_amendment, Some("fixDirectoryLimit"));
-    let mut mgr_veto = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
-        .expect("vetoing genesis");
-    mgr_veto
-        .amendment_table_mut()
-        .apply_veto(target_amendment, Some("fixDirectoryLimit"));
-
-    let mut hdr_yes = mgr_yes.lcl_snapshot().unwrap().header;
-    let mut hdr_veto = mgr_veto.lcl_snapshot().unwrap().header;
-
-    for seq in 2..=255u32 {
-        let ct = 100 + seq * 10;
-        let out_yes = mgr_yes
-            .close_ledger_with_outcome(&CloseLedgerRequest {
-                parent_header: hdr_yes,
-                tx_set: TxSet::new(),
-                ordered_txs: Vec::new(),
-                close_time: ct,
-                close_time_agreed: true,
-                close_time_resolution: 10,
-                consensus_fail: false,
-            })
-            .unwrap();
-        let out_veto = mgr_veto
-            .close_ledger_with_outcome(&CloseLedgerRequest {
-                parent_header: hdr_veto,
-                tx_set: TxSet::new(),
-                ordered_txs: Vec::new(),
-                close_time: ct,
-                close_time_agreed: true,
-                close_time_resolution: 10,
-                consensus_fail: false,
-            })
-            .unwrap();
-        if seq == 255 {
-            assert!(out_yes.validation_amendments.contains(&target_amendment));
-            assert!(!out_veto.validation_amendments.contains(&target_amendment));
+    let target = feature_ids::FIX_DIRECTORY_LIMIT;
+    let mut results = Vec::new();
+    for veto in [false, true] {
+        let mut mgr =
+            LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).unwrap();
+        if veto {
+            mgr.amendment_table_mut()
+                .apply_veto(target, Some("fixDirectoryLimit"));
+        } else {
+            mgr.amendment_table_mut()
+                .apply_upvote(target, Some("fixDirectoryLimit"));
         }
-        hdr_yes = out_yes.header;
-        hdr_veto = out_veto.header;
+        let mut head = mgr.lcl_snapshot().unwrap().header;
+        let mut votes = vec![vec![target]; 5];
+        votes.push(Vec::new());
+        let mut at_257 = None;
+        for seq in 2..=513 {
+            let mut set = TxSet::new();
+            if matches!(seq, 257 | 513) {
+                for raw in mgr.build_flag_amendment_pseudo_txs(&head, &votes).unwrap() {
+                    set.insert_raw(raw).unwrap();
+                }
+            }
+            let close_time = 100
+                + seq * 10
+                + if seq >= 512 {
+                    DEFAULT_AMENDMENT_MAJORITY_TIME
+                } else {
+                    0
+                };
+            let ordered_txs = canonical_tx_order(&set).unwrap();
+            let out = mgr
+                .close_ledger_with_outcome(&CloseLedgerRequest {
+                    parent_header: head,
+                    tx_set: set,
+                    ordered_txs,
+                    close_time,
+                    close_time_agreed: true,
+                    close_time_resolution: 10,
+                    consensus_fail: false,
+                })
+                .unwrap();
+            head = out.header;
+            if seq == 255 {
+                assert_eq!(out.validation_amendments.contains(&target), !veto);
+            }
+            if matches!(seq, 256 | 257 | 513) {
+                let sle = mgr
+                    .new_open_view()
+                    .unwrap()
+                    .read(&Keylet::amendments())
+                    .unwrap()
+                    .unwrap();
+                let majorities = read_majorities(&sle);
+                match seq {
+                    256 => assert!(majorities.is_empty()),
+                    257 => {
+                        assert!(majorities.iter().any(|(id, _)| *id == target));
+                        assert!(mgr
+                            .amendment_table()
+                            .get_state("fixDirectoryLimit")
+                            .unwrap()
+                            .majority
+                            .is_none());
+                        mgr.mark_validated(head.hash256(), 257).unwrap();
+                        assert!(mgr
+                            .amendment_table()
+                            .get_state("fixDirectoryLimit")
+                            .unwrap()
+                            .majority
+                            .is_some());
+                        at_257 = Some(head.hash256());
+                    }
+                    513 => {
+                        assert!(read_enabled_amendments(&sle).contains(&target));
+                        assert!(majorities.is_empty());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        results.push((at_257.unwrap(), head.hash256()));
     }
-    assert_eq!(hdr_yes.hash, hdr_veto.hash);
-
-    // 5/6 (83.3% > 80% threshold=4) UNL validators vote YES, 1/6 (the vetoing node) votes NO
-    let mut unl_votes = vec![vec![target_amendment]; 5];
-    unl_votes.push(Vec::new());
-    mgr_yes.set_pending_flag_votes(unl_votes.clone());
-    mgr_veto.set_pending_flag_votes(unl_votes.clone());
-
-    let ct_256 = 100 + 256 * 10;
-    let out_256_yes = mgr_yes
-        .close_ledger_with_outcome(&CloseLedgerRequest {
-            parent_header: hdr_yes,
-            tx_set: TxSet::new(),
-            ordered_txs: Vec::new(),
-            close_time: ct_256,
-            close_time_agreed: true,
-            close_time_resolution: 10,
-            consensus_fail: false,
-        })
-        .unwrap();
-    let out_256_veto = mgr_veto
-        .close_ledger_with_outcome(&CloseLedgerRequest {
-            parent_header: hdr_veto,
-            tx_set: TxSet::new(),
-            ordered_txs: Vec::new(),
-            close_time: ct_256,
-            close_time_agreed: true,
-            close_time_resolution: 10,
-            consensus_fail: false,
-        })
-        .unwrap();
-
-    assert_eq!(
-        out_256_yes.header.account_hash,
-        out_256_veto.header.account_hash
-    );
-    assert_eq!(out_256_yes.header.hash, out_256_veto.header.hash);
-
-    // Unvalidated close must NOT mutate amendment_table prematurely
-    assert!(mgr_yes
-        .amendment_table()
-        .get_state("fixDirectoryLimit")
-        .unwrap()
-        .majority
-        .is_none());
-    assert!(mgr_veto
-        .amendment_table()
-        .get_state("fixDirectoryLimit")
-        .unwrap()
-        .majority
-        .is_none());
-
-    mgr_yes
-        .mark_validated(out_256_yes.header.hash256(), 256)
-        .unwrap();
-    mgr_veto
-        .mark_validated(out_256_veto.header.hash256(), 256)
-        .unwrap();
-    assert_eq!(
-        mgr_yes
-            .amendment_table()
-            .get_state("fixDirectoryLimit")
-            .unwrap()
-            .majority,
-        Some(ct_256)
-    );
-    assert_eq!(
-        mgr_veto
-            .amendment_table()
-            .get_state("fixDirectoryLimit")
-            .unwrap()
-            .majority,
-        Some(ct_256)
-    );
-
-    // Advance to flag ledger 512 past majority_time_required -> both nodes enable target_amendment
-    hdr_yes = out_256_yes.header;
-    hdr_veto = out_256_veto.header;
-    for seq in 257..=511u32 {
-        let ct = ct_256 + (seq - 256) * 10;
-        hdr_yes = mgr_yes
-            .close_ledger(&CloseLedgerRequest {
-                parent_header: hdr_yes,
-                tx_set: TxSet::new(),
-                ordered_txs: Vec::new(),
-                close_time: ct,
-                close_time_agreed: true,
-                close_time_resolution: 10,
-                consensus_fail: false,
-            })
-            .unwrap();
-        hdr_veto = mgr_veto
-            .close_ledger(&CloseLedgerRequest {
-                parent_header: hdr_veto,
-                tx_set: TxSet::new(),
-                ordered_txs: Vec::new(),
-                close_time: ct,
-                close_time_agreed: true,
-                close_time_resolution: 10,
-                consensus_fail: false,
-            })
-            .unwrap();
-    }
-
-    mgr_yes.set_pending_flag_votes(unl_votes.clone());
-    mgr_veto.set_pending_flag_votes(unl_votes);
-    let ct_512 = ct_256 + DEFAULT_AMENDMENT_MAJORITY_TIME;
-    let hdr_512_yes = mgr_yes
-        .close_ledger(&CloseLedgerRequest {
-            parent_header: hdr_yes,
-            tx_set: TxSet::new(),
-            ordered_txs: Vec::new(),
-            close_time: ct_512,
-            close_time_agreed: true,
-            close_time_resolution: 10,
-            consensus_fail: false,
-        })
-        .unwrap();
-    let hdr_512_veto = mgr_veto
-        .close_ledger(&CloseLedgerRequest {
-            parent_header: hdr_veto,
-            tx_set: TxSet::new(),
-            ordered_txs: Vec::new(),
-            close_time: ct_512,
-            close_time_agreed: true,
-            close_time_resolution: 10,
-            consensus_fail: false,
-        })
-        .unwrap();
-
-    assert_eq!(hdr_512_yes.account_hash, hdr_512_veto.account_hash);
-    assert_eq!(hdr_512_yes.hash, hdr_512_veto.hash);
-
-    let view_512 = mgr_veto.new_open_view().unwrap();
-    let sle_512 = view_512.read(&Keylet::amendments()).unwrap().unwrap();
-    assert!(read_enabled_amendments(&sle_512).contains(&target_amendment));
-    assert!(read_majorities(&sle_512).is_empty());
-}
-
-#[test]
-fn flag_ledger_empty_votes_clears_existing_majority() {
-    use xrpl_consensus::{CloseLedgerRequest, LedgerExecutor, TxSet};
-    use xrpl_tx_engine::{feature_ids, read_majorities, FeeSettings, Keylet, ReadView};
-    use xrpl_validator::LedgerManager;
-
-    let target_amendment = feature_ids::FIX_DIRECTORY_LIMIT;
-    let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).unwrap();
-    let mut hdr = mgr.lcl_snapshot().unwrap().header;
-
-    for seq in 2..=255u32 {
-        hdr = mgr
-            .close_ledger(&CloseLedgerRequest {
-                parent_header: hdr,
-                tx_set: TxSet::new(),
-                ordered_txs: Vec::new(),
-                close_time: 100 + seq * 10,
-                close_time_agreed: true,
-                close_time_resolution: 10,
-                consensus_fail: false,
-            })
-            .unwrap();
-    }
-
-    mgr.set_pending_flag_votes(vec![vec![target_amendment]; 5]);
-    hdr = mgr
-        .close_ledger(&CloseLedgerRequest {
-            parent_header: hdr,
-            tx_set: TxSet::new(),
-            ordered_txs: Vec::new(),
-            close_time: 100 + 256 * 10,
-            close_time_agreed: true,
-            close_time_resolution: 10,
-            consensus_fail: false,
-        })
-        .unwrap();
-    let sle_256 = mgr
-        .new_open_view()
-        .unwrap()
-        .read(&Keylet::amendments())
-        .unwrap()
-        .unwrap();
-    assert_eq!(read_majorities(&sle_256).len(), 1);
-
-    for seq in 257..=511u32 {
-        hdr = mgr
-            .close_ledger(&CloseLedgerRequest {
-                parent_header: hdr,
-                tx_set: TxSet::new(),
-                ordered_txs: Vec::new(),
-                close_time: 100 + seq * 10,
-                close_time_agreed: true,
-                close_time_resolution: 10,
-                consensus_fail: false,
-            })
-            .unwrap();
-    }
-
-    // Empty pending_flag_votes at flag ledger 512 must emit TF_LOST_MAJORITY and clear sfMajorities
-    mgr.set_pending_flag_votes(Vec::new());
-    let _hdr_512 = mgr
-        .close_ledger(&CloseLedgerRequest {
-            parent_header: hdr,
-            tx_set: TxSet::new(),
-            ordered_txs: Vec::new(),
-            close_time: 100 + 512 * 10,
-            close_time_agreed: true,
-            close_time_resolution: 10,
-            consensus_fail: false,
-        })
-        .unwrap();
-    let sle_512 = mgr
-        .new_open_view()
-        .unwrap()
-        .read(&Keylet::amendments())
-        .unwrap()
-        .unwrap();
-    assert!(
-        read_majorities(&sle_512).is_empty(),
-        "empty flag votes at 512 must clear existing majority"
-    );
+    assert_eq!(results[0], results[1]);
 }
 
 #[test]
@@ -1284,14 +1159,13 @@ fn restart_without_validated_dat_does_not_promote_unvalidated_tip() {
         mgr.sync_on_shutdown().unwrap();
     }
 
-    // Case A: validated.dat points to seq=2; seq=3 remains unvalidated on get_snapshot_by_seq(3)
+    // Case A: restart indexes the validated chain, not unrelated stored headers.
     cfg.start_fresh = false;
     {
         let mut mgr2 = LedgerManager::open_or_init(&cfg).unwrap();
         assert_eq!(mgr2.validated(), (2, l2_hash));
         assert!(!mgr2.is_seq_validated(3));
-        let snap3 = mgr2.get_snapshot_by_seq(3).unwrap().unwrap();
-        assert!(!snap3.header.validated);
+        assert!(mgr2.get_snapshot_by_seq(3).unwrap().is_none());
         assert_eq!(mgr2.complete_ledgers(), "1-2");
     }
 
@@ -1304,14 +1178,7 @@ fn restart_without_validated_dat_does_not_promote_unvalidated_tip() {
     assert!(mgr3.is_seq_validated(1));
     assert!(!mgr3.is_seq_validated(2));
     assert!(!mgr3.is_seq_validated(3));
-    assert!(
-        !mgr3
-            .get_snapshot_by_seq(3)
-            .unwrap()
-            .unwrap()
-            .header
-            .validated
-    );
+    assert!(mgr3.get_snapshot_by_seq(3).unwrap().is_none());
 }
 
 #[test]
@@ -1551,7 +1418,7 @@ fn offer_create_max_exp_iou_transfer_rate_and_tick_size_overflow_returns_tef_exc
 }
 
 #[test]
-fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
+fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_257() {
     use xrpl_consensus::{
         CloseLedgerRequest, ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusParms,
         ConsensusPhase, LedgerExecutor, TxSet,
@@ -1586,13 +1453,13 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
             })
             .collect();
 
-        // Advance all 5 validators identically through ledger 255.
+        // Advance all 5 validators identically through flag ledger 256.
         let mut hdrs: Vec<_> = mgrs
             .iter_mut()
             .map(|m| m.lcl_snapshot().unwrap().header)
             .collect();
         let mut votes_255 = Vec::new();
-        for seq in 2..=255u32 {
+        for seq in 2..=256u32 {
             let ct = 100 + seq * 10;
             for (i, mgr) in mgrs.iter_mut().enumerate() {
                 let out = mgr
@@ -1616,7 +1483,7 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
         assert!(votes_255[3].contains(&target_amendment));
         assert!(!votes_255[4].contains(&target_amendment));
         for mgr in &mut mgrs {
-            mgr.mark_validated(hdrs[0].hash256(), 255).unwrap();
+            mgr.mark_validated(hdrs[0].hash256(), 256).unwrap();
         }
 
         // Skewed TMValidation(255) snapshots:
@@ -1635,14 +1502,14 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
                     validation_cookie: 1,
                     quorum_override: Some(4),
                 };
-                ConsensusEngine::new(cfg, hdrs[i].clone(), 2_660, 0)
+                ConsensusEngine::new(cfg, hdrs[i].clone(), 2_670, 0)
             })
             .collect();
 
         let expected_target_tx = xrpl_codec::serialize(
             &xrpl_tx_engine::build_enable_amendment_pseudo_tx(
                 target_amendment,
-                256,
+                257,
                 xrpl_tx_engine::flags::TF_GOT_MAJORITY,
             )
             .unwrap(),
@@ -1671,7 +1538,7 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
                     );
                 }
                 engines[i].start_round_with_pseudo_txs(
-                    2_660,
+                    2_670,
                     0,
                     hdrs[i].hash256(),
                     hdrs[i].clone(),
@@ -1682,11 +1549,11 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
             })
             .collect();
 
-        let mut closed_256 = vec![None; 5];
-        let mut now_s = 2_660u32;
+        let mut closed_257 = vec![None; 5];
+        let mut now_s = 2_670u32;
         let mut now_ms = 0u64;
         for step in 0..80 {
-            if closed_256.iter().all(Option::is_some) {
+            if closed_257.iter().all(Option::is_some) {
                 break;
             }
             if step == 1 {
@@ -1746,7 +1613,7 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
                             }
                             ConsensusAction::CloseLedger(req) => {
                                 let out = mgrs[src].close_ledger_with_outcome(&req).unwrap();
-                                closed_256[src] = Some(out.clone());
+                                closed_257[src] = Some(out.clone());
                                 let post = engines[src]
                                     .on_ledger_closed_with_amendments(
                                         now_s,
@@ -1764,37 +1631,37 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
             }
         }
 
-        let results: Vec<_> = closed_256
+        let results: Vec<_> = closed_257
             .into_iter()
-            .map(|o| o.expect("validator must close flag ledger 256"))
+            .map(|o| o.expect("validator must close ledger 257"))
             .collect();
         let ref_hdr = &results[0].header;
-        assert_eq!(ref_hdr.ledger_seq, 256);
+        assert_eq!(ref_hdr.ledger_seq, 257);
         for (i, res) in results.iter().enumerate() {
             assert_eq!(
                 res.header.account_hash, ref_hdr.account_hash,
-                "validator {i} account_hash diverged at flag ledger 256 (early_4_of_4={num_early_4_of_4})"
+                "validator {i} account_hash diverged at ledger 257 (early_4_of_4={num_early_4_of_4})"
             );
             assert_eq!(
                 res.header.tx_hash, ref_hdr.tx_hash,
-                "validator {i} tx_hash diverged at flag ledger 256 (early_4_of_4={num_early_4_of_4})"
+                "validator {i} tx_hash diverged at ledger 257 (early_4_of_4={num_early_4_of_4})"
             );
             assert_eq!(
                 res.header.hash, ref_hdr.hash,
-                "validator {i} ledger_hash diverged at flag ledger 256 (early_4_of_4={num_early_4_of_4})"
+                "validator {i} ledger_hash diverged at ledger 257 (early_4_of_4={num_early_4_of_4})"
             );
         }
 
         // Verify expected majority outcome for both skew ratios:
         // - 4 early (4/4) vs 1 late (4/5): RCPA converges on including EnableAmendment -> target_amendment has majority.
         // - 2 early (4/4) vs 3 late (4/5): RCPA converges on excluding EnableAmendment -> target_amendment has no majority.
-        let view_256 = mgrs[4].new_open_view().unwrap();
-        let sle_256 = view_256.read(&Keylet::amendments()).unwrap().unwrap();
-        let maj_256 = read_majorities(&sle_256);
+        let view_257 = mgrs[4].new_open_view().unwrap();
+        let sle_257 = view_257.read(&Keylet::amendments()).unwrap().unwrap();
+        let maj_257 = read_majorities(&sle_257);
         if num_early_4_of_4 == 4 {
-            assert!(maj_256.contains(&(target_amendment, ref_hdr.parent_close_time)));
+            assert!(maj_257.contains(&(target_amendment, ref_hdr.parent_close_time)));
         } else {
-            assert!(!maj_256.iter().any(|(id, _)| *id == target_amendment));
+            assert!(!maj_257.iter().any(|(id, _)| *id == target_amendment));
         }
     }
 

@@ -81,13 +81,12 @@ All of the following are local except the last row, which is the only public-net
 - A `rippled` node dialing this node. Only the outbound direction has been run against `rippled` (gap (a)).
 - Staying connected to a `rippled` peer for longer than the 200-second probe window, TLS 1.2 against `rippled` (both live sessions negotiated TLS 1.3), and compressed frames from `rippled`.
 - Agreement of a ledger, transaction result, or validation produced by this node with a `rippled` node on a shared network. The probe checks signatures on what the network relays and re-hashes one ledger header. It does not build or validate a network ledger.
-- Fetching a UNL from a publisher, applying manifests, or discovering peers (gaps (b) and (c)).
-- Starting from a published network ledger instead of this program's own genesis (gap (d)).
-- The `rippled` JSON-RPC and WebSocket surface beyond the six methods above (gap (e)).
-- Reading or writing a NuDB or RocksDB node store (gap (f)).
-- Fee-escalating transaction queue, path-finding RPCs, and history deletion (gap (g)).
+- A live fetch of a publisher's validator list, live use of `mtENDPOINTS`, and acquiring a real network ledger. The code for a configured publisher, bounded endpoint dialing, and an operator-pinned bootstrap hash is in this tree. The passing test was local (gaps (b), (c), and (d)).
+- WebSocket, path-finding, and the rest of the `rippled` RPC surface. `ledger_data` and `account_tx` are implemented and were tested locally (gap (e)).
+- The validator opening a NuDB directory, a RocksDB directory, or `xrpl-bonneville` (gap (f)).
+- The fee queue. It is drafted in this tree and was not part of a passing test run. Path-finding RPCs and history deletion are still absent (gap (g)).
 - Behaviour of the five amendments marked `supported: false`, and of transaction types that are not wired (gap (h)).
-- HTTP authentication and timeouts (gap (i)).
+- A password on the HTTP port, read timeouts, and a connection cap. Admin methods are gated by the source-address allowlist, tested locally. An empty list denies access (gap (i)).
 - An external security audit. There has not been one. See [SECURITY.md](../SECURITY.md).
 
 ## Known gaps

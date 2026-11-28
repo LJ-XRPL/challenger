@@ -177,7 +177,7 @@ impl Default for InitArgs {
             dir: PathBuf::from("./xrpl-validator-data"),
             rpc_port: 5005,
             peer_port: 51235,
-            rpc_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            rpc_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             peer_tls: TransportMode::Tls,
             cluster: 1,
@@ -315,7 +315,7 @@ impl InitArgs {
          \x20 -d, --dir <path>      Output directory (default: ./xrpl-validator-data)\n\
          \x20 --rpc-port <port>     Base HTTP/RPC/Dashboard port (default: 5005)\n\
          \x20 --peer-port <port>    Base P2P overlay port (default: 51235)\n\
-         \x20 --rpc-ip <ip>         RPC/Dashboard bind IP (default: 0.0.0.0)\n\
+         \x20 --rpc-ip <ip>         RPC/Dashboard bind IP (default: 127.0.0.1)\n\
          \x20 --peer-ip <ip>        Peer bind IP (default: 127.0.0.1)\n\
          \x20 --peer-tls[=MODE]     Transport mode plain|tls|auto (default: tls)\n\
          \x20 --cluster [N]         Initialize N-node TLS UNL mesh (default 5 if bare)\n\
@@ -484,6 +484,8 @@ pub struct ValidatorKeysConfig {
 pub struct ValidatorConfig {
     /// HTTP JSON-RPC listen address (`[port_rpc_admin_local]`).
     pub rpc_addr: Option<SocketAddr>,
+    /// Admin allowlist from the selected HTTP port. An empty list grants no admin rights.
+    pub rpc_admin: Vec<String>,
     /// P2P overlay TCP listen address (`[port_peer]`).
     pub peer_addr: SocketAddr,
     /// Optional WebSocket admin listen address (`[port_ws_admin_local]`).
@@ -500,7 +502,7 @@ pub struct ValidatorConfig {
     pub debug_logfile: Option<PathBuf>,
     /// `[ssl_verify]` flag.
     pub ssl_verify: bool,
-    /// P2P overlay transport security mode (`Plain`, `Tls`, `Auto`; default `Plain`).
+    /// P2P overlay transport security mode (`Plain`, `Tls`, `Auto`; default `Tls`).
     pub peer_transport: TransportMode,
     /// Optional configured validator keys (`[validation_seed]` or `[validator_token]`).
     pub validator_keys: Option<ValidatorKeysConfig>,
@@ -510,6 +512,10 @@ pub struct ValidatorConfig {
     pub node_private_key: NodePrivateKey,
     /// Trusted UNL public keys from `[validators]`.
     pub validators: Vec<NodePublicKey>,
+    /// Publisher URL and pinned master key from the validator-list sections.
+    pub validator_list: Option<(String, NodePublicKey)>,
+    /// Operator-pinned published ledger hash used only on an uninitialized store.
+    pub bootstrap_ledger: Option<Hash256>,
     /// Outbound peer addresses from `[ips]`.
     pub ips: Vec<SocketAddr>,
     /// Persistent outbound peer addresses from `[ips_fixed]`.
@@ -582,6 +588,7 @@ impl ValidatorConfig {
         let nudb = db.join("nudb");
         Self {
             rpc_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5005)),
+            rpc_admin: vec![Ipv4Addr::LOCALHOST.to_string()],
             peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51235),
             ws_addr: None,
             ports: Vec::new(),
@@ -590,7 +597,7 @@ impl ValidatorConfig {
             resolved_node_db_path: nudb,
             debug_logfile: None,
             ssl_verify: false,
-            peer_transport: TransportMode::Plain,
+            peer_transport: TransportMode::Tls,
             validator_keys: Some(ValidatorKeysConfig {
                 public_key: node_public_key,
                 private_key: node_private_key.clone(),
@@ -599,6 +606,8 @@ impl ValidatorConfig {
             node_public_key,
             node_private_key,
             validators: vec![node_public_key],
+            validator_list: None,
+            bootstrap_ledger: None,
             ips: Vec::new(),
             ips_fixed: Vec::new(),
             amendments: Vec::new(),
@@ -626,9 +635,10 @@ impl ValidatorConfig {
         }
 
         let mut rpc_addr: Option<SocketAddr> = None;
+        let mut rpc_admin = Vec::new();
         let mut peer_addr: Option<SocketAddr> = None;
         let mut ws_addr: Option<SocketAddr> = None;
-        let mut peer_transport = TransportMode::Plain;
+        let mut peer_transport = TransportMode::Tls;
         let mut ports = Vec::new();
         let mut parsed_port_sections = BTreeSet::new();
 
@@ -643,6 +653,7 @@ impl ValidatorConfig {
                 assign_port_role(
                     &port_cfg,
                     &mut rpc_addr,
+                    &mut rpc_admin,
                     &mut peer_addr,
                     &mut ws_addr,
                     &mut peer_transport,
@@ -660,6 +671,7 @@ impl ValidatorConfig {
                 assign_port_role(
                     &port_cfg,
                     &mut rpc_addr,
+                    &mut rpc_admin,
                     &mut peer_addr,
                     &mut ws_addr,
                     &mut peer_transport,
@@ -728,6 +740,38 @@ impl ValidatorConfig {
             Vec::new()
         };
 
+        let validator_list = match (sections.get("validator_list_sites"), sections.get("validator_list_keys")) {
+            (None, None) => None,
+            (Some(sites), Some(keys)) if sites.len() == 1 && keys.len() == 1 => {
+                let url = &sites[0];
+                if !(url.starts_with("https://") || url.starts_with("http://"))
+                    || url.bytes().any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+                {
+                    return Err(ValidatorError::Config("invalid validator-list HTTP(S) URL".into()));
+                }
+                let key = hex::decode(&keys[0]).ok().and_then(|raw| NodePublicKey::from_slice(&raw).ok())
+                    .ok_or_else(|| ValidatorError::Config("invalid hexadecimal validator-list master key".into()))?;
+                Some((url.clone(), key))
+            }
+            _ => return Err(ValidatorError::Config("configure one [validator_list_sites] URL with one [validator_list_keys] master key".into())),
+        };
+        let bootstrap_ledger = match sections.get("bootstrap_ledger") {
+            None => None,
+            Some(lines) if lines.len() == 1 => Some(
+                lines[0]
+                    .parse::<Hash256>()
+                    .ok()
+                    .filter(|hash| !hash.is_zero())
+                    .ok_or_else(|| {
+                        ValidatorError::Config("invalid [bootstrap_ledger] hash".into())
+                    })?,
+            ),
+            Some(_) => {
+                return Err(ValidatorError::Config(
+                    "[bootstrap_ledger] requires one published hash".into(),
+                ))
+            }
+        };
         let ips = if let Some(lines) = sections.get("ips") {
             parse_socket_list("ips", lines)?
         } else {
@@ -798,6 +842,7 @@ impl ValidatorConfig {
 
         Ok(Self {
             rpc_addr,
+            rpc_admin,
             peer_addr,
             ws_addr,
             ports,
@@ -811,6 +856,8 @@ impl ValidatorConfig {
             node_public_key,
             node_private_key,
             validators,
+            validator_list,
+            bootstrap_ledger,
             ips,
             ips_fixed,
             amendments,
@@ -848,6 +895,7 @@ impl ValidatorConfig {
 fn assign_port_role(
     port_cfg: &PortConfig,
     rpc_addr: &mut Option<SocketAddr>,
+    rpc_admin: &mut Vec<String>,
     peer_addr: &mut Option<SocketAddr>,
     ws_addr: &mut Option<SocketAddr>,
     peer_transport: &mut TransportMode,
@@ -856,19 +904,10 @@ fn assign_port_role(
         .protocols
         .iter()
         .any(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"));
-    let has_peer_tls_proto = port_cfg
-        .protocols
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case("peer_tls"));
-    let has_tls_proto = port_cfg
-        .protocols
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case("tls"));
     let has_peer = port_cfg
         .protocols
         .iter()
-        .any(|p| p.eq_ignore_ascii_case("peer"))
-        || has_peer_tls_proto;
+        .any(|p| p.eq_ignore_ascii_case("peer") || p.eq_ignore_ascii_case("peer_tls"));
     let has_ws = port_cfg
         .protocols
         .iter()
@@ -876,13 +915,10 @@ fn assign_port_role(
 
     if has_peer || (port_cfg.name == "port_peer" && !has_http && !has_ws) {
         *peer_addr = Some(port_cfg.socket_addr());
-        if let Some(explicit) = port_cfg.tls {
-            *peer_transport = explicit;
-        } else if has_peer_tls_proto || (has_peer && has_tls_proto) {
-            *peer_transport = TransportMode::Tls;
-        }
+        *peer_transport = port_cfg.tls.unwrap_or(TransportMode::Tls);
     } else if has_http || (port_cfg.name.contains("rpc") && !has_ws) {
         *rpc_addr = Some(port_cfg.socket_addr());
+        rpc_admin.clone_from(&port_cfg.admin);
     } else if has_ws || port_cfg.name.contains("ws") {
         *ws_addr = Some(port_cfg.socket_addr());
     }
@@ -1354,13 +1390,13 @@ mod tests {
         let cfg = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
         assert_eq!(cfg.validator_keys.as_ref().unwrap().public_key, pk);
         assert_eq!(cfg.ips_fixed.len(), 2);
-        assert_eq!(cfg.peer_transport, TransportMode::Plain);
+        assert_eq!(cfg.peer_transport, TransportMode::Tls);
     }
 
     #[test]
-    fn parses_peer_tls_config_and_cli_while_preserving_plain_e2e_default() {
-        // 1. Standard E2E [port_peer] (`protocol = peer` + `[ssl_verify] 0`) MUST stay Plain.
-        let e2e_ini = "\
+    fn peer_defaults_to_tls_and_plain_requires_an_explicit_override() {
+        // Certificate verification settings must not switch off TLS transport.
+        let peer_ini = "\
 [server]
 port_rpc_admin_local
 port_peer
@@ -1379,9 +1415,12 @@ protocol = peer
 [ssl_verify]
 0
 ";
-        let e2e_cfg = ValidatorConfig::from_ini_str(e2e_ini, Path::new(".")).unwrap();
-        assert!(!e2e_cfg.ssl_verify);
-        assert_eq!(e2e_cfg.peer_transport, TransportMode::Plain);
+        let cfg = ValidatorConfig::from_ini_str(peer_ini, Path::new(".")).unwrap();
+        assert!(!cfg.ssl_verify);
+        assert_eq!(cfg.peer_transport, TransportMode::Tls);
+        let plain_ini = peer_ini.replace("protocol = peer", "protocol = peer\ntls = plain");
+        let plain_cfg = ValidatorConfig::from_ini_str(&plain_ini, Path::new(".")).unwrap();
+        assert_eq!(plain_cfg.peer_transport, TransportMode::Plain);
 
         // 2. [port_peer] `tls = true` / `tls = auto` / `ssl = 1`
         let tls_key_ini =
@@ -1463,11 +1502,11 @@ protocol = peer
         assert_eq!(cli_plain.peer_tls, Some(TransportMode::Plain));
         assert!(CliArgs::parse_from(["--peer-tls=invalid"]).is_err());
 
-        // CLI overrides file config
+        // CLI overrides the explicit plaintext file config.
         let tmp_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/validator_unit_tmp");
         fs::create_dir_all(&tmp_dir).unwrap();
         let tmp_path = tmp_dir.join(format!("cli_tls_test_{}.cfg", std::process::id()));
-        fs::write(&tmp_path, e2e_ini).unwrap();
+        fs::write(&tmp_path, &plain_ini).unwrap();
         let merged = ValidatorConfig::from_cli_and_file(
             &CliArgs::parse_from(["--conf", tmp_path.to_str().unwrap(), "--peer-tls=tls"]).unwrap(),
         )

@@ -23,7 +23,7 @@ Then talk to it:
 curl -s http://127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}'
 ```
 
-The HTTP port has no authentication and generated configs bind it to all interfaces. Read the [security section](docs/OPERATING.md#security) before running this on a machine other people can reach.
+The HTTP port has no password. `submit`, `feature`, and `consensus_info` require the caller to be on the admin allowlist. Generated configs allow loopback only and bind the listener to loopback. Read the [security section](docs/OPERATING.md#security) before running this on a machine other people can reach.
 
 ## What is in the box
 
@@ -37,7 +37,7 @@ The HTTP port has no authentication and generated configs bind it to all interfa
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
 | [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 51 transaction types, invariant checks, the amendment table |
 | [`xrpl-validator`](crates/xrpl-validator) | The node: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
-| [`xrpl-bonneville`](crates/xrpl-bonneville) | State store: each object written once, SHAMap kept in RAM. Not yet what the validator opens |
+| [`xrpl-bonneville`](crates/xrpl-bonneville) | State store: each object once, hash tree in RAM. The node does not open it yet |
 
 ```text
                     xrpl-validator
@@ -54,11 +54,11 @@ The four middle crates do not depend on each other. In particular consensus know
 
 The short version of [docs/STATUS.md](docs/STATUS.md):
 
-- **It cannot join a public network.** An outbound TLS handshake with `rippled` on testnet and devnet has been verified. A `rippled` node has not dialed this one. There is no validator-list fetch, no peer discovery, and no way to start from a network ledger instead of local genesis.
-- **Six JSON-RPC methods**, no WebSocket server, no path-finding or history queries.
-- **No transaction queue** or fee escalation.
-- **The validator opens its own log**, not NuDB, not RocksDB, and not `xrpl-bonneville`. The Bonneville crate is in this branch. The node does not open it.
-- **No authentication** on the HTTP port.
+- **It has not followed a public ledger.** Outbound TLS to a `rippled` hub on testnet and devnet has been verified. A `rippled` process has not dialed this node. Validator-list fetch, learning peers from `mtENDPOINTS`, and opening a pinned published ledger are in this tree and were tested locally only.
+- **Eight JSON-RPC methods** (`server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature`). No WebSocket server. No path-finding.
+- **A local fee queue is wired.** It has not been compared with `rippled`'s queue on a live network.
+- **The validator opens its own log**, not NuDB, not RocksDB, and not `xrpl-bonneville`.
+- **No password on the HTTP port.** Admin methods require the client address to be on the allowlist. An empty list denies them. Generated configs allow loopback only.
 
 ## Verify it yourself
 

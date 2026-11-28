@@ -32,7 +32,8 @@ use xrpl_tx_engine::flags::{
     LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
 };
 use xrpl_tx_engine::{
-    is_pseudo_tx, AmendmentRegistry, ApplyFlags, Keylet, OpenView, ReadView, TransactionEngine,
+    is_pseudo_tx, AmendmentRegistry, ApplyFlags, ApplyResult, Keylet, OpenView, ReadView,
+    TransactionEngine, TxEngineError, TER,
 };
 
 use crate::config::ValidatorConfig;
@@ -48,6 +49,8 @@ use crate::telemetry::{
     SyncTelemetry, TelemetrySnapshot, TrustedValidatorEntry, ValidationEntry,
     CORE_OVERLAY_MESSAGE_TYPES,
 };
+use crate::tx_queue::TxQueue;
+use crate::validator_list::{fetch_periodically, ValidatorList};
 
 const CONSENSUS_TICK_MS: u64 = 250;
 const STANDALONE_TX_BATCH_MS: u64 = 250;
@@ -98,6 +101,8 @@ impl ValidatorHandle {
             "server_info" => NodeCommand::ServerInfo(tx),
             "consensus_info" => NodeCommand::ConsensusInfo(tx),
             "ledger" => NodeCommand::Ledger { params, reply: tx },
+            "ledger_data" => NodeCommand::LedgerData { params, reply: tx },
+            "account_tx" => NodeCommand::AccountTx { params, reply: tx },
             "account_info" => NodeCommand::AccountInfo { params, reply: tx },
             "submit" => NodeCommand::Submit { params, reply: tx },
             "feature" => NodeCommand::Feature { params, reply: tx },
@@ -181,6 +186,14 @@ enum NodeCommand {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
+    LedgerData {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    AccountTx {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
     AccountInfo {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
@@ -208,7 +221,16 @@ impl ValidatorNode {
     pub async fn start(cfg: ValidatorConfig) -> Result<RunningValidator, ValidatorError> {
         let mut ledger_mgr = LedgerManager::open_or_init(&cfg)?;
         let (lcl_seq, lcl_hash) = ledger_mgr.lcl();
-        let lcl_snap = ledger_mgr.lcl_snapshot()?;
+        let bootstrap = if lcl_seq == 0 {
+            cfg.bootstrap_ledger
+        } else {
+            None
+        };
+        let lcl_snap = if bootstrap.is_none() {
+            Some(ledger_mgr.lcl_snapshot()?)
+        } else {
+            None
+        };
 
         // Plain-TCP Session-Signature alignment with e2e/harness/overlay.py:736.
         let mut overlay_cfg = OverlayConfig::new(
@@ -219,9 +241,11 @@ impl ValidatorNode {
         overlay_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
         overlay_cfg.transport_mode = cfg.peer_transport;
         overlay_cfg.network_id = cfg.network_id;
-        overlay_cfg.closed_ledger = Some(lcl_hash);
-        overlay_cfg.previous_ledger = Some(Hash256(lcl_snap.header.parent_hash));
-        overlay_cfg.closed_ledger_seq = Some(lcl_seq);
+        if let Some(snapshot) = &lcl_snap {
+            overlay_cfg.closed_ledger = Some(lcl_hash);
+            overlay_cfg.previous_ledger = Some(Hash256(snapshot.header.parent_hash));
+            overlay_cfg.closed_ledger_seq = Some(lcl_seq);
+        }
 
         let (overlay, overlay_rx) = OverlayManager::start(overlay_cfg).await?;
         let local_peer_addr = overlay.local_addr();
@@ -261,8 +285,20 @@ impl ValidatorNode {
 
         let boot_instant = Instant::now();
         let now_s = ripple_epoch_now_u32();
-        let engine = ConsensusEngine::new(consensus_cfg, lcl_snap.header.clone(), now_s, 0);
-        let open_view = ledger_mgr.new_open_view()?;
+        let initial_header = lcl_snap
+            .as_ref()
+            .map(|s| s.header.clone())
+            .unwrap_or_default();
+        let mut engine = ConsensusEngine::new(consensus_cfg, initial_header, now_s, 0);
+        let open_view = if let Some(snapshot) = &lcl_snap {
+            engine
+                .validation_tracker_mut()
+                .set_negative_unl(LedgerManager::negative_unl(snapshot)?);
+            ledger_mgr.new_open_view()?
+        } else {
+            // Never used for transactions or advertised while the checkpoint is pending.
+            OpenView::genesis(ledger_mgr.rules(), ledger_mgr.fees(), false)
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -277,37 +313,51 @@ impl ValidatorNode {
         };
 
         let rpc_task = if let Some(rpc_bind) = cfg.rpc_addr {
-            let (bound_rpc, task) =
-                spawn_rpc_server(rpc_bind, handle.clone(), shutdown_rx.clone()).await?;
+            let (bound_rpc, task) = spawn_rpc_server(
+                rpc_bind,
+                &cfg.rpc_admin,
+                handle.clone(),
+                shutdown_rx.clone(),
+            )
+            .await?;
             handle.rpc_addr = Some(bound_rpc);
             Some(task)
         } else {
             None
         };
 
-        let connector_task =
-            if !cfg.standalone && (!cfg.ips_fixed.is_empty() || !cfg.ips.is_empty()) {
-                let mut targets = cfg.ips_fixed.clone();
-                for addr in &cfg.ips {
-                    if !targets.contains(addr) {
-                        targets.push(*addr);
-                    }
+        let (discovery_tx, discovery_rx) = mpsc::channel(32);
+        let connector_task = if !cfg.standalone {
+            let mut targets = cfg.ips_fixed.clone();
+            for addr in &cfg.ips {
+                if !targets.contains(addr) {
+                    targets.push(*addr);
                 }
-                Some(tokio::spawn(run_peer_connector(
-                    overlay.clone(),
-                    targets,
-                    local_peer_addr,
-                    shutdown_rx.clone(),
-                )))
-            } else {
-                None
-            };
+            }
+            Some(tokio::spawn(run_peer_connector(
+                overlay.clone(),
+                targets,
+                local_peer_addr,
+                discovery_rx,
+                shutdown_rx.clone(),
+            )))
+        } else {
+            None
+        };
 
-        let effective_quorum = cfg.effective_quorum();
+        let validator_list = ValidatorList::new(cfg.validator_list.as_ref().map(|(_, key)| *key));
+        let mut tx_queue = TxQueue::new(cfg.standalone);
+        if let Some(snapshot) = &lcl_snap {
+            tx_queue.set_last_closed_count(snapshot.tx_map.iter().count());
+        }
         let state = NodeRuntime {
+            tx_queue,
             cfg,
+            validator_list,
+            static_unl: trusted_unl,
+            discovery_tx,
+            bootstrap,
             proposing,
-            effective_quorum,
             boot_instant,
             ledger_mgr,
             engine,
@@ -325,7 +375,6 @@ impl ValidatorNode {
             seen_proposals: HashSet::new(),
             seen_validations: HashSet::new(),
             last_self_validation: None,
-            amendment_votes_by_seq: BTreeMap::new(),
             overlay_rx_counts: seeded_overlay_counters(),
             overlay_tx_counts: seeded_overlay_counters(),
         };
@@ -349,8 +398,11 @@ impl ValidatorNode {
 
 struct NodeRuntime {
     cfg: ValidatorConfig,
+    validator_list: ValidatorList,
+    static_unl: Vec<NodePublicKey>,
+    discovery_tx: mpsc::Sender<SocketAddr>,
+    bootstrap: Option<Hash256>,
     proposing: bool,
-    effective_quorum: usize,
     boot_instant: Instant,
     ledger_mgr: LedgerManager,
     engine: ConsensusEngine,
@@ -364,54 +416,51 @@ struct NodeRuntime {
     establish_started: Option<Instant>,
     deferred_txs: BTreeMap<Hash256, Vec<u8>>,
     held_txs: BTreeMap<Hash256, (Vec<u8>, u8)>,
+    tx_queue: TxQueue,
     seen_txs: HashSet<Hash256>,
     seen_proposals: HashSet<Hash256>,
     seen_validations: HashSet<Hash256>,
     last_self_validation: Option<SignedValidation>,
-    amendment_votes_by_seq: BTreeMap<u32, BTreeMap<[u8; 20], Vec<Hash256>>>,
     overlay_rx_counts: BTreeMap<String, u64>,
     overlay_tx_counts: BTreeMap<String, u64>,
 }
 
 impl NodeRuntime {
-    fn record_validation_amendment_votes(&mut self, val: &SignedValidation) {
-        if self.engine.validation_tracker().is_trusted(&val.node_id) && val.is_full {
-            let votes = val
-                .stobject
-                .get_vector256(&sf::AMENDMENTS)
-                .map(<[Hash256]>::to_vec)
-                .unwrap_or_default();
-            self.record_amendment_vote(val.ledger_seq, val.node_id, votes);
-        }
-    }
-
-    fn record_amendment_vote(&mut self, ledger_seq: u32, node_id: [u8; 20], votes: Vec<Hash256>) {
-        if !ledger_seq.saturating_add(1).is_multiple_of(256) {
-            return;
-        }
-        self.amendment_votes_by_seq
-            .entry(ledger_seq)
-            .or_default()
-            .insert(node_id, votes);
-        while self.amendment_votes_by_seq.len() > 8 {
-            self.amendment_votes_by_seq.pop_first();
-        }
-        self.refresh_flag_pseudo_txs();
-    }
-
     fn build_flag_pseudo_txs_for(&mut self, prev_header: &LedgerHeader) -> Vec<Vec<u8>> {
-        let target_seq = prev_header.ledger_seq.saturating_add(1);
-        if !xrpl_tx_engine::is_flag_ledger(target_seq) {
+        if prev_header.ledger_seq == 0 || !xrpl_tx_engine::is_flag_ledger(prev_header.ledger_seq) {
             return Vec::new();
         }
-        let votes: Vec<Vec<Hash256>> = self
-            .amendment_votes_by_seq
-            .get(&prev_header.ledger_seq)
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default();
+        // Vote on the flag ledger's parent, not on other ledgers of the same sequence.
+        let tracker = self.engine.validation_tracker();
+        let quorum = tracker.quorum();
+        let votes: Vec<Vec<Hash256>> = tracker
+            .voting_validations(
+                &Hash256(prev_header.parent_hash),
+                prev_header.ledger_seq - 1,
+            )
+            .map(|val| {
+                val.stobject
+                    .get_vector256(&sf::AMENDMENTS)
+                    .unwrap_or_default()
+                    .to_vec()
+            })
+            .collect();
+        if quorum == 0 || votes.len() < quorum {
+            return Vec::new();
+        }
         self.ledger_mgr
             .build_flag_amendment_pseudo_txs(prev_header, &votes)
             .unwrap_or_default()
+    }
+
+    fn update_negative_unl(&mut self, snapshot: &LedgerSnapshot) {
+        match LedgerManager::negative_unl(snapshot) {
+            Ok(disabled) => self
+                .engine
+                .validation_tracker_mut()
+                .set_negative_unl(disabled),
+            Err(e) => warn!(error = %e, "could not read ledger Negative UNL"),
+        }
     }
 
     fn refresh_flag_pseudo_txs(&mut self) {
@@ -432,36 +481,62 @@ impl NodeRuntime {
     }
 
     async fn run(mut self) -> Result<(), ValidatorError> {
-        let mut tick = tokio::time::interval(Duration::from_millis(CONSENSUS_TICK_MS));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+        let (list_tx, mut list_rx) = mpsc::channel(1);
+        let list_task = self
+            .cfg
+            .validator_list
+            .as_ref()
+            .filter(|_| !self.cfg.standalone)
+            .map(|(url, _)| tokio::spawn(fetch_periodically(url.clone(), list_tx)));
+        if list_task.is_some() {
+            self.refresh_validator_list();
+        }
+        let tick_period = Duration::from_millis(CONSENSUS_TICK_MS);
+        let mut next_tick = tokio::time::Instant::now();
         loop {
             if *self.shutdown_rx.borrow() {
                 break;
             }
-
+            let now = tokio::time::Instant::now();
+            // Check the deadline before polling either queue. Skip missed ticks.
+            if now >= next_tick {
+                next_tick = now + tick_period;
+                self.on_tick().await;
+            }
             tokio::select! {
-                biased;
                 changed = self.shutdown_rx.changed() => {
                     if changed.is_err() || *self.shutdown_rx.borrow() {
                         break;
                     }
                 }
+                _ = tokio::time::sleep_until(next_tick) => {}
                 Some(cmd) = self.cmd_rx.recv() => {
                     self.handle_command(cmd).await;
+                }
+                Some(body) = list_rx.recv() => {
+                    if let Err(error) = self.validator_list.ingest(&body, self.now_s()) {
+                        warn!(error, "validator-list response ignored");
+                    }
+                    self.refresh_validator_list();
                 }
                 Some(ev) = self.overlay_rx.recv() => {
                     self.handle_overlay_event(ev).await;
                 }
-                _ = tick.tick() => {
-                    self.on_tick().await;
-                }
             }
         }
 
+        if let Some(task) = list_task {
+            task.abort();
+            let _ = task.await;
+        }
         self.overlay.shutdown().await;
         self.ledger_mgr.sync_on_shutdown()?;
         Ok(())
+    }
+
+    fn refresh_validator_list(&mut self) {
+        let keys = self.validator_list.keys(&self.static_unl, self.now_s());
+        self.engine.set_validator_signers(&keys);
     }
 
     async fn on_tick(&mut self) {
@@ -487,10 +562,65 @@ impl NodeRuntime {
             return;
         }
 
+        let expires = self.validator_list.expiry();
+        if expires != 0 && now_s >= expires {
+            self.refresh_validator_list();
+        }
+        if let Some(hash) = self.bootstrap {
+            match self.ledger_mgr.get_snapshot(&hash) {
+                Ok(Some(snapshot)) => {
+                    if let Err(e) = self.finish_bootstrap(snapshot.header).await {
+                        warn!(error = %e, "could not install bootstrap ledger");
+                    }
+                }
+                Ok(None) => {
+                    self.sync
+                        .start_acquire_ledger(hash, None, now_ms, &self.ledger_mgr, &self.overlay)
+                        .await;
+                    self.sync.poll_retries(now_ms, &self.overlay).await;
+                }
+                Err(e) => warn!(error = %e, "could not read bootstrap ledger"),
+            }
+            return;
+        }
         self.refresh_flag_pseudo_txs();
         let actions = self.engine.timer_entry(now_s, now_ms);
         self.process_actions(actions).await;
         self.sync.poll_retries(now_ms, &self.overlay).await;
+    }
+
+    async fn finish_bootstrap(&mut self, header: LedgerHeader) -> Result<(), ValidatorError> {
+        let hash = header.hash256();
+        let seq = header.ledger_seq;
+        let snapshot = self.ledger_mgr.anchor_bootstrap(hash, seq)?;
+        self.open_view = self.ledger_mgr.new_open_view()?;
+        self.tx_queue
+            .set_last_closed_count(snapshot.tx_map.iter().count());
+        self.update_negative_unl(&snapshot);
+        self.engine.set_initial_checkpoint(
+            snapshot.header.clone(),
+            self.now_s(),
+            self.now_mono_ms(),
+        );
+        self.bootstrap = None;
+        self.open_started = Instant::now();
+        self.overlay
+            .update_local_ledger(Some(hash), Some(Hash256(header.parent_hash)), Some(seq))
+            .await;
+        let (first, last) = self.ledger_mgr.validated_seq_bounds();
+        let status = build_status_change(
+            self.proposing,
+            NodeEvent::NeAcceptedLedger,
+            &header,
+            self.now_s(),
+            first,
+            last,
+        );
+        self.overlay
+            .broadcast(&PeerMessage::StatusChange(status))
+            .await;
+        info!(%hash, seq, "installed operator-pinned network checkpoint");
+        Ok(())
     }
 
     async fn handle_overlay_event(&mut self, ev: OverlayEvent) {
@@ -551,20 +681,47 @@ impl NodeRuntime {
         self.inc_rx(&rx_name, 1);
 
         match msg {
+            PeerMessage::Endpoints(message) if !self.cfg.standalone && message.version == 2 => {
+                let Some(peer) = self
+                    .overlay
+                    .peers()
+                    .await
+                    .into_iter()
+                    .find(|p| p.id == peer_id)
+                else {
+                    return;
+                };
+                for entry in message.endpoints_v2.into_iter().take(32) {
+                    if let Some(addr) = discovered_addr(&entry.endpoint, entry.hops, peer.addr) {
+                        let _ = self.discovery_tx.try_send(addr);
+                    }
+                }
+            }
+            PeerMessage::Manifests(manifests) => {
+                let mut changed = false;
+                for manifest in manifests.list {
+                    changed |= self
+                        .validator_list
+                        .ingest_peer_manifest(&manifest.stobject, &self.static_unl);
+                }
+                if changed {
+                    self.refresh_validator_list();
+                }
+            }
             PeerMessage::StatusChange(sc) => {
                 if let Some(seq) = sc.ledger_seq {
                     self.sync.update_peer_seq(peer_id, seq);
                 }
             }
-            PeerMessage::Transaction(tx_msg) => {
+            PeerMessage::Transaction(tx_msg) if self.bootstrap.is_none() => {
                 self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
             }
-            PeerMessage::Transactions(batch) => {
+            PeerMessage::Transactions(batch) if self.bootstrap.is_none() => {
                 for tx_msg in batch.transactions {
                     self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
                 }
             }
-            PeerMessage::ProposeSet(tm_prop) => {
+            PeerMessage::ProposeSet(tm_prop) if self.bootstrap.is_none() => {
                 let Ok(pk) = NodePublicKey::from_slice(&tm_prop.node_pub_key) else {
                     return;
                 };
@@ -589,7 +746,7 @@ impl NodeRuntime {
                     Err(e) => debug!(?peer_id, error = %e, "ignoring invalid/untrusted proposal"),
                 }
             }
-            PeerMessage::Validation(tm_val) => {
+            PeerMessage::Validation(tm_val) if self.bootstrap.is_none() => {
                 let key = tm_val.key();
                 if !insert_bounded(&mut self.seen_validations, key) {
                     return;
@@ -598,20 +755,9 @@ impl NodeRuntime {
                     debug!(?peer_id, "ignoring malformed/invalid TMValidation");
                     return;
                 };
-                let is_trusted = self.engine.validation_tracker().is_trusted(&val.node_id);
-                let val_seq = val.ledger_seq;
-                let val_node_id = val.node_id;
-                let val_is_full = val.is_full;
-                let votes = val
-                    .stobject
-                    .get_vector256(&sf::AMENDMENTS)
-                    .map(<[Hash256]>::to_vec)
-                    .unwrap_or_default();
                 match self.engine.peer_validation(now_s, val) {
                     Ok(actions) => {
-                        if is_trusted && val_is_full {
-                            self.record_amendment_vote(val_seq, val_node_id, votes);
-                        }
+                        self.refresh_flag_pseudo_txs();
                         let sent = self
                             .overlay
                             .broadcast_except(peer_id, &PeerMessage::Validation(tm_val))
@@ -638,6 +784,14 @@ impl NodeRuntime {
                 {
                     Ok(Some(CompletedSync::Ledger(hdr))) => {
                         let hdr_hash = hdr.hash256();
+                        if let Some(checkpoint) = self.bootstrap {
+                            if hdr_hash == checkpoint {
+                                if let Err(e) = self.finish_bootstrap(hdr).await {
+                                    warn!(error = %e, "could not install bootstrap ledger");
+                                }
+                            }
+                            return;
+                        }
                         let actions = self.engine.on_ledger_acquired(now_s, now_ms, hdr);
                         self.process_actions(actions).await;
                         if self.engine.prev_ledger_id() == hdr_hash {
@@ -657,6 +811,47 @@ impl NodeRuntime {
         }
     }
 
+    fn admit_transaction(
+        &mut self,
+        id: Hash256,
+        raw: &[u8],
+        tx: &xrpl_codec::STObject,
+        flags: ApplyFlags,
+    ) -> Result<ApplyResult, TxEngineError> {
+        let mut engine = TransactionEngine::new();
+        if let Some(nid) = self.cfg.network_id {
+            engine = engine.with_network_id(nid);
+        }
+        if self.tx_queue.escalated(&self.open_view, tx) && !is_pseudo_tx(tx) {
+            // Check the normal fee floor, signature, balance and sequence on a disposable view.
+            // A fee below the floor must not enter either queue.
+            let probe = engine.apply(&mut self.open_view.clone(), tx, flags)?;
+            if !probe.applied {
+                return Ok(probe);
+            }
+            let ter = if flags.contains(ApplyFlags::FAIL_HARD) {
+                TER::TelInsufFeeP
+            } else {
+                self.tx_queue.enqueue(&self.open_view, id, tx, raw.to_vec())
+            };
+            return Ok(ApplyResult {
+                ter,
+                applied: false,
+                meta: None,
+                tx_id: id,
+            });
+        }
+        let result = if self.engine.phase() == ConsensusPhase::Open {
+            engine.apply(&mut self.open_view, tx, flags)?
+        } else {
+            engine.apply(&mut self.open_view.clone(), tx, flags)?
+        };
+        if result.applied {
+            self.tx_queue.remove_applied(tx);
+        }
+        Ok(result)
+    }
+
     async fn handle_inbound_transaction(
         &mut self,
         from_peer: Option<PeerId>,
@@ -673,19 +868,10 @@ impl NodeRuntime {
             return;
         }
 
-        let mut engine = TransactionEngine::new();
-        if let Some(nid) = self.cfg.network_id {
-            engine = engine.with_network_id(nid);
-        }
-
-        let outcome = if self.engine.phase() == ConsensusPhase::Open {
-            engine.apply(&mut self.open_view, &tx_obj, ApplyFlags::NONE)
-        } else {
-            let mut probe = self.open_view.clone();
-            engine.apply(&mut probe, &tx_obj, ApplyFlags::NONE)
-        };
-
+        let outcome =
+            self.admit_transaction(tx_id, &tx_msg.raw_transaction, &tx_obj, ApplyFlags::NONE);
         match outcome {
+            Ok(r) if r.ter == TER::TerQueued => return,
             Ok(r) if r.applied => {
                 self.held_txs.remove(&tx_id);
             }
@@ -826,6 +1012,11 @@ impl NodeRuntime {
                             let sent_status = self.overlay.broadcast_status(status).await;
                             self.inc_tx("mtSTATUS_CHANGE", sent_status as u64);
 
+                            if xrpl_tx_engine::is_flag_ledger(closed_seq) {
+                                if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&closed_hash) {
+                                    self.update_negative_unl(&snap);
+                                }
+                            }
                             match self.engine.on_ledger_closed_with_amendments(
                                 now_s,
                                 now_ms,
@@ -833,14 +1024,6 @@ impl NodeRuntime {
                                 outcome.validation_amendments,
                             ) {
                                 Ok(post) => {
-                                    // Record own BroadcastValidation amendment votes BEFORE
-                                    // building flag pseudo-txs and calling start_round_with_pseudo_txs
-                                    // (playback_proposals may transition Open -> Establish synchronously).
-                                    for act in &post {
-                                        if let ConsensusAction::BroadcastValidation(val) = act {
-                                            self.record_validation_amendment_votes(val);
-                                        }
-                                    }
                                     queue.extend(post);
                                     if self.engine.phase() == ConsensusPhase::Accepted {
                                         let pseudo_txs = self.build_flag_pseudo_txs_for(&closed);
@@ -886,7 +1069,6 @@ impl NodeRuntime {
                     }
                 }
                 ConsensusAction::BroadcastValidation(val) => {
-                    self.record_validation_amendment_votes(&val);
                     let tm_val = TMValidation {
                         validation: val.raw_bytes.clone(),
                         checked_signature: Some(true),
@@ -915,11 +1097,7 @@ impl NodeRuntime {
                             )
                             .await;
                         if self.engine.phase() == ConsensusPhase::Accepted {
-                            for pending in &queue[idx..] {
-                                if let ConsensusAction::BroadcastValidation(val) = pending {
-                                    self.record_validation_amendment_votes(val);
-                                }
-                            }
+                            self.update_negative_unl(&snap);
                             let pseudo_txs = self.build_flag_pseudo_txs_for(&snap.header);
                             let next_actions = self.engine.start_round_with_pseudo_txs(
                                 now_s,
@@ -1000,6 +1178,11 @@ impl NodeRuntime {
         let prev = self.engine.prev_ledger().clone();
         let prev_hash = prev.hash256();
         self.ledger_mgr.switch_lcl(prev_hash, prev.ledger_seq);
+        if let Ok(snap) = self.ledger_mgr.lcl_snapshot() {
+            self.tx_queue
+                .set_last_closed_count(snap.tx_map.iter().count());
+            self.update_negative_unl(&snap);
+        }
         if let Ok(view) = self.ledger_mgr.new_open_view() {
             self.open_view = view;
             self.open_started = Instant::now();
@@ -1050,6 +1233,15 @@ impl NodeRuntime {
                 engine = engine.with_network_id(nid);
             }
             for cand in candidates {
+                if self.tx_queue.escalated(&self.open_view, &cand.tx_obj) {
+                    let _ = self.tx_queue.enqueue(
+                        &self.open_view,
+                        cand.tx_id,
+                        &cand.tx_obj,
+                        cand.raw_tx,
+                    );
+                    continue;
+                }
                 if let Ok(res) = engine.apply(&mut self.open_view, &cand.tx_obj, ApplyFlags::NONE) {
                     if res.applied {
                         insert_bounded(&mut self.seen_txs, cand.tx_id);
@@ -1072,6 +1264,27 @@ impl NodeRuntime {
                 }
             }
         }
+        let mut engine = TransactionEngine::new();
+        if let Some(nid) = self.cfg.network_id {
+            engine = engine.with_network_id(nid);
+        }
+        for (id, item, tx) in self.tx_queue.drain(&self.open_view) {
+            if self.tx_queue.escalated(&self.open_view, &tx) {
+                self.tx_queue.retry(id, item);
+                continue;
+            }
+            match engine.apply(&mut self.open_view, &tx, ApplyFlags::NONE) {
+                Ok(res) if res.applied => {
+                    self.held_txs.remove(&id);
+                    insert_bounded(&mut self.seen_txs, id);
+                    let _ = self.engine.submit_open_tx(item.raw.clone());
+                    promoted.push((id, item.raw.clone()));
+                    self.deferred_txs.insert(id, item.raw);
+                }
+                Ok(res) if res.ter.is_ter_retry() => self.tx_queue.retry(id, item),
+                _ => {}
+            }
+        }
         promoted
     }
 
@@ -1090,11 +1303,34 @@ impl NodeRuntime {
             NodeCommand::Ledger { params, reply } => {
                 let _ = reply.send(self.handle_ledger_rpc(&params));
             }
+            NodeCommand::LedgerData { params, reply } => {
+                let result =
+                    self.resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, open, _)| {
+                            if open {
+                                return Err(RpcError::lgr_not_found(
+                                    "ledger_data requires a closed ledger",
+                                ));
+                            }
+                            crate::history_rpc::ledger_data(&snap, &params)
+                        });
+                let _ = reply.send(result);
+            }
+            NodeCommand::AccountTx { params, reply } => {
+                let _ = reply.send(crate::history_rpc::account_tx(
+                    &mut self.ledger_mgr,
+                    &params,
+                ));
+            }
             NodeCommand::AccountInfo { params, reply } => {
                 let _ = reply.send(self.handle_account_info_rpc(&params));
             }
             NodeCommand::Submit { params, reply } => {
-                let res = self.handle_submit_rpc(&params).await;
+                let res = if self.bootstrap.is_some() {
+                    Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
+                } else {
+                    self.handle_submit_rpc(&params).await
+                };
                 let _ = reply.send(res);
             }
             NodeCommand::Feature { params, reply } => {
@@ -1158,8 +1394,8 @@ impl NodeRuntime {
                 "reserve_inc_xrp": (fees.reserve_increment_drops as f64) / 1_000_000.0,
                 "seq": val_seq,
             },
-            "validation_quorum": self.effective_quorum,
-            "quorum": self.effective_quorum,
+            "validation_quorum": self.engine.validation_tracker().quorum(),
+            "quorum": self.engine.validation_tracker().quorum(),
         });
         if let Some(nid) = self.cfg.network_id {
             if let Some(obj) = info.as_object_mut() {
@@ -1569,22 +1805,13 @@ impl NodeRuntime {
             ApplyFlags::NONE
         };
 
-        let mut engine = TransactionEngine::new();
-        if let Some(nid) = self.cfg.network_id {
-            engine = engine.with_network_id(nid);
-        }
-
         let is_open_phase = self.engine.phase() == ConsensusPhase::Open;
-        let apply_res = if is_open_phase {
-            engine.apply(&mut self.open_view, &tx_obj, apply_flags)
-        } else {
-            let mut probe = self.open_view.clone();
-            engine.apply(&mut probe, &tx_obj, apply_flags)
-        }
-        .map_err(|e| RpcError::invalid_transaction(format!("Execution error: {e}")))?;
+        let apply_res = self
+            .admit_transaction(tx_id, &raw_tx, &tx_obj, apply_flags)
+            .map_err(|e| RpcError::invalid_transaction(format!("Execution error: {e}")))?;
 
         let mut broadcast = false;
-        let mut kept = false;
+        let mut kept = apply_res.ter == TER::TerQueued;
         let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
         if apply_res.applied && !enforce_fail_hard {
             insert_bounded(&mut self.seen_txs, tx_id);
@@ -1605,7 +1832,7 @@ impl NodeRuntime {
                 .await;
             self.inc_tx("mtTRANSACTION", sent as u64);
             broadcast = sent > 0;
-        } else if !fail_hard && apply_res.ter.is_ter_retry() {
+        } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
             if self.held_txs.len() < 1024 {
                 self.held_txs
                     .entry(tx_id)
@@ -1626,7 +1853,7 @@ impl NodeRuntime {
             "accepted": accepted,
             "applied": apply_res.applied,
             "broadcast": broadcast,
-            "queued": false,
+            "queued": apply_res.ter == TER::TerQueued,
             "kept": kept,
             "validated_ledger_index": val_seq,
         }))
@@ -1736,7 +1963,9 @@ impl NodeRuntime {
     }
 
     fn server_state_str(&self, peer_count: usize, val_seq: u32) -> &'static str {
-        if self.engine.mode() == ConsensusMode::WrongLedger {
+        if self.bootstrap.is_some() {
+            "syncing"
+        } else if self.engine.mode() == ConsensusMode::WrongLedger {
             "connected"
         } else if self.proposing {
             if val_seq > 1 || self.cfg.standalone || peer_count > 0 {
@@ -1803,7 +2032,7 @@ impl NodeRuntime {
             peer_addr: self.overlay.local_addr().to_string(),
             transport_mode: self.overlay.transport_mode().to_string(),
             complete_ledgers: self.ledger_mgr.complete_ledgers(),
-            quorum: self.effective_quorum,
+            quorum: self.engine.validation_tracker().quorum(),
         };
 
         let cinfo = self.engine.consensus_info();
@@ -1885,19 +2114,10 @@ impl NodeRuntime {
         let lcl_validations_count = tracker.trusted_full_count(&lcl_hash);
         let current_vals = tracker.current_validations();
 
-        let mut unl_pk_by_id: BTreeMap<[u8; 20], NodePublicKey> = self
-            .cfg
-            .validators
-            .iter()
+        let unl_pk_by_id: BTreeMap<[u8; 20], NodePublicKey> = tracker
+            .trusted_keys()
             .map(|pk| (pk.node_id(), *pk))
             .collect();
-        if let Some(vk) = &self.cfg.validator_keys {
-            if trusted_ids.contains(&vk.public_key.node_id()) {
-                unl_pk_by_id
-                    .entry(vk.public_key.node_id())
-                    .or_insert(vk.public_key);
-            }
-        }
         let trusted_validators: Vec<TrustedValidatorEntry> = trusted_ids
             .iter()
             .map(|id| {
@@ -2203,13 +2423,44 @@ fn snapshot_to_summary(seq: u32, hash: Hash256, snap: Option<&LedgerSnapshot>) -
     }
 }
 
+fn discovered_addr(raw: &str, hops: u32, peer: SocketAddr) -> Option<SocketAddr> {
+    use std::net::IpAddr;
+    let addr: SocketAddr = raw.parse().ok()?;
+    if addr.port() == 0 || hops > 6 {
+        return None;
+    }
+    let ip = if hops == 0 { peer.ip() } else { addr.ip() }.to_canonical();
+    // Never let a peer supply a private destination. An explicitly connected
+    // loopback peer may announce its own port for local clusters.
+    let public = match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            (1..224).contains(&a)
+                && !v.is_loopback()
+                && !v.is_private()
+                && !v.is_link_local()
+                && !v.is_documentation()
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 192 && b == 0 && c == 0)
+                && !(a == 198 && (18..=19).contains(&b))
+        }
+        IpAddr::V6(v) => {
+            let [a, b, ..] = v.segments();
+            a & 0xe000 == 0x2000 && !(a == 0x2001 && b == 0xdb8) && a != 0x2002
+        }
+    };
+    (public || (hops == 0 && ip.is_loopback())).then_some(SocketAddr::new(ip, addr.port()))
+}
+
 async fn run_peer_connector(
     overlay: OverlayHandle,
     targets: Vec<SocketAddr>,
     local_addr: SocketAddr,
+    mut discovered: mpsc::Receiver<SocketAddr>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut first = true;
+    let mut learned = BTreeMap::<SocketAddr, (Instant, Instant)>::new();
     let mut target_keys: BTreeMap<SocketAddr, NodePublicKey> = BTreeMap::new();
     loop {
         if *shutdown_rx.borrow() {
@@ -2218,7 +2469,43 @@ async fn run_peer_connector(
         let peers = overlay.peers().await;
         let connected_addrs: HashSet<SocketAddr> = peers.iter().map(|p| p.addr).collect();
         let connected_keys: HashSet<NodePublicKey> = peers.iter().map(|p| p.public_key).collect();
-        for addr in &targets {
+        let now = Instant::now();
+        learned.retain(|addr, (last_seen, _)| {
+            let keep = now.duration_since(*last_seen) < Duration::from_secs(300);
+            if !keep {
+                target_keys.remove(addr);
+            }
+            keep
+        });
+        for _ in 0..32 {
+            let Ok(addr) = discovered.try_recv() else {
+                break;
+            };
+            if addr != local_addr && !targets.contains(&addr) {
+                if let Some((last_seen, _)) = learned.get_mut(&addr) {
+                    *last_seen = now;
+                } else if learned.len() < 64 {
+                    learned.insert(addr, (now, now));
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        if peers
+            .iter()
+            .filter(|p| p.direction == PeerDirection::Outbound)
+            .count()
+            < 8
+        {
+            for (&addr, (_, retry)) in learned
+                .iter_mut()
+                .filter(|(addr, (_, retry))| *retry <= now && !connected_addrs.contains(addr))
+                .take(2)
+            {
+                *retry = now + Duration::from_secs(30);
+                candidates.push(addr);
+            }
+        }
+        for addr in targets.iter().chain(&candidates) {
             if *shutdown_rx.borrow() {
                 break;
             }
@@ -2400,9 +2687,13 @@ mod tests {
         let (_cmd_tx, cmd_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         NodeRuntime {
+            tx_queue: TxQueue::new(standalone),
+            static_unl: cfg.validators.clone(),
+            discovery_tx: mpsc::channel(1).0,
+            bootstrap: None,
+            validator_list: ValidatorList::default(),
             cfg,
             proposing: true,
-            effective_quorum: 1,
             boot_instant: Instant::now(),
             ledger_mgr,
             engine,
@@ -2420,7 +2711,6 @@ mod tests {
             seen_proposals: HashSet::new(),
             seen_validations: HashSet::new(),
             last_self_validation: None,
-            amendment_votes_by_seq: BTreeMap::new(),
             overlay_rx_counts: seeded_overlay_counters(),
             overlay_tx_counts: seeded_overlay_counters(),
         }
@@ -2571,90 +2861,252 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn amendment_votes_keyed_by_seq_ignore_stale_or_next_seq_overwrite() {
-        use xrpl_codec::sign_validation;
-        use xrpl_consensus::ValidationPayload;
-        use xrpl_crypto::KeyType;
-        use xrpl_tx_engine::feature_ids;
+    async fn due_consensus_tick_runs_before_queued_rpc() {
+        let mut rt = build_test_runtime(true).await;
+        let dir = rt.cfg.resolved_node_db_path.clone();
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        rt.cmd_rx = cmd_rx;
+        rt.shutdown_rx = shutdown_rx;
+        rt.open_started -= Duration::from_millis(STANDALONE_IDLE_CLOSE_MS);
+        let (reply, result) = oneshot::channel();
+        cmd_tx.send(NodeCommand::ServerInfo(reply)).await.unwrap();
+        let node = tokio::spawn(rt.run());
+        let info = tokio::time::timeout(Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        shutdown_tx.send(true).unwrap();
+        node.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(info["info"]["validated_ledger"]["seq"], 2);
+    }
+
+    #[tokio::test]
+    async fn negative_unl_changes_quorum_and_filters_votes_after_flag_close_and_restart() {
+        use xrpl_codec::{STObject, TransactionType};
+        use xrpl_consensus::{canonical_tx_order, CloseLedgerRequest, ValidationPayload};
 
         let mut rt = build_test_runtime(false).await;
-        let db_dir = rt.cfg.resolved_node_db_path.clone();
-
-        let peer_seed = Seed::from_passphrase("peer-amend-seq-test");
-        let (peer_pk, peer_sk) = peer_seed.derive_node_keypair(KeyType::Secp256k1).unwrap();
-        let peer_node_id = peer_pk.node_id();
-
-        // Reconfigure consensus engine to trust peer_pk in UNL
-        let lcl_hdr = rt.ledger_mgr.lcl_snapshot().unwrap().header;
+        let dir = rt.cfg.resolved_node_db_path.clone();
+        let mut cfg = rt.cfg.clone();
+        let keys: Vec<_> = (0..6)
+            .map(|i| {
+                Seed::from_passphrase(&format!("nunl-runtime-{i}"))
+                    .derive_node_keypair(xrpl_crypto::KeyType::Secp256k1)
+                    .unwrap()
+            })
+            .collect();
+        cfg.validators = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut hdr = rt.ledger_mgr.lcl_snapshot().unwrap().header;
+        for seq in 2..=511 {
+            let mut set = TxSet::new();
+            if seq == 256 {
+                let mut tx = STObject::new();
+                tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::UNLModify.as_u16())
+                    .unwrap();
+                tx.set_account(sf::ACCOUNT, AccountId([0; 20])).unwrap();
+                tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(0).unwrap())
+                    .unwrap();
+                tx.set_u32(sf::SEQUENCE, 0).unwrap();
+                tx.set_vl(sf::SIGNING_PUB_KEY, Vec::new()).unwrap();
+                tx.set_u8(sf::UNL_MODIFY_DISABLING, 1).unwrap();
+                tx.set_u32(sf::LEDGER_SEQUENCE, seq).unwrap();
+                tx.set_vl(
+                    sf::UNL_MODIFY_VALIDATOR,
+                    cfg.validators[0].as_bytes().to_vec(),
+                )
+                .unwrap();
+                set.insert_raw(xrpl_codec::serialize(&tx).unwrap()).unwrap();
+            }
+            hdr = rt
+                .ledger_mgr
+                .close_ledger(&CloseLedgerRequest {
+                    parent_header: hdr,
+                    ordered_txs: canonical_tx_order(&set).unwrap(),
+                    tx_set: set,
+                    close_time: 100 + seq * 10,
+                    close_time_agreed: true,
+                    close_time_resolution: 10,
+                    consensus_fail: false,
+                })
+                .unwrap();
+        }
+        let now = rt.now_s();
         let consensus_cfg = ConsensusConfig {
-            validator_keys: Some((rt.cfg.node_public_key, rt.cfg.node_private_key.clone())),
+            validator_keys: Some((cfg.node_public_key, cfg.node_private_key.clone())),
             parms: ConsensusParms::default(),
-            trusted_unl: vec![rt.cfg.node_public_key, peer_pk],
+            trusted_unl: cfg.validators.clone(),
             proposing: true,
             require_trusted_proposals: true,
             validation_cookie: 1,
-            quorum_override: Some(1),
+            quorum_override: None,
         };
-        rt.engine = ConsensusEngine::new(consensus_cfg, lcl_hdr, rt.now_s(), 0);
-
-        let vote_id = feature_ids::FIX_DIRECTORY_LIMIT;
-        let now_s = rt.now_s();
-        let make_tm_val =
-            |seq: u32, hash_byte: u8, signing_time: u32, amends: Option<Vec<Hash256>>| {
-                let payload = ValidationPayload {
-                    ledger_seq: seq,
-                    ledger_hash: Hash256([hash_byte; 32]),
-                    signing_time,
+        rt.engine = ConsensusEngine::new(consensus_cfg, hdr.clone(), now, 0);
+        let tracker = rt.engine.validation_tracker_mut();
+        assert_eq!(
+            tracker.quorum(),
+            5,
+            "pending disable must not change quorum"
+        );
+        for (pk, sk) in keys.iter().take(4) {
+            let signed = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 511,
+                    ledger_hash: hdr.hash256(),
+                    signing_time: now,
                     is_full: true,
                     consensus_hash: None,
-                    close_time: Some(signing_time),
-                    cookie: Some(1),
+                    close_time: None,
+                    cookie: None,
                     validated_hash: None,
                     load_fee: None,
                     server_version: None,
                     base_fee_drops: None,
                     reserve_base_drops: None,
                     reserve_increment_drops: None,
-                    amendments: amends,
-                };
-                let signed =
-                    SignedValidation::build_and_sign(&payload, &peer_pk, &peer_sk).unwrap();
-                let _ = sign_validation;
-                TMValidation {
-                    validation: signed.raw_bytes,
-                    checked_signature: Some(true),
-                    hops: Some(0),
-                }
-            };
+                    amendments: Some(vec![xrpl_tx_engine::feature_ids::FIX_DIRECTORY_LIMIT]),
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            tracker.add(now, signed);
+        }
+        assert_eq!(tracker.voting_validations(&hdr.hash256(), 511).count(), 4);
+        let actions = rt.engine.simulate(now, 0, None);
+        rt.process_actions(actions).await;
+        let tracker = rt.engine.validation_tracker();
+        assert_eq!(tracker.quorum(), 4);
+        assert_eq!(tracker.voting_validations(&hdr.hash256(), 511).count(), 3);
+        let (seq, hash) = rt.ledger_mgr.lcl();
+        assert_eq!(seq, 512);
+        rt.ledger_mgr.mark_validated(hash, seq).unwrap();
+        rt.ledger_mgr.sync_on_shutdown().unwrap();
+        rt.overlay.shutdown().await;
+        drop(rt);
 
-        // 1. Peer validation at voting ledger 255 carries sfAmendments
-        rt.handle_peer_message(
-            PeerId(1),
-            PeerMessage::Validation(make_tm_val(255, 0x55, now_s, Some(vec![vote_id]))),
-        )
-        .await;
-        // 2. Peer validation at flag ledger 256 omits sfAmendments
-        rt.handle_peer_message(
-            PeerId(1),
-            PeerMessage::Validation(make_tm_val(256, 0x56, now_s + 1, None)),
-        )
-        .await;
-        // 3. Stale peer validation at ledger 254 arrives out of order without sfAmendments
-        rt.handle_peer_message(
-            PeerId(1),
-            PeerMessage::Validation(make_tm_val(254, 0x54, now_s + 2, None)),
-        )
-        .await;
+        cfg.start_fresh = false;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let info = running
+            .handle()
+            .call_rpc("server_info", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(info["info"]["validation_quorum"], 4);
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        assert_eq!(
-            rt.amendment_votes_by_seq
-                .get(&255)
-                .and_then(|m| m.get(&peer_node_id)),
-            Some(&vec![vote_id]),
-            "255 voting ledger votes must not be overwritten by 256 or stale 254 validations"
+    #[tokio::test]
+    async fn amendment_votes_require_parent_hash_and_quorum_for_flag_plus_one() {
+        use xrpl_consensus::{CloseLedgerRequest, LedgerExecutor, ValidationPayload};
+        use xrpl_tx_engine::{feature_ids, flags::TF_GOT_MAJORITY};
+
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        let now_s = rt.now_s();
+        let mut head = rt.ledger_mgr.lcl_snapshot().unwrap().header;
+        for seq in 2..=255 {
+            head = rt
+                .ledger_mgr
+                .close_ledger(&CloseLedgerRequest {
+                    parent_header: head,
+                    tx_set: TxSet::new(),
+                    ordered_txs: Vec::new(),
+                    close_time: 100 + seq * 10,
+                    close_time_agreed: true,
+                    close_time_resolution: 10,
+                    consensus_fail: false,
+                })
+                .unwrap();
+        }
+        let voting = head;
+        let flag = rt
+            .ledger_mgr
+            .close_ledger(&CloseLedgerRequest {
+                parent_header: voting.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: voting.close_time + 10,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            })
+            .unwrap();
+        let keys: Vec<_> = (0..5)
+            .map(|i| {
+                Seed::from_passphrase(&format!("amendment-flag-plus-one-{i}"))
+                    .derive_node_keypair(xrpl_crypto::KeyType::Secp256k1)
+                    .unwrap()
+            })
+            .collect();
+        let amendment = feature_ids::FIX_DIRECTORY_LIMIT;
+        rt.ledger_mgr
+            .amendment_table_mut()
+            .apply_upvote(amendment, None);
+        rt.engine.validation_tracker_mut().trust_changed(
+            &keys[..4].iter().map(|(pk, _)| *pk).collect::<Vec<_>>(),
+            &[],
         );
-        assert!(!rt.amendment_votes_by_seq.contains_key(&256));
-        assert!(!rt.amendment_votes_by_seq.contains_key(&254));
+        rt.engine
+            .validation_tracker_mut()
+            .set_quorum_override(Some(2));
+
+        let sign = |i: usize, ledger_hash, ledger_seq, is_full| {
+            let (pk, sk) = &keys[i];
+            SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_hash,
+                    ledger_seq,
+                    is_full,
+                    signing_time: now_s,
+                    consensus_hash: None,
+                    close_time: None,
+                    cookie: None,
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: Some(vec![amendment]),
+                },
+                pk,
+                sk,
+            )
+            .unwrap()
+        };
+        for val in [
+            sign(0, voting.hash256(), 255, true),
+            sign(1, Hash256([5; 32]), 255, true),
+            sign(2, voting.hash256(), 255, false),
+            sign(4, voting.hash256(), 255, true),
+        ] {
+            rt.engine.peer_validation(now_s, val).unwrap();
+        }
+        assert!(
+            rt.build_flag_pseudo_txs_for(&flag).is_empty(),
+            "one eligible vote cannot meet quorum"
+        );
+        rt.engine
+            .peer_validation(now_s, sign(3, voting.hash256(), 255, true))
+            .unwrap();
+        assert!(
+            rt.build_flag_pseudo_txs_for(&voting).is_empty(),
+            "flag ledger itself must not include EnableAmendment"
+        );
+        let txs = rt.build_flag_pseudo_txs_for(&flag);
+        assert!(
+            txs.iter().any(|raw| {
+                let tx = deserialize(raw).unwrap();
+                tx.get_h256(&sf::AMENDMENT) == Some(amendment)
+                    && tx.get_u32(&sf::LEDGER_SEQUENCE) == Some(257)
+                    && tx.get_u32(&sf::FLAGS) == Some(TF_GOT_MAJORITY)
+            }),
+            "the voting parent's quorum must propose EnableAmendment for ledger 257"
+        );
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
@@ -2743,14 +3195,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe4_lagging_validator_includes_self_flag_vote_when_peers_trigger_establish() {
+    async fn voting_ledger_records_self_validation_before_flag_round_playback() {
         use xrpl_consensus::{
             CloseLedgerRequest, ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusParms,
             ConsensusPhase, LedgerExecutor, PeerProposal, Proposal, TxSet, ValidationPayload,
         };
         use xrpl_crypto::KeyType;
-        use xrpl_tx_engine::flags::TF_GOT_MAJORITY;
-        use xrpl_tx_engine::{build_enable_amendment_pseudo_tx, feature_ids};
+        use xrpl_tx_engine::feature_ids;
 
         let target_amendment = feature_ids::FIX_DIRECTORY_LIMIT;
         let keys: Vec<_> = (0..6)
@@ -2769,7 +3220,6 @@ mod tests {
         rt.cfg.node_private_key = keys[4].1.clone();
         rt.cfg.validators = unl.clone();
         rt.cfg.quorum_override = Some(5);
-        rt.effective_quorum = 5;
         rt.ledger_mgr
             .amendment_table_mut()
             .apply_upvote(target_amendment, Some("fixDirectoryLimit"));
@@ -2896,18 +3346,9 @@ mod tests {
         .await
         .unwrap();
 
-        // Build expected EnableAmendment(FIX_DIRECTORY_LIMIT, TF_GOT_MAJORITY) TxSet for 256.
-        let expected_tx = serialize(
-            &build_enable_amendment_pseudo_tx(target_amendment, 256, TF_GOT_MAJORITY).unwrap(),
-        )
-        .unwrap();
-        let mut expected_tx_set = TxSet::new();
-        expected_tx_set.insert_raw(expected_tx).unwrap();
-        let expected_tx_set_id = expected_tx_set.id();
-
-        // While V4 is still in Processing(255), peers V0, V1, V2, V3, V5 deliver Validation(255)
-        // (4 YES + 1 VETO = 4/5 -> not yet > 4 without V4's self-vote!) and ProposeSet(256)
-        // (5 > 6/2, triggering synchronous Open -> Establish inside start_round_with_pseudo_txs).
+        // Playback of peer proposals should start establishment of the flag ledger
+        // synchronously, with no amendment pseudo-transactions until the next round.
+        let expected_tx_set_id = Hash256::ZERO;
         let ct_256 = base_ct + 256 * 10;
         for idx in [0usize, 1, 2, 3, 5] {
             let (pk, sk) = &keys[idx];
@@ -2972,8 +3413,11 @@ mod tests {
 
         assert_eq!(rt.engine.phase(), ConsensusPhase::Processing);
         assert_eq!(
-            rt.amendment_votes_by_seq.get(&255).map(BTreeMap::len),
-            Some(5),
+            rt.engine
+                .validation_tracker()
+                .voting_validations(&hdr_255_hash, 255)
+                .count(),
+            5,
             "only the 5 peer votes should be recorded prior to CloseLedger(255)"
         );
 
@@ -2986,17 +3430,13 @@ mod tests {
             "5 peer ProposeSet(256) must synchronously advance V4 Open -> Establish"
         );
         assert_eq!(
-            rt.amendment_votes_by_seq.get(&255).map(BTreeMap::len),
-            Some(6),
-            "V4 self-vote must be recorded before building round 256 flag pseudo-txs"
+            rt.engine
+                .validation_tracker()
+                .voting_validations(&hdr_255_hash, 255)
+                .count(),
+            6,
+            "V4 self-vote must remain available for the flag-plus-one round"
         );
-        assert!(
-            rt.ledger_mgr
-                .get_tx_set_cached(&expected_tx_set_id)
-                .is_some(),
-            "V4 ShareTxSet for 256 must include EnableAmendment(fixDirectoryLimit, TF_GOT_MAJORITY)"
-        );
-
         let prop_256_broadcast = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(ev) = obs_rx.recv().await {
                 if let OverlayEvent::Message {

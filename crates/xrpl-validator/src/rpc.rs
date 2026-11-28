@@ -1,11 +1,13 @@
 //! Zero-dependency Tokio HTTP/1.1 JSON-RPC, Telemetry, Prometheus Metrics, and Web Dashboard server (`[port_rpc_admin_local]`).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
@@ -16,17 +18,58 @@ use crate::telemetry::render_prometheus_metrics;
 
 const MAX_RPC_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RPC_CONNECTIONS: usize = 64;
+const RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const DASHBOARD_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';";
 
-/// Binds the HTTP JSON-RPC listener on `bind_addr` and spawns its accept loop.
+// Parse once at bind time. A bare address is a single host, including 0.0.0.0.
+fn parse_admin_network(entry: &str) -> Result<(IpAddr, u8), ValidatorError> {
+    let invalid = || ValidatorError::Config(format!("invalid RPC admin address or CIDR `{entry}`"));
+    let (host, prefix) = entry
+        .split_once('/')
+        .map_or((entry, None), |(host, prefix)| (host, Some(prefix)));
+    let ip: IpAddr = host.parse().map_err(|_| invalid())?;
+    let bits = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        Some(prefix) => prefix
+            .parse::<u8>()
+            .ok()
+            .filter(|n| *n <= bits)
+            .ok_or_else(invalid)?,
+        None => bits,
+    };
+    Ok((ip, prefix))
+}
+
+fn is_rpc_admin(peer: IpAddr, admin: &[(IpAddr, u8)]) -> bool {
+    admin
+        .iter()
+        .any(|&(network, prefix)| match (network, peer.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                prefix == 0 || (u32::from(net) ^ u32::from(ip)) >> (32 - prefix) == 0
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                prefix == 0 || (u128::from(net) ^ u128::from(ip)) >> (128 - prefix) == 0
+            }
+            _ => false,
+        })
+}
+
+/// Binds the HTTP JSON-RPC listener with the selected port's admin allowlist.
 pub async fn spawn_rpc_server(
     bind_addr: SocketAddr,
+    admin: &[String],
     handle: ValidatorHandle,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(SocketAddr, JoinHandle<()>), ValidatorError> {
+    let admin = admin
+        .iter()
+        .map(|entry| parse_admin_network(entry))
+        .collect::<Result<Vec<_>, _>>()?;
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let connections = Arc::new(Semaphore::new(MAX_RPC_CONNECTIONS));
 
     let task = tokio::spawn(async move {
         loop {
@@ -42,14 +85,19 @@ pub async fn spawn_rpc_server(
                 }
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((stream, _peer)) => {
+                        Ok((stream, peer)) => {
+                            let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                                continue;
+                            };
+                            let is_admin = is_rpc_admin(peer.ip(), &admin);
                             let h = handle.clone();
                             let mut conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 tokio::select! {
                                     biased;
                                     _ = conn_shutdown.changed() => {}
-                                    () = handle_http_connection(stream, h) => {}
+                                    () = handle_http_connection(stream, h, is_admin) => {}
                                 }
                             });
                         }
@@ -66,10 +114,11 @@ pub async fn spawn_rpc_server(
     Ok((local_addr, task))
 }
 
-async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle) {
-    let req = match read_http_request(&mut stream).await {
-        Ok(r) => r,
-        Err((status, reason, msg)) => {
+async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, is_admin: bool) {
+    let req = match tokio::time::timeout(RPC_READ_TIMEOUT, read_http_request(&mut stream)).await {
+        Ok(Ok(r)) => r,
+        Err(_) => return,
+        Ok(Err((status, reason, msg))) => {
             let _ = write_http_response(
                 &mut stream,
                 status,
@@ -185,7 +234,7 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle) 
         return;
     }
 
-    let envelope = process_json_rpc_payload(&req.body, &handle).await;
+    let envelope = process_json_rpc_request(&req.body, &handle, is_admin).await;
     let resp_bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| {
         br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#
             .to_vec()
@@ -201,9 +250,12 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle) 
     .await;
 }
 
-/// Parses a raw JSON-RPC request body, dispatches to [`ValidatorHandle`], and returns
-/// the canonical `{"result": ...}` JSON envelope.
+/// Parses and dispatches an unprivileged JSON-RPC payload.
 pub async fn process_json_rpc_payload(body: &[u8], handle: &ValidatorHandle) -> Value {
+    process_json_rpc_request(body, handle, false).await
+}
+
+async fn process_json_rpc_request(body: &[u8], handle: &ValidatorHandle, is_admin: bool) -> Value {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -246,6 +298,9 @@ pub async fn process_json_rpc_payload(body: &[u8], handle: &ValidatorHandle) -> 
         }
     };
 
+    if !is_admin && matches!(method, "submit" | "feature" | "consensus_info") {
+        return RpcError::no_permission("RPC admin access required.").into_envelope();
+    }
     match handle.call_rpc(method, params).await {
         Ok(result) => json!({ "result": result }),
         Err(err) => err.into_envelope(),
@@ -411,24 +466,30 @@ mod tests {
         assert_eq!(si["result"]["info"]["validated_ledger"]["seq"], 1);
 
         let ci =
-            process_json_rpc_payload(br#"{"method":"consensus_info","params":[{}]}"#, &h).await;
+            process_json_rpc_request(br#"{"method":"consensus_info","params":[{}]}"#, &h, true)
+                .await;
         assert_eq!(ci["result"]["status"], "success");
         assert!(ci["result"]["info"]["proposers"].is_u64());
 
         // feature invalidParams (31) & badFeature (40)
-        let f_bad_type =
-            process_json_rpc_payload(br#"{"method":"feature","params":[{"feature":123}]}"#, &h)
-                .await;
+        let f_bad_type = process_json_rpc_request(
+            br#"{"method":"feature","params":[{"feature":123}]}"#,
+            &h,
+            true,
+        )
+        .await;
         assert_eq!(f_bad_type["result"]["error_code"], 31);
 
-        let f_unk = process_json_rpc_payload(
+        let f_unk = process_json_rpc_request(
             br#"{"method":"feature","params":[{"feature":"NoSuch"}]}"#,
             &h,
+            true,
         )
         .await;
         assert_eq!(f_unk["result"]["error_code"], 40);
 
-        let f_all = process_json_rpc_payload(br#"{"method":"feature","params":[{}]}"#, &h).await;
+        let f_all =
+            process_json_rpc_request(br#"{"method":"feature","params":[{}]}"#, &h, true).await;
         assert_eq!(f_all["result"]["status"], "success");
         assert!(f_all["result"]["features"].as_object().unwrap().len() >= 96);
 
@@ -464,6 +525,126 @@ mod tests {
         let text = String::from_utf8(resp).unwrap();
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
         (head.to_owned(), body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn rpc_connection_cap_rejects_excess_connections() {
+        let dir = temp_dir("rpc_connection_cap");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let addr = running.handle().rpc_addr().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_RPC_CONNECTIONS {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let mut excess = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), excess.read(&mut [0]))
+                .await
+                .expect("excess connection must be closed immediately")
+                .unwrap(),
+            0
+        );
+        // A connection within the cap must still be usable.
+        held[0]
+            .write_all(b"GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        held[0].read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rpc_read_deadline_covers_headers_and_body() {
+        let dir = temp_dir("rpc_read_deadline");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let addr = running.handle().rpc_addr().unwrap();
+        let mut header = TcpStream::connect(addr).await.unwrap();
+        let mut body = TcpStream::connect(addr).await.unwrap();
+        header.write_all(b"POST / HTTP/1.1\r\nHost:").await.unwrap();
+        body.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n{")
+            .await
+            .unwrap();
+        tokio::time::timeout(RPC_READ_TIMEOUT + Duration::from_secs(2), async {
+            assert_eq!(header.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(body.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("incomplete RPC requests must hit the read deadline");
+        let (head, _) =
+            raw_http_call(addr, "GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn admin_methods_require_peer_in_rpc_admin_allowlist() {
+        for (allowlist, expected_admin) in [
+            ("192.0.2.9, ::1", false),
+            ("127.0.0.0/24", true),
+            ("", false),
+        ] {
+            let dir = temp_dir("rpc_admin");
+            let ini = format!("[server]\nport_rpc\n[port_rpc]\nip = 127.0.0.1\nport = 5005\nprotocol = http\nadmin = {allowlist}\n");
+            let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+            cfg.rpc_addr.as_mut().unwrap().set_port(0);
+            cfg.start_fresh = true;
+            let running = ValidatorNode::start(cfg).await.unwrap();
+            let handle = running.handle();
+            let addr = handle.rpc_addr().unwrap();
+            for (method, success) in [
+                ("submit", false),
+                ("feature", true),
+                ("consensus_info", true),
+                ("server_info", true),
+            ] {
+                let payload = json!({"method": method, "params": [{}]}).to_string();
+                let request = format!("POST / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.9\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+                let (_, body) = raw_http_call(addr, &request).await;
+                let response: Value = serde_json::from_str(&body).unwrap();
+                if !expected_admin && method != "server_info" {
+                    assert_eq!(response["result"]["error"], "noPermission", "{response}");
+                } else if success {
+                    assert_eq!(response["result"]["status"], "success", "{response}");
+                } else {
+                    assert_eq!(response["result"]["error"], "invalidParams", "{response}");
+                }
+            }
+            let read = json!({"feature": "fixDirectoryLimit"});
+            let feature_id = xrpl_tx_engine::feature_ids::FIX_DIRECTORY_LIMIT.to_string();
+            let before = handle.call_rpc("feature", read.clone()).await.unwrap();
+            let before = before[&feature_id]["vetoed"].as_bool().unwrap_or(false);
+            let payload = json!({"method": "feature", "params": [{"feature": "fixDirectoryLimit", "vetoed": !before}]}).to_string();
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            );
+            let (_, body) = raw_http_call(addr, &request).await;
+            let response: Value = serde_json::from_str(&body).unwrap();
+            if expected_admin {
+                assert_eq!(response["result"]["status"], "success", "{response}");
+            } else {
+                assert_eq!(response["result"]["error"], "noPermission", "{response}");
+            }
+            let after = handle.call_rpc("feature", read).await.unwrap();
+            assert_eq!(
+                after[&feature_id]["vetoed"].as_bool().unwrap_or(false),
+                if expected_admin { !before } else { before }
+            );
+            running.shutdown().await.unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

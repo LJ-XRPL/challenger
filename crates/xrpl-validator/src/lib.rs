@@ -2,6 +2,7 @@
 pub mod config;
 pub mod dashboard;
 pub mod error;
+mod history_rpc;
 pub mod init;
 pub mod ledger_store;
 pub mod node;
@@ -9,6 +10,8 @@ pub mod probe;
 pub mod rpc;
 pub mod sync;
 pub mod telemetry;
+mod tx_queue;
+mod validator_list;
 
 pub use config::{
     CliArgs, CliCommand, InitArgs, LedgerHistorySetting, NodeDbConfig, PortConfig, ValidatorConfig,

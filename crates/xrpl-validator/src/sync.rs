@@ -686,7 +686,7 @@ mod tests {
     use xrpl_consensus::{CloseLedgerRequest, LedgerExecutor};
     use xrpl_crypto::{KeyType, Seed};
     use xrpl_overlay::{OverlayConfig, OverlayManager};
-    use xrpl_tx_engine::FeeSettings;
+    use xrpl_tx_engine::{FeeSettings, ReadView};
 
     #[tokio::test]
     async fn backfill_missing_ancestors_schedules_skipped_gap_and_walks_local_chain() {
@@ -710,9 +710,29 @@ mod tests {
         let mut dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
             .expect("dst genesis");
         let s5 = src.get_snapshot(&headers[4].hash256()).unwrap().unwrap();
+        let before = dst.lcl();
         dst.store_acquired_ledger(s5.header.clone(), s5.state_map, s5.tx_map)
             .unwrap();
-        dst.switch_lcl(s5.header.hash256(), 5);
+        assert_eq!(dst.lcl(), before, "fetch alone must not change LCL");
+        assert_eq!(dst.new_open_view().unwrap().seq(), before.0 + 1);
+        assert!(dst.get_snapshot_by_seq(5).unwrap().is_none());
+        assert!(
+            !dst.get_snapshot(&s5.header.hash256())
+                .unwrap()
+                .unwrap()
+                .header
+                .validated
+        );
+        dst.mark_validated(s5.header.hash256(), 5).unwrap();
+        assert_eq!(dst.lcl(), (5, s5.header.hash256()));
+        assert!(
+            dst.get_snapshot_by_seq(5)
+                .unwrap()
+                .unwrap()
+                .header
+                .validated
+        );
+        assert_eq!(dst.new_open_view().unwrap().seq(), 6);
 
         let (pk, sk) = Seed::from_passphrase("sync-unit-node")
             .derive_node_keypair(KeyType::Secp256k1)

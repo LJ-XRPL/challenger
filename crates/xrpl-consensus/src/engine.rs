@@ -230,6 +230,7 @@ pub struct ConsensusEngine {
     last_clock_offset_s: i64,
     last_expire_s: u32,
     validation_tracker: ValidationTracker,
+    validator_signers: Option<BTreeMap<NodePublicKey, NodePublicKey>>,
 }
 
 impl ConsensusEngine {
@@ -297,6 +298,7 @@ impl ConsensusEngine {
             last_clock_offset_s: 0,
             last_expire_s: now_s,
             validation_tracker,
+            validator_signers: None,
         }
     }
 
@@ -441,6 +443,18 @@ impl ConsensusEngine {
     /// Registers a known closed [`LedgerHeader`] in the validation tracker.
     pub fn register_ledger_header(&mut self, header: LedgerHeader) {
         self.validation_tracker.register_ledger_header(header);
+    }
+
+    /// Anchors a new engine at a verified, externally selected initial ledger.
+    /// Refuses to bypass consensus on an already initialized engine.
+    pub fn set_initial_checkpoint(&mut self, header: LedgerHeader, now_s: u32, now_ms: u64) {
+        if self.prev_ledger.ledger_seq != 0 || header.ledger_seq == 0 || !header.validated {
+            return;
+        }
+        self.validated_seq = header.ledger_seq;
+        let hash = header.hash256();
+        self.validated_hash = Some(hash);
+        self.start_round(now_s, now_ms, hash, header, &[], self.config.proposing);
     }
 
     /// Starts a new consensus round on `prev_ledger_id` / `prev_ledger` (`rippled::Consensus::startRound`).
@@ -625,13 +639,83 @@ impl ConsensusEngine {
         actions
     }
 
+    /// Replaces the UNL and its authenticated signer-to-master mapping. A master has
+    /// one active signer; the master identity (not its rotating signing key) votes.
+    pub fn set_validator_signers(
+        &mut self,
+        masters: &std::collections::HashMap<NodePublicKey, NodePublicKey>,
+    ) {
+        let mut signers = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        for (&master, &signer) in masters {
+            if signers.insert(signer, master).is_some() {
+                ambiguous.insert(signer);
+            }
+        }
+        for key in ambiguous {
+            signers.remove(&key);
+        }
+        if self.validator_signers.as_ref() == Some(&signers) {
+            return;
+        }
+        let trusted: Vec<_> = signers.values().copied().collect();
+        let ids: BTreeSet<_> = trusted.iter().map(NodePublicKey::node_id).collect();
+        let removed: Vec<_> = self
+            .validation_tracker
+            .trusted_node_ids()
+            .into_iter()
+            .filter(|id| !ids.contains(id))
+            .collect();
+        let added: Vec<_> = trusted
+            .iter()
+            .copied()
+            .filter(|key| !self.validation_tracker.is_trusted(&key.node_id()))
+            .collect();
+        self.validation_tracker.trust_changed(&added, &removed);
+        let eligible = |p: &PeerProposal| {
+            signers
+                .get(&p.public_key)
+                .is_some_and(|master| master.node_id() == p.proposal.node_id)
+        };
+        let retired: Vec<_> = self
+            .curr_peer_positions
+            .iter()
+            .filter(|(_, p)| !eligible(p))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in retired {
+            self.curr_peer_positions.remove(&id);
+            if let Some(round) = &mut self.round {
+                for dispute in round.disputes.values_mut() {
+                    dispute.un_vote(&id);
+                }
+            }
+        }
+        self.recent_peer_positions.retain(|_, positions| {
+            positions.retain(eligible);
+            !positions.is_empty()
+        });
+        self.config.trusted_unl = trusted;
+        self.config.require_trusted_proposals = true;
+        self.validator_signers = Some(signers);
+    }
+
     /// Processes an incoming signed [`PeerProposal`] (`rippled::Consensus::peerProposal`).
     pub fn peer_proposal(
         &mut self,
         now_s: u32,
-        peer_pos: PeerProposal,
+        mut peer_pos: PeerProposal,
     ) -> Result<Vec<ConsensusAction>, ConsensusError> {
         peer_pos.verify()?;
+        if let Some(signers) = &self.validator_signers {
+            let master =
+                signers
+                    .get(&peer_pos.public_key)
+                    .ok_or(ConsensusError::UntrustedValidator(
+                        peer_pos.proposal.node_id,
+                    ))?;
+            peer_pos.proposal.node_id = master.node_id();
+        }
         let peer_id = peer_pos.proposal.node_id;
 
         if self.config.require_trusted_proposals && !self.validation_tracker.is_trusted(&peer_id) {
@@ -765,6 +849,12 @@ impl ConsensusEngine {
             ));
         }
 
+        if let Some(signers) = &self.validator_signers {
+            let Some(master) = signers.get(&val.signer_pub_key) else {
+                return Ok(Vec::new());
+            };
+            val.node_id = master.node_id();
+        }
         if val.seen_time == 0 {
             val.seen_time = now_s;
         }

@@ -648,6 +648,92 @@ async fn tls_listener_rejects_plaintext_tls10_and_tls11_and_accepts_tls12_and_tl
     tls_srv.shutdown().await;
 }
 
+/// Exercise the real accept loop with rippled's GET / upgrade shape, without using
+/// the overlay's request builder or response parser on the OpenSSL client.
+#[tokio::test]
+async fn inbound_rippled_upgrade_is_bound_to_its_tls_finished_messages() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use xrpl_overlay::{verify_session_cookie, PeerDirection};
+
+    let (listener, mut events) =
+        start_node_with_mode("raw-upgrade-listener", Some(1), TransportMode::Tls, true).await;
+    let addr = listener.local_addr();
+    let ctx = test_client_context(Some(SslVersion::TLS1_3), Some(SslVersion::TLS1_3), None);
+    let (pk, sk) = make_node_keys("raw-upgrade-openssl-client");
+    let plain_cookie = Hash256(sha512_half(b"XRPL-PLAIN-TCP"));
+
+    for use_finished in [false, true] {
+        let (cookie, response) = timeout(Duration::from_secs(5), async {
+            let mut tls = tls_dial(&ctx, addr).await.unwrap();
+            let cookie = finished_cookie(tls.ssl());
+            assert_ne!(cookie, plain_cookie);
+            let signed = if use_finished { cookie } else { plain_cookie };
+            let sig = sign_session_cookie(&sk, &signed).unwrap();
+            let request = format!(
+                "GET / HTTP/1.1\r\n\
+                 User-Agent: openssl-inbound-test\r\n\
+                 Upgrade: XRPL/2.2, XRPL/2.3\r\n\
+                 Connection: Upgrade\r\n\
+                 Connect-As: Peer\r\n\
+                 Crawl: private\r\n\
+                 Network-ID: 1\r\n\
+                 Network-Time: {}\r\n\
+                 Public-Key: {pk}\r\n\
+                 Session-Signature: {sig}\r\n\r\n",
+                ripple_epoch_now()
+            );
+            tls.write_all(request.as_bytes()).await.unwrap();
+            let mut reader = BufReader::new(tls);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+                assert!(head.len() < 8192);
+            }
+            (cookie, head)
+        })
+        .await
+        .expect("timed out during the inbound TLS upgrade");
+
+        if !use_finished {
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request"),
+                "{response}"
+            );
+            assert_eq!(listener.peer_count().await, 0);
+            continue;
+        }
+
+        assert!(
+            response.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{response}"
+        );
+        let header = |name: &str| {
+            response
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .unwrap()
+                .1
+                .trim()
+        };
+        assert_eq!(header("Upgrade"), "XRPL/2.3");
+        let server_key = NodePublicKey::from_base58(header("Public-Key")).unwrap();
+        assert_eq!(server_key, listener.local_public_key());
+        let server_sig = header("Session-Signature");
+        assert!(verify_session_cookie(&server_key, &cookie, server_sig).unwrap());
+        assert!(!verify_session_cookie(&server_key, &plain_cookie, server_sig).unwrap());
+        let peer = recv_until(&mut events, |event| match event {
+            OverlayEvent::PeerConnected(info) => Some(info),
+            _ => None,
+        })
+        .await;
+        assert_eq!(peer.public_key, pk);
+        assert_eq!(peer.direction, PeerDirection::Inbound);
+        assert_eq!(peer.tls_version.as_deref(), Some("TLSv1.3"));
+    }
+    listener.shutdown().await;
+}
+
 #[tokio::test]
 async fn tls_dialer_refuses_legacy_servers_and_verifies_server_session_signature() {
     let (client, mut rx_client) =
