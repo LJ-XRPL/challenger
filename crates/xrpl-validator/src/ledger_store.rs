@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_NATIVE_N};
@@ -14,7 +15,7 @@ use xrpl_consensus::{
 use xrpl_crypto::{AccountId, Hash256, KeyType, Seed};
 use xrpl_nodestore::{
     load_ledger, save_ledger, save_ledger_with_base, FileNodeStore, LedgerSnapshot,
-    MemoryNodeStore, NodeStore,
+    MemoryNodeStore, NodeObjectType, NodeStore,
 };
 use xrpl_shamap::{LedgerHeader, SHAMap, LCF_NO_CONSENSUS_TIME};
 use xrpl_tx_engine::flags::{TF_GOT_MAJORITY, TF_LOST_MAJORITY};
@@ -28,6 +29,9 @@ use crate::config::ValidatorConfig;
 use crate::error::ValidatorError;
 
 const MAX_IN_MEMORY_SNAPSHOTS: usize = 128;
+const VALIDATED_TIP_FILENAME: &str = "validated.dat";
+const VALIDATED_TIP_MAGIC: [u8; 4] = *b"XVAL";
+const VALIDATED_TIP_LEN: usize = 40;
 
 /// Returns the deterministic XRPL genesis account ID (`rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh`).
 #[must_use]
@@ -56,6 +60,7 @@ pub struct LedgerManager {
     network_id: Option<u32>,
     tx_sets_cache: HashMap<Hash256, TxSet>,
     pending_flag_votes: Vec<Vec<Hash256>>,
+    validated_meta_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for LedgerManager {
@@ -76,10 +81,18 @@ impl LedgerManager {
         let mut amendment_table = build_amendment_table(cfg);
         let db_dir = &cfg.resolved_node_db_path;
 
+        let validated_meta_path = Some(db_dir.join(VALIDATED_TIP_FILENAME));
+
         if cfg.start_fresh {
             reset_node_db_dir(db_dir)?;
             let store: Arc<dyn NodeStore> = Arc::new(FileNodeStore::open(db_dir)?);
-            Self::init_genesis_with_store(store, amendment_table, cfg.fees, cfg.network_id)
+            Self::init_genesis_with_store(
+                store,
+                amendment_table,
+                cfg.fees,
+                cfg.network_id,
+                validated_meta_path,
+            )
         } else {
             let log_path = db_dir.join("nodes.log");
             let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
@@ -90,7 +103,13 @@ impl LedgerManager {
                 )));
             }
             let store: Arc<dyn NodeStore> = Arc::new(FileNodeStore::open(db_dir)?);
-            Self::load_existing_from_store(store, &mut amendment_table, cfg.fees, cfg.network_id)
+            Self::load_existing_from_store(
+                store,
+                &mut amendment_table,
+                cfg.fees,
+                cfg.network_id,
+                validated_meta_path,
+            )
         }
     }
 
@@ -103,7 +122,7 @@ impl LedgerManager {
         let mut table = AmendmentTable::new();
         table.apply_config_amendments(amendments);
         let store: Arc<dyn NodeStore> = Arc::new(MemoryNodeStore::new());
-        Self::init_genesis_with_store(store, table, fees, network_id)
+        Self::init_genesis_with_store(store, table, fees, network_id, None)
     }
 
     fn init_genesis_with_store(
@@ -111,6 +130,7 @@ impl LedgerManager {
         amendment_table: AmendmentTable,
         fees: FeeSettings,
         network_id: Option<u32>,
+        validated_meta_path: Option<PathBuf>,
     ) -> Result<Self, ValidatorError> {
         let rules = amendment_table.rules();
         let mut view = OpenView::genesis(rules.clone(), fees, false);
@@ -165,10 +185,12 @@ impl LedgerManager {
             network_id,
             tx_sets_cache: HashMap::new(),
             pending_flag_votes: Vec::new(),
+            validated_meta_path,
         };
         mgr.seq_to_hash.insert(1, lcl_hash);
         mgr.validated_seqs.insert(1);
         mgr.cache_snapshot(lcl_hash, snap);
+        mgr.try_persist_validated_tip()?;
         Ok(mgr)
     }
 
@@ -177,38 +199,92 @@ impl LedgerManager {
         amendment_table: &mut AmendmentTable,
         default_fees: FeeSettings,
         network_id: Option<u32>,
+        validated_meta_path: Option<PathBuf>,
     ) -> Result<Self, ValidatorError> {
-        let mut seq_to_hash = BTreeMap::new();
-        let mut seq = 1u32;
-        let mut consecutive_misses = 0u32;
-        while consecutive_misses < 16 {
-            if let Some(raw_hash) = store.fetch_ledger_hash_by_seq(seq)? {
-                seq_to_hash.insert(seq, Hash256(raw_hash));
-                consecutive_misses = 0;
-            } else {
-                consecutive_misses += 1;
-                if seq == 1 {
-                    break;
-                }
-            }
-            seq = seq.saturating_add(1);
-        }
-
-        let Some((&max_seq, &max_hash)) = seq_to_hash.iter().next_back() else {
-            return Err(ValidatorError::Database(
-                "persisted database contains no ledgers; pass --start to initialize genesis"
-                    .to_owned(),
-            ));
+        let validated_tip = match validated_meta_path.as_deref() {
+            Some(path) => read_validated_tip(path)?,
+            None => None,
         };
 
-        let mut snap = load_ledger(store.as_ref(), &max_hash.0)?.ok_or_else(|| {
-            ValidatorError::Database(format!(
-                "highest indexed ledger seq {max_seq} ({max_hash}) is missing from NodeStore"
-            ))
-        })?;
-        // M4f carryover note #1: LedgerHeader::decode_raw clears in-memory accepted/validated flags.
-        snap.header.accepted = true;
-        snap.header.validated = true;
+        let (max_seq, max_hash, snap, seq_to_hash, validated_seqs) = if let Some((
+            val_seq,
+            val_hash,
+        )) = validated_tip
+        {
+            let mut val_snap = load_ledger(store.as_ref(), &val_hash.0)?.ok_or_else(|| {
+                    ValidatorError::Database(format!(
+                        "persisted validated ledger seq {val_seq} ({val_hash}) is missing from NodeStore"
+                    ))
+                })?;
+            if val_snap.header.ledger_seq != val_seq {
+                return Err(ValidatorError::Database(format!(
+                    "persisted validated ledger seq mismatch: expected {val_seq}, found {}",
+                    val_snap.header.ledger_seq
+                )));
+            }
+            val_snap.header.accepted = true;
+            val_snap.header.validated = true;
+
+            let mut seq_to_hash = BTreeMap::new();
+            let mut validated_seqs = BTreeSet::new();
+            seq_to_hash.insert(val_seq, val_hash);
+            validated_seqs.insert(val_seq);
+
+            let mut cur_seq = val_seq;
+            let mut parent_hash = val_snap.header.parent_hash;
+            while cur_seq > 1 && parent_hash != [0u8; 32] {
+                let Some(obj) = store.fetch(&parent_hash)? else {
+                    break;
+                };
+                if obj.object_type != NodeObjectType::HotLedger {
+                    break;
+                }
+                let hdr = LedgerHeader::decode_prefixed(&obj.data, false)?;
+                if hdr.hash != parent_hash || hdr.ledger_seq != cur_seq - 1 {
+                    break;
+                }
+                seq_to_hash.insert(hdr.ledger_seq, Hash256(parent_hash));
+                validated_seqs.insert(hdr.ledger_seq);
+                cur_seq = hdr.ledger_seq;
+                parent_hash = hdr.parent_hash;
+            }
+
+            (val_seq, val_hash, val_snap, seq_to_hash, validated_seqs)
+        } else {
+            let mut seq_to_hash = BTreeMap::new();
+            let mut seq = 1u32;
+            let mut consecutive_misses = 0u32;
+            while consecutive_misses < 16 {
+                if let Some(raw_hash) = store.fetch_ledger_hash_by_seq(seq)? {
+                    seq_to_hash.insert(seq, Hash256(raw_hash));
+                    consecutive_misses = 0;
+                } else {
+                    consecutive_misses += 1;
+                    if seq == 1 {
+                        break;
+                    }
+                }
+                seq = seq.saturating_add(1);
+            }
+
+            let Some((&max_seq, &max_hash)) = seq_to_hash.iter().next_back() else {
+                return Err(ValidatorError::Database(
+                    "persisted database contains no ledgers; pass --start to initialize genesis"
+                        .to_owned(),
+                ));
+            };
+
+            let mut snap = load_ledger(store.as_ref(), &max_hash.0)?.ok_or_else(|| {
+                ValidatorError::Database(format!(
+                    "highest indexed ledger seq {max_seq} ({max_hash}) is missing from NodeStore"
+                ))
+            })?;
+            // M4f carryover note #1: LedgerHeader::decode_raw clears in-memory accepted/validated flags.
+            snap.header.accepted = true;
+            snap.header.validated = true;
+            let validated_seqs: BTreeSet<u32> = seq_to_hash.keys().copied().collect();
+            (max_seq, max_hash, snap, seq_to_hash, validated_seqs)
+        };
 
         let tmp_view = OpenView::from_maps(
             snap.header.clone(),
@@ -223,8 +299,6 @@ impl LedgerManager {
             Some(sle) => FeeSettings::from_sle(&sle)?,
             None => default_fees,
         };
-
-        let validated_seqs: BTreeSet<u32> = seq_to_hash.keys().copied().collect();
 
         let mut mgr = Self {
             store,
@@ -241,6 +315,7 @@ impl LedgerManager {
             network_id,
             tx_sets_cache: HashMap::new(),
             pending_flag_votes: Vec::new(),
+            validated_meta_path,
         };
         mgr.cache_snapshot(max_hash, snap);
         Ok(mgr)
@@ -386,8 +461,12 @@ impl LedgerManager {
     /// Marks `ledger_hash` (and its verified ancestor chain) as validated.
     pub fn mark_validated(&mut self, ledger_hash: Hash256, ledger_seq: u32) {
         if ledger_seq >= self.validated_seq {
+            let changed = ledger_seq != self.validated_seq || ledger_hash != self.validated_hash;
             self.validated_seq = ledger_seq;
             self.validated_hash = ledger_hash;
+            if changed {
+                let _ = self.try_persist_validated_tip();
+            }
         }
         let mut cur_hash = ledger_hash;
         for _ in 0..4096 {
@@ -520,9 +599,17 @@ impl LedgerManager {
         ranges.join(",")
     }
 
-    /// Flushes `FileNodeStore` cleanly on node shutdown.
+    /// Flushes `FileNodeStore` and validated-tip metadata cleanly on node shutdown.
     pub fn sync_on_shutdown(&self) -> Result<(), ValidatorError> {
         self.store.sync()?;
+        self.try_persist_validated_tip()?;
+        Ok(())
+    }
+
+    fn try_persist_validated_tip(&self) -> Result<(), ValidatorError> {
+        if let Some(path) = &self.validated_meta_path {
+            write_validated_tip(path, self.validated_seq, self.validated_hash)?;
+        }
         Ok(())
     }
 
@@ -815,13 +902,52 @@ fn build_amendment_table(cfg: &ValidatorConfig) -> AmendmentTable {
 
 fn reset_node_db_dir(db_dir: &Path) -> Result<(), ValidatorError> {
     fs::create_dir_all(db_dir)?;
-    for fname in ["nodes.log", "nodes.idx", "nodes.log.tmp", "nodes.idx.tmp"] {
+    for fname in [
+        "nodes.log",
+        "nodes.idx",
+        "nodes.log.tmp",
+        "nodes.idx.tmp",
+        "validated.dat",
+        "validated.dat.tmp",
+    ] {
         let path = db_dir.join(fname);
         if path.exists() {
             fs::remove_file(&path)?;
         }
     }
     Ok(())
+}
+
+fn write_validated_tip(path: &Path, seq: u32, hash: Hash256) -> Result<(), ValidatorError> {
+    let mut buf = [0u8; VALIDATED_TIP_LEN];
+    buf[0..4].copy_from_slice(&VALIDATED_TIP_MAGIC);
+    buf[4..8].copy_from_slice(&seq.to_be_bytes());
+    buf[8..40].copy_from_slice(&hash.0);
+
+    let tmp_path = path.with_extension("dat.tmp");
+    {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(&buf)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn read_validated_tip(path: &Path) -> Result<Option<(u32, Hash256)>, ValidatorError> {
+    let Ok(bytes) = fs::read(path) else {
+        return Ok(None);
+    };
+    if bytes.len() != VALIDATED_TIP_LEN || bytes[0..4] != VALIDATED_TIP_MAGIC {
+        return Err(ValidatorError::Database(format!(
+            "corrupt validated tip metadata at `{}`",
+            path.display()
+        )));
+    }
+    let seq = u32::from_be_bytes(bytes[4..8].try_into().expect("4-byte seq"));
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&bytes[8..40]);
+    Ok(Some((seq, Hash256(hash))))
 }
 
 fn format_seq_range(start: u32, end: u32) -> String {
@@ -946,6 +1072,73 @@ mod tests {
         assert!(snap2.header.accepted);
         assert!(snap2.header.validated);
         assert_eq!(snap2.header.drops, K_MAX_NATIVE_N - 10);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restart_does_not_promote_unvalidated_closed_ledger_to_validated() {
+        let dir = temp_dir("unvalidated_restart");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+
+        let l1_hash;
+        let l2_hash;
+        let l3_unvalidated_hash;
+        {
+            let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+            let (_l1_seq, h1) = mgr.lcl();
+            l1_hash = h1;
+            let l1_hdr = mgr.get_snapshot(&l1_hash).unwrap().unwrap().header;
+
+            // Close and validate ledger 2
+            let req2 = CloseLedgerRequest {
+                parent_header: l1_hdr,
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 100,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let l2_hdr = mgr.close_ledger(&req2).unwrap();
+            l2_hash = l2_hdr.hash256();
+            mgr.mark_validated(l2_hash, 2);
+
+            // Close ledger 3 locally WITHOUT marking it validated (e.g., isolated/SIGTERM)
+            let req3 = CloseLedgerRequest {
+                parent_header: l2_hdr,
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 110,
+                close_time_agreed: false,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let l3_hdr = mgr.close_ledger(&req3).unwrap();
+            l3_unvalidated_hash = l3_hdr.hash256();
+            assert!(!mgr.is_seq_validated(3));
+            mgr.sync_on_shutdown().unwrap();
+        }
+
+        // Restart without --start: must restore validated tip at seq=2, NOT seq=3
+        cfg.start_fresh = false;
+        let mut mgr2 = LedgerManager::open_or_init(&cfg).unwrap();
+        assert_eq!(mgr2.validated(), (2, l2_hash));
+        assert_eq!(mgr2.lcl(), (2, l2_hash));
+        assert_eq!(mgr2.complete_ledgers(), "1-2");
+        assert!(mgr2.is_seq_validated(1));
+        assert!(mgr2.is_seq_validated(2));
+        assert!(!mgr2.is_seq_validated(3));
+
+        // Even if the unvalidated ledger 3 snapshot exists in NodeStore, it stays unvalidated
+        let snap3 = mgr2.get_snapshot(&l3_unvalidated_hash).unwrap().unwrap();
+        assert!(!snap3.header.validated);
+        assert_eq!(
+            mgr2.get_snapshot_by_seq(1).unwrap().unwrap().header.hash,
+            l1_hash.0
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
