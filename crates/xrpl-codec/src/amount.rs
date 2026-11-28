@@ -1544,13 +1544,12 @@ impl STAmount {
         if quot_128 > u128::from(u64::MAX) {
             return Err(CodecError::AmountOverflow);
         }
-        let mut quotient = quot_128 as u64;
-        let mut offset = num_offset - den_offset - 17;
+        let quotient = quot_128 as u64;
+        let offset = num_offset - den_offset - 17;
 
-        if quotient > (i64::MAX as u64) - 5 {
-            quotient /= 10;
-            offset += 1;
-        }
+        // The digit-drop is gated on MPTokensV2 in rippled (STAmount.cpp). That
+        // amendment is Supported::No, so doApply always takes this legacy path.
+        // Applying the drop unconditionally changes OfferCreate book quality.
 
         let neg = self.is_negative() != other.is_negative();
         from_raw_parts(
@@ -1774,19 +1773,8 @@ impl STAmount {
         // and standard divide otherwise: note `divide` already handles both cleanly,
         // wait: for `dust` / `largeMpt` or `one` / `hugeXrp` in STAmount_test.cpp:1503-1525,
         // `rippled` RPC/post-amendment uses `Number{offer_in} / Number{offer_out}` when overflow would occur on legacy path!
-        let r = match offer_in.div(offer_out, Some(no_issue)) {
-            Ok(val) => val,
-            Err(_) => {
-                let n1 = DecimalNumber::from_amount(offer_in);
-                let n2 = DecimalNumber::from_amount(offer_out);
-                match n1
-                    .div(n2, RoundingMode::ToNearest)
-                    .and_then(|d| from_decimal_number(no_issue, d, RoundingMode::ToNearest))
-                {
-                    Ok(val) => val,
-                    Err(_) => return 0,
-                }
-            }
+        let Ok(r) = offer_in.div(offer_out, Some(no_issue)) else {
+            return 0;
         };
         if r.is_zero() {
             return 0;

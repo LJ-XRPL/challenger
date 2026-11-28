@@ -222,7 +222,7 @@ fn render_xrpld_cfg(
     let _ = writeln!(out, "[port_rpc_admin_local]");
     let _ = writeln!(out, "port = {}", rpc_addr.port());
     let _ = writeln!(out, "ip = {}", rpc_addr.ip());
-    let _ = writeln!(out, "admin = 0.0.0.0");
+    let _ = writeln!(out, "admin = 127.0.0.1");
     let _ = writeln!(out, "protocol = http");
     let _ = writeln!(out);
     let _ = writeln!(out, "[port_peer]");

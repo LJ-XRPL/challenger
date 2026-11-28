@@ -407,7 +407,9 @@ fn verify_ed25519_raw(pubkey_33: &[u8; 33], message: &[u8], sig: &[u8]) -> bool 
     let Ok(ed_sig) = ed25519_dalek::Signature::from_slice(sig) else {
         return false;
     };
-    vk.verify_strict(message, &ed_sig).is_ok()
+    // rippled calls ed25519_sign_open, which does not reject small-order R or A.
+    // verify_strict does, so a rippled-valid signature would fork the ledger.
+    vk.verify(message, &ed_sig).is_ok()
 }
 
 impl AsRef<[u8]> for PublicKey {
