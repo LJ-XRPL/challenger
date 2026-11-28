@@ -800,8 +800,16 @@ impl NodeRuntime {
                         warn!(error = %e, %ledger_hash, ledger_seq, "mark_validated failed");
                         continue;
                     }
-                    if self.engine.phase() == ConsensusPhase::Accepted {
-                        if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&ledger_hash) {
+                    if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&ledger_hash) {
+                        self.sync
+                            .backfill_missing_ancestors(
+                                &snap.header,
+                                now_ms,
+                                &mut self.ledger_mgr,
+                                &self.overlay,
+                            )
+                            .await;
+                        if self.engine.phase() == ConsensusPhase::Accepted {
                             let next_actions = self.engine.start_round(
                                 now_s,
                                 now_ms,
@@ -839,6 +847,14 @@ impl NodeRuntime {
                     if after == ConsensusMode::SwitchedLedger {
                         let hdr = self.engine.prev_ledger().clone();
                         self.ledger_mgr.switch_lcl(hdr.hash256(), hdr.ledger_seq);
+                        self.sync
+                            .backfill_missing_ancestors(
+                                &hdr,
+                                now_ms,
+                                &mut self.ledger_mgr,
+                                &self.overlay,
+                            )
+                            .await;
                         let promoted = self.sync_open_view_to_engine();
                         self.broadcast_promoted_txs(promoted).await;
                     }
@@ -1342,12 +1358,16 @@ impl NodeRuntime {
             .map_err(|_| RpcError::act_malformed("Account malformed."))?;
 
         let (snap, is_open, validated) = self.resolve_target_ledger(params, "validated")?;
+        let rules = self
+            .ledger_mgr
+            .rules_for_snapshot(&snap)
+            .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
         let keylet = Keylet::account(&account_id);
         let view = OpenView::from_maps(
             snap.header.clone(),
             snap.state_map,
             snap.tx_map,
-            self.ledger_mgr.rules(),
+            rules,
             self.ledger_mgr.fees(),
             is_open,
         );
@@ -2019,6 +2039,45 @@ mod tests {
         );
         assert!(!rt.amendment_votes_by_seq.contains_key(&256));
         assert!(!rt.amendment_votes_by_seq.contains_key(&254));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn account_info_uses_snapshot_rules_not_global_rules() {
+        use xrpl_tx_engine::feature_ids;
+
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        // Snapshot at genesis has NO amendments enabled in its Keylet::amendments() SLE
+        let genesis_snap = rt.ledger_mgr.get_snapshot_by_seq(1).unwrap().unwrap();
+        let genesis_rules = rt.ledger_mgr.rules_for_snapshot(&genesis_snap).unwrap();
+        assert!(!genesis_rules.enabled(&feature_ids::FIX_DIRECTORY_LIMIT));
+
+        // Mutate global amendment_table to enable FIX_DIRECTORY_LIMIT (simulating later epoch)
+        rt.ledger_mgr
+            .amendment_table_mut()
+            .apply_config_amendments(&[(
+                feature_ids::FIX_DIRECTORY_LIMIT,
+                "fixDirectoryLimit".to_owned(),
+            )]);
+        assert!(rt
+            .ledger_mgr
+            .rules()
+            .enabled(&feature_ids::FIX_DIRECTORY_LIMIT));
+        // Snapshot's own rules remain unchanged (independent of global table)
+        let snap_rules_after = rt.ledger_mgr.rules_for_snapshot(&genesis_snap).unwrap();
+        assert!(!snap_rules_after.enabled(&feature_ids::FIX_DIRECTORY_LIMIT));
+
+        // account_info RPC on historical ledger 1 still succeeds cleanly
+        let genesis_addr = crate::ledger_store::genesis_account_id().to_base58();
+        let res = rt
+            .handle_account_info_rpc(&json!({ "account": genesis_addr, "ledger_index": 1 }))
+            .unwrap();
+        assert_eq!(res["status"], "success");
+        assert_eq!(res["validated"], Value::Bool(true));
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);

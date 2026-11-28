@@ -369,6 +369,10 @@ impl LedgerManager {
         (self.validated_seq, self.validated_hash)
     }
 
+    fn is_hash_validated(&self, seq: u32, hash: &Hash256) -> bool {
+        self.validated_seqs.contains(&seq) && self.seq_to_hash.get(&seq) == Some(hash)
+    }
+
     /// Returns `true` if `seq` has been marked validated.
     #[must_use]
     pub fn is_seq_validated(&self, seq: u32) -> bool {
@@ -385,20 +389,27 @@ impl LedgerManager {
     }
 
     /// Returns the `LedgerSnapshot` for `hash` (loading from `NodeStore` on cache miss and
-    /// restoring in-memory `accepted`/`validated` flags).
+    /// deriving in-memory `accepted`/`validated` flags from `validated_seqs`/`seq_to_hash`).
     pub fn get_snapshot(
         &mut self,
         hash: &Hash256,
     ) -> Result<Option<LedgerSnapshot>, ValidatorError> {
-        if let Some(snap) = self.snapshots_by_hash.get(hash) {
+        if let Some(seq) = self
+            .snapshots_by_hash
+            .get(hash)
+            .map(|snap| snap.header.ledger_seq)
+        {
+            let validated = self.is_hash_validated(seq, hash);
+            let snap = self.snapshots_by_hash.get_mut(hash).expect("checked");
+            snap.header.accepted = true;
+            snap.header.validated = validated;
             return Ok(Some(snap.clone()));
         }
         let Some(mut snap) = load_ledger(self.store.as_ref(), &hash.0)? else {
             return Ok(None);
         };
         snap.header.accepted = true;
-        snap.header.validated = self.validated_seqs.contains(&snap.header.ledger_seq)
-            && self.seq_to_hash.get(&snap.header.ledger_seq) == Some(hash);
+        snap.header.validated = self.is_hash_validated(snap.header.ledger_seq, hash);
         self.cache_snapshot(*hash, snap.clone());
         Ok(Some(snap))
     }
@@ -418,7 +429,8 @@ impl LedgerManager {
         self.get_snapshot(&hash)
     }
 
-    fn rules_for_snapshot(&self, snap: &LedgerSnapshot) -> Result<Rules, ValidatorError> {
+    /// Returns the amendment [`Rules`] active inside `snap`'s `Keylet::amendments()` SLE.
+    pub fn rules_for_snapshot(&self, snap: &LedgerSnapshot) -> Result<Rules, ValidatorError> {
         let Some(bytes) = snap
             .state_map
             .try_get(Keylet::amendments().key.as_bytes())?
@@ -567,29 +579,44 @@ impl LedgerManager {
     ) -> Result<(), ValidatorError> {
         state_map.set_immutable();
         tx_map.set_immutable();
-        header.accepted = true;
         let hash = header.hash256();
         let seq = header.ledger_seq;
+        let already_validated = self.is_hash_validated(seq, &hash);
 
-        save_ledger(self.store.as_ref(), &header, &state_map, &tx_map)?;
+        header.accepted = true;
+        header.validated = already_validated;
 
-        let snap = LedgerSnapshot {
-            header,
-            state_map,
-            tx_map,
-        };
-        self.seq_to_hash.insert(seq, hash);
-        self.cache_snapshot(hash, snap);
-        if seq > self.lcl_seq {
+        let already_stored =
+            self.snapshots_by_hash.contains_key(&hash) || self.store.contains(&hash.0)?;
+        if !already_validated && !already_stored {
+            save_ledger(self.store.as_ref(), &header, &state_map, &tx_map)?;
+        }
+
+        if !self.validated_seqs.contains(&seq) {
+            self.seq_to_hash.insert(seq, hash);
+        }
+
+        if !already_validated && !self.snapshots_by_hash.contains_key(&hash) {
+            let snap = LedgerSnapshot {
+                header,
+                state_map,
+                tx_map,
+            };
+            self.cache_snapshot(hash, snap);
+        }
+
+        if seq > self.lcl_seq && (!self.validated_seqs.contains(&seq) || already_validated) {
             self.lcl_seq = seq;
             self.lcl_hash = hash;
         }
 
         // If a child ledger (seq + 1) is already validated and links to `hash`, mark this
         // backfilled ancestor chain validated as well.
-        if let Ok(Some(child)) = self.get_snapshot_by_seq(seq.saturating_add(1)) {
-            if self.validated_seqs.contains(&(seq + 1)) && child.header.parent_hash == hash.0 {
-                self.mark_validated(hash, seq)?;
+        if !already_validated {
+            if let Ok(Some(child)) = self.get_snapshot_by_seq(seq.saturating_add(1)) {
+                if self.validated_seqs.contains(&(seq + 1)) && child.header.parent_hash == hash.0 {
+                    self.mark_validated(hash, seq)?;
+                }
             }
         }
         Ok(())
@@ -840,33 +867,38 @@ impl LedgerExecutor for LedgerManager {
             LCF_NO_CONSENSUS_TIME
         };
         let mut header = view.close(req.close_time, req.close_time_resolution, close_flags);
+        let closed_hash = header.hash256();
+        let closed_seq = header.ledger_seq;
+        let already_validated = self.is_hash_validated(closed_seq, &closed_hash);
         header.accepted = true;
-        header.validated = false;
+        header.validated = already_validated;
 
         let mut state_map = view.state_map().clone();
         let mut tx_map = view.tx_map().clone();
         state_map.set_immutable();
         tx_map.set_immutable();
 
-        // M4f carryover note #2: Do NOT spin FileNodeStore::compact()/sync() on hot close path.
-        save_ledger_with_base(
-            self.store.as_ref(),
-            &header,
-            &state_map,
-            Some(&parent_snap.state_map),
-            &tx_map,
-        )
-        .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+        if !already_validated && !self.snapshots_by_hash.contains_key(&closed_hash) {
+            // M4f carryover note #2: Do NOT spin FileNodeStore::compact()/sync() on hot close path.
+            save_ledger_with_base(
+                self.store.as_ref(),
+                &header,
+                &state_map,
+                Some(&parent_snap.state_map),
+                &tx_map,
+            )
+            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
 
-        let closed_hash = header.hash256();
-        let closed_seq = header.ledger_seq;
-        let snap = LedgerSnapshot {
-            header: header.clone(),
-            state_map,
-            tx_map,
-        };
-        self.seq_to_hash.insert(closed_seq, closed_hash);
-        self.cache_snapshot(closed_hash, snap);
+            let snap = LedgerSnapshot {
+                header: header.clone(),
+                state_map,
+                tx_map,
+            };
+            self.cache_snapshot(closed_hash, snap);
+        }
+        if !self.validated_seqs.contains(&closed_seq) {
+            self.seq_to_hash.insert(closed_seq, closed_hash);
+        }
         self.lcl_hash = closed_hash;
         self.lcl_seq = closed_seq;
 
@@ -883,15 +915,17 @@ impl LedgerExecutor for LedgerManager {
 impl ConsensusAdaptor for LedgerManager {
     fn get_ledger(&self, hash: &Hash256) -> Option<LedgerHeader> {
         if let Some(snap) = self.snapshots_by_hash.get(hash) {
-            return Some(snap.header.clone());
+            let mut hdr = snap.header.clone();
+            hdr.accepted = true;
+            hdr.validated = self.is_hash_validated(hdr.ledger_seq, hash);
+            return Some(hdr);
         }
         load_ledger(self.store.as_ref(), &hash.0)
             .ok()
             .flatten()
             .map(|mut s| {
                 s.header.accepted = true;
-                s.header.validated = self.validated_seqs.contains(&s.header.ledger_seq)
-                    && self.seq_to_hash.get(&s.header.ledger_seq) == Some(hash);
+                s.header.validated = self.is_hash_validated(s.header.ledger_seq, hash);
                 s.header
             })
     }
@@ -1350,5 +1384,140 @@ mod tests {
             }
             hdr = outcome.header;
         }
+    }
+
+    #[test]
+    fn store_acquired_ledger_does_not_unvalidate_validated_snapshot() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+
+        let req2 = CloseLedgerRequest {
+            parent_header: l1_hdr.clone(),
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let mut h2_hdr = mgr.close_ledger(&req2).unwrap();
+        let h2 = h2_hdr.hash256();
+        mgr.mark_validated(h2, 2).unwrap();
+        let snap2_orig = mgr.get_snapshot(&h2).unwrap().unwrap();
+        assert!(snap2_orig.header.validated);
+
+        // Delayed network TMLedgerData arrives with validated=false for h2
+        h2_hdr.validated = false;
+        mgr.store_acquired_ledger(
+            h2_hdr.clone(),
+            snap2_orig.state_map.clone(),
+            snap2_orig.tx_map.clone(),
+        )
+        .unwrap();
+
+        // Closing and validating ledger 3 (exercises mark_validated early-break at seq 2)
+        let req3 = CloseLedgerRequest {
+            parent_header: snap2_orig.header.clone(),
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 110,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let h3_hdr = mgr.close_ledger(&req3).unwrap();
+        let h3 = h3_hdr.hash256();
+        mgr.mark_validated(h3, 3).unwrap();
+
+        assert!(
+            mgr.get_snapshot(&h2).unwrap().unwrap().header.validated,
+            "get_snapshot(&h_2) must keep validated == true"
+        );
+        assert!(
+            mgr.get_snapshot_by_seq(2)
+                .unwrap()
+                .unwrap()
+                .header
+                .validated,
+            "get_snapshot_by_seq(2) must keep validated == true"
+        );
+        assert!(ConsensusAdaptor::get_ledger(&mgr, &h2).unwrap().validated);
+        assert_eq!(mgr.complete_ledgers(), "1-3");
+
+        // A conflicting fork ledger at already-validated seq=2 must NOT overwrite seq_to_hash[2]
+        let req2_fork = CloseLedgerRequest {
+            parent_header: l1_hdr,
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 120,
+            close_time_agreed: false,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let mut fork_hdr = req2_fork.parent_header;
+        fork_hdr.ledger_seq = 2;
+        fork_hdr.close_time = 120;
+        fork_hdr.parent_hash = snap2_orig.header.parent_hash;
+        fork_hdr.account_hash = snap2_orig.header.account_hash;
+        fork_hdr.tx_hash = snap2_orig.header.tx_hash;
+        fork_hdr.update_hash();
+        let fork_hash = fork_hdr.hash256();
+        assert_ne!(fork_hash, h2);
+        mgr.store_acquired_ledger(fork_hdr, snap2_orig.state_map, snap2_orig.tx_map)
+            .unwrap();
+        assert_eq!(
+            mgr.get_snapshot_by_seq(2).unwrap().unwrap().header.hash,
+            h2.0
+        );
+        assert!(
+            mgr.get_snapshot_by_seq(2)
+                .unwrap()
+                .unwrap()
+                .header
+                .validated
+        );
+        assert!(
+            !mgr.get_snapshot(&fork_hash)
+                .unwrap()
+                .unwrap()
+                .header
+                .validated
+        );
+    }
+
+    #[test]
+    fn close_ledger_with_outcome_does_not_unvalidate_already_validated_snapshot() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+        let req2 = CloseLedgerRequest {
+            parent_header: l1_hdr,
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let h2 = mgr
+            .close_ledger_with_outcome(&req2)
+            .unwrap()
+            .header
+            .hash256();
+        mgr.mark_validated(h2, 2).unwrap();
+        assert!(mgr.get_snapshot(&h2).unwrap().unwrap().header.validated);
+
+        // Re-closing the exact same request must not clobber validated == true
+        let outcome2 = mgr.close_ledger_with_outcome(&req2).unwrap();
+        assert!(outcome2.header.validated);
+        assert!(mgr.get_snapshot(&h2).unwrap().unwrap().header.validated);
+        assert!(
+            mgr.get_snapshot_by_seq(2)
+                .unwrap()
+                .unwrap()
+                .header
+                .validated
+        );
     }
 }
