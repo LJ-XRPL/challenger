@@ -17,7 +17,8 @@ use xrpl_nodestore::{
     load_ledger, save_ledger, save_ledger_with_base, FileNodeStore, LedgerSnapshot,
     MemoryNodeStore, NodeObjectType, NodeStore,
 };
-use xrpl_shamap::{LedgerHeader, SHAMap, LCF_NO_CONSENSUS_TIME};
+use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind, LCF_NO_CONSENSUS_TIME};
+use xrpl_bonneville::{FlatState, FlatStateConfig, FlatStateError};
 use xrpl_tx_engine::{
     build_amendments_sle, build_enable_amendment_pseudo_tx, create_account_root, feature_ids,
     is_flag_ledger, read_enabled_amendments, read_majorities, update_negative_unl, AmendmentTable,
@@ -32,6 +33,19 @@ const MAX_IN_MEMORY_SNAPSHOTS: usize = 128;
 const VALIDATED_TIP_FILENAME: &str = "validated.dat";
 const VALIDATED_TIP_MAGIC: [u8; 4] = *b"XVAL";
 const VALIDATED_TIP_LEN: usize = 40;
+
+fn flat_err(err: FlatStateError) -> ValidatorError {
+    ValidatorError::Database(err.to_string())
+}
+
+fn open_flat(dir: &Path) -> Result<FlatState, ValidatorError> {
+    let cfg = FlatStateConfig::new(dir);
+    match FlatState::open(cfg.clone()) {
+        Ok(store) => Ok(store),
+        Err(FlatStateError::NotFound(_)) => FlatState::create(cfg).map_err(flat_err),
+        Err(err) => Err(flat_err(err)),
+    }
+}
 
 /// Returns the deterministic XRPL genesis account ID (`rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh`).
 #[must_use]
@@ -48,6 +62,8 @@ pub fn genesis_account_id() -> AccountId {
 pub struct LedgerManager {
     store: Arc<dyn NodeStore>,
     file_store: Option<Arc<FileNodeStore>>,
+    /// State objects when `[node_db] type` is `bonneville`. The tx tree still uses `store`.
+    flat: Option<FlatState>,
     memory_store: Option<Arc<MemoryNodeStore>>,
     snapshots_by_hash: HashMap<Hash256, LedgerSnapshot>,
     snapshot_order: VecDeque<Hash256>,
@@ -84,6 +100,12 @@ impl LedgerManager {
 
         let validated_meta_path = Some(db_dir.join(VALIDATED_TIP_FILENAME));
 
+        if !cfg.node_db.db_type.eq_ignore_ascii_case("bonneville") {
+            return Err(ValidatorError::Config(format!(
+                "node_db type `{}` is not opened; use type=bonneville",
+                cfg.node_db.db_type
+            )));
+        }
         if cfg.bootstrap_ledger.is_some() && (cfg.start_fresh || cfg.standalone) {
             return Err(ValidatorError::Config(
                 "bootstrap ledger cannot be combined with --start or --standalone".into(),
@@ -96,6 +118,7 @@ impl LedgerManager {
             Self::init_genesis_with_store(
                 store,
                 Some(fs_handle),
+                Some(open_flat(db_dir)?),
                 None,
                 amendment_table,
                 cfg.fees,
@@ -120,6 +143,7 @@ impl LedgerManager {
                 return Ok(Self {
                     store,
                     file_store: Some(fs_handle),
+                    flat: Some(open_flat(db_dir)?),
                     memory_store: None,
                     snapshots_by_hash: HashMap::new(),
                     snapshot_order: VecDeque::new(),
@@ -139,6 +163,7 @@ impl LedgerManager {
             Self::load_existing_from_store(
                 store,
                 Some(fs_handle),
+                Some(open_flat(db_dir)?),
                 None,
                 &mut amendment_table,
                 cfg.fees,
@@ -158,12 +183,22 @@ impl LedgerManager {
         table.apply_config_amendments(amendments);
         let mem_handle = Arc::new(MemoryNodeStore::new());
         let store: Arc<dyn NodeStore> = Arc::clone(&mem_handle) as Arc<dyn NodeStore>;
-        Self::init_genesis_with_store(store, None, Some(mem_handle), table, fees, network_id, None)
+        Self::init_genesis_with_store(
+            store,
+            None,
+            None,
+            Some(mem_handle),
+            table,
+            fees,
+            network_id,
+            None,
+        )
     }
 
     fn init_genesis_with_store(
         store: Arc<dyn NodeStore>,
         file_store: Option<Arc<FileNodeStore>>,
+        flat: Option<FlatState>,
         memory_store: Option<Arc<MemoryNodeStore>>,
         amendment_table: AmendmentTable,
         fees: FeeSettings,
@@ -211,6 +246,7 @@ impl LedgerManager {
         let mut mgr = Self {
             store,
             file_store,
+            flat,
             memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
@@ -228,6 +264,7 @@ impl LedgerManager {
         };
         mgr.seq_to_hash.insert(1, lcl_hash);
         mgr.validated_seqs.insert(1);
+        mgr.commit_flat(&snap.header, None, &snap.state_map)?;
         mgr.cache_snapshot(lcl_hash, snap);
         mgr.try_persist_validated_tip()?;
         Ok(mgr)
@@ -236,6 +273,7 @@ impl LedgerManager {
     fn load_existing_from_store(
         store: Arc<dyn NodeStore>,
         file_store: Option<Arc<FileNodeStore>>,
+        flat: Option<FlatState>,
         memory_store: Option<Arc<MemoryNodeStore>>,
         amendment_table: &mut AmendmentTable,
         default_fees: FeeSettings,
@@ -337,6 +375,7 @@ impl LedgerManager {
         let mut mgr = Self {
             store,
             file_store,
+            flat,
             memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
@@ -714,6 +753,7 @@ impl LedgerManager {
             self.snapshots_by_hash.contains_key(&hash) || self.store.contains(&hash.0)?;
         if !already_validated && !already_stored {
             save_ledger(self.store.as_ref(), &header, &state_map, &tx_map)?;
+            self.commit_flat(&header, None, &state_map)?;
         }
 
         if !already_validated && !self.snapshots_by_hash.contains_key(&hash) {
@@ -819,9 +859,43 @@ impl LedgerManager {
         ranges.join(",")
     }
 
+    /// Writes changed state objects into Bonneville. Skips a ledger that is not the next sequence.
+    fn commit_flat(
+        &mut self,
+        header: &LedgerHeader,
+        parent: Option<&SHAMap>,
+        state: &SHAMap,
+    ) -> Result<(), ValidatorError> {
+        let Some(flat) = self.flat.as_mut() else {
+            return Ok(());
+        };
+        let seq = header.ledger_seq;
+        if flat.latest_seq() != 0 && seq != flat.latest_seq().saturating_add(1) {
+            return Ok(());
+        }
+        let empty;
+        let base = if let Some(parent) = parent {
+            parent
+        } else {
+            empty = SHAMap::new(SHAMapKind::State);
+            &empty
+        };
+        let changes: Vec<([u8; 32], Option<Vec<u8>>)> = base
+            .diff(state)
+            .into_iter()
+            .map(|item| (item.key, item.new_data))
+            .collect();
+        flat.apply_ledger(seq, &header.encode_raw(false), &changes)
+            .map_err(flat_err)?;
+        Ok(())
+    }
+
     /// Flushes `FileNodeStore` and validated-tip metadata cleanly on node shutdown.
     pub fn sync_on_shutdown(&self) -> Result<(), ValidatorError> {
         self.store.sync()?;
+        if let Some(flat) = &self.flat {
+            flat.sync().map_err(flat_err)?;
+        }
         self.try_persist_validated_tip()?;
         Ok(())
     }
@@ -1073,6 +1147,8 @@ impl LedgerExecutor for LedgerManager {
                 &tx_map,
             )
             .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+            self.commit_flat(&header, Some(&parent_snap.state_map), &state_map)
+                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
 
             let snap = LedgerSnapshot {
                 header: header.clone(),

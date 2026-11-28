@@ -20,6 +20,7 @@ xrpl-nodestore.workspace = true
 xrpl-overlay.workspace = true
 xrpl-consensus.workspace = true
 xrpl-tx-engine.workspace = true
+xrpl-bonneville.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -427,7 +427,7 @@ impl PortConfig {
 /// Parsed `[node_db]` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeDbConfig {
-    /// Backend type (`NuDB`, `RocksDB`, etc.).
+    /// Backend type. `bonneville` is the store this node opens. `NuDB` and `RocksDB` are not opened.
     pub db_type: String,
     /// Directory path for node objects (`nodes.log`, `nodes.idx`).
     pub path: Option<PathBuf>,
@@ -442,7 +442,7 @@ pub struct NodeDbConfig {
 impl Default for NodeDbConfig {
     fn default() -> Self {
         Self {
-            db_type: "NuDB".to_owned(),
+            db_type: "bonneville".to_owned(),
             path: None,
             online_delete: None,
             advisory_delete: false,
@@ -538,9 +538,9 @@ pub struct ValidatorConfig {
     pub start_fresh: bool,
     /// Explicit quorum override (`--quorum <N>`).
     pub quorum_override: Option<usize>,
-    /// Consensus idle interval in milliseconds (fast local default: `3_000ms`).
+    /// Consensus idle interval in milliseconds. Matches `rippled`'s `ledgerIDLE_INTERVAL` (15s).
     pub idle_interval_ms: u64,
-    /// Whether to enforce `2 * close_time_resolution` idle floor (default `false` for local clusters).
+    /// Whether to enforce `2 * close_time_resolution` idle floor, as `rippled` does.
     pub enforce_resolution_idle_floor: bool,
 }
 
@@ -619,8 +619,8 @@ impl ValidatorConfig {
             standalone: true,
             start_fresh: true,
             quorum_override: None,
-            idle_interval_ms: 3_000,
-            enforce_resolution_idle_floor: false,
+            idle_interval_ms: 15_000,
+            enforce_resolution_idle_floor: true,
         }
     }
 
@@ -869,8 +869,8 @@ impl ValidatorConfig {
             standalone: false,
             start_fresh: false,
             quorum_override: None,
-            idle_interval_ms: 3_000,
-            enforce_resolution_idle_floor: false,
+            idle_interval_ms: 15_000,
+            enforce_resolution_idle_floor: true,
         })
     }
 

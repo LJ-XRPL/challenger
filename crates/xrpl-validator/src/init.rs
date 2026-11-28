@@ -245,7 +245,7 @@ fn render_xrpld_cfg(
     let _ = writeln!(out, "{peer_tls}");
     let _ = writeln!(out);
     let _ = writeln!(out, "[node_db]");
-    let _ = writeln!(out, "type=NuDB");
+    let _ = writeln!(out, "type=bonneville");
     let _ = writeln!(out, "path=db/nudb");
     let _ = writeln!(out, "online_delete=512");
     let _ = writeln!(out, "advisory_delete=0");

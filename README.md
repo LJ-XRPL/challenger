@@ -37,7 +37,7 @@ The HTTP port has no password. `submit`, `feature`, and `consensus_info` require
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
 | [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 51 transaction types, invariant checks, the amendment table |
 | [`xrpl-validator`](crates/xrpl-validator) | The node: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
-| [`xrpl-bonneville`](crates/xrpl-bonneville) | State store: each object once, hash tree in RAM. The node does not open it yet |
+| [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
 
 ```text
                     xrpl-validator
@@ -57,7 +57,7 @@ The short version of [docs/STATUS.md](docs/STATUS.md):
 - **It has not followed a public ledger.** Outbound TLS to a `rippled` hub on testnet and devnet has been verified. A `rippled` process has not dialed this node. Validator-list fetch, learning peers from `mtENDPOINTS`, and opening a pinned published ledger are in this tree and were tested locally only.
 - **Eight JSON-RPC methods** (`server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature`). No WebSocket server. No path-finding.
 - **A local fee queue is wired.** It has not been compared with `rippled`'s queue on a live network.
-- **The validator opens its own log**, not NuDB, not RocksDB, and not `xrpl-bonneville`.
+- **State objects go to `xrpl-bonneville`.** The transaction tree still uses the local log. A rippled NuDB or RocksDB directory is not opened.
 - **No password on the HTTP port.** Admin methods require the client address to be on the allowlist. An empty list denies them. Generated configs allow loopback only.
 
 ## Verify it yourself
