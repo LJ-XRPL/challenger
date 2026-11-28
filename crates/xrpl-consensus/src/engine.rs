@@ -51,7 +51,9 @@ pub fn should_close_ledger(
     }
 
     if !any_transactions {
-        return time_since_prev_close_ms >= i64::try_from(idle_interval_ms).unwrap_or(i64::MAX);
+        let min_open_ms = parms.ledger_min_close_ms.min(idle_interval_ms);
+        return open_time_ms >= min_open_ms
+            && time_since_prev_close_ms >= i64::try_from(idle_interval_ms).unwrap_or(i64::MAX);
     }
 
     if open_time_ms < parms.ledger_min_close_ms {
@@ -1384,7 +1386,17 @@ impl ConsensusEngine {
         }
     }
 
+    fn is_solo_self_unl(&self) -> bool {
+        self.mode == ConsensusMode::Proposing
+            && self.config.proposing
+            && self.validation_tracker.quorum() <= 1
+            && self.config.validator_keys.as_ref().is_some_and(|(pk, _)| {
+                self.config.trusted_unl.len() == 1 && self.config.trusted_unl[0] == *pk
+            })
+    }
+
     fn have_consensus(&mut self, actions: &mut Vec<ConsensusAction>) -> bool {
+        let solo_self_unl = self.is_solo_self_unl();
         let Some(round) = &mut self.round else {
             return false;
         };
@@ -1411,16 +1423,26 @@ impl ConsensusEngine {
                 .values()
                 .all(|d| d.stalled(&self.config.parms, proposing, self.peer_unchanged_counter));
 
+        // When our entire trusted UNL consists solely of this node (`quorum <= 1`)
+        // and no peer proposers exist, we hold 100% (1/1) of UNL weight and do not
+        // stall `ledger_max_consensus_ms` (15s) waiting for non-existent UNL peers.
+        let (effective_proposers, effective_agree, effective_proposing) =
+            if agree + disagree == 0 && solo_self_unl {
+                (1, 1, false)
+            } else {
+                (agree + disagree, agree, proposing)
+            };
+
         let state = check_consensus(
             self.prev_proposers,
-            agree + disagree,
-            agree,
+            effective_proposers,
+            effective_agree,
             current_finished,
             self.prev_round_time_ms,
             round.round_time.read_ms(),
             stalled,
             &self.config.parms,
-            proposing,
+            effective_proposing,
         );
         round.state = state;
 
@@ -2186,5 +2208,126 @@ mod tests {
             .expect("must broadcast validation for ledger 256");
         assert_eq!(val_256.ledger_seq, 256);
         assert!(val_256.stobject.get_vector256(&sf::AMENDMENTS).is_none());
+    }
+
+    #[test]
+    fn empty_ledger_does_not_close_immediately_on_open_tick_zero_after_round_delay() {
+        let (pk, sk) = make_key("no-tick0-empty");
+        let genesis = make_genesis(); // close_time = 100
+        let mut l2 = genesis.clone();
+        l2.ledger_seq = 2;
+        l2.parent_hash = genesis.hash;
+        // Simulate seq=2 closing at 104s (rounded down to 100s) and validating 15s later at 119s:
+        // since_close_ms = (119 - 100) * 1000 = 19_000ms >> idle_interval_ms (3_000ms).
+        l2.parent_close_time = 90;
+        l2.close_time = 100;
+        l2.close_flags = 0; // close_agree = true
+        l2.update_hash();
+
+        let cfg = ConsensusConfig {
+            validator_keys: Some((pk, sk)),
+            parms: ConsensusParms {
+                ledger_idle_interval_ms: 3_000,
+                enforce_resolution_idle_floor: false,
+                ..ConsensusParms::default()
+            },
+            trusted_unl: vec![pk],
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: None,
+        };
+        let mut engine = ConsensusEngine::new(cfg, genesis, 100, 0);
+        let _ = engine.start_round(119, 19_000, l2.hash256(), l2, &[], true);
+        assert_eq!(engine.phase(), ConsensusPhase::Open);
+
+        // Even though since_close_ms == 19_000 >= 3_000, empty Open must stay open for
+        // ledger_min_close_ms (2_000ms) so incoming transactions do not miss the round.
+        for delta_ms in [0u64, 250, 1_000, 1_750] {
+            let actions = engine.timer_entry(119 + (delta_ms / 1_000) as u32, 19_000 + delta_ms);
+            assert_eq!(
+                engine.phase(),
+                ConsensusPhase::Open,
+                "must stay Open at open_time={delta_ms}ms"
+            );
+            assert!(actions.is_empty());
+        }
+
+        // Once open_time_ms reaches ledger_min_close_ms (2_000ms) and since_close >= 3_000ms,
+        // the idle empty ledger closes into Establish.
+        let actions = engine.timer_entry(121, 21_000);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::BroadcastProposal(_))));
+    }
+
+    #[test]
+    fn solo_self_unl_reaches_consensus_after_min_consensus_while_multi_unl_waits_max() {
+        let (pk, sk) = make_key("solo-self-unl");
+        let (peer_pk, _) = make_key("other-unl-peer");
+        let genesis = make_genesis();
+
+        // 1) Solo self-UNL (`trusted_unl = [pk]`, `quorum = 1`, `proposing = true`):
+        //    reaches consensus right after ledger_min_consensus_ms (1_950ms) instead of 15s.
+        let solo_cfg = ConsensusConfig {
+            validator_keys: Some((pk, sk.clone())),
+            parms: ConsensusParms {
+                ledger_idle_interval_ms: 3_000,
+                enforce_resolution_idle_floor: false,
+                ..ConsensusParms::default()
+            },
+            trusted_unl: vec![pk],
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: Some(1),
+        };
+        let mut solo = ConsensusEngine::new(solo_cfg, genesis.clone(), 100, 0);
+        solo.submit_open_tx(make_valid_tx(1, 1)).unwrap();
+        let _ = solo.timer_entry(102, 2_000);
+        assert_eq!(solo.phase(), ConsensusPhase::Establish);
+
+        // Before min_consensus_ms (1_950ms), still Establish
+        let _ = solo.timer_entry(103, 3_750);
+        assert_eq!(solo.phase(), ConsensusPhase::Establish);
+
+        // At 2_000ms in Establish (> 1_950ms), solo self-UNL reaches ConsensusState::Yes
+        let actions = solo.timer_entry(104, 4_000);
+        assert_eq!(solo.phase(), ConsensusPhase::Processing);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::CloseLedger(_))));
+        assert_eq!(solo.consensus_info().prev_proposers, 0);
+
+        // 2) Multi-validator UNL (`trusted_unl = [pk, peer_pk]`): with 0 peer proposals,
+        //    must still wait until > ledger_max_consensus_ms (15_000ms).
+        let multi_cfg = ConsensusConfig {
+            validator_keys: Some((pk, sk)),
+            parms: ConsensusParms {
+                ledger_idle_interval_ms: 3_000,
+                enforce_resolution_idle_floor: false,
+                ..ConsensusParms::default()
+            },
+            trusted_unl: vec![pk, peer_pk],
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: None,
+        };
+        let mut multi = ConsensusEngine::new(multi_cfg, genesis, 100, 0);
+        multi.submit_open_tx(make_valid_tx(1, 1)).unwrap();
+        let _ = multi.timer_entry(102, 2_000);
+        assert_eq!(multi.phase(), ConsensusPhase::Establish);
+
+        let _ = multi.timer_entry(104, 4_000);
+        assert_eq!(multi.phase(), ConsensusPhase::Establish);
+        let _ = multi.timer_entry(117, 17_000);
+        assert_eq!(multi.phase(), ConsensusPhase::Establish);
+        let actions_max = multi.timer_entry(118, 17_250);
+        assert_eq!(multi.phase(), ConsensusPhase::Processing);
+        assert!(actions_max
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::CloseLedger(_))));
     }
 }

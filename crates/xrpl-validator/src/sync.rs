@@ -1,7 +1,7 @@
 //! Overlay `TMGetLedger` / `TMLedgerData` server, `TxSet` acquisition,
 //! active ledger catchup, ancestor backfill, and `WrongLedger` fork recovery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tracing::debug;
 use xrpl_consensus::TxSet;
@@ -330,11 +330,12 @@ impl SyncEngine {
     ) {
         let mut cur_seq = tip.ledger_seq;
         let mut cur_parent = Hash256(tip.parent_hash);
-        for _ in 0..256 {
-            let parent_seq = cur_seq.saturating_sub(1);
-            if parent_seq < 1 || cur_parent.is_zero() {
+        let mut visited = HashSet::new();
+        while cur_seq > 1 && !cur_parent.is_zero() {
+            if !visited.insert(cur_parent) {
                 break;
             }
+            let parent_seq = cur_seq.saturating_sub(1);
             if !ledger_mgr.has_ledger(&cur_parent) {
                 self.start_acquire_ledger(
                     cur_parent,
@@ -349,6 +350,9 @@ impl SyncEngine {
             let Ok(Some(parent_snap)) = ledger_mgr.get_snapshot(&cur_parent) else {
                 break;
             };
+            if parent_snap.header.ledger_seq >= cur_seq {
+                break;
+            }
             cur_seq = parent_snap.header.ledger_seq;
             cur_parent = Hash256(parent_snap.header.parent_hash);
         }
@@ -712,6 +716,54 @@ mod tests {
         dst.store_acquired_ledger(s4.header, s4.state_map, s4.tx_map)
             .unwrap();
         sync.backfill_missing_ancestors(&s5.header, 200, &mut dst, &overlay)
+            .await;
+        let h3 = headers[2].hash256();
+        assert!(sync.pending_ledgers.contains_key(&h3));
+        assert_eq!(sync.pending_ledgers.get(&h3).unwrap().ledger_seq, Some(3));
+
+        overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn backfill_missing_ancestors_walks_past_256_local_ledgers_to_find_older_gap() {
+        let mut src = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("src genesis");
+        let mut headers = vec![src.lcl_snapshot().unwrap().header];
+        for seq in 2..=265u32 {
+            let req = CloseLedgerRequest {
+                parent_header: headers.last().unwrap().clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 100 + seq * 10,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let hdr = src.close_ledger(&req).unwrap();
+            headers.push(hdr);
+        }
+
+        // Leave seq 3 missing while storing seq 4..=265 locally (262 contiguous local ancestors).
+        let mut dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("dst genesis");
+        for hdr in &headers[3..] {
+            let snap = src.get_snapshot(&hdr.hash256()).unwrap().unwrap();
+            dst.store_acquired_ledger(snap.header, snap.state_map, snap.tx_map)
+                .unwrap();
+        }
+        let tip = headers.last().unwrap();
+        dst.switch_lcl(tip.hash256(), tip.ledger_seq);
+
+        let (pk, sk) = Seed::from_passphrase("sync-deep-backfill")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, _rx) =
+            OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+        let mut sync = SyncEngine::new();
+        sync.backfill_missing_ancestors(tip, 100, &mut dst, &overlay)
             .await;
         let h3 = headers[2].hash256();
         assert!(sync.pending_ledgers.contains_key(&h3));

@@ -628,7 +628,9 @@ impl LedgerManager {
         self.lcl_seq = seq;
         self.seq_to_hash
             .retain(|&s, _| s <= seq || self.validated_seqs.contains(&s));
-        self.seq_to_hash.insert(seq, hash);
+        if !self.validated_seqs.contains(&seq) {
+            self.seq_to_hash.insert(seq, hash);
+        }
         if let Ok(Some(snap)) = self.get_snapshot(&hash) {
             let view = OpenView::from_maps(
                 snap.header,
@@ -1512,6 +1514,55 @@ mod tests {
         let outcome2 = mgr.close_ledger_with_outcome(&req2).unwrap();
         assert!(outcome2.header.validated);
         assert!(mgr.get_snapshot(&h2).unwrap().unwrap().header.validated);
+        assert!(
+            mgr.get_snapshot_by_seq(2)
+                .unwrap()
+                .unwrap()
+                .header
+                .validated
+        );
+    }
+
+    #[test]
+    fn switch_lcl_does_not_overwrite_validated_seq_hash() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+        let req2 = CloseLedgerRequest {
+            parent_header: l1_hdr.clone(),
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let h2 = mgr
+            .close_ledger_with_outcome(&req2)
+            .unwrap()
+            .header
+            .hash256();
+        mgr.mark_validated(h2, 2).unwrap();
+
+        let snap2 = mgr.get_snapshot(&h2).unwrap().unwrap();
+        let mut fork_hdr = l1_hdr;
+        fork_hdr.ledger_seq = 2;
+        fork_hdr.close_time = 120;
+        fork_hdr.parent_hash = snap2.header.parent_hash;
+        fork_hdr.account_hash = snap2.header.account_hash;
+        fork_hdr.tx_hash = snap2.header.tx_hash;
+        fork_hdr.update_hash();
+        let fork_hash = fork_hdr.hash256();
+        assert_ne!(fork_hash, h2);
+
+        mgr.store_acquired_ledger(fork_hdr, snap2.state_map, snap2.tx_map)
+            .unwrap();
+        mgr.switch_lcl(fork_hash, 2);
+
+        assert_eq!(
+            mgr.get_snapshot_by_seq(2).unwrap().unwrap().header.hash,
+            h2.0
+        );
         assert!(
             mgr.get_snapshot_by_seq(2)
                 .unwrap()
