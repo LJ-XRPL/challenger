@@ -1,0 +1,91 @@
+# xrpl-rs
+
+A Rust implementation of the XRP Ledger server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, and a validator binary that ties them together.
+
+> **Status: experimental. Locally verified, not proven.**
+> Everything here has been checked against this repository's own tests, vectors taken from `rippled`, and local clusters of this binary. It has **not** been run against XRPL mainnet or testnet, has **not** been shown to agree with a `rippled` node on a shared network, and has **not** had an external security review. Do not use it with real funds or mainnet keys. [docs/STATUS.md](docs/STATUS.md) lists exactly what exists, what is missing, and the evidence for each.
+
+## Try it
+
+You need a stable Rust toolchain and `bash`.
+
+```bash
+git clone https://github.com/LJ-XRPL/xrpl-rs
+cd xrpl-rs
+./scripts/one-click-validator.sh --cluster 5
+```
+
+That builds the validator, generates keys and configs for five nodes, starts them as a local TLS 1.3 mesh, and prints a dashboard URL for each. Leave off `--cluster 5` for a single node. Ctrl-C stops everything.
+
+Then talk to it:
+
+```bash
+curl -s http://127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}'
+```
+
+The HTTP port has no authentication and generated configs bind it to all interfaces. Read the [security section](docs/OPERATING.md#security) before running this on a machine other people can reach.
+
+## What is in the box
+
+| Crate | What it does |
+|---|---|
+| [`xrpl-crypto`](crates/xrpl-crypto) | SHA-512Half, hash prefixes, Base58Check, secp256k1 and Ed25519 keys and signatures |
+| [`xrpl-codec`](crates/xrpl-codec) | Canonical binary serialization, field registry, `STAmount` arithmetic, signing digests |
+| [`xrpl-shamap`](crates/xrpl-shamap) | The 16-way Merkle radix tree, snapshots, diffs, proofs, ledger header hashing |
+| [`xrpl-nodestore`](crates/xrpl-nodestore) | Content-addressed object store (memory and append-only file) and ledger persistence |
+| [`xrpl-overlay`](crates/xrpl-overlay) | Peer framing, protobuf wire codec, `XRPL/2.2` handshake, TLS 1.3 transport, peer manager |
+| [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
+| [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 51 transaction types, invariant checks, the amendment table |
+| [`xrpl-validator`](crates/xrpl-validator) | The node: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
+
+```text
+                    xrpl-validator
+   ┌───────────┬──────────┴──┬──────────────┐
+nodestore   overlay      consensus      tx-engine
+   └───────────┴──────┬──────┴──────────────┘
+              codec       shamap
+                 └── crypto ──┘
+```
+
+The four middle crates do not depend on each other. In particular consensus knows nothing about transactions: it asks the validator to close a ledger and gets a header back. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) walks through the design, the life of a transaction, and the state machines.
+
+## What is not there yet
+
+The short version of [docs/STATUS.md](docs/STATUS.md):
+
+- **It cannot join a public network.** TLS peering is only established between xrpl-rs nodes (the session cookie is derived differently from `rippled`), there is no validator-list fetch, no peer discovery, and no way to start from a network's ledger instead of local genesis.
+- **Six JSON-RPC methods**, no WebSocket server, no path-finding or history queries.
+- **No transaction queue** or fee escalation.
+- **Its own storage format**, not NuDB or RocksDB.
+- **No authentication** on the HTTP port.
+
+## Verify it yourself
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace                 # 332 tests
+cargo build -p xrpl-validator
+python3 e2e/run_e2e.py --tier all -v   # 136 black-box tests, about 12 minutes
+```
+
+The end-to-end suite drives the compiled binary only through its config file, HTTP port and peer port, using an independent Python implementation of the codec and crypto. It needs `python3` with the `cryptography` package. [docs/TESTING.md](docs/TESTING.md) explains what each layer covers and what is not tested.
+
+## Documentation
+
+| | |
+|---|---|
+| [Operating guide](docs/OPERATING.md) | Build, run, the dashboard, restarts, troubleshooting, security |
+| [Configuration](docs/CONFIGURATION.md) | Every config section, CLI flag and environment variable |
+| [HTTP and JSON-RPC](docs/API.md) | Methods, telemetry schema, Prometheus metrics |
+| [Architecture](docs/ARCHITECTURE.md) | Crates, data flow, state machines |
+| [Transactions](docs/TRANSACTIONS.md) | Every supported transaction type and ledger invariant |
+| [Testing](docs/TESTING.md) | Test layers, the end-to-end suite, how to add tests |
+| [Status](docs/STATUS.md) | What is implemented, verified, and missing |
+| [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | How to change it and how to report a vulnerability |
+
+Each crate's README is also its rustdoc front page: `cargo doc --workspace --no-deps --open`.
+
+## Licence
+
+[MIT](LICENSE). This is an independent project and is not affiliated with or endorsed by Ripple or the XRP Ledger Foundation.
