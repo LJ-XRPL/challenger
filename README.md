@@ -53,7 +53,7 @@ The four middle crates do not depend on each other. In particular consensus know
 
 The short version of [docs/STATUS.md](docs/STATUS.md):
 
-- **It cannot join a public network.** TLS peering is only established between xrpl-rs nodes (the session cookie is derived differently from `rippled`), there is no validator-list fetch, no peer discovery, and no way to start from a network's ledger instead of local genesis.
+- **It cannot join a public network.** An outbound TLS handshake with `rippled` on testnet and devnet has been verified; a `rippled` node dialing this one has not. There is no validator-list fetch, no peer discovery, and no way to start from a network's ledger instead of local genesis.
 - **Six JSON-RPC methods**, no WebSocket server, no path-finding or history queries.
 - **No transaction queue** or fee escalation.
 - **Its own storage format**, not NuDB or RocksDB.
