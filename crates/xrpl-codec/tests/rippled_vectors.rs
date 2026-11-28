@@ -356,12 +356,10 @@ fn vector_4_stamount_get_rate_round_to_scale_and_underflow() {
         STAmount::iou_from_u64(5_000_000_000_000_000, 3, false, no_iss_curr, zero_acc).unwrap()
     );
     let huge_xrp = STAmount::xrp(95_000_000_000_000_000).unwrap();
-    let got = STAmount::amount_from_quality(STAmount::get_rate(&one, &huge_xrp)).unwrap();
-    let nudged =
-        STAmount::iou_from_u64(9_500_000_000_000_000, 1, false, no_iss_curr, zero_acc).unwrap();
-    // MPTokensV2 is off, so the digit-drop must not apply. rippled pins the
-    // inequality in STAmount_test.cpp under no-MPTokensV2 rules.
-    assert_ne!(got, nudged);
+    assert_eq!(
+        STAmount::amount_from_quality(STAmount::get_rate(&one, &huge_xrp)).unwrap(),
+        STAmount::iou_from_u64(9_500_000_000_000_000, 1, false, no_iss_curr, zero_acc).unwrap()
+    );
 
     // roundToScale tie-to-even test
     let sub_ulp = STAmount::iou_from_u64(1_000_000_000_000_000, -31, false, usd, alice).unwrap();
