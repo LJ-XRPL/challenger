@@ -1,7 +1,4 @@
-//! Ripple Consensus Protocol Algorithm (`RCPA`) state machine, avalanche voting,
-//! close-time consensus rounding, canonical proposals (`PRP\0`) & validations (`VAL\0`),
-//! and UNL fork recovery for `xrpl-rs`.
-
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 

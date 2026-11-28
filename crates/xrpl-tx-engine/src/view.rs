@@ -464,6 +464,14 @@ impl OpenView {
         self.fees = fees;
     }
 
+    /// Reloads the cached [`FeeSettings`] from `Keylet::fees()` if present in state.
+    pub fn sync_fees(&mut self) -> Result<(), TxEngineError> {
+        if let Some(sle) = self.read(&Keylet::fees())? {
+            self.fees = FeeSettings::from_sle(&sle)?;
+        }
+        Ok(())
+    }
+
     /// Inserts a new SLE directly into the state `SHAMap` (`rawInsert`).
     pub fn raw_insert(&mut self, key: Hash256, sle: &STObject) -> Result<(), TxEngineError> {
         let bytes = serialize(sle)?;
@@ -902,6 +910,7 @@ impl SandboxCommit {
         };
 
         if !is_dry_run {
+            let fees_touched = self.table.entries.contains_key(&Keylet::fees().key);
             let meta_bytes = match &meta {
                 Some(m) => Some(m.to_bytes()?),
                 None => None,
@@ -922,6 +931,9 @@ impl SandboxCommit {
             }
             if self.table.drops_destroyed > 0 {
                 to.raw_destroy_xrp(self.table.drops_destroyed);
+            }
+            if fees_touched {
+                to.sync_fees()?;
             }
         }
 

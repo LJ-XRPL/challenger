@@ -1,7 +1,4 @@
-//! XRPL 16-way radix Merkle tree (`SHAMap`), Copy-on-Write snapshots,
-//! tree diffing, inclusion/exclusion Merkle proofs, partial sync codecs,
-//! and canonical `LedgerHeader` (`LWR\0`) hashing compatible with `rippled`.
-
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 

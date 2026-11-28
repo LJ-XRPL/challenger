@@ -1,0 +1,763 @@
+//! MPTokensV1 transactors (`MPTokenIssuanceCreate` = 54, `MPTokenIssuanceDestroy` = 55,
+//! `MPTokenIssuanceSet` = 56, `MPTokenAuthorize` = 57), matching `rippled`'s
+//! `MPTokenIssuanceCreate.cpp`, `MPTokenIssuanceDestroy.cpp`, `MPTokenIssuanceSet.cpp`,
+//! `MPTokenAuthorize.cpp`, and `MPTokenHelpers.cpp`.
+
+use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_MP_TOKEN_AMOUNT};
+
+use crate::amendments::feature_ids;
+use crate::directory::{adjust_owner_count, owner_dir_add, owner_dir_remove};
+use crate::error::TxEngineError;
+use crate::flags::{
+    lsf_mptoken, lsf_mptoken_issuance, LSF_MPT_AUTHORIZED, LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE,
+    LSF_MPT_CAN_LOCK, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED, LSF_MPT_REQUIRE_AUTH,
+    TF_MPTOKEN_AUTHORIZE_MASK, TF_MPTOKEN_ISSUANCE_CREATE_MASK,
+    TF_MPTOKEN_ISSUANCE_SET_ENABLE_FLAG_MASK, TF_MPTOKEN_ISSUANCE_SET_MASK, TF_MPT_CAN_CLAWBACK,
+    TF_MPT_CAN_ESCROW, TF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE, TF_MPT_CAN_LOCK, TF_MPT_CAN_TRADE,
+    TF_MPT_CAN_TRANSFER, TF_MPT_LOCK, TF_MPT_REQUIRE_AUTH, TF_MPT_SET_CAN_CLAWBACK,
+    TF_MPT_SET_CAN_ESCROW, TF_MPT_SET_CAN_HOLD_CONFIDENTIAL_BALANCE, TF_MPT_SET_CAN_LOCK,
+    TF_MPT_SET_CAN_TRADE, TF_MPT_SET_CAN_TRANSFER, TF_MPT_SET_REQUIRE_AUTH, TF_MPT_UNAUTHORIZE,
+    TF_MPT_UNLOCK, TF_UNIVERSAL,
+};
+use crate::helpers::{account_reserve_apply, is_pseudo_account, read_account};
+use crate::keylet::Keylet;
+use crate::ter::TER;
+use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::view::{ApplyView, ReadView};
+
+/// Maximum `TransferFee` in 1/10 bps (`50.000%`, `Protocol.h::kMaxTransferFee`).
+pub const K_MAX_TRANSFER_FEE: u16 = 50_000;
+/// Maximum byte length of `sfMPTokenMetadata` (`Protocol.h::kMaxMpTokenMetadataLength`).
+pub const K_MAX_MP_TOKEN_METADATA_LENGTH: usize = 1024;
+
+// Immutable flag bits (`sfImmutableFlags`).
+const TIF_MPT_CAN_LOCK: u32 = TF_MPT_CAN_LOCK;
+const TIF_MPT_REQUIRE_AUTH: u32 = TF_MPT_REQUIRE_AUTH;
+const TIF_MPT_CAN_ESCROW: u32 = TF_MPT_CAN_ESCROW;
+const TIF_MPT_CAN_TRADE: u32 = TF_MPT_CAN_TRADE;
+const TIF_MPT_CAN_TRANSFER: u32 = TF_MPT_CAN_TRANSFER;
+const TIF_MPT_CAN_CLAWBACK: u32 = TF_MPT_CAN_CLAWBACK;
+const TIF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE: u32 = TF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE;
+const LSIF_MPT_METADATA: u32 = 0x0001_0000;
+const LSIF_MPT_TRANSFER_FEE: u32 = 0x0002_0000;
+
+const TIF_MPTOKEN_ISSUANCE_IMMUTABLE_MASK: u32 = !(TIF_MPT_CAN_LOCK
+    | TIF_MPT_REQUIRE_AUTH
+    | TIF_MPT_CAN_ESCROW
+    | TIF_MPT_CAN_TRADE
+    | TIF_MPT_CAN_TRANSFER
+    | TIF_MPT_CAN_CLAWBACK
+    | TIF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE
+    | LSIF_MPT_METADATA
+    | LSIF_MPT_TRANSFER_FEE);
+
+const FLAG_MAPPING: [(u32, u32, u32); 7] = [
+    (
+        TF_MPT_SET_CAN_LOCK,
+        lsf_mptoken_issuance::LSF_MPT_CAN_LOCK,
+        TIF_MPT_CAN_LOCK,
+    ),
+    (
+        TF_MPT_SET_REQUIRE_AUTH,
+        lsf_mptoken_issuance::LSF_MPT_REQUIRE_AUTH,
+        TIF_MPT_REQUIRE_AUTH,
+    ),
+    (
+        TF_MPT_SET_CAN_ESCROW,
+        lsf_mptoken_issuance::LSF_MPT_CAN_ESCROW,
+        TIF_MPT_CAN_ESCROW,
+    ),
+    (
+        TF_MPT_SET_CAN_TRADE,
+        lsf_mptoken_issuance::LSF_MPT_CAN_TRADE,
+        TIF_MPT_CAN_TRADE,
+    ),
+    (
+        TF_MPT_SET_CAN_TRANSFER,
+        lsf_mptoken_issuance::LSF_MPT_CAN_TRANSFER,
+        TIF_MPT_CAN_TRANSFER,
+    ),
+    (
+        TF_MPT_SET_CAN_CLAWBACK,
+        lsf_mptoken_issuance::LSF_MPT_CAN_CLAWBACK,
+        TIF_MPT_CAN_CLAWBACK,
+    ),
+    (
+        TF_MPT_SET_CAN_HOLD_CONFIDENTIAL_BALANCE,
+        LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE,
+        TIF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE,
+    ),
+];
+
+/// `MPTokenIssuanceCreate` (`ttMPTOKEN_ISSUANCE_CREATE = 54`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MPTokenIssuanceCreate;
+
+impl Transactor for MPTokenIssuanceCreate {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if !ctx.rules.enabled(&feature_ids::MP_TOKENS_V1) {
+            return TER::TemDisabled;
+        }
+        if ctx.tx.contains(&sf::DOMAIN_ID)
+            && !(ctx.rules.enabled(&feature_ids::PERMISSIONED_DOMAINS)
+                && ctx.rules.enabled(&feature_ids::SINGLE_ASSET_VAULT))
+        {
+            return TER::TemDisabled;
+        }
+        if ctx.tx.contains(&sf::IMMUTABLE_FLAGS) && !ctx.rules.enabled(&feature_ids::DYNAMIC_MPT) {
+            return TER::TemDisabled;
+        }
+        if ctx.tx.is_flag(TF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE)
+            && !ctx.rules.enabled(&feature_ids::CONFIDENTIAL_TRANSFER)
+        {
+            return TER::TemDisabled;
+        }
+        if let Some(imm) = ctx.tx.get_u32(&sf::IMMUTABLE_FLAGS) {
+            if (imm & TIF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE) != 0
+                && !ctx.rules.enabled(&feature_ids::CONFIDENTIAL_TRANSFER)
+            {
+                return TER::TemDisabled;
+            }
+        }
+        TER::TesSuccess
+    }
+
+    fn flags_mask(&self, _ctx: &PreflightContext<'_>) -> u32 {
+        TF_MPTOKEN_ISSUANCE_CREATE_MASK
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_2_0)
+            && ctx.tx.contains(&sf::REFERENCE_HOLDING)
+        {
+            return TER::TemMalformed;
+        }
+
+        if let Some(imm) = ctx.tx.get_u32(&sf::IMMUTABLE_FLAGS) {
+            if imm == 0 || (imm & TIF_MPTOKEN_ISSUANCE_IMMUTABLE_MASK) != 0 {
+                return TER::TemInvalidFlag;
+            }
+        }
+
+        if let Some(fee) = ctx.tx.get_u16(&sf::TRANSFER_FEE) {
+            if fee > K_MAX_TRANSFER_FEE {
+                return TER::TemBadTransferFee;
+            }
+            if fee > 0 && !ctx.tx.is_flag(TF_MPT_CAN_TRANSFER) {
+                return TER::TemMalformed;
+            }
+            if fee > 0 && ctx.tx.is_flag(TF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE) {
+                return TER::TemBadTransferFee;
+            }
+        }
+
+        if ctx.tx.contains(&sf::DOMAIN_ID) {
+            let Some(domain) = ctx.tx.get_h256(&sf::DOMAIN_ID) else {
+                return TER::TemMalformed;
+            };
+            if domain.is_zero() || !ctx.tx.is_flag(TF_MPT_REQUIRE_AUTH) {
+                return TER::TemMalformed;
+            }
+        }
+
+        if ctx.tx.contains(&sf::MPTOKEN_METADATA) {
+            let Some(meta) = ctx.tx.get_vl(&sf::MPTOKEN_METADATA) else {
+                return TER::TemMalformed;
+            };
+            if meta.is_empty() || meta.len() > K_MAX_MP_TOKEN_METADATA_LENGTH {
+                return TER::TemMalformed;
+            }
+        }
+
+        if ctx.tx.contains(&sf::MAXIMUM_AMOUNT) {
+            let Some(max_amt) = ctx.tx.get_u64(&sf::MAXIMUM_AMOUNT) else {
+                return TER::TemMalformed;
+            };
+            if max_amt == 0 || max_amt > K_MAX_MP_TOKEN_AMOUNT {
+                return TER::TemMalformed;
+            }
+        }
+
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let acct = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let Some(sle_acct) = ctx.view.peek(&Keylet::account(&acct))? else {
+            return Ok(TER::TecInternal);
+        };
+
+        if ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_acct, 1) {
+            return Ok(TER::TecInsufficientReserve);
+        }
+
+        let seq = ctx
+            .tx
+            .get_u32(&sf::TICKET_SEQUENCE)
+            .unwrap_or_else(|| ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0));
+        let mpt_id = Keylet::make_mpt_id(seq, &acct);
+        let iss_k = Keylet::mptoken_issuance(&mpt_id);
+
+        let Some(page) = owner_dir_add(ctx.view, &acct, iss_k.key)? else {
+            return Ok(TER::TecDirFull);
+        };
+
+        let mut sle = STObject::new();
+        sle.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::MPTokenIssuance.as_u16(),
+        )?;
+        sle.set_u32(sf::FLAGS, ctx.tx.flags() & !TF_UNIVERSAL)?;
+        sle.set_account(sf::ISSUER, acct)?;
+        sle.set_u64(sf::OUTSTANDING_AMOUNT, 0)?;
+        sle.set_u64(sf::OWNER_NODE, page)?;
+        sle.set_u32(sf::SEQUENCE, seq)?;
+
+        if let Some(max_amt) = ctx.tx.get_u64(&sf::MAXIMUM_AMOUNT) {
+            sle.set_u64(sf::MAXIMUM_AMOUNT, max_amt)?;
+        }
+        if let Some(scale) = ctx.tx.get_u8(&sf::ASSET_SCALE) {
+            sle.set_u8(sf::ASSET_SCALE, scale)?;
+        }
+        if let Some(fee) = ctx.tx.get_u16(&sf::TRANSFER_FEE) {
+            sle.set_u16(sf::TRANSFER_FEE, fee)?;
+        }
+        if let Some(meta) = ctx.tx.get_vl(&sf::MPTOKEN_METADATA) {
+            sle.set_vl(sf::MPTOKEN_METADATA, meta.to_vec())?;
+        }
+        if let Some(domain_id) = ctx.tx.get_h256(&sf::DOMAIN_ID) {
+            sle.set_h256(sf::DOMAIN_ID, domain_id)?;
+        }
+        if let Some(imm) = ctx.tx.get_u32(&sf::IMMUTABLE_FLAGS) {
+            sle.set_u32(sf::IMMUTABLE_FLAGS, imm)?;
+        }
+
+        ctx.view.insert(iss_k.key, sle)?;
+        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+        Ok(TER::TesSuccess)
+    }
+}
+
+/// `MPTokenIssuanceDestroy` (`ttMPTOKEN_ISSUANCE_DESTROY = 55`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MPTokenIssuanceDestroy;
+
+impl Transactor for MPTokenIssuanceDestroy {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if !ctx.rules.enabled(&feature_ids::MP_TOKENS_V1) {
+            return TER::TemDisabled;
+        }
+        TER::TesSuccess
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID).is_none() {
+            return TER::TemMalformed;
+        }
+        TER::TesSuccess
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemBadSrcAccount;
+        };
+        let Some(mpt_id) = ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID) else {
+            return TER::TemMalformed;
+        };
+        let Ok(Some(sle_mpt)) = ctx.view.read(&Keylet::mptoken_issuance(&mpt_id.0)) else {
+            return TER::TecObjectNotFound;
+        };
+        if sle_mpt.get_account(&sf::ISSUER) != Some(acct) {
+            return TER::TecNoPermission;
+        }
+        if sle_mpt.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0) != 0 {
+            return TER::TecHasObligations;
+        }
+        if sle_mpt.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0) != 0 {
+            return TER::TecHasObligations;
+        }
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let acct = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let mpt_id = ctx
+            .tx
+            .get_h192(&sf::MPTOKEN_ISSUANCE_ID)
+            .ok_or(TxEngineError::MissingField("MPTokenIssuanceID"))?;
+        let iss_k = Keylet::mptoken_issuance(&mpt_id.0);
+        let Some(sle_mpt) = ctx.view.peek(&iss_k)? else {
+            return Ok(TER::TecInternal);
+        };
+        if sle_mpt.get_account(&sf::ISSUER) != Some(acct) {
+            return Ok(TER::TecInternal);
+        }
+        let page = sle_mpt.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+        if !owner_dir_remove(ctx.view, &acct, page, &iss_k.key, false)? {
+            return Ok(TER::TefBadLedger);
+        }
+        let _ = adjust_owner_count(ctx.view, &acct, -1)?;
+        ctx.view.erase(iss_k.key, sle_mpt)?;
+        Ok(TER::TesSuccess)
+    }
+}
+
+/// `MPTokenIssuanceSet` (`ttMPTOKEN_ISSUANCE_SET = 56`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MPTokenIssuanceSet;
+
+impl Transactor for MPTokenIssuanceSet {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if !ctx.rules.enabled(&feature_ids::MP_TOKENS_V1) {
+            return TER::TemDisabled;
+        }
+        if ctx.tx.contains(&sf::DOMAIN_ID)
+            && !(ctx.rules.enabled(&feature_ids::PERMISSIONED_DOMAINS)
+                && ctx.rules.enabled(&feature_ids::SINGLE_ASSET_VAULT))
+        {
+            return TER::TemDisabled;
+        }
+        TER::TesSuccess
+    }
+
+    fn flags_mask(&self, _ctx: &PreflightContext<'_>) -> u32 {
+        TF_MPTOKEN_ISSUANCE_SET_MASK
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID).is_none() {
+            return TER::TemMalformed;
+        }
+
+        let tx_flags = ctx.tx.flags();
+        let enable_flags = tx_flags & TF_MPTOKEN_ISSUANCE_SET_ENABLE_FLAG_MASK;
+        let has_metadata = ctx.tx.contains(&sf::MPTOKEN_METADATA);
+        let has_transfer_fee = ctx.tx.contains(&sf::TRANSFER_FEE);
+        let immutable_flags = ctx.tx.get_u32(&sf::IMMUTABLE_FLAGS);
+        let is_mutate =
+            enable_flags != 0 || has_metadata || has_transfer_fee || immutable_flags.is_some();
+
+        let has_issuer_key = ctx.tx.contains(&sf::ISSUER_ENCRYPTION_KEY);
+        let has_auditor_key = ctx.tx.contains(&sf::AUDITOR_ENCRYPTION_KEY);
+        let enable_privacy = (enable_flags & TF_MPT_SET_CAN_HOLD_CONFIDENTIAL_BALANCE) != 0;
+        let has_domain = ctx.tx.contains(&sf::DOMAIN_ID);
+        let has_holder = ctx.tx.contains(&sf::HOLDER);
+
+        if is_mutate && !ctx.rules.enabled(&feature_ids::DYNAMIC_MPT) {
+            return TER::TemDisabled;
+        }
+
+        let set_conf_imm =
+            immutable_flags.is_some_and(|f| (f & TIF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE) != 0);
+        if (has_issuer_key || has_auditor_key || enable_privacy || set_conf_imm)
+            && !ctx.rules.enabled(&feature_ids::CONFIDENTIAL_TRANSFER)
+        {
+            return TER::TemDisabled;
+        }
+
+        if has_domain && has_holder {
+            return TER::TemMalformed;
+        }
+        if enable_privacy && has_holder {
+            return TER::TemMalformed;
+        }
+        if ctx.tx.is_flag(TF_MPT_LOCK) && ctx.tx.is_flag(TF_MPT_UNLOCK) {
+            return TER::TemInvalidFlag;
+        }
+
+        let acct = ctx.tx.get_account(&sf::ACCOUNT);
+        let holder = ctx.tx.get_account(&sf::HOLDER);
+        if has_holder && (holder.is_none() || holder == acct) {
+            return TER::TemMalformed;
+        }
+
+        if (ctx.rules.enabled(&feature_ids::SINGLE_ASSET_VAULT)
+            || ctx.rules.enabled(&feature_ids::DYNAMIC_MPT)
+            || ctx.rules.enabled(&feature_ids::CONFIDENTIAL_TRANSFER))
+            && (tx_flags & !TF_UNIVERSAL) == 0
+            && !has_domain
+            && !has_issuer_key
+            && !has_auditor_key
+            && !is_mutate
+        {
+            return TER::TemMalformed;
+        }
+
+        if ctx.rules.enabled(&feature_ids::DYNAMIC_MPT) {
+            if is_mutate && has_holder {
+                return TER::TemMalformed;
+            }
+            if is_mutate && (ctx.tx.is_flag(TF_MPT_LOCK) || ctx.tx.is_flag(TF_MPT_UNLOCK)) {
+                return TER::TemMalformed;
+            }
+            if let Some(fee) = ctx.tx.get_u16(&sf::TRANSFER_FEE) {
+                if fee > K_MAX_TRANSFER_FEE || (fee > 0 && enable_privacy) {
+                    return TER::TemBadTransferFee;
+                }
+            }
+            if let Some(meta) = ctx.tx.get_vl(&sf::MPTOKEN_METADATA) {
+                if meta.len() > K_MAX_MP_TOKEN_METADATA_LENGTH {
+                    return TER::TemMalformed;
+                }
+            }
+            if let Some(imm) = immutable_flags {
+                if imm == 0 || (imm & TIF_MPTOKEN_ISSUANCE_IMMUTABLE_MASK) != 0 {
+                    return TER::TemInvalidFlag;
+                }
+            }
+        }
+
+        if has_holder && (has_issuer_key || has_auditor_key) {
+            return TER::TemMalformed;
+        }
+
+        TER::TesSuccess
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemBadSrcAccount;
+        };
+        let Some(mpt_id) = ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID) else {
+            return TER::TemMalformed;
+        };
+        let iss_k = Keylet::mptoken_issuance(&mpt_id.0);
+        let Ok(Some(sle_iss)) = ctx.view.read(&iss_k) else {
+            return TER::TecObjectNotFound;
+        };
+
+        if !sle_iss.is_flag(LSF_MPT_CAN_LOCK) {
+            if !ctx.view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT)
+                && !ctx.view.rules().enabled(&feature_ids::DYNAMIC_MPT)
+            {
+                return TER::TecNoPermission;
+            }
+            if ctx.tx.is_flag(TF_MPT_LOCK) || ctx.tx.is_flag(TF_MPT_UNLOCK) {
+                return TER::TecNoPermission;
+            }
+        }
+
+        if sle_iss.get_account(&sf::ISSUER) != Some(acct) {
+            return TER::TecNoPermission;
+        }
+
+        if let Some(holder) = ctx.tx.get_account(&sf::HOLDER) {
+            let Ok(true) = ctx.view.exists(&Keylet::account(&holder)) else {
+                return TER::TecNoDst;
+            };
+            let Ok(true) = ctx.view.exists(&Keylet::mptoken(&iss_k.key, &holder)) else {
+                return TER::TecObjectNotFound;
+            };
+        }
+
+        if let Some(domain_id) = ctx.tx.get_h256(&sf::DOMAIN_ID) {
+            if !sle_iss.is_flag(LSF_MPT_REQUIRE_AUTH) {
+                return TER::TecNoPermission;
+            }
+            if !domain_id.is_zero() {
+                let Ok(true) = ctx
+                    .view
+                    .exists(&Keylet::new(domain_id, LedgerEntryType::PermissionedDomain))
+                else {
+                    return TER::TecObjectNotFound;
+                };
+            }
+        }
+
+        let current_imm = sle_iss.get_u32(&sf::IMMUTABLE_FLAGS).unwrap_or(0);
+        let enable_flags = ctx.tx.flags() & TF_MPTOKEN_ISSUANCE_SET_ENABLE_FLAG_MASK;
+        if enable_flags != 0 {
+            for (set_flag, _ledger_flag, imm_flag) in FLAG_MAPPING {
+                if ctx.tx.is_flag(set_flag) && (current_imm & imm_flag) != 0 {
+                    return TER::TecNoPermission;
+                }
+            }
+        }
+
+        if (current_imm & LSIF_MPT_METADATA) != 0 && ctx.tx.contains(&sf::MPTOKEN_METADATA) {
+            return TER::TecNoPermission;
+        }
+
+        if let Some(fee) = ctx.tx.get_u16(&sf::TRANSFER_FEE) {
+            if fee > 0
+                && !sle_iss.is_flag(LSF_MPT_CAN_TRANSFER)
+                && (enable_flags & TF_MPT_SET_CAN_TRANSFER) == 0
+            {
+                return TER::TecNoPermission;
+            }
+            if fee > 0 && sle_iss.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE) {
+                return TER::TecNoPermission;
+            }
+            if (current_imm & LSIF_MPT_TRANSFER_FEE) != 0 {
+                return TER::TecNoPermission;
+            }
+        }
+
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let mpt_id = ctx
+            .tx
+            .get_h192(&sf::MPTOKEN_ISSUANCE_ID)
+            .ok_or(TxEngineError::MissingField("MPTokenIssuanceID"))?;
+        let iss_k = Keylet::mptoken_issuance(&mpt_id.0);
+        let holder = ctx.tx.get_account(&sf::HOLDER);
+
+        let target_k = if let Some(h) = holder {
+            Keylet::mptoken(&iss_k.key, &h)
+        } else {
+            iss_k
+        };
+        let Some(mut sle) = ctx.view.peek(&target_k)? else {
+            return Ok(TER::TecInternal);
+        };
+
+        let flags_in = sle.flags();
+        let mut flags_out = flags_in;
+
+        // `lsfMPTLocked` is `0x0000_0001` on both `ltMPTOKEN` and `ltMPTOKEN_ISSUANCE`.
+        if ctx.tx.is_flag(TF_MPT_LOCK) {
+            flags_out |= LSF_MPT_LOCKED;
+        } else if ctx.tx.is_flag(TF_MPT_UNLOCK) {
+            flags_out &= !LSF_MPT_LOCKED;
+        }
+
+        let enable_flags = ctx.tx.flags() & TF_MPTOKEN_ISSUANCE_SET_ENABLE_FLAG_MASK;
+        if enable_flags != 0 {
+            for (set_flag, ledger_flag, _imm_flag) in FLAG_MAPPING {
+                if ctx.tx.is_flag(set_flag) {
+                    flags_out |= ledger_flag;
+                }
+            }
+        }
+
+        if flags_in != flags_out {
+            sle.set_u32(sf::FLAGS, flags_out)?;
+        }
+
+        if let Some(imm) = ctx.tx.get_u32(&sf::IMMUTABLE_FLAGS) {
+            if sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
+                != Some(LedgerEntryType::MPTokenIssuance.as_u16())
+            {
+                return Ok(TER::TecInternal);
+            }
+            let prev = sle.get_u32(&sf::IMMUTABLE_FLAGS).unwrap_or(0);
+            sle.set_u32(sf::IMMUTABLE_FLAGS, prev | imm)?;
+        }
+
+        if let Some(fee) = ctx.tx.get_u16(&sf::TRANSFER_FEE) {
+            if fee == 0 {
+                sle.remove(&sf::TRANSFER_FEE);
+            } else {
+                sle.set_u16(sf::TRANSFER_FEE, fee)?;
+            }
+        }
+
+        if let Some(meta) = ctx.tx.get_vl(&sf::MPTOKEN_METADATA) {
+            if meta.is_empty() {
+                sle.remove(&sf::MPTOKEN_METADATA);
+            } else {
+                sle.set_vl(sf::MPTOKEN_METADATA, meta.to_vec())?;
+            }
+        }
+
+        if let Some(domain_id) = ctx.tx.get_h256(&sf::DOMAIN_ID) {
+            if domain_id.is_zero() {
+                sle.remove(&sf::DOMAIN_ID);
+            } else {
+                sle.set_h256(sf::DOMAIN_ID, domain_id)?;
+            }
+        }
+
+        ctx.view.update(target_k.key, sle)?;
+        Ok(TER::TesSuccess)
+    }
+}
+
+/// `MPTokenAuthorize` (`ttMPTOKEN_AUTHORIZE = 57`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MPTokenAuthorize;
+
+impl Transactor for MPTokenAuthorize {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if !ctx.rules.enabled(&feature_ids::MP_TOKENS_V1) {
+            return TER::TemDisabled;
+        }
+        TER::TesSuccess
+    }
+
+    fn flags_mask(&self, _ctx: &PreflightContext<'_>) -> u32 {
+        TF_MPTOKEN_AUTHORIZE_MASK
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID).is_none() {
+            return TER::TemMalformed;
+        }
+        if ctx.tx.contains(&sf::HOLDER)
+            && ctx.tx.get_account(&sf::HOLDER) == ctx.tx.get_account(&sf::ACCOUNT)
+        {
+            return TER::TemMalformed;
+        }
+        TER::TesSuccess
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemBadSrcAccount;
+        };
+        let Some(mpt_id) = ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID) else {
+            return TER::TemMalformed;
+        };
+        let iss_k = Keylet::mptoken_issuance(&mpt_id.0);
+        let Ok(sle_iss) = ctx.view.read(&iss_k) else {
+            return TER::TefInternal;
+        };
+
+        let Some(holder) = ctx.tx.get_account(&sf::HOLDER) else {
+            // Holder path (opt-in or unauthorize).
+            let Ok(sle_mpt) = ctx.view.read(&Keylet::mptoken(&iss_k.key, &acct)) else {
+                return TER::TefInternal;
+            };
+
+            if ctx.tx.is_flag(TF_MPT_UNAUTHORIZE) {
+                let Some(sle_mpt) = sle_mpt else {
+                    return TER::TecObjectNotFound;
+                };
+                if sle_mpt.get_u64(&sf::MPT_AMOUNT).unwrap_or(0) != 0
+                    || sle_mpt.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0) != 0
+                {
+                    if sle_iss.is_none() {
+                        return TER::TefInternal;
+                    }
+                    return TER::TecHasObligations;
+                }
+                if ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0) {
+                    if sle_iss.is_some() && sle_mpt.is_flag(lsf_mptoken::LSF_MPT_LOCKED) {
+                        return TER::TecNoPermission;
+                    }
+                } else if ctx.view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT)
+                    && sle_mpt.is_flag(lsf_mptoken::LSF_MPT_LOCKED)
+                {
+                    return TER::TecNoPermission;
+                }
+                return TER::TesSuccess;
+            }
+
+            let Some(sle_iss) = sle_iss else {
+                return TER::TecObjectNotFound;
+            };
+            if sle_iss.get_account(&sf::ISSUER) == Some(acct) {
+                return TER::TecNoPermission;
+            }
+            if sle_mpt.is_some() {
+                return TER::TecDuplicate;
+            }
+            return TER::TesSuccess;
+        };
+
+        // Issuer path (authorize or unauthorize a holder).
+        let Ok(Some(sle_holder)) = read_account(ctx.view, &holder) else {
+            return TER::TecNoDst;
+        };
+        let Some(sle_iss) = sle_iss else {
+            return TER::TecObjectNotFound;
+        };
+        if sle_iss.get_account(&sf::ISSUER) != Some(acct) {
+            return TER::TecNoPermission;
+        }
+        if !sle_iss.is_flag(LSF_MPT_REQUIRE_AUTH) {
+            return TER::TecNoAuth;
+        }
+        let Ok(true) = ctx.view.exists(&Keylet::mptoken(&iss_k.key, &holder)) else {
+            return TER::TecObjectNotFound;
+        };
+        if is_pseudo_account(&sle_holder) {
+            return TER::TecNoPermission;
+        }
+
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let acct = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let mpt_id = ctx
+            .tx
+            .get_h192(&sf::MPTOKEN_ISSUANCE_ID)
+            .ok_or(TxEngineError::MissingField("MPTokenIssuanceID"))?;
+        let iss_k = Keylet::mptoken_issuance(&mpt_id.0);
+
+        let Some(sle_acct) = ctx.view.peek(&Keylet::account(&acct))? else {
+            return Ok(TER::TecInternal);
+        };
+
+        let Some(holder) = ctx.tx.get_account(&sf::HOLDER) else {
+            let tok_k = Keylet::mptoken(&iss_k.key, &acct);
+
+            if ctx.tx.is_flag(TF_MPT_UNAUTHORIZE) {
+                let Some(sle_mpt) = ctx.view.peek(&tok_k)? else {
+                    return Ok(TER::TecInternal);
+                };
+                if sle_mpt.get_u64(&sf::MPT_AMOUNT).unwrap_or(0) != 0
+                    || (ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_1_3)
+                        && sle_mpt.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0) != 0)
+                {
+                    return Ok(TER::TecInternal);
+                }
+                let page = sle_mpt.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                if !owner_dir_remove(ctx.view, &acct, page, &tok_k.key, false)? {
+                    return Ok(TER::TecInternal);
+                }
+                let _ = adjust_owner_count(ctx.view, &acct, -1)?;
+                ctx.view.erase(tok_k.key, sle_mpt)?;
+                return Ok(TER::TesSuccess);
+            }
+
+            // Free-tier shortcut for first two owned objects (`MPTokenHelpers.cpp:258`).
+            let owner_count = sle_acct.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
+            if owner_count >= 2
+                && ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_acct, 1)
+            {
+                return Ok(TER::TecInsufficientReserve);
+            }
+
+            let Some(page) = owner_dir_add(ctx.view, &acct, tok_k.key)? else {
+                return Ok(TER::TecDirFull);
+            };
+
+            let mut sle_tok = STObject::new();
+            sle_tok.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())?;
+            sle_tok.set_u32(sf::FLAGS, 0)?;
+            sle_tok.set_account(sf::ACCOUNT, acct)?;
+            sle_tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, mpt_id)?;
+            sle_tok.set_u64(sf::OWNER_NODE, page)?;
+
+            ctx.view.insert(tok_k.key, sle_tok)?;
+            let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+            return Ok(TER::TesSuccess);
+        };
+
+        // Issuer path: set or clear `lsfMPTAuthorized` on holder's `ltMPTOKEN`.
+        let tok_k = Keylet::mptoken(&iss_k.key, &holder);
+        let Some(mut sle_mpt) = ctx.view.peek(&tok_k)? else {
+            return Ok(TER::TecInternal);
+        };
+        if ctx.tx.is_flag(TF_MPT_UNAUTHORIZE) {
+            sle_mpt.clear_flag(LSF_MPT_AUTHORIZED);
+        } else {
+            sle_mpt.set_flag(LSF_MPT_AUTHORIZED);
+        }
+        ctx.view.update(tok_k.key, sle_mpt)?;
+        Ok(TER::TesSuccess)
+    }
+}

@@ -1,0 +1,817 @@
+//! Check transactors (`CheckCreate`, `CheckCash`, `CheckCancel`).
+//!
+//! Matches `rippled`'s `CheckCreate.cpp`, `CheckCash.cpp`, and `CheckCancel.cpp`.
+
+use xrpl_codec::{
+    sf, Currency, Hash192, Issue, LedgerEntryType, STAmount, STObject, MAX_IOU_EXP,
+    MAX_IOU_MANTISSA,
+};
+use xrpl_crypto::AccountId;
+
+use crate::amendments::feature_ids;
+use crate::directory::{adjust_owner_count, owner_dir_add, owner_dir_remove};
+use crate::error::TxEngineError;
+use crate::flags::{
+    LSF_DEFAULT_RIPPLE, LSF_DISALLOW_INCOMING_CHECK, LSF_HIGH_AUTH, LSF_HIGH_FREEZE, LSF_LOW_AUTH,
+    LSF_LOW_FREEZE, LSF_REQUIRE_AUTH,
+};
+use crate::helpers::{
+    account_funds, account_reserve_apply, can_mpt_transfer, check_destination_and_tag,
+    direct_send_no_fee, has_expired, is_frozen, is_global_frozen, is_mpt_authorized, is_mpt_frozen,
+    is_mpt_global_frozen, is_pseudo_account, mpt_transfer_rate, read_account, trust_create,
+    xrp_liquid_apply, FreezeHandling, TrustCreateParams, QUALITY_ONE,
+};
+use crate::keylet::Keylet;
+use crate::ter::TER;
+use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::tx::flow::{flow, OfferCrossing};
+use crate::view::{ApplyView, PaymentSandbox, ReadView};
+
+fn equal_tokens(a: &STAmount, b: &STAmount) -> bool {
+    match (a.issue(), b.issue()) {
+        (Issue::Xrp, Issue::Xrp) => true,
+        (Issue::Iou { currency: c1, .. }, Issue::Iou { currency: c2, .. }) => c1 == c2,
+        (Issue::Mpt { mpt_id: m1 }, Issue::Mpt { mpt_id: m2 }) => m1 == m2,
+        _ => false,
+    }
+}
+
+fn amount_issuer(amt: &STAmount) -> Result<AccountId, TxEngineError> {
+    match amt.issue() {
+        Issue::Xrp => Ok(AccountId::ZERO),
+        Issue::Iou { issuer, .. } => Ok(issuer),
+        Issue::Mpt { mpt_id } => Ok(AccountId::from_slice(&mpt_id[4..24])?),
+    }
+}
+
+fn has_bad_currency(amt: &STAmount) -> bool {
+    amt.currency()
+        .is_some_and(|c| c.is_bad_currency() || c == Currency::NO_CURRENCY)
+}
+
+fn create_mpt_for_check_cash(
+    view: &mut dyn ApplyView,
+    mpt_id: &[u8; 24],
+    holder: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let iss_k = Keylet::mptoken_issuance(mpt_id);
+    if view.read(&iss_k)?.is_none() {
+        return Ok(TER::TecObjectNotFound);
+    }
+    let tok_k = Keylet::mptoken(&iss_k.key, holder);
+    let Some(owner_node) = owner_dir_add(view, holder, tok_k.key)? else {
+        return Ok(TER::TecDirFull);
+    };
+    let mut sle = STObject::new();
+    sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())?;
+    sle.set_u32(sf::FLAGS, 0)?;
+    sle.set_account(sf::ACCOUNT, *holder)?;
+    sle.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(*mpt_id))?;
+    sle.set_u64(sf::OWNER_NODE, owner_node)?;
+    view.insert(tok_k.key, sle)?;
+    let _ = adjust_owner_count(view, holder, 1)?;
+    Ok(TER::TesSuccess)
+}
+
+// ============================================================================
+// CheckCreate (ttCHECK_CREATE = 16)
+// ============================================================================
+
+/// `CheckCreate` (`ttCHECK_CREATE = 16`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckCreate;
+
+impl Transactor for CheckCreate {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if !ctx.rules.enabled(&feature_ids::MP_TOKENS_V2)
+            && matches!(ctx.tx.get_amount(&sf::SEND_MAX), Some(STAmount::Mpt { .. }))
+        {
+            return TER::TemDisabled;
+        }
+        TER::TesSuccess
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemBadSrcAccount;
+        };
+        let Some(dst) = ctx.tx.get_account(&sf::DESTINATION) else {
+            return TER::TemMalformed;
+        };
+        if acct == dst {
+            return TER::TemRedundant;
+        }
+
+        let Some(send_max) = ctx.tx.get_amount(&sf::SEND_MAX) else {
+            return TER::TemBadAmount;
+        };
+        if !send_max.is_legal_net() || send_max.signum() <= 0 {
+            return TER::TemBadAmount;
+        }
+        if has_bad_currency(&send_max) {
+            return TER::TemBadCurrency;
+        }
+
+        if ctx.tx.get_u32(&sf::EXPIRATION) == Some(0) {
+            return TER::TemBadExpiration;
+        }
+
+        TER::TesSuccess
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(src_id) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemBadSrcAccount;
+        };
+        let Some(dst_id) = ctx.tx.get_account(&sf::DESTINATION) else {
+            return TER::TemMalformed;
+        };
+        let Ok(Some(sle_dst)) = read_account(ctx.view, &dst_id) else {
+            return TER::TecNoDst;
+        };
+        if sle_dst.is_flag(LSF_DISALLOW_INCOMING_CHECK) || is_pseudo_account(&sle_dst) {
+            return TER::TecNoPermission;
+        }
+        let tag_ter = check_destination_and_tag(&sle_dst, ctx.tx.contains(&sf::DESTINATION_TAG));
+        if !tag_ter.is_tes_success() {
+            return tag_ter;
+        }
+
+        let Some(send_max) = ctx.tx.get_amount(&sf::SEND_MAX) else {
+            return TER::TemBadAmount;
+        };
+        if !send_max.is_native() {
+            match send_max.issue() {
+                Issue::Xrp => {}
+                Issue::Iou { currency, issuer } => {
+                    match is_global_frozen(ctx.view, &issuer) {
+                        Ok(true) => return TER::TecFrozen,
+                        Ok(false) => {}
+                        Err(_) => return TER::TefInternal,
+                    }
+                    if issuer != src_id {
+                        match ctx
+                            .view
+                            .read(&Keylet::ripple_state(&src_id, &issuer, &currency))
+                        {
+                            Ok(Some(sle_trust)) => {
+                                let flag = if issuer > src_id {
+                                    LSF_HIGH_FREEZE
+                                } else {
+                                    LSF_LOW_FREEZE
+                                };
+                                if sle_trust.is_flag(flag) {
+                                    return TER::TecFrozen;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => return TER::TefInternal,
+                        }
+                    }
+                    if issuer != dst_id {
+                        match ctx
+                            .view
+                            .read(&Keylet::ripple_state(&issuer, &dst_id, &currency))
+                        {
+                            Ok(Some(sle_trust)) => {
+                                let flag = if dst_id > issuer {
+                                    LSF_HIGH_FREEZE
+                                } else {
+                                    LSF_LOW_FREEZE
+                                };
+                                if sle_trust.is_flag(flag) {
+                                    return TER::TecFrozen;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => return TER::TefInternal,
+                        }
+                    }
+                }
+                Issue::Mpt { mpt_id } => {
+                    let Ok(issuer) = AccountId::from_slice(&mpt_id[4..24]) else {
+                        return TER::TemBadMpt;
+                    };
+                    match is_mpt_global_frozen(ctx.view, &mpt_id) {
+                        Ok(true) => return TER::TecLocked,
+                        Ok(false) => {}
+                        Err(_) => return TER::TefInternal,
+                    }
+                    if src_id != issuer {
+                        match is_mpt_frozen(ctx.view, &src_id, &mpt_id) {
+                            Ok(true) => return TER::TecLocked,
+                            Ok(false) => {}
+                            Err(_) => return TER::TefInternal,
+                        }
+                    }
+                    if dst_id != issuer {
+                        match is_mpt_frozen(ctx.view, &dst_id, &mpt_id) {
+                            Ok(true) => return TER::TecLocked,
+                            Ok(false) => {}
+                            Err(_) => return TER::TefInternal,
+                        }
+                    }
+                    match can_mpt_transfer(ctx.view, &mpt_id, &src_id, &dst_id) {
+                        Ok(ter) if !ter.is_tes_success() => return ter,
+                        Ok(_) => {}
+                        Err(_) => return TER::TefInternal,
+                    }
+                }
+            }
+        }
+
+        if has_expired(ctx.view, ctx.tx.get_u32(&sf::EXPIRATION)) {
+            return TER::TecExpired;
+        }
+
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let acct = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let dst = ctx
+            .tx
+            .get_account(&sf::DESTINATION)
+            .ok_or(TxEngineError::MissingField("Destination"))?;
+        let send_max = ctx
+            .tx
+            .get_amount(&sf::SEND_MAX)
+            .ok_or(TxEngineError::MissingField("SendMax"))?;
+
+        let Some(sle_src) = ctx.view.peek(&Keylet::account(&acct))? else {
+            return Ok(TER::TefInternal);
+        };
+
+        let reserve = account_reserve_apply(ctx.view, &sle_src, 1);
+        if ctx.pre_fee_balance < reserve {
+            return Ok(TER::TecInsufficientReserve);
+        }
+
+        let seq = ctx
+            .tx
+            .get_u32(&sf::SEQUENCE)
+            .filter(|&s| s != 0)
+            .or_else(|| ctx.tx.get_u32(&sf::TICKET_SEQUENCE))
+            .unwrap_or(0);
+        let check_k = Keylet::check_entry(&acct, seq);
+
+        let mut sle_check = STObject::new();
+        sle_check.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Check.as_u16())?;
+        sle_check.set_u32(sf::FLAGS, 0)?;
+        sle_check.set_account(sf::ACCOUNT, acct)?;
+        sle_check.set_account(sf::DESTINATION, dst)?;
+        sle_check.set_u32(sf::SEQUENCE, seq)?;
+        sle_check.set_amount(sf::SEND_MAX, send_max)?;
+        if let Some(src_tag) = ctx.tx.get_u32(&sf::SOURCE_TAG) {
+            sle_check.set_u32(sf::SOURCE_TAG, src_tag)?;
+        }
+        if let Some(dst_tag) = ctx.tx.get_u32(&sf::DESTINATION_TAG) {
+            sle_check.set_u32(sf::DESTINATION_TAG, dst_tag)?;
+        }
+        if let Some(inv_id) = ctx.tx.get_h256(&sf::INVOICE_ID) {
+            sle_check.set_h256(sf::INVOICE_ID, inv_id)?;
+        }
+        if let Some(exp) = ctx.tx.get_u32(&sf::EXPIRATION) {
+            sle_check.set_u32(sf::EXPIRATION, exp)?;
+        }
+
+        if dst != acct {
+            let Some(dst_node) = owner_dir_add(ctx.view, &dst, check_k.key)? else {
+                return Ok(TER::TecDirFull);
+            };
+            sle_check.set_u64(sf::DESTINATION_NODE, dst_node)?;
+        }
+
+        let Some(owner_node) = owner_dir_add(ctx.view, &acct, check_k.key)? else {
+            return Ok(TER::TecDirFull);
+        };
+        sle_check.set_u64(sf::OWNER_NODE, owner_node)?;
+
+        ctx.view.insert(check_k.key, sle_check)?;
+        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+
+        Ok(TER::TesSuccess)
+    }
+}
+
+// ============================================================================
+// CheckCash (ttCHECK_CASH = 17)
+// ============================================================================
+
+/// `CheckCash` (`ttCHECK_CASH = 17`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckCash;
+
+impl Transactor for CheckCash {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if !ctx.rules.enabled(&feature_ids::MP_TOKENS_V2)
+            && (matches!(ctx.tx.get_amount(&sf::AMOUNT), Some(STAmount::Mpt { .. }))
+                || matches!(
+                    ctx.tx.get_amount(&sf::DELIVER_MIN),
+                    Some(STAmount::Mpt { .. })
+                ))
+        {
+            return TER::TemDisabled;
+        }
+        TER::TesSuccess
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        let Some(check_id) = ctx.tx.get_h256(&sf::CHECK_ID) else {
+            return TER::TemMalformed;
+        };
+        if ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_3_0) && check_id.is_zero() {
+            return TER::TemMalformed;
+        }
+
+        let opt_amount = ctx.tx.get_amount(&sf::AMOUNT);
+        let opt_deliver_min = ctx.tx.get_amount(&sf::DELIVER_MIN);
+        if opt_amount.is_some() == opt_deliver_min.is_some() {
+            return TER::TemMalformed;
+        }
+
+        let value = opt_amount.or(opt_deliver_min).expect("checked");
+        if !value.is_legal_net() || value.signum() <= 0 {
+            return TER::TemBadAmount;
+        }
+        if has_bad_currency(&value) {
+            return TER::TemBadCurrency;
+        }
+
+        TER::TesSuccess
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(check_id) = ctx.tx.get_h256(&sf::CHECK_ID) else {
+            return TER::TemMalformed;
+        };
+        let Ok(Some(sle_check)) = ctx
+            .view
+            .read(&Keylet::new(check_id, LedgerEntryType::Check))
+        else {
+            return TER::TecNoEntry;
+        };
+
+        let Some(dst_id) = sle_check.get_account(&sf::DESTINATION) else {
+            return TER::TefBadLedger;
+        };
+        if ctx.tx.get_account(&sf::ACCOUNT) != Some(dst_id) {
+            return TER::TecNoPermission;
+        }
+        let Some(src_id) = sle_check.get_account(&sf::ACCOUNT) else {
+            return TER::TefBadLedger;
+        };
+        if src_id == dst_id {
+            return TER::TecInternal;
+        }
+
+        let (Ok(Some(_sle_src)), Ok(Some(sle_dst))) = (
+            read_account(ctx.view, &src_id),
+            read_account(ctx.view, &dst_id),
+        ) else {
+            return TER::TecNoEntry;
+        };
+
+        let tag_ter = check_destination_and_tag(&sle_dst, sle_check.contains(&sf::DESTINATION_TAG));
+        if !tag_ter.is_tes_success() {
+            return tag_ter;
+        }
+
+        if has_expired(ctx.view, sle_check.get_u32(&sf::EXPIRATION)) {
+            return TER::TecExpired;
+        }
+
+        let Some(value) = ctx
+            .tx
+            .get_amount(&sf::AMOUNT)
+            .or_else(|| ctx.tx.get_amount(&sf::DELIVER_MIN))
+        else {
+            return TER::TemMalformed;
+        };
+        let Some(send_max) = sle_check.get_amount(&sf::SEND_MAX) else {
+            return TER::TefBadLedger;
+        };
+        if ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0) && !send_max.is_legal_mpt() {
+            return TER::TefBadLedger;
+        }
+
+        if !equal_tokens(&value, &send_max) {
+            return TER::TemMalformed;
+        }
+        let Ok(val_issuer) = amount_issuer(&value) else {
+            return TER::TemMalformed;
+        };
+        let Ok(sm_issuer) = amount_issuer(&send_max) else {
+            return TER::TefBadLedger;
+        };
+        if val_issuer != sm_issuer {
+            return TER::TemMalformed;
+        }
+        if value > send_max {
+            return TER::TecPathPartial;
+        }
+
+        let sb = PaymentSandbox::from_read_view(ctx.view, ctx.flags);
+        let Ok(mut available) = account_funds(&sb, &src_id, &value, FreezeHandling::ZeroIfFrozen)
+        else {
+            return TER::TefInternal;
+        };
+        if value.is_native() && !sle_check.contains(&sf::SPONSOR) {
+            let Ok(inc) = STAmount::xrp(ctx.view.fees().reserve_increment_drops) else {
+                return TER::TefInternal;
+            };
+            let Ok(sum) = available.add(&inc) else {
+                return TER::TefInternal;
+            };
+            available = sum;
+        }
+        if value > available {
+            return TER::TecPathPartial;
+        }
+
+        if !value.is_native() && val_issuer != dst_id {
+            match value.issue() {
+                Issue::Xrp => {}
+                Issue::Iou { currency, issuer } => {
+                    let Ok(Some(sle_issuer)) = read_account(ctx.view, &issuer) else {
+                        return TER::TecNoIssuer;
+                    };
+                    let Ok(sle_tl) = ctx
+                        .view
+                        .read(&Keylet::ripple_state(&dst_id, &issuer, &currency))
+                    else {
+                        return TER::TefInternal;
+                    };
+                    if sle_issuer.is_flag(LSF_REQUIRE_AUTH) {
+                        let Some(tl) = sle_tl else {
+                            return TER::TecNoAuth;
+                        };
+                        let auth_flag = if dst_id > issuer {
+                            LSF_LOW_AUTH
+                        } else {
+                            LSF_HIGH_AUTH
+                        };
+                        if !tl.is_flag(auth_flag) {
+                            return TER::TecNoAuth;
+                        }
+                    }
+                    match is_frozen(ctx.view, &dst_id, &currency, &issuer) {
+                        Ok(true) => return TER::TecFrozen,
+                        Ok(false) => {}
+                        Err(_) => return TER::TefInternal,
+                    }
+                }
+                Issue::Mpt { mpt_id } => {
+                    if !matches!(read_account(ctx.view, &val_issuer), Ok(Some(_))) {
+                        return TER::TecNoIssuer;
+                    }
+                    match is_mpt_authorized(ctx.view, &dst_id, &mpt_id, true) {
+                        Ok(ter) if !ter.is_tes_success() => return ter,
+                        Ok(_) => {}
+                        Err(_) => return TER::TefInternal,
+                    }
+                    match is_mpt_frozen(ctx.view, &dst_id, &mpt_id) {
+                        Ok(true) => return TER::TecLocked,
+                        Ok(false) => {}
+                        Err(_) => return TER::TefInternal,
+                    }
+                    match can_mpt_transfer(ctx.view, &mpt_id, &src_id, &dst_id) {
+                        Ok(ter) if !ter.is_tes_success() => return ter,
+                        Ok(_) => {}
+                        Err(_) => return TER::TefInternal,
+                    }
+                }
+            }
+        }
+
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let acct = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let check_id = ctx
+            .tx
+            .get_h256(&sf::CHECK_ID)
+            .ok_or(TxEngineError::MissingField("CheckID"))?;
+        let check_k = Keylet::new(check_id, LedgerEntryType::Check);
+
+        let mut psb = PaymentSandbox::new(ctx.view);
+
+        let Some(mut sle_check) = psb.peek(&check_k)? else {
+            return Ok(TER::TecFailedProcessing);
+        };
+        let Some(src_id) = sle_check.get_account(&sf::ACCOUNT) else {
+            return Ok(TER::TecFailedProcessing);
+        };
+        if !psb.exists(&Keylet::account(&src_id))? || !psb.exists(&Keylet::account(&acct))? {
+            return Ok(TER::TecFailedProcessing);
+        }
+
+        let sponsored = sle_check.contains(&sf::SPONSOR);
+        let opt_deliver_min = ctx.tx.get_amount(&sf::DELIVER_MIN);
+
+        if src_id != acct {
+            let send_max = sle_check
+                .get_amount(&sf::SEND_MAX)
+                .ok_or(TxEngineError::MissingField("SendMax"))?;
+
+            if send_max.is_native() {
+                let src_liquid_drops =
+                    xrp_liquid_apply(&psb, &src_id, if sponsored { 0 } else { -1 })?;
+                let src_liquid = STAmount::xrp(src_liquid_drops)?;
+                let xrp_deliver = if let Some(dm) = opt_deliver_min {
+                    let capped = if send_max < src_liquid {
+                        send_max
+                    } else {
+                        src_liquid
+                    };
+                    if dm > capped {
+                        dm
+                    } else {
+                        capped
+                    }
+                } else {
+                    ctx.tx
+                        .get_amount(&sf::AMOUNT)
+                        .ok_or(TxEngineError::MissingField("Amount"))?
+                };
+
+                if src_liquid < xrp_deliver {
+                    return Ok(TER::TecUnfundedPayment);
+                }
+                if opt_deliver_min.is_some() {
+                    psb.set_delivered_amount(Some(xrp_deliver));
+                }
+                let ter = direct_send_no_fee(&mut psb, &src_id, &acct, &xrp_deliver)?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
+            } else {
+                let flow_deliver = if let Some(dm) = opt_deliver_min {
+                    match dm.issue() {
+                        Issue::Xrp => unreachable!("non-native check"),
+                        Issue::Iou { currency, issuer } => STAmount::iou_from_u64(
+                            MAX_IOU_MANTISSA / 2,
+                            i32::from(MAX_IOU_EXP),
+                            false,
+                            currency,
+                            issuer,
+                        )?,
+                        Issue::Mpt { mpt_id } => {
+                            let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                            let mut max_deliver = send_max.mantissa();
+                            if src_id != issuer && acct != issuer {
+                                let rate = mpt_transfer_rate(&psb, &mpt_id)?;
+                                max_deliver = ((u128::from(max_deliver) * u128::from(QUALITY_ONE))
+                                    / u128::from(rate))
+                                    as u64;
+                            }
+                            STAmount::mpt(max_deliver, false, mpt_id)?
+                        }
+                    }
+                } else {
+                    ctx.tx
+                        .get_amount(&sf::AMOUNT)
+                        .ok_or(TxEngineError::MissingField("Amount"))?
+                };
+
+                let deliver_issuer = amount_issuer(&flow_deliver)?;
+                let mut saved_limit_info: Option<(Keylet, bool, STAmount)> = None;
+
+                match flow_deliver.issue() {
+                    Issue::Xrp => {}
+                    Issue::Iou { currency, .. } => {
+                        if !(deliver_issuer == acct
+                            && psb.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0))
+                        {
+                            let truster = if deliver_issuer == acct { src_id } else { acct };
+                            let tl_k = Keylet::ripple_state(&truster, &deliver_issuer, &currency);
+                            let dest_low = deliver_issuer > acct;
+
+                            if !psb.exists(&tl_k)? {
+                                let Some(sle_dst) = psb.peek(&Keylet::account(&acct))? else {
+                                    return Ok(TER::TecFailedProcessing);
+                                };
+                                let reserve = account_reserve_apply(&psb, &sle_dst, 1);
+                                if ctx.pre_fee_balance < reserve {
+                                    return Ok(TER::TecNoLineInsufReserve);
+                                }
+                                let zero_bal = STAmount::zero_iou(currency, AccountId::NO_ACCOUNT)?;
+                                let zero_lim = STAmount::zero_iou(currency, acct)?;
+                                let no_ripple = !sle_dst.is_flag(LSF_DEFAULT_RIPPLE);
+                                let ter = trust_create(
+                                    &mut psb,
+                                    &TrustCreateParams {
+                                        src: deliver_issuer,
+                                        dst: acct,
+                                        currency,
+                                        balance: zero_bal,
+                                        limit: zero_lim,
+                                        auth: false,
+                                        no_ripple,
+                                        freeze: false,
+                                        deep_freeze: false,
+                                        quality_in: 0,
+                                        quality_out: 0,
+                                    },
+                                )?;
+                                if !ter.is_tes_success() {
+                                    return Ok(ter);
+                                }
+                            }
+
+                            let Some(mut sle_tl) = psb.peek(&tl_k)? else {
+                                return Ok(TER::TecNoLine);
+                            };
+                            let limit_field = if dest_low {
+                                &sf::LOW_LIMIT
+                            } else {
+                                &sf::HIGH_LIMIT
+                            };
+                            let saved_limit = sle_tl
+                                .get_amount(limit_field)
+                                .ok_or(TxEngineError::MissingField(limit_field.name))?;
+                            let limit_iss = match saved_limit.issue() {
+                                Issue::Iou { issuer, .. } => issuer,
+                                _ => AccountId::ZERO,
+                            };
+                            let big_limit = STAmount::iou_from_u64(
+                                MAX_IOU_MANTISSA,
+                                i32::from(MAX_IOU_EXP),
+                                false,
+                                currency,
+                                limit_iss,
+                            )?;
+                            sle_tl.set_amount(*limit_field, big_limit)?;
+                            psb.update(tl_k.key, sle_tl)?;
+                            saved_limit_info = Some((tl_k, dest_low, saved_limit));
+                        }
+                    }
+                    Issue::Mpt { mpt_id } => {
+                        if acct != deliver_issuer {
+                            let iss_k = Keylet::mptoken_issuance(&mpt_id);
+                            let tok_k = Keylet::mptoken(&iss_k.key, &acct);
+                            if !psb.exists(&tok_k)? {
+                                let Some(sle_dst) = psb.peek(&Keylet::account(&acct))? else {
+                                    return Ok(TER::TecFailedProcessing);
+                                };
+                                let reserve = account_reserve_apply(&psb, &sle_dst, 1);
+                                if ctx.pre_fee_balance < reserve {
+                                    return Ok(TER::TecInsufficientReserve);
+                                }
+                                let ter = create_mpt_for_check_cash(&mut psb, &mpt_id, &acct)?;
+                                if !ter.is_tes_success() {
+                                    return Ok(ter);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let rc = flow(
+                    &mut psb,
+                    flow_deliver,
+                    src_id,
+                    acct,
+                    None,
+                    true,
+                    opt_deliver_min.is_some(),
+                    true,
+                    OfferCrossing::No,
+                    None,
+                    Some(send_max),
+                    None,
+                )?;
+
+                if let Some((tl_k, dest_low, saved_limit)) = saved_limit_info {
+                    if let Some(mut sle_tl) = psb.peek(&tl_k)? {
+                        let limit_field = if dest_low {
+                            sf::LOW_LIMIT
+                        } else {
+                            sf::HIGH_LIMIT
+                        };
+                        sle_tl.set_amount(limit_field, saved_limit)?;
+                        psb.update(tl_k.key, sle_tl)?;
+                    }
+                }
+
+                if !rc.ter.is_tes_success() {
+                    return Ok(rc.ter);
+                }
+
+                if let Some(dm) = opt_deliver_min {
+                    if rc.actual_out < dm {
+                        return Ok(TER::TecPathPartial);
+                    }
+                }
+                psb.set_delivered_amount(Some(rc.actual_out));
+
+                sle_check = psb
+                    .peek(&check_k)?
+                    .ok_or(TxEngineError::MissingField("Check"))?;
+            }
+        }
+
+        if src_id != acct {
+            let dst_node = sle_check.get_u64(&sf::DESTINATION_NODE).unwrap_or(0);
+            if !owner_dir_remove(&mut psb, &acct, dst_node, &check_k.key, true)? {
+                return Ok(TER::TefBadLedger);
+            }
+        }
+
+        let owner_node = sle_check.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+        if !owner_dir_remove(&mut psb, &src_id, owner_node, &check_k.key, true)? {
+            return Ok(TER::TefBadLedger);
+        }
+
+        let _ = adjust_owner_count(&mut psb, &src_id, -1)?;
+        psb.erase(check_k.key, sle_check)?;
+        psb.into_commit().apply_to_parent(ctx.view)?;
+
+        Ok(TER::TesSuccess)
+    }
+}
+
+// ============================================================================
+// CheckCancel (ttCHECK_CANCEL = 18)
+// ============================================================================
+
+/// `CheckCancel` (`ttCHECK_CANCEL = 18`) transactor.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckCancel;
+
+impl Transactor for CheckCancel {
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        let Some(check_id) = ctx.tx.get_h256(&sf::CHECK_ID) else {
+            return TER::TemMalformed;
+        };
+        if ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_3_0) && check_id.is_zero() {
+            return TER::TemMalformed;
+        }
+        TER::TesSuccess
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(check_id) = ctx.tx.get_h256(&sf::CHECK_ID) else {
+            return TER::TemMalformed;
+        };
+        let Ok(Some(sle_check)) = ctx
+            .view
+            .read(&Keylet::new(check_id, LedgerEntryType::Check))
+        else {
+            return TER::TecNoEntry;
+        };
+
+        if !has_expired(ctx.view, sle_check.get_u32(&sf::EXPIRATION)) {
+            let acct = ctx.tx.get_account(&sf::ACCOUNT);
+            if acct != sle_check.get_account(&sf::ACCOUNT)
+                && acct != sle_check.get_account(&sf::DESTINATION)
+            {
+                return TER::TecNoPermission;
+            }
+        }
+
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let check_id = ctx
+            .tx
+            .get_h256(&sf::CHECK_ID)
+            .ok_or(TxEngineError::MissingField("CheckID"))?;
+        let check_k = Keylet::new(check_id, LedgerEntryType::Check);
+        let Some(sle_check) = ctx.view.peek(&check_k)? else {
+            return Ok(TER::TecNoEntry);
+        };
+
+        let src_id = sle_check
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let dst_id = sle_check
+            .get_account(&sf::DESTINATION)
+            .ok_or(TxEngineError::MissingField("Destination"))?;
+
+        if src_id != dst_id {
+            let dst_node = sle_check.get_u64(&sf::DESTINATION_NODE).unwrap_or(0);
+            if !owner_dir_remove(ctx.view, &dst_id, dst_node, &check_k.key, true)? {
+                return Ok(TER::TefBadLedger);
+            }
+        }
+
+        let owner_node = sle_check.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+        if !owner_dir_remove(ctx.view, &src_id, owner_node, &check_k.key, true)? {
+            return Ok(TER::TefBadLedger);
+        }
+
+        let _ = adjust_owner_count(ctx.view, &src_id, -1)?;
+        ctx.view.erase(check_k.key, sle_check)?;
+
+        Ok(TER::TesSuccess)
+    }
+}

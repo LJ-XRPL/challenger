@@ -70,6 +70,8 @@ pub struct PeerInfo {
     pub addr: SocketAddr,
     /// Inbound or outbound connection.
     pub direction: PeerDirection,
+    /// Whether this connection is secured by TLS 1.3.
+    pub tls: bool,
     /// Current lifecycle state.
     pub state: PeerState,
     /// Negotiated XRPL protocol version.
@@ -179,6 +181,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) peer_id: PeerId,
     pub(crate) addr: SocketAddr,
     pub(crate) direction: PeerDirection,
+    pub(crate) tls: bool,
     pub(crate) handshake: PeerHandshakeInfo,
     pub(crate) leftover: BytesMut,
     pub(crate) stream: S,
@@ -204,6 +207,7 @@ where
         id: args.peer_id,
         addr: args.addr,
         direction: args.direction,
+        tls: args.tls,
         state: PeerState::Active,
         protocol_version: args.handshake.protocol_version,
         public_key: args.handshake.public_key,
@@ -395,6 +399,10 @@ async fn run_peer_session<S>(
                             break;
                         }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        disconnect_reason = "peer closed connection".to_owned();
+                        break;
+                    }
                     Err(e) => {
                         disconnect_reason = format!("read error: {e}");
                         break;
@@ -455,7 +463,7 @@ async fn finish_peer_session(
     event_tx: &mpsc::Sender<OverlayEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
-    writer_task: JoinHandle<()>,
+    mut writer_task: JoinHandle<()>,
 ) {
     if let Ok(mut guard) = info.write() {
         guard.state = PeerState::Disconnected;
@@ -468,8 +476,13 @@ async fn finish_peer_session(
             tbl.by_pubkey.remove(&public_key);
         }
     }
-    writer_task.abort();
-    let _ = writer_task.await;
+    if tokio::time::timeout(Duration::from_millis(25), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
 
     let mut event = Some(OverlayEvent::PeerDisconnected {
         peer_id,

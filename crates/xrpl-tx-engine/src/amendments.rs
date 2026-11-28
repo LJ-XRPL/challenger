@@ -2,7 +2,7 @@
 //! `Amendments` SLE helpers, and config parsers.
 //!
 //! Matches `rippled`'s `Feature.h`, `features.macro`, `Rules.cpp`, `AmendmentTable.cpp`,
-//! `/home/luke/xrpl-local/mainnet-features.txt`, and `/home/luke/xrpl-local/xrpld.cfg`.
+//! `fixtures/mainnet-features.txt`, and `fixtures/xrpld.cfg`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -733,8 +733,8 @@ pub mod feature_ids {
     ]);
 }
 
-/// All 96 mainnet amendments matching `/home/luke/xrpl-local/mainnet-features.txt`
-/// and `/home/luke/xrpl-local/xrpld.cfg` `[amendments]`.
+/// All 96 mainnet amendments matching `fixtures/mainnet-features.txt`
+/// and `fixtures/xrpld.cfg` `[amendments]`.
 pub const AMENDMENTS_96: [AmendmentInfo; 96] = [
     AmendmentInfo {
         name: "AMM",

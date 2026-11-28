@@ -10,7 +10,7 @@ use xrpl_codec::{
     STAmount, STArray, STObject, TransactionType,
 };
 use xrpl_crypto::{AccountId, AccountPrivateKey, AccountPublicKey, Hash256, KeyType, Seed};
-use xrpl_tx_engine::load_mainnet_features_str;
+use xrpl_tx_engine::{load_mainnet_features_str, Keylet};
 use xrpl_validator::{RunningValidator, ValidatorConfig, ValidatorHandle, ValidatorNode};
 
 struct TempClusterDir(PathBuf);
@@ -67,7 +67,10 @@ fn sign_single_blob(
 }
 
 fn mainnet_amendments() -> Vec<(Hash256, String)> {
-    let txt = include_str!("/home/luke/xrpl-local/mainnet-features.txt");
+    let txt = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/mainnet-features.txt"
+    ));
     load_mainnet_features_str(txt)
         .into_iter()
         .map(|(name, id)| (id, name))
@@ -480,6 +483,147 @@ async fn standalone_tx_suite_and_96_amendments_parity() {
     assert_eq!(bob_info["account_data"]["Balance"], "54999990");
 
     let _ = Issue::Xrp;
+    running.shutdown().await.unwrap();
+}
+
+fn base_tx(tx_type: TransactionType, account: AccountId, seq: u32) -> STObject {
+    let mut tx = STObject::new();
+    tx.set_u16(sf::TRANSACTION_TYPE, tx_type as u16).unwrap();
+    tx.set_account(sf::ACCOUNT, account).unwrap();
+    tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+    tx.set_u32(sf::SEQUENCE, seq).unwrap();
+    tx
+}
+
+async fn submit_expect_success(
+    h: &ValidatorHandle,
+    tx: STObject,
+    pk: &AccountPublicKey,
+    sk: &AccountPrivateKey,
+) {
+    let tx_type = tx.get_u16(&sf::TRANSACTION_TYPE).unwrap();
+    let (blob, id) = sign_single_blob(tx, pk, sk);
+    let entry = submit_and_wait(h, &blob, &id).await;
+    assert_eq!(
+        entry["meta"]["TransactionResult"], "tesSUCCESS",
+        "transaction type {tx_type} did not succeed: {entry}"
+    );
+}
+
+async fn query_account_data(h: &ValidatorHandle, acct: &AccountId) -> Value {
+    h.call_rpc("account_info", json!({"account": acct.to_base58()}))
+        .await
+        .unwrap()["account_data"]
+        .clone()
+}
+
+/// Drives a sample of the specialized transaction families through the full node path:
+/// JSON-RPC `submit` -> open ledger -> consensus close -> validation -> `ledger` / `account_info`.
+#[tokio::test]
+async fn standalone_specialized_transactors_through_rpc_submit_and_consensus() {
+    const XRP: u64 = 1_000_000;
+    let dir = TempClusterDir::new("standalone_specialized");
+    let cfg = make_node_config(dir.0.join("n0"), "standalone-specialized", true, true);
+    let running = ValidatorNode::start(cfg).await.unwrap();
+    let h = running.handle();
+
+    let (gpk, gsk) = genesis_kp();
+    let gid = gpk.account_id();
+    let (apk, ask, aid) = make_acct("specialized-alice");
+    let (bpk, bsk, bid) = make_acct("specialized-bob");
+
+    for (seq, dst) in [(1, aid), (2, bid)] {
+        let mut tx = base_tx(TransactionType::Payment, gid, seq);
+        tx.set_account(sf::DESTINATION, dst).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(500 * XRP).unwrap())
+            .unwrap();
+        submit_expect_success(&h, tx, &gpk, &gsk).await;
+    }
+    let mut alice_seq = query_account_seq(&h, &aid).await;
+    let mut bob_seq = query_account_seq(&h, &bid).await;
+    let mut next_alice = || {
+        alice_seq += 1;
+        alice_seq - 1
+    };
+
+    // Checks: alice writes a 5 XRP check, bob cashes it.
+    let check_seq = next_alice();
+    let mut check_create = base_tx(TransactionType::CheckCreate, aid, check_seq);
+    check_create.set_account(sf::DESTINATION, bid).unwrap();
+    check_create
+        .set_amount(sf::SEND_MAX, STAmount::xrp(5 * XRP).unwrap())
+        .unwrap();
+    submit_expect_success(&h, check_create, &apk, &ask).await;
+
+    let bob_before = query_account_data(&h, &bid).await["Balance"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let mut check_cash = base_tx(TransactionType::CheckCash, bid, bob_seq);
+    bob_seq += 1;
+    check_cash
+        .set_h256(sf::CHECK_ID, Keylet::check_entry(&aid, check_seq).key)
+        .unwrap();
+    check_cash
+        .set_amount(sf::AMOUNT, STAmount::xrp(5 * XRP).unwrap())
+        .unwrap();
+    submit_expect_success(&h, check_cash, &bpk, &bsk).await;
+    let bob_after = query_account_data(&h, &bid).await["Balance"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert_eq!(bob_after, bob_before + 5 * XRP - 10);
+
+    // DID.
+    let mut did_set = base_tx(TransactionType::DIDSet, aid, next_alice());
+    did_set
+        .set_vl(sf::URI, b"https://example.com/did".to_vec())
+        .unwrap();
+    submit_expect_success(&h, did_set, &apk, &ask).await;
+
+    // NFToken.
+    let mut nft_mint = base_tx(TransactionType::NFTokenMint, aid, next_alice());
+    nft_mint.set_u32(sf::NFTOKEN_TAXON, 7).unwrap();
+    submit_expect_success(&h, nft_mint, &apk, &ask).await;
+
+    // Payment channel.
+    let mut paychan = base_tx(TransactionType::PaymentChannelCreate, aid, next_alice());
+    paychan.set_account(sf::DESTINATION, bid).unwrap();
+    paychan
+        .set_amount(sf::AMOUNT, STAmount::xrp(10 * XRP).unwrap())
+        .unwrap();
+    paychan.set_u32(sf::SETTLE_DELAY, 60).unwrap();
+    paychan
+        .set_vl(sf::PUBLIC_KEY, apk.as_bytes().to_vec())
+        .unwrap();
+    submit_expect_success(&h, paychan, &apk, &ask).await;
+
+    // Multi-purpose token issuance.
+    let mpt_create = base_tx(TransactionType::MPTokenIssuanceCreate, aid, next_alice());
+    submit_expect_success(&h, mpt_create, &apk, &ask).await;
+
+    // Credential issued by alice to bob.
+    let mut cred_create = base_tx(TransactionType::CredentialCreate, aid, next_alice());
+    cred_create.set_account(sf::SUBJECT, bid).unwrap();
+    cred_create
+        .set_vl(sf::CREDENTIAL_TYPE, b"KYC".to_vec())
+        .unwrap();
+    submit_expect_success(&h, cred_create, &apk, &ask).await;
+
+    // Deposit preauthorization: bob preauthorizes alice.
+    let mut preauth = base_tx(TransactionType::DepositPreauth, bid, bob_seq);
+    preauth.set_account(sf::AUTHORIZE, aid).unwrap();
+    submit_expect_success(&h, preauth, &bpk, &bsk).await;
+
+    // Every object above is owned by alice except the cashed check (deleted) and bob's preauth:
+    // DID, NFToken page, payment channel, MPT issuance, credential.
+    let alice = query_account_data(&h, &aid).await;
+    assert_eq!(alice["OwnerCount"], 5, "alice account_data: {alice}");
+    assert_eq!(alice["Sequence"].as_u64().unwrap(), u64::from(alice_seq));
+    assert_eq!(query_account_data(&h, &bid).await["OwnerCount"], 1);
+
     running.shutdown().await.unwrap();
 }
 
@@ -1658,4 +1802,297 @@ fn flag_ledger_validation_255_arrival_skew_does_not_fork_at_256() {
     run_skew_case(4);
     // Skew direction B: 2 nodes enter Establish with 4/4 while 3 nodes already got V5's veto (2 vs 3).
     run_skew_case(2);
+}
+
+#[tokio::test]
+async fn five_validator_tls13_consensus_tx_submission_and_catchup() {
+    use xrpl_validator::TransportMode;
+
+    let dir = TempClusterDir::new("cluster_5_tls13");
+    let mut configs = Vec::with_capacity(5);
+    for i in 0..5 {
+        let mut cfg = make_node_config(
+            dir.0.join(format!("node{i}")),
+            &format!("tls-cluster-val-{i}"),
+            false,
+            true,
+        );
+        cfg.peer_transport = TransportMode::Tls;
+        cfg.quorum_override = Some(4);
+        cfg.idle_interval_ms = 900;
+        configs.push(cfg);
+    }
+    let unl: Vec<_> = configs.iter().map(|c| c.node_public_key).collect();
+    for cfg in &mut configs {
+        cfg.validators = unl.clone();
+    }
+
+    // Boot first 4 validators over TLS 1.3 and interconnect them.
+    let mut running = Vec::new();
+    for cfg in configs.iter().take(4) {
+        running.push(ValidatorNode::start(cfg.clone()).await.unwrap());
+    }
+    for i in 0..running.len() {
+        for j in (i + 1)..running.len() {
+            let addr = running[j].handle().peer_addr();
+            running[i].handle().connect_peer(addr).await.unwrap();
+        }
+    }
+
+    let handles_4: Vec<_> = running.iter().map(RunningValidator::handle).collect();
+    for h in &handles_4 {
+        let si = h.call_rpc("server_info", json!({})).await.unwrap();
+        assert_eq!(si["info"]["peers"], 3);
+    }
+
+    // Plaintext OverlayManager must be rejected by the TLS 1.3 validator peer port.
+    let (plain_pk, plain_sk) = Seed::from_passphrase("plain-probe-peer")
+        .derive_node_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let mut plain_cfg =
+        xrpl_overlay::OverlayConfig::new(plain_pk, plain_sk, "127.0.0.1:0".parse().unwrap());
+    plain_cfg.transport_mode = TransportMode::Plain;
+    let (plain_probe, _plain_rx) = xrpl_overlay::OverlayManager::start(plain_cfg)
+        .await
+        .unwrap();
+    assert!(
+        plain_probe.connect(handles_4[0].peer_addr()).await.is_err(),
+        "plaintext overlay must not connect to TLS 1.3 validator"
+    );
+    plain_probe.shutdown().await;
+
+    // Submit transactions and verify multi-ledger TLS 1.3 convergence on 4 nodes.
+    let (gpk, gsk) = genesis_kp();
+    let gid = gpk.account_id();
+    let (apk, ask, aid) = make_acct("tls-alice");
+    let (_bpk, _bsk, bid) = make_acct("tls-bob");
+
+    let mut fund_tx = STObject::new();
+    fund_tx
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+        .unwrap();
+    fund_tx.set_account(sf::ACCOUNT, gid).unwrap();
+    fund_tx.set_account(sf::DESTINATION, aid).unwrap();
+    fund_tx
+        .set_amount(sf::AMOUNT, STAmount::xrp(100_000_000).unwrap())
+        .unwrap();
+    fund_tx
+        .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+        .unwrap();
+    fund_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+    let (blob1, id1) = sign_single_blob(fund_tx, &gpk, &gsk);
+    let entry1 = submit_and_wait(&handles_4[0], &blob1, &id1).await;
+    assert_eq!(entry1["meta"]["TransactionResult"], "tesSUCCESS");
+
+    let alice_seq = query_account_seq(&handles_4[1], &aid).await;
+    let mut pay_tx = STObject::new();
+    pay_tx
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+        .unwrap();
+    pay_tx.set_account(sf::ACCOUNT, aid).unwrap();
+    pay_tx.set_account(sf::DESTINATION, bid).unwrap();
+    pay_tx
+        .set_amount(sf::AMOUNT, STAmount::xrp(25_000_000).unwrap())
+        .unwrap();
+    pay_tx
+        .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+        .unwrap();
+    pay_tx.set_u32(sf::SEQUENCE, alice_seq).unwrap();
+    let (blob2, id2) = sign_single_blob(pay_tx, &apk, &ask);
+    let entry2 = submit_and_wait(&handles_4[2], &blob2, &id2).await;
+    assert_eq!(entry2["meta"]["TransactionResult"], "tesSUCCESS");
+
+    let conv4 = wait_cluster_converged(&handles_4, 4, 30).await;
+    let base_seq = conv4[0]["ledger_index"].as_u64().unwrap() as u32;
+
+    // Start 5th TLS 1.3 validator and verify catchup + 5-node convergence.
+    configs[4].ips_fixed = handles_4.iter().map(ValidatorHandle::peer_addr).collect();
+    running.push(ValidatorNode::start(configs[4].clone()).await.unwrap());
+    let handles_5: Vec<_> = running.iter().map(RunningValidator::handle).collect();
+
+    let conv5 = wait_cluster_converged(&handles_5, base_seq + 1, 30).await;
+    assert_eq!(conv5.len(), 5);
+    for h in &handles_5 {
+        let bob_info = h
+            .call_rpc("account_info", json!({"account": bid.to_base58()}))
+            .await
+            .unwrap();
+        assert_eq!(bob_info["account_data"]["Balance"], "25000000");
+        let alice_info = h
+            .call_rpc("account_info", json!({"account": aid.to_base58()}))
+            .await
+            .unwrap();
+        assert_eq!(alice_info["account_data"]["Balance"], "74999990");
+    }
+
+    for r in running {
+        r.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn init_cluster_tls13_telemetry_dashboard_and_metrics_end_to_end() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use xrpl_validator::{run_init, InitArgs, TransportMode};
+
+    let dir = TempClusterDir::new("init_tel_tls");
+    let init_args = InitArgs {
+        dir: dir.0.clone(),
+        rpc_port: 25000,
+        peer_port: 25100,
+        rpc_ip: "127.0.0.1".parse().unwrap(),
+        peer_ip: "127.0.0.1".parse().unwrap(),
+        peer_tls: TransportMode::Tls,
+        cluster: 3,
+        standalone: false,
+        force: true,
+        help: false,
+    };
+    let summary = run_init(&init_args).unwrap();
+    assert_eq!(summary.nodes.len(), 3);
+
+    let mut configs = Vec::with_capacity(3);
+    for node in &summary.nodes {
+        let raw = fs::read_to_string(&node.config_path).unwrap();
+        let mut cfg = ValidatorConfig::from_ini_str(&raw, &node.dir).unwrap();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.ips_fixed.clear();
+        cfg.start_fresh = true;
+        cfg.idle_interval_ms = 700;
+        configs.push(cfg);
+    }
+
+    let mut running = Vec::with_capacity(3);
+    for cfg in configs {
+        running.push(ValidatorNode::start(cfg).await.unwrap());
+    }
+    for i in 0..running.len() {
+        for j in (i + 1)..running.len() {
+            let addr = running[j].handle().peer_addr();
+            running[i].handle().connect_peer(addr).await.unwrap();
+        }
+    }
+
+    let handles: Vec<_> = running.iter().map(RunningValidator::handle).collect();
+
+    // Submit a signed payment via HTTP POST / on node 0
+    let (gpk, gsk) = genesis_kp();
+    let (_apk, _ask, aid) = make_acct("init-tel-alice");
+    let mut tx = STObject::new();
+    tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+        .unwrap();
+    tx.set_account(sf::ACCOUNT, gpk.account_id()).unwrap();
+    tx.set_account(sf::DESTINATION, aid).unwrap();
+    tx.set_amount(sf::AMOUNT, STAmount::xrp(42_000_000).unwrap())
+        .unwrap();
+    tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+    tx.set_u32(sf::SEQUENCE, 1).unwrap();
+    let (blob, tx_id) = sign_single_blob(tx, &gpk, &gsk);
+
+    let rpc_addr0 = handles[0].rpc_addr().unwrap();
+    let submit_payload = json!({
+        "method": "submit",
+        "params": [{"tx_blob": blob}]
+    })
+    .to_string();
+    let submit_req = format!(
+        "POST / HTTP/1.1\r\nHost: hermes\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        submit_payload.len(),
+        submit_payload
+    );
+    let mut stream = TcpStream::connect(rpc_addr0).await.unwrap();
+    stream.write_all(submit_req.as_bytes()).await.unwrap();
+    let mut raw_post = String::new();
+    stream.read_to_string(&mut raw_post).await.unwrap();
+    let (_, post_body) = raw_post.split_once("\r\n\r\n").unwrap();
+    let post_json: Value = serde_json::from_str(post_body).unwrap();
+    assert_eq!(post_json["result"]["accepted"], Value::Bool(true));
+
+    // Wait for cluster convergence on ledger >= 3 with tx_id validated
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let latest = handles[0]
+            .call_rpc("ledger", json!({"ledger_index": "validated"}))
+            .await
+            .unwrap();
+        let seq = latest["ledger_index"].as_u64().unwrap_or(0) as u32;
+        if seq >= 2 {
+            if let Ok(acct) = handles[2]
+                .call_rpc("account_info", json!({"account": aid.to_base58()}))
+                .await
+            {
+                if acct["account_data"]["Balance"] == "42000000" {
+                    break;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {tx_id} on TLS cluster"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // Query live GET /dashboard, GET /api/telemetry, GET /metrics on node 0
+    async fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let (h, b) = out.split_once("\r\n\r\n").unwrap();
+        (h.to_owned(), b.to_owned())
+    }
+
+    let (dash_h, dash_b) = http_get(rpc_addr0, "/dashboard").await;
+    assert!(dash_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(dash_b.contains("#141414"));
+
+    let (tel_h, tel_b) = http_get(rpc_addr0, "/api/telemetry").await;
+    assert!(tel_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(!tel_b.contains("[validation_seed]"));
+    let tel: Value = serde_json::from_str(&tel_b).unwrap();
+    assert_eq!(tel["overlay"]["transport_mode"], "tls");
+    assert_eq!(tel["overlay"]["peer_count"], 2);
+    assert_eq!(tel["overlay"]["tls_peer_count"], 2);
+    for peer in tel["overlay"]["peers"].as_array().unwrap() {
+        assert_eq!(peer["tls"], Value::Bool(true));
+        assert_eq!(peer["session_cookie_binding"], "tls13_exporter_verified");
+    }
+    assert!(
+        tel["overlay"]["message_counters"]["rx"]["mtPROPOSE_LEDGER"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        tel["overlay"]["message_counters"]["rx"]["mtVALIDATION"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        tel["overlay"]["message_counters"]["tx"]["mtTRANSACTION"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(tel["ledger"]["total_burned_drops"].as_u64().unwrap() >= 10);
+    assert_eq!(tel["ledger"]["drops_conserved"], Value::Bool(true));
+    assert_eq!(tel["amendments"]["summary"]["mainnet_96_enabled"], 96);
+    assert_eq!(tel["nodestore"]["backend"], "FileNodeStore");
+    assert!(tel["nodestore"]["object_count"].as_u64().unwrap() > 0);
+
+    let (met_h, met_b) = http_get(rpc_addr0, "/metrics").await;
+    assert!(met_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(met_b.contains("xrpl_peer_count 2\n"));
+    assert!(met_b.contains("xrpl_tls_peer_count 2\n"));
+    assert!(met_b.contains("xrpl_burned_drops_total "));
+    assert!(met_b.contains("xrpl_amendments_mainnet96_enabled 96\n"));
+
+    for r in running {
+        r.shutdown().await.unwrap();
+    }
 }

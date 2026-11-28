@@ -9,6 +9,7 @@ use serde_json::Value;
 use xrpl_codec::{deserialize, sf};
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, NodePublicKey, Seed};
 use xrpl_overlay::handshake::decode_base64;
+use xrpl_overlay::TransportMode;
 use xrpl_tx_engine::{parse_amendments_cfg, FeeSettings};
 
 use crate::error::ValidatorError;
@@ -36,6 +37,8 @@ pub struct CliArgs {
     pub silent: bool,
     /// Foreground flag (`--fg`).
     pub fg: bool,
+    /// Optional P2P overlay transport override (`--peer-tls` or `--peer-tls=<plain|tls|auto>`).
+    pub peer_tls: Option<TransportMode>,
     /// Print help (`--help` / `-h`).
     pub help: bool,
     /// Print version (`--version`).
@@ -54,14 +57,14 @@ impl CliArgs {
 
         while let Some(arg) = iter.next() {
             match arg.as_str() {
-                "--conf" => {
+                "--conf" | "--config" => {
                     let val = iter.next().ok_or_else(|| {
-                        ValidatorError::Config("missing path after --conf".to_owned())
+                        ValidatorError::Config(format!("missing path after {arg}"))
                     })?;
                     if val.is_empty() {
-                        return Err(ValidatorError::Config(
-                            "empty path provided for --conf".to_owned(),
-                        ));
+                        return Err(ValidatorError::Config(format!(
+                            "empty path provided for {arg}"
+                        )));
                     }
                     parsed.conf = Some(PathBuf::from(val));
                 }
@@ -70,6 +73,15 @@ impl CliArgs {
                     if val.is_empty() {
                         return Err(ValidatorError::Config(
                             "empty path provided for --conf=".to_owned(),
+                        ));
+                    }
+                    parsed.conf = Some(PathBuf::from(val));
+                }
+                s if s.starts_with("--config=") => {
+                    let val = &s["--config=".len()..];
+                    if val.is_empty() {
+                        return Err(ValidatorError::Config(
+                            "empty path provided for --config=".to_owned(),
                         ));
                     }
                     parsed.conf = Some(PathBuf::from(val));
@@ -92,6 +104,11 @@ impl CliArgs {
                 "--verbose" | "-v" => parsed.verbose = true,
                 "--silent" => parsed.silent = true,
                 "--fg" => parsed.fg = true,
+                "--peer-tls" => parsed.peer_tls = Some(TransportMode::Tls),
+                s if s.starts_with("--peer-tls=") => {
+                    let val = &s["--peer-tls=".len()..];
+                    parsed.peer_tls = Some(parse_transport_mode(val, "--peer-tls")?);
+                }
                 "--help" | "-h" => parsed.help = true,
                 "--version" => parsed.version = true,
                 other => {
@@ -107,9 +124,10 @@ impl CliArgs {
     /// Returns CLI usage text.
     #[must_use]
     pub fn help_text() -> &'static str {
-        "Usage: xrpl-validator [OPTIONS]\n\n\
-         Options:\n\
-         \x20 --conf <path>     Path to xrpld.cfg\n\
+        "Usage: xrpl-validator [OPTIONS]\n\
+         \x20      xrpl-validator init [INIT_OPTIONS]\n\n\
+         Run Options:\n\
+         \x20 --conf <path>     Path to xrpld.cfg (alias: --config)\n\
          \x20 -a, --standalone  Run in single-node standalone mode\n\
          \x20 --start           Create a fresh genesis ledger\n\
          \x20 --quorum <N>      Override UNL validation quorum (>= 1)\n\
@@ -119,9 +137,248 @@ impl CliArgs {
          \x20 -v, --verbose     Enable debug logging\n\
          \x20 --silent          Suppress console logs\n\
          \x20 --fg              Run in foreground\n\
+         \x20 --peer-tls[=MODE] Peer TLS transport mode (plain|tls|auto; bare enables tls)\n\
+         \x20 --init [DIR]      Alias for `xrpl-validator init --dir <DIR>`\n\
          \x20 -h, --help        Show this help\n\
          \x20 --version         Show version\n"
     }
+}
+
+/// Parsed arguments for `xrpl-validator init` (or `--init`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitArgs {
+    /// Output directory for `xrpld.cfg` and `db/nudb` (or `node0..node{N-1}`).
+    pub dir: PathBuf,
+    /// Base HTTP JSON-RPC / dashboard listen port.
+    pub rpc_port: u16,
+    /// Base P2P overlay listen port.
+    pub peer_port: u16,
+    /// HTTP/RPC bind IP (`0.0.0.0` by default so the dashboard is reachable from other machines).
+    pub rpc_ip: IpAddr,
+    /// P2P overlay bind IP (`127.0.0.1` by default).
+    pub peer_ip: IpAddr,
+    /// Overlay peer transport security mode (`tls` by default).
+    pub peer_tls: TransportMode,
+    /// Number of validator nodes to initialize (`1` single node, or `>= 2` local mesh cluster).
+    pub cluster: usize,
+    /// Mark config for standalone single-node operation.
+    pub standalone: bool,
+    /// Overwrite existing `xrpld.cfg` files if present.
+    pub force: bool,
+    /// Print `init` help.
+    pub help: bool,
+}
+
+impl Default for InitArgs {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from("./xrpl-validator-data"),
+            rpc_port: 5005,
+            peer_port: 51235,
+            rpc_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_tls: TransportMode::Tls,
+            cluster: 1,
+            standalone: false,
+            force: false,
+            help: false,
+        }
+    }
+}
+
+impl InitArgs {
+    /// Parses `xrpl-validator init` flags (excluding the leading `init` / `--init` token).
+    pub fn parse_from<I, S>(args: I) -> Result<Self, ValidatorError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut parsed = Self::default();
+        let mut iter = args.into_iter().map(|s| s.as_ref().to_owned()).peekable();
+
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--dir" | "-d" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config(format!("missing path after {arg}"))
+                    })?;
+                    if val.is_empty() {
+                        return Err(ValidatorError::Config(format!(
+                            "empty path provided for {arg}"
+                        )));
+                    }
+                    parsed.dir = PathBuf::from(val);
+                }
+                s if s.starts_with("--dir=") => {
+                    let val = &s["--dir=".len()..];
+                    if val.is_empty() {
+                        return Err(ValidatorError::Config(
+                            "empty path provided for --dir=".to_owned(),
+                        ));
+                    }
+                    parsed.dir = PathBuf::from(val);
+                }
+                "--rpc-port" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing port after --rpc-port".to_owned())
+                    })?;
+                    parsed.rpc_port = parse_nonzero_port(&val, "--rpc-port")?;
+                }
+                s if s.starts_with("--rpc-port=") => {
+                    parsed.rpc_port = parse_nonzero_port(&s["--rpc-port=".len()..], "--rpc-port")?;
+                }
+                "--peer-port" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing port after --peer-port".to_owned())
+                    })?;
+                    parsed.peer_port = parse_nonzero_port(&val, "--peer-port")?;
+                }
+                s if s.starts_with("--peer-port=") => {
+                    parsed.peer_port =
+                        parse_nonzero_port(&s["--peer-port=".len()..], "--peer-port")?;
+                }
+                "--rpc-ip" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing IP after --rpc-ip".to_owned())
+                    })?;
+                    parsed.rpc_ip = val
+                        .parse()
+                        .map_err(|_| ValidatorError::Config(format!("invalid --rpc-ip `{val}`")))?;
+                }
+                s if s.starts_with("--rpc-ip=") => {
+                    let val = &s["--rpc-ip=".len()..];
+                    parsed.rpc_ip = val
+                        .parse()
+                        .map_err(|_| ValidatorError::Config(format!("invalid --rpc-ip `{val}`")))?;
+                }
+                "--peer-ip" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing IP after --peer-ip".to_owned())
+                    })?;
+                    parsed.peer_ip = val.parse().map_err(|_| {
+                        ValidatorError::Config(format!("invalid --peer-ip `{val}`"))
+                    })?;
+                }
+                s if s.starts_with("--peer-ip=") => {
+                    let val = &s["--peer-ip=".len()..];
+                    parsed.peer_ip = val.parse().map_err(|_| {
+                        ValidatorError::Config(format!("invalid --peer-ip `{val}`"))
+                    })?;
+                }
+                "--peer-tls" => {
+                    if let Some(next) = iter.peek() {
+                        if !next.starts_with('-') {
+                            let val = iter.next().expect("peeked");
+                            parsed.peer_tls = parse_transport_mode(&val, "--peer-tls")?;
+                            continue;
+                        }
+                    }
+                    parsed.peer_tls = TransportMode::Tls;
+                }
+                s if s.starts_with("--peer-tls=") => {
+                    parsed.peer_tls =
+                        parse_transport_mode(&s["--peer-tls=".len()..], "--peer-tls")?;
+                }
+                "--cluster" => {
+                    if let Some(next) = iter.peek() {
+                        if !next.starts_with('-') {
+                            let val = iter.next().expect("peeked");
+                            parsed.cluster = parse_positive_quorum(&val)?;
+                            continue;
+                        }
+                    }
+                    parsed.cluster = 5;
+                }
+                s if s.starts_with("--cluster=") => {
+                    parsed.cluster = parse_positive_quorum(&s["--cluster=".len()..])?;
+                }
+                "--standalone" | "-a" => parsed.standalone = true,
+                "--force" | "-f" => parsed.force = true,
+                "--help" | "-h" => parsed.help = true,
+                other => {
+                    return Err(ValidatorError::Config(format!(
+                        "unrecognized init CLI flag `{other}`"
+                    )));
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// Returns `init` subcommand usage text.
+    #[must_use]
+    pub fn help_text() -> &'static str {
+        "Usage: xrpl-validator init [OPTIONS]\n\n\
+         Options:\n\
+         \x20 -d, --dir <path>      Output directory (default: ./xrpl-validator-data)\n\
+         \x20 --rpc-port <port>     Base HTTP/RPC/Dashboard port (default: 5005)\n\
+         \x20 --peer-port <port>    Base P2P overlay port (default: 51235)\n\
+         \x20 --rpc-ip <ip>         RPC/Dashboard bind IP (default: 0.0.0.0)\n\
+         \x20 --peer-ip <ip>        Peer bind IP (default: 127.0.0.1)\n\
+         \x20 --peer-tls[=MODE]     Transport mode plain|tls|auto (default: tls)\n\
+         \x20 --cluster [N]         Initialize N-node TLS UNL mesh (default 5 if bare)\n\
+         \x20 -a, --standalone      Configure single-node standalone mode\n\
+         \x20 -f, --force           Overwrite existing xrpld.cfg files\n\
+         \x20 -h, --help            Show init help\n"
+    }
+}
+
+/// Top-level CLI dispatch command (`Run` or `Init`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    /// Run a validator node.
+    Run(CliArgs),
+    /// Initialize validator keypair(s), `xrpld.cfg`, and `db/nudb` directories.
+    Init(InitArgs),
+}
+
+impl CliCommand {
+    /// Parses CLI arguments into either [`CliCommand::Init`] or [`CliCommand::Run`].
+    pub fn parse_from<I, S>(args: I) -> Result<Self, ValidatorError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+        match items.first().map(String::as_str) {
+            Some("init") => Ok(Self::Init(InitArgs::parse_from(&items[1..])?)),
+            Some("--init") => {
+                let mut rest = items[1..].to_vec();
+                if let Some(first) = rest.first() {
+                    if !first.starts_with('-') && !first.is_empty() {
+                        let dir = rest.remove(0);
+                        let mut init = InitArgs::parse_from(rest)?;
+                        init.dir = PathBuf::from(dir);
+                        return Ok(Self::Init(init));
+                    }
+                }
+                Ok(Self::Init(InitArgs::parse_from(rest)?))
+            }
+            Some(s) if s.starts_with("--init=") => {
+                let dir = &s["--init=".len()..];
+                if dir.is_empty() {
+                    return Err(ValidatorError::Config(
+                        "empty path provided for --init=".to_owned(),
+                    ));
+                }
+                let mut init = InitArgs::parse_from(&items[1..])?;
+                init.dir = PathBuf::from(dir);
+                Ok(Self::Init(init))
+            }
+            _ => Ok(Self::Run(CliArgs::parse_from(items)?)),
+        }
+    }
+}
+
+fn parse_nonzero_port(s: &str, flag: &str) -> Result<u16, ValidatorError> {
+    let p: u16 = s
+        .trim()
+        .parse()
+        .map_err(|_| ValidatorError::Config(format!("invalid {flag} value `{s}`")))?;
+    if p == 0 {
+        return Err(ValidatorError::Config(format!("{flag} must be >= 1")));
+    }
+    Ok(p)
 }
 
 fn parse_positive_quorum(s: &str) -> Result<usize, ValidatorError> {
@@ -147,8 +404,10 @@ pub struct PortConfig {
     pub port: u16,
     /// Allowed admin IPs / CIDRs (`admin = ...`).
     pub admin: Vec<String>,
-    /// Protocol tokens (`http`, `https`, `peer`, `ws`, `ws2`).
+    /// Protocol tokens (`http`, `https`, `peer`, `peer_tls`, `tls`, `ws`, `ws2`).
     pub protocols: Vec<String>,
+    /// Optional explicit peer TLS transport override (`tls = ...` / `ssl = ...`).
+    pub tls: Option<TransportMode>,
 }
 
 impl PortConfig {
@@ -235,6 +494,8 @@ pub struct ValidatorConfig {
     pub debug_logfile: Option<PathBuf>,
     /// `[ssl_verify]` flag.
     pub ssl_verify: bool,
+    /// P2P overlay transport security mode (`Plain`, `Tls`, `Auto`; default `Plain`).
+    pub peer_transport: TransportMode,
     /// Optional configured validator keys (`[validation_seed]` or `[validator_token]`).
     pub validator_keys: Option<ValidatorKeysConfig>,
     /// Ephemeral or derived Secp256k1 overlay node identity keypair.
@@ -293,6 +554,9 @@ impl ValidatorConfig {
         cfg.standalone = cli.standalone;
         cfg.start_fresh = cli.start;
         cfg.quorum_override = cli.quorum;
+        if let Some(mode) = cli.peer_tls {
+            cfg.peer_transport = mode;
+        }
 
         if cfg.standalone && cfg.validators.is_empty() {
             cfg.validators.push(cfg.node_public_key);
@@ -320,6 +584,7 @@ impl ValidatorConfig {
             resolved_node_db_path: nudb,
             debug_logfile: None,
             ssl_verify: false,
+            peer_transport: TransportMode::Plain,
             validator_keys: Some(ValidatorKeysConfig {
                 public_key: node_public_key,
                 private_key: node_private_key.clone(),
@@ -357,6 +622,7 @@ impl ValidatorConfig {
         let mut rpc_addr: Option<SocketAddr> = None;
         let mut peer_addr: Option<SocketAddr> = None;
         let mut ws_addr: Option<SocketAddr> = None;
+        let mut peer_transport = TransportMode::Plain;
         let mut ports = Vec::new();
         let mut parsed_port_sections = BTreeSet::new();
 
@@ -368,7 +634,13 @@ impl ValidatorConfig {
                     ))
                 })?;
                 let port_cfg = parse_port_section(sec_name, sec_lines)?;
-                assign_port_role(&port_cfg, &mut rpc_addr, &mut peer_addr, &mut ws_addr);
+                assign_port_role(
+                    &port_cfg,
+                    &mut rpc_addr,
+                    &mut peer_addr,
+                    &mut ws_addr,
+                    &mut peer_transport,
+                );
                 ports.push(port_cfg);
                 parsed_port_sections.insert(sec_name.clone());
             }
@@ -379,9 +651,20 @@ impl ValidatorConfig {
         for (sec_name, sec_lines) in &sections {
             if sec_name.starts_with("port_") && !parsed_port_sections.contains(sec_name) {
                 let port_cfg = parse_port_section(sec_name, sec_lines)?;
-                assign_port_role(&port_cfg, &mut rpc_addr, &mut peer_addr, &mut ws_addr);
+                assign_port_role(
+                    &port_cfg,
+                    &mut rpc_addr,
+                    &mut peer_addr,
+                    &mut ws_addr,
+                    &mut peer_transport,
+                );
                 ports.push(port_cfg);
             }
+        }
+
+        if let Some(lines) = sections.get("peer_tls") {
+            let val = parse_single_line("peer_tls", lines)?;
+            peer_transport = parse_transport_mode(val, "peer_tls")?;
         }
 
         let peer_addr =
@@ -517,6 +800,7 @@ impl ValidatorConfig {
             resolved_node_db_path,
             debug_logfile,
             ssl_verify,
+            peer_transport,
             validator_keys,
             node_public_key,
             node_private_key,
@@ -560,15 +844,25 @@ fn assign_port_role(
     rpc_addr: &mut Option<SocketAddr>,
     peer_addr: &mut Option<SocketAddr>,
     ws_addr: &mut Option<SocketAddr>,
+    peer_transport: &mut TransportMode,
 ) {
     let has_http = port_cfg
         .protocols
         .iter()
         .any(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"));
+    let has_peer_tls_proto = port_cfg
+        .protocols
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("peer_tls"));
+    let has_tls_proto = port_cfg
+        .protocols
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("tls"));
     let has_peer = port_cfg
         .protocols
         .iter()
-        .any(|p| p.eq_ignore_ascii_case("peer"));
+        .any(|p| p.eq_ignore_ascii_case("peer"))
+        || has_peer_tls_proto;
     let has_ws = port_cfg
         .protocols
         .iter()
@@ -576,6 +870,11 @@ fn assign_port_role(
 
     if has_peer || (port_cfg.name == "port_peer" && !has_http && !has_ws) {
         *peer_addr = Some(port_cfg.socket_addr());
+        if let Some(explicit) = port_cfg.tls {
+            *peer_transport = explicit;
+        } else if has_peer_tls_proto || (has_peer && has_tls_proto) {
+            *peer_transport = TransportMode::Tls;
+        }
     } else if has_http || (port_cfg.name.contains("rpc") && !has_ws) {
         *rpc_addr = Some(port_cfg.socket_addr());
     } else if has_ws || port_cfg.name.contains("ws") {
@@ -645,6 +944,7 @@ fn parse_port_section(name: &str, lines: &[String]) -> Result<PortConfig, Valida
     let mut port: Option<u16> = None;
     let mut admin = Vec::new();
     let mut protocols = Vec::new();
+    let mut tls: Option<TransportMode> = None;
 
     for line in lines {
         let (key, val) = parse_kv_line(name, line)?;
@@ -677,6 +977,17 @@ fn parse_port_section(name: &str, lines: &[String]) -> Result<PortConfig, Valida
                     .filter(|s| !s.is_empty())
                     .collect();
             }
+            "tls" => {
+                tls = Some(parse_transport_mode(val, &format!("{name}.tls"))?);
+            }
+            "ssl" => {
+                let enabled = parse_bool_flag(val, &format!("{name}.ssl"))?;
+                tls = Some(if enabled {
+                    TransportMode::Tls
+                } else {
+                    TransportMode::Plain
+                });
+            }
             _ => {}
         }
     }
@@ -691,6 +1002,7 @@ fn parse_port_section(name: &str, lines: &[String]) -> Result<PortConfig, Valida
         port,
         admin,
         protocols,
+        tls,
     })
 }
 
@@ -734,6 +1046,14 @@ fn parse_bool_flag(val: &str, field: &str) -> Result<bool, ValidatorError> {
             "invalid boolean `{val}` for {field}"
         ))),
     }
+}
+
+fn parse_transport_mode(val: &str, field: &str) -> Result<TransportMode, ValidatorError> {
+    val.parse::<TransportMode>().map_err(|_| {
+        ValidatorError::Config(format!(
+            "invalid peer TLS transport mode `{val}` for {field} (expected plain, tls, auto, or boolean)"
+        ))
+    })
 }
 
 fn parse_validation_seed(lines: &[String]) -> Result<ValidatorKeysConfig, ValidatorError> {
@@ -976,12 +1296,11 @@ mod tests {
 
     #[test]
     fn parses_real_xrpld_cfg_with_96_amendments() {
-        let cfg_path = Path::new("/home/luke/xrpl-local/xrpld.cfg");
-        if !cfg_path.exists() {
-            return;
-        }
-        let text = fs::read_to_string(cfg_path).unwrap();
-        let cfg = ValidatorConfig::from_ini_str(&text, Path::new("/home/luke/xrpl-local")).unwrap();
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/xrpld.cfg"
+        ));
+        let cfg = ValidatorConfig::from_ini_str(text, Path::new("fixtures")).unwrap();
         assert_eq!(cfg.rpc_addr, Some("0.0.0.0:5005".parse().unwrap()));
         assert_eq!(cfg.ws_addr, Some("0.0.0.0:6006".parse().unwrap()));
         assert_eq!(cfg.amendments.len(), 96);
@@ -1029,5 +1348,125 @@ mod tests {
         let cfg = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
         assert_eq!(cfg.validator_keys.as_ref().unwrap().public_key, pk);
         assert_eq!(cfg.ips_fixed.len(), 2);
+        assert_eq!(cfg.peer_transport, TransportMode::Plain);
+    }
+
+    #[test]
+    fn parses_peer_tls_config_and_cli_while_preserving_plain_e2e_default() {
+        // 1. Standard E2E [port_peer] (`protocol = peer` + `[ssl_verify] 0`) MUST stay Plain.
+        let e2e_ini = "\
+[server]
+port_rpc_admin_local
+port_peer
+
+[port_rpc_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1
+protocol = http
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[ssl_verify]
+0
+";
+        let e2e_cfg = ValidatorConfig::from_ini_str(e2e_ini, Path::new(".")).unwrap();
+        assert!(!e2e_cfg.ssl_verify);
+        assert_eq!(e2e_cfg.peer_transport, TransportMode::Plain);
+
+        // 2. [port_peer] `tls = true` / `tls = auto` / `ssl = 1`
+        let tls_key_ini =
+            "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\ntls = true\n";
+        assert_eq!(
+            ValidatorConfig::from_ini_str(tls_key_ini, Path::new("."))
+                .unwrap()
+                .peer_transport,
+            TransportMode::Tls
+        );
+
+        let auto_key_ini =
+            "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\ntls = auto\n";
+        assert_eq!(
+            ValidatorConfig::from_ini_str(auto_key_ini, Path::new("."))
+                .unwrap()
+                .peer_transport,
+            TransportMode::Auto
+        );
+
+        let ssl_key_ini =
+            "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\nssl = 1\n";
+        assert_eq!(
+            ValidatorConfig::from_ini_str(ssl_key_ini, Path::new("."))
+                .unwrap()
+                .peer_transport,
+            TransportMode::Tls
+        );
+
+        // 3. `protocol = peer_tls` and `protocol = peer,tls`
+        let proto_peer_tls =
+            "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer_tls\n";
+        assert_eq!(
+            ValidatorConfig::from_ini_str(proto_peer_tls, Path::new("."))
+                .unwrap()
+                .peer_transport,
+            TransportMode::Tls
+        );
+
+        let proto_peer_comma_tls =
+            "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer,tls\n";
+        assert_eq!(
+            ValidatorConfig::from_ini_str(proto_peer_comma_tls, Path::new("."))
+                .unwrap()
+                .peer_transport,
+            TransportMode::Tls
+        );
+
+        // 4. [peer_tls] section
+        let section_auto =
+            "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\n[peer_tls]\nauto\n";
+        assert_eq!(
+            ValidatorConfig::from_ini_str(section_auto, Path::new("."))
+                .unwrap()
+                .peer_transport,
+            TransportMode::Auto
+        );
+
+        let section_tls =
+            "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\n[peer_tls]\n1\n";
+        assert_eq!(
+            ValidatorConfig::from_ini_str(section_tls, Path::new("."))
+                .unwrap()
+                .peer_transport,
+            TransportMode::Tls
+        );
+
+        // Invalid tls value rejected
+        let bad_tls =
+            "[server]\nport_peer\n[port_peer]\nport = 51235\nip = 127.0.0.1\nprotocol = peer\ntls = bogus\n";
+        assert!(ValidatorConfig::from_ini_str(bad_tls, Path::new(".")).is_err());
+
+        // 5. CLI --peer-tls and --peer-tls=<plain|tls|auto>
+        let cli_bare = CliArgs::parse_from(["--peer-tls"]).unwrap();
+        assert_eq!(cli_bare.peer_tls, Some(TransportMode::Tls));
+        let cli_auto = CliArgs::parse_from(["--peer-tls=auto"]).unwrap();
+        assert_eq!(cli_auto.peer_tls, Some(TransportMode::Auto));
+        let cli_plain = CliArgs::parse_from(["--peer-tls=plain"]).unwrap();
+        assert_eq!(cli_plain.peer_tls, Some(TransportMode::Plain));
+        assert!(CliArgs::parse_from(["--peer-tls=invalid"]).is_err());
+
+        // CLI overrides file config
+        let tmp_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/validator_unit_tmp");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_path = tmp_dir.join(format!("cli_tls_test_{}.cfg", std::process::id()));
+        fs::write(&tmp_path, e2e_ini).unwrap();
+        let merged = ValidatorConfig::from_cli_and_file(
+            &CliArgs::parse_from(["--conf", tmp_path.to_str().unwrap(), "--peer-tls=tls"]).unwrap(),
+        )
+        .unwrap();
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(merged.peer_transport, TransportMode::Tls);
     }
 }

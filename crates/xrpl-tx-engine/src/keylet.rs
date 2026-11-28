@@ -386,14 +386,17 @@ impl Keylet {
         }
     }
 
-    /// `DepositPreauth` credential-based keylet (`'P' || owner || cred_hashes...`).
+    /// `DepositPreauth` credential-based keylet (`'P' || owner || cred_hashes... || n_be_u64`),
+    /// matching `rippled`'s `hash_append(Hasher&, std::vector<UInt256> const&)`.
     #[must_use]
     pub fn deposit_preauth_creds(owner: &AccountId, cred_hashes: &[Hash256]) -> Self {
-        let mut chunks: Vec<&[u8]> = Vec::with_capacity(1 + cred_hashes.len());
+        let count_be = (cred_hashes.len() as u64).to_be_bytes();
+        let mut chunks: Vec<&[u8]> = Vec::with_capacity(2 + cred_hashes.len());
         chunks.push(owner.as_bytes());
         for h in cred_hashes {
             chunks.push(h.as_bytes());
         }
+        chunks.push(&count_be);
         Self {
             key: index_hash(b'P', &chunks),
             entry_type: LedgerEntryType::DepositPreauth,
@@ -460,14 +463,17 @@ impl Keylet {
         }
     }
 
-    /// `Amm` keylet (`'A' || min(asset1, asset2) || max(asset1, asset2)`).
+    /// `Amm` keylet (`'A' || min(asset1, asset2) || max(asset1, asset2)`), ordering assets
+    /// using `rippled`'s `Asset::operator<=>` (`MPTIssue < Issue`; `Issue` ordered by `(currency, account)`),
+    /// while hashing `(account, currency)` for `Issue` and `mptID` for `MPTIssue`.
     #[must_use]
     pub fn amm(asset1: &Issue, asset2: &Issue) -> Self {
-        let (a1, a2) = if asset1 <= asset2 {
-            (asset1, asset2)
-        } else {
-            (asset2, asset1)
-        };
+        let (a1, a2) =
+            if crate::tx::amm_math::asset_cmp(asset1, asset2) != std::cmp::Ordering::Greater {
+                (asset1, asset2)
+            } else {
+                (asset2, asset1)
+            };
         let key = match (
             issue_account_and_currency(a1),
             issue_account_and_currency(a2),
@@ -741,5 +747,51 @@ mod tests {
         assert!(Keylet::unchecked(Hash256::ZERO).check(&dir));
         assert!(Keylet::child(Hash256::ZERO).check(&acct));
         assert!(!Keylet::child(Hash256::ZERO).check(&dir));
+    }
+
+    #[test]
+    fn deposit_preauth_creds_appends_len_u64_be_and_amm_orders_mpt_before_issue() {
+        let owner = genesis_account();
+        let c1 = Hash256([0x11; 32]);
+        let c2 = Hash256([0x22; 32]);
+        let k = Keylet::deposit_preauth_creds(&owner, &[c1, c2]);
+        let expected = Hash256(sha512_half_chunks(&[
+            &0x0050u16.to_be_bytes(),
+            owner.as_bytes(),
+            c1.as_bytes(),
+            c2.as_bytes(),
+            &2u64.to_be_bytes(),
+        ]));
+        assert_eq!(k.key, expected);
+
+        let mpt_id = [0x44u8; 24];
+        let mpt_iss = Issue::Mpt { mpt_id };
+        let usd = Issue::iou(Currency::from_iso("USD").unwrap(), owner).unwrap();
+        let a_xrp_mpt = Keylet::amm(&Issue::Xrp, &mpt_iss);
+        let a_mpt_xrp = Keylet::amm(&mpt_iss, &Issue::Xrp);
+        assert_eq!(a_xrp_mpt, a_mpt_xrp);
+        // MPT < XRP in Asset::operator<=>, so mpt_id hashes first, then XRP zero account/currency.
+        let expected_amm_xrp_mpt = index_hash(
+            b'A',
+            &[
+                &mpt_id,
+                AccountId::ZERO.as_bytes(),
+                Currency::XRP.as_bytes(),
+            ],
+        );
+        assert_eq!(a_xrp_mpt.key, expected_amm_xrp_mpt);
+
+        let a_usd_mpt = Keylet::amm(&usd, &mpt_iss);
+        let a_mpt_usd = Keylet::amm(&mpt_iss, &usd);
+        assert_eq!(a_usd_mpt, a_mpt_usd);
+        let expected_amm_usd_mpt = index_hash(
+            b'A',
+            &[
+                &mpt_id,
+                owner.as_bytes(),
+                Currency::from_iso("USD").unwrap().as_bytes(),
+            ],
+        );
+        assert_eq!(a_usd_mpt.key, expected_amm_usd_mpt);
     }
 }

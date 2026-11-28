@@ -1,8 +1,4 @@
-//! Content-addressable XRPL `NodeStore` persistence compatible with `rippled`'s
-//! 9-byte `NodeObject` header layout (`0..=4`), offering an in-memory backend,
-//! a crash-safe append-only disk backend with bounded LRU read cache, and
-//! closed-ledger snapshot save/load helpers.
-
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 

@@ -18,6 +18,9 @@ pub const VF_FULL_VALIDATION: u32 = 0x0000_0001;
 /// Validation flag: signature is fully canonical low-S (`kVfFullyCanonicalSig = 0x8000_0000`).
 pub const VF_FULLY_CANONICAL_SIG: u32 = 0x8000_0000;
 
+/// Canonical 4-byte domain separation prefix for `Batch` inner-transaction signing (`BCH\0`).
+pub const BATCH_HASH_PREFIX: [u8; 4] = [0x42, 0x43, 0x48, 0x00];
+
 /// Computes the canonical XRPL transaction ID: `sha512_half(TXN\0 || serialize(tx))`.
 pub fn transaction_id(tx: &STObject) -> Result<Hash256, CodecError> {
     let serialized = serialize(tx)?;
@@ -182,4 +185,152 @@ pub fn verify_validation_signature(val: &STObject) -> Result<bool, CodecError> {
     let pk = PublicKey::from_slice(pk_bytes)?;
     let payload = serialize_for_signing(val)?;
     Ok(pk.verify_prefixed(HashPrefix::Validation, &[&payload], sig_bytes))
+}
+
+/// Builds the canonical `Batch` signing message matching `rippled`'s `serializeBatch` (`Batch.h:13-28`):
+/// `BCH\0 || outer_account[20] || outer_seq_value_be_u32 || flags_be_u32 || (tx_ids.len() as u32)_be || tx_id_0[32]...`.
+#[must_use]
+pub fn batch_signing_bytes(
+    outer_account: &AccountId,
+    outer_seq_value: u32,
+    flags: u32,
+    tx_ids: &[Hash256],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 20 + 4 + 4 + 4 + tx_ids.len() * 32);
+    out.extend_from_slice(&BATCH_HASH_PREFIX);
+    out.extend_from_slice(outer_account.as_bytes());
+    out.extend_from_slice(&outer_seq_value.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&(tx_ids.len() as u32).to_be_bytes());
+    for tx_id in tx_ids {
+        out.extend_from_slice(tx_id.as_bytes());
+    }
+    out
+}
+
+/// Verifies a single-signed `BatchSigner` signature (`STTx.cpp:470-477`):
+/// appends `signer_account[20]` (`finishMultiSigningData`) to `batch_msg` and verifies
+/// (`Ed25519` over raw bytes, `secp256k1` over `sha512_half(msg)` with low-S canonicality).
+pub fn verify_batch_single_sign(
+    batch_msg: &[u8],
+    signer_account: &AccountId,
+    pubkey: &[u8],
+    sig: &[u8],
+) -> Result<(), CodecError> {
+    let pk = PublicKey::from_slice(pubkey)?;
+    let mut msg = Vec::with_capacity(batch_msg.len() + 20);
+    msg.extend_from_slice(batch_msg);
+    msg.extend_from_slice(signer_account.as_bytes());
+    if pk.verify(&msg, sig) {
+        Ok(())
+    } else {
+        Err(CodecError::Crypto(
+            xrpl_crypto::CryptoError::InvalidSignature,
+        ))
+    }
+}
+
+/// Verifies a multi-signed `BatchSigner` member signature (`STTx.cpp:556-572`):
+/// appends `batch_signer_account[20] || signer_account[20]` to `batch_msg` and verifies
+/// (`Ed25519` over raw bytes, `secp256k1` over `sha512_half(msg)` with low-S canonicality).
+pub fn verify_batch_multisign(
+    batch_msg: &[u8],
+    batch_signer_account: &AccountId,
+    signer_account: &AccountId,
+    pubkey: &[u8],
+    sig: &[u8],
+) -> Result<(), CodecError> {
+    let pk = PublicKey::from_slice(pubkey)?;
+    let mut msg = Vec::with_capacity(batch_msg.len() + 40);
+    msg.extend_from_slice(batch_msg);
+    msg.extend_from_slice(batch_signer_account.as_bytes());
+    msg.extend_from_slice(signer_account.as_bytes());
+    if pk.verify(&msg, sig) {
+        Ok(())
+    } else {
+        Err(CodecError::Crypto(
+            xrpl_crypto::CryptoError::InvalidSignature,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_crypto::{KeyType, Seed};
+
+    #[test]
+    fn batch_signing_bytes_layout() {
+        let acct = AccountId([0x11; 20]);
+        let tx1 = Hash256([0xAA; 32]);
+        let tx2 = Hash256([0xBB; 32]);
+        let msg = batch_signing_bytes(&acct, 42, 0x0001_0000, &[tx1, tx2]);
+        assert_eq!(msg.len(), 4 + 20 + 4 + 4 + 4 + 64);
+        assert_eq!(&msg[0..4], b"BCH\0");
+        assert_eq!(&msg[4..24], &[0x11; 20]);
+        assert_eq!(&msg[24..28], &42u32.to_be_bytes());
+        assert_eq!(&msg[28..32], &0x0001_0000u32.to_be_bytes());
+        assert_eq!(&msg[32..36], &2u32.to_be_bytes());
+        assert_eq!(&msg[36..68], &[0xAA; 32]);
+        assert_eq!(&msg[68..100], &[0xBB; 32]);
+    }
+
+    #[test]
+    fn verify_batch_single_and_multi_sign_secp256k1_and_ed25519() {
+        let outer = AccountId([0x01; 20]);
+        let batch_msg = batch_signing_bytes(&outer, 7, 0x0001_0000, &[Hash256([0x22; 32])]);
+
+        for kt in [KeyType::Secp256k1, KeyType::Ed25519] {
+            let seed = Seed::from_bytes([9u8; 16]);
+            let (apk, ask) = seed.derive_account_keypair(kt).unwrap();
+            let signer_acct = apk.account_id();
+
+            let mut single_payload = batch_msg.clone();
+            single_payload.extend_from_slice(signer_acct.as_bytes());
+            let sig = ask.as_secret_key().sign(&apk.0, &single_payload).unwrap();
+
+            assert!(verify_batch_single_sign(
+                &batch_msg,
+                &signer_acct,
+                apk.0.as_bytes(),
+                sig.as_bytes()
+            )
+            .is_ok());
+
+            // Wrong signer account fails.
+            let wrong_acct = AccountId([0x99; 20]);
+            assert!(verify_batch_single_sign(
+                &batch_msg,
+                &wrong_acct,
+                apk.0.as_bytes(),
+                sig.as_bytes()
+            )
+            .is_err());
+
+            // Multisign appends batch_signer_account || signer_account.
+            let batch_signer_acct = AccountId([0x55; 20]);
+            let mut multi_payload = batch_msg.clone();
+            multi_payload.extend_from_slice(batch_signer_acct.as_bytes());
+            multi_payload.extend_from_slice(signer_acct.as_bytes());
+            let msig = ask.as_secret_key().sign(&apk.0, &multi_payload).unwrap();
+
+            assert!(verify_batch_multisign(
+                &batch_msg,
+                &batch_signer_acct,
+                &signer_acct,
+                apk.0.as_bytes(),
+                msig.as_bytes()
+            )
+            .is_ok());
+
+            assert!(verify_batch_multisign(
+                &batch_msg,
+                &wrong_acct,
+                &signer_acct,
+                apk.0.as_bytes(),
+                msig.as_bytes()
+            )
+            .is_err());
+        }
+    }
 }

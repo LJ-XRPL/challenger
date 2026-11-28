@@ -4,17 +4,22 @@
 
 use xrpl_codec::{
     multisign_digest, serialize_for_signing, sf, transaction_id, verify_multisigner,
-    verify_transaction_signature, CodecError, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N,
+    verify_transaction_signature, CodecError, LedgerEntryType, SField, STAmount, STObject,
+    TransactionType, K_MAX_NATIVE_N,
 };
 use xrpl_crypto::{AccountId, Hash256, PublicKey};
 
 use crate::amendments::{feature_ids, Rules};
 use crate::error::TxEngineError;
 use crate::fees::LoadFeeTrack;
-use crate::flags::{ApplyFlags, TF_INNER_BATCH_TXN, TF_UNIVERSAL_MASK};
+use crate::flags::{
+    ApplyFlags, TF_CLEAR_FREEZE, TF_INNER_BATCH_TXN, TF_MPT_LOCK, TF_MPT_UNLOCK, TF_SET_FREEZE,
+    TF_SET_F_AUTH, TF_UNIVERSAL, TF_UNIVERSAL_MASK,
+};
 use crate::helpers::{
-    delete_credential_sle, is_master_disabled, is_pseudo_account, offer_delete,
-    parse_signer_entries, ticket_delete, K_MAX_MULTI_SIGNERS, K_OVERSIZE_META_DATA_CAP,
+    delete_amm_trust_line, delete_credential_sle, is_master_disabled, is_pseudo_account,
+    nftoken_offer_delete, offer_delete, parse_signer_entries, ticket_delete,
+    K_EXPIRED_OFFER_REMOVE_LIMIT, K_MAX_MULTI_SIGNERS, K_OVERSIZE_META_DATA_CAP,
     K_UNFUNDED_OFFER_REMOVE_LIMIT,
 };
 use crate::invariants::{enforce_invariants, InvariantScope, TxInvariantCheck};
@@ -35,6 +40,8 @@ pub struct PreflightContext<'a> {
     pub flags: ApplyFlags,
     /// Optional local node `NetworkID` for replay protection checks.
     pub network_id: Option<u32>,
+    /// Parent `Batch` transaction ID when executing as an inner batch transaction.
+    pub parent_batch_id: Option<Hash256>,
 }
 
 /// Read-only ledger preclaim context (`rippled::PreclaimContext`).
@@ -47,6 +54,8 @@ pub struct PreclaimContext<'a> {
     pub tx_id: Hash256,
     /// Apply flags.
     pub flags: ApplyFlags,
+    /// Parent `Batch` transaction ID when executing as an inner batch transaction.
+    pub parent_batch_id: Option<Hash256>,
 }
 
 /// Mutable execution context inside a [`Sandbox`] (`rippled::ApplyContext`).
@@ -117,6 +126,246 @@ pub fn default_base_fee(view: &dyn ReadView, tx: &STObject) -> u64 {
     view.fees()
         .base_drops
         .saturating_mul(1u64.saturating_add(signer_count))
+}
+
+/// Returns the transaction's signing/fee-paying initiator (`sfDelegate` if present, else `sfAccount`),
+/// matching `STTx::getInitiator()` (`STTx.cpp:659-670`).
+#[must_use]
+pub fn get_initiator(tx: &STObject) -> Option<AccountId> {
+    tx.get_account(&sf::DELEGATE)
+        .or_else(|| tx.get_account(&sf::ACCOUNT))
+}
+
+/// Converts a `TransactionType` into its transaction-level `PermissionValue` (`(tt as u32) + 1`).
+#[must_use]
+pub const fn permission_for_tx(tt: TransactionType) -> u32 {
+    (tt as u32) + 1
+}
+
+/// Returns `true` if `tt` supports any granular permissions (`Permissions.h`).
+#[must_use]
+pub const fn has_granular_permissions(tt: TransactionType) -> bool {
+    matches!(
+        tt,
+        TransactionType::TrustSet
+            | TransactionType::AccountSet
+            | TransactionType::Payment
+            | TransactionType::MPTokenIssuanceSet
+    )
+}
+
+/// Returns `true` if `permission_value` (tx-level or granular) is delegable under `rules`
+/// (`Permission::isDelegable`).
+#[must_use]
+pub fn is_delegable_tx(permission_value: u32, rules: &Rules) -> bool {
+    if permission_value == 0 {
+        return false;
+    }
+    match permission_value {
+        // TrustlineAuthorize, TrustlineFreeze, TrustlineUnfreeze (TrustSet)
+        65537..=65539 => true,
+        // AccountDomainSet, EmailHashSet, MessageKeySet, TransferRateSet, TickSizeSet (AccountSet)
+        65540..=65544 => true,
+        // PaymentMint, PaymentBurn (Payment)
+        65545..=65546 => true,
+        // MPTokenIssuanceLock, MPTokenIssuanceUnlock (MPTokenIssuanceSet)
+        65547..=65548 => rules.enabled(&feature_ids::MP_TOKENS_V1),
+        _ => {
+            if permission_value > u32::from(u16::MAX) + 1 {
+                return false;
+            }
+            let Some(tt) = TransactionType::from_u16((permission_value - 1) as u16) else {
+                return false;
+            };
+            match tt {
+                TransactionType::Payment
+                | TransactionType::EscrowCreate
+                | TransactionType::EscrowFinish
+                | TransactionType::EscrowCancel
+                | TransactionType::OfferCreate
+                | TransactionType::OfferCancel
+                | TransactionType::TicketCreate
+                | TransactionType::PaymentChannelCreate
+                | TransactionType::PaymentChannelFund
+                | TransactionType::PaymentChannelClaim
+                | TransactionType::CheckCreate
+                | TransactionType::CheckCash
+                | TransactionType::CheckCancel
+                | TransactionType::DepositPreauth
+                | TransactionType::TrustSet
+                | TransactionType::NFTokenMint
+                | TransactionType::NFTokenBurn
+                | TransactionType::NFTokenCreateOffer
+                | TransactionType::NFTokenCancelOffer
+                | TransactionType::NFTokenAcceptOffer
+                | TransactionType::Clawback
+                | TransactionType::AMMCreate
+                | TransactionType::AMMDeposit
+                | TransactionType::AMMWithdraw
+                | TransactionType::AMMVote
+                | TransactionType::AMMBid
+                | TransactionType::AMMDelete => true,
+                TransactionType::AMMClawback => rules.enabled(&feature_ids::AMM_CLAWBACK),
+                TransactionType::DIDSet | TransactionType::DIDDelete => {
+                    rules.enabled(&feature_ids::DID)
+                }
+                TransactionType::OracleSet | TransactionType::OracleDelete => {
+                    rules.enabled(&feature_ids::PRICE_ORACLE)
+                }
+                TransactionType::LedgerStateFix => {
+                    rules.enabled(&feature_ids::FIX_NF_TOKEN_PAGE_LINKS)
+                }
+                TransactionType::MPTokenIssuanceCreate
+                | TransactionType::MPTokenIssuanceDestroy
+                | TransactionType::MPTokenIssuanceSet
+                | TransactionType::MPTokenAuthorize => rules.enabled(&feature_ids::MP_TOKENS_V1),
+                TransactionType::CredentialCreate
+                | TransactionType::CredentialAccept
+                | TransactionType::CredentialDelete => rules.enabled(&feature_ids::CREDENTIALS),
+                TransactionType::NFTokenModify => rules.enabled(&feature_ids::DYNAMIC_NFT),
+                TransactionType::PermissionedDomainSet
+                | TransactionType::PermissionedDomainDelete => {
+                    rules.enabled(&feature_ids::PERMISSIONED_DOMAINS)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+fn granular_tx_type(perm: u32) -> Option<TransactionType> {
+    match perm {
+        65537..=65539 => Some(TransactionType::TrustSet),
+        65540..=65544 => Some(TransactionType::AccountSet),
+        65545..=65546 => Some(TransactionType::Payment),
+        65547..=65548 => Some(TransactionType::MPTokenIssuanceSet),
+        _ => None,
+    }
+}
+
+fn granular_permitted_flags(perm: u32) -> u32 {
+    match perm {
+        65537 => TF_UNIVERSAL | TF_SET_F_AUTH,
+        65538 => TF_UNIVERSAL | TF_SET_FREEZE,
+        65539 => TF_UNIVERSAL | TF_CLEAR_FREEZE,
+        65540..=65546 => TF_UNIVERSAL,
+        65547 => TF_UNIVERSAL | TF_MPT_LOCK,
+        65548 => TF_UNIVERSAL | TF_MPT_UNLOCK,
+        _ => 0,
+    }
+}
+
+fn is_common_tx_field(f: &SField) -> bool {
+    *f == sf::TRANSACTION_TYPE
+        || *f == sf::FLAGS
+        || *f == sf::SOURCE_TAG
+        || *f == sf::ACCOUNT
+        || *f == sf::SEQUENCE
+        || *f == sf::PREVIOUS_TXN_ID
+        || *f == sf::LAST_LEDGER_SEQUENCE
+        || *f == sf::ACCOUNT_TXN_ID
+        || *f == sf::FEE
+        || *f == sf::OPERATION_LIMIT
+        || *f == sf::MEMOS
+        || *f == sf::SIGNING_PUB_KEY
+        || *f == sf::TICKET_SEQUENCE
+        || *f == sf::TXN_SIGNATURE
+        || *f == sf::SIGNERS
+        || *f == sf::NETWORK_ID
+        || *f == sf::DELEGATE
+        || *f == sf::SPONSOR
+        || *f == sf::SPONSOR_FLAGS
+        || *f == sf::SPONSOR_SIGNATURE
+}
+
+fn granular_allows_field(perm: u32, f: &SField) -> bool {
+    match perm {
+        65537..=65539 => *f == sf::LIMIT_AMOUNT,
+        65540 => *f == sf::DOMAIN,
+        65541 => *f == sf::EMAIL_HASH,
+        65542 => *f == sf::MESSAGE_KEY,
+        65543 => *f == sf::TRANSFER_RATE,
+        65544 => *f == sf::TICK_SIZE,
+        65545..=65546 => {
+            *f == sf::DESTINATION
+                || *f == sf::AMOUNT
+                || *f == sf::SEND_MAX
+                || *f == sf::INVOICE_ID
+                || *f == sf::DESTINATION_TAG
+                || *f == sf::CREDENTIAL_IDS
+        }
+        65547..=65548 => *f == sf::MPTOKEN_ISSUANCE_ID || *f == sf::HOLDER,
+        _ => false,
+    }
+}
+
+/// Verifies a delegated transaction against its held granular permissions (`Permission::checkGranularSandbox`).
+#[must_use]
+pub fn check_granular_sandbox(tx: &STObject, held_permissions: &[u32]) -> bool {
+    let mut union_flags = 0u32;
+    for &gp in held_permissions {
+        union_flags |= granular_permitted_flags(gp);
+    }
+    if (tx.flags() & !union_flags) != 0 {
+        return false;
+    }
+    for (field, _) in tx.iter() {
+        if is_common_tx_field(field) {
+            continue;
+        }
+        if !held_permissions
+            .iter()
+            .any(|&gp| granular_allows_field(gp, field))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks `sfDelegate` permission against the `Delegate` SLE (`Transactor::checkPermission`).
+pub fn check_permission(view: &dyn ReadView, tx: &STObject) -> Result<TER, TxEngineError> {
+    let Some(delegate) = tx.get_account(&sf::DELEGATE) else {
+        return Ok(TER::TesSuccess);
+    };
+    let Some(acct) = tx.get_account(&sf::ACCOUNT) else {
+        return Ok(TER::TemBadSrcAccount);
+    };
+    let Some(sle) = view.read(&Keylet::delegate(&acct, &delegate))? else {
+        return Ok(TER::TerNoDelegatePermission);
+    };
+    let Some(tt) = tx
+        .get_u16(&sf::TRANSACTION_TYPE)
+        .and_then(TransactionType::from_u16)
+    else {
+        return Ok(TER::TemMalformed);
+    };
+    let tx_perm = permission_for_tx(tt);
+    let Some(perms) = sle.get_array(&sf::PERMISSIONS) else {
+        return Ok(TER::TerNoDelegatePermission);
+    };
+
+    let mut held_granular = Vec::new();
+    for (_w, entry) in perms.iter() {
+        let Some(val) = entry.get_u32(&sf::PERMISSION_VALUE) else {
+            continue;
+        };
+        if val == tx_perm {
+            return Ok(TER::TesSuccess);
+        }
+        if granular_tx_type(val) == Some(tt) {
+            held_granular.push(val);
+        }
+    }
+
+    if !has_granular_permissions(tt) || held_granular.is_empty() {
+        return Ok(TER::TerNoDelegatePermission);
+    }
+    if check_granular_sandbox(tx, &held_granular) {
+        Ok(TER::TesSuccess)
+    } else {
+        Ok(TER::TerNoDelegatePermission)
+    }
 }
 
 /// Returns `true` if `tx` carries a non-empty valid `SigningPubKey` whose derived
@@ -203,7 +452,7 @@ fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -
         if signers.is_empty() || signers.len() > K_MAX_MULTI_SIGNERS {
             return TER::TemInvalid;
         }
-        let Some(tx_acct) = tx.get_account(&sf::ACCOUNT) else {
+        let Some(tx_acct) = get_initiator(tx) else {
             return TER::TemBadSrcAccount;
         };
         let mut prev_acct: Option<AccountId> = None;
@@ -281,13 +530,51 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         return TER::TemInvalidFlag;
     }
 
+    let is_inner_flag = (ctx.tx.flags() & TF_INNER_BATCH_TXN) != 0;
+    if is_inner_flag {
+        if !ctx.rules.enabled(&feature_ids::BATCH_V1_1) {
+            return TER::TemInvalidFlag;
+        }
+        if !ctx.flags.contains(ApplyFlags::BATCH) || ctx.parent_batch_id.is_none() {
+            return TER::TemInvalidInnerBatch;
+        }
+    } else if ctx.flags.contains(ApplyFlags::BATCH) || ctx.parent_batch_id.is_some() {
+        return TER::TemInvalidInnerBatch;
+    }
+
     // preflight1
     if !pseudo {
         match ctx.tx.get_account(&sf::ACCOUNT) {
             Some(a) if !a.is_zero() => {}
             _ => return TER::TemBadSrcAccount,
         }
+        if ctx.tx.contains(&sf::DELEGATE) {
+            if !ctx.rules.enabled(&feature_ids::PERMISSION_DELEGATION_V1_1) {
+                return TER::TemDisabled;
+            }
+            if ctx.tx.get_account(&sf::DELEGATE) == ctx.tx.get_account(&sf::ACCOUNT) {
+                return TER::TemBadSigner;
+            }
+            let delegable_ok = ctx
+                .tx
+                .get_u16(&sf::TRANSACTION_TYPE)
+                .and_then(TransactionType::from_u16)
+                .is_some_and(|tt| {
+                    is_delegable_tx(permission_for_tx(tt), ctx.rules)
+                        || has_granular_permissions(tt)
+                });
+            if !delegable_ok {
+                return TER::TemInvalid;
+            }
+        }
         match ctx.tx.get_amount(&sf::FEE) {
+            Some(STAmount::Xrp {
+                drops: 0,
+                negative: false,
+            }) if ctx.flags.contains(ApplyFlags::BATCH) => {}
+            Some(STAmount::Xrp { .. }) if ctx.flags.contains(ApplyFlags::BATCH) => {
+                return TER::TemBadFee;
+            }
             Some(STAmount::Xrp { drops, negative }) if !negative && drops <= K_MAX_NATIVE_N => {}
             _ => return TER::TemBadFee,
         }
@@ -385,16 +672,6 @@ pub fn check_sign(
     tx: &STObject,
     flags: ApplyFlags,
 ) -> Result<TER, TxEngineError> {
-    let Some(acct) = tx.get_account(&sf::ACCOUNT) else {
-        return Ok(TER::TemBadSrcAccount);
-    };
-    let Some(sle) = view.read(&Keylet::account(&acct))? else {
-        return Ok(TER::TerNoAccount);
-    };
-    if is_pseudo_account(&sle) {
-        return Ok(TER::TefBadAuth);
-    }
-
     let spk = tx.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]);
     if flags.contains(ApplyFlags::BATCH)
         && (tx.flags() & TF_INNER_BATCH_TXN) != 0
@@ -404,6 +681,16 @@ pub fn check_sign(
             return Ok(TER::TemInvalidFlag);
         }
         return Ok(TER::TesSuccess);
+    }
+
+    let Some(acct) = get_initiator(tx) else {
+        return Ok(TER::TemBadSrcAccount);
+    };
+    let Some(sle) = view.read(&Keylet::account(&acct))? else {
+        return Ok(TER::TerNoAccount);
+    };
+    if is_pseudo_account(&sle) {
+        return Ok(TER::TefBadAuth);
     }
 
     if spk.is_empty() {
@@ -528,6 +815,14 @@ pub fn check_fee(
         _ => return Ok(TER::TemBadFee),
     };
 
+    if flags.contains(ApplyFlags::BATCH) {
+        return Ok(if fee_paid == 0 {
+            TER::TesSuccess
+        } else {
+            TER::TemBadFee
+        });
+    }
+
     if view.is_open() {
         let target_fee = if let Some(track) = load_fee_track {
             track.scale_fee_load(base_fee, flags.contains(ApplyFlags::UNLIMITED))
@@ -543,10 +838,10 @@ pub fn check_fee(
         return Ok(TER::TesSuccess);
     }
 
-    let Some(acct) = tx.get_account(&sf::ACCOUNT) else {
+    let Some(payer) = get_initiator(tx) else {
         return Ok(TER::TemBadSrcAccount);
     };
-    let Some(sle) = view.read(&Keylet::account(&acct))? else {
+    let Some(sle) = view.read(&Keylet::account(&payer))? else {
         return Ok(TER::TerNoAccount);
     };
     let spendable = match sle.get_amount(&sf::BALANCE) {
@@ -596,15 +891,34 @@ fn consume_seq_proxy_and_pay_fee(
         _ => 0,
     };
 
-    let fee_paid = requested_fee.min(pre_fee_balance);
-    let post_balance = pre_fee_balance.saturating_sub(fee_paid);
-    sle.set_amount(sf::BALANCE, STAmount::xrp(post_balance)?)?;
-
     if sle.contains(&sf::ACCOUNT_TXN_ID) {
         sle.set_h256(sf::ACCOUNT_TXN_ID, tx_id)?;
     }
 
-    view.update(acct_keylet.key, sle)?;
+    let payer = get_initiator(tx).unwrap_or(*acct);
+    let fee_paid = if payer == *acct {
+        let paid = requested_fee.min(pre_fee_balance);
+        let post_balance = pre_fee_balance.saturating_sub(paid);
+        sle.set_amount(sf::BALANCE, STAmount::xrp(post_balance)?)?;
+        view.update(acct_keylet.key, sle)?;
+        paid
+    } else {
+        view.update(acct_keylet.key, sle)?;
+        let payer_keylet = Keylet::account(&payer);
+        let mut payer_sle = view
+            .peek(&payer_keylet)?
+            .ok_or(TxEngineError::MissingField("AccountRoot"))?;
+        let payer_bal = match payer_sle.get_amount(&sf::BALANCE) {
+            Some(STAmount::Xrp { drops, negative }) if !negative => drops,
+            _ => 0,
+        };
+        let paid = requested_fee.min(payer_bal);
+        let post_balance = payer_bal.saturating_sub(paid);
+        payer_sle.set_amount(sf::BALANCE, STAmount::xrp(post_balance)?)?;
+        view.update(payer_keylet.key, payer_sle)?;
+        paid
+    };
+
     Ok((pre_fee_balance, fee_paid))
 }
 
@@ -668,6 +982,68 @@ fn remove_expired_credentials(
     Ok(())
 }
 
+fn collect_deleted_nftoken_offers(sandbox: &Sandbox<'_>) -> Vec<Hash256> {
+    let mut offers = Vec::new();
+    sandbox.visit_changes(|key, is_delete, before, _after| {
+        if !is_delete || offers.len() >= K_EXPIRED_OFFER_REMOVE_LIMIT {
+            return;
+        }
+        if let Some(b) = before {
+            if b.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::NFTokenOffer.as_u16()) {
+                offers.push(*key);
+            }
+        }
+    });
+    offers
+}
+
+fn remove_expired_nftoken_offers(
+    view: &mut dyn ApplyView,
+    offer_keys: &[Hash256],
+) -> Result<(), TxEngineError> {
+    let mut removed = 0usize;
+    for &key in offer_keys {
+        if let Some(sle) = view.peek(&Keylet::new(key, LedgerEntryType::NFTokenOffer))? {
+            let _ = nftoken_offer_delete(view, key, sle)?;
+            removed += 1;
+            if removed >= K_EXPIRED_OFFER_REMOVE_LIMIT {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_deleted_amm_trustlines(sandbox: &Sandbox<'_>) -> Vec<Hash256> {
+    let mut lines = Vec::new();
+    sandbox.visit_changes(|key, is_delete, before, _after| {
+        if !is_delete {
+            return;
+        }
+        if let Some(b) = before {
+            if b.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState.as_u16()) {
+                lines.push(*key);
+            }
+        }
+    });
+    lines
+}
+
+fn remove_deleted_amm_trustlines(
+    view: &mut dyn ApplyView,
+    line_keys: &[Hash256],
+) -> Result<(), TxEngineError> {
+    for &key in line_keys
+        .iter()
+        .take(crate::tx::amm_math::MAX_DELETABLE_AMM_TRUSTLINES)
+    {
+        if let Some(sle) = view.peek(&Keylet::new(key, LedgerEntryType::RippleState))? {
+            let _ = delete_amm_trust_line(view, sle, None)?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs the complete 4-stage `Transactor` pipeline against `open_view`.
 pub fn apply_with_transactor<T: Transactor + ?Sized>(
     transactor: &T,
@@ -676,6 +1052,28 @@ pub fn apply_with_transactor<T: Transactor + ?Sized>(
     flags: ApplyFlags,
     load_fee_track: Option<&LoadFeeTrack>,
     network_id: Option<u32>,
+) -> Result<ApplyResult, TxEngineError> {
+    apply_with_transactor_with_batch(
+        transactor,
+        open_view,
+        tx,
+        flags,
+        load_fee_track,
+        network_id,
+        None,
+    )
+}
+
+/// Runs the complete 4-stage `Transactor` pipeline against `open_view` with an optional
+/// `parent_batch_id` (set when executing an inner `Batch` transaction).
+pub fn apply_with_transactor_with_batch<T: Transactor + ?Sized>(
+    transactor: &T,
+    open_view: &mut OpenView,
+    tx: &STObject,
+    flags: ApplyFlags,
+    load_fee_track: Option<&LoadFeeTrack>,
+    network_id: Option<u32>,
+    parent_batch_id: Option<Hash256>,
 ) -> Result<ApplyResult, TxEngineError> {
     let tx_id = transaction_id(tx)?;
     match apply_with_transactor_inner(
@@ -686,6 +1084,7 @@ pub fn apply_with_transactor<T: Transactor + ?Sized>(
         flags,
         load_fee_track,
         network_id,
+        parent_batch_id,
     ) {
         Ok(res) => Ok(res),
         Err(TxEngineError::Codec(CodecError::AmountOverflow | CodecError::DivisionByZero)) => {
@@ -700,6 +1099,7 @@ pub fn apply_with_transactor<T: Transactor + ?Sized>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     transactor: &T,
     open_view: &mut OpenView,
@@ -708,6 +1108,7 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     flags: ApplyFlags,
     load_fee_track: Option<&LoadFeeTrack>,
     network_id: Option<u32>,
+    parent_batch_id: Option<Hash256>,
 ) -> Result<ApplyResult, TxEngineError> {
     let pseudo = is_pseudo_tx(tx);
 
@@ -718,6 +1119,7 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         rules: open_view.rules(),
         flags,
         network_id,
+        parent_batch_id,
     };
     let pf_ter = run_preflight(transactor, &pf_ctx);
     if !pf_ter.is_tes_success() {
@@ -735,6 +1137,7 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         tx,
         tx_id,
         flags,
+        parent_batch_id,
     };
 
     let mut preclaim_ter = if pseudo {
@@ -750,6 +1153,9 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         }
         if ter.is_tes_success() {
             ter = check_sign(open_view, tx, flags)?;
+        }
+        if ter.is_tes_success() {
+            ter = check_permission(open_view, tx)?;
         }
         ter
     };
@@ -833,8 +1239,8 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
             });
         }
 
-        // `tec*` rollback: preserve eligible deletions (e.g. unfunded offers, expired credentials)
-        // and re-claim fee/seq.
+        // `tec*` rollback: preserve eligible deletions (e.g. unfunded offers, expired credentials,
+        // expired NFTokenOffers, deleted AMM trustlines) and re-claim fee/seq.
         let persistent_offers = if result == TER::TecOversize || result == TER::TecKilled {
             collect_unfunded_offers(&sandbox)
         } else {
@@ -845,17 +1251,35 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         } else {
             Vec::new()
         };
+        let persistent_nft_offers = if result == TER::TecExpired {
+            collect_deleted_nftoken_offers(&sandbox)
+        } else {
+            Vec::new()
+        };
+        let persistent_amm_lines = if result == TER::TecIncomplete {
+            collect_deleted_amm_trustlines(&sandbox)
+        } else {
+            Vec::new()
+        };
 
         sandbox.discard();
-        let (_, reset_fee) =
-            consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?;
-        fee_charged = reset_fee;
+        if !pseudo {
+            let (_, reset_fee) =
+                consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?;
+            fee_charged = reset_fee;
+        }
 
         for (offer_key, offer_sle) in persistent_offers {
             delete_persistent_offer(&mut sandbox, offer_key, offer_sle)?;
         }
         if !persistent_credentials.is_empty() {
             remove_expired_credentials(&mut sandbox, &persistent_credentials)?;
+        }
+        if !persistent_nft_offers.is_empty() {
+            remove_expired_nftoken_offers(&mut sandbox, &persistent_nft_offers)?;
+        }
+        if !persistent_amm_lines.is_empty() {
+            remove_deleted_amm_trustlines(&mut sandbox, &persistent_amm_lines)?;
         }
     }
 
@@ -881,9 +1305,11 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
             });
         }
         sandbox.discard();
-        let (_, reset_fee) =
-            consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?;
-        fee_charged = reset_fee;
+        if !pseudo {
+            let (_, reset_fee) =
+                consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?;
+            fee_charged = reset_fee;
+        }
         result = enforce_invariants(
             &sandbox,
             tx,
@@ -909,7 +1335,7 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     }
 
     let commit = sandbox.into_commit();
-    commit.apply_to_open_view(open_view, tx, tx_id, result, None)
+    commit.apply_to_open_view(open_view, tx, tx_id, result, parent_batch_id)
 }
 
 #[cfg(test)]
@@ -1008,6 +1434,320 @@ mod tests {
         assert_eq!(
             sle_soft.get_amount(&sf::BALANCE),
             Some(STAmount::xrp(100_000_000 - 10).unwrap())
+        );
+    }
+
+    struct NoopTx;
+    impl Transactor for NoopTx {
+        fn do_apply(&self, _ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+            Ok(TER::TesSuccess)
+        }
+    }
+
+    struct ExpireOfferTx(Hash256);
+    impl Transactor for ExpireOfferTx {
+        fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+            if let Some(sle) = ctx
+                .view
+                .peek(&Keylet::new(self.0, LedgerEntryType::NFTokenOffer))?
+            {
+                let _ = nftoken_offer_delete(ctx.view, self.0, sle)?;
+            }
+            Ok(TER::TecExpired)
+        }
+    }
+
+    #[test]
+    fn batch_inner_rules_and_signature_skip() {
+        let seed = Seed::from_bytes([11u8; 16]);
+        let (apk, _ask) = seed.derive_account_keypair(KeyType::Secp256k1).unwrap();
+        let acct = apk.account_id();
+
+        let mut rules = Rules::empty();
+        rules.enable(feature_ids::BATCH_V1_1);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), true);
+        view.raw_insert(
+            Keylet::account(&acct).key,
+            &create_account_root(acct, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.header_mut().drops = 100_000_000;
+        view.header_mut().ledger_seq = 2;
+
+        // 1. Standalone tx with TF_INNER_BATCH_TXN -> TemInvalidInnerBatch.
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        tx.set_u32(
+            sf::FLAGS,
+            crate::flags::TF_FULLY_CANONICAL_SIG | TF_INNER_BATCH_TXN,
+        )
+        .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(0).unwrap()).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+
+        let res = apply_with_transactor_with_batch(
+            &NoopTx,
+            &mut view,
+            &tx,
+            ApplyFlags::NONE,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.ter, TER::TemInvalidInnerBatch);
+
+        // 2. Inner batch without TF_INNER_BATCH_TXN -> TemInvalidInnerBatch.
+        let batch_id = Hash256([0xAA; 32]);
+        let mut tx_no_flag = tx.clone();
+        tx_no_flag
+            .set_u32(sf::FLAGS, crate::flags::TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        let res = apply_with_transactor_with_batch(
+            &NoopTx,
+            &mut view,
+            &tx_no_flag,
+            ApplyFlags::BATCH,
+            None,
+            None,
+            Some(batch_id),
+        )
+        .unwrap();
+        assert_eq!(res.ter, TER::TemInvalidInnerBatch);
+
+        // 3. Inner batch with non-zero fee -> TemBadFee.
+        let mut tx_bad_fee = tx.clone();
+        tx_bad_fee
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        let res = apply_with_transactor_with_batch(
+            &NoopTx,
+            &mut view,
+            &tx_bad_fee,
+            ApplyFlags::BATCH,
+            None,
+            None,
+            Some(batch_id),
+        )
+        .unwrap();
+        assert_eq!(res.ter, TER::TemBadFee);
+
+        // 4. Valid inner batch tx (fee == 0, TF_INNER_BATCH_TXN, ApplyFlags::BATCH, empty sig) -> TesSuccess.
+        let res = apply_with_transactor_with_batch(
+            &NoopTx,
+            &mut view,
+            &tx,
+            ApplyFlags::BATCH,
+            None,
+            None,
+            Some(batch_id),
+        )
+        .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+        assert!(res.applied);
+        assert_eq!(
+            read_account(&view, &acct)
+                .unwrap()
+                .unwrap()
+                .get_u32(&sf::SEQUENCE),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn delegate_permission_fee_seq_and_granular_sandbox() {
+        let acct_seed = Seed::from_bytes([12u8; 16]);
+        let (acct_pk, _) = acct_seed
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let acct = acct_pk.account_id();
+
+        let del_seed = Seed::from_bytes([13u8; 16]);
+        let (del_pk, del_sk) = del_seed.derive_account_keypair(KeyType::Secp256k1).unwrap();
+        let delegate = del_pk.account_id();
+
+        let mut rules = Rules::empty();
+        rules.enable(feature_ids::PERMISSION_DELEGATION_V1_1);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), true);
+        view.raw_insert(
+            Keylet::account(&acct).key,
+            &create_account_root(acct, 50_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.raw_insert(
+            Keylet::account(&delegate).key,
+            &create_account_root(delegate, 20_000_000, 10).unwrap(),
+        )
+        .unwrap();
+        view.header_mut().drops = 70_000_000;
+        view.header_mut().ledger_seq = 2;
+
+        // Build AccountSet tx with Delegate == acct -> TemBadSigner.
+        let mut bad_self = STObject::new();
+        bad_self
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        bad_self
+            .set_u32(sf::FLAGS, crate::flags::TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        bad_self.set_account(sf::ACCOUNT, acct).unwrap();
+        bad_self.set_account(sf::DELEGATE, acct).unwrap();
+        bad_self.set_u32(sf::SEQUENCE, 1).unwrap();
+        bad_self
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        sign_transaction(&mut bad_self, &del_pk.0, del_sk.as_secret_key()).unwrap();
+        let r = apply_with_transactor(&NoopTx, &mut view, &bad_self, ApplyFlags::NONE, None, None)
+            .unwrap();
+        assert_eq!(r.ter, TER::TemBadSigner);
+
+        // Missing Delegate SLE -> TerNoDelegatePermission.
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        tx.set_u32(sf::FLAGS, crate::flags::TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_account(sf::DELEGATE, delegate).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        tx.set_vl(sf::DOMAIN, b"example.com".to_vec()).unwrap();
+        sign_transaction(&mut tx, &del_pk.0, del_sk.as_secret_key()).unwrap();
+        let r =
+            apply_with_transactor(&NoopTx, &mut view, &tx, ApplyFlags::NONE, None, None).unwrap();
+        assert_eq!(r.ter, TER::TerNoDelegatePermission);
+
+        // Insert Delegate SLE granting only granular AccountDomainSet (65540).
+        let mut perm_entry = STObject::new();
+        perm_entry.set_u32(sf::PERMISSION_VALUE, 65540).unwrap();
+        let mut perms = xrpl_codec::STArray::new();
+        perms.push(sf::PERMISSION, perm_entry).unwrap();
+        let mut del_sle = STObject::new();
+        del_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Delegate.as_u16())
+            .unwrap();
+        del_sle.set_account(sf::ACCOUNT, acct).unwrap();
+        del_sle.set_account(sf::AUTHORIZE, delegate).unwrap();
+        del_sle.set_array(sf::PERMISSIONS, perms).unwrap();
+        view.raw_insert(Keylet::delegate(&acct, &delegate).key, &del_sle)
+            .unwrap();
+
+        // Now AccountSet with only Domain succeeds: Delegate pays 10 drops, Account sequence advances to 2!
+        let r =
+            apply_with_transactor(&NoopTx, &mut view, &tx, ApplyFlags::NONE, None, None).unwrap();
+        assert_eq!(r.ter, TER::TesSuccess);
+        assert!(r.applied);
+        let acct_after = read_account(&view, &acct).unwrap().unwrap();
+        let del_after = read_account(&view, &delegate).unwrap().unwrap();
+        assert_eq!(acct_after.get_u32(&sf::SEQUENCE), Some(2));
+        assert_eq!(
+            acct_after.get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(50_000_000).unwrap())
+        );
+        assert_eq!(del_after.get_u32(&sf::SEQUENCE), Some(10));
+        assert_eq!(
+            del_after.get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(20_000_000 - 10).unwrap())
+        );
+
+        // Adding EmailHash violates granular sandbox (65540 allows only Domain) -> TerNoDelegatePermission.
+        let mut tx2 = tx.clone();
+        tx2.set_u32(sf::SEQUENCE, 2).unwrap();
+        tx2.set_h128(sf::EMAIL_HASH, xrpl_codec::Hash128([1u8; 16]))
+            .unwrap();
+        sign_transaction(&mut tx2, &del_pk.0, del_sk.as_secret_key()).unwrap();
+        let r2 =
+            apply_with_transactor(&NoopTx, &mut view, &tx2, ApplyFlags::NONE, None, None).unwrap();
+        assert_eq!(r2.ter, TER::TerNoDelegatePermission);
+    }
+
+    #[test]
+    fn tec_expired_persists_deleted_nftoken_offer() {
+        let seed = Seed::from_bytes([14u8; 16]);
+        let (apk, ask) = seed.derive_account_keypair(KeyType::Secp256k1).unwrap();
+        let acct = apk.account_id();
+
+        let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), true);
+        let mut root = create_account_root(acct, 100_000_000, 1).unwrap();
+        root.set_u32(sf::OWNER_COUNT, 1).unwrap();
+        view.raw_insert(Keylet::account(&acct).key, &root).unwrap();
+        view.header_mut().drops = 100_000_000;
+        view.header_mut().ledger_seq = 2;
+
+        let offer_k = Keylet::nftoken_offer(&acct, 1);
+        let nft_id = Hash256([0x55; 32]);
+        let mut offer_sle = STObject::new();
+        offer_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::NFTokenOffer.as_u16(),
+            )
+            .unwrap();
+        offer_sle.set_account(sf::OWNER, acct).unwrap();
+        offer_sle.set_h256(sf::NFTOKEN_ID, nft_id).unwrap();
+        offer_sle
+            .set_amount(sf::AMOUNT, STAmount::xrp(1000).unwrap())
+            .unwrap();
+        offer_sle.set_u64(sf::OWNER_NODE, 0).unwrap();
+        offer_sle.set_u64(sf::NFTOKEN_OFFER_NODE, 0).unwrap();
+        // Insert into owner_dir and nft_buys dir and raw state.
+        let mut owner_dir = STObject::new();
+        owner_dir
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        owner_dir
+            .set_vector256(sf::INDEXES, vec![offer_k.key])
+            .unwrap();
+        view.raw_insert(Keylet::owner_dir(&acct).key, &owner_dir)
+            .unwrap();
+        let mut nft_dir = STObject::new();
+        nft_dir
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        nft_dir
+            .set_vector256(sf::INDEXES, vec![offer_k.key])
+            .unwrap();
+        view.raw_insert(Keylet::nft_buys(&nft_id).key, &nft_dir)
+            .unwrap();
+        view.raw_insert(offer_k.key, &offer_sle).unwrap();
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        tx.set_u32(sf::FLAGS, crate::flags::TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        sign_transaction(&mut tx, &apk.0, ask.as_secret_key()).unwrap();
+
+        let res = apply_with_transactor(
+            &ExpireOfferTx(offer_k.key),
+            &mut view,
+            &tx,
+            ApplyFlags::NONE,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.ter, TER::TecExpired);
+        assert!(res.applied);
+        assert!(!view.exists(&offer_k).unwrap());
+        assert_eq!(
+            read_account(&view, &acct)
+                .unwrap()
+                .unwrap()
+                .get_u32(&sf::OWNER_COUNT),
+            Some(0)
         );
     }
 }

@@ -2,6 +2,11 @@
 name = "xrpl-crypto"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "XRP Ledger cryptography: SHA-512Half, hash prefixes, Base58Check, secp256k1 and Ed25519 keys and signatures."
 
 [dependencies]
 sha2.workspace = true

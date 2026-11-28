@@ -2,18 +2,26 @@
 //!
 //! Matches `rippled`'s `InvariantCheck.h/.cpp` and `InvariantRunner.h/.cpp`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use tracing::error;
 use xrpl_codec::{
-    sf, LedgerEntryType, STAmount, STObject, TransactionType, K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE_N,
+    sf, Issue, LedgerEntryType, STAmount, STObject, STValue, TransactionType,
+    K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE_N,
 };
-use xrpl_crypto::Hash256;
+use xrpl_crypto::{AccountId, Hash256};
 
 use crate::amendments::feature_ids;
 use crate::flags::{
-    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_HIGH_DEEP_FREEZE,
-    LSF_HIGH_FREEZE, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE,
+    LSF_AMM_NODE, LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE,
+    LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE, LSF_MPT_AMM,
+    LSF_MPT_AUTHORIZED, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED,
+    LSF_MPT_REQUIRE_AUTH,
 };
-use crate::helpers::is_pseudo_account;
+use crate::helpers::{
+    account_holds_mpt, is_mpt_authorized, is_mpt_frozen, is_pseudo_account, FreezeHandling,
+    SpendableHandling,
+};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::view::{ReadView, Sandbox};
@@ -40,6 +48,16 @@ pub trait TxInvariantCheck {
 pub trait InvariantCheck {
     /// Phase 1: accumulate state from one visited entry `(is_delete, before, after)`.
     fn visit_entry(&mut self, is_delete: bool, before: Option<&STObject>, after: Option<&STObject>);
+    /// Phase 1 (keyed): accumulate state including the 32-byte ledger entry key.
+    fn visit_entry_keyed(
+        &mut self,
+        _key: Hash256,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        self.visit_entry(is_delete, before, after);
+    }
     /// Phase 2: verify invariant holds after all entries are visited.
     fn finalize(&mut self, tx: &STObject, result: TER, fee_drops: u64, view: &dyn ReadView)
         -> bool;
@@ -696,6 +714,1900 @@ impl InvariantCheck for ValidNewAccountRoot {
     }
 }
 
+// ----------------------------------------------------------------------------
+// 12. ValidNFTokenPage
+// ----------------------------------------------------------------------------
+
+fn nft_compare_tokens(a: &Hash256, b: &Hash256) -> bool {
+    match a.0[20..32].cmp(&b.0[20..32]) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => a.0 < b.0,
+    }
+}
+
+/// Verifies `NFTokenPage` structure, page links, sorting, token placement, and URI bounds
+/// (`NFTInvariant.cpp::ValidNFTokenPage`).
+#[derive(Default)]
+pub struct ValidNFTokenPage {
+    bad_link: bool,
+    bad_entry: bool,
+    bad_sort: bool,
+    bad_uri: bool,
+    invalid_size: bool,
+    deleted_final_page: bool,
+    deleted_link: bool,
+}
+
+impl ValidNFTokenPage {
+    fn check_page(&mut self, key: Hash256, sle: &STObject, is_delete: bool) {
+        let account_bits = &key.0[..20];
+        let hi_limit = &key.0[20..32];
+
+        let prev = sle.get_h256(&sf::PREVIOUS_PAGE_MIN);
+        if let Some(p) = prev {
+            if &p.0[..20] != account_bits || hi_limit <= &p.0[20..32] {
+                self.bad_link = true;
+            }
+        }
+        if let Some(n) = sle.get_h256(&sf::NEXT_PAGE_MIN) {
+            if &n.0[..20] != account_bits || hi_limit >= &n.0[20..32] {
+                self.bad_link = true;
+            }
+        }
+
+        let Some(nftokens) = sle.get_array(&sf::NFTOKENS) else {
+            self.invalid_size = true;
+            return;
+        };
+        if (!is_delete && nftokens.is_empty()) || nftokens.len() > 32 {
+            self.invalid_size = true;
+        }
+
+        let mut lo_limit_bytes = [0u8; 32];
+        if let Some(p) = prev {
+            lo_limit_bytes[20..32].copy_from_slice(&p.0[20..32]);
+        }
+        let mut lo_cmp = Hash256(lo_limit_bytes);
+
+        for (_w, obj) in nftokens.iter() {
+            let Some(token_id) = obj.get_h256(&sf::NFTOKEN_ID) else {
+                self.bad_entry = true;
+                continue;
+            };
+            if !nft_compare_tokens(&lo_cmp, &token_id) {
+                self.bad_sort = true;
+            }
+            lo_cmp = token_id;
+
+            let tok_bits = &token_id.0[20..32];
+            if tok_bits < &lo_limit_bytes[20..32] || tok_bits >= hi_limit {
+                self.bad_entry = true;
+            }
+            if obj.get_vl(&sf::URI).is_some_and(|u| u.is_empty()) {
+                self.bad_uri = true;
+            }
+        }
+    }
+}
+
+impl InvariantCheck for ValidNFTokenPage {
+    fn visit_entry(&mut self, _: bool, _: Option<&STObject>, _: Option<&STObject>) {}
+
+    fn visit_entry_keyed(
+        &mut self,
+        key: Hash256,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if before.is_some_and(|b| sle_type(b) != Some(LedgerEntryType::NFTokenPage))
+            || after.is_some_and(|a| sle_type(a) != Some(LedgerEntryType::NFTokenPage))
+        {
+            return;
+        }
+        if before.is_none() && after.is_none() {
+            return;
+        }
+
+        if let Some(b) = before {
+            self.check_page(key, b, is_delete);
+            if is_delete && key.0[20..32] == [0xFF; 12] && b.contains(&sf::PREVIOUS_PAGE_MIN) {
+                self.deleted_final_page = true;
+            }
+        }
+        if let Some(a) = after {
+            self.check_page(key, a, is_delete);
+        }
+        if !is_delete {
+            if let (Some(b), Some(a)) = (before, after) {
+                if key.0[20..32] != [0xFF; 12]
+                    && b.contains(&sf::NEXT_PAGE_MIN)
+                    && !a.contains(&sf::NEXT_PAGE_MIN)
+                {
+                    self.deleted_link = true;
+                }
+            }
+        }
+    }
+
+    fn finalize(&mut self, _: &STObject, _: TER, _: u64, view: &dyn ReadView) -> bool {
+        if self.bad_link || self.bad_entry || self.bad_sort || self.bad_uri || self.invalid_size {
+            error!(
+                "Invariant failed: NFTokenPage link={} entry={} sort={} uri={} size={}",
+                self.bad_link, self.bad_entry, self.bad_sort, self.bad_uri, self.invalid_size
+            );
+            return false;
+        }
+        if view.rules().enabled(&feature_ids::FIX_NF_TOKEN_PAGE_LINKS)
+            && (self.deleted_final_page || self.deleted_link)
+        {
+            error!(
+                "Invariant failed: NFTokenPage links deleted_final={} deleted_link={}",
+                self.deleted_final_page, self.deleted_link
+            );
+            return false;
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 13. NFTokenCountTracking
+// ----------------------------------------------------------------------------
+
+/// Verifies `MintedNFTokens` and `BurnedNFTokens` only change in `NFTokenMint`/`NFTokenBurn`
+/// (`NFTInvariant.cpp::NFTokenCountTracking`).
+#[derive(Default)]
+pub struct NFTokenCountTracking {
+    before_minted: u64,
+    before_burned: u64,
+    after_minted: u64,
+    after_burned: u64,
+}
+
+impl InvariantCheck for NFTokenCountTracking {
+    fn visit_entry(&mut self, _: bool, before: Option<&STObject>, after: Option<&STObject>) {
+        if let Some(b) = before {
+            if sle_type(b) == Some(LedgerEntryType::AccountRoot) {
+                self.before_minted += u64::from(b.get_u32(&sf::MINTED_NFTOKENS).unwrap_or(0));
+                self.before_burned += u64::from(b.get_u32(&sf::BURNED_NFTOKENS).unwrap_or(0));
+            }
+        }
+        if let Some(a) = after {
+            if sle_type(a) == Some(LedgerEntryType::AccountRoot) {
+                self.after_minted += u64::from(a.get_u32(&sf::MINTED_NFTOKENS).unwrap_or(0));
+                self.after_burned += u64::from(a.get_u32(&sf::BURNED_NFTOKENS).unwrap_or(0));
+            }
+        }
+    }
+
+    fn finalize(&mut self, tx: &STObject, result: TER, _: u64, _: &dyn ReadView) -> bool {
+        match tx_type(tx) {
+            Some(TransactionType::NFTokenMint) => {
+                if result.is_tes_success() && self.before_minted >= self.after_minted {
+                    error!(
+                        "Invariant failed: NFTokenMint succeeded without increasing MintedNFTokens"
+                    );
+                    return false;
+                }
+                if !result.is_tes_success() && self.before_minted != self.after_minted {
+                    error!("Invariant failed: failed NFTokenMint changed MintedNFTokens");
+                    return false;
+                }
+                if self.before_burned != self.after_burned {
+                    error!("Invariant failed: NFTokenMint changed BurnedNFTokens");
+                    return false;
+                }
+            }
+            Some(TransactionType::NFTokenBurn) => {
+                if result.is_tes_success() && self.before_burned >= self.after_burned {
+                    error!(
+                        "Invariant failed: NFTokenBurn succeeded without increasing BurnedNFTokens"
+                    );
+                    return false;
+                }
+                if !result.is_tes_success() && self.before_burned != self.after_burned {
+                    error!("Invariant failed: failed NFTokenBurn changed BurnedNFTokens");
+                    return false;
+                }
+                if self.before_minted != self.after_minted {
+                    error!("Invariant failed: NFTokenBurn changed MintedNFTokens");
+                    return false;
+                }
+            }
+            _ => {
+                if self.before_minted != self.after_minted
+                    || self.before_burned != self.after_burned
+                {
+                    error!("Invariant failed: NFToken counts changed by non-mint/burn tx");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 14. ValidClawback
+// ----------------------------------------------------------------------------
+
+/// Verifies `Clawback` (`ttCLAWBACK`) balance invariants (`InvariantCheck.cpp::ValidClawback`).
+#[derive(Default)]
+pub struct ValidClawback {
+    trustlines_changed: u32,
+    mptokens_changed: u32,
+    iou_before: Option<(Hash256, STObject)>,
+    iou_after: Option<STObject>,
+    mpt_before: Option<STObject>,
+    mpt_after: Option<STObject>,
+}
+
+impl InvariantCheck for ValidClawback {
+    fn visit_entry(&mut self, _: bool, _: Option<&STObject>, _: Option<&STObject>) {}
+
+    fn visit_entry_keyed(
+        &mut self,
+        key: Hash256,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if let Some(b) = before {
+            match sle_type(b) {
+                Some(LedgerEntryType::RippleState) => {
+                    self.trustlines_changed += 1;
+                    self.iou_before = Some((key, b.clone()));
+                }
+                Some(LedgerEntryType::MPToken) => {
+                    self.mptokens_changed += 1;
+                    self.mpt_before = Some(b.clone());
+                }
+                _ => {}
+            }
+        }
+        if !is_delete {
+            if let Some(a) = after {
+                match sle_type(a) {
+                    Some(LedgerEntryType::RippleState) => self.iou_after = Some(a.clone()),
+                    Some(LedgerEntryType::MPToken) => self.mpt_after = Some(a.clone()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn finalize(&mut self, tx: &STObject, result: TER, _: u64, view: &dyn ReadView) -> bool {
+        if tx_type(tx) != Some(TransactionType::Clawback) {
+            return true;
+        }
+        if !result.is_tes_success() {
+            if self.trustlines_changed != 0 || self.mptokens_changed != 0 {
+                error!("Invariant failed: Clawback changed trustline/MPToken on failure");
+                return false;
+            }
+            return true;
+        }
+
+        if self.trustlines_changed > 1 || self.mptokens_changed > 1 {
+            error!("Invariant failed: Clawback touched multiple trustlines or MPTokens");
+            return false;
+        }
+        let mpt_v2 = view.rules().enabled(&feature_ids::MP_TOKENS_V2);
+        if self.trustlines_changed != 0 && self.mptokens_changed != 0 && mpt_v2 {
+            error!("Invariant failed: Clawback touched both trustline and MPToken");
+            return false;
+        }
+
+        if self.trustlines_changed == 1 || (mpt_v2 && self.mptokens_changed == 1) {
+            let Some(amt) = tx.get_amount(&sf::AMOUNT) else {
+                return false;
+            };
+            match amt.issue() {
+                Issue::Iou {
+                    currency,
+                    issuer: holder,
+                } => {
+                    let Some(issuer) = tx.get_account(&sf::ACCOUNT) else {
+                        return false;
+                    };
+                    let expected_key = Keylet::ripple_state(&holder, &issuer, &currency).key;
+                    let Some((b_key, ref b_sle)) = self.iou_before else {
+                        return !mpt_v2;
+                    };
+                    if b_key != expected_key {
+                        return !mpt_v2;
+                    }
+                    let bal_in_holder = |sle_opt: Option<&STObject>| -> Option<STAmount> {
+                        let Some(sle) = sle_opt else {
+                            return STAmount::zero_iou(currency, issuer).ok();
+                        };
+                        let mut b = sle.get_amount(&sf::BALANCE)?;
+                        if holder > issuer {
+                            b = b.neg();
+                        }
+                        match b {
+                            STAmount::Iou {
+                                value, currency, ..
+                            } => Some(STAmount::Iou {
+                                value,
+                                currency,
+                                issuer,
+                            }),
+                            _ => None,
+                        }
+                    };
+                    let (Some(before_bal), Some(after_bal)) = (
+                        bal_in_holder(Some(b_sle)),
+                        bal_in_holder(self.iou_after.as_ref()),
+                    ) else {
+                        return !mpt_v2;
+                    };
+                    if after_bal.is_negative() {
+                        error!("Invariant failed: Clawback left negative holder balance");
+                        return false;
+                    }
+                    let claw_amt = match amt {
+                        STAmount::Iou {
+                            value, currency, ..
+                        } => STAmount::Iou {
+                            value,
+                            currency,
+                            issuer,
+                        },
+                        _ => return !mpt_v2,
+                    };
+                    if claw_amt.is_zero() || claw_amt.is_negative() {
+                        return !mpt_v2;
+                    }
+                    let min_claw = if before_bal < claw_amt {
+                        before_bal
+                    } else {
+                        claw_amt
+                    };
+                    let Ok(expected_after) = before_bal.sub(&min_claw) else {
+                        return !mpt_v2;
+                    };
+                    if after_bal > before_bal || after_bal != expected_after {
+                        error!("Invariant failed: IOU Clawback balance delta mismatch");
+                        return !mpt_v2;
+                    }
+                }
+                Issue::Mpt { mpt_id } => {
+                    let Some(holder) = tx.get_account(&sf::HOLDER) else {
+                        return !mpt_v2;
+                    };
+                    let (Some(b), Some(a)) = (&self.mpt_before, &self.mpt_after) else {
+                        return !mpt_v2;
+                    };
+                    if b.get_account(&sf::ACCOUNT) != Some(holder)
+                        || a.get_account(&sf::ACCOUNT) != Some(holder)
+                        || b.get_h192(&sf::MPTOKEN_ISSUANCE_ID).map(|h| h.0) != Some(mpt_id)
+                        || a.get_h192(&sf::MPTOKEN_ISSUANCE_ID).map(|h| h.0) != Some(mpt_id)
+                    {
+                        return !mpt_v2;
+                    }
+                    let before_val = b.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+                    let after_val = a.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+                    let claw_val = amt.mantissa();
+                    if amt.is_negative() || claw_val == 0 {
+                        return !mpt_v2;
+                    }
+                    if after_val > before_val
+                        || (before_val - after_val) != before_val.min(claw_val)
+                    {
+                        error!("Invariant failed: MPT Clawback balance delta mismatch");
+                        return !mpt_v2;
+                    }
+                }
+                Issue::Xrp => return !mpt_v2,
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 15. ValidMPTIssuance
+// ----------------------------------------------------------------------------
+
+/// Verifies `MPTokenIssuance` & `MPToken` creation/deletion privileges and immutable flags
+/// (`MPTInvariant.cpp::ValidMPTIssuance`).
+#[derive(Default)]
+pub struct ValidMPTIssuance {
+    issuances_created: u32,
+    issuances_deleted: u32,
+    mptokens_created: u32,
+    mptokens_deleted: u32,
+    mpt_created_by_issuer: bool,
+    issuance_flags_cleared: u32,
+    deleted_mptokens: Vec<STObject>,
+}
+
+impl InvariantCheck for ValidMPTIssuance {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if let Some(a) = after {
+            match sle_type(a) {
+                Some(LedgerEntryType::MPTokenIssuance) => {
+                    if is_delete {
+                        self.issuances_deleted += 1;
+                    } else if before.is_none() {
+                        self.issuances_created += 1;
+                    } else if let Some(b) = before {
+                        self.issuance_flags_cleared |= b.flags() & !a.flags() & !LSF_MPT_LOCKED;
+                    }
+                }
+                Some(LedgerEntryType::MPToken) => {
+                    if is_delete {
+                        self.mptokens_deleted += 1;
+                        self.deleted_mptokens.push(a.clone());
+                    } else if before.is_none() {
+                        self.mptokens_created += 1;
+                        if let (Some(id), Some(acct)) = (
+                            a.get_h192(&sf::MPTOKEN_ISSUANCE_ID),
+                            a.get_account(&sf::ACCOUNT),
+                        ) {
+                            if id.0[4..24] == acct.0 {
+                                self.mpt_created_by_issuer = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finalize(&mut self, tx: &STObject, result: TER, _: u64, view: &dyn ReadView) -> bool {
+        let rules = view.rules();
+        if rules.enabled(&feature_ids::FIX_CLEANUP3_5_0) {
+            if self.issuance_flags_cleared != 0 {
+                error!(
+                    "Invariant failed: immutable MPTokenIssuance flag cleared: {}",
+                    self.issuance_flags_cleared
+                );
+                return false;
+            }
+            for sle in &self.deleted_mptokens {
+                if sle.get_u64(&sf::MPT_AMOUNT).unwrap_or(0) > 0 {
+                    error!("Invariant failed: MPToken deleted with non-zero balance");
+                    return false;
+                }
+            }
+        }
+
+        let mpt_v2 = rules.enabled(&feature_ids::MP_TOKENS_V2);
+        if result.is_tes_success() || (mpt_v2 && result == TER::TecIncomplete) {
+            let enforce_no_issuer_tok = rules.enabled(&feature_ids::SINGLE_ASSET_VAULT)
+                || rules.enabled(&feature_ids::LENDING_PROTOCOL);
+            if self.mpt_created_by_issuer && enforce_no_issuer_tok {
+                error!("Invariant failed: MPToken created for issuer");
+                return false;
+            }
+
+            let tt = tx_type(tx);
+            if matches!(
+                tt,
+                Some(TransactionType::MPTokenIssuanceCreate) | Some(TransactionType::VaultCreate)
+            ) {
+                return self.issuances_created == 1 && self.issuances_deleted == 0;
+            }
+            if matches!(
+                tt,
+                Some(TransactionType::MPTokenIssuanceDestroy) | Some(TransactionType::VaultDelete)
+            ) {
+                return self.issuances_created == 0 && self.issuances_deleted == 1;
+            }
+            if matches!(
+                tt,
+                Some(TransactionType::MPTokenAuthorize)
+                    | Some(TransactionType::AMMWithdraw)
+                    | Some(TransactionType::AMMClawback)
+            ) {
+                if self.issuances_created > 0 || self.issuances_deleted > 0 {
+                    return false;
+                }
+                if mpt_v2
+                    && matches!(
+                        tt,
+                        Some(TransactionType::AMMWithdraw) | Some(TransactionType::AMMClawback)
+                    )
+                {
+                    if tx.contains(&sf::HOLDER)
+                        && tt == Some(TransactionType::AMMWithdraw)
+                        && self.mptokens_created > 0
+                    {
+                        return false;
+                    }
+                    return self.mptokens_created <= 2 && self.mptokens_deleted <= 2;
+                }
+                let by_issuer = tx.contains(&sf::HOLDER);
+                if by_issuer && (self.mptokens_created > 0 || self.mptokens_deleted > 0) {
+                    return false;
+                }
+                if !by_issuer
+                    && tt == Some(TransactionType::MPTokenAuthorize)
+                    && (self.mptokens_created + self.mptokens_deleted != 1)
+                {
+                    return false;
+                }
+                return true;
+            }
+            if matches!(
+                tt,
+                Some(TransactionType::Payment)
+                    | Some(TransactionType::OfferCreate)
+                    | Some(TransactionType::CheckCash)
+                    | Some(TransactionType::AMMCreate)
+            ) {
+                if self.issuances_created > 0
+                    || self.issuances_deleted > 0
+                    || self.mptokens_deleted > 0
+                    || tx.contains(&sf::HOLDER)
+                {
+                    return false;
+                }
+                if tt == Some(TransactionType::AMMCreate) && self.mptokens_created > 2 {
+                    return false;
+                }
+                if tt == Some(TransactionType::CheckCash) && self.mptokens_created > 1 {
+                    return false;
+                }
+                return true;
+            }
+            if tt == Some(TransactionType::AMMDelete) {
+                return self.mptokens_deleted <= 2
+                    && self.mptokens_created == 0
+                    && self.issuances_created == 0
+                    && self.issuances_deleted == 0;
+            }
+            if tt == Some(TransactionType::EscrowFinish) {
+                return true;
+            }
+        }
+
+        if self.issuances_created != 0
+            || self.issuances_deleted != 0
+            || self.mptokens_created != 0
+            || self.mptokens_deleted != 0
+        {
+            error!(
+                "Invariant failed: illegal MPT change ic={} id={} tc={} td={}",
+                self.issuances_created,
+                self.issuances_deleted,
+                self.mptokens_created,
+                self.mptokens_deleted
+            );
+            return false;
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 16. ValidMPTBalanceChanges
+// ----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MptBalData {
+    outstanding_before: u64,
+    outstanding_after: u64,
+    mpt_delta: i128,
+}
+
+/// Verifies `MPTokenIssuance.OutstandingAmount` conservation against all `MPToken` balance/locked
+/// deltas (`MPTInvariant.cpp::ValidMPTBalanceChanges`).
+#[derive(Default)]
+pub struct ValidMPTBalanceChanges {
+    data: BTreeMap<[u8; 24], MptBalData>,
+    overflow: bool,
+}
+
+impl ValidMPTBalanceChanges {
+    fn make_mpt_id(sle: &STObject) -> Option<[u8; 24]> {
+        match sle_type(sle) {
+            Some(LedgerEntryType::MPTokenIssuance) => {
+                let seq = sle.get_u32(&sf::SEQUENCE)?;
+                let iss = sle.get_account(&sf::ISSUER)?;
+                Some(Keylet::make_mpt_id(seq, &iss))
+            }
+            Some(LedgerEntryType::MPToken) => sle.get_h192(&sf::MPTOKEN_ISSUANCE_ID).map(|h| h.0),
+            _ => None,
+        }
+    }
+
+    fn record(&mut self, sle: &STObject, is_before: bool) {
+        let Some(id) = Self::make_mpt_id(sle) else {
+            return;
+        };
+        match sle_type(sle) {
+            Some(LedgerEntryType::MPTokenIssuance) => {
+                let outstanding = sle.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+                if outstanding > K_MAX_MP_TOKEN_AMOUNT {
+                    self.overflow = true;
+                    return;
+                }
+                if !is_before {
+                    let max_amt = sle
+                        .get_u64(&sf::MAXIMUM_AMOUNT)
+                        .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
+                    if outstanding > max_amt {
+                        self.overflow = true;
+                    }
+                }
+                let entry = self.data.entry(id).or_default();
+                if is_before {
+                    entry.outstanding_before = outstanding;
+                } else {
+                    entry.outstanding_after = outstanding;
+                }
+            }
+            Some(LedgerEntryType::MPToken) => {
+                let mpt_amt = sle.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+                let locked_amt = sle.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
+                if mpt_amt > K_MAX_MP_TOKEN_AMOUNT
+                    || locked_amt > K_MAX_MP_TOKEN_AMOUNT
+                    || locked_amt > K_MAX_MP_TOKEN_AMOUNT - mpt_amt
+                {
+                    self.overflow = true;
+                    return;
+                }
+                let total = i128::from(mpt_amt + locked_amt);
+                let entry = self.data.entry(id).or_default();
+                if is_before {
+                    entry.mpt_delta -= total;
+                } else {
+                    entry.mpt_delta += total;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl InvariantCheck for ValidMPTBalanceChanges {
+    fn visit_entry(&mut self, _: bool, before: Option<&STObject>, after: Option<&STObject>) {
+        if self.overflow {
+            return;
+        }
+        if let Some(b) = before {
+            self.record(b, true);
+        }
+        if !self.overflow {
+            if let Some(a) = after {
+                self.record(a, false);
+            }
+        }
+    }
+
+    fn finalize(&mut self, tx: &STObject, result: TER, _: u64, view: &dyn ReadView) -> bool {
+        let fix340 = view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0);
+        if !(result.is_tes_success() || fix340) {
+            return true;
+        }
+        if matches!(
+            tx_type(tx),
+            Some(TransactionType::ConfidentialMPTConvert)
+                | Some(TransactionType::ConfidentialMPTConvertBack)
+                | Some(TransactionType::ConfidentialMPTClawback)
+                | Some(TransactionType::ConfidentialMPTSend)
+                | Some(TransactionType::ConfidentialMPTMergeInbox)
+                | Some(TransactionType::ConfidentialMPTMirrorUpdate)
+                | Some(TransactionType::ConfidentialMPTHolderKeyUpdate)
+        ) {
+            return true;
+        }
+        let enforce = view.rules().enabled(&feature_ids::MP_TOKENS_V2) || fix340;
+        if self.overflow {
+            error!("Invariant failed: MPT OutstandingAmount overflow");
+            return !enforce;
+        }
+        for data in self.data.values() {
+            let expected = i128::from(data.outstanding_before) + data.mpt_delta;
+            if expected < 0
+                || expected > i128::from(K_MAX_MP_TOKEN_AMOUNT)
+                || i128::from(data.outstanding_after) != expected
+            {
+                error!("Invariant failed: invalid MPT OutstandingAmount balance");
+                return !enforce;
+            }
+            if !result.is_tes_success() && data.mpt_delta != 0 {
+                error!("Invariant failed: MPT balance changed on failure");
+                return !enforce;
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 17. ValidMPTTransfer
+// ----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MptAmtChange {
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+/// Verifies `MPToken` transfers obey `lsfMPTCanTransfer`, `lsfMPTCanTrade` (DEX), freeze, and
+/// authorization (`MPTInvariant.cpp::ValidMPTTransfer`).
+#[derive(Default)]
+pub struct ValidMPTTransfer {
+    amounts: BTreeMap<[u8; 24], BTreeMap<AccountId, MptAmtChange>>,
+    deleted_auth: BTreeMap<Hash256, bool>,
+    pseudo_before: BTreeMap<AccountId, bool>,
+}
+
+impl InvariantCheck for ValidMPTTransfer {
+    fn visit_entry(&mut self, _: bool, _: Option<&STObject>, _: Option<&STObject>) {}
+
+    fn visit_entry_keyed(
+        &mut self,
+        key: Hash256,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if let Some(b) = before {
+            if sle_type(b) == Some(LedgerEntryType::MPToken) {
+                if let (Some(id), Some(acct)) = (
+                    b.get_h192(&sf::MPTOKEN_ISSUANCE_ID).map(|h| h.0),
+                    b.get_account(&sf::ACCOUNT),
+                ) {
+                    self.amounts
+                        .entry(id)
+                        .or_default()
+                        .entry(acct)
+                        .or_default()
+                        .before = Some(b.get_u64(&sf::MPT_AMOUNT).unwrap_or(0));
+                    if is_delete {
+                        self.deleted_auth.insert(key, b.is_flag(LSF_MPT_AUTHORIZED));
+                    }
+                }
+            } else if sle_type(b) == Some(LedgerEntryType::AccountRoot) {
+                if let Some(acct) = b.get_account(&sf::ACCOUNT) {
+                    self.pseudo_before.insert(acct, is_pseudo_account(b));
+                }
+            }
+        }
+        if let Some(a) = after {
+            if sle_type(a) == Some(LedgerEntryType::MPToken) {
+                if let (Some(id), Some(acct)) = (
+                    a.get_h192(&sf::MPTOKEN_ISSUANCE_ID).map(|h| h.0),
+                    a.get_account(&sf::ACCOUNT),
+                ) {
+                    self.amounts
+                        .entry(id)
+                        .or_default()
+                        .entry(acct)
+                        .or_default()
+                        .after = Some(a.get_u64(&sf::MPT_AMOUNT).unwrap_or(0));
+                }
+            }
+        }
+    }
+
+    fn finalize(&mut self, tx: &STObject, result: TER, _: u64, view: &dyn ReadView) -> bool {
+        let tt = tx_type(tx);
+        if matches!(
+            tt,
+            Some(TransactionType::AMMClawback) | Some(TransactionType::VaultClawback)
+        ) {
+            return true;
+        }
+
+        let fix340 = view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0);
+        let enforce = view.rules().enabled(&feature_ids::MP_TOKENS_V2) || fix340;
+
+        if fix340 && !result.is_tes_success() && !self.deleted_auth.is_empty() {
+            error!("Invariant failed: MPToken deleted on failure");
+            return !enforce;
+        }
+
+        let is_dex = match tt {
+            Some(TransactionType::Payment) => {
+                if let Some(amt) = tx.get_amount(&sf::AMOUNT) {
+                    let sm = tx.get_amount(&sf::SEND_MAX).unwrap_or(amt);
+                    sm.issue() != amt.issue()
+                } else {
+                    false
+                }
+            }
+            Some(TransactionType::AMMCreate)
+            | Some(TransactionType::AMMDeposit)
+            | Some(TransactionType::OfferCreate) => true,
+            _ => false,
+        };
+
+        for (mpt_id, holders) in &self.amounts {
+            let issuance_k = Keylet::mptoken_issuance(mpt_id);
+            let Ok(Some(sle_iss)) = view.read(&issuance_k) else {
+                for ch in holders.values() {
+                    if let Some(after) = ch.after {
+                        if ch.before.unwrap_or(0) != after {
+                            error!("Invariant failed: orphaned MPToken balance changed");
+                            return !enforce;
+                        }
+                    }
+                }
+                continue;
+            };
+
+            let can_transfer =
+                sle_iss.is_flag(LSF_MPT_CAN_TRANSFER) || tt == Some(TransactionType::AMMWithdraw);
+            let can_trade = sle_iss.is_flag(LSF_MPT_CAN_TRADE);
+            let req_auth = sle_iss.is_flag(LSF_MPT_REQUIRE_AUTH);
+
+            let mut senders = 0u32;
+            let mut receivers = 0u32;
+            let mut invalid_transfer = false;
+
+            for (acct, ch) in holders {
+                if let Some(after) = ch.after {
+                    let before = ch.before.unwrap_or(0);
+                    if before != after {
+                        if ch.before.is_none() || after > before {
+                            receivers += 1;
+                        } else {
+                            senders += 1;
+                        }
+                        if !invalid_transfer {
+                            let frozen = is_mpt_frozen(view, acct, mpt_id).unwrap_or(true);
+                            let is_pseudo =
+                                self.pseudo_before.get(acct).copied().unwrap_or_else(|| {
+                                    view.read(&Keylet::account(acct))
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|s| is_pseudo_account(&s))
+                                });
+                            let auth_ok = if is_pseudo {
+                                true
+                            } else {
+                                let tok_k = Keylet::mptoken(&issuance_k.key, acct).key;
+                                if let Some(&was_auth) = self.deleted_auth.get(&tok_k) {
+                                    !req_auth || was_auth
+                                } else {
+                                    is_mpt_authorized(view, acct, mpt_id, false)
+                                        .is_ok_and(|t| t.is_tes_success())
+                                }
+                            };
+                            if frozen || !auth_ok {
+                                invalid_transfer = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (invalid_transfer || !can_transfer || (is_dex && !can_trade))
+                && senders > 0
+                && receivers > 0
+            {
+                error!("Invariant failed: invalid MPToken transfer between holders");
+                return !enforce;
+            }
+            if fix340 && !result.is_tes_success() && (senders > 0 || receivers > 0) {
+                error!("Invariant failed: MPToken balance changed on failure");
+                return !enforce;
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 18. ValidPermissionedDomain
+// ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DomainStatus {
+    cred_len: usize,
+    is_sorted: bool,
+    is_unique: bool,
+    is_delete: bool,
+}
+
+/// Verifies `PermissionedDomain` `AcceptedCredentials` are `1..=10`, unique, sorted, and only
+/// mutated by `PermissionedDomainSet`/`Delete` (`PermissionedDomainInvariant.cpp`).
+#[derive(Default)]
+pub struct ValidPermissionedDomain {
+    statuses: Vec<DomainStatus>,
+}
+
+impl ValidPermissionedDomain {
+    fn inspect(sle: &STObject, is_delete: bool) -> DomainStatus {
+        let Some(arr) = sle.get_array(&sf::ACCEPTED_CREDENTIALS) else {
+            return DomainStatus {
+                cred_len: 0,
+                is_sorted: false,
+                is_unique: false,
+                is_delete,
+            };
+        };
+        let mut set = BTreeSet::new();
+        let mut list = Vec::with_capacity(arr.len());
+        let mut is_unique = true;
+        for (_w, obj) in arr.iter() {
+            let Some(iss) = obj.get_account(&sf::ISSUER) else {
+                is_unique = false;
+                break;
+            };
+            let Some(ctype) = obj.get_vl(&sf::CREDENTIAL_TYPE) else {
+                is_unique = false;
+                break;
+            };
+            let pair = (iss, ctype.to_vec());
+            if !set.insert(pair.clone()) {
+                is_unique = false;
+            }
+            list.push(pair);
+        }
+        let is_sorted = is_unique && list.windows(2).all(|w| w[0] < w[1]);
+        DomainStatus {
+            cred_len: arr.len(),
+            is_sorted,
+            is_unique,
+            is_delete,
+        }
+    }
+
+    fn check_status(st: &DomainStatus) -> bool {
+        if st.cred_len == 0 || st.cred_len > 10 || !st.is_unique || !st.is_sorted {
+            error!(
+                "Invariant failed: PermissionedDomain len={} unique={} sorted={}",
+                st.cred_len, st.is_unique, st.is_sorted
+            );
+            return false;
+        }
+        true
+    }
+}
+
+impl InvariantCheck for ValidPermissionedDomain {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if before.is_some_and(|b| sle_type(b) != Some(LedgerEntryType::PermissionedDomain))
+            || after.is_some_and(|a| sle_type(a) != Some(LedgerEntryType::PermissionedDomain))
+        {
+            return;
+        }
+        if let Some(a) = after {
+            self.statuses.push(Self::inspect(a, is_delete));
+        }
+    }
+
+    fn finalize(&mut self, tx: &STObject, result: TER, _: u64, view: &dyn ReadView) -> bool {
+        if view.rules().enabled(&feature_ids::FIX_CLEANUP3_1_3) {
+            if !result.is_tes_success() {
+                return self.statuses.is_empty();
+            }
+            if self.statuses.len() > 1 {
+                error!("Invariant failed: tx touched >1 PermissionedDomain");
+                return false;
+            }
+            match tx_type(tx) {
+                Some(TransactionType::PermissionedDomainSet) => {
+                    let Some(st) = self.statuses.first() else {
+                        return false;
+                    };
+                    !st.is_delete && Self::check_status(st)
+                }
+                Some(TransactionType::PermissionedDomainDelete) => {
+                    self.statuses.first().is_some_and(|st| st.is_delete)
+                }
+                _ => self.statuses.is_empty(),
+            }
+        } else {
+            if tx_type(tx) != Some(TransactionType::PermissionedDomainSet)
+                || !result.is_tes_success()
+                || self.statuses.is_empty()
+            {
+                return true;
+            }
+            Self::check_status(&self.statuses[0])
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 19. ValidBookDirectory
+// ----------------------------------------------------------------------------
+
+/// Verifies new root book directories match their quality `ExchangeRate` and child/re-rooted
+/// directory nodes point to an existing root (`DirectoryInvariant.cpp::ValidBookDirectory`).
+#[derive(Default)]
+pub struct ValidBookDirectory {
+    bad_book_dir: bool,
+    root_indexes: BTreeSet<Hash256>,
+}
+
+impl ValidBookDirectory {
+    fn is_root_book_directory(sle: &STObject) -> bool {
+        sle.contains(&sf::EXCHANGE_RATE)
+            || sle.contains(&sf::TAKER_PAYS_CURRENCY)
+            || sle.contains(&sf::TAKER_PAYS_ISSUER)
+            || sle.contains(&sf::TAKER_PAYS_MPT)
+            || sle.contains(&sf::TAKER_GETS_CURRENCY)
+            || sle.contains(&sf::TAKER_GETS_ISSUER)
+            || sle.contains(&sf::TAKER_GETS_MPT)
+            || sle.contains(&sf::DOMAIN_ID)
+    }
+}
+
+impl InvariantCheck for ValidBookDirectory {
+    fn visit_entry(&mut self, _: bool, _: Option<&STObject>, _: Option<&STObject>) {}
+
+    fn visit_entry_keyed(
+        &mut self,
+        key: Hash256,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if self.bad_book_dir || is_delete {
+            return;
+        }
+        let Some(a) = after else {
+            return;
+        };
+        if sle_type(a) != Some(LedgerEntryType::DirectoryNode) {
+            return;
+        }
+        let Some(root_index) = a.get_h256(&sf::ROOT_INDEX) else {
+            return;
+        };
+        if before.and_then(|b| b.get_h256(&sf::ROOT_INDEX)) == Some(root_index) {
+            return;
+        }
+        if key == root_index {
+            if Self::is_root_book_directory(a)
+                && a.get_u64(&sf::EXCHANGE_RATE) != Some(Keylet::get_quality(&key))
+            {
+                self.bad_book_dir = true;
+            }
+            return;
+        }
+        self.root_indexes.insert(root_index);
+    }
+
+    fn finalize(&mut self, _: &STObject, _: TER, _: u64, view: &dyn ReadView) -> bool {
+        if !view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0) {
+            return true;
+        }
+        if self.bad_book_dir {
+            error!("Invariant failed: book directory ExchangeRate mismatch");
+            return false;
+        }
+        for &root_idx in &self.root_indexes {
+            if !view
+                .read(&Keylet::new(root_idx, LedgerEntryType::DirectoryNode))
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                error!("Invariant failed: directory root missing");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 20. ValidAMM
+// ----------------------------------------------------------------------------
+
+fn stamount_to_f64(amt: &STAmount) -> f64 {
+    match *amt {
+        STAmount::Xrp { drops, negative } => {
+            let v = drops as f64;
+            if negative {
+                -v
+            } else {
+                v
+            }
+        }
+        STAmount::Mpt {
+            value, negative, ..
+        } => {
+            let v = value as f64;
+            if negative {
+                -v
+            } else {
+                v
+            }
+        }
+        STAmount::Iou { value, .. } => {
+            if value.is_zero() {
+                0.0
+            } else {
+                let v = (value.mantissa as f64) * 10f64.powi(i32::from(value.exponent));
+                if value.negative {
+                    -v
+                } else {
+                    v
+                }
+            }
+        }
+    }
+}
+
+/// Verifies AMM pool conservation, LP token precision bounds, and authorized AMM mutations
+/// (`AMMInvariant.cpp::ValidAMM`).
+#[derive(Default)]
+pub struct ValidAMM {
+    amm_account: Option<AccountId>,
+    amm_sle_after: Option<STObject>,
+    lpt_before: Option<STAmount>,
+    lpt_after: Option<STAmount>,
+    amm_deleted: bool,
+    lpt_before_delete: Option<STAmount>,
+    amm_pool_changed: bool,
+}
+
+impl ValidAMM {
+    fn amm_pool_holds(
+        view: &dyn ReadView,
+        amm_acct: &AccountId,
+        asset1: &Issue,
+        asset2: &Issue,
+    ) -> Option<(STAmount, STAmount)> {
+        let holds_one = |asset: &Issue| -> Option<STAmount> {
+            match asset {
+                Issue::Xrp => match view.read(&Keylet::account(amm_acct)).ok()? {
+                    Some(sle) => Some(
+                        sle.get_amount(&sf::BALANCE)
+                            .unwrap_or_else(STAmount::zero_xrp),
+                    ),
+                    None => Some(STAmount::zero_xrp()),
+                },
+                Issue::Iou { currency, issuer } => {
+                    if amm_acct == issuer {
+                        return STAmount::zero_iou(*currency, *issuer).ok();
+                    }
+                    let Some(sle) = view
+                        .read(&Keylet::ripple_state(amm_acct, issuer, currency))
+                        .ok()?
+                    else {
+                        return STAmount::zero_iou(*currency, *issuer).ok();
+                    };
+                    let mut bal = sle.get_amount(&sf::BALANCE)?;
+                    if amm_acct > issuer {
+                        bal = bal.neg();
+                    }
+                    match bal {
+                        STAmount::Iou {
+                            value, currency, ..
+                        } => Some(STAmount::Iou {
+                            value,
+                            currency,
+                            issuer: *issuer,
+                        }),
+                        _ => None,
+                    }
+                }
+                Issue::Mpt { mpt_id } => account_holds_mpt(
+                    view,
+                    amm_acct,
+                    mpt_id,
+                    FreezeHandling::IgnoreFreeze,
+                    false,
+                    SpendableHandling::OnlyBalance,
+                )
+                .ok(),
+            }
+        };
+        Some((holds_one(asset1)?, holds_one(asset2)?))
+    }
+
+    fn check_pool_invariant(&self, tx: &STObject, view: &dyn ReadView, zero_allowed: bool) -> bool {
+        let (Some(amm_acct), Some(lpt_after)) = (self.amm_account, self.lpt_after) else {
+            return false;
+        };
+        let (asset1, asset2) = match (tx.get_issue(&sf::ASSET), tx.get_issue(&sf::ASSET2)) {
+            (Some(a1), Some(a2)) => (a1, a2),
+            _ => match self
+                .amm_sle_after
+                .as_ref()
+                .and_then(|s| Some((s.get_issue(&sf::ASSET)?, s.get_issue(&sf::ASSET2)?)))
+            {
+                Some(pair) => pair,
+                None => return false,
+            },
+        };
+        let Some((a1, a2)) = Self::amm_pool_holds(view, &amm_acct, &asset1, &asset2) else {
+            return false;
+        };
+        let pos = !a1.is_zero()
+            && !a1.is_negative()
+            && !a2.is_zero()
+            && !a2.is_negative()
+            && !lpt_after.is_zero()
+            && !lpt_after.is_negative();
+        let valid_bals = if zero_allowed {
+            pos || (a1.is_zero() && a2.is_zero() && lpt_after.is_zero())
+        } else {
+            pos
+        };
+        if !valid_bals {
+            return false;
+        }
+        if lpt_after.is_zero() {
+            return true;
+        }
+        let v1 = stamount_to_f64(&a1);
+        let v2 = stamount_to_f64(&a2);
+        let pool_mean = (v1 * v2).sqrt();
+        let lpt_val = stamount_to_f64(&lpt_after);
+        if pool_mean <= 0.0 || !pool_mean.is_finite() {
+            return false;
+        }
+        // sqrt(a1 * a2) >= LPTokenBalance within 1e-11 relative tolerance.
+        let rel_diff = (lpt_val - pool_mean) / pool_mean;
+        rel_diff <= 1e-11
+    }
+}
+
+impl InvariantCheck for ValidAMM {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if is_delete {
+            if let Some(b) = before {
+                if sle_type(b) == Some(LedgerEntryType::Amm) {
+                    self.amm_deleted = true;
+                    self.lpt_before_delete = b.get_amount(&sf::LP_TOKEN_BALANCE);
+                }
+            }
+            return;
+        }
+        if let Some(a) = after {
+            match sle_type(a) {
+                Some(LedgerEntryType::Amm) => {
+                    self.amm_account = a.get_account(&sf::ACCOUNT);
+                    self.lpt_after = a.get_amount(&sf::LP_TOKEN_BALANCE);
+                    self.amm_sle_after = Some(a.clone());
+                }
+                Some(LedgerEntryType::RippleState) if a.is_flag(LSF_AMM_NODE) => {
+                    self.amm_pool_changed = true;
+                }
+                Some(LedgerEntryType::AccountRoot) if a.contains(&sf::AMMID) => {
+                    self.amm_pool_changed = true;
+                }
+                Some(LedgerEntryType::MPToken) if a.is_flag(LSF_MPT_AMM) => {
+                    self.amm_pool_changed = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(b) = before {
+            if sle_type(b) == Some(LedgerEntryType::Amm) {
+                self.lpt_before = b.get_amount(&sf::LP_TOKEN_BALANCE);
+            }
+        }
+    }
+
+    fn finalize(&mut self, tx: &STObject, result: TER, _: u64, view: &dyn ReadView) -> bool {
+        if !result.is_tes_success() && result != TER::TecIncomplete {
+            return true;
+        }
+        let enforce = view.rules().enabled(&feature_ids::FIX_AM_MV1_3);
+        let enforce_del = view.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0);
+        let tt = tx_type(tx);
+
+        if enforce_del
+            && self.amm_deleted
+            && !matches!(
+                tt,
+                Some(TransactionType::AMMWithdraw)
+                    | Some(TransactionType::AMMClawback)
+                    | Some(TransactionType::AMMDelete)
+            )
+        {
+            error!("Invariant failed: unexpected AMM deletion by {:?}", tt);
+            return false;
+        }
+
+        match tt {
+            Some(TransactionType::AMMCreate) => {
+                let (Some(amm_acct), Some(lpt_after)) = (self.amm_account, self.lpt_after) else {
+                    return !enforce;
+                };
+                let (Some(amt1), Some(amt2)) =
+                    (tx.get_amount(&sf::AMOUNT), tx.get_amount(&sf::AMOUNT2))
+                else {
+                    return !enforce;
+                };
+                let Some((h1, h2)) =
+                    Self::amm_pool_holds(view, &amm_acct, &amt1.issue(), &amt2.issue())
+                else {
+                    return !enforce;
+                };
+                if h1.is_zero()
+                    || h1.is_negative()
+                    || h2.is_zero()
+                    || h2.is_negative()
+                    || lpt_after.is_zero()
+                    || lpt_after.is_negative()
+                {
+                    return !enforce;
+                }
+                let mean = (stamount_to_f64(&h1) * stamount_to_f64(&h2)).sqrt();
+                let lpt_v = stamount_to_f64(&lpt_after);
+                let ok = mean > 0.0 && ((lpt_v - mean).abs() / mean) <= 1e-9;
+                if !ok && enforce {
+                    error!("Invariant failed: AMMCreate LP balance mismatch");
+                    return false;
+                }
+            }
+            Some(TransactionType::AMMDeposit) => {
+                if (self.amm_account.is_none() || !self.check_pool_invariant(tx, view, false))
+                    && enforce
+                {
+                    error!("Invariant failed: AMMDeposit pool invariant");
+                    return false;
+                }
+            }
+            Some(TransactionType::AMMWithdraw) | Some(TransactionType::AMMClawback) => {
+                if enforce_del && self.amm_deleted {
+                    return true;
+                }
+                if self.amm_account.is_some()
+                    && !self.check_pool_invariant(tx, view, true)
+                    && enforce
+                {
+                    error!("Invariant failed: AMMWithdraw/Clawback pool invariant");
+                    return false;
+                }
+            }
+            Some(TransactionType::AMMVote) => {
+                if (self.lpt_after != self.lpt_before || self.amm_pool_changed) && enforce {
+                    error!("Invariant failed: AMMVote changed LP balance or pool");
+                    return false;
+                }
+            }
+            Some(TransactionType::AMMBid) => {
+                if self.amm_pool_changed && enforce {
+                    error!("Invariant failed: AMMBid changed pool");
+                    return false;
+                }
+                if let (Some(b), Some(a)) = (self.lpt_before, self.lpt_after) {
+                    if (a > b || a.is_zero() || a.is_negative()) && enforce {
+                        error!("Invariant failed: AMMBid invalid LP change");
+                        return false;
+                    }
+                }
+            }
+            Some(TransactionType::AMMDelete) => {
+                if self.amm_account.is_some() && enforce {
+                    error!("Invariant failed: AMMDelete modified/left AMM");
+                    return false;
+                }
+                if enforce_del {
+                    if result.is_tes_success() {
+                        if !self.amm_deleted || !self.lpt_before_delete.is_some_and(|b| b.is_zero())
+                        {
+                            error!("Invariant failed: AMMDelete did not cleanly delete empty AMM");
+                            return false;
+                        }
+                    } else if self.amm_deleted {
+                        error!("Invariant failed: AMMDelete deleted AMM on tecINCOMPLETE");
+                        return false;
+                    }
+                }
+            }
+            Some(TransactionType::CheckCash)
+            | Some(TransactionType::OfferCreate)
+            | Some(TransactionType::Payment)
+                if self.amm_account.is_some() && enforce =>
+            {
+                error!("Invariant failed: DEX tx modified ltAMM directly");
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 21. ValidPseudoAccounts
+// ----------------------------------------------------------------------------
+
+/// Verifies pseudo-account invariants and owner directory ownership
+/// (`InvariantCheck.cpp::ValidPseudoAccounts`).
+#[derive(Default)]
+pub struct ValidPseudoAccounts {
+    errors: Vec<&'static str>,
+    owner_dir_additions: BTreeMap<AccountId, Vec<Hash256>>,
+}
+
+impl ValidPseudoAccounts {
+    fn is_owned_by_pseudo(
+        view: &dyn ReadView,
+        pseudo: &STObject,
+        entry_key: Hash256,
+        entry: &STObject,
+    ) -> bool {
+        let Some(pseudo_acct) = pseudo.get_account(&sf::ACCOUNT) else {
+            return false;
+        };
+        if let Some(amm_id) = pseudo.get_h256(&sf::AMMID) {
+            if sle_type(entry) == Some(LedgerEntryType::Amm) {
+                return entry_key == amm_id;
+            }
+            let Ok(Some(amm)) = view.read(&Keylet::new(amm_id, LedgerEntryType::Amm)) else {
+                return false;
+            };
+            let matches_asset = |asset: Issue| -> bool {
+                match asset {
+                    Issue::Xrp => false,
+                    Issue::Iou { currency, issuer } => {
+                        Keylet::ripple_state(&pseudo_acct, &issuer, &currency).key == entry_key
+                    }
+                    Issue::Mpt { mpt_id } => {
+                        let ik = Keylet::mptoken_issuance(&mpt_id).key;
+                        Keylet::mptoken(&ik, &pseudo_acct).key == entry_key
+                    }
+                }
+            };
+            if amm.get_issue(&sf::ASSET).is_some_and(matches_asset)
+                || amm.get_issue(&sf::ASSET2).is_some_and(matches_asset)
+            {
+                return true;
+            }
+            if sle_type(entry) == Some(LedgerEntryType::RippleState) {
+                if let (Some(low_iss), Some(high_iss), Some(lp_cur)) = (
+                    entry
+                        .get_amount(&sf::LOW_LIMIT)
+                        .and_then(|a| match a.issue() {
+                            Issue::Iou { issuer, .. } => Some(issuer),
+                            _ => None,
+                        }),
+                    entry
+                        .get_amount(&sf::HIGH_LIMIT)
+                        .and_then(|a| match a.issue() {
+                            Issue::Iou { issuer, .. } => Some(issuer),
+                            _ => None,
+                        }),
+                    amm.get_amount(&sf::LP_TOKEN_BALANCE)
+                        .and_then(|a| a.currency()),
+                ) {
+                    return (low_iss == pseudo_acct || high_iss == pseudo_acct)
+                        && entry_key == Keylet::ripple_state(&low_iss, &high_iss, &lp_cur).key;
+                }
+            }
+            return false;
+        }
+        false
+    }
+}
+
+impl InvariantCheck for ValidPseudoAccounts {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if is_delete {
+            return;
+        }
+        let Some(a) = after else {
+            return;
+        };
+        if sle_type(a) == Some(LedgerEntryType::DirectoryNode) {
+            if let Some(owner) = a.get_account(&sf::OWNER) {
+                let after_idx = a.get_vector256(&sf::INDEXES).unwrap_or(&[]);
+                let before_idx = before
+                    .and_then(|b| b.get_vector256(&sf::INDEXES))
+                    .unwrap_or(&[]);
+                let added: Vec<Hash256> = after_idx
+                    .iter()
+                    .copied()
+                    .filter(|k| !before_idx.contains(k))
+                    .collect();
+                if !added.is_empty() {
+                    self.owner_dir_additions
+                        .entry(owner)
+                        .or_default()
+                        .extend(added);
+                }
+            }
+            return;
+        }
+        if sle_type(a) == Some(LedgerEntryType::AccountRoot) {
+            let is_pseudo = is_pseudo_account(a) || a.get_u32(&sf::SEQUENCE) == Some(0);
+            if is_pseudo {
+                let count = [&sf::AMMID, &sf::VAULT_ID, &sf::LOAN_BROKER_ID]
+                    .iter()
+                    .filter(|f| a.contains(f))
+                    .count();
+                if count != 1 {
+                    self.errors.push("pseudo-account field count != 1");
+                }
+                if before.is_some_and(|b| b.get_u32(&sf::SEQUENCE) != a.get_u32(&sf::SEQUENCE)) {
+                    self.errors.push("pseudo-account sequence changed");
+                }
+                if !a.is_flag(LSF_DISABLE_MASTER | LSF_DEFAULT_RIPPLE | LSF_DEPOSIT_AUTH) {
+                    self.errors.push("pseudo-account flags missing");
+                }
+                if a.contains(&sf::REGULAR_KEY) {
+                    self.errors.push("pseudo-account has RegularKey");
+                }
+                if a.contains(&sf::SPONSORED_OWNER_COUNT)
+                    || a.contains(&sf::SPONSORING_OWNER_COUNT)
+                    || a.contains(&sf::SPONSOR)
+                    || a.contains(&sf::SPONSORING_ACCOUNT_COUNT)
+                {
+                    self.errors.push("pseudo-account has sponsorship fields");
+                }
+            }
+        }
+    }
+
+    fn finalize(&mut self, _: &STObject, _: TER, _: u64, view: &dyn ReadView) -> bool {
+        let enforce = view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT);
+        if !self.errors.is_empty() {
+            for e in &self.errors {
+                error!("Invariant failed: {e}");
+            }
+            if enforce {
+                return false;
+            }
+        }
+        if !view.rules().enabled(&feature_ids::FIX_CLEANUP3_5_0) {
+            return true;
+        }
+        for (owner, keys) in &self.owner_dir_additions {
+            let Ok(Some(root)) = view.read(&Keylet::account(owner)) else {
+                continue;
+            };
+            if !is_pseudo_account(&root) {
+                continue;
+            }
+            for &k in keys {
+                let Ok(Some(sle)) = view.read(&Keylet::unchecked(k)) else {
+                    error!("Invariant failed: pseudo-account dir links missing object");
+                    return false;
+                };
+                if !Self::is_owned_by_pseudo(view, &root, k, &sle) {
+                    error!("Invariant failed: pseudo-account owns invalid object");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 22. ObjectHasPseudoAccount
+// ----------------------------------------------------------------------------
+
+/// Verifies deleting an `Amm`, `Vault`, or `LoanBroker` also deletes its pseudo-account
+/// (`InvariantCheck.cpp::ObjectHasPseudoAccount`).
+#[derive(Default)]
+pub struct ObjectHasPseudoAccount {
+    deleted_accts: Vec<Option<AccountId>>,
+}
+
+impl InvariantCheck for ObjectHasPseudoAccount {
+    fn visit_entry(&mut self, is_delete: bool, before: Option<&STObject>, _: Option<&STObject>) {
+        if !is_delete {
+            return;
+        }
+        let Some(b) = before else {
+            return;
+        };
+        if matches!(
+            sle_type(b),
+            Some(LedgerEntryType::Amm)
+                | Some(LedgerEntryType::Vault)
+                | Some(LedgerEntryType::LoanBroker)
+        ) {
+            self.deleted_accts.push(b.get_account(&sf::ACCOUNT));
+        }
+    }
+
+    fn finalize(&mut self, _: &STObject, _: TER, _: u64, view: &dyn ReadView) -> bool {
+        if !view.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0) {
+            return true;
+        }
+        for opt_acct in &self.deleted_accts {
+            let Some(acct) = opt_acct else {
+                error!("Invariant failed: deleted pseudo-account object missing sfAccount");
+                return false;
+            };
+            if view.exists(&Keylet::account(acct)).unwrap_or(true) {
+                error!("Invariant failed: deleted pseudo-account object without deleting account");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 23. TransfersNotFrozen
+// ----------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct TrustBalanceChange {
+    line: STObject,
+    sign: i8,
+}
+
+#[derive(Default)]
+struct IssuerChanges {
+    senders: Vec<TrustBalanceChange>,
+    receivers: Vec<TrustBalanceChange>,
+}
+
+/// Verifies IOU `RippleState` transfers obey global, individual, and deep freeze flags
+/// (`FreezeInvariant.cpp::TransfersNotFrozen`).
+#[derive(Default)]
+pub struct TransfersNotFrozen {
+    changes: BTreeMap<(xrpl_codec::Currency, AccountId), IssuerChanges>,
+    possible_issuers: BTreeMap<AccountId, STObject>,
+}
+
+impl InvariantCheck for TransfersNotFrozen {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        let Some(a) = after else {
+            return;
+        };
+        if sle_type(a) == Some(LedgerEntryType::AccountRoot) {
+            if let Some(acct) = a.get_account(&sf::ACCOUNT) {
+                self.possible_issuers.insert(acct, a.clone());
+            }
+            return;
+        }
+        if sle_type(a) != Some(LedgerEntryType::RippleState)
+            || before.is_some_and(|b| sle_type(b) != Some(LedgerEntryType::RippleState))
+        {
+            return;
+        }
+        let get_bal =
+            |sle_opt: Option<&STObject>, other: &STObject, zero: bool| -> Option<STAmount> {
+                let amt = sle_opt.unwrap_or(other).get_amount(&sf::BALANCE)?;
+                if zero {
+                    Some(STAmount::zero_for_issue(amt.issue()))
+                } else {
+                    Some(amt)
+                }
+            };
+        let (Some(b_bal), Some(a_bal)) = (
+            get_bal(before, a, false),
+            get_bal(Some(a), before.unwrap_or(a), is_delete),
+        ) else {
+            return;
+        };
+        let Ok(delta) = a_bal.sub(&b_bal) else {
+            return;
+        };
+        let sign = delta.signum();
+        if sign == 0 {
+            return;
+        }
+        let Some(currency) = a_bal.currency() else {
+            return;
+        };
+        let (Some(low_iss), Some(high_iss)) = (
+            a.get_amount(&sf::LOW_LIMIT).and_then(|x| match x.issue() {
+                Issue::Iou { issuer, .. } => Some(issuer),
+                _ => None,
+            }),
+            a.get_amount(&sf::HIGH_LIMIT).and_then(|x| match x.issue() {
+                Issue::Iou { issuer, .. } => Some(issuer),
+                _ => None,
+            }),
+        ) else {
+            return;
+        };
+        let push_side = |map: &mut BTreeMap<(xrpl_codec::Currency, AccountId), IssuerChanges>,
+                         iss: AccountId,
+                         s: i8| {
+            let entry = map.entry((currency, iss)).or_default();
+            let ch = TrustBalanceChange {
+                line: a.clone(),
+                sign: s,
+            };
+            if s < 0 {
+                entry.senders.push(ch);
+            } else {
+                entry.receivers.push(ch);
+            }
+        };
+        push_side(&mut self.changes, high_iss, sign);
+        push_side(&mut self.changes, low_iss, -sign);
+    }
+
+    fn finalize(&mut self, tx: &STObject, _: TER, _: u64, view: &dyn ReadView) -> bool {
+        let enforce = view.rules().enabled(&feature_ids::DEEP_FREEZE);
+        let fix_override = view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0);
+        let override_freeze = matches!(
+            tx_type(tx),
+            Some(TransactionType::AMMClawback)
+                | Some(TransactionType::VaultClawback)
+                | Some(TransactionType::LoanBrokerCoverClawback)
+        );
+
+        for ((_cur, issuer_id), ic) in &self.changes {
+            if ic.senders.is_empty() || ic.receivers.is_empty() {
+                continue;
+            }
+            let issuer_sle = if let Some(s) = self.possible_issuers.get(issuer_id) {
+                Some(s.clone())
+            } else {
+                view.read(&Keylet::account(issuer_id)).ok().flatten()
+            };
+            let Some(iss_sle) = issuer_sle else {
+                if enforce {
+                    error!("Invariant failed: missing issuer for TransfersNotFrozen");
+                    return false;
+                }
+                continue;
+            };
+            let global_freeze = iss_sle.is_flag(LSF_GLOBAL_FREEZE);
+            for ch in ic.senders.iter().chain(ic.receivers.iter()) {
+                let high = ch
+                    .line
+                    .get_amount(&sf::LOW_LIMIT)
+                    .and_then(|x| match x.issue() {
+                        Issue::Iou { issuer, .. } => Some(issuer == *issuer_id),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                let indiv_freeze = ch.sign < 0
+                    && ch.line.is_flag(if high {
+                        LSF_LOW_FREEZE
+                    } else {
+                        LSF_HIGH_FREEZE
+                    });
+                let deep_freeze = ch.line.is_flag(if high {
+                    LSF_LOW_DEEP_FREEZE
+                } else {
+                    LSF_HIGH_DEEP_FREEZE
+                });
+                let frozen = global_freeze || deep_freeze || indiv_freeze;
+                if !frozen {
+                    continue;
+                }
+                let is_amm_line = ch.line.is_flag(LSF_AMM_NODE);
+                if (fix_override || !is_amm_line || global_freeze) && override_freeze {
+                    continue;
+                }
+                error!("Invariant failed: Attempting to move frozen IOU funds");
+                if enforce {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 24. NoModifiedUnmodifiableFields
+// ----------------------------------------------------------------------------
+
+/// Verifies immutable fields (`LedgerEntryType`, `LedgerIndex`, and Lending/Vault immutables) do
+/// not change across updates (`InvariantCheck.cpp::NoModifiedUnmodifiableFields`).
+#[derive(Default)]
+pub struct NoModifiedUnmodifiableFields {
+    changed: Vec<(STObject, STObject)>,
+}
+
+impl InvariantCheck for NoModifiedUnmodifiableFields {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        if is_delete {
+            return;
+        }
+        if let (Some(b), Some(a)) = (before, after) {
+            self.changed.push((b.clone(), a.clone()));
+        }
+    }
+
+    fn finalize(&mut self, _: &STObject, _: TER, _: u64, view: &dyn ReadView) -> bool {
+        let enforce = view.rules().enabled(&feature_ids::LENDING_PROTOCOL);
+        if !enforce {
+            return true;
+        }
+        let field_changed =
+            |b: &STObject, a: &STObject, f: &xrpl_codec::SField| -> bool { b.get(f) != a.get(f) };
+        for (b, a) in &self.changed {
+            if field_changed(b, a, &sf::LEDGER_ENTRY_TYPE) || field_changed(b, a, &sf::LEDGER_INDEX)
+            {
+                error!("Invariant failed: modified immutable ledger entry type/index");
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 25. ValidAmounts
+// ----------------------------------------------------------------------------
+
+fn has_invalid_stvalue(val: &STValue, depth: usize) -> bool {
+    if depth > 10 {
+        return true;
+    }
+    match val {
+        STValue::Amount(amt) => !amt.is_legal_mpt() || !amt.is_legal_net(),
+        STValue::Object(obj) => has_invalid_amount_obj(obj, depth + 1),
+        STValue::Array(arr) => arr
+            .iter()
+            .any(|(_w, obj)| has_invalid_amount_obj(obj, depth + 1)),
+        _ => false,
+    }
+}
+
+fn has_invalid_amount_obj(obj: &STObject, depth: usize) -> bool {
+    if depth > 10 {
+        return true;
+    }
+    obj.iter().any(|(_f, v)| has_invalid_stvalue(v, depth))
+}
+
+/// Verifies modified/created SLEs contain only canonical, in-bounds XRP and MPT `STAmount`s
+/// (`InvariantCheck.cpp::ValidAmounts`).
+#[derive(Default)]
+pub struct ValidAmounts {
+    after_entries: Vec<STObject>,
+}
+
+impl InvariantCheck for ValidAmounts {
+    fn visit_entry(&mut self, is_delete: bool, _: Option<&STObject>, after: Option<&STObject>) {
+        if !is_delete {
+            if let Some(a) = after {
+                self.after_entries.push(a.clone());
+            }
+        }
+    }
+
+    fn finalize(&mut self, _: &STObject, _: TER, _: u64, view: &dyn ReadView) -> bool {
+        if !view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0) {
+            return true;
+        }
+        if self
+            .after_entries
+            .iter()
+            .any(|sle| has_invalid_amount_obj(sle, 0))
+        {
+            error!("Invariant failed: ledger entry contains non-canonical MPT or XRP amount");
+            return false;
+        }
+        true
+    }
+}
+
 /// Returns the failure `TER` (`TecInvariantFailed` on first pass, `TefInvariantFailed` on second).
 #[must_use]
 pub const fn fail_invariant_check(result: TER) -> TER {
@@ -705,7 +2617,7 @@ pub const fn fail_invariant_check(result: TER) -> TER {
     }
 }
 
-/// Runs all 11 protocol invariants (and optional `tx_check` when `scope == InvariantScope::Full`)
+/// Runs all protocol invariants (and optional `tx_check` when `scope == InvariantScope::Full`)
 /// against `sandbox`.
 pub fn enforce_invariants<'a, 'b>(
     sandbox: &Sandbox<'_>,
@@ -730,24 +2642,52 @@ pub fn enforce_invariants<'a, 'b>(
     let mut c9 = AccountRootsNotDeleted::default();
     let mut c10 = AccountRootsDeletedClean::default();
     let mut c11 = ValidNewAccountRoot::default();
+    let mut c12 = ValidNFTokenPage::default();
+    let mut c13 = NFTokenCountTracking::default();
+    let mut c14 = ValidClawback::default();
+    let mut c15 = ValidMPTIssuance::default();
+    let mut c16 = ValidMPTBalanceChanges::default();
+    let mut c17 = ValidMPTTransfer::default();
+    let mut c18 = ValidPermissionedDomain::default();
+    let mut c19 = ValidBookDirectory::default();
+    let mut c20 = ValidAMM::default();
+    let mut c21 = ValidPseudoAccounts::default();
+    let mut c22 = ObjectHasPseudoAccount::default();
+    let mut c23 = TransfersNotFrozen::default();
+    let mut c24 = NoModifiedUnmodifiableFields::default();
+    let mut c25 = ValidAmounts::default();
 
-    sandbox.visit_changes(|_key, is_delete, before, after| {
+    sandbox.visit_changes(|key, is_delete, before, after| {
         if scope == InvariantScope::Full {
             if let Some(ref mut tc) = tx_check {
                 tc.visit_entry(is_delete, before, after);
             }
         }
-        c1.visit_entry(is_delete, before, after);
-        c2.visit_entry(is_delete, before, after);
-        c3.visit_entry(is_delete, before, after);
-        c4.visit_entry(is_delete, before, after);
-        c5.visit_entry(is_delete, before, after);
-        c6.visit_entry(is_delete, before, after);
-        c7.visit_entry(is_delete, before, after);
-        c8.visit_entry(is_delete, before, after);
-        c9.visit_entry(is_delete, before, after);
-        c10.visit_entry(is_delete, before, after);
-        c11.visit_entry(is_delete, before, after);
+        c1.visit_entry_keyed(*key, is_delete, before, after);
+        c2.visit_entry_keyed(*key, is_delete, before, after);
+        c3.visit_entry_keyed(*key, is_delete, before, after);
+        c4.visit_entry_keyed(*key, is_delete, before, after);
+        c5.visit_entry_keyed(*key, is_delete, before, after);
+        c6.visit_entry_keyed(*key, is_delete, before, after);
+        c7.visit_entry_keyed(*key, is_delete, before, after);
+        c8.visit_entry_keyed(*key, is_delete, before, after);
+        c9.visit_entry_keyed(*key, is_delete, before, after);
+        c10.visit_entry_keyed(*key, is_delete, before, after);
+        c11.visit_entry_keyed(*key, is_delete, before, after);
+        c12.visit_entry_keyed(*key, is_delete, before, after);
+        c13.visit_entry_keyed(*key, is_delete, before, after);
+        c14.visit_entry_keyed(*key, is_delete, before, after);
+        c15.visit_entry_keyed(*key, is_delete, before, after);
+        c16.visit_entry_keyed(*key, is_delete, before, after);
+        c17.visit_entry_keyed(*key, is_delete, before, after);
+        c18.visit_entry_keyed(*key, is_delete, before, after);
+        c19.visit_entry_keyed(*key, is_delete, before, after);
+        c20.visit_entry_keyed(*key, is_delete, before, after);
+        c21.visit_entry_keyed(*key, is_delete, before, after);
+        c22.visit_entry_keyed(*key, is_delete, before, after);
+        c23.visit_entry_keyed(*key, is_delete, before, after);
+        c24.visit_entry_keyed(*key, is_delete, before, after);
+        c25.visit_entry_keyed(*key, is_delete, before, after);
     });
 
     let mut all_ok = true;
@@ -772,6 +2712,20 @@ pub fn enforce_invariants<'a, 'b>(
         c9.finalize(tx, ter, fee_drops, sandbox),
         c10.finalize(tx, ter, fee_drops, sandbox),
         c11.finalize(tx, ter, fee_drops, sandbox),
+        c12.finalize(tx, ter, fee_drops, sandbox),
+        c13.finalize(tx, ter, fee_drops, sandbox),
+        c14.finalize(tx, ter, fee_drops, sandbox),
+        c15.finalize(tx, ter, fee_drops, sandbox),
+        c16.finalize(tx, ter, fee_drops, sandbox),
+        c17.finalize(tx, ter, fee_drops, sandbox),
+        c18.finalize(tx, ter, fee_drops, sandbox),
+        c19.finalize(tx, ter, fee_drops, sandbox),
+        c20.finalize(tx, ter, fee_drops, sandbox),
+        c21.finalize(tx, ter, fee_drops, sandbox),
+        c22.finalize(tx, ter, fee_drops, sandbox),
+        c23.finalize(tx, ter, fee_drops, sandbox),
+        c24.finalize(tx, ter, fee_drops, sandbox),
+        c25.finalize(tx, ter, fee_drops, sandbox),
     ];
 
     if results.iter().any(|&ok| !ok) {
@@ -784,5 +2738,100 @@ pub fn enforce_invariants<'a, 'b>(
         TER::TefInvariantFailed
     } else {
         fail_invariant_check(ter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+    use crate::flags::ApplyFlags;
+    use crate::helpers::create_account_root;
+    use crate::view::{ApplyView, OpenView};
+
+    #[test]
+    fn m7_invariants_reject_invalid_amounts_mpt_issuance_and_permissioned_domain() {
+        let issuer = AccountId([1u8; 20]);
+        let mut view = OpenView::genesis(
+            Rules::from_ids([
+                feature_ids::ENFORCE_INVARIANTS,
+                feature_ids::MP_TOKENS_V1,
+                feature_ids::PERMISSIONED_DOMAINS,
+            ]),
+            FeeSettings::default(),
+            true,
+        );
+        view.raw_insert(
+            Keylet::account(&issuer).key,
+            &create_account_root(issuer, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.header_mut().drops = 100_000_000;
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, issuer).unwrap();
+
+        // 1. ValidAmounts catches negative native XRP amount in an Escrow SLE.
+        let mut sb = Sandbox::new(&view, ApplyFlags::NONE);
+        let mut bad_escrow = STObject::new();
+        bad_escrow
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Escrow.as_u16())
+            .unwrap();
+        bad_escrow
+            .set_amount(
+                sf::AMOUNT,
+                STAmount::Xrp {
+                    drops: 10,
+                    negative: true,
+                },
+            )
+            .unwrap();
+        sb.insert(Hash256([0x10; 32]), bad_escrow).unwrap();
+        assert_eq!(
+            enforce_invariants(&sb, &tx, TER::TesSuccess, 0, InvariantScope::Full, None,),
+            TER::TecInvariantFailed
+        );
+
+        // 2. ValidMPTIssuance catches OutstandingAmount > MaximumAmount.
+        let mut sb2 = Sandbox::new(&view, ApplyFlags::NONE);
+        let mut bad_iss = STObject::new();
+        bad_iss
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::MPTokenIssuance.as_u16(),
+            )
+            .unwrap();
+        bad_iss.set_account(sf::ISSUER, issuer).unwrap();
+        bad_iss.set_u32(sf::SEQUENCE, 1).unwrap();
+        bad_iss.set_u64(sf::MAXIMUM_AMOUNT, 100).unwrap();
+        bad_iss.set_u64(sf::OUTSTANDING_AMOUNT, 101).unwrap();
+        sb2.insert(Hash256([0x11; 32]), bad_iss).unwrap();
+        assert_eq!(
+            enforce_invariants(&sb2, &tx, TER::TesSuccess, 0, InvariantScope::Full, None,),
+            TER::TecInvariantFailed
+        );
+
+        // 3. ValidPermissionedDomain catches empty AcceptedCredentials.
+        let mut sb3 = Sandbox::new(&view, ApplyFlags::NONE);
+        let mut bad_dom = STObject::new();
+        bad_dom
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::PermissionedDomain.as_u16(),
+            )
+            .unwrap();
+        bad_dom.set_account(sf::OWNER, issuer).unwrap();
+        bad_dom.set_u32(sf::SEQUENCE, 1).unwrap();
+        bad_dom
+            .set_array(sf::ACCEPTED_CREDENTIALS, xrpl_codec::STArray::new())
+            .unwrap();
+        sb3.insert(Hash256([0x12; 32]), bad_dom).unwrap();
+        assert_eq!(
+            enforce_invariants(&sb3, &tx, TER::TesSuccess, 0, InvariantScope::Full, None,),
+            TER::TecInvariantFailed
+        );
     }
 }

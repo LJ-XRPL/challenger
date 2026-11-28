@@ -2,6 +2,11 @@
 name = "xrpl-nodestore"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Content-addressed node object store and ledger snapshot persistence for xrpl-rs."
 
 [dependencies]
 xrpl-crypto.workspace = true

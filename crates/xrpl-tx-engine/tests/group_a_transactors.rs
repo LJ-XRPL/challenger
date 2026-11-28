@@ -126,8 +126,8 @@ fn dispatch_handles_placeholders_missing_unknown_network_id_and_master_key_helpe
 
     // Unwired transactor placeholders cleanly return TemDisabled without mutating view.
     for tt in [
-        TransactionType::CheckCreate,
-        TransactionType::DepositPreauth,
+        TransactionType::XChainCreateBridge,
+        TransactionType::VaultCreate,
     ] {
         let tx = sign_tx(base_tx(tt, alice, 1, 10), &apk, &ask);
         let res = apply_transaction(&mut view, tx, ApplyFlags::NONE).unwrap();

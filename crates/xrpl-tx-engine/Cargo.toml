@@ -2,6 +2,11 @@
 name = "xrpl-tx-engine"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "XRP Ledger transaction engine: ledger views, keylets, transactors, invariant checks and the amendment table."
 
 [dependencies]
 xrpl-crypto.workspace = true

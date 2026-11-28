@@ -5,7 +5,7 @@ Build the complete Rust XRPL Validator Client binary and library (`xrpl-validato
 
 ## Requirements
 1. **Configuration Parser (`xrpld.cfg` compatible)**:
-   - Parse `[server]`, `[port_rpc_admin_local]`, `[port_peer]`, `[node_db]`, `[validator_token]` / `[validation_seed]`, `[validators]`, and `[amendments]` sections directly from `/home/luke/xrpl-local/xrpld.cfg` format.
+   - Parse `[server]`, `[port_rpc_admin_local]`, `[port_peer]`, `[node_db]`, `[validator_token]` / `[validation_seed]`, `[validators]`, and `[amendments]` sections directly from `fixtures/xrpld.cfg` format.
 2. **Validator Node Coordinator (`ValidatorNode`)**:
    - Holds:
      - Validator keypair (`NodePublicKey` / `NodePrivateKey`)

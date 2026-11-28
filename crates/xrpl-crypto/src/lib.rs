@@ -1,9 +1,4 @@
-//! XRPL cryptographic primitives compatible with `rippled`.
-//!
-//! Provides SHA-512Half hashing, canonical `HashPrefix` domain separation tags,
-//! XRPL Base58Check encoding/decoding, `AccountId` derivation, and secp256k1 + Ed25519
-//! key derivation, signing, and canonical signature verification.
-
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 

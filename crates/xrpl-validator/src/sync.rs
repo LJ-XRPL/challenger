@@ -59,6 +59,7 @@ pub struct SyncEngine {
     pending_tx_sets: HashMap<Hash256, PendingTxSetSync>,
     peer_versions: HashMap<PeerId, ProtocolVersion>,
     peer_ledger_seqs: HashMap<PeerId, u32>,
+    sent_get_ledger_count: u64,
 }
 
 impl Default for SyncEngine {
@@ -77,7 +78,20 @@ impl SyncEngine {
             pending_tx_sets: HashMap::new(),
             peer_versions: HashMap::new(),
             peer_ledger_seqs: HashMap::new(),
+            sent_get_ledger_count: 0,
         }
+    }
+
+    /// Returns `(pending_ledgers_count, pending_tx_sets_count)`.
+    #[must_use]
+    pub fn pending_counts(&self) -> (usize, usize) {
+        (self.pending_ledgers.len(), self.pending_tx_sets.len())
+    }
+
+    /// Returns the total count of outbound `TMGetLedger` requests sent.
+    #[must_use]
+    pub const fn sent_get_ledger_count(&self) -> u64 {
+        self.sent_get_ledger_count
     }
 
     /// Registers a newly connected peer's protocol version and announced ledger seq.
@@ -564,7 +578,9 @@ impl SyncEngine {
             query_type: None,
             query_depth: Some(3),
         };
-        let _ = overlay.request_ledger(peers[idx].id, req).await;
+        if overlay.request_ledger(peers[idx].id, req).await.is_ok() {
+            self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+        }
     }
 
     async fn send_ledger_requests(&mut self, hash: Hash256, now_ms: u64, overlay: &OverlayHandle) {
@@ -647,7 +663,9 @@ impl SyncEngine {
         {
             for p in &peers {
                 for r in &reqs {
-                    let _ = overlay.request_ledger(p.id, r.clone()).await;
+                    if overlay.request_ledger(p.id, r.clone()).await.is_ok() {
+                        self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+                    }
                 }
             }
             return;
@@ -655,7 +673,9 @@ impl SyncEngine {
 
         let target_peer = peers[attempt % peers.len()].id;
         for r in &reqs {
-            let _ = overlay.request_ledger(target_peer, r.clone()).await;
+            if overlay.request_ledger(target_peer, r.clone()).await.is_ok() {
+                self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+            }
         }
     }
 }

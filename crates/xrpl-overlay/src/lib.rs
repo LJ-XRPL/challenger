@@ -1,10 +1,4 @@
-//! XRPL peer-to-peer overlay protocol (`crates/xrpl-overlay`).
-//!
-//! Provides 6-byte big-endian overlay packet framing, pure-Rust Protobuf wire encoding
-//! and decoding (zero `protoc` dependency), HTTP/1.1 `Upgrade: XRPL/2.2` / `XRPL/2.3`
-//! handshakes with `Session-Signature` authentication, and an async Tokio
-//! [`OverlayManager`] for multi-peer broadcasts and ledger synchronization.
-
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
@@ -14,6 +8,7 @@ pub mod handshake;
 pub mod manager;
 pub mod messages;
 pub mod peer;
+pub mod tls;
 pub mod wire;
 
 pub use error::OverlayError;
@@ -42,4 +37,5 @@ pub use messages::{
     HARD_MAX_REPLY_NODES, MAX_QUERY_DEPTH, SOFT_MAX_REPLY_NODES,
 };
 pub use peer::{OverlayEvent, PeerDirection, PeerId, PeerInfo, PeerState, TrackingState};
+pub use tls::{export_tls_session_cookie, PeerStream, TransportMode, TLS_EXPORTER_LABEL};
 pub use wire::{ProtoReader, ProtoWriter, WireType};

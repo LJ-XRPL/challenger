@@ -5,29 +5,39 @@
 //! `DirectStep.cpp`, `XRPEndpointStep.cpp`, `OfferStream.cpp`, `BookTip.cpp`,
 //! `Quality.cpp`, and `PermissionedDEXHelpers.cpp`.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use xrpl_codec::{
-    sf, Currency, Issue, LedgerEntryType, Path, PathSet, PathStep, STAmount, STObject,
+    sf, Currency, Hash192, Issue, LedgerEntryType, Path, PathSet, PathStep, RoundingMode, STAmount,
+    STObject, K_MAX_MP_TOKEN_AMOUNT,
 };
 use xrpl_crypto::{AccountId, Hash256};
 
 use crate::amendments::feature_ids;
+use crate::directory::{adjust_owner_count, owner_dir_add};
 use crate::error::TxEngineError;
 use crate::flags::{
     LSF_GLOBAL_FREEZE, LSF_HIGH_AUTH, LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_HIGH_NO_RIPPLE,
     LSF_HYBRID, LSF_LOW_AUTH, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE, LSF_LOW_NO_RIPPLE,
-    LSF_REQUIRE_AUTH,
+    LSF_MPT_REQUIRE_AUTH, LSF_REQUIRE_AUTH,
 };
 
 const LSF_ACCEPTED: u32 = 0x0001_0000;
 use crate::helpers::{
-    account_funds, account_holds, credit_balance, credit_limit, divide_rate, is_deep_frozen,
-    multiply_rate, offer_delete, read_account, ripple_credit, transfer_rate, xrp_liquid_apply,
-    FreezeHandling, SpendableHandling, QUALITY_ONE,
+    account_funds, account_holds, account_holds_mpt, can_mpt_trade, can_mpt_transfer,
+    credit_balance, credit_limit, divide_rate, is_deep_frozen, is_mpt_authorized, is_mpt_frozen,
+    is_mpt_global_frozen, is_mpt_individual_frozen, mpt_transfer_rate, multiply_rate, offer_delete,
+    read_account, ripple_credit, transfer_rate, xrp_liquid_apply, FreezeHandling,
+    SpendableHandling, QUALITY_ONE,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
+use crate::tx::amm::{amm_pool_holds, get_trading_fee, is_issue_frozen_for_acct};
+use crate::tx::amm_math::{
+    amm_swap_asset_in, amm_swap_asset_out, change_spot_price_quality, fee_mult, Number,
+};
 use crate::view::{ApplyView, PaymentSandbox, ReadView};
 
 /// Maximum number of outer `flow` strand-selection iterations (`StrandFlow.h::maxTries`).
@@ -191,6 +201,20 @@ impl Quality {
         } else {
             Ok((*in_amt, *out_amt))
         }
+    }
+
+    fn within_relative_distance(self, other: Self, dist: Number) -> Result<bool, TxEngineError> {
+        if self == other {
+            return Ok(true);
+        }
+        let r1 = Number::from_amount(&self.rate()?);
+        let r2 = Number::from_amount(&other.rate()?);
+        let max_r = r1.max(r2);
+        let min_r = r1.min(r2);
+        if max_r.is_zero() {
+            return Ok(true);
+        }
+        Ok(((max_r - min_r) / max_r) < dist)
     }
 }
 
@@ -846,6 +870,917 @@ fn dir_first(
     }
 }
 
+// ============================================================================
+// MPT Endpoint Step (`MPTEndpointStep.cpp`) & AMM Liquidity (`AMMLiquidity/AMMOffer`)
+// ============================================================================
+
+const K_MAX_AMM_ITERATIONS: u16 = 30;
+
+const K_FIB_SEQ: [u32; 30] = [
+    1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2584, 4181, 6765, 10946,
+    17711, 28657, 46368, 75025, 121393, 196418, 317811, 514229, 832040, 1346269,
+];
+
+fn mul_ratio_mpt(val: u64, num: u32, den: u32, round_up: bool) -> Result<u64, TxEngineError> {
+    if den == 0 {
+        return Err(TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow));
+    }
+    let prod = u128::from(val) * u128::from(num);
+    let d = u128::from(den);
+    let q = prod / d;
+    let r = prod % d;
+    let res = if round_up && r != 0 { q + 1 } else { q };
+    u64::try_from(res).map_err(|_| TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow))
+}
+
+fn check_create_mpt(
+    view: &mut dyn ApplyView,
+    mpt_id: &[u8; 24],
+    holder: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+    if *holder == issuer {
+        return Ok(TER::TesSuccess);
+    }
+    let iss_k = Keylet::mptoken_issuance(mpt_id);
+    let Some(sle_issuance) = view.read(&iss_k)? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    let tok_k = Keylet::mptoken(&iss_k.key, holder);
+    if view.exists(&tok_k)? {
+        return Ok(TER::TesSuccess);
+    }
+    if sle_issuance.is_flag(LSF_MPT_REQUIRE_AUTH) {
+        return Ok(TER::TecNoAuth);
+    }
+    let Some(owner_node) = owner_dir_add(view, holder, tok_k.key)? else {
+        return Ok(TER::TecDirFull);
+    };
+    let mut sle = STObject::new();
+    sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())?;
+    sle.set_u32(sf::FLAGS, 0)?;
+    sle.set_account(sf::ACCOUNT, *holder)?;
+    sle.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(*mpt_id))?;
+    sle.set_u64(sf::MPT_AMOUNT, 0)?;
+    sle.set_u64(sf::OWNER_NODE, owner_node)?;
+    view.insert(tok_k.key, sle)?;
+    let _ = adjust_owner_count(view, holder, 1)?;
+    Ok(TER::TesSuccess)
+}
+
+fn flow_mpt_send(
+    sb: &mut PaymentSandbox<'_>,
+    sender: &AccountId,
+    receiver: &AccountId,
+    mpt_id: &[u8; 24],
+    amt: u64,
+    allow_overflow: bool,
+    create_if_missing: bool,
+) -> Result<TER, TxEngineError> {
+    if sender == receiver || amt == 0 {
+        return Ok(TER::TesSuccess);
+    }
+    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+    if create_if_missing && *receiver != issuer {
+        let ter = check_create_mpt(sb, mpt_id, receiver)?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
+        }
+    }
+
+    let iss_k = Keylet::mptoken_issuance(mpt_id);
+    let Some(mut sle_issuance) = sb.peek(&iss_k)? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    let max_amount = sle_issuance
+        .get_u64(&sf::MAXIMUM_AMOUNT)
+        .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
+    let mut outstanding = sle_issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+
+    if *sender == issuer {
+        if !allow_overflow {
+            let mpt_v2 = sb.rules().enabled(&feature_ids::MP_TOKENS_V2);
+            let limit = if mpt_v2 { u64::MAX } else { max_amount };
+            if amt > max_amount || outstanding > limit.saturating_sub(amt) {
+                return Ok(TER::TecPathDry);
+            }
+        }
+        let Some(new_out) = outstanding.checked_add(amt) else {
+            return Ok(TER::TecInternal);
+        };
+        outstanding = new_out;
+        sle_issuance.set_u64(sf::OUTSTANDING_AMOUNT, outstanding)?;
+    } else {
+        let tok_k = Keylet::mptoken(&iss_k.key, sender);
+        let Some(mut sle_tok) = sb.peek(&tok_k)? else {
+            return Ok(TER::TecNoAuth);
+        };
+        let bal = sle_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+        if bal < amt {
+            return Ok(TER::TecInsufficientFunds);
+        }
+        sle_tok.set_u64(sf::MPT_AMOUNT, bal - amt)?;
+        sb.update(tok_k.key, sle_tok)?;
+    }
+
+    if *receiver == issuer {
+        if outstanding < amt {
+            return Ok(TER::TecInternal);
+        }
+        sle_issuance.set_u64(sf::OUTSTANDING_AMOUNT, outstanding - amt)?;
+    } else {
+        let tok_k = Keylet::mptoken(&iss_k.key, receiver);
+        let Some(mut sle_tok) = sb.peek(&tok_k)? else {
+            return Ok(TER::TecNoAuth);
+        };
+        let bal = sle_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+        let Some(new_bal) = bal.checked_add(amt) else {
+            return Ok(TER::TecInternal);
+        };
+        if new_bal > K_MAX_MP_TOKEN_AMOUNT && !sb.rules().enabled(&feature_ids::MP_TOKENS_V2) {
+            return Ok(TER::TecInternal);
+        }
+        sle_tok.set_u64(sf::MPT_AMOUNT, new_bal)?;
+        sb.update(tok_k.key, sle_tok)?;
+    }
+
+    sb.update(iss_k.key, sle_issuance)?;
+    Ok(TER::TesSuccess)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MptEndpointCache {
+    in_amt: STAmount,
+    src_to_dst: STAmount,
+    out_amt: STAmount,
+    src_debt_dir: DebtDirection,
+}
+
+#[derive(Debug, Clone)]
+struct MptEndpointStep {
+    src: AccountId,
+    dst: AccountId,
+    mpt_id: [u8; 24],
+    is_last: bool,
+    offer_crossing: bool,
+    has_prev_step: bool,
+    cache: Option<MptEndpointCache>,
+}
+
+impl PartialEq for MptEndpointStep {
+    fn eq(&self, other: &Self) -> bool {
+        self.src == other.src && self.dst == other.dst && self.mpt_id == other.mpt_id
+    }
+}
+
+impl MptEndpointStep {
+    fn issuer(&self) -> AccountId {
+        AccountId::from_slice(&self.mpt_id[4..24]).unwrap_or(AccountId::ZERO)
+    }
+
+    fn issue(&self) -> Issue {
+        Issue::Mpt {
+            mpt_id: self.mpt_id,
+        }
+    }
+
+    fn reset_cache(&mut self, dir: DebtDirection) {
+        let z = STAmount::zero_for_issue(self.issue());
+        self.cache = Some(MptEndpointCache {
+            in_amt: z,
+            src_to_dst: z,
+            out_amt: z,
+            src_debt_dir: dir,
+        });
+    }
+
+    fn max_payment_flow(
+        &self,
+        sb: &dyn ReadView,
+    ) -> Result<(STAmount, DebtDirection), TxEngineError> {
+        let max_flow = account_holds_mpt(
+            sb,
+            &self.src,
+            &self.mpt_id,
+            FreezeHandling::IgnoreFreeze,
+            false,
+            SpendableHandling::FullBalance,
+        )?;
+        let issuer = self.issuer();
+        if self.src != issuer {
+            return Ok((max_flow, DebtDirection::Redeems));
+        }
+        if !self.has_prev_step {
+            return Ok((max_flow, DebtDirection::Issues));
+        }
+        if let Some(sle) = sb.read(&Keylet::mptoken_issuance(&self.mpt_id))? {
+            let max_amt = sle
+                .get_u64(&sf::MAXIMUM_AMOUNT)
+                .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
+            return Ok((
+                STAmount::mpt(max_amt, false, self.mpt_id)?,
+                DebtDirection::Issues,
+            ));
+        }
+        Ok((
+            STAmount::zero_for_issue(self.issue()),
+            DebtDirection::Issues,
+        ))
+    }
+
+    fn debt_direction_apply(&self, forward: bool) -> DebtDirection {
+        if forward {
+            if let Some(ref c) = self.cache {
+                return c.src_debt_dir;
+            }
+        }
+        if self.src == self.issuer() {
+            DebtDirection::Issues
+        } else {
+            DebtDirection::Redeems
+        }
+    }
+
+    fn qualities_src_redeems(
+        &self,
+        sb: &dyn ReadView,
+        prev_step: Option<&Step>,
+    ) -> Result<(u32, u32), TxEngineError> {
+        let prev_q_in = match prev_step {
+            Some(p) => p.line_quality_in(sb)?,
+            None => return Ok((QUALITY_ONE, QUALITY_ONE)),
+        };
+        Ok((prev_q_in.max(QUALITY_ONE), QUALITY_ONE))
+    }
+
+    fn qualities_src_issues(
+        &self,
+        sb: &dyn ReadView,
+        prev_dir: DebtDirection,
+    ) -> Result<(u32, u32), TxEngineError> {
+        let src_q_out = if prev_dir == DebtDirection::Redeems {
+            u32::try_from(mpt_transfer_rate(sb, &self.mpt_id)?).unwrap_or(u32::MAX)
+        } else {
+            QUALITY_ONE
+        };
+        Ok((src_q_out, QUALITY_ONE))
+    }
+
+    fn quality_upper_bound(
+        &self,
+        v: &dyn ReadView,
+        prev_dir: DebtDirection,
+        prev_step: Option<&Step>,
+    ) -> Result<(Option<Quality>, DebtDirection), TxEngineError> {
+        let dir = self.debt_direction_apply(false);
+        let (src_q_out, _dst_q_in) = if dir == DebtDirection::Redeems {
+            self.qualities_src_redeems(v, prev_step)?
+        } else {
+            self.qualities_src_issues(v, prev_dir)?
+        };
+        let one = STAmount::mpt(u64::from(QUALITY_ONE), false, self.mpt_id)?;
+        let out = STAmount::mpt(u64::from(src_q_out), false, self.mpt_id)?;
+        Ok((Some(Quality::from_amounts(&one, &out)), dir))
+    }
+
+    fn rev(
+        &mut self,
+        sb: &mut PaymentSandbox<'_>,
+        prev_step: Option<&Step>,
+        out: STAmount,
+    ) -> Result<(STAmount, STAmount), TxEngineError> {
+        self.cache = None;
+        let zero = STAmount::zero_for_issue(self.issue());
+        let (max_src_to_dst, src_debt_dir) = self.max_payment_flow(sb)?;
+        let (src_q_out, _dst_q_in) = if src_debt_dir == DebtDirection::Redeems {
+            self.qualities_src_redeems(sb, prev_step)?
+        } else {
+            let prev_dir = match prev_step {
+                Some(p) => p.debt_direction_apply(sb, false)?,
+                None => DebtDirection::Issues,
+            };
+            self.qualities_src_issues(sb, prev_dir)?
+        };
+
+        if max_src_to_dst.is_zero() || max_src_to_dst.is_negative() {
+            self.reset_cache(src_debt_dir);
+            return Ok((zero, zero));
+        }
+
+        let max_repr = mul_ratio_mpt(K_MAX_MP_TOKEN_AMOUNT, QUALITY_ONE, src_q_out, false)?;
+        let src_to_dst_val = out.mantissa().min(max_src_to_dst.mantissa()).min(max_repr);
+        let in_val = mul_ratio_mpt(src_to_dst_val, src_q_out, QUALITY_ONE, true)?;
+
+        let src_to_dst = STAmount::mpt(src_to_dst_val, false, self.mpt_id)?;
+        let in_amt = STAmount::mpt(in_val, false, self.mpt_id)?;
+
+        self.cache = Some(MptEndpointCache {
+            in_amt,
+            src_to_dst,
+            out_amt: src_to_dst,
+            src_debt_dir,
+        });
+
+        let ter = flow_mpt_send(
+            sb,
+            &self.src,
+            &self.dst,
+            &self.mpt_id,
+            src_to_dst_val,
+            self.has_prev_step,
+            self.offer_crossing && self.is_last,
+        )?;
+        if !ter.is_tes_success() {
+            self.reset_cache(src_debt_dir);
+            return Ok((zero, zero));
+        }
+        Ok((in_amt, src_to_dst))
+    }
+
+    fn set_cache_limiting(
+        &mut self,
+        fwd_in: STAmount,
+        fwd_src_to_dst: STAmount,
+        fwd_out: STAmount,
+        src_debt_dir: DebtDirection,
+    ) {
+        let Some(ref mut c) = self.cache else {
+            self.cache = Some(MptEndpointCache {
+                in_amt: fwd_in,
+                src_to_dst: fwd_src_to_dst,
+                out_amt: fwd_out,
+                src_debt_dir,
+            });
+            return;
+        };
+        if c.in_amt < fwd_in {
+            let diff = fwd_in.mantissa().saturating_sub(c.in_amt.mantissa());
+            if diff > 1 {
+                let ratio_over = c.in_amt.mantissa() == 0
+                    || (fwd_in.mantissa() as f64 / c.in_amt.mantissa() as f64) > 1.01;
+                if ratio_over {
+                    *c = MptEndpointCache {
+                        in_amt: fwd_in,
+                        src_to_dst: fwd_src_to_dst,
+                        out_amt: fwd_out,
+                        src_debt_dir,
+                    };
+                    return;
+                }
+            }
+        }
+        c.in_amt = fwd_in;
+        if fwd_src_to_dst < c.src_to_dst {
+            c.src_to_dst = fwd_src_to_dst;
+        }
+        if fwd_out < c.out_amt {
+            c.out_amt = fwd_out;
+        }
+        c.src_debt_dir = src_debt_dir;
+    }
+
+    fn fwd(
+        &mut self,
+        sb: &mut PaymentSandbox<'_>,
+        prev_step: Option<&Step>,
+        in_amt: STAmount,
+    ) -> Result<(STAmount, STAmount), TxEngineError> {
+        let zero = STAmount::zero_for_issue(self.issue());
+        let (max_src_to_dst, src_debt_dir) = self.max_payment_flow(sb)?;
+        let (src_q_out, _dst_q_in) = if src_debt_dir == DebtDirection::Redeems {
+            self.qualities_src_redeems(sb, prev_step)?
+        } else {
+            let prev_dir = match prev_step {
+                Some(p) => p.debt_direction_apply(sb, true)?,
+                None => DebtDirection::Issues,
+            };
+            self.qualities_src_issues(sb, prev_dir)?
+        };
+
+        if max_src_to_dst.is_zero() || max_src_to_dst.is_negative() {
+            self.reset_cache(src_debt_dir);
+            return Ok((zero, zero));
+        }
+
+        let src_to_dst_val = mul_ratio_mpt(in_amt.mantissa(), QUALITY_ONE, src_q_out, false)?;
+        let src_to_dst = STAmount::mpt(src_to_dst_val, false, self.mpt_id)?;
+        if src_to_dst <= max_src_to_dst {
+            self.set_cache_limiting(in_amt, src_to_dst, src_to_dst, src_debt_dir);
+        } else {
+            let Ok(actual_in_val) =
+                mul_ratio_mpt(max_src_to_dst.mantissa(), src_q_out, QUALITY_ONE, true)
+            else {
+                self.reset_cache(src_debt_dir);
+                return Ok((zero, zero));
+            };
+            let actual_in = STAmount::mpt(actual_in_val, false, self.mpt_id)?;
+            self.set_cache_limiting(actual_in, max_src_to_dst, max_src_to_dst, src_debt_dir);
+        }
+
+        let c = self.cache.clone().expect("cache populated");
+        let ter = flow_mpt_send(
+            sb,
+            &self.src,
+            &self.dst,
+            &self.mpt_id,
+            c.src_to_dst.mantissa(),
+            self.has_prev_step,
+            self.offer_crossing && self.is_last,
+        )?;
+        if !ter.is_tes_success() {
+            self.reset_cache(src_debt_dir);
+            return Ok((zero, zero));
+        }
+        Ok((c.in_amt, c.out_amt))
+    }
+}
+
+#[derive(Debug)]
+struct AmmContextInner {
+    account: AccountId,
+    multi_path: Cell<bool>,
+    amm_used: Cell<bool>,
+    amm_iters: Cell<u16>,
+}
+
+#[derive(Debug, Clone)]
+struct AmmContext(Rc<AmmContextInner>);
+
+impl AmmContext {
+    fn new(account: AccountId, multi_path: bool) -> Self {
+        Self(Rc::new(AmmContextInner {
+            account,
+            multi_path: Cell::new(multi_path),
+            amm_used: Cell::new(false),
+            amm_iters: Cell::new(0),
+        }))
+    }
+
+    fn account(&self) -> AccountId {
+        self.0.account
+    }
+
+    fn multi_path(&self) -> bool {
+        self.0.multi_path.get()
+    }
+
+    fn set_multi_path(&self, v: bool) {
+        self.0.multi_path.set(v);
+    }
+
+    fn set_amm_used(&self) {
+        self.0.amm_used.set(true);
+    }
+
+    fn clear(&self) {
+        self.0.amm_used.set(false);
+    }
+
+    fn update(&self) {
+        if self.0.amm_used.get() {
+            self.0
+                .amm_iters
+                .set(self.0.amm_iters.get().saturating_add(1));
+        }
+        self.0.amm_used.set(false);
+    }
+
+    fn cur_iters(&self) -> u16 {
+        self.0.amm_iters.get()
+    }
+
+    fn max_iters_reached(&self) -> bool {
+        self.0.amm_iters.get() >= K_MAX_AMM_ITERATIONS
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferType {
+    Clob,
+    Amm,
+}
+
+#[derive(Debug, Clone)]
+struct QualityFunction {
+    m: Number,
+    b: Number,
+    constant_quality: Option<Quality>,
+}
+
+impl QualityFunction {
+    fn clob_like(quality: Quality) -> Result<Self, TxEngineError> {
+        let rate = Number::from_amount(&quality.rate()?);
+        if rate <= Number::ZERO {
+            return Err(TxEngineError::CorruptLedgerState(
+                "QualityFunction quality rate is 0".into(),
+            ));
+        }
+        Ok(Self {
+            m: Number::ZERO,
+            b: Number::ONE / rate,
+            constant_quality: Some(quality),
+        })
+    }
+
+    fn amm(bal_in: &STAmount, bal_out: &STAmount, tfee: u16) -> Result<Self, TxEngineError> {
+        if bal_in.is_zero() || bal_in.is_negative() || bal_out.is_zero() || bal_out.is_negative() {
+            return Err(TxEngineError::CorruptLedgerState(
+                "QualityFunction AMM amounts are 0".into(),
+            ));
+        }
+        let cfee = fee_mult(tfee);
+        let p_in = Number::from_amount(bal_in);
+        let p_out = Number::from_amount(bal_out);
+        Ok(Self {
+            m: (-cfee) / p_in,
+            b: p_out * cfee / p_in,
+            constant_quality: None,
+        })
+    }
+
+    fn is_const(&self) -> bool {
+        self.constant_quality.is_some()
+    }
+
+    fn combine(&mut self, qf: &Self) {
+        self.m = self.m + self.b * qf.m;
+        self.b = self.b * qf.b;
+        if !self.m.is_zero() {
+            self.constant_quality = None;
+        }
+    }
+
+    fn out_from_avg_q(&self, quality: Quality) -> Result<Option<Number>, TxEngineError> {
+        if self.m.is_zero() {
+            return Ok(None);
+        }
+        let q_rate = Number::from_amount(&quality.rate()?);
+        if q_rate.is_zero() {
+            return Ok(None);
+        }
+        let inv = Number::ONE.div_round(q_rate, RoundingMode::Upward)?;
+        let num = inv.sub_round(self.b, RoundingMode::Upward)?;
+        let out = num.div_round(self.m, RoundingMode::Upward)?;
+        if out <= Number::ZERO {
+            Ok(None)
+        } else {
+            Ok(Some(out))
+        }
+    }
+
+    fn satisfies_avg_q(&self, quality: Quality, out: Number) -> Result<bool, TxEngineError> {
+        let q_rate = Number::from_amount(&quality.rate()?);
+        if q_rate.is_zero() {
+            return Ok(false);
+        }
+        Ok((self.m * out + self.b) >= (Number::ONE / q_rate))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AmmOffer {
+    amm_account: AccountId,
+    trading_fee: u16,
+    bal_in: STAmount,
+    bal_out: STAmount,
+    in_amt: STAmount,
+    out_amt: STAmount,
+    quality: Quality,
+    amm_ctx: AmmContext,
+}
+
+impl AmmOffer {
+    fn limit_out(
+        &self,
+        limit: &STAmount,
+        round_up: bool,
+    ) -> Result<(STAmount, STAmount), TxEngineError> {
+        if self.amm_ctx.multi_path() {
+            self.quality
+                .ceil_out_strict(&self.in_amt, &self.out_amt, limit, round_up)
+        } else {
+            let new_in = amm_swap_asset_out(&self.bal_in, &self.bal_out, limit, self.trading_fee)?;
+            Ok((new_in, *limit))
+        }
+    }
+
+    fn limit_in(
+        &self,
+        limit: &STAmount,
+        fix_reduced_v2: bool,
+    ) -> Result<(STAmount, STAmount), TxEngineError> {
+        if self.amm_ctx.multi_path() {
+            self.quality.ceil_in(
+                &self.in_amt,
+                &self.out_amt,
+                limit,
+                !fix_reduced_v2,
+                fix_reduced_v2,
+            )
+        } else {
+            let new_out = amm_swap_asset_in(&self.bal_in, &self.bal_out, limit, self.trading_fee)?;
+            Ok((*limit, new_out))
+        }
+    }
+
+    fn get_quality_func(&self) -> Result<QualityFunction, TxEngineError> {
+        if self.amm_ctx.multi_path() {
+            QualityFunction::clob_like(self.quality)
+        } else {
+            QualityFunction::amm(&self.bal_in, &self.bal_out, self.trading_fee)
+        }
+    }
+
+    fn check_invariant(
+        &self,
+        consumed_in: &STAmount,
+        consumed_out: &STAmount,
+    ) -> Result<bool, TxEngineError> {
+        if consumed_in > &self.in_amt || consumed_out > &self.out_amt {
+            return Ok(false);
+        }
+        let b_in = Number::from_amount(&self.bal_in);
+        let b_out = Number::from_amount(&self.bal_out);
+        let product = b_in * b_out;
+        let new_in = b_in + Number::from_amount(consumed_in);
+        let new_out = b_out - Number::from_amount(consumed_out);
+        let new_product = new_in * new_out;
+        if new_product >= product {
+            return Ok(true);
+        }
+        let tol = Number::new(1, -7)?;
+        Ok(crate::tx::amm_math::within_relative_distance(
+            product,
+            new_product,
+            tol,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AmmLiquidity {
+    amm_account: AccountId,
+    trading_fee: u16,
+    book_in: Issue,
+    book_out: Issue,
+    initial_balances: (STAmount, STAmount),
+    amm_ctx: AmmContext,
+}
+
+impl AmmLiquidity {
+    fn new(
+        view: &dyn ReadView,
+        amm_account: AccountId,
+        trading_fee: u16,
+        book_in: Issue,
+        book_out: Issue,
+        amm_ctx: AmmContext,
+    ) -> Result<Self, TxEngineError> {
+        let initial_balances = Self::fetch_balances_for(view, &amm_account, &book_in, &book_out)?;
+        Ok(Self {
+            amm_account,
+            trading_fee,
+            book_in,
+            book_out,
+            initial_balances,
+            amm_ctx,
+        })
+    }
+
+    fn fetch_balances_for(
+        view: &dyn ReadView,
+        amm_account: &AccountId,
+        book_in: &Issue,
+        book_out: &Issue,
+    ) -> Result<(STAmount, STAmount), TxEngineError> {
+        let mut bal_in = amm_pool_holds(view, amm_account, book_in)?;
+        let mut bal_out = amm_pool_holds(view, amm_account, book_out)?;
+        if is_issue_frozen_for_acct(view, amm_account, book_in)? {
+            bal_in = STAmount::zero_for_issue(*book_in);
+        }
+        if is_issue_frozen_for_acct(view, amm_account, book_out)? {
+            bal_out = STAmount::zero_for_issue(*book_out);
+        }
+        Ok((bal_in, bal_out))
+    }
+
+    fn max_offer(
+        &self,
+        bal_in: &STAmount,
+        bal_out: &STAmount,
+    ) -> Result<Option<AmmOffer>, TxEngineError> {
+        let pct = Number::new(99, -2)?;
+        let out_amt = Number::from_amount(bal_out)
+            .mul_round(pct, RoundingMode::ToNearest)?
+            .to_stamount(self.book_out, RoundingMode::Downward)?;
+        if out_amt.is_zero() || out_amt.is_negative() || &out_amt >= bal_out {
+            return Ok(None);
+        }
+        let in_amt = amm_swap_asset_out(bal_in, bal_out, &out_amt, self.trading_fee)?;
+        if in_amt.is_zero() || in_amt.is_negative() {
+            return Ok(None);
+        }
+        Ok(Some(AmmOffer {
+            amm_account: self.amm_account,
+            trading_fee: self.trading_fee,
+            bal_in: *bal_in,
+            bal_out: *bal_out,
+            in_amt,
+            out_amt,
+            quality: Quality::from_amounts(bal_out, bal_in),
+            amm_ctx: self.amm_ctx.clone(),
+        }))
+    }
+
+    fn generate_fib_seq_offer(
+        &self,
+        bal_in: &STAmount,
+        bal_out: &STAmount,
+    ) -> Result<Option<(STAmount, STAmount)>, TxEngineError> {
+        let init_pct = Number::new(25, -5)?; // 5 / 20000
+        let init_in = init_pct
+            .mul_round(
+                Number::from_amount(&self.initial_balances.0),
+                RoundingMode::ToNearest,
+            )?
+            .to_stamount(self.book_in, RoundingMode::Upward)?;
+        let init_out = amm_swap_asset_in(
+            &self.initial_balances.0,
+            &self.initial_balances.1,
+            &init_in,
+            self.trading_fee,
+        )?;
+        let iters = self.amm_ctx.cur_iters();
+        if iters == 0 {
+            if init_in.is_zero() || init_out.is_zero() {
+                return Ok(None);
+            }
+            return Ok(Some((init_in, init_out)));
+        }
+        let idx = usize::from(iters - 1);
+        if idx >= K_FIB_SEQ.len() {
+            return Ok(None);
+        }
+        let fib = Number::from_u64(u64::from(K_FIB_SEQ[idx]));
+        let cur_out = Number::from_amount(&init_out)
+            .mul_round(fib, RoundingMode::ToNearest)?
+            .to_stamount(self.book_out, RoundingMode::Downward)?;
+        if cur_out.is_zero() || &cur_out >= bal_out {
+            return Ok(None);
+        }
+        let cur_in = amm_swap_asset_out(bal_in, bal_out, &cur_out, self.trading_fee)?;
+        if cur_in.is_zero() || cur_in.is_negative() {
+            return Ok(None);
+        }
+        Ok(Some((cur_in, cur_out)))
+    }
+
+    fn get_offer(
+        &self,
+        view: &dyn ReadView,
+        clob_quality: Option<Quality>,
+    ) -> Result<Option<AmmOffer>, TxEngineError> {
+        if self.amm_ctx.max_iters_reached() {
+            return Ok(None);
+        }
+        let (bal_in, bal_out) =
+            Self::fetch_balances_for(view, &self.amm_account, &self.book_in, &self.book_out)?;
+        if bal_in.is_zero() || bal_in.is_negative() || bal_out.is_zero() || bal_out.is_negative() {
+            return Ok(None);
+        }
+        let spot_q = Quality::from_amounts(&bal_out, &bal_in);
+        if let Some(cq) = clob_quality {
+            let tol = Number::new(1, -7)?;
+            if !spot_q.is_better_than(cq) || spot_q.within_relative_distance(cq, tol)? {
+                return Ok(None);
+            }
+        }
+        if self.amm_ctx.multi_path() {
+            let Some((in_amt, out_amt)) = self.generate_fib_seq_offer(&bal_in, &bal_out)? else {
+                return Ok(None);
+            };
+            let q = Quality::from_amounts(&out_amt, &in_amt);
+            if let Some(cq) = clob_quality {
+                if !q.is_at_least(cq) {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(AmmOffer {
+                amm_account: self.amm_account,
+                trading_fee: self.trading_fee,
+                bal_in,
+                bal_out,
+                in_amt,
+                out_amt,
+                quality: q,
+                amm_ctx: self.amm_ctx.clone(),
+            }));
+        }
+        let Some(cq) = clob_quality else {
+            return self.max_offer(&bal_in, &bal_out);
+        };
+        let cq_rate = cq.rate()?;
+        if let Some((in_amt, out_amt)) =
+            change_spot_price_quality(&bal_in, &bal_out, cq.0, &cq_rate, self.trading_fee)?
+        {
+            return Ok(Some(AmmOffer {
+                amm_account: self.amm_account,
+                trading_fee: self.trading_fee,
+                bal_in,
+                bal_out,
+                in_amt,
+                out_amt,
+                quality: Quality::from_amounts(&out_amt, &in_amt),
+                amm_ctx: self.amm_ctx.clone(),
+            }));
+        }
+        if view.rules().enabled(&feature_ids::FIX_AM_MV1_2) {
+            if let Some(max_amm) = self.max_offer(&bal_in, &bal_out)? {
+                if max_amm.quality.is_better_than(cq) {
+                    return Ok(Some(max_amm));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+enum ActiveOffer {
+    Clob {
+        offer_key: Hash256,
+        offer_sle: STObject,
+        quality: Quality,
+        in_amt: STAmount,
+        out_amt: STAmount,
+        funded: bool,
+    },
+    Amm(AmmOffer),
+}
+
+impl ActiveOffer {
+    fn owner(&self) -> AccountId {
+        match self {
+            Self::Clob { offer_sle, .. } => offer_sle
+                .get_account(&sf::ACCOUNT)
+                .unwrap_or(AccountId::ZERO),
+            Self::Amm(a) => a.amm_account,
+        }
+    }
+
+    fn quality(&self) -> Quality {
+        match self {
+            Self::Clob { quality, .. } => *quality,
+            Self::Amm(a) => a.quality,
+        }
+    }
+
+    fn is_funded(&self) -> bool {
+        match self {
+            Self::Clob { funded, .. } => *funded,
+            Self::Amm(_) => true,
+        }
+    }
+
+    fn is_amm(&self) -> bool {
+        matches!(self, Self::Amm(_))
+    }
+
+    fn adjust_rates(&self, ofr_in_rate: u32, ofr_out_rate: u32) -> (u32, u32) {
+        match self {
+            Self::Clob { .. } => (ofr_in_rate, ofr_out_rate),
+            Self::Amm(_) => (ofr_in_rate, QUALITY_ONE),
+        }
+    }
+
+    fn limit_out(
+        &self,
+        in_amt: &STAmount,
+        out_amt: &STAmount,
+        limit: &STAmount,
+        round_up: bool,
+    ) -> Result<(STAmount, STAmount), TxEngineError> {
+        match self {
+            Self::Clob { quality, .. } => quality.ceil_out_strict(in_amt, out_amt, limit, round_up),
+            Self::Amm(a) => a.limit_out(limit, round_up),
+        }
+    }
+
+    fn limit_in(
+        &self,
+        in_amt: &STAmount,
+        out_amt: &STAmount,
+        limit: &STAmount,
+        fix_reduced_v2: bool,
+    ) -> Result<(STAmount, STAmount), TxEngineError> {
+        match self {
+            Self::Clob { quality, .. } => {
+                quality.ceil_in(in_amt, out_amt, limit, !fix_reduced_v2, fix_reduced_v2)
+            }
+            Self::Amm(a) => a.limit_in(limit, fix_reduced_v2),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BookStep {
     book_in: Issue,
@@ -853,10 +1788,14 @@ struct BookStep {
     domain: Option<Hash256>,
     strand_src: AccountId,
     strand_dst: AccountId,
+    strand_deliver: Issue,
     owner_pays_transfer_fee: bool,
     offer_crossing: OfferCrossing,
     default_path: bool,
+    has_prev_step: bool,
     quality_threshold: Option<Quality>,
+    max_in: Option<u64>,
+    amm_liquidity: Option<AmmLiquidity>,
     inactive: bool,
     offers_used: u32,
     cache_in: Option<STAmount>,
@@ -868,6 +1807,13 @@ impl PartialEq for BookStep {
         self.book_in == other.book_in
             && self.book_out == other.book_out
             && self.domain == other.domain
+    }
+}
+
+fn can_mpt_trade_issue(view: &dyn ReadView, issue: &Issue) -> Result<bool, TxEngineError> {
+    match issue {
+        Issue::Mpt { mpt_id } => Ok(can_mpt_trade(view, mpt_id)?.is_tes_success()),
+        _ => Ok(true),
     }
 }
 
@@ -886,7 +1832,45 @@ impl BookStep {
                     transfer_rate(view, issuer)
                 }
             }
-            Issue::Mpt { .. } => Ok(QUALITY_ONE),
+            Issue::Mpt { mpt_id } => {
+                let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                if *issue == self.strand_deliver && issuer == self.strand_dst {
+                    Ok(QUALITY_ONE)
+                } else {
+                    Ok(u32::try_from(mpt_transfer_rate(view, mpt_id)?).unwrap_or(u32::MAX))
+                }
+            }
+        }
+    }
+
+    fn quality_threshold_for(&self, lob_q: Quality) -> Option<Quality> {
+        if self.offer_crossing != OfferCrossing::No
+            && self
+                .amm_liquidity
+                .as_ref()
+                .is_some_and(|a| !a.amm_ctx.multi_path())
+            && self
+                .quality_threshold
+                .is_some_and(|qt| qt.is_better_than(lob_q))
+        {
+            None
+        } else {
+            Some(lob_q)
+        }
+    }
+
+    fn get_amm_offer(
+        &self,
+        view: &dyn ReadView,
+        clob_quality: Option<Quality>,
+    ) -> Result<Option<AmmOffer>, TxEngineError> {
+        if self.domain.is_some() && view.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0) {
+            return Ok(None);
+        }
+        if let Some(ref amm) = self.amm_liquidity {
+            amm.get_offer(view, clob_quality)
+        } else {
+            Ok(None)
         }
     }
 
@@ -903,6 +1887,62 @@ impl BookStep {
         Ok(None)
     }
 
+    fn tip_offer(
+        &self,
+        view: &dyn ReadView,
+    ) -> Result<Option<(Quality, OfferType, Option<AmmOffer>)>, TxEngineError> {
+        let lob_q = self.tip_quality(view)?;
+        let qt = lob_q.and_then(|q| self.quality_threshold_for(q));
+        if let Some(amm_ofr) = self.get_amm_offer(view, qt)? {
+            if lob_q.is_none_or(|lq| amm_ofr.quality.is_better_than(lq)) {
+                return Ok(Some((amm_ofr.quality, OfferType::Amm, Some(amm_ofr))));
+            }
+        }
+        Ok(lob_q.map(|q| (q, OfferType::Clob, None)))
+    }
+
+    fn adjust_quality_with_fees(
+        &self,
+        v: &dyn ReadView,
+        ofr_q: Quality,
+        prev_dir: DebtDirection,
+        offer_type: OfferType,
+    ) -> Result<Quality, TxEngineError> {
+        if self.offer_crossing == OfferCrossing::No {
+            let tr_in = if prev_dir == DebtDirection::Redeems {
+                self.book_rate(v, &self.book_in)?
+            } else {
+                QUALITY_ONE
+            };
+            let tr_out = if self.owner_pays_transfer_fee && offer_type == OfferType::Clob {
+                self.book_rate(v, &self.book_out)?
+            } else {
+                QUALITY_ONE
+            };
+            let tr_out_amt = STAmount::xrp(u64::from(tr_out))?;
+            let tr_in_amt = STAmount::xrp(u64::from(tr_in))?;
+            let q1 = Quality::from_amounts(&tr_out_amt, &tr_in_amt);
+            Quality::composed(q1, ofr_q)
+        } else if offer_type == OfferType::Clob
+            || self
+                .amm_liquidity
+                .as_ref()
+                .is_some_and(|a| a.amm_ctx.multi_path())
+        {
+            Ok(ofr_q)
+        } else {
+            let tr_in = if prev_dir == DebtDirection::Redeems {
+                self.book_rate(v, &self.book_in)?
+            } else {
+                QUALITY_ONE
+            };
+            let tr_out_amt = STAmount::xrp(u64::from(QUALITY_ONE))?;
+            let tr_in_amt = STAmount::xrp(u64::from(tr_in))?;
+            let q1 = Quality::from_amounts(&tr_out_amt, &tr_in_amt);
+            Quality::composed(q1, ofr_q)
+        }
+    }
+
     fn quality_upper_bound(
         &self,
         view: &dyn ReadView,
@@ -913,28 +1953,43 @@ impl BookStep {
         } else {
             DebtDirection::Redeems
         };
-        let Some(tip_q) = self.tip_quality(view)? else {
+        let Some((tip_q, offer_type, _)) = self.tip_offer(view)? else {
             return Ok((None, dir));
         };
-        let q = if self.offer_crossing == OfferCrossing::No {
-            let tr_in = if prev_dir == DebtDirection::Redeems {
-                self.book_rate(view, &self.book_in)?
-            } else {
-                QUALITY_ONE
-            };
-            let tr_out = if self.owner_pays_transfer_fee {
-                self.book_rate(view, &self.book_out)?
-            } else {
-                QUALITY_ONE
-            };
-            let tr_out_amt = STAmount::xrp(u64::from(tr_out))?;
-            let tr_in_amt = STAmount::xrp(u64::from(tr_in))?;
-            let q1 = Quality::from_amounts(&tr_out_amt, &tr_in_amt);
-            Quality::composed(q1, tip_q)?
-        } else {
-            tip_q
-        };
+        let q = self.adjust_quality_with_fees(view, tip_q, prev_dir, offer_type)?;
         Ok((Some(q), dir))
+    }
+
+    fn get_quality_func(
+        &self,
+        view: &dyn ReadView,
+        prev_dir: DebtDirection,
+    ) -> Result<(Option<QualityFunction>, DebtDirection), TxEngineError> {
+        let dir = if self.owner_pays_transfer_fee {
+            DebtDirection::Issues
+        } else {
+            DebtDirection::Redeems
+        };
+        let Some((tip_q, offer_type, amm_opt)) = self.tip_offer(view)? else {
+            return Ok((None, dir));
+        };
+        if let Some(amm_ofr) = amm_opt {
+            let qf_inner = amm_ofr.get_quality_func()?;
+            if !qf_inner.is_const() {
+                let q_one = Quality::one();
+                let q_adj = self.adjust_quality_with_fees(view, q_one, prev_dir, OfferType::Amm)?;
+                if q_adj == q_one {
+                    return Ok((Some(qf_inner), dir));
+                }
+                let mut qf = QualityFunction::clob_like(q_adj)?;
+                qf.combine(&qf_inner);
+                return Ok((Some(qf), dir));
+            }
+            let q = self.adjust_quality_with_fees(view, tip_q, prev_dir, OfferType::Amm)?;
+            return Ok((Some(QualityFunction::clob_like(q)?), dir));
+        }
+        let q = self.adjust_quality_with_fees(view, tip_q, prev_dir, offer_type)?;
+        Ok((Some(QualityFunction::clob_like(q)?), dir))
     }
 
     fn get_ofr_in_rate(
@@ -959,6 +2014,7 @@ impl BookStep {
     }
 
     fn send_asset(
+        &self,
         sb: &mut PaymentSandbox<'_>,
         from: &AccountId,
         to: &AccountId,
@@ -1013,8 +2069,47 @@ impl BookStep {
                 let amt = with_issue(*amount, *issue);
                 ripple_credit(sb, from, to, &amt)
             }
-            Issue::Mpt { .. } => Ok(TER::TemDisabled),
+            Issue::Mpt { mpt_id } => flow_mpt_send(
+                sb,
+                from,
+                to,
+                mpt_id,
+                amount.mantissa(),
+                self.has_prev_step,
+                true,
+            ),
         }
+    }
+
+    fn check_mpt_dex(
+        &self,
+        view: &dyn ReadView,
+        owner: &AccountId,
+        prev_is_book: bool,
+    ) -> Result<bool, TxEngineError> {
+        if !can_mpt_trade_issue(view, &self.book_in)? || !can_mpt_trade_issue(view, &self.book_out)?
+        {
+            return Ok(false);
+        }
+        if let Issue::Mpt { mpt_id } = self.book_in {
+            if self.has_prev_step
+                && owner.as_bytes() != &mpt_id[4..24]
+                && !prev_is_book
+                && !can_mpt_transfer(view, &mpt_id, owner, owner)?.is_tes_success()
+            {
+                return Ok(false);
+            }
+        }
+        if let Issue::Mpt { mpt_id } = self.book_out {
+            if !(self.strand_deliver == self.book_out
+                && self.strand_dst.as_bytes() == &mpt_id[4..24])
+                && owner.as_bytes() != &mpt_id[4..24]
+                && !can_mpt_transfer(view, &mpt_id, owner, owner)?.is_tes_success()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn book_tip_next(
@@ -1091,6 +2186,181 @@ impl BookStep {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn next_clob_offer(
+        &self,
+        sb: &mut PaymentSandbox<'_>,
+        af_view: &PaymentSandbox<'_>,
+        ofrs_to_rm: &mut Vec<Hash256>,
+        pending_delete: &mut Option<(Hash256, STObject)>,
+        book_cursor: &mut Hash256,
+        book_end: &Hash256,
+        offers_used: &mut u32,
+    ) -> Result<Option<(ActiveOffer, Option<STAmount>)>, TxEngineError> {
+        loop {
+            if let Some((del_key, del_sle)) = pending_delete.take() {
+                let _ = offer_delete(sb, del_key, del_sle)?;
+            }
+
+            let Some(BookTipEntry {
+                dir_key,
+                page_num,
+                quality: tip_q,
+                offer_key,
+                offer_sle: maybe_offer_sle,
+            }) = Self::book_tip_next(sb, book_cursor, book_end)?
+            else {
+                return Ok(None);
+            };
+
+            if *offers_used >= K_MAX_OFFERS_PER_STEP {
+                return Ok(None);
+            }
+            *offers_used = offers_used.saturating_add(1);
+
+            let Some(offer_sle) = maybe_offer_sle else {
+                let _ = crate::directory::dir_remove(
+                    sb,
+                    &Keylet::new(dir_key, LedgerEntryType::DirectoryNode),
+                    page_num,
+                    &offer_key,
+                    false,
+                )?;
+                continue;
+            };
+
+            if let Some(exp) = offer_sle.get_u32(&sf::EXPIRATION) {
+                if exp <= sb.parent_close_time() {
+                    ofrs_to_rm.push(offer_key);
+                    *pending_delete = Some((offer_key, offer_sle));
+                    continue;
+                }
+            }
+
+            let (Some(ofr_in), Some(ofr_out)) = (
+                offer_sle.get_amount(&sf::TAKER_PAYS),
+                offer_sle.get_amount(&sf::TAKER_GETS),
+            ) else {
+                ofrs_to_rm.push(offer_key);
+                *pending_delete = Some((offer_key, offer_sle));
+                continue;
+            };
+
+            if ofr_in.is_zero()
+                || ofr_in.is_negative()
+                || ofr_out.is_zero()
+                || ofr_out.is_negative()
+            {
+                ofrs_to_rm.push(offer_key);
+                *pending_delete = Some((offer_key, offer_sle));
+                continue;
+            }
+
+            let Some(owner) = offer_sle.get_account(&sf::ACCOUNT) else {
+                ofrs_to_rm.push(offer_key);
+                *pending_delete = Some((offer_key, offer_sle));
+                continue;
+            };
+
+            match self.book_in {
+                Issue::Iou { currency, issuer } => {
+                    if is_deep_frozen(sb, &owner, &currency, &issuer)? {
+                        ofrs_to_rm.push(offer_key);
+                        *pending_delete = Some((offer_key, offer_sle));
+                        continue;
+                    }
+                }
+                Issue::Mpt { mpt_id } => {
+                    if is_mpt_frozen(sb, &owner, &mpt_id)? {
+                        ofrs_to_rm.push(offer_key);
+                        *pending_delete = Some((offer_key, offer_sle));
+                        continue;
+                    }
+                }
+                Issue::Xrp => {}
+            }
+
+            if let Some(dom) = self.domain {
+                if sb.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0)
+                    && offer_sle.get_h256(&sf::DOMAIN_ID) != Some(dom)
+                {
+                    return Err(TxEngineError::CorruptLedgerState(
+                        "Offer domain mismatch".into(),
+                    ));
+                }
+                if (!sb.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0) || self.domain.is_some())
+                    && offer_sle.contains(&sf::DOMAIN_ID)
+                    && !offer_in_domain(sb, &offer_sle, dom)?
+                {
+                    ofrs_to_rm.push(offer_key);
+                    *pending_delete = Some((offer_key, offer_sle));
+                    continue;
+                }
+            } else if !sb.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0)
+                && offer_sle.contains(&sf::DOMAIN_ID)
+            {
+                if let Some(dom) = offer_sle.get_h256(&sf::DOMAIN_ID) {
+                    if !offer_in_domain(sb, &offer_sle, dom)? {
+                        ofrs_to_rm.push(offer_key);
+                        *pending_delete = Some((offer_key, offer_sle));
+                        continue;
+                    }
+                }
+            }
+
+            let is_iou_issuer =
+                matches!(self.book_out, Issue::Iou { issuer, .. } if issuer == owner);
+            let owner_funds = if is_iou_issuer {
+                ofr_out
+            } else {
+                account_funds(sb, &owner, &ofr_out, FreezeHandling::ZeroIfFrozen)?
+            };
+
+            if !is_iou_issuer && (owner_funds.is_zero() || owner_funds.is_negative()) {
+                let orig_funds =
+                    account_funds(af_view, &owner, &ofr_out, FreezeHandling::ZeroIfFrozen)?;
+                if orig_funds == owner_funds {
+                    ofrs_to_rm.push(offer_key);
+                }
+                *pending_delete = Some((offer_key, offer_sle));
+                continue;
+            }
+
+            if sb
+                .rules()
+                .enabled(&feature_ids::FIX_RM_SMALL_INCREASED_Q_OFFERS)
+                && Self::should_rm_small_increased_q_offer(
+                    &ofr_in,
+                    &ofr_out,
+                    tip_q,
+                    &owner,
+                    &self.book_out,
+                    &owner_funds,
+                )?
+            {
+                ofrs_to_rm.push(offer_key);
+                *pending_delete = Some((offer_key, offer_sle));
+                continue;
+            }
+
+            return Ok(Some((
+                ActiveOffer::Clob {
+                    offer_key,
+                    offer_sle,
+                    quality: tip_q,
+                    in_amt: ofr_in,
+                    out_amt: ofr_out,
+                    funded: is_iou_issuer,
+                },
+                if is_iou_issuer {
+                    None
+                } else {
+                    Some(owner_funds)
+                },
+            )));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn for_each_offer<F>(
         &mut self,
         sb: &mut PaymentSandbox<'_>,
@@ -1104,8 +2374,7 @@ impl BookStep {
     where
         F: FnMut(
             &mut PaymentSandbox<'_>,
-            &mut STObject,
-            Hash256,
+            &mut ActiveOffer,
             Quality,
             STAmount,
             STAmount,
@@ -1126,6 +2395,10 @@ impl BookStep {
         } else {
             QUALITY_ONE
         };
+        let is_mpt_in = matches!(self.book_in, Issue::Mpt { .. });
+        let is_mpt_out = matches!(self.book_out, Issue::Mpt { .. });
+        let mpt_v2 = sb.rules().enabled(&feature_ids::MP_TOKENS_V2);
+        let fix_reduced_v2 = sb.rules().enabled(&feature_ids::FIX_REDUCED_OFFERS_V2);
 
         let base = self.book_base();
         let book_end = Keylet::next(&base).key;
@@ -1136,150 +2409,21 @@ impl BookStep {
         let mut ofr_q: Option<Quality> = None;
         let mut offers_used: u32 = 0;
 
-        loop {
-            if let Some((del_key, del_sle)) = pending_delete.take() {
-                let _ = offer_delete(sb, del_key, del_sle)?;
-            }
-
-            let Some(BookTipEntry {
-                dir_key,
-                page_num,
-                quality: tip_q,
-                offer_key,
-                offer_sle: maybe_offer_sle,
-            }) = Self::book_tip_next(sb, &mut book_cursor, &book_end)?
-            else {
-                break;
-            };
-
-            if offers_used >= K_MAX_OFFERS_PER_STEP {
-                break;
-            }
-            offers_used = offers_used.saturating_add(1);
-
-            let Some(mut offer_sle) = maybe_offer_sle else {
-                // Missing offer SLE: unlink directory entry directly.
-                let _ = crate::directory::dir_remove(
-                    sb,
-                    &Keylet::new(dir_key, LedgerEntryType::DirectoryNode),
-                    page_num,
-                    &offer_key,
-                    false,
-                )?;
-                continue;
-            };
-
-            if let Some(exp) = offer_sle.get_u32(&sf::EXPIRATION) {
-                if exp <= sb.parent_close_time() {
-                    ofrs_to_rm.push(offer_key);
-                    pending_delete = Some((offer_key, offer_sle));
-                    continue;
-                }
-            }
-
-            let (Some(ofr_in), Some(ofr_out)) = (
-                offer_sle.get_amount(&sf::TAKER_PAYS),
-                offer_sle.get_amount(&sf::TAKER_GETS),
-            ) else {
-                ofrs_to_rm.push(offer_key);
-                pending_delete = Some((offer_key, offer_sle));
-                continue;
-            };
-
-            if ofr_in.is_zero()
-                || ofr_in.is_negative()
-                || ofr_out.is_zero()
-                || ofr_out.is_negative()
-            {
-                ofrs_to_rm.push(offer_key);
-                pending_delete = Some((offer_key, offer_sle));
-                continue;
-            }
-
-            let Some(owner) = offer_sle.get_account(&sf::ACCOUNT) else {
-                ofrs_to_rm.push(offer_key);
-                pending_delete = Some((offer_key, offer_sle));
-                continue;
-            };
-
-            if let Issue::Iou { currency, issuer } = self.book_in {
-                if is_deep_frozen(sb, &owner, &currency, &issuer)? {
-                    ofrs_to_rm.push(offer_key);
-                    pending_delete = Some((offer_key, offer_sle));
-                    continue;
-                }
-            }
-
-            if let Some(dom) = self.domain {
-                if sb.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0)
-                    && offer_sle.get_h256(&sf::DOMAIN_ID) != Some(dom)
-                {
-                    return Err(TxEngineError::CorruptLedgerState(
-                        "Offer domain mismatch".into(),
-                    ));
-                }
-                if (!sb.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0) || self.domain.is_some())
-                    && offer_sle.contains(&sf::DOMAIN_ID)
-                    && !offer_in_domain(sb, &offer_sle, dom)?
-                {
-                    ofrs_to_rm.push(offer_key);
-                    pending_delete = Some((offer_key, offer_sle));
-                    continue;
-                }
-            } else if !sb.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0)
-                && offer_sle.contains(&sf::DOMAIN_ID)
-            {
-                if let Some(dom) = offer_sle.get_h256(&sf::DOMAIN_ID) {
-                    if !offer_in_domain(sb, &offer_sle, dom)? {
-                        ofrs_to_rm.push(offer_key);
-                        pending_delete = Some((offer_key, offer_sle));
-                        continue;
-                    }
-                }
-            }
-
-            let is_iou_issuer =
-                matches!(self.book_out, Issue::Iou { issuer, .. } if issuer == owner);
-            let owner_funds = if is_iou_issuer {
-                ofr_out
-            } else {
-                account_funds(sb, &owner, &ofr_out, FreezeHandling::ZeroIfFrozen)?
-            };
-
-            if !is_iou_issuer && (owner_funds.is_zero() || owner_funds.is_negative()) {
-                let orig_funds =
-                    account_funds(af_view, &owner, &ofr_out, FreezeHandling::ZeroIfFrozen)?;
-                if orig_funds == owner_funds {
-                    ofrs_to_rm.push(offer_key);
-                }
-                pending_delete = Some((offer_key, offer_sle));
-                continue;
-            }
-
-            if sb
-                .rules()
-                .enabled(&feature_ids::FIX_RM_SMALL_INCREASED_Q_OFFERS)
-                && Self::should_rm_small_increased_q_offer(
-                    &ofr_in,
-                    &ofr_out,
-                    tip_q,
-                    &owner,
-                    &self.book_out,
-                    &owner_funds,
-                )?
-            {
-                ofrs_to_rm.push(offer_key);
-                pending_delete = Some((offer_key, offer_sle));
-                continue;
-            }
+        let mut exec_offer = |sb: &mut PaymentSandbox<'_>,
+                              ofrs_to_rm: &mut Vec<Hash256>,
+                              pending_delete: &mut Option<(Hash256, STObject)>,
+                              mut offer: ActiveOffer,
+                              owner_funds_opt: Option<STAmount>|
+         -> Result<bool, TxEngineError> {
+            let owner = offer.owner();
+            let tip_q = offer.quality();
 
             match ofr_q {
                 None => ofr_q = Some(tip_q),
-                Some(q) if q != tip_q => break,
+                Some(q) if q != tip_q => return Ok(false),
                 _ => {}
             }
 
-            // Self-crossing limit check (`limitSelfCrossQuality`)
             if self.offer_crossing != OfferCrossing::No
                 && self.default_path
                 && self
@@ -1288,21 +2432,45 @@ impl BookStep {
                 && self.strand_src == owner
                 && self.strand_dst == owner
             {
-                ofrs_to_rm.push(offer_key);
-                pending_delete = Some((offer_key, offer_sle));
+                if let ActiveOffer::Clob {
+                    offer_key,
+                    offer_sle,
+                    ..
+                } = offer
+                {
+                    ofrs_to_rm.push(offer_key);
+                    *pending_delete = Some((offer_key, offer_sle));
+                }
                 if !offer_attempted {
                     ofr_q = None;
                 }
-                continue;
+                return Ok(true);
             }
 
-            if !check_require_auth_iou(af_view, &self.book_in, &owner)? {
-                ofrs_to_rm.push(offer_key);
-                pending_delete = Some((offer_key, offer_sle));
-                if !offer_attempted {
-                    ofr_q = None;
+            {
+                let apply_view: &dyn ReadView = if mpt_v2 { sb } else { af_view };
+                let auth_ok = match self.book_in {
+                    Issue::Xrp => true,
+                    Issue::Iou { .. } => check_require_auth_iou(apply_view, &self.book_in, &owner)?,
+                    Issue::Mpt { mpt_id } => {
+                        is_mpt_authorized(apply_view, &owner, &mpt_id, true)?.is_tes_success()
+                    }
+                };
+                if !auth_ok || !self.check_mpt_dex(sb, &owner, prev_is_book)? {
+                    if let ActiveOffer::Clob {
+                        offer_key,
+                        offer_sle,
+                        ..
+                    } = offer
+                    {
+                        ofrs_to_rm.push(offer_key);
+                        *pending_delete = Some((offer_key, offer_sle));
+                    }
+                    if !offer_attempted {
+                        ofr_q = None;
+                    }
+                    return Ok(true);
                 }
-                continue;
             }
 
             if self.offer_crossing != OfferCrossing::No
@@ -1311,31 +2479,171 @@ impl BookStep {
                     .quality_threshold
                     .is_some_and(|qt| !tip_q.is_at_least(qt))
             {
-                break;
+                return Ok(false);
             }
 
-            let ofr_in_rate = self.get_ofr_in_rate(prev_direct_src, &owner, tr_in);
-            let ofr_out_rate = self.get_ofr_out_rate(prev_is_book, &owner, tr_out);
+            let (ofr_in_rate, ofr_out_rate) = offer.adjust_rates(
+                self.get_ofr_in_rate(prev_direct_src, &owner, tr_in),
+                self.get_ofr_out_rate(prev_is_book, &owner, tr_out),
+            );
 
-            let (mut adj_ofr_in, mut adj_ofr_out) = (ofr_in, ofr_out);
-            let mut stp_in = multiply_rate(&adj_ofr_in, ofr_in_rate, true)?;
+            let (ofr_in, ofr_out) = match &offer {
+                ActiveOffer::Clob {
+                    in_amt, out_amt, ..
+                } => (*in_amt, *out_amt),
+                ActiveOffer::Amm(a) => (a.in_amt, a.out_amt),
+            };
+
+            let mut adj_ofr_in = ofr_in;
+            let mut adj_ofr_out = ofr_out;
+            let cap_in_mpt = self.has_prev_step
+                && self.max_in.is_some()
+                && owner != self.book_in.issuer_or_zero();
+            let capped_in = if cap_in_mpt {
+                let m = self.max_in.expect("checked");
+                if adj_ofr_in.mantissa() > m {
+                    if let Issue::Mpt { mpt_id } = self.book_in {
+                        STAmount::mpt(m, false, mpt_id)?
+                    } else {
+                        adj_ofr_in
+                    }
+                } else {
+                    adj_ofr_in
+                }
+            } else {
+                adj_ofr_in
+            };
+
+            let stp_in_res = multiply_rate(&capped_in, ofr_in_rate, true);
+            let mut stp_in = match stp_in_res {
+                Ok(v) => v,
+                Err(_e) if mpt_v2 && !offer.is_amm() => {
+                    if let ActiveOffer::Clob {
+                        offer_key,
+                        offer_sle,
+                        ..
+                    } = offer
+                    {
+                        ofrs_to_rm.push(offer_key);
+                        *pending_delete = Some((offer_key, offer_sle));
+                    }
+                    return Ok(true);
+                }
+                Err(e) => return Err(e),
+            };
             let mut stp_out = adj_ofr_out;
-            let mut owner_gives = multiply_rate(&adj_ofr_out, ofr_out_rate, false)?;
 
-            if !is_iou_issuer && owner_funds < owner_gives {
-                owner_gives = owner_funds;
-                stp_out = divide_rate(&owner_gives, ofr_out_rate, false)?;
-                (adj_ofr_in, adj_ofr_out) =
-                    tip_q.ceil_out_strict(&adj_ofr_in, &adj_ofr_out, &stp_out, false)?;
-                stp_out = adj_ofr_out;
-                stp_in = multiply_rate(&adj_ofr_in, ofr_in_rate, true)?;
+            let gross_out_res = multiply_rate(&adj_ofr_out, ofr_out_rate, is_mpt_out);
+            let (mut owner_gives, gross_ok) = match gross_out_res {
+                Ok(g) => (g, true),
+                Err(_) if is_mpt_out => (adj_ofr_out, false),
+                Err(e) => return Err(e),
+            };
+
+            if !offer.is_funded() {
+                let owner_funds = owner_funds_opt.expect("clob unfunded check");
+                if !gross_ok || owner_funds < owner_gives {
+                    owner_gives = owner_funds;
+                    stp_out = divide_rate(&owner_gives, ofr_out_rate, false)?;
+                    (adj_ofr_in, adj_ofr_out) =
+                        offer.limit_out(&adj_ofr_in, &adj_ofr_out, &stp_out, false)?;
+                    stp_out = adj_ofr_out;
+                    let capped_again = if cap_in_mpt {
+                        let m = self.max_in.expect("checked");
+                        if adj_ofr_in.mantissa() > m {
+                            if let Issue::Mpt { mpt_id } = self.book_in {
+                                STAmount::mpt(m, false, mpt_id)?
+                            } else {
+                                adj_ofr_in
+                            }
+                        } else {
+                            adj_ofr_in
+                        }
+                    } else {
+                        adj_ofr_in
+                    };
+                    stp_in = multiply_rate(&capped_again, ofr_in_rate, true)?;
+                    if mpt_v2
+                        && (stp_out.is_zero()
+                            || stp_out.is_negative()
+                            || adj_ofr_in.is_zero()
+                            || adj_ofr_in.is_negative())
+                    {
+                        if let ActiveOffer::Clob {
+                            offer_key,
+                            offer_sle,
+                            ..
+                        } = offer
+                        {
+                            ofrs_to_rm.push(offer_key);
+                            *pending_delete = Some((offer_key, offer_sle));
+                        }
+                        return Ok(true);
+                    }
+                    if is_mpt_out {
+                        owner_gives = multiply_rate(&stp_out, ofr_out_rate, true)?;
+                    }
+                }
+            }
+
+            if is_mpt_in {
+                if let Issue::Mpt { mpt_id } = self.book_in {
+                    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                    if owner != issuer {
+                        if !self.has_prev_step {
+                            let avail = account_holds_mpt(
+                                sb,
+                                &issuer,
+                                &mpt_id,
+                                FreezeHandling::IgnoreFreeze,
+                                false,
+                                SpendableHandling::FullBalance,
+                            )?;
+                            if avail.is_zero() || avail.is_negative() {
+                                return Ok(false);
+                            }
+                            if stp_in > avail {
+                                let lim = Self::limit_step_in(
+                                    &offer,
+                                    adj_ofr_in,
+                                    adj_ofr_out,
+                                    ofr_in_rate,
+                                    ofr_out_rate,
+                                    avail,
+                                    fix_reduced_v2,
+                                    is_mpt_out,
+                                )?;
+                                adj_ofr_in = lim.0;
+                                adj_ofr_out = lim.1;
+                                stp_in = lim.2;
+                                stp_out = lim.3;
+                                owner_gives = lim.4;
+                            }
+                        } else if let Some(max_in_u64) = self.max_in {
+                            if adj_ofr_in.mantissa() > max_in_u64 {
+                                let cap_amt = STAmount::mpt(max_in_u64, false, mpt_id)?;
+                                let (ni, no) = offer.limit_in(
+                                    &adj_ofr_in,
+                                    &adj_ofr_out,
+                                    &cap_amt,
+                                    fix_reduced_v2,
+                                )?;
+                                adj_ofr_in = ni;
+                                adj_ofr_out = no;
+                                stp_out = adj_ofr_out;
+                                owner_gives =
+                                    multiply_rate(&adj_ofr_out, ofr_out_rate, is_mpt_out)?;
+                                stp_in = multiply_rate(&adj_ofr_in, ofr_in_rate, true)?;
+                            }
+                        }
+                    }
+                }
             }
 
             offer_attempted = true;
             let (continue_stepping, fully_consumed) = callback(
                 sb,
-                &mut offer_sle,
-                offer_key,
+                &mut offer,
                 tip_q,
                 adj_ofr_in,
                 adj_ofr_out,
@@ -1347,10 +2655,60 @@ impl BookStep {
             )?;
 
             if fully_consumed {
-                pending_delete = Some((offer_key, offer_sle));
+                if let ActiveOffer::Clob {
+                    offer_key,
+                    offer_sle,
+                    ..
+                } = offer
+                {
+                    *pending_delete = Some((offer_key, offer_sle));
+                }
             }
-            if !continue_stepping {
-                break;
+            Ok(continue_stepping)
+        };
+
+        let first_clob = self.next_clob_offer(
+            sb,
+            af_view,
+            ofrs_to_rm,
+            &mut pending_delete,
+            &mut book_cursor,
+            &book_end,
+            &mut offers_used,
+        )?;
+        let lob_q = first_clob.as_ref().map(|(o, _)| o.quality());
+
+        let mut keep_going = true;
+        if self.domain.is_none() {
+            let qt = lob_q.and_then(|q| self.quality_threshold_for(q));
+            if let Some(amm_ofr) = self.get_amm_offer(sb, qt)? {
+                keep_going = exec_offer(
+                    sb,
+                    ofrs_to_rm,
+                    &mut pending_delete,
+                    ActiveOffer::Amm(amm_ofr),
+                    None,
+                )?;
+            }
+        }
+
+        if keep_going {
+            if let Some((clob0, funds0)) = first_clob {
+                if exec_offer(sb, ofrs_to_rm, &mut pending_delete, clob0, funds0)? {
+                    while let Some((clob, funds)) = self.next_clob_offer(
+                        sb,
+                        af_view,
+                        ofrs_to_rm,
+                        &mut pending_delete,
+                        &mut book_cursor,
+                        &book_end,
+                        &mut offers_used,
+                    )? {
+                        if !exec_offer(sb, ofrs_to_rm, &mut pending_delete, clob, funds)? {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -1369,88 +2727,108 @@ impl BookStep {
     fn consume_offer(
         &self,
         sb: &mut PaymentSandbox<'_>,
-        offer_sle: &mut STObject,
-        offer_key: Hash256,
+        offer: &mut ActiveOffer,
         consumed_in: STAmount,
         consumed_out: STAmount,
         owner_gives: STAmount,
     ) -> Result<bool, TxEngineError> {
-        let owner = offer_sle
-            .get_account(&sf::ACCOUNT)
-            .ok_or(TxEngineError::MissingField("Account"))?;
+        let owner = offer.owner();
         let issuer_in = self.book_in.issuer_or_zero();
         let issuer_out = self.book_out.issuer_or_zero();
 
-        let dr = Self::send_asset(sb, &issuer_in, &owner, &self.book_in, &consumed_in)?;
+        if let ActiveOffer::Amm(ref amm) = offer {
+            if !amm.check_invariant(&consumed_in, &consumed_out)? {
+                return Err(TxEngineError::CorruptLedgerState(
+                    "AMM offer invariant check failed".into(),
+                ));
+            }
+        }
+
+        let dr = self.send_asset(sb, &issuer_in, &owner, &self.book_in, &consumed_in)?;
         if !dr.is_tes_success() {
             return Err(TxEngineError::CorruptLedgerState(format!(
                 "BookStep in send failed: {dr}"
             )));
         }
-        let cr = Self::send_asset(sb, &owner, &issuer_out, &self.book_out, &owner_gives)?;
+        let cr = self.send_asset(sb, &owner, &issuer_out, &self.book_out, &owner_gives)?;
         if !cr.is_tes_success() {
             return Err(TxEngineError::CorruptLedgerState(format!(
                 "BookStep out send failed: {cr}"
             )));
         }
 
-        let cur_in = offer_sle
-            .get_amount(&sf::TAKER_PAYS)
-            .ok_or(TxEngineError::MissingField("TakerPays"))?;
-        let cur_out = offer_sle
-            .get_amount(&sf::TAKER_GETS)
-            .ok_or(TxEngineError::MissingField("TakerGets"))?;
+        match offer {
+            ActiveOffer::Amm(amm) => {
+                amm.amm_ctx.set_amm_used();
+                Ok(true)
+            }
+            ActiveOffer::Clob {
+                offer_key,
+                offer_sle,
+                ..
+            } => {
+                let cur_in = offer_sle
+                    .get_amount(&sf::TAKER_PAYS)
+                    .ok_or(TxEngineError::MissingField("TakerPays"))?;
+                let cur_out = offer_sle
+                    .get_amount(&sf::TAKER_GETS)
+                    .ok_or(TxEngineError::MissingField("TakerGets"))?;
 
-        let new_in = cur_in.sub(&consumed_in)?;
-        let new_out = cur_out.sub(&consumed_out)?;
-        let clamped_in = if new_in.is_negative() {
-            STAmount::zero_for_issue(self.book_in)
-        } else {
-            new_in
-        };
-        let clamped_out = if new_out.is_negative() {
-            STAmount::zero_for_issue(self.book_out)
-        } else {
-            new_out
-        };
+                let new_in = cur_in.sub(&consumed_in)?;
+                let new_out = cur_out.sub(&consumed_out)?;
+                let clamped_in = if new_in.is_negative() {
+                    STAmount::zero_for_issue(self.book_in)
+                } else {
+                    new_in
+                };
+                let clamped_out = if new_out.is_negative() {
+                    STAmount::zero_for_issue(self.book_out)
+                } else {
+                    new_out
+                };
 
-        offer_sle.set_amount(sf::TAKER_PAYS, clamped_in)?;
-        offer_sle.set_amount(sf::TAKER_GETS, clamped_out)?;
-        sb.update(offer_key, offer_sle.clone())?;
+                offer_sle.set_amount(sf::TAKER_PAYS, clamped_in)?;
+                offer_sle.set_amount(sf::TAKER_GETS, clamped_out)?;
+                sb.update(*offer_key, offer_sle.clone())?;
 
-        Ok(clamped_in.is_zero() || clamped_out.is_zero())
+                Ok(clamped_in.is_zero() || clamped_out.is_zero())
+            }
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn limit_step_out(
+        offer: &ActiveOffer,
         ofr_in: STAmount,
         ofr_out: STAmount,
-        tip_q: Quality,
         tr_in: u32,
         tr_out: u32,
         limit: STAmount,
+        is_mpt_out: bool,
     ) -> Result<(STAmount, STAmount, STAmount, STAmount, STAmount), TxEngineError> {
         let stp_out = limit;
-        let owner_gives = multiply_rate(&stp_out, tr_out, false)?;
-        let (adj_in, adj_out) = tip_q.ceil_out_strict(&ofr_in, &ofr_out, &stp_out, true)?;
+        let owner_gives = multiply_rate(&stp_out, tr_out, is_mpt_out)?;
+        let (adj_in, adj_out) = offer.limit_out(&ofr_in, &ofr_out, &stp_out, true)?;
         let stp_in = multiply_rate(&adj_in, tr_in, true)?;
         Ok((adj_in, adj_out, stp_in, stp_out, owner_gives))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn limit_step_in(
+        offer: &ActiveOffer,
         ofr_in: STAmount,
         ofr_out: STAmount,
-        tip_q: Quality,
         tr_in: u32,
         tr_out: u32,
         limit: STAmount,
         fix_reduced_v2: bool,
+        is_mpt_out: bool,
     ) -> Result<(STAmount, STAmount, STAmount, STAmount, STAmount), TxEngineError> {
         let stp_in = limit;
         let in_lmt = divide_rate(&stp_in, tr_in, false)?;
-        let (adj_in, adj_out) =
-            tip_q.ceil_in(&ofr_in, &ofr_out, &in_lmt, !fix_reduced_v2, fix_reduced_v2)?;
+        let (adj_in, adj_out) = offer.limit_in(&ofr_in, &ofr_out, &in_lmt, fix_reduced_v2)?;
         let stp_out = adj_out;
-        let owner_gives = multiply_rate(&adj_out, tr_out, false)?;
+        let owner_gives = multiply_rate(&adj_out, tr_out, is_mpt_out)?;
         Ok((adj_in, adj_out, stp_in, stp_out, owner_gives))
     }
 
@@ -1466,6 +2844,7 @@ impl BookStep {
         self.cache_out = None;
         let zero_in = STAmount::zero_for_issue(self.book_in);
         let zero_out = STAmount::zero_for_issue(self.book_out);
+        let is_mpt_out = matches!(self.book_out, Issue::Mpt { .. });
 
         let prev_dir = match prev_step {
             Some(p) => p.debt_direction_apply(sb, false)?,
@@ -1480,7 +2859,6 @@ impl BookStep {
         let mut total_in = zero_in;
         let mut total_out = zero_out;
 
-        // Avoid borrowing `self` simultaneously inside closure by extracting copyable fields.
         let step_copy = self.clone();
         self.for_each_offer(
             sb,
@@ -1490,9 +2868,8 @@ impl BookStep {
             prev_is_book,
             ofrs_to_rm,
             |sb,
-             offer_sle,
-             offer_key,
-             tip_q,
+             offer,
+             _tip_q,
              ofr_in,
              ofr_out,
              stp_in,
@@ -1509,39 +2886,26 @@ impl BookStep {
                     total_in = sum_amounts(saved_ins.clone(), zero_in)?;
                     total_out = sum_amounts(saved_outs.clone(), zero_out)?;
                     remaining_out = out.sub(&total_out)?;
-                    let fully = step_copy.consume_offer(
-                        sb,
-                        offer_sle,
-                        offer_key,
-                        ofr_in,
-                        ofr_out,
-                        owner_gives,
-                    )?;
-                    let _ = fully;
+                    let fully = step_copy.consume_offer(sb, offer, ofr_in, ofr_out, owner_gives)?;
                     Ok((true, fully))
                 } else {
                     let (adj_in, adj_out, adj_stp_in, _adj_stp_out, adj_owner_gives) =
                         Self::limit_step_out(
+                            offer,
                             ofr_in,
                             ofr_out,
-                            tip_q,
                             ofr_in_rate,
                             ofr_out_rate,
                             remaining_out,
+                            is_mpt_out,
                         )?;
                     saved_ins.push(adj_stp_in);
                     saved_outs.push(remaining_out);
                     total_in = sum_amounts(saved_ins.clone(), zero_in)?;
                     total_out = out;
                     remaining_out = zero_out;
-                    let fully = step_copy.consume_offer(
-                        sb,
-                        offer_sle,
-                        offer_key,
-                        adj_in,
-                        adj_out,
-                        adj_owner_gives,
-                    )?;
+                    let fully =
+                        step_copy.consume_offer(sb, offer, adj_in, adj_out, adj_owner_gives)?;
                     Ok((fully, fully))
                 }
             },
@@ -1570,6 +2934,7 @@ impl BookStep {
     ) -> Result<(STAmount, STAmount), TxEngineError> {
         let zero_in = STAmount::zero_for_issue(self.book_in);
         let zero_out = STAmount::zero_for_issue(self.book_out);
+        let is_mpt_out = matches!(self.book_out, Issue::Mpt { .. });
         let cached_in = self.cache_in.unwrap_or(in_amt);
         let cached_out = self.cache_out.unwrap_or(zero_out);
 
@@ -1596,9 +2961,8 @@ impl BookStep {
             prev_is_book,
             ofrs_to_rm,
             |sb,
-             offer_sle,
-             offer_key,
-             tip_q,
+             offer,
+             _tip_q,
              ofr_in,
              ofr_out,
              stp_in,
@@ -1627,13 +2991,14 @@ impl BookStep {
                     res_adj_out = sum_amounts(saved_outs_adj.clone(), zero_out)?;
                 } else {
                     let limited = Self::limit_step_in(
+                        offer,
                         ofr_in,
                         ofr_out,
-                        tip_q,
                         ofr_in_rate,
                         ofr_out_rate,
                         remaining_in,
                         fix_reduced_v2,
+                        is_mpt_out,
                     )?;
                     adj_in = limited.0;
                     adj_out = limited.1;
@@ -1654,12 +3019,13 @@ impl BookStep {
                     let rem_out = cached_out.sub(&prev_out_sum)?;
                     if !rem_out.is_negative() {
                         let rev_lim = Self::limit_step_out(
+                            offer,
                             ofr_in,
                             ofr_out,
-                            tip_q,
                             ofr_in_rate,
                             ofr_out_rate,
                             rem_out,
+                            is_mpt_out,
                         )?;
                         if rev_lim.2 == remaining_in {
                             res_adj_in = in_amt;
@@ -1679,14 +3045,7 @@ impl BookStep {
                 total_out = res_adj_out;
                 remaining_in = in_amt.sub(&total_in)?;
 
-                let fully = step_copy.consume_offer(
-                    sb,
-                    offer_sle,
-                    offer_key,
-                    adj_in,
-                    adj_out,
-                    adj_owner_gives,
-                )?;
+                let fully = step_copy.consume_offer(sb, offer, adj_in, adj_out, adj_owner_gives)?;
                 Ok((process_more || fully, fully))
             },
         )?;
@@ -1708,7 +3067,8 @@ impl BookStep {
 #[derive(Debug, Clone, PartialEq)]
 enum Step {
     Direct(DirectStep),
-    Book(BookStep),
+    MptEndpoint(MptEndpointStep),
+    Book(Box<BookStep>),
     XrpEndpoint(XrpEndpointStep),
 }
 
@@ -1727,6 +3087,7 @@ impl Step {
     fn direct_step_src_acct(&self) -> Option<AccountId> {
         match self {
             Self::Direct(d) => Some(d.src),
+            Self::MptEndpoint(m) => Some(m.src),
             _ => None,
         }
     }
@@ -1734,6 +3095,7 @@ impl Step {
     fn direct_step_accts(&self) -> (AccountId, AccountId) {
         match self {
             Self::Direct(d) => (d.src, d.dst),
+            Self::MptEndpoint(m) => (m.src, m.dst),
             Self::Book(b) => (b.book_in.issuer_or_zero(), b.book_out.issuer_or_zero()),
             Self::XrpEndpoint(x) => {
                 if x.is_last {
@@ -1759,6 +3121,7 @@ impl Step {
     ) -> Result<DebtDirection, TxEngineError> {
         match self {
             Self::Direct(d) => d.debt_direction_apply(sb, forward),
+            Self::MptEndpoint(m) => Ok(m.debt_direction_apply(forward)),
             Self::Book(b) => Ok(if b.owner_pays_transfer_fee {
                 DebtDirection::Issues
             } else {
@@ -1776,8 +3139,27 @@ impl Step {
     ) -> Result<(Option<Quality>, DebtDirection), TxEngineError> {
         match self {
             Self::Direct(d) => d.quality_upper_bound(v, prev_dir, prev_step),
+            Self::MptEndpoint(m) => m.quality_upper_bound(v, prev_dir, prev_step),
             Self::Book(b) => b.quality_upper_bound(v, prev_dir),
             Self::XrpEndpoint(_) => Ok((Some(Quality::one()), DebtDirection::Issues)),
+        }
+    }
+
+    fn get_quality_func(
+        &self,
+        v: &dyn ReadView,
+        prev_dir: DebtDirection,
+        prev_step: Option<&Step>,
+    ) -> Result<(Option<QualityFunction>, DebtDirection), TxEngineError> {
+        match self {
+            Self::Book(b) => b.get_quality_func(v, prev_dir),
+            _ => {
+                let (q_opt, dir) = self.quality_upper_bound(v, prev_dir, prev_step)?;
+                match q_opt {
+                    Some(q) => Ok((Some(QualityFunction::clob_like(q)?), dir)),
+                    None => Ok((None, dir)),
+                }
+            }
         }
     }
 
@@ -1798,6 +3180,7 @@ impl Step {
     fn cached_in(&self) -> Option<STAmount> {
         match self {
             Self::Direct(d) => d.cache.as_ref().map(|c| c.in_amt),
+            Self::MptEndpoint(m) => m.cache.as_ref().map(|c| c.in_amt),
             Self::Book(b) => b.cache_in,
             Self::XrpEndpoint(x) => x.cache.and_then(|d| STAmount::xrp(d).ok()),
         }
@@ -1806,6 +3189,7 @@ impl Step {
     fn cached_out(&self) -> Option<STAmount> {
         match self {
             Self::Direct(d) => d.cache.as_ref().map(|c| c.out_amt),
+            Self::MptEndpoint(m) => m.cache.as_ref().map(|c| c.out_amt),
             Self::Book(b) => b.cache_out,
             Self::XrpEndpoint(x) => x.cache.and_then(|d| STAmount::xrp(d).ok()),
         }
@@ -1821,6 +3205,7 @@ impl Step {
     ) -> Result<(STAmount, STAmount), TxEngineError> {
         match self {
             Self::Direct(d) => d.rev(sb, prev_step, out),
+            Self::MptEndpoint(m) => m.rev(sb, prev_step, out),
             Self::Book(b) => b.rev(sb, af_view, prev_step, ofrs_to_rm, out),
             Self::XrpEndpoint(x) => {
                 let drops = match out {
@@ -1842,6 +3227,7 @@ impl Step {
     ) -> Result<(STAmount, STAmount), TxEngineError> {
         match self {
             Self::Direct(d) => d.fwd(sb, prev_step, in_amt),
+            Self::MptEndpoint(m) => m.fwd(sb, prev_step, in_amt),
             Self::Book(b) => b.fwd(sb, af_view, prev_step, ofrs_to_rm, in_amt),
             Self::XrpEndpoint(x) => {
                 let drops = match in_amt {
@@ -1864,7 +3250,9 @@ impl IssueExt for Issue {
         match self {
             Issue::Xrp => AccountId::ZERO,
             Issue::Iou { issuer, .. } => *issuer,
-            Issue::Mpt { .. } => AccountId::ZERO,
+            Issue::Mpt { mpt_id } => {
+                AccountId::from_slice(&mpt_id[4..24]).unwrap_or(AccountId::ZERO)
+            }
         }
     }
 
@@ -1898,14 +3286,15 @@ struct NormElem {
     account: Option<AccountId>,
     currency: Option<Currency>,
     issuer: Option<AccountId>,
+    mpt_id: Option<[u8; 24]>,
 }
 
 impl NormElem {
     fn is_account(&self) -> bool {
         self.account.is_some()
     }
-    fn has_currency(&self) -> bool {
-        self.currency.is_some()
+    fn has_asset(&self) -> bool {
+        self.currency.is_some() || self.mpt_id.is_some()
     }
     fn is_offer(&self) -> bool {
         !self.is_account()
@@ -1951,6 +3340,15 @@ fn make_xrp_endpoint_step(
             {
                 -1
             }
+            Issue::Mpt { mpt_id }
+                if acc.as_bytes() != &mpt_id[4..24]
+                    && !view.exists(&Keylet::mptoken(
+                        &Keylet::mptoken_issuance(mpt_id).key,
+                        &acc,
+                    ))? =>
+            {
+                -1
+            }
             _ => 0,
         }
     } else {
@@ -1960,6 +3358,125 @@ fn make_xrp_endpoint_step(
         acc,
         is_last,
         reserve_reduction,
+        cache: None,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_mpt_endpoint_step(
+    view: &dyn ReadView,
+    prev_step: Option<&Step>,
+    strand_src: AccountId,
+    strand_dst: AccountId,
+    strand_deliver: &Issue,
+    is_first: bool,
+    is_last: bool,
+    offer_crossing: OfferCrossing,
+    seen_direct: &mut [BTreeSet<Issue>; 2],
+    seen_book_outs: &BTreeSet<Issue>,
+    src: AccountId,
+    dst: AccountId,
+    mpt_id: [u8; 24],
+) -> Result<Result<Step, TER>, TxEngineError> {
+    if src.is_zero() || dst.is_zero() || src == dst {
+        return Ok(Err(TER::TemBadPath));
+    }
+    if read_account(view, &src)?.is_none() {
+        return Ok(Err(TER::TerNoAccount));
+    }
+    let iss = Issue::Mpt { mpt_id };
+    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+
+    if !(is_first && is_last) {
+        let acct = if is_first { &src } else { &dst };
+        let frozen = (is_first && is_mpt_global_frozen(view, &mpt_id)?)
+            || is_mpt_individual_frozen(view, acct, &mpt_id)?;
+        if frozen {
+            return Ok(Err(TER::TerLocked));
+        }
+    }
+
+    if seen_book_outs.contains(&iss) {
+        let Some(prev) = prev_step else {
+            return Ok(Err(TER::TemBadPathLoop));
+        };
+        if let Some((_bin, bout)) = prev.book() {
+            if *bout != iss {
+                return Ok(Err(TER::TemBadPathLoop));
+            }
+        }
+    }
+
+    if (is_first && !seen_direct[0].insert(iss)) || (is_last && !seen_direct[1].insert(iss)) {
+        return Ok(Err(TER::TemBadPathLoop));
+    }
+
+    if !is_first && !is_last {
+        return Ok(Err(TER::TemBadPath));
+    }
+    if (src != issuer && dst != issuer) || (src == issuer && dst == issuer) {
+        return Ok(Err(TER::TemBadPath));
+    }
+
+    if offer_crossing == OfferCrossing::No {
+        if src != issuer {
+            let ter = is_mpt_authorized(view, &src, &mpt_id, false)?;
+            if !ter.is_tes_success() {
+                return Ok(Err(ter));
+            }
+        }
+        if dst != issuer {
+            let ter = is_mpt_authorized(view, &dst, &mpt_id, false)?;
+            if !ter.is_tes_success() {
+                return Ok(Err(ter));
+            }
+        }
+
+        let is_direct_between_holders = iss == *strand_deliver
+            && strand_src != issuer
+            && strand_dst != issuer
+            && (is_first || prev_step.is_some_and(|p| !p.is_book()));
+
+        if iss == *strand_deliver && (is_first || prev_step.is_some_and(|p| !p.is_book())) {
+            if is_direct_between_holders {
+                let holder = if is_first { &src } else { &dst };
+                if is_mpt_frozen(view, holder, &mpt_id)? {
+                    return Ok(Err(TER::TecLocked));
+                }
+                let ter = can_mpt_transfer(view, &mpt_id, holder, &strand_dst)?;
+                if !ter.is_tes_success() {
+                    return Ok(Err(ter));
+                }
+            }
+        } else {
+            let ter = can_mpt_trade(view, &mpt_id)?;
+            if !ter.is_tes_success() {
+                return Ok(Err(ter));
+            }
+        }
+
+        if prev_step.is_none() {
+            let owed = account_holds_mpt(
+                view,
+                &src,
+                &mpt_id,
+                FreezeHandling::IgnoreFreeze,
+                false,
+                SpendableHandling::FullBalance,
+            )?;
+            if owed.is_zero() || owed.is_negative() {
+                return Ok(Err(TER::TecPathDry));
+            }
+        }
+    }
+
+    Ok(Ok(Step::MptEndpoint(MptEndpointStep {
+        src,
+        dst,
+        mpt_id,
+        is_last,
+        offer_crossing: offer_crossing != OfferCrossing::No,
+        has_prev_step: prev_step.is_some(),
         cache: None,
     })))
 }
@@ -2065,21 +3582,33 @@ fn make_direct_step(
 fn make_book_step(
     view: &dyn ReadView,
     prev_step: Option<&Step>,
+    is_first: bool,
     strand_src: AccountId,
     strand_dst: AccountId,
+    strand_deliver: Issue,
     owner_pays_transfer_fee: bool,
     offer_crossing: OfferCrossing,
     default_path: bool,
     quality_threshold: Option<Quality>,
     domain: Option<Hash256>,
-    seen_direct: &[BTreeSet<Issue>; 2],
+    seen_direct: &mut [BTreeSet<Issue>; 2],
     seen_book_outs: &mut BTreeSet<Issue>,
+    amm_ctx: &AmmContext,
     book_in: Issue,
     book_out: Issue,
 ) -> Result<Result<Step, TER>, TxEngineError> {
     if book_in == book_out {
         return Ok(Err(TER::TemBadPath));
     }
+
+    if is_first
+        && matches!(book_in, Issue::Mpt { .. })
+        && book_in.issuer_or_zero() == strand_src
+        && view.rules().enabled(&feature_ids::MP_TOKENS_V2)
+    {
+        seen_direct[0].insert(book_in);
+    }
+
     if !seen_book_outs.insert(book_out) || seen_direct[0].contains(&book_out) {
         return Ok(Err(TER::TemBadPathLoop));
     }
@@ -2088,10 +3617,9 @@ fn make_book_step(
     }
 
     for iss in [&book_in, &book_out] {
-        if let Issue::Iou { issuer, .. } = iss {
-            if read_account(view, issuer)?.is_none() {
-                return Ok(Err(TER::TecNoIssuer));
-            }
+        let iss_acc = iss.issuer_or_zero();
+        if !iss_acc.is_zero() && read_account(view, &iss_acc)?.is_none() {
+            return Ok(Err(TER::TecNoIssuer));
         }
     }
 
@@ -2110,21 +3638,72 @@ fn make_book_step(
         }
     }
 
-    Ok(Ok(Step::Book(BookStep {
+    if let Issue::Mpt { mpt_id } = book_in {
+        let ter = can_mpt_trade(view, &mpt_id)?;
+        if !ter.is_tes_success() {
+            return Ok(Err(ter));
+        }
+    }
+    if let Issue::Mpt { mpt_id } = book_out {
+        let ter = can_mpt_trade(view, &mpt_id)?;
+        if !ter.is_tes_success() {
+            return Ok(Err(ter));
+        }
+    }
+
+    let max_in = if let Issue::Mpt { mpt_id } = book_in {
+        view.read(&Keylet::mptoken_issuance(&mpt_id))?.map(|sle| {
+            sle.get_u64(&sf::MAXIMUM_AMOUNT)
+                .unwrap_or(K_MAX_MP_TOKEN_AMOUNT)
+        })
+    } else {
+        None
+    };
+
+    let amm_liquidity = if let Some(amm_sle) = view.read(&Keylet::amm(&book_in, &book_out))? {
+        if !amm_sle
+            .get_amount(&sf::LP_TOKEN_BALANCE)
+            .is_none_or(|a| a.is_zero())
+        {
+            if let Some(amm_acct) = amm_sle.get_account(&sf::ACCOUNT) {
+                let tfee = get_trading_fee(view, &amm_sle, &amm_ctx.account());
+                Some(AmmLiquidity::new(
+                    view,
+                    amm_acct,
+                    tfee,
+                    book_in,
+                    book_out,
+                    amm_ctx.clone(),
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(Ok(Step::Book(Box::new(BookStep {
         book_in,
         book_out,
         domain,
         strand_src,
         strand_dst,
+        strand_deliver,
         owner_pays_transfer_fee,
         offer_crossing,
         default_path,
+        has_prev_step: prev_step.is_some(),
         quality_threshold,
+        max_in,
+        amm_liquidity,
         inactive: false,
         offers_used: 0,
         cache_in: None,
         cache_out: None,
-    })))
+    }))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2138,6 +3717,7 @@ fn to_strand(
     path: &[PathStep],
     owner_pays_transfer_fee: bool,
     offer_crossing: OfferCrossing,
+    amm_ctx: &AmmContext,
     domain: Option<Hash256>,
 ) -> Result<Result<Vec<Step>, TER>, TxEngineError> {
     if src.is_zero()
@@ -2146,19 +3726,28 @@ fn to_strand(
         || dst == AccountId::NO_ACCOUNT
         || deliver.issuer_or_zero() == AccountId::NO_ACCOUNT
         || send_max_issue.is_some_and(|i| i.issuer_or_zero() == AccountId::NO_ACCOUNT)
+        || (matches!(deliver, Issue::Mpt { .. }) && deliver.issuer_or_zero().is_zero())
+        || send_max_issue
+            .is_some_and(|i| matches!(i, Issue::Mpt { .. }) && i.issuer_or_zero().is_zero())
     {
         return Ok(Err(TER::TemBadPath));
     }
 
-    for pe in path {
+    for (idx, pe) in path.iter().enumerate() {
         let t = pe.node_type();
-        if t == 0 || pe.mpt_id.is_some() {
+        if t == 0 {
             return Ok(Err(TER::TemBadPath));
         }
         let has_account = pe.account.is_some();
         let has_issuer = pe.issuer.is_some();
         let has_currency = pe.currency.is_some();
+        let has_mpt = pe.mpt_id.is_some();
+        let has_asset = has_currency || has_mpt;
+
         if has_account && (has_issuer || has_currency) {
+            return Ok(Err(TER::TemBadPath));
+        }
+        if has_mpt && (has_currency || has_account) {
             return Ok(Err(TER::TemBadPath));
         }
         if let Some(iss) = pe.issuer {
@@ -2176,19 +3765,43 @@ fn to_strand(
                 return Ok(Err(TER::TemBadPath));
             }
         }
+        if let (Some(mpt), Some(iss)) = (pe.mpt_id, pe.issuer) {
+            if iss.as_bytes() != &mpt[4..24] {
+                return Ok(Err(TER::TemBadPath));
+            }
+        }
+        if idx > 0 && path[idx - 1].mpt_id.is_some() && (has_account || (has_issuer && !has_asset))
+        {
+            return Ok(Err(TER::TemBadPath));
+        }
     }
 
     let mut cur_issue = match send_max_issue.unwrap_or(deliver) {
         Issue::Xrp => Issue::Xrp,
         Issue::Iou { currency, .. } => Issue::iou(currency, src)?,
-        Issue::Mpt { .. } => return Ok(Err(TER::TemBadPath)),
+        Issue::Mpt { mpt_id } => Issue::Mpt { mpt_id },
     };
 
     let mut norm: Vec<NormElem> = Vec::with_capacity(4 + path.len());
-    norm.push(NormElem {
-        account: Some(src),
-        currency: Some(cur_issue.currency_or_xrp()),
-        issuer: Some(cur_issue.issuer_or_zero()),
+    norm.push(match cur_issue {
+        Issue::Xrp => NormElem {
+            account: Some(src),
+            currency: Some(Currency::XRP),
+            issuer: Some(AccountId::ZERO),
+            mpt_id: None,
+        },
+        Issue::Iou { currency, issuer } => NormElem {
+            account: Some(src),
+            currency: Some(currency),
+            issuer: Some(issuer),
+            mpt_id: None,
+        },
+        Issue::Mpt { mpt_id } => NormElem {
+            account: Some(src),
+            currency: None,
+            issuer: Some(cur_issue.issuer_or_zero()),
+            mpt_id: Some(mpt_id),
+        },
     });
 
     if let Some(sm) = send_max_issue {
@@ -2199,6 +3812,7 @@ fn to_strand(
                 account: Some(sm.issuer_or_zero()),
                 currency: None,
                 issuer: None,
+                mpt_id: None,
             });
         }
     }
@@ -2208,29 +3822,40 @@ fn to_strand(
             account: pe.account,
             currency: pe.currency,
             issuer: pe.issuer,
+            mpt_id: pe.mpt_id,
         });
     }
 
-    let last_asset_cur = norm
-        .iter()
-        .rev()
-        .find(|e| e.has_currency())
-        .and_then(|e| e.currency)
-        .unwrap_or(Currency::XRP);
-    let last_asset_iss = norm
-        .iter()
-        .rev()
-        .find(|e| e.has_currency())
-        .and_then(|e| e.issuer)
-        .unwrap_or(AccountId::ZERO);
+    let last_asset = norm.iter().rev().find(|e| e.has_asset());
+    let matches_deliver_asset = match deliver {
+        Issue::Xrp => last_asset.and_then(|e| e.currency) == Some(Currency::XRP),
+        Issue::Iou { currency, .. } => last_asset.and_then(|e| e.currency) == Some(currency),
+        Issue::Mpt { mpt_id } => last_asset.and_then(|e| e.mpt_id) == Some(mpt_id),
+    };
+    let last_asset_iss = last_asset.and_then(|e| e.issuer).unwrap_or(AccountId::ZERO);
 
-    if last_asset_cur != deliver.currency_or_xrp()
+    if !matches_deliver_asset
         || (offer_crossing != OfferCrossing::No && last_asset_iss != deliver.issuer_or_zero())
     {
-        norm.push(NormElem {
-            account: None,
-            currency: Some(deliver.currency_or_xrp()),
-            issuer: Some(deliver.issuer_or_zero()),
+        norm.push(match deliver {
+            Issue::Xrp => NormElem {
+                account: None,
+                currency: Some(Currency::XRP),
+                issuer: Some(AccountId::ZERO),
+                mpt_id: None,
+            },
+            Issue::Iou { currency, issuer } => NormElem {
+                account: None,
+                currency: Some(currency),
+                issuer: Some(issuer),
+                mpt_id: None,
+            },
+            Issue::Mpt { mpt_id } => NormElem {
+                account: None,
+                currency: None,
+                issuer: Some(deliver.issuer_or_zero()),
+                mpt_id: Some(mpt_id),
+            },
         });
     }
 
@@ -2240,6 +3865,7 @@ fn to_strand(
             account: Some(deliver_iss),
             currency: None,
             issuer: None,
+            mpt_id: None,
         });
     }
 
@@ -2248,6 +3874,7 @@ fn to_strand(
             account: Some(dst),
             currency: None,
             issuer: None,
+            mpt_id: None,
         });
     }
 
@@ -2263,6 +3890,10 @@ fn to_strand(
     for i in 0..(norm.len() - 1) {
         let cur = &norm[i];
         let next = &norm[i + 1];
+
+        if matches!(cur_issue, Issue::Mpt { .. }) && cur.currency.is_some() {
+            cur_issue = Issue::Xrp;
+        }
 
         let mut next_issuer = cur_issue.issuer_or_zero();
         if let Some(acc) = cur.account {
@@ -2282,6 +3913,8 @@ fn to_strand(
             } else {
                 Issue::iou(c, next_issuer)?
             };
+        } else if let Some(mpt_id) = cur.mpt_id {
+            cur_issue = Issue::Mpt { mpt_id };
         } else if let Issue::Iou { currency, .. } = cur_issue {
             cur_issue = Issue::Iou {
                 currency,
@@ -2309,7 +3942,7 @@ fn to_strand(
                         Ok(s) => result.push(s),
                         Err(e) => return Ok(Err(e)),
                     }
-                } else {
+                } else if !matches!(cur_issue, Issue::Mpt { .. }) {
                     let cur_c = cur_issue.currency_or_xrp();
                     let cur_i = cur_issue.issuer_or_zero();
                     let step_res = make_direct_step(
@@ -2356,44 +3989,76 @@ fn to_strand(
                 next.account.unwrap_or(AccountId::ZERO),
             )?
         } else if cur.is_account() && next.is_account() {
-            make_direct_step(
-                view,
-                result.last(),
-                is_first,
-                is_last,
-                offer_crossing,
-                &mut seen_direct,
-                &seen_book_outs,
-                cur.account.unwrap_or(AccountId::ZERO),
-                next.account.unwrap_or(AccountId::ZERO),
-                cur_issue.currency_or_xrp(),
-            )?
-        } else {
-            let out_cur = next.currency.unwrap_or_else(|| cur_issue.currency_or_xrp());
-            let out_iss = next.issuer.unwrap_or_else(|| cur_issue.issuer_or_zero());
-            if matches!(cur_issue, Issue::Xrp) && out_cur.is_xrp() {
-                return Ok(Err(TER::TemBadPath));
-            }
-            let out_issue = if out_cur.is_xrp() {
-                Issue::Xrp
+            if let Issue::Mpt { mpt_id } = cur_issue {
+                make_mpt_endpoint_step(
+                    view,
+                    result.last(),
+                    src,
+                    dst,
+                    &deliver,
+                    is_first,
+                    is_last,
+                    offer_crossing,
+                    &mut seen_direct,
+                    &seen_book_outs,
+                    cur.account.unwrap_or(AccountId::ZERO),
+                    next.account.unwrap_or(AccountId::ZERO),
+                    mpt_id,
+                )?
             } else {
-                Issue::Iou {
-                    currency: out_cur,
-                    issuer: out_iss,
+                make_direct_step(
+                    view,
+                    result.last(),
+                    is_first,
+                    is_last,
+                    offer_crossing,
+                    &mut seen_direct,
+                    &seen_book_outs,
+                    cur.account.unwrap_or(AccountId::ZERO),
+                    next.account.unwrap_or(AccountId::ZERO),
+                    cur_issue.currency_or_xrp(),
+                )?
+            }
+        } else {
+            let out_issue = if let Some(out_mpt) = next.mpt_id {
+                Issue::Mpt { mpt_id: out_mpt }
+            } else if let Some(out_cur) = next.currency {
+                if out_cur.is_xrp() {
+                    if matches!(cur_issue, Issue::Xrp) {
+                        return Ok(Err(TER::TemBadPath));
+                    }
+                    Issue::Xrp
+                } else {
+                    Issue::Iou {
+                        currency: out_cur,
+                        issuer: next.issuer.unwrap_or_else(|| cur_issue.issuer_or_zero()),
+                    }
+                }
+            } else {
+                match cur_issue {
+                    Issue::Xrp => return Ok(Err(TER::TemBadPath)),
+                    Issue::Mpt { mpt_id } => Issue::Mpt { mpt_id },
+                    Issue::Iou { currency, issuer } => Issue::Iou {
+                        currency,
+                        issuer: next.issuer.unwrap_or(issuer),
+                    },
                 }
             };
             make_book_step(
                 view,
                 result.last(),
+                is_first,
                 src,
                 dst,
+                deliver,
                 owner_pays_transfer_fee,
                 offer_crossing,
                 is_default_path,
                 limit_quality,
                 domain,
-                &seen_direct,
+                &mut seen_direct,
                 &mut seen_book_outs,
+                amm_ctx,
                 cur_issue,
                 out_issue,
             )?
@@ -2410,7 +4075,7 @@ fn to_strand(
     let mut chk_issue = match send_max_issue.unwrap_or(deliver) {
         Issue::Xrp => Issue::Xrp,
         Issue::Iou { currency, .. } => Issue::iou(currency, src)?,
-        Issue::Mpt { .. } => return Ok(Err(TER::TemBadPath)),
+        Issue::Mpt { mpt_id } => Issue::Mpt { mpt_id },
     };
     for s in &result {
         let (a0, a1) = s.direct_step_accts();
@@ -2427,8 +4092,14 @@ fn to_strand(
         }
         cur_acc = a1;
     }
+    let same_asset = match (chk_issue, deliver) {
+        (Issue::Xrp, Issue::Xrp) => true,
+        (Issue::Mpt { mpt_id: a }, Issue::Mpt { mpt_id: b }) => a == b,
+        (Issue::Iou { currency: a, .. }, Issue::Iou { currency: b, .. }) => a == b,
+        _ => false,
+    };
     if cur_acc != dst
-        || chk_issue.currency_or_xrp() != deliver.currency_or_xrp()
+        || !same_asset
         || (chk_issue.issuer_or_zero() != deliver_iss && chk_issue.issuer_or_zero() != dst)
     {
         return Ok(Err(TER::TemBadPath));
@@ -2449,6 +4120,7 @@ fn to_strands(
     add_default_path: bool,
     owner_pays_transfer_fee: bool,
     offer_crossing: OfferCrossing,
+    amm_ctx: &AmmContext,
     domain: Option<Hash256>,
 ) -> Result<Result<Vec<Vec<Step>>, TER>, TxEngineError> {
     let explicit_paths: &[Path] = paths.map_or(&[], |p| p.0.as_slice());
@@ -2471,6 +4143,7 @@ fn to_strands(
             &[],
             owner_pays_transfer_fee,
             offer_crossing,
+            amm_ctx,
             domain,
         )? {
             Ok(strand) if !strand.is_empty() => push_unique(&mut strands, strand),
@@ -2497,6 +4170,7 @@ fn to_strands(
             p,
             owner_pays_transfer_fee,
             offer_crossing,
+            amm_ctx,
             domain,
         )? {
             Ok(strand) if !strand.is_empty() => push_unique(&mut strands, strand),
@@ -2705,6 +4379,63 @@ fn execute_strand<'a>(
     })
 }
 
+fn limit_out(
+    v: &dyn ReadView,
+    strand: &[Step],
+    remaining_out: STAmount,
+    limit_quality: Quality,
+) -> Result<STAmount, TxEngineError> {
+    let mut qf: Option<QualityFunction> = None;
+    let mut dir = DebtDirection::Issues;
+    for (i, step) in strand.iter().enumerate() {
+        let prev = if i > 0 { Some(&strand[i - 1]) } else { None };
+        let (step_qf, next_dir) = step.get_quality_func(v, dir, prev)?;
+        dir = next_dir;
+        let Some(sqf) = step_qf else {
+            return Ok(remaining_out);
+        };
+        match qf {
+            None => qf = Some(sqf),
+            Some(ref mut acc) => acc.combine(&sqf),
+        }
+    }
+    let Some(qf) = qf else {
+        return Ok(remaining_out);
+    };
+    if qf.is_const() {
+        return Ok(remaining_out);
+    }
+    let Some(out_num) = qf.out_from_avg_q(limit_quality)? else {
+        return Ok(remaining_out);
+    };
+    let out_amt = if remaining_out.is_integral() {
+        let rounded = out_num.to_stamount(remaining_out.issue(), RoundingMode::ToNearest)?;
+        if v.rules().enabled(&feature_ids::MP_TOKENS_V2)
+            && Number::from_amount(&rounded) > out_num
+            && !qf.satisfies_avg_q(limit_quality, Number::from_amount(&rounded))?
+        {
+            out_num.to_stamount(remaining_out.issue(), RoundingMode::Downward)?
+        } else {
+            rounded
+        }
+    } else {
+        out_num.to_stamount(remaining_out.issue(), RoundingMode::ToNearest)?
+    };
+    let tol = Number::new(1, -9)?;
+    if crate::tx::amm_math::within_relative_distance(
+        Number::from_amount(&out_amt),
+        Number::from_amount(&remaining_out),
+        tol,
+    ) {
+        return Ok(remaining_out);
+    }
+    if out_amt < remaining_out {
+        Ok(out_amt)
+    } else {
+        Ok(remaining_out)
+    }
+}
+
 /// Executes XRPL liquidity flow (`Flow.cpp::flow`) inside `base_sb`.
 #[allow(clippy::too_many_arguments)]
 pub fn flow(
@@ -2732,6 +4463,7 @@ pub fn flow(
     let dst_issue = deliver.issue();
     let zero_in = STAmount::zero_for_issue(src_issue);
     let zero_out = STAmount::zero_for_issue(dst_issue);
+    let amm_ctx = AmmContext::new(src, false);
 
     let strands = match to_strands(
         base_sb,
@@ -2744,6 +4476,7 @@ pub fn flow(
         default_paths,
         owner_pays_transfer_fee,
         offer_crossing,
+        &amm_ctx,
         domain,
     )? {
         Ok(s) => s,
@@ -2756,6 +4489,8 @@ pub fn flow(
             });
         }
     };
+
+    amm_ctx.set_multi_path(strands.len() > 1);
 
     let mut remaining_in = send_max;
     let mut remaining_out = deliver;
@@ -2805,12 +4540,25 @@ pub fn flow(
         }
         next_indices.clear();
 
+        amm_ctx.set_multi_path(cur_indices.len() > 1);
+        let limit_remaining_out = if cur_indices.len() == 1 {
+            if let Some(lq) = limit_quality {
+                limit_out(&work_sb, &strands[cur_indices[0]], remaining_out, lq)?
+            } else {
+                remaining_out
+            }
+        } else {
+            remaining_out
+        };
+        let adjusted_rem_out = limit_remaining_out != remaining_out;
+
         let mut iter_rm: Vec<Hash256> = Vec::new();
         let mut best_commit = None;
 
         for pos in 0..cur_indices.len() {
             let idx = cur_indices[pos];
             let strand = &strands[idx];
+            amm_ctx.clear();
             if offer_crossing != OfferCrossing::No {
                 if let Some(lq) = limit_quality {
                     let sq = strand_quality_upper_bound(&work_sb, strand)?;
@@ -2820,7 +4568,7 @@ pub fn flow(
                 }
             }
 
-            let res = execute_strand(&work_sb, strand, remaining_in, remaining_out)?;
+            let res = execute_strand(&work_sb, strand, remaining_in, limit_remaining_out)?;
             for k in res.ofrs_to_rm {
                 if !iter_rm.contains(&k) {
                     iter_rm.push(k);
@@ -2834,7 +4582,10 @@ pub fn flow(
 
             let q = Quality::from_amounts(&res.out_amt, &res.in_amt);
             if let Some(lq) = limit_quality {
-                if !q.is_at_least(lq) {
+                let tol = Number::new(1, -7)?;
+                if !q.is_at_least(lq)
+                    && (!adjusted_rem_out || !q.within_relative_distance(lq, tol)?)
+                {
                     continue;
                 }
             }
@@ -2877,6 +4628,7 @@ pub fn flow(
                 remaining_in = Some(sm.sub(&sum_in)?);
             }
             commit.apply_to_parent(&mut work_sb)?;
+            amm_ctx.update();
         }
 
         for k in iter_rm {
@@ -3077,26 +4829,37 @@ mod tests {
         let tip_q = Quality::from_amounts(&ofr_out, &ofr_in); // 0.3 USD/drop
         let limit = STAmount::iou(1, 0, usd, gw).unwrap();
 
+        let offer = ActiveOffer::Clob {
+            offer_key: Hash256::ZERO,
+            offer_sle: STObject::new(),
+            quality: tip_q,
+            in_amt: ofr_in,
+            out_amt: ofr_out,
+            funded: true,
+        };
+
         // fix_reduced_v2 = false -> round_up = true -> 1 / 0.3 = 3.333 -> rounds UP to 4 drops.
         let legacy = BookStep::limit_step_in(
+            &offer,
             ofr_in,
             ofr_out,
-            tip_q,
             QUALITY_ONE,
             QUALITY_ONE,
             limit,
+            false,
             false,
         )
         .unwrap();
         // fix_reduced_v2 = true -> round_up = false -> 1 / 0.3 = 3.333 -> rounds DOWN to 3 drops.
         let fixed = BookStep::limit_step_in(
+            &offer,
             ofr_in,
             ofr_out,
-            tip_q,
             QUALITY_ONE,
             QUALITY_ONE,
             limit,
             true,
+            false,
         )
         .unwrap();
 

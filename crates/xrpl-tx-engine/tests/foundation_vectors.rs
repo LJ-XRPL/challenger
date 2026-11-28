@@ -92,16 +92,22 @@ fn ter_range_scan_and_roundtrip_matches_ter_h() {
 }
 
 // ============================================================================
-// 2. CARD-09 96 Mainnet Amendments vs /home/luke/xrpl-local/{mainnet-features.txt,xrpld.cfg}
+// 2. 96 mainnet amendments vs fixtures/{mainnet-features.txt,xrpld.cfg}
 // ============================================================================
 
 #[test]
 fn card09_96_amendments_match_local_files_and_amendment_table() {
-    let mf_raw = std::fs::read_to_string("/home/luke/xrpl-local/mainnet-features.txt").unwrap();
-    let mf_parsed = load_mainnet_features_str(&mf_raw);
+    let mf_raw = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/mainnet-features.txt"
+    ));
+    let mf_parsed = load_mainnet_features_str(mf_raw);
     assert_eq!(mf_parsed.len(), 96);
 
-    let cfg_raw = std::fs::read_to_string("/home/luke/xrpl-local/xrpld.cfg").unwrap();
+    let cfg_raw = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/xrpld.cfg"
+    ));
     let cfg_section = cfg_raw.split("[amendments]").nth(1).unwrap();
     let cfg_lines: Vec<&str> = cfg_section.lines().collect();
     let cfg_parsed = parse_amendments_cfg(&cfg_lines).unwrap();

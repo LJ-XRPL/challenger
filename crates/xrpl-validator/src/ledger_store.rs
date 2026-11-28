@@ -21,12 +21,13 @@ use xrpl_shamap::{LedgerHeader, SHAMap, LCF_NO_CONSENSUS_TIME};
 use xrpl_tx_engine::flags::{TF_GOT_MAJORITY, TF_LOST_MAJORITY};
 use xrpl_tx_engine::{
     build_amendments_sle, build_enable_amendment_pseudo_tx, create_account_root, feature_ids,
-    read_enabled_amendments, read_majorities, AmendmentTable, ApplyFlags, FeeSettings, Keylet,
-    OpenView, ReadView, Rules, TransactionEngine,
+    is_flag_ledger, read_enabled_amendments, read_majorities, update_negative_unl, AmendmentTable,
+    ApplyFlags, FeeSettings, Keylet, OpenView, ReadView, Rules, TransactionEngine,
 };
 
 use crate::config::ValidatorConfig;
 use crate::error::ValidatorError;
+use crate::telemetry::{LedgerHistoryEntry, NodeStoreTelemetry};
 
 const MAX_IN_MEMORY_SNAPSHOTS: usize = 128;
 const VALIDATED_TIP_FILENAME: &str = "validated.dat";
@@ -47,6 +48,8 @@ pub fn genesis_account_id() -> AccountId {
 /// and `FeeSettings`, implementing `LedgerExecutor` and `ConsensusAdaptor`.
 pub struct LedgerManager {
     store: Arc<dyn NodeStore>,
+    file_store: Option<Arc<FileNodeStore>>,
+    memory_store: Option<Arc<MemoryNodeStore>>,
     snapshots_by_hash: HashMap<Hash256, LedgerSnapshot>,
     snapshot_order: VecDeque<Hash256>,
     seq_to_hash: BTreeMap<u32, Hash256>,
@@ -85,9 +88,12 @@ impl LedgerManager {
 
         if cfg.start_fresh {
             reset_node_db_dir(db_dir)?;
-            let store: Arc<dyn NodeStore> = Arc::new(FileNodeStore::open(db_dir)?);
+            let fs_handle = Arc::new(FileNodeStore::open(db_dir)?);
+            let store: Arc<dyn NodeStore> = Arc::clone(&fs_handle) as Arc<dyn NodeStore>;
             Self::init_genesis_with_store(
                 store,
+                Some(fs_handle),
+                None,
                 amendment_table,
                 cfg.fees,
                 cfg.network_id,
@@ -102,9 +108,12 @@ impl LedgerManager {
                     db_dir.display()
                 )));
             }
-            let store: Arc<dyn NodeStore> = Arc::new(FileNodeStore::open(db_dir)?);
+            let fs_handle = Arc::new(FileNodeStore::open(db_dir)?);
+            let store: Arc<dyn NodeStore> = Arc::clone(&fs_handle) as Arc<dyn NodeStore>;
             Self::load_existing_from_store(
                 store,
+                Some(fs_handle),
+                None,
                 &mut amendment_table,
                 cfg.fees,
                 cfg.network_id,
@@ -121,12 +130,15 @@ impl LedgerManager {
     ) -> Result<Self, ValidatorError> {
         let mut table = AmendmentTable::new();
         table.apply_config_amendments(amendments);
-        let store: Arc<dyn NodeStore> = Arc::new(MemoryNodeStore::new());
-        Self::init_genesis_with_store(store, table, fees, network_id, None)
+        let mem_handle = Arc::new(MemoryNodeStore::new());
+        let store: Arc<dyn NodeStore> = Arc::clone(&mem_handle) as Arc<dyn NodeStore>;
+        Self::init_genesis_with_store(store, None, Some(mem_handle), table, fees, network_id, None)
     }
 
     fn init_genesis_with_store(
         store: Arc<dyn NodeStore>,
+        file_store: Option<Arc<FileNodeStore>>,
+        memory_store: Option<Arc<MemoryNodeStore>>,
         amendment_table: AmendmentTable,
         fees: FeeSettings,
         network_id: Option<u32>,
@@ -172,6 +184,8 @@ impl LedgerManager {
 
         let mut mgr = Self {
             store,
+            file_store,
+            memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
             seq_to_hash: BTreeMap::new(),
@@ -196,6 +210,8 @@ impl LedgerManager {
 
     fn load_existing_from_store(
         store: Arc<dyn NodeStore>,
+        file_store: Option<Arc<FileNodeStore>>,
+        memory_store: Option<Arc<MemoryNodeStore>>,
         amendment_table: &mut AmendmentTable,
         default_fees: FeeSettings,
         network_id: Option<u32>,
@@ -295,6 +311,8 @@ impl LedgerManager {
 
         let mut mgr = Self {
             store,
+            file_store,
+            memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
             seq_to_hash,
@@ -481,7 +499,7 @@ impl LedgerManager {
         votes: &[Vec<Hash256>],
     ) -> Result<Vec<Vec<u8>>, ValidatorError> {
         let target_seq = parent_header.ledger_seq.saturating_add(1);
-        if !target_seq.is_multiple_of(256) {
+        if !is_flag_ledger(target_seq) {
             return Ok(Vec::new());
         }
         let Some(parent_snap) = self.get_snapshot(&parent_header.hash256())? else {
@@ -757,6 +775,114 @@ impl LedgerManager {
         Ok(())
     }
 
+    /// Returns NodeStore backend, object count, LRU cache stats, and disk footprint.
+    #[must_use]
+    pub fn nodestore_stats(&self) -> NodeStoreTelemetry {
+        if let Some(fs_store) = &self.file_store {
+            let dir = fs_store.dir();
+            let stats = fs_store.cache_stats().unwrap_or_default();
+            let total_lookups = stats.hits.saturating_add(stats.misses);
+            let cache_hit_ratio = if total_lookups > 0 {
+                (stats.hits as f64) / (total_lookups as f64)
+            } else {
+                0.0
+            };
+            let log_bytes = fs::metadata(dir.join("nodes.log"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let idx_bytes = fs::metadata(dir.join("nodes.idx"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            NodeStoreTelemetry {
+                backend: "FileNodeStore".to_owned(),
+                path: Some(dir.display().to_string()),
+                object_count: fs_store.len().unwrap_or(0),
+                cache_hits: stats.hits,
+                cache_misses: stats.misses,
+                cache_hit_ratio,
+                cache_len: stats.len,
+                cache_capacity: stats.capacity,
+                log_bytes,
+                idx_bytes,
+                in_memory_snapshots: self.snapshots_by_hash.len(),
+                cached_tx_sets: self.tx_sets_cache.len(),
+            }
+        } else if let Some(mem_store) = &self.memory_store {
+            NodeStoreTelemetry {
+                backend: "MemoryNodeStore".to_owned(),
+                path: None,
+                object_count: mem_store.len().unwrap_or(0),
+                cache_hits: 0,
+                cache_misses: 0,
+                cache_hit_ratio: 0.0,
+                cache_len: 0,
+                cache_capacity: 0,
+                log_bytes: 0,
+                idx_bytes: 0,
+                in_memory_snapshots: self.snapshots_by_hash.len(),
+                cached_tx_sets: self.tx_sets_cache.len(),
+            }
+        } else {
+            NodeStoreTelemetry {
+                backend: "UnknownNodeStore".to_owned(),
+                path: None,
+                object_count: 0,
+                cache_hits: 0,
+                cache_misses: 0,
+                cache_hit_ratio: 0.0,
+                cache_len: 0,
+                cache_capacity: 0,
+                log_bytes: 0,
+                idx_bytes: 0,
+                in_memory_snapshots: self.snapshots_by_hash.len(),
+                cached_tx_sets: self.tx_sets_cache.len(),
+            }
+        }
+    }
+
+    /// Computes drops burned in `header`'s ledger close relative to its parent ledger.
+    pub fn last_burned_drops(&mut self, header: &LedgerHeader) -> u64 {
+        if header.ledger_seq <= 1 || header.parent_hash == [0u8; 32] {
+            return 0;
+        }
+        let parent_hash = Hash256(header.parent_hash);
+        if let Ok(Some(parent)) = self.get_snapshot(&parent_hash) {
+            parent.header.drops.saturating_sub(header.drops)
+        } else {
+            0
+        }
+    }
+
+    /// Returns up to `limit` recent closed ledgers (newest first) with SHAMap leaf counts
+    /// and per-ledger burned drops.
+    pub fn recent_ledger_history(&mut self, limit: usize) -> Vec<LedgerHistoryEntry> {
+        let seqs: Vec<u32> = self.seq_to_hash.keys().rev().take(limit).copied().collect();
+        let mut history = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            let Ok(Some(snap)) = self.get_snapshot_by_seq(seq) else {
+                continue;
+            };
+            let burned_drops = self.last_burned_drops(&snap.header);
+            history.push(LedgerHistoryEntry {
+                ledger_seq: snap.header.ledger_seq,
+                ledger_hash: hex::encode_upper(snap.header.hash),
+                parent_hash: hex::encode_upper(snap.header.parent_hash),
+                account_hash: hex::encode_upper(snap.header.account_hash),
+                tx_hash: hex::encode_upper(snap.header.tx_hash),
+                total_drops: snap.header.drops,
+                burned_drops,
+                close_time: snap.header.close_time,
+                close_time_resolution: snap.header.close_time_resolution,
+                close_flags: snap.header.close_flags,
+                close_agreed: snap.header.close_agree(),
+                validated: snap.header.validated,
+                state_leaf_count: snap.state_map.len(),
+                tx_leaf_count: snap.tx_map.len(),
+            });
+        }
+        history
+    }
+
     fn try_persist_validated_tip(&self) -> Result<(), ValidatorError> {
         if let Some(path) = &self.validated_meta_path {
             write_validated_tip(path, self.validated_seq, self.validated_hash)?;
@@ -769,7 +895,7 @@ impl LedgerManager {
         view: &mut OpenView,
         close_time: u32,
     ) -> Result<(), ValidatorError> {
-        if !view.seq().is_multiple_of(256) {
+        if !is_flag_ledger(view.seq()) {
             self.pending_flag_votes = None;
             return Ok(());
         }
@@ -850,6 +976,13 @@ impl LedgerExecutor for LedgerManager {
 
         update_skip_list(&mut view, &req.parent_header)
             .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+
+        // rippled `buildLedger`: a flag ledger first folds the pending
+        // `ValidatorToDisable` / `ValidatorToReEnable` into the Negative UNL.
+        if is_flag_ledger(view.seq()) {
+            update_negative_unl(&mut view)
+                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+        }
 
         let mut engine = TransactionEngine::new();
         if let Some(nid) = self.network_id {
@@ -960,6 +1093,8 @@ impl LedgerExecutor for LedgerManager {
         }
         self.lcl_hash = closed_hash;
         self.lcl_seq = closed_seq;
+        // A `SetFee` applied in this ledger takes effect for the next open/closing view.
+        self.fees = *view.fees();
 
         Ok(CloseLedgerResult {
             header,
@@ -1144,7 +1279,10 @@ mod tests {
             genesis_account_id().to_base58(),
             "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
         );
-        let features_txt = include_str!("/home/luke/xrpl-local/mainnet-features.txt");
+        let features_txt = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/mainnet-features.txt"
+        ));
         let pairs: Vec<(Hash256, String)> = load_mainnet_features_str(features_txt)
             .into_iter()
             .map(|(name, id)| (id, name))
@@ -1410,6 +1548,152 @@ mod tests {
         assert!(outcome.validation_amendments.is_empty());
         // Two transactions applied with Fee=10 each
         assert_eq!(outcome.header.drops, K_MAX_NATIVE_N - 20);
+    }
+
+    fn pseudo_tx_base(tx_type: TransactionType) -> STObject {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, tx_type.as_u16()).unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId::ZERO).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(0).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, 0).unwrap();
+        tx
+    }
+
+    fn close_with_pseudo_txs(
+        mgr: &mut LedgerManager,
+        parent_header: LedgerHeader,
+        pseudo_txs: &[STObject],
+    ) -> CloseLedgerResult {
+        let mut tx_set = TxSet::new();
+        let mut ordered_txs = Vec::new();
+        for (i, tx) in pseudo_txs.iter().enumerate() {
+            let tx_id = transaction_id(tx).unwrap();
+            let raw_tx = serialize(tx).unwrap();
+            tx_set.insert(tx_id, raw_tx.clone()).unwrap();
+            ordered_txs.push(OrderedTx {
+                tx_id,
+                account_key: [u8::try_from(i).unwrap(); 32],
+                seq_proxy: xrpl_consensus::SeqProxy::seq(0),
+                raw_tx,
+            });
+        }
+        let seq = parent_header.ledger_seq + 1;
+        let req = CloseLedgerRequest {
+            parent_header,
+            tx_set,
+            ordered_txs,
+            close_time: 100 + seq * 10,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let outcome = mgr.close_ledger_with_outcome(&req).unwrap();
+        assert_eq!(outcome.header.ledger_seq, seq);
+        assert_eq!(outcome.applied_txs.len(), pseudo_txs.len());
+        outcome
+    }
+
+    #[test]
+    fn close_ledger_syncs_fees_after_set_fee() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let before = mgr.fees();
+        let hdr = mgr.lcl_snapshot().unwrap().header;
+
+        let mut set_fee = pseudo_tx_base(TransactionType::SetFee);
+        for (field, drops) in [
+            (sf::BASE_FEE_DROPS, before.base_drops + 15),
+            (
+                sf::RESERVE_BASE_DROPS,
+                before.reserve_base_drops + 1_000_000,
+            ),
+            (
+                sf::RESERVE_INCREMENT_DROPS,
+                before.reserve_increment_drops + 200_000,
+            ),
+        ] {
+            set_fee
+                .set_amount(field, xrpl_codec::STAmount::xrp(drops).unwrap())
+                .unwrap();
+        }
+        let outcome = close_with_pseudo_txs(&mut mgr, hdr, &[set_fee]);
+
+        // The manager's fee schedule follows the ledger it just closed, so the next
+        // open and closing views are built with the new fees without waiting for validation.
+        let after = mgr.fees();
+        assert_eq!(after.base_drops, before.base_drops + 15);
+        assert_eq!(
+            after.reserve_base_drops,
+            before.reserve_base_drops + 1_000_000
+        );
+        assert_eq!(
+            after.reserve_increment_drops,
+            before.reserve_increment_drops + 200_000
+        );
+        assert_eq!(*mgr.new_open_view().unwrap().fees(), after);
+
+        // An empty follow-up ledger keeps the new schedule.
+        close_with_pseudo_txs(&mut mgr, outcome.header, &[]);
+        assert_eq!(mgr.fees(), after);
+    }
+
+    #[test]
+    fn close_ledger_updates_negative_unl_on_flag_ledgers() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let (validator_pk, _) = Seed::from_passphrase("nunl-validator")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let validator_bytes = validator_pk.as_bytes().to_vec();
+
+        let read_nunl = |mgr: &mut LedgerManager, hash: [u8; 32]| -> Option<STObject> {
+            let snap = mgr.get_snapshot(&Hash256(hash)).unwrap().unwrap();
+            snap.state_map
+                .try_get(Keylet::negative_unl().key.as_bytes())
+                .unwrap()
+                .map(|raw| xrpl_codec::deserialize(raw).unwrap())
+        };
+
+        let mut hdr = mgr.lcl_snapshot().unwrap().header;
+        for seq in 2..=512u32 {
+            let pseudo_txs = if seq == 256 {
+                let mut unl_modify = pseudo_tx_base(TransactionType::UNLModify);
+                unl_modify.set_u8(sf::UNL_MODIFY_DISABLING, 1).unwrap();
+                unl_modify.set_u32(sf::LEDGER_SEQUENCE, 256).unwrap();
+                unl_modify
+                    .set_vl(sf::UNL_MODIFY_VALIDATOR, validator_bytes.clone())
+                    .unwrap();
+                vec![unl_modify]
+            } else {
+                Vec::new()
+            };
+            hdr = close_with_pseudo_txs(&mut mgr, hdr, &pseudo_txs).header;
+
+            if seq == 256 || seq == 511 {
+                // Flag ledger 256 records the pending change; it stays pending until 512.
+                let nunl = read_nunl(&mut mgr, hdr.hash).expect("NegativeUNL after UNLModify");
+                assert_eq!(
+                    nunl.get_vl(&sf::VALIDATOR_TO_DISABLE),
+                    Some(validator_bytes.as_slice())
+                );
+                assert!(nunl.get_array(&sf::DISABLED_VALIDATORS).is_none());
+            }
+        }
+
+        // Flag ledger 512 folds the pending entry into DisabledValidators before applying txs.
+        let nunl = read_nunl(&mut mgr, hdr.hash).expect("NegativeUNL at 512");
+        assert!(!nunl.contains(&sf::VALIDATOR_TO_DISABLE));
+        let disabled = nunl.get_array(&sf::DISABLED_VALIDATORS).unwrap();
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(
+            disabled.0[0].1.get_vl(&sf::PUBLIC_KEY),
+            Some(validator_bytes.as_slice())
+        );
+        assert_eq!(
+            disabled.0[0].1.get_u32(&sf::FIRST_LEDGER_SEQUENCE),
+            Some(512)
+        );
     }
 
     #[test]

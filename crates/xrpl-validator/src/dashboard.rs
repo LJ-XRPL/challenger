@@ -1,0 +1,871 @@
+//! Self-contained zero-dependency dark-mode operator dashboard (`GET /`, `GET /dashboard`)
+//! styled with the XRP Brand Toolkit 2026 design system.
+
+/// Complete self-contained HTML/CSS/JS operator dashboard served on `GET /` and `GET /dashboard`.
+///
+/// Uses dark `#141414` default tokens, zero external CDNs/fonts/scripts, and strict
+/// `textContent` / `createElement` DOM rendering.
+pub const DASHBOARD_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>xrpl-rs Validator Telemetry</title>
+<style>
+:root{
+  --white:#141414; --black:#F0F3F7;
+  --gray-100:#1D1F22; --gray-200:#282B2F; --gray-300:#3A3E44; --gray-400:#8A919A; --gray-500:#A1A8B0;
+  --green-100:#102A1A; --green-200:#70EE97; --green-300:#21E46B; --green-400:#21E46B; --green-500:#70EE97;
+  --lilac-100:#231A38; --lilac-400:#A98BFF; --red-100:#3A1810; --red-400:#FF7A52; --red-500:#FF9A7A;
+  --yellow-100:#26231A; --yellow-400:#E1DB26; --blue-100:#132238; --blue-500:#7AA8FF;
+  --ink:#E6EAF0; --ink-2:#CAD4DF; --on-accent:#141414;
+  --sans:"Booton","Inter",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --display:"Booton","Inter Tight","Inter",system-ui,-apple-system,sans-serif;
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  --fs-title:clamp(34px,3.6vw,48px); --fs-heading:24px; --fs-body:16px; --fs-small:14px;
+  --hair:rgba(240,243,247,.12); --hair-2:rgba(240,243,247,.22);
+  --ease:cubic-bezier(.2,.7,.2,1);
+  --side:248px;
+}
+[data-theme="light"]{
+  --white:#FFFFFF; --black:#141414;
+  --gray-100:#F0F3F7; --gray-200:#E6EAF0; --gray-300:#CAD4DF; --gray-400:#8A919A; --gray-500:#72777E;
+  --green-100:#EAFCF1; --green-200:#70EE97; --green-300:#21E46B; --green-400:#0DAA3E; --green-500:#078139;
+  --lilac-100:#F2EDFF; --lilac-400:#7649E3; --red-100:#FDECE7; --red-400:#DA4518; --red-500:#A22514;
+  --yellow-100:#F3F1EB; --yellow-400:#D4C02D; --blue-100:#EDF4FF; --blue-500:#0A4DC0;
+  --ink:#202326; --ink-2:#3b3e42; --on-accent:#141414;
+  --hair:rgba(20,20,20,.10); --hair-2:rgba(20,20,20,.16);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{-webkit-text-size-adjust:100%}
+body{font-family:var(--sans);font-size:var(--fs-body);font-weight:400;line-height:1.5;color:var(--black);background:var(--white);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;font-variant-numeric:tabular-nums}
+a{color:inherit;text-decoration:none}
+button,input,select,textarea{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer}
+svg{display:block}
+b,strong{font-weight:600}
+:focus-visible{outline:2px solid var(--green-400);outline-offset:2px;border-radius:2px}
+code,kbd,.mono,.addr{font-family:var(--mono);font-size:var(--fs-small);font-weight:400;direction:ltr;unicode-bidi:isolate}
+.nw{white-space:nowrap}
+.wrap-break{overflow-wrap:anywhere}
+
+/* ---------- shell ---------- */
+.shell{display:grid;grid-template-columns:var(--side) 1fr;min-height:100vh}
+.side{position:sticky;top:0;height:100vh;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--gray-300) transparent;border-right:1px solid var(--hair);background:var(--white);display:flex;flex-direction:column;padding:18px 12px 14px;font-size:var(--fs-small)}
+.side__brand{display:flex;align-items:center;gap:10px;padding:4px 10px 18px}
+.side__brand svg{height:18px;width:auto;color:var(--black);flex-shrink:0}
+.side__brand span{padding-left:10px;border-left:1px solid var(--hair-2);line-height:16px;color:var(--ink-2);font-weight:600}
+.side nav{display:flex;flex-direction:column;gap:2px;flex-shrink:0;margin-bottom:12px}
+.side h6{font-size:var(--fs-small);font-weight:600;color:var(--gray-500);padding:12px 10px 4px;margin-top:6px;border-top:1px solid var(--hair)}
+.side nav a{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:6px;color:var(--ink-2)}
+.side nav a:hover{background:var(--gray-100);color:var(--black)}
+.side nav a[aria-current="page"]{background:var(--gray-100);color:var(--black);font-weight:600;box-shadow:inset 2px 0 0 var(--green-400)}
+.side nav a .count{color:var(--gray-500);font-weight:400}
+.side__foot{margin-top:auto;padding:12px 8px 2px;border-top:1px solid var(--hair);display:flex;align-items:center;gap:10px;flex-shrink:0}
+.avatar{width:28px;height:28px;border-radius:50%;background:var(--green-100);color:var(--green-400);border:1px solid var(--hair-2);display:grid;place-items:center;font-size:var(--fs-small);font-weight:600;flex-shrink:0}
+.side__foot .who{min-width:0}
+.side__foot .who b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.side__foot .who span{display:block;color:var(--gray-500);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.main{min-width:0;display:flex;flex-direction:column}
+.top{position:sticky;top:0;z-index:20;background:var(--white);border-bottom:1px solid var(--hair);height:60px;display:flex;align-items:center;gap:14px;padding:0 32px}
+.top .searchbox{flex:1;max-width:440px}
+.top input[type=search]{width:100%;height:38px;padding:0 14px;border:1px solid var(--hair-2);border-radius:999px;background:var(--gray-100);font-size:var(--fs-small)}
+.top input[type=search]:focus{background-color:var(--white);outline:2px solid var(--black);outline-offset:0;border-color:transparent}
+.top .menu{display:none}
+.top__right{margin-left:auto;display:flex;align-items:center;gap:10px;font-size:var(--fs-small);color:var(--gray-500);flex-wrap:wrap}
+.livepill{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-radius:999px;border:1px solid var(--hair-2);color:var(--ink-2);white-space:nowrap}
+.livepill i{width:7px;height:7px;border-radius:50%;background:var(--green-400)}
+.livepill.is-err i{background:var(--red-400)}
+.livepill.is-paused i{background:var(--yellow-400)}
+.content{padding:36px 32px 88px;max-width:1320px;width:100%}
+
+/* ---------- type ---------- */
+.h1{font-family:var(--display);font-weight:400;font-size:var(--fs-title);line-height:1.08;letter-spacing:-.03em}
+.h2{font-family:var(--display);font-weight:400;font-size:var(--fs-heading);line-height:1.25;letter-spacing:-.015em}
+.h3{font-size:var(--fs-body);font-weight:600;line-height:1.35}
+.lede{font-size:var(--fs-body);line-height:1.55;color:var(--ink-2);max-width:72ch}
+.eyebrow,.small,.meta-line{font-size:var(--fs-small)}
+.eyebrow{color:var(--gray-500)}
+.muted{color:var(--gray-500)}
+.section{margin-top:44px}
+[id]{scroll-margin-top:80px}
+.section-head{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-bottom:14px;flex-wrap:wrap}
+
+/* ---------- controls ---------- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:38px;padding:0 16px;border-radius:999px;font-size:var(--fs-small);font-weight:600;white-space:nowrap;border:1px solid transparent;transition:background .15s,border-color .15s,color .15s}
+.btn--black{background:var(--black);color:var(--white)}
+.btn--black:hover{opacity:.88}
+.btn--line{border-color:var(--hair-2);background:var(--white);color:var(--ink)}
+.btn--line:hover{border-color:var(--black)}
+.btn--green{background:var(--green-300);color:var(--on-accent)}
+.btn--green:hover{background:var(--green-200)}
+.btn--sm{height:32px;padding:0 12px}
+.chip{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 11px;border-radius:999px;border:1px solid var(--hair-2);font-size:var(--fs-small);white-space:nowrap;color:var(--ink-2);background:var(--white)}
+.chip:hover{border-color:var(--black)}
+.chip--dark,.chip[aria-pressed="true"]{background:var(--black);color:var(--white);border-color:var(--black);font-weight:600}
+.chip--soft{background:var(--gray-100);border-color:transparent}
+.seg{display:inline-flex;border:1px solid var(--hair-2);border-radius:999px;padding:2px;gap:2px}
+.seg button{height:26px;padding:0 10px;border-radius:999px;font-size:var(--fs-small);color:var(--ink-2)}
+.seg button[aria-pressed="true"]{background:var(--black);color:var(--white);font-weight:600}
+
+/* ---------- status dots ---------- */
+.st{display:inline-flex;align-items:center;gap:8px;font-size:var(--fs-small);white-space:nowrap;color:var(--ink-2)}
+.st::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--gray-400);flex-shrink:0}
+.st--on::before{background:var(--green-400)}
+.st--warn::before{background:var(--yellow-400)}
+.st--open::before{background:var(--lilac-400)}
+.st--bad{color:var(--red-500)}.st--bad::before{background:var(--red-400)}
+.st--run::before{background:var(--blue-500);animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.3}}
+
+/* ---------- surfaces ---------- */
+.card{border:1px solid var(--hair);background:var(--white);padding:20px}
+.card--soft{background:var(--gray-100);border-color:transparent}
+.paper{background-color:var(--green-100);background-image:linear-gradient(rgba(33,228,107,.12) 1px,transparent 1px),linear-gradient(90deg,rgba(33,228,107,.12) 1px,transparent 1px);background-size:24px 24px;background-position:-1px -1px;border:1px solid var(--hair);padding:24px}
+[data-theme="light"] .paper{background-image:linear-gradient(rgba(13,170,62,.16) 1px,transparent 1px),linear-gradient(90deg,rgba(13,170,62,.16) 1px,transparent 1px)}
+.grid{display:grid;gap:16px}
+.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.grid>*,.main,.content{min-width:0}
+
+.strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid var(--hair);background:var(--white)}
+.strip>div{padding:18px 20px;border-right:1px solid var(--hair)}
+.strip>div:last-child{border-right:0}
+.strip .k{font-size:var(--fs-small);color:var(--gray-500)}
+.strip .v{font-size:var(--fs-heading);font-weight:600;letter-spacing:-.015em;line-height:1.25;margin-top:6px}
+.strip .s{font-size:var(--fs-small);color:var(--gray-500);margin-top:4px}
+
+.kv{display:grid;grid-template-columns:160px minmax(0,1fr);gap:8px 16px;font-size:var(--fs-small)}
+.kv dt{color:var(--gray-500)}
+.kv dd{min-width:0;overflow-wrap:anywhere}
+
+table.t{width:100%;border-collapse:collapse;font-size:var(--fs-small)}
+table.t th{font-weight:400;color:var(--gray-500);text-align:left;padding:0 14px 10px 0;border-bottom:1px solid var(--hair);white-space:nowrap}
+table.t td{padding:11px 14px 11px 0;border-bottom:1px solid var(--hair);vertical-align:top}
+table.t td.r,table.t th.r{text-align:right;font-variant-numeric:tabular-nums}
+.tbl-wrap{overflow-x:auto}
+
+.progress{height:8px;background:var(--gray-200);border-radius:999px;overflow:hidden}
+.progress i{display:block;height:100%;background:var(--green-400);transition:width .25s var(--ease)}
+
+.input,select.input,textarea.input{width:100%;min-height:40px;padding:8px 12px;border:1px solid var(--hair-2);border-radius:8px;background:var(--white);font-size:var(--fs-small)}
+textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var(--mono)}
+.input:focus{outline:2px solid var(--black);outline-offset:0;border-color:transparent}
+
+.avalanche-bar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:12px}
+.avalanche-step{padding:12px;border:1px solid var(--hair);background:var(--gray-100)}
+.avalanche-step.is-active{border-color:var(--green-400);background:var(--green-100)}
+
+.prebox{background:var(--gray-100);border:1px solid var(--hair);padding:14px 16px;overflow:auto;max-height:420px;font-family:var(--mono);font-size:var(--fs-small);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.hero-top{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;flex-wrap:wrap;margin-bottom:20px}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.empty-msg{padding:18px;border:1px dashed var(--hair-2);color:var(--gray-500);font-size:var(--fs-small)}
+
+@media (max-width:1100px){
+  .g4,.strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .strip>div:nth-child(2){border-right:0}
+  .strip>div:nth-child(-n+2){border-bottom:1px solid var(--hair)}
+}
+@media (max-width:860px){
+  .shell{grid-template-columns:1fr}
+  .side{position:fixed;inset:0 auto 0 0;width:280px;z-index:60;transform:translateX(-100%);transition:transform .25s var(--ease)}
+  body.nav-open .side{transform:none;box-shadow:0 0 0 100vmax rgba(0,0,0,.45)}
+  .top{padding:0 16px}
+  .top .menu{display:grid;place-items:center;width:40px;height:40px;margin-left:-8px}
+  .content{padding:24px 16px 64px}
+  .g2,.g3,.avalanche-bar{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:560px){
+  .g4,.strip{grid-template-columns:1fr}
+  .strip>div{border-right:0;border-bottom:1px solid var(--hair)}
+  .kv{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.001ms!important;transition-duration:.001ms!important}
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="side" aria-label="Primary navigation">
+    <div class="side__brand">
+      <svg viewBox="0 0 211 180" fill="none" aria-hidden="true">
+        <path d="M135.007 43.7415C127.265 51.6966 117.426 56.0898 105.496 56.0898C93.5668 56.0898 83.7273 51.6966 75.9853 43.7415L34.1255 0H0.00763497L57.7784 57.7678C70.5469 70.5356 87.2893 78.6966 105.504 78.6966C123.718 78.6966 140.461 70.5356 153.229 57.7678L211 0H176.882L135.022 43.7415H135.007ZM176.874 180H210.992L153.222 122.232C140.453 109.464 123.711 101.303 105.496 101.303C87.2817 101.303 70.5393 109.464 57.7708 122.232L0 180H34.1179L75.9777 136.258C83.7196 128.303 93.5591 123.91 105.489 123.91C117.418 123.91 127.258 128.303 134.999 136.258L176.859 180H176.874Z" fill="currentColor"/>
+      </svg>
+      <span>xrpl-rs</span>
+    </div>
+
+    <nav id="sideNav">
+      <a href="#overview" aria-current="page"><span>Overview</span><span class="count" id="navSeq">—</span></a>
+      <a href="#consensus"><span>RCPA Consensus</span><span class="count" id="navPhase">—</span></a>
+      <a href="#ledger"><span>Ledger &amp; SHAMap</span><span class="count" id="navDrops">—</span></a>
+      <a href="#overlay"><span>Overlay &amp; TLS 1.3</span><span class="count" id="navPeers">—</span></a>
+      <a href="#amendments"><span>96 Amendments</span><span class="count" id="navAmends">—</span></a>
+      <a href="#nodestore"><span>NodeStore Stats</span><span class="count" id="navStore">—</span></a>
+      <h6>Operator Tools</h6>
+      <a href="#rpc"><span>JSON-RPC Inspector</span><span class="count">POST /</span></a>
+      <a href="/api/telemetry" target="_blank" rel="noopener"><span>Telemetry JSON</span><span class="count">/api</span></a>
+      <a href="/metrics" target="_blank" rel="noopener"><span>Prometheus Metrics</span><span class="count">0.0.4</span></a>
+    </nav>
+
+    <div class="side__foot">
+      <div class="avatar" id="nodeAvatar">XR</div>
+      <div class="who">
+        <b id="sideNodeState">connecting</b>
+        <span class="mono" id="sideNodeKey">n9...</span>
+      </div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="top">
+      <button class="menu" id="menuBtn" type="button" aria-label="Toggle navigation">&#9776;</button>
+      <div class="searchbox">
+        <input type="search" id="globalFilter" placeholder="Filter amendments, peers, hashes, or disputes...">
+      </div>
+      <div class="top__right">
+        <span class="livepill" id="livePill"><i></i><span id="liveText">Polling 2s</span></span>
+        <div class="seg" role="group" aria-label="Polling interval">
+          <button type="button" data-poll="1000">1s</button>
+          <button type="button" data-poll="2000" aria-pressed="true">2s</button>
+          <button type="button" data-poll="5000">5s</button>
+          <button type="button" data-poll="0">Pause</button>
+        </div>
+        <button type="button" class="btn btn--line btn--sm" id="refreshBtn">Refresh</button>
+        <button type="button" class="btn btn--line btn--sm" id="themeBtn">Light</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <section id="overview" class="paper">
+        <div class="hero-top">
+          <div>
+            <div class="eyebrow">XRPL Rust Validator Node &middot; Ground-Level Telemetry</div>
+            <h1 class="h1" id="heroTitle">xrpl-validator</h1>
+            <p class="lede" id="heroSubtitle">Initializing runtime telemetry from /api/telemetry...</p>
+          </div>
+          <div class="toolbar">
+            <span class="st" id="heroServerState">loading</span>
+            <span class="chip chip--soft mono" id="heroTransport">transport: —</span>
+            <span class="chip chip--soft mono" id="heroUptime">uptime: 0s</span>
+          </div>
+        </div>
+
+        <div class="strip">
+          <div>
+            <div class="k">Validated Ledger</div>
+            <div class="v" id="kpiValidatedSeq">—</div>
+            <div class="s mono wrap-break" id="kpiCompleteLedgers">complete: —</div>
+          </div>
+          <div>
+            <div class="k">RCPA Consensus</div>
+            <div class="v" id="kpiPhase">—</div>
+            <div class="s" id="kpiRoundMeta">mode: —</div>
+          </div>
+          <div>
+            <div class="k">Overlay &amp; TLS 1.3</div>
+            <div class="v" id="kpiPeers">—</div>
+            <div class="s" id="kpiMsgTotals">rx 0 / tx 0</div>
+          </div>
+          <div>
+            <div class="k">Amendments &amp; Flag 256</div>
+            <div class="v" id="kpiAmends">—</div>
+            <div class="s" id="kpiFlagCountdown">next flag: —</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="consensus" class="section">
+        <div class="section-head">
+          <h2 class="h2">RCPA Consensus State Machine</h2>
+          <span class="st" id="consSyncBadge">—</span>
+        </div>
+
+        <div class="grid g2">
+          <div class="card">
+            <h3 class="h3">Round &amp; Quorum State</h3>
+            <dl class="kv" style="margin-top:12px" id="consKv"></dl>
+          </div>
+          <div class="card">
+            <h3 class="h3">Avalanche Progression (50% &rarr; 65% &rarr; 75% &rarr; 85%)</h3>
+            <p class="small muted" style="margin-top:6px" id="avalancheMeta">—</p>
+            <div class="avalanche-bar" id="avalancheBar"></div>
+          </div>
+        </div>
+
+        <div class="grid g2" style="margin-top:16px">
+          <div class="card">
+            <h3 class="h3">Active Peer Proposals</h3>
+            <div class="tbl-wrap" style="margin-top:10px">
+              <table class="t">
+                <thead><tr><th>Public Key</th><th>Seq</th><th>Close Time</th><th>TxSet Position</th></tr></thead>
+                <tbody id="proposalsBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <h3 class="h3">Disputed Transactions</h3>
+            <div class="tbl-wrap" style="margin-top:10px">
+              <table class="t">
+                <thead><tr><th>Tx ID</th><th>Our Vote</th><th class="r">Yays</th><th class="r">Nays</th><th>Stage</th></tr></thead>
+                <tbody id="disputesBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <h3 class="h3">Trusted UNL &amp; Validations Received</h3>
+          <div class="tbl-wrap" style="margin-top:10px">
+            <table class="t">
+              <thead><tr><th>Validator Key</th><th>Status</th><th class="r">Ledger Seq</th><th>Ledger Hash</th><th>Full</th><th>Seen</th></tr></thead>
+              <tbody id="unlBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="ledger" class="section">
+        <div class="section-head">
+          <h2 class="h2">Ledger &amp; 16-Way SHAMap Inspector</h2>
+          <span class="st" id="dropsBadge">—</span>
+        </div>
+
+        <div class="grid g2">
+          <div class="card">
+            <h3 class="h3">Last Closed &amp; Validated SHAMap Roots</h3>
+            <dl class="kv" style="margin-top:12px" id="shamapKv"></dl>
+          </div>
+          <div class="card">
+            <h3 class="h3">XRP Conservation &amp; Open Ledger</h3>
+            <dl class="kv" style="margin-top:12px" id="dropsKv"></dl>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <h3 class="h3">Recent Closed Ledgers</h3>
+          <div class="tbl-wrap" style="margin-top:10px">
+            <table class="t">
+              <thead><tr><th class="r">Seq</th><th>Status</th><th>Ledger Hash (LWR\0)</th><th>AccountHash (MLN\0)</th><th class="r">State Leaves</th><th class="r">Tx Leaves</th><th class="r">Burned Drops</th></tr></thead>
+              <tbody id="historyBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="overlay" class="section">
+        <div class="section-head">
+          <h2 class="h2">P2P Overlay &amp; TLS 1.3 Peer Table</h2>
+          <span class="chip chip--soft mono" id="syncCountsBadge">sync: —</span>
+        </div>
+
+        <div class="card">
+          <h3 class="h3">Connected Peers</h3>
+          <div class="tbl-wrap" style="margin-top:10px">
+            <table class="t">
+              <thead><tr><th>ID</th><th>Node Public Key (n9...)</th><th>Remote Addr</th><th>Dir</th><th>TLS 1.3 &amp; Binding</th><th>Proto</th><th>Tracking</th><th class="r">Seq</th><th class="r">RTT</th></tr></thead>
+              <tbody id="peersBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <h3 class="h3">Overlay Message Counters</h3>
+          <div class="tbl-wrap" style="margin-top:10px">
+            <table class="t">
+              <thead><tr><th>Message Type</th><th class="r">RX Count</th><th class="r">TX Count</th></tr></thead>
+              <tbody id="msgCountersBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="amendments" class="section">
+        <div class="section-head">
+          <h2 class="h2">Amendment Matrix &amp; Flag-Ledger 256 Countdown</h2>
+          <div class="toolbar" id="amendFilterBar">
+            <button type="button" class="chip" data-am="all" aria-pressed="true">All</button>
+            <button type="button" class="chip" data-am="enabled">Enabled</button>
+            <button type="button" class="chip" data-am="majority">Majority</button>
+            <button type="button" class="chip" data-am="vetoed">Vetoed</button>
+            <button type="button" class="chip" data-am="pending">Pending</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-head" style="margin-bottom:8px">
+            <span class="small" id="flagText">Flag progress —</span>
+            <span class="small mono" id="flagSeqs">—</span>
+          </div>
+          <div class="progress"><i id="flagBar" style="width:0%"></i></div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="tbl-wrap">
+            <table class="t">
+              <thead><tr><th>Amendment</th><th>ID (SHA-512Half)</th><th>Status</th><th>96-Set</th><th class="r">Votes / Threshold</th><th>Majority Time</th></tr></thead>
+              <tbody id="amendmentsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="nodestore" class="section">
+        <div class="section-head">
+          <h2 class="h2">NodeStore &amp; Engine Stats</h2>
+          <a class="chip" href="/metrics" target="_blank" rel="noopener">Open Prometheus /metrics</a>
+        </div>
+        <div class="card">
+          <dl class="kv" id="nodestoreKv"></dl>
+        </div>
+      </section>
+
+      <section id="rpc" class="section">
+        <div class="section-head">
+          <h2 class="h2">Interactive JSON-RPC Inspector (POST /)</h2>
+          <div class="toolbar" id="rpcPresets">
+            <button type="button" class="chip" data-method="server_info" data-params="{}">server_info</button>
+            <button type="button" class="chip" data-method="consensus_info" data-params="{}">consensus_info</button>
+            <button type="button" class="chip" data-method="ledger" data-params='{"ledger_index":"validated","transactions":true}'>ledger</button>
+            <button type="button" class="chip" data-method="account_info" data-params='{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index":"validated"}'>account_info</button>
+            <button type="button" class="chip" data-method="feature" data-params="{}">feature</button>
+            <button type="button" class="chip" data-method="submit" data-params='{"tx_blob":""}'>submit</button>
+          </div>
+        </div>
+
+        <div class="grid g2">
+          <div class="card">
+            <form id="rpcForm">
+              <div style="margin-bottom:14px">
+                <label class="small" for="rpcMethod"><b>Method</b></label>
+                <select id="rpcMethod" class="input" style="margin-top:6px">
+                  <option value="server_info">server_info</option>
+                  <option value="consensus_info">consensus_info</option>
+                  <option value="ledger" selected>ledger</option>
+                  <option value="account_info">account_info</option>
+                  <option value="submit">submit</option>
+                  <option value="feature">feature</option>
+                </select>
+              </div>
+              <div style="margin-bottom:14px">
+                <label class="small" for="rpcParams"><b>Params JSON Object</b></label>
+                <textarea id="rpcParams" class="input" style="margin-top:6px">{"ledger_index":"validated","transactions":true}</textarea>
+              </div>
+              <button type="submit" class="btn btn--green">Send JSON-RPC Request</button>
+            </form>
+          </div>
+          <div class="card">
+            <div class="section-head" style="margin-bottom:10px">
+              <h3 class="h3">Response</h3>
+              <span class="small mono muted" id="rpcStatus">ready</span>
+            </div>
+            <pre class="prebox" id="rpcOutput">{}</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  let pollMs = 2000;
+  let timerId = null;
+  let lastSnap = null;
+  let amendMode = "all";
+
+  function byId(id){ return document.getElementById(id); }
+  function clearEl(el){ while(el.firstChild){ el.removeChild(el.firstChild); } }
+  function el(tag, cls, txt){
+    const n = document.createElement(tag);
+    if(cls) n.className = cls;
+    if(txt !== undefined && txt !== null) n.textContent = String(txt);
+    return n;
+  }
+  function statusSpan(cls, txt){
+    const s = el("span", "st " + cls, txt);
+    return s;
+  }
+  function shortHex(s, head, tail){
+    if(!s || s.length <= head + tail + 3) return s || "—";
+    return s.slice(0, head) + "..." + s.slice(-tail);
+  }
+  function renderKv(container, rows){
+    clearEl(container);
+    rows.forEach(function(pair){
+      const dt = el("dt", "", pair[0]);
+      const dd = el("dd", pair[2] ? "mono wrap-break" : "wrap-break", pair[1]);
+      container.appendChild(dt);
+      container.appendChild(dd);
+    });
+  }
+  function filterMatch(text){
+    const q = (byId("globalFilter").value || "").trim().toLowerCase();
+    if(!q) return true;
+    return String(text || "").toLowerCase().indexOf(q) !== -1;
+  }
+
+  function renderTelemetry(snap){
+    lastSnap = snap;
+    const node = snap.node || {};
+    const cons = snap.consensus || {};
+    const ledg = snap.ledger || {};
+    const ov = snap.overlay || {};
+    const am = snap.amendments || {};
+    const ns = snap.nodestore || {};
+
+    byId("heroTitle").textContent = node.build_version || "xrpl-validator";
+    byId("heroSubtitle").textContent =
+      "Node " + (node.pubkey_node || "—") +
+      " | RPC " + (node.rpc_addr || "disabled") +
+      " | Peer " + (node.peer_addr || "—");
+
+    const stEl = byId("heroServerState");
+    stEl.className = "st " + (node.server_state === "validating" ? "st--on" : node.server_state === "proposing" ? "st--run" : "st--warn");
+    stEl.textContent = node.server_state || "unknown";
+
+    byId("heroTransport").textContent = "transport: " + (ov.transport_mode || node.transport_mode || "plain");
+    byId("heroUptime").textContent = "uptime: " + (node.uptime_s || 0) + "s";
+
+    byId("sideNodeState").textContent = (node.server_state || "node") + " (q=" + (node.quorum || 0) + ")";
+    byId("sideNodeKey").textContent = node.pubkey_node || "—";
+    byId("nodeAvatar").textContent = (node.pubkey_node || "XR").slice(0, 2).toUpperCase();
+
+    const valSeq = ledg.validated ? ledg.validated.ledger_seq : 0;
+    byId("kpiValidatedSeq").textContent = "#" + valSeq;
+    byId("kpiCompleteLedgers").textContent = "complete: " + (node.complete_ledgers || "empty");
+    byId("navSeq").textContent = "#" + valSeq;
+
+    byId("kpiPhase").textContent = cons.phase || "—";
+    byId("kpiRoundMeta").textContent = "mode: " + (cons.mode || "—") + " | " + (cons.round_duration_ms || 0) + "ms";
+    byId("navPhase").textContent = cons.phase || "—";
+
+    byId("kpiPeers").textContent = (ov.peer_count || 0) + " (" + (ov.tls_peer_count || 0) + " TLS 1.3)";
+    const mc = ov.message_counters || {};
+    byId("kpiMsgTotals").textContent = "rx " + (mc.rx_total || 0) + " / tx " + (mc.tx_total || 0);
+    byId("navPeers").textContent = String(ov.peer_count || 0);
+
+    const amSum = am.summary || {};
+    const flag = am.flag_ledger || {};
+    byId("kpiAmends").textContent = (amSum.mainnet_96_enabled || 0) + " / " + (amSum.mainnet_96_total || 96);
+    byId("kpiFlagCountdown").textContent = "next flag #" + (flag.next_flag_seq || 256) + " (" + (flag.ledgers_until_flag || 0) + " left)";
+    byId("navAmends").textContent = (amSum.mainnet_96_enabled || 0) + "/96";
+    byId("navDrops").textContent = ledg.drops_conserved ? "OK" : "ERR";
+    byId("navStore").textContent = String(ns.object_count || 0);
+
+    // Consensus section
+    const syncBadge = byId("consSyncBadge");
+    syncBadge.className = "st " + (cons.synched ? "st--on" : "st--bad");
+    syncBadge.textContent = cons.synched ? ("synched · " + (cons.mode || "")) : "WrongLedger";
+
+    renderKv(byId("consKv"), [
+      ["Phase / State", (cons.phase || "—") + (cons.consensus_state ? " (" + cons.consensus_state + ")" : ""), false],
+      ["Target Ledger Seq", "#" + (cons.ledger_seq || 0), false],
+      ["Prev Ledger Hash", cons.prev_ledger_hash || "—", true],
+      ["Propose Seq", cons.propose_seq !== null && cons.propose_seq !== undefined ? String(cons.propose_seq) : "open", false],
+      ["Round Duration", (cons.round_duration_ms || 0) + " ms (prev " + (cons.prev_round_ms || 0) + " ms)", false],
+      ["Converge %", (cons.converge_percent || 0) + "%", false],
+      ["Close Resolution", (cons.close_resolution_s || 10) + "s (time consensus: " + (cons.have_time_consensus ? "yes" : "no") + ", offset: " + (cons.clock_offset_s || 0) + "s)", false],
+      ["UNL Quorum", (cons.lcl_validations_count || 0) + " / " + (cons.unl_quorum || 0) + " required (UNL " + (cons.unl_size || 0) + ", laggards " + (cons.laggards_count || 0) + ", offline " + (cons.offline_count || 0) + ")", false]
+    ]);
+
+    const thresh = cons.avalanche_thresholds || {};
+    byId("avalancheMeta").textContent =
+      "Close-time stage: " + (cons.close_time_avalanche_state || "Init") +
+      " | min_consensus=" + (thresh.min_consensus_pct || 80) + "% | ct_consensus=" + (thresh.av_ct_consensus_pct || 75) +
+      "% | min_rounds=" + (thresh.av_min_rounds || 2) + " | stalled_rounds=" + (thresh.av_stalled_rounds || 4);
+
+    const avBar = byId("avalancheBar");
+    clearEl(avBar);
+    (thresh.stages || []).forEach(function(st){
+      const box = el("div", "avalanche-step" + (st.stage === cons.close_time_avalanche_state ? " is-active" : ""));
+      box.appendChild(el("div", "small muted", st.stage + " (>= " + st.time_pct + "% time)"));
+      box.appendChild(el("div", "h3", st.required_pct + "% agree"));
+      avBar.appendChild(box);
+    });
+
+    const propBody = byId("proposalsBody");
+    clearEl(propBody);
+    const props = (cons.proposals || []).filter(function(p){ return filterMatch(p.public_key + " " + p.position); });
+    if(props.length === 0){
+      const tr = el("tr"); const td = el("td", "muted", "No active peer proposals in current round."); td.colSpan = 4; tr.appendChild(td); propBody.appendChild(tr);
+    } else {
+      props.forEach(function(p){
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", shortHex(p.public_key, 10, 6)));
+        tr.appendChild(el("td", "", p.is_bow_out ? "LEAVE" : String(p.propose_seq)));
+        tr.appendChild(el("td", "", String(p.close_time)));
+        tr.appendChild(el("td", "mono", shortHex(p.position, 10, 8)));
+        propBody.appendChild(tr);
+      });
+    }
+
+    const dispBody = byId("disputesBody");
+    clearEl(dispBody);
+    const disps = (cons.disputes || []).filter(function(d){ return filterMatch(d.tx_id + " " + d.avalanche_state); });
+    if(disps.length === 0){
+      const tr = el("tr"); const td = el("td", "muted", "No disputed transactions in current round."); td.colSpan = 5; tr.appendChild(td); dispBody.appendChild(tr);
+    } else {
+      disps.forEach(function(d){
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", shortHex(d.tx_id, 10, 8)));
+        const tdVote = el("td"); tdVote.appendChild(statusSpan(d.our_vote ? "st--on" : "st--bad", d.our_vote ? "YES" : "NO")); tr.appendChild(tdVote);
+        tr.appendChild(el("td", "r", String(d.yays)));
+        tr.appendChild(el("td", "r", String(d.nays)));
+        tr.appendChild(el("td", "", d.avalanche_state + " (" + d.current_vote_counter + ")"));
+        dispBody.appendChild(tr);
+      });
+    }
+
+    const unlBody = byId("unlBody");
+    clearEl(unlBody);
+    const unlRows = (cons.trusted_validators || []).filter(function(u){ return filterMatch(u.public_key + " " + (u.latest_hash || "")); });
+    if(unlRows.length === 0){
+      const tr = el("tr"); const td = el("td", "muted", "No trusted UNL validators configured."); td.colSpan = 6; tr.appendChild(td); unlBody.appendChild(tr);
+    } else {
+      unlRows.forEach(function(u){
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", u.public_key));
+        const tdSt = el("td"); tdSt.appendChild(statusSpan(u.online ? "st--on" : "st--warn", u.online ? "online" : "stale/offline")); tr.appendChild(tdSt);
+        tr.appendChild(el("td", "r", u.latest_seq !== null && u.latest_seq !== undefined ? String(u.latest_seq) : "—"));
+        tr.appendChild(el("td", "mono", shortHex(u.latest_hash, 10, 8)));
+        tr.appendChild(el("td", "", u.is_full === null || u.is_full === undefined ? "—" : (u.is_full ? "full" : "partial")));
+        tr.appendChild(el("td", "", u.seen_time !== null && u.seen_time !== undefined ? String(u.seen_time) : "—"));
+        unlBody.appendChild(tr);
+      });
+    }
+
+    // Ledger & SHAMap section
+    const dropsBadge = byId("dropsBadge");
+    dropsBadge.className = "st " + (ledg.drops_conserved ? "st--on" : "st--bad");
+    dropsBadge.textContent = ledg.drops_conserved ? "XRP conservation invariant holds" : "XRP conservation violation";
+
+    const lcl = ledg.lcl || {};
+    const val = ledg.validated || {};
+    renderKv(byId("shamapKv"), [
+      ["LCL Seq / Hash (LWR\\0)", "#" + (lcl.ledger_seq || 0) + " · " + (lcl.ledger_hash || "—"), true],
+      ["Parent Hash", lcl.parent_hash || "—", true],
+      ["AccountHash (MLN\\0)", (lcl.account_hash || "—") + " (" + (lcl.state_leaf_count || 0) + " leaves)", true],
+      ["TransactionHash (SND\\0)", (lcl.tx_hash || "—") + " (" + (lcl.tx_leaf_count || 0) + " leaves)", true],
+      ["Validated Seq / Hash", "#" + (val.ledger_seq || 0) + " · " + (val.ledger_hash || "—"), true],
+      ["Close Time / Res", (lcl.close_time || 0) + "s / " + (lcl.close_time_resolution || 10) + "s (agreed: " + (lcl.close_agreed ? "yes" : "no") + ")", false]
+    ]);
+
+    const open = ledg.open || {};
+    const fees = open.fees || {};
+    renderKv(byId("dropsKv"), [
+      ["Initial Genesis Drops", String(ledg.initial_drops || 0), true],
+      ["Current Total Drops", String(ledg.total_drops || 0), true],
+      ["Total Burned Drops", String(ledg.total_burned_drops || 0) + " (last close: " + (ledg.last_burned_drops || 0) + ")", true],
+      ["Open Ledger Seq", "#" + (open.seq || 0), false],
+      ["Open / Deferred / Held", (open.candidate_tx_count || 0) + " open · " + (open.deferred_tx_count || 0) + " deferred · " + (open.held_tx_count || 0) + " held · " + (open.seen_tx_count || 0) + " seen", false],
+      ["Fee Schedule (drops)", "base=" + (fees.base_drops || 10) + " reserve=" + (fees.reserve_base_drops || 0) + " inc=" + (fees.reserve_increment_drops || 0), false]
+    ]);
+
+    const histBody = byId("historyBody");
+    clearEl(histBody);
+    (ledg.history || []).filter(function(h){ return filterMatch(h.ledger_seq + " " + h.ledger_hash + " " + h.account_hash); }).forEach(function(h){
+      const tr = el("tr");
+      tr.appendChild(el("td", "r", "#" + h.ledger_seq));
+      const tdS = el("td"); tdS.appendChild(statusSpan(h.validated ? "st--on" : "st--open", h.validated ? "validated" : "closed")); tr.appendChild(tdS);
+      tr.appendChild(el("td", "mono", shortHex(h.ledger_hash, 12, 8)));
+      tr.appendChild(el("td", "mono", shortHex(h.account_hash, 12, 8)));
+      tr.appendChild(el("td", "r", String(h.state_leaf_count)));
+      tr.appendChild(el("td", "r", String(h.tx_leaf_count)));
+      tr.appendChild(el("td", "r", String(h.burned_drops)));
+      histBody.appendChild(tr);
+    });
+
+    // Overlay & TLS 1.3
+    const syncInfo = ov.sync || {};
+    byId("syncCountsBadge").textContent = "sync pending: " + (syncInfo.pending_ledgers_count || 0) + " ledgers / " + (syncInfo.pending_tx_sets_count || 0) + " txsets";
+    const peersBody = byId("peersBody");
+    clearEl(peersBody);
+    const peerRows = (ov.peers || []).filter(function(p){ return filterMatch(p.public_key + " " + p.addr + " " + p.session_cookie_binding); });
+    if(peerRows.length === 0){
+      const tr = el("tr"); const td = el("td", "muted", "No connected overlay peers."); td.colSpan = 9; tr.appendChild(td); peersBody.appendChild(tr);
+    } else {
+      peerRows.forEach(function(p){
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", p.id));
+        tr.appendChild(el("td", "mono", shortHex(p.public_key, 12, 6)));
+        tr.appendChild(el("td", "mono", p.addr));
+        tr.appendChild(el("td", "", p.direction));
+        const tdTls = el("td"); tdTls.appendChild(statusSpan(p.tls ? "st--on" : "st--warn", p.tls ? "TLS 1.3 · " + p.session_cookie_binding : p.session_cookie_binding)); tr.appendChild(tdTls);
+        tr.appendChild(el("td", "mono", p.protocol_version));
+        tr.appendChild(el("td", "", p.tracking));
+        tr.appendChild(el("td", "r", p.ledger_seq !== null && p.ledger_seq !== undefined ? String(p.ledger_seq) : "—"));
+        tr.appendChild(el("td", "r", p.latency_ms !== null && p.latency_ms !== undefined ? p.latency_ms + "ms" : "—"));
+        peersBody.appendChild(tr);
+      });
+    }
+
+    const mcBody = byId("msgCountersBody");
+    clearEl(mcBody);
+    const rxMap = mc.rx || {};
+    const txMap = mc.tx || {};
+    const keys = Object.keys(Object.assign({}, rxMap, txMap)).sort();
+    keys.forEach(function(k){
+      if(!filterMatch(k)) return;
+      const tr = el("tr");
+      tr.appendChild(el("td", "mono", k));
+      tr.appendChild(el("td", "r", String(rxMap[k] || 0)));
+      tr.appendChild(el("td", "r", String(txMap[k] || 0)));
+      mcBody.appendChild(tr);
+    });
+
+    // Amendments & Flag 256
+    const pct = Math.min(100, Math.round(((flag.progress_in_period || 0) / 256) * 100));
+    byId("flagBar").style.width = pct + "%";
+    byId("flagText").textContent =
+      "Window progress: " + (flag.progress_in_period || 0) + "/256 ledgers (" + pct + "%)" +
+      (flag.is_voting_ledger ? " · VOTING LEDGER ACTIVE" : flag.is_flag_ledger ? " · FLAG LEDGER" : "");
+    byId("flagSeqs").textContent =
+      "LCL #" + (flag.current_lcl_seq || 1) + " -> Next Flag #" + (flag.next_flag_seq || 256) + " (" + (flag.ledgers_until_flag || 0) + " remaining)";
+
+    const amBody = byId("amendmentsBody");
+    clearEl(amBody);
+    (am.items || []).filter(function(item){
+      if(amendMode === "enabled" && !item.enabled) return false;
+      if(amendMode === "majority" && item.majority === null) return false;
+      if(amendMode === "vetoed" && !item.vetoed) return false;
+      if(amendMode === "pending" && item.enabled) return false;
+      return filterMatch((item.name || "") + " " + item.id);
+    }).forEach(function(item){
+      const tr = el("tr");
+      tr.appendChild(el("td", "", item.name || "(unnamed)"));
+      tr.appendChild(el("td", "mono", shortHex(item.id, 12, 8)));
+      const tdSt = el("td");
+      if(item.enabled) tdSt.appendChild(statusSpan("st--on", "enabled"));
+      else if(item.majority !== null && item.majority !== undefined) tdSt.appendChild(statusSpan("st--run", "majority"));
+      else if(item.vetoed) tdSt.appendChild(statusSpan("st--bad", "vetoed"));
+      else if(item.obsolete) tdSt.appendChild(statusSpan("st--warn", "obsolete"));
+      else tdSt.appendChild(statusSpan("st--open", item.supported ? "supported" : "unsupported"));
+      tr.appendChild(tdSt);
+      tr.appendChild(el("td", "", item.in_mainnet_96 ? "96-set" : "extra"));
+      const votesStr = (item.count !== null && item.count !== undefined) ? (item.count + " / " + (item.threshold || 0) + " (" + (item.validations || 0) + ")") : "—";
+      tr.appendChild(el("td", "r", votesStr));
+      tr.appendChild(el("td", "", item.majority !== null && item.majority !== undefined ? String(item.majority) : "—"));
+      amBody.appendChild(tr);
+    });
+
+    // NodeStore
+    renderKv(byId("nodestoreKv"), [
+      ["Backend", ns.backend || "—", false],
+      ["Path", ns.path || "(in-memory)", true],
+      ["Indexed Objects", String(ns.object_count || 0), false],
+      ["LRU Cache", "hits=" + (ns.cache_hits || 0) + " misses=" + (ns.cache_misses || 0) + " ratio=" + (((ns.cache_hit_ratio || 0) * 100).toFixed(1)) + "% (" + (ns.cache_len || 0) + "/" + (ns.cache_capacity || 0) + ")", false],
+      ["Disk Files", "nodes.log=" + (ns.log_bytes || 0) + " B | nodes.idx=" + (ns.idx_bytes || 0) + " B", false],
+      ["In-Memory Caches", "snapshots=" + (ns.in_memory_snapshots || 0) + " | tx_sets=" + (ns.cached_tx_sets || 0), false]
+    ]);
+  }
+
+  async function pollTelemetry(){
+    const pill = byId("livePill");
+    const txt = byId("liveText");
+    try{
+      const resp = await fetch("/api/telemetry", { cache: "no-store" });
+      if(!resp.ok) throw new Error("HTTP " + resp.status);
+      const snap = await resp.json();
+      pill.className = "livepill" + (pollMs === 0 ? " is-paused" : "");
+      txt.textContent = pollMs === 0 ? "Paused" : ("Live " + (pollMs / 1000) + "s");
+      renderTelemetry(snap);
+    } catch(err){
+      pill.className = "livepill is-err";
+      txt.textContent = "Error: " + err.message;
+    }
+  }
+
+  function setPollInterval(ms){
+    pollMs = ms;
+    if(timerId){ clearInterval(timerId); timerId = null; }
+    document.querySelectorAll("[data-poll]").forEach(function(btn){
+      btn.setAttribute("aria-pressed", Number(btn.getAttribute("data-poll")) === ms ? "true" : "false");
+    });
+    if(ms > 0){
+      timerId = setInterval(pollTelemetry, ms);
+      byId("livePill").className = "livepill";
+      byId("liveText").textContent = "Live " + (ms / 1000) + "s";
+    } else {
+      byId("livePill").className = "livepill is-paused";
+      byId("liveText").textContent = "Paused";
+    }
+  }
+
+  async function runRpc(ev){
+    if(ev) ev.preventDefault();
+    const method = byId("rpcMethod").value;
+    const rawParams = byId("rpcParams").value.trim() || "{}";
+    const statusEl = byId("rpcStatus");
+    const outEl = byId("rpcOutput");
+    let paramsObj;
+    try{
+      paramsObj = JSON.parse(rawParams);
+    } catch(e){
+      statusEl.textContent = "invalid params JSON";
+      outEl.textContent = String(e);
+      return;
+    }
+    statusEl.textContent = "sending...";
+    try{
+      const resp = await fetch("/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: method, params: [paramsObj] })
+      });
+      const data = await resp.json();
+      statusEl.textContent = "HTTP " + resp.status;
+      outEl.textContent = JSON.stringify(data, null, 2);
+    } catch(err){
+      statusEl.textContent = "network error";
+      outEl.textContent = String(err);
+    }
+  }
+
+  document.querySelectorAll("[data-poll]").forEach(function(btn){
+    btn.addEventListener("click", function(){ setPollInterval(Number(btn.getAttribute("data-poll"))); });
+  });
+  byId("refreshBtn").addEventListener("click", pollTelemetry);
+  byId("themeBtn").addEventListener("click", function(){
+    const root = document.documentElement;
+    const isLight = root.getAttribute("data-theme") === "light";
+    root.setAttribute("data-theme", isLight ? "dark" : "light");
+    byId("themeBtn").textContent = isLight ? "Light" : "Dark";
+  });
+  byId("menuBtn").addEventListener("click", function(){ document.body.classList.toggle("nav-open"); });
+  byId("globalFilter").addEventListener("input", function(){ if(lastSnap) renderTelemetry(lastSnap); });
+  document.querySelectorAll("#amendFilterBar [data-am]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      amendMode = btn.getAttribute("data-am");
+      document.querySelectorAll("#amendFilterBar [data-am]").forEach(function(b){
+        b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+      });
+      if(lastSnap) renderTelemetry(lastSnap);
+    });
+  });
+  document.querySelectorAll("#rpcPresets [data-method]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      byId("rpcMethod").value = btn.getAttribute("data-method");
+      byId("rpcParams").value = btn.getAttribute("data-params");
+      runRpc();
+    });
+  });
+  document.querySelectorAll("#sideNav a[href^='#']").forEach(function(a){
+    a.addEventListener("click", function(){
+      document.querySelectorAll("#sideNav a").forEach(function(n){ n.removeAttribute("aria-current"); });
+      a.setAttribute("aria-current", "page");
+      document.body.classList.remove("nav-open");
+    });
+  });
+  byId("rpcForm").addEventListener("submit", runRpc);
+
+  pollTelemetry();
+  setPollInterval(2000);
+})();
+</script>
+</body>
+</html>
+"##;

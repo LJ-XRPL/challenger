@@ -1,0 +1,875 @@
+//! Ground-level runtime telemetry snapshot structures and Prometheus `0.0.4` exporter.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use serde::Serialize;
+use xrpl_overlay::framing::MessageType;
+
+/// Core overlay message type names pre-seeded in [`OverlayMessageCounters`].
+pub const CORE_OVERLAY_MESSAGE_TYPES: [&str; 7] = [
+    "mtPING",
+    "mtSTATUS_CHANGE",
+    "mtPROPOSE_LEDGER",
+    "mtVALIDATION",
+    "mtTRANSACTION",
+    "mtGET_LEDGER",
+    "mtLEDGER_DATA",
+];
+
+/// Maps a wire [`MessageType`] to its canonical `mt*` protocol name.
+#[must_use]
+pub fn message_type_wire_name(mt: MessageType) -> String {
+    match mt {
+        MessageType::MtHello => "mtHELLO".to_owned(),
+        MessageType::MtManifests => "mtMANIFESTS".to_owned(),
+        MessageType::MtPing => "mtPING".to_owned(),
+        MessageType::MtCluster => "mtCLUSTER".to_owned(),
+        MessageType::MtEndpoints => "mtENDPOINTS".to_owned(),
+        MessageType::MtTransaction => "mtTRANSACTION".to_owned(),
+        MessageType::MtGetLedger => "mtGET_LEDGER".to_owned(),
+        MessageType::MtLedgerData => "mtLEDGER_DATA".to_owned(),
+        MessageType::MtProposeLedger => "mtPROPOSE_LEDGER".to_owned(),
+        MessageType::MtStatusChange => "mtSTATUS_CHANGE".to_owned(),
+        MessageType::MtHaveSet => "mtHAVE_SET".to_owned(),
+        MessageType::MtValidation => "mtVALIDATION".to_owned(),
+        MessageType::MtGetObjects => "mtGET_OBJECTS".to_owned(),
+        MessageType::MtSquelch => "mtSQUELCH".to_owned(),
+        MessageType::MtValidatorListCollection => "mtVALIDATOR_LIST_COLLECTION".to_owned(),
+        MessageType::MtProofPathReq => "mtPROOF_PATH_REQ".to_owned(),
+        MessageType::MtProofPathResponse => "mtPROOF_PATH_RESPONSE".to_owned(),
+        MessageType::MtReplayDeltaReq => "mtREPLAY_DELTA_REQ".to_owned(),
+        MessageType::MtReplayDeltaResponse => "mtREPLAY_DELTA_RESPONSE".to_owned(),
+        MessageType::MtHaveTransactions => "mtHAVE_TRANSACTIONS".to_owned(),
+        MessageType::MtTransactions => "mtTRANSACTIONS".to_owned(),
+        MessageType::Unknown(code) => format!("mtUNKNOWN_{code}"),
+    }
+}
+
+/// Complete ground-level telemetry snapshot returned by `GET /api/telemetry`.
+///
+/// Strictly read-only: never exposes private keys, seeds, or signing secrets.
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetrySnapshot {
+    /// Telemetry schema version (`1`).
+    pub schema_version: u32,
+    /// Node identity, addresses, and server state.
+    pub node: NodeTelemetry,
+    /// RCPA consensus state machine, avalanche voting, and UNL quorum.
+    pub consensus: ConsensusTelemetry,
+    /// LCL, validated ledger, 16-way SHAMap roots, drops conservation, and open ledger.
+    pub ledger: LedgerTelemetry,
+    /// P2P overlay, TLS 1.3 peer table, message counters, and sync engine state.
+    pub overlay: OverlayTelemetry,
+    /// All 96+ amendments and 256-ledger flag countdown.
+    pub amendments: AmendmentsTelemetry,
+    /// NodeStore backend, object counts, LRU cache stats, and disk footprint.
+    pub nodestore: NodeStoreTelemetry,
+}
+
+/// Node identity and status metadata.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeTelemetry {
+    /// Binary version (`xrpl-rs-<pkg>`).
+    pub build_version: String,
+    /// Current `rippled`-compatible server state (`validating`, `proposing`, `connected`, `full`).
+    pub server_state: String,
+    /// Node `n9...` Secp256k1 public key.
+    pub pubkey_node: String,
+    /// Validator `n9...` public key if proposing.
+    pub pubkey_validator: Option<String>,
+    /// 20-byte node ID (`RIPEMD160(SHA256(pubkey))`) in uppercase hex.
+    pub node_id: String,
+    /// Whether standalone mode is active.
+    pub standalone: bool,
+    /// Whether this node is actively proposing.
+    pub proposing: bool,
+    /// Configured network ID, if any.
+    pub network_id: Option<u32>,
+    /// Process uptime in seconds.
+    pub uptime_s: u64,
+    /// Current Ripple-epoch time in seconds.
+    pub ripple_time_s: u32,
+    /// Bound HTTP/RPC address.
+    pub rpc_addr: Option<String>,
+    /// Bound P2P overlay peer address.
+    pub peer_addr: String,
+    /// Active overlay transport mode (`plain`, `tls`, `auto`).
+    pub transport_mode: String,
+    /// Validated ledger range string (e.g. `"1-42"`).
+    pub complete_ledgers: String,
+    /// Effective UNL validation quorum.
+    pub quorum: usize,
+}
+
+/// RCPA consensus state machine telemetry.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsensusTelemetry {
+    /// Current phase (`Open`, `Establish`, `Processing`, `Accepted`).
+    pub phase: String,
+    /// Current mode (`Proposing`, `Observing`, `WrongLedger`, `SwitchedLedger`).
+    pub mode: String,
+    /// Current `Establish` consensus decision (`No`, `MovedOn`, `Expired`, `Yes`), if in round.
+    pub consensus_state: Option<String>,
+    /// True if proposing in this round.
+    pub proposing: bool,
+    /// True if mode is not `WrongLedger`.
+    pub synched: bool,
+    /// Working target ledger sequence (`prev_ledger.ledger_seq + 1`).
+    pub ledger_seq: u32,
+    /// Prior closed ledger hash (`LWR\0`).
+    pub prev_ledger_hash: String,
+    /// Current proposal sequence within round (`None` in `Open`).
+    pub propose_seq: Option<u32>,
+    /// Live wall-clock duration in milliseconds of the current `Open` or `Establish` phase.
+    pub round_duration_ms: u64,
+    /// Engine-tracked consensus timer elapsed milliseconds.
+    pub round_elapsed_ms: u64,
+    /// Previous consensus round duration in milliseconds.
+    pub prev_round_ms: u64,
+    /// Percentage of previous round time elapsed in `Establish`.
+    pub converge_percent: i32,
+    /// Active close-time resolution in seconds (`10..=120`).
+    pub close_resolution_s: u8,
+    /// Whether close-time consensus has been achieved.
+    pub have_time_consensus: bool,
+    /// Median close-time offset relative to peers in seconds.
+    pub clock_offset_s: i64,
+    /// Current close-time avalanche stage (`Init`, `Mid`, `Late`, `Stuck`).
+    pub close_time_avalanche_state: String,
+    /// Avalanche cutoff thresholds and consensus parameters.
+    pub avalanche_thresholds: AvalancheThresholds,
+    /// Number of active peer proposals in the current round.
+    pub peer_proposals_count: usize,
+    /// Number of proposers in the previous round.
+    pub prev_proposers: usize,
+    /// Active peer proposals.
+    pub proposals: Vec<ProposalEntry>,
+    /// Number of disputed transactions in the current round.
+    pub disputed_txs_count: usize,
+    /// Active disputed transactions and avalanche vote tallies.
+    pub disputes: Vec<DisputeEntry>,
+    /// Configured trusted UNL size.
+    pub unl_size: usize,
+    /// Required UNL validation quorum.
+    pub unl_quorum: usize,
+    /// Trusted full validations received for the current LCL.
+    pub lcl_validations_count: usize,
+    /// Total current validations tracked across peers.
+    pub validations_received_count: usize,
+    /// Online UNL validators lagging behind working seq.
+    pub laggards_count: usize,
+    /// Offline UNL validators with stale or missing validations.
+    pub offline_count: usize,
+    /// Trusted UNL validator roster and latest validation state.
+    pub trusted_validators: Vec<TrustedValidatorEntry>,
+    /// Current validations received from peers and self.
+    pub validations_received: Vec<ValidationEntry>,
+    /// Unacquired ledgers currently being validated by UNL peers.
+    pub acquiring_ledgers: Vec<AcquiringLedgerEntry>,
+}
+
+/// RCPA avalanche progression thresholds (`50% -> 65% -> 75% -> 85%`).
+#[derive(Debug, Clone, Serialize)]
+pub struct AvalancheThresholds {
+    /// Avalanche stage cutoffs in progression order.
+    pub stages: Vec<AvalancheStageThreshold>,
+    /// Init agreement threshold (`50%`).
+    pub init_pct: usize,
+    /// Mid agreement threshold (`65%`).
+    pub mid_pct: usize,
+    /// Late agreement threshold (`75%`).
+    pub late_pct: usize,
+    /// Stuck agreement threshold (`85%`).
+    pub stuck_pct: usize,
+    /// UNL consensus quorum percentage (`80%`).
+    pub min_consensus_pct: usize,
+    /// Close-time agreement percentage (`75%`).
+    pub av_ct_consensus_pct: usize,
+    /// Minimum establish rounds before advancing avalanche stage.
+    pub av_min_rounds: usize,
+    /// Unchanged rounds before a stuck dispute is considered stalled.
+    pub av_stalled_rounds: usize,
+}
+
+/// Single avalanche stage threshold entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct AvalancheStageThreshold {
+    /// Stage name (`Init`, `Mid`, `Late`, `Stuck`).
+    pub stage: String,
+    /// Minimum elapsed round percentage to enter stage.
+    pub time_pct: i32,
+    /// Required peer agreement percentage.
+    pub required_pct: usize,
+}
+
+/// Active peer proposal entry in the current consensus round.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProposalEntry {
+    /// 20-byte node ID hex.
+    pub node_id: String,
+    /// Validator `n9...` public key.
+    pub public_key: String,
+    /// Prior ledger hash (`LWR\0`).
+    pub prev_ledger: String,
+    /// Proposed transaction set SHAMap root hash (`SND\0`).
+    pub position: String,
+    /// Proposal sequence (`0` initial, `u32::MAX` bow-out).
+    pub propose_seq: u32,
+    /// Proposed close time in Ripple epoch seconds.
+    pub close_time: u32,
+    /// Ripple epoch timestamp when proposal was seen.
+    pub time_seen: u32,
+    /// Whether this proposal is a bow-out (`SEQ_LEAVE`).
+    pub is_bow_out: bool,
+}
+
+/// Active disputed transaction entry in the current `Establish` round.
+#[derive(Debug, Clone, Serialize)]
+pub struct DisputeEntry {
+    /// Transaction hash (`TXN\0`).
+    pub tx_id: String,
+    /// Local validator's current vote (`true` = include).
+    pub our_vote: bool,
+    /// Peer `YES` vote count.
+    pub yays: usize,
+    /// Peer `NO` vote count.
+    pub nays: usize,
+    /// Avalanche stage (`Init`, `Mid`, `Late`, `Stuck`).
+    pub avalanche_state: String,
+    /// Number of vote rounds held at current vote.
+    pub current_vote_counter: usize,
+}
+
+/// Trusted UNL validator status entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct TrustedValidatorEntry {
+    /// 20-byte node ID hex.
+    pub node_id: String,
+    /// Validator `n9...` public key.
+    pub public_key: String,
+    /// Latest validated ledger sequence observed, if any.
+    pub latest_seq: Option<u32>,
+    /// Latest validated ledger hash observed, if any.
+    pub latest_hash: Option<String>,
+    /// Whether the latest validation was a full validation.
+    pub is_full: Option<bool>,
+    /// Ripple epoch time when the latest validation was seen.
+    pub seen_time: Option<u32>,
+    /// True if validation is within `validation_freshness_s`.
+    pub online: bool,
+}
+
+/// Received `STValidation` telemetry entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidationEntry {
+    /// 20-byte node ID hex.
+    pub node_id: String,
+    /// Signer `n9...` public key.
+    pub signer_pub_key: String,
+    /// Validated ledger sequence.
+    pub ledger_seq: u32,
+    /// Validated ledger hash.
+    pub ledger_hash: String,
+    /// Consensus `TxSet` hash if included.
+    pub consensus_hash: Option<String>,
+    /// Signing time (Ripple seconds).
+    pub signing_time: u32,
+    /// Seen time (Ripple seconds).
+    pub seen_time: u32,
+    /// Full vs partial validation flag.
+    pub is_full: bool,
+    /// Whether signer is in our trusted UNL.
+    pub trusted: bool,
+    /// Validation cookie (`sfCookie`).
+    pub cookie: u64,
+}
+
+/// Unacquired ledger currently observed in UNL peer validations.
+#[derive(Debug, Clone, Serialize)]
+pub struct AcquiringLedgerEntry {
+    /// Ledger sequence.
+    pub ledger_seq: u32,
+    /// Ledger hash (`LWR\0`).
+    pub ledger_hash: String,
+    /// Number of peers validating this ledger.
+    pub peer_count: usize,
+}
+
+/// Ledger, 16-way SHAMap root hashes, XRP conservation, and open-ledger telemetry.
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerTelemetry {
+    /// Last closed ledger summary.
+    pub lcl: LedgerSummary,
+    /// Latest UNL-validated ledger summary.
+    pub validated: LedgerSummary,
+    /// Genesis XRP supply in drops (`100_000_000_000_000_000`).
+    pub initial_drops: u64,
+    /// Current LCL XRP supply in drops.
+    pub total_drops: u64,
+    /// Cumulative drops destroyed by transaction fees since genesis.
+    pub total_burned_drops: u64,
+    /// Drops destroyed in the most recent closed ledger.
+    pub last_burned_drops: u64,
+    /// XRP conservation invariant check (`drops <= initial_drops`).
+    pub drops_conserved: bool,
+    /// Open working ledger and transaction pool telemetry.
+    pub open: OpenLedgerTelemetry,
+    /// Recent closed ledger history (newest first).
+    pub history: Vec<LedgerHistoryEntry>,
+}
+
+/// Header and 16-way SHAMap root summary for a closed or validated ledger.
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerSummary {
+    /// Ledger sequence number.
+    pub ledger_seq: u32,
+    /// Canonical `LWR\0` ledger header hash.
+    pub ledger_hash: String,
+    /// Parent ledger hash.
+    pub parent_hash: String,
+    /// Account state 16-way SHAMap root hash (`MLN\0`).
+    pub account_hash: String,
+    /// Transaction 16-way SHAMap root hash (`SND\0`).
+    pub tx_hash: String,
+    /// Total XRP drops remaining in this ledger.
+    pub total_drops: u64,
+    /// Close time in Ripple epoch seconds.
+    pub close_time: u32,
+    /// Close time resolution in seconds.
+    pub close_time_resolution: u8,
+    /// Close flags (`0` or `LCF_NO_CONSENSUS_TIME`).
+    pub close_flags: u8,
+    /// Whether close time achieved consensus.
+    pub close_agreed: bool,
+    /// Accepted flag.
+    pub accepted: bool,
+    /// Validated flag.
+    pub validated: bool,
+    /// Number of state leaf objects in `state_map`.
+    pub state_leaf_count: usize,
+    /// Number of transaction leaf objects in `tx_map`.
+    pub tx_leaf_count: usize,
+}
+
+/// Open ledger working state and tx queue counts.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenLedgerTelemetry {
+    /// Current open ledger sequence (`lcl_seq + 1`).
+    pub seq: u32,
+    /// Transactions currently applied to `open_view`.
+    pub candidate_tx_count: usize,
+    /// Transactions queued in `ConsensusEngine.open_txs`.
+    pub engine_open_tx_count: usize,
+    /// Transactions staged in `deferred_txs`.
+    pub deferred_tx_count: usize,
+    /// Transactions held for retry in `held_txs`.
+    pub held_tx_count: usize,
+    /// Deduplicated transaction hashes in `seen_txs`.
+    pub seen_tx_count: usize,
+    /// Active fee and reserve schedule.
+    pub fees: FeeTelemetry,
+}
+
+/// Active fee and reserve schedule in drops.
+#[derive(Debug, Clone, Serialize)]
+pub struct FeeTelemetry {
+    /// Reference base transaction fee in drops.
+    pub base_drops: u64,
+    /// Base account reserve in drops.
+    pub reserve_base_drops: u64,
+    /// Owner object reserve increment in drops.
+    pub reserve_increment_drops: u64,
+}
+
+/// Recent closed ledger history row.
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerHistoryEntry {
+    /// Ledger sequence.
+    pub ledger_seq: u32,
+    /// Canonical `LWR\0` hash.
+    pub ledger_hash: String,
+    /// Parent ledger hash.
+    pub parent_hash: String,
+    /// State SHAMap root (`MLN\0`).
+    pub account_hash: String,
+    /// Transaction SHAMap root (`SND\0`).
+    pub tx_hash: String,
+    /// Total drops remaining.
+    pub total_drops: u64,
+    /// Drops burned in this ledger (`parent.drops - self.drops`).
+    pub burned_drops: u64,
+    /// Close time in Ripple epoch seconds.
+    pub close_time: u32,
+    /// Close resolution in seconds.
+    pub close_time_resolution: u8,
+    /// Close flags.
+    pub close_flags: u8,
+    /// Close-time agreement flag.
+    pub close_agreed: bool,
+    /// Whether this ledger is validated by UNL quorum.
+    pub validated: bool,
+    /// State tree leaf count.
+    pub state_leaf_count: usize,
+    /// Transaction tree leaf count.
+    pub tx_leaf_count: usize,
+}
+
+/// P2P overlay, TLS 1.3 peer table, message counters, and sync state.
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayTelemetry {
+    /// Active transport mode (`plain`, `tls`, `auto`).
+    pub transport_mode: String,
+    /// Total connected active peers.
+    pub peer_count: usize,
+    /// Number of connected peers secured by TLS 1.3.
+    pub tls_peer_count: usize,
+    /// Connected peer rows.
+    pub peers: Vec<PeerTelemetry>,
+    /// Per-message-type RX and TX counters.
+    pub message_counters: OverlayMessageCounters,
+    /// Sync engine pending acquisition counts.
+    pub sync: SyncTelemetry,
+}
+
+/// Connected peer telemetry row.
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerTelemetry {
+    /// Local peer ID (`peer-1`).
+    pub id: String,
+    /// Remote socket address.
+    pub addr: String,
+    /// Connection direction (`inbound` or `outbound`).
+    pub direction: String,
+    /// Whether connection uses TLS 1.3.
+    pub tls: bool,
+    /// Session cookie binding method (`tls13_exporter_verified` vs `plain_tcp`).
+    pub session_cookie_binding: String,
+    /// Lifecycle state (`Connecting`, `Handshaking`, `Active`, `Disconnected`).
+    pub state: String,
+    /// Negotiated protocol version (`XRPL/2.2`, `XRPL/2.3`).
+    pub protocol_version: String,
+    /// Peer `n9...` Secp256k1 public key.
+    pub public_key: String,
+    /// Peer 20-byte node ID hex.
+    pub node_id: String,
+    /// Peer's most recently announced closed ledger hash.
+    pub closed_ledger: Option<String>,
+    /// Peer's most recently announced previous ledger hash.
+    pub previous_ledger: Option<String>,
+    /// Peer's most recently announced ledger sequence.
+    pub ledger_seq: Option<u32>,
+    /// Peer's latest `NodeStatus`.
+    pub node_status: Option<String>,
+    /// Ledger tracking state (`Unknown`, `Converged`, `Diverged`).
+    pub tracking: String,
+    /// Smoothed round-trip ping latency in milliseconds.
+    pub latency_ms: Option<u64>,
+}
+
+/// Per-message-type RX and TX counters.
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayMessageCounters {
+    /// Received message counts keyed by protocol type (e.g. `mtPING`, `mtPROPOSE_LEDGER`).
+    pub rx: BTreeMap<String, u64>,
+    /// Sent message counts keyed by protocol type.
+    pub tx: BTreeMap<String, u64>,
+    /// Sum of all received overlay messages.
+    pub rx_total: u64,
+    /// Sum of all sent validator-originated overlay messages.
+    pub tx_total: u64,
+}
+
+/// Sync engine in-flight counts.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncTelemetry {
+    /// Number of closed ledgers currently being acquired.
+    pub pending_ledgers_count: usize,
+    /// Number of consensus `TxSet`s currently being acquired.
+    pub pending_tx_sets_count: usize,
+}
+
+/// Amendments matrix and 256-ledger flag countdown telemetry.
+#[derive(Debug, Clone, Serialize)]
+pub struct AmendmentsTelemetry {
+    /// Flag-ledger 256 countdown status.
+    pub flag_ledger: FlagLedgerCountdown,
+    /// Aggregate amendment counts.
+    pub summary: AmendmentsSummary,
+    /// Full list of tracked amendments (including all 96 mainnet amendments).
+    pub items: Vec<AmendmentItem>,
+}
+
+/// 256-ledger flag-ledger voting and activation countdown.
+#[derive(Debug, Clone, Serialize)]
+pub struct FlagLedgerCountdown {
+    /// Current LCL sequence.
+    pub current_lcl_seq: u32,
+    /// Next flag ledger sequence (`seq % 256 == 0`).
+    pub next_flag_seq: u32,
+    /// Number of ledgers remaining until the next flag ledger (`0` when on a flag ledger).
+    pub ledgers_until_flag: u32,
+    /// True when `current_lcl_seq + 1` is a flag ledger (`(seq + 1) % 256 == 0`), so validations carry `sfAmendments`.
+    pub is_voting_ledger: bool,
+    /// True when `current_lcl_seq` itself is a flag ledger (`seq > 0 && seq % 256 == 0`).
+    pub is_flag_ledger: bool,
+    /// Progress within the 256-ledger window (`1..=256`).
+    pub progress_in_period: u32,
+}
+
+impl FlagLedgerCountdown {
+    /// Computes deterministic 256-ledger flag countdown state from `current_lcl_seq`.
+    #[must_use]
+    pub const fn from_lcl_seq(current_lcl_seq: u32) -> Self {
+        let is_flag_ledger = current_lcl_seq > 0 && current_lcl_seq.is_multiple_of(256);
+        let is_voting_ledger = current_lcl_seq.saturating_add(1).is_multiple_of(256);
+        let rem = current_lcl_seq % 256;
+        let ledgers_until_flag = if is_flag_ledger { 0 } else { 256 - rem };
+        let next_flag_seq = if current_lcl_seq == 0 {
+            256
+        } else {
+            ((current_lcl_seq / 256) + 1) * 256
+        };
+        let progress_in_period = if is_flag_ledger { 256 } else { rem };
+        Self {
+            current_lcl_seq,
+            next_flag_seq,
+            ledgers_until_flag,
+            is_voting_ledger,
+            is_flag_ledger,
+            progress_in_period,
+        }
+    }
+}
+
+/// Summary counts across tracked amendments.
+#[derive(Debug, Clone, Serialize)]
+pub struct AmendmentsSummary {
+    /// Total tracked amendments in table.
+    pub total: usize,
+    /// Total mainnet-96 amendments (`96`).
+    pub mainnet_96_total: usize,
+    /// Number of mainnet-96 amendments currently enabled.
+    pub mainnet_96_enabled: usize,
+    /// Total enabled amendments.
+    pub enabled: usize,
+    /// Total supported amendments.
+    pub supported: usize,
+    /// Total vetoed amendments.
+    pub vetoed: usize,
+    /// Total obsolete amendments.
+    pub obsolete: usize,
+    /// Total amendments currently holding UNL majority.
+    pub majority: usize,
+}
+
+/// Single amendment status row.
+#[derive(Debug, Clone, Serialize)]
+pub struct AmendmentItem {
+    /// 32-byte amendment ID hex.
+    pub id: String,
+    /// Canonical amendment name if known.
+    pub name: Option<String>,
+    /// True if part of the 96 mainnet feature list.
+    pub in_mainnet_96: bool,
+    /// Enabled on the current validated ledger.
+    pub enabled: bool,
+    /// Supported by this binary.
+    pub supported: bool,
+    /// Vetoed by local configuration/operator.
+    pub vetoed: bool,
+    /// Obsolete/retired.
+    pub obsolete: bool,
+    /// Ripple-epoch close time when majority started, if in majority.
+    pub majority: Option<u32>,
+    /// Vote count from last voting round.
+    pub count: Option<u32>,
+    /// Required quorum threshold from last voting round.
+    pub threshold: Option<u32>,
+    /// Total trusted validations in last voting round.
+    pub validations: Option<u32>,
+}
+
+/// NodeStore persistence and cache telemetry.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeStoreTelemetry {
+    /// Backend name (`FileNodeStore` or `MemoryNodeStore`).
+    pub backend: String,
+    /// Directory path on disk, if `FileNodeStore`.
+    pub path: Option<String>,
+    /// Number of indexed objects in the store.
+    pub object_count: usize,
+    /// LRU cache hits.
+    pub cache_hits: u64,
+    /// LRU cache misses.
+    pub cache_misses: u64,
+    /// Cache hit ratio (`0.0..=1.0`).
+    pub cache_hit_ratio: f64,
+    /// Current number of cached objects.
+    pub cache_len: usize,
+    /// Configured cache capacity.
+    pub cache_capacity: usize,
+    /// Size of `nodes.log` in bytes.
+    pub log_bytes: u64,
+    /// Size of `nodes.idx` in bytes.
+    pub idx_bytes: u64,
+    /// Number of in-memory ledger snapshots cached by `LedgerManager`.
+    pub in_memory_snapshots: usize,
+    /// Number of candidate `TxSet`s cached by `LedgerManager`.
+    pub cached_tx_sets: usize,
+}
+
+/// Escapes a Prometheus `0.0.4` label value (`\`, `"`, `\n`).
+#[must_use]
+pub fn escape_prom_label(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Renders [`TelemetrySnapshot`] in Prometheus text exposition format (`version=0.0.4`).
+#[must_use]
+pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
+    let mut out = String::with_capacity(4096);
+
+    write_metric_u64(
+        &mut out,
+        "xrpl_ledger_seq",
+        "Last closed ledger sequence number.",
+        "gauge",
+        u64::from(snap.ledger.lcl.ledger_seq),
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_validated_ledger_seq",
+        "Latest UNL-validated ledger sequence number.",
+        "gauge",
+        u64::from(snap.ledger.validated.ledger_seq),
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_total_drops",
+        "Total XRP drops remaining in the last closed ledger.",
+        "gauge",
+        snap.ledger.total_drops,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_burned_drops_total",
+        "Cumulative XRP drops burned by transaction fees since genesis.",
+        "counter",
+        snap.ledger.total_burned_drops,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_peer_count",
+        "Number of active connected P2P overlay peers.",
+        "gauge",
+        snap.overlay.peer_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_tls_peer_count",
+        "Number of active P2P overlay peers secured by TLS 1.3.",
+        "gauge",
+        snap.overlay.tls_peer_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_consensus_proposers",
+        "Active peer proposers in the current consensus round.",
+        "gauge",
+        snap.consensus.peer_proposals_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_consensus_disputes",
+        "Number of disputed transactions in the current consensus round.",
+        "gauge",
+        snap.consensus.disputed_txs_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_consensus_round_elapsed_ms",
+        "Elapsed milliseconds in the current consensus round.",
+        "gauge",
+        snap.consensus.round_duration_ms,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_consensus_unl_size",
+        "Configured trusted UNL validator count.",
+        "gauge",
+        snap.consensus.unl_size as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_consensus_unl_quorum",
+        "Required UNL validation quorum.",
+        "gauge",
+        snap.consensus.unl_quorum as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_consensus_validations_received",
+        "Current validations tracked from peers and self.",
+        "gauge",
+        snap.consensus.validations_received_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_consensus_laggards",
+        "Online UNL validators lagging behind working ledger sequence.",
+        "gauge",
+        snap.consensus.laggards_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_amendments_enabled",
+        "Total enabled amendments on the validated ledger.",
+        "gauge",
+        snap.amendments.summary.enabled as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_amendments_mainnet96_enabled",
+        "Number of enabled mainnet-96 amendments.",
+        "gauge",
+        snap.amendments.summary.mainnet_96_enabled as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_flag_ledger_countdown",
+        "Ledgers remaining until the next 256-ledger flag ledger.",
+        "gauge",
+        u64::from(snap.amendments.flag_ledger.ledgers_until_flag),
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_nodestore_objects",
+        "Total unique objects indexed in NodeStore.",
+        "gauge",
+        snap.nodestore.object_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_nodestore_cache_hits",
+        "NodeStore LRU read cache hits.",
+        "counter",
+        snap.nodestore.cache_hits,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_nodestore_cache_misses",
+        "NodeStore LRU read cache misses.",
+        "counter",
+        snap.nodestore.cache_misses,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_nodestore_log_bytes",
+        "NodeStore nodes.log file size in bytes.",
+        "gauge",
+        snap.nodestore.log_bytes,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_nodestore_idx_bytes",
+        "NodeStore nodes.idx file size in bytes.",
+        "gauge",
+        snap.nodestore.idx_bytes,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_open_ledger_txs",
+        "Candidate transactions currently applied to the open ledger.",
+        "gauge",
+        snap.ledger.open.candidate_tx_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_held_txs",
+        "Transactions currently held for retry.",
+        "gauge",
+        snap.ledger.open.held_tx_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_uptime_seconds",
+        "Validator process uptime in seconds.",
+        "counter",
+        snap.node.uptime_s,
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP xrpl_overlay_messages_total Overlay protocol messages by direction and wire message type."
+    );
+    let _ = writeln!(out, "# TYPE xrpl_overlay_messages_total counter");
+    for (msg_type, count) in &snap.overlay.message_counters.rx {
+        let escaped = escape_prom_label(msg_type);
+        let _ = writeln!(
+            out,
+            "xrpl_overlay_messages_total{{direction=\"rx\",type=\"{escaped}\"}} {count}"
+        );
+    }
+    for (msg_type, count) in &snap.overlay.message_counters.tx {
+        let escaped = escape_prom_label(msg_type);
+        let _ = writeln!(
+            out,
+            "xrpl_overlay_messages_total{{direction=\"tx\",type=\"{escaped}\"}} {count}"
+        );
+    }
+
+    out
+}
+
+fn write_metric_u64(out: &mut String, name: &str, help: &str, mtype: &str, value: u64) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {mtype}");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_ledger_countdown_handles_boundaries() {
+        let f1 = FlagLedgerCountdown::from_lcl_seq(1);
+        assert_eq!(f1.next_flag_seq, 256);
+        assert_eq!(f1.ledgers_until_flag, 255);
+        assert!(!f1.is_voting_ledger);
+        assert!(!f1.is_flag_ledger);
+        assert_eq!(f1.progress_in_period, 1);
+
+        let f255 = FlagLedgerCountdown::from_lcl_seq(255);
+        assert_eq!(f255.next_flag_seq, 256);
+        assert_eq!(f255.ledgers_until_flag, 1);
+        assert!(f255.is_voting_ledger);
+        assert!(!f255.is_flag_ledger);
+        assert_eq!(f255.progress_in_period, 255);
+
+        let f256 = FlagLedgerCountdown::from_lcl_seq(256);
+        assert_eq!(f256.next_flag_seq, 512);
+        assert_eq!(f256.ledgers_until_flag, 0);
+        assert!(!f256.is_voting_ledger);
+        assert!(f256.is_flag_ledger);
+        assert_eq!(f256.progress_in_period, 256);
+    }
+
+    #[test]
+    fn prometheus_label_escaping_and_metrics_format() {
+        assert_eq!(
+            escape_prom_label("mt\"test\\\nline"),
+            "mt\\\"test\\\\\\nline"
+        );
+    }
+}

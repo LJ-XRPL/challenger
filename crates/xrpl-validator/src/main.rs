@@ -5,16 +5,58 @@ use std::process::ExitCode;
 
 use tracing::error;
 use tracing_subscriber::EnvFilter;
-use xrpl_validator::{CliArgs, ValidatorConfig, ValidatorNode};
+use xrpl_validator::{
+    dashboard_host, run_init, CliArgs, CliCommand, InitArgs, ValidatorConfig, ValidatorNode,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = match CliArgs::parse_from(std::env::args().skip(1)) {
+    let cmd = match CliCommand::parse_from(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("xrpl-validator error: {e}");
             return ExitCode::from(1);
         }
+    };
+
+    let cli = match cmd {
+        CliCommand::Init(init_args) => {
+            if init_args.help {
+                print!("{}", InitArgs::help_text());
+                return ExitCode::SUCCESS;
+            }
+            match run_init(&init_args) {
+                Ok(summary) => {
+                    println!(
+                        "Initialized {} validator(s) at {} (peer_tls={})",
+                        summary.cluster_size,
+                        summary.root_dir.display(),
+                        summary.peer_tls
+                    );
+                    for node in &summary.nodes {
+                        println!(
+                            "  node{}: key={} cfg={} dashboard={}",
+                            node.index,
+                            node.public_key,
+                            node.config_path.display(),
+                            node.dashboard_url
+                        );
+                    }
+                    if let Some(first) = summary.nodes.first() {
+                        println!(
+                            "Launch with: xrpl-validator --conf {} --start",
+                            first.config_path.display()
+                        );
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("xrpl-validator init error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        CliCommand::Run(c) => c,
     };
 
     if cli.help {
@@ -44,6 +86,14 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if let Some(rpc_addr) = running.handle().rpc_addr() {
+        eprintln!(
+            "xrpl-validator dashboard: http://{}:{}/dashboard",
+            dashboard_host(),
+            rpc_addr.port()
+        );
+    }
 
     wait_for_shutdown_signal().await;
 

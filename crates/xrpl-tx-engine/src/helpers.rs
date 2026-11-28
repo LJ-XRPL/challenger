@@ -1,17 +1,23 @@
 //! Typed ledger entry (`AccountRoot`, `RippleState`, `SignerList`, `Ticket`)
 //! and balance/reserve/freeze helpers matching `rippled`.
 
+use std::collections::BTreeSet;
+
 use xrpl_codec::{
-    sf, Currency, Issue, LedgerEntryType, SField, STAmount, STObject, MAX_IOU_EXP, MAX_IOU_MANTISSA,
+    sf, Currency, Issue, LedgerEntryType, SField, STAmount, STObject, K_MAX_MP_TOKEN_AMOUNT,
+    MAX_IOU_EXP, MAX_IOU_MANTISSA,
 };
 use xrpl_crypto::{AccountId, Hash256};
 
+use crate::amendments::{feature_ids, Rules};
 use crate::directory::{adjust_owner_count, dir_remove, owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
 use crate::flags::{
-    LSF_ACCEPTED, LSF_DEFAULT_RIPPLE, LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE, LSF_HIGH_AUTH,
-    LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_HIGH_NO_RIPPLE, LSF_HIGH_RESERVE, LSF_LOW_AUTH,
-    LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE, LSF_LOW_NO_RIPPLE, LSF_LOW_RESERVE, LSF_REQUIRE_DEST_TAG,
+    LSF_ACCEPTED, LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE,
+    LSF_HIGH_AUTH, LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_HIGH_NO_RIPPLE, LSF_HIGH_RESERVE,
+    LSF_LOW_AUTH, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE, LSF_LOW_NO_RIPPLE, LSF_LOW_RESERVE,
+    LSF_MPT_AUTHORIZED, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED,
+    LSF_MPT_REQUIRE_AUTH, LSF_ONE_OWNER_COUNT, LSF_REQUIRE_DEST_TAG, LSF_SELL_NFTOKEN,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -71,6 +77,37 @@ pub const K_OVERSIZE_META_DATA_CAP: usize = 5200;
 
 /// Maximum unfunded offers deleted on `tecOVERSIZE` / `tecKILLED` (`Protocol.h::kUnfundedOfferRemoveLimit`).
 pub const K_UNFUNDED_OFFER_REMOVE_LIMIT: usize = 1000;
+
+/// Maximum expired NFToken offers deleted on `tecEXPIRED` (`Transactor.cpp::kExpiredOfferRemoveLimit`).
+pub const K_EXPIRED_OFFER_REMOVE_LIMIT: usize = 256;
+
+/// Maximum credential hashes in `sfCredentialIDs` (`Protocol.h::kMaxCredentialsArraySize`).
+pub const K_MAX_CREDENTIALS_ARRAY_SIZE: usize = 8;
+
+/// Returns `true` if `opt_exp` has expired inclusively against `view.parent_close_time()` (`parentCloseTime >= exp`).
+#[must_use]
+pub fn has_expired(view: &dyn ReadView, opt_exp: Option<u32>) -> bool {
+    opt_exp.is_some_and(|exp| view.parent_close_time() >= exp)
+}
+
+/// Returns `true` if `now` is strictly greater than `mark` (`now > mark`).
+#[must_use]
+pub const fn after_time(now: u32, mark: u32) -> bool {
+    now > mark
+}
+
+/// Saturating `u32` addition (`saturatingAdd`).
+#[must_use]
+pub const fn saturating_add_u32(a: u32, b: u32) -> u32 {
+    a.saturating_add(b)
+}
+
+/// Converts an NFToken `TransferFee` (`0..=50000` in 1/10 bps) to a billionths rate (`fee * 10_000`,
+/// where `1000` -> `10_000_000` = `1%` of `QUALITY_ONE`).
+#[must_use]
+pub const fn transfer_fee_as_rate(fee: u16) -> u64 {
+    (fee as u64) * 10_000
+}
 
 /// Controls whether frozen IOUs report `0` balance in `account_holds` / `account_funds`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,6 +670,12 @@ pub fn account_holds(
 
 /// Returns total available funds `account` can send of `default_amt`'s asset
 /// (`TokenHelpers::accountFunds`).
+///
+/// Matches `rippled::accountFunds`:
+/// - `Issue::Xrp` and `Issue::Iou` query `SpendableHandling::OnlyBalance` (i.e., `SimpleBalance`:
+///   does not add opposite trustline credit limits and does not clamp negative balances to `0`).
+/// - `Issue::Mpt` queries `SpendableHandling::FullBalance` so an MPT issuer reports its remaining
+///   issuance capacity (`MaximumAmount - OutstandingAmount`).
 pub fn account_funds(
     view: &dyn ApplyView,
     account: &AccountId,
@@ -646,7 +689,7 @@ pub fn account_funds(
             &Currency::XRP,
             &AccountId::ZERO,
             freeze_handling,
-            SpendableHandling::FullBalance,
+            SpendableHandling::OnlyBalance,
         ),
         Issue::Iou { currency, issuer } => {
             if &issuer == account {
@@ -658,11 +701,298 @@ pub fn account_funds(
                     &currency,
                     &issuer,
                     freeze_handling,
-                    SpendableHandling::FullBalance,
+                    SpendableHandling::OnlyBalance,
                 )
             }
         }
-        Issue::Mpt { .. } => Ok(*default_amt),
+        Issue::Mpt { mpt_id } => account_holds_mpt(
+            view,
+            account,
+            &mpt_id,
+            freeze_handling,
+            true,
+            SpendableHandling::FullBalance,
+        ),
+    }
+}
+
+// ============================================================================
+// MPToken / MPTokenIssuance helpers
+// ============================================================================
+
+/// Returns `true` if `mpt_id`'s `MPTokenIssuance` exists and has `lsfMPTLocked` set.
+pub fn is_mpt_global_frozen(view: &dyn ReadView, mpt_id: &[u8; 24]) -> Result<bool, TxEngineError> {
+    Ok(view
+        .read(&Keylet::mptoken_issuance(mpt_id))?
+        .is_some_and(|sle| sle.is_flag(LSF_MPT_LOCKED)))
+}
+
+/// Returns `true` if `holder`'s `MPToken` exists and has `lsfMPTLocked` set.
+pub fn is_mpt_individual_frozen(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    mpt_id: &[u8; 24],
+) -> Result<bool, TxEngineError> {
+    let issuance_key = Keylet::mptoken_issuance(mpt_id).key;
+    Ok(view
+        .read(&Keylet::mptoken(&issuance_key, holder))?
+        .is_some_and(|sle| sle.is_flag(crate::flags::lsf_mptoken::LSF_MPT_LOCKED)))
+}
+
+/// Returns `true` if `mpt_id` is globally locked on the issuance or individually locked on `holder`.
+pub fn is_mpt_frozen(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    mpt_id: &[u8; 24],
+) -> Result<bool, TxEngineError> {
+    Ok(is_mpt_global_frozen(view, mpt_id)? || is_mpt_individual_frozen(view, holder, mpt_id)?)
+}
+
+/// Verifies whether `holder` is authorized to hold/receive `mpt_id` (`MPTokenHelpers::requireAuth`).
+pub fn is_mpt_authorized(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    mpt_id: &[u8; 24],
+    weak_auth: bool,
+) -> Result<TER, TxEngineError> {
+    let issuance_k = Keylet::mptoken_issuance(mpt_id);
+    let Some(sle_issuance) = view.read(&issuance_k)? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    if sle_issuance.get_account(&sf::ISSUER) == Some(*holder) {
+        return Ok(TER::TesSuccess);
+    }
+    if (view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT)
+        || view.rules().enabled(&feature_ids::MP_TOKENS_V2))
+        && read_account(view, holder)?.is_some_and(|sle| is_pseudo_account(&sle))
+    {
+        return Ok(TER::TesSuccess);
+    }
+
+    let sle_token = view.read(&Keylet::mptoken(&issuance_k.key, holder))?;
+    if sle_token.is_none() && !weak_auth {
+        return Ok(TER::TecNoAuth);
+    }
+    if sle_issuance.is_flag(LSF_MPT_REQUIRE_AUTH)
+        && sle_token
+            .as_ref()
+            .is_none_or(|sle| !sle.is_flag(LSF_MPT_AUTHORIZED))
+    {
+        return Ok(TER::TecNoAuth);
+    }
+    Ok(TER::TesSuccess)
+}
+
+/// Checks whether `mpt_id` can be transferred from `src` to `dst` (`MPTokenHelpers::canTransfer`).
+pub fn can_mpt_transfer(
+    view: &dyn ReadView,
+    mpt_id: &[u8; 24],
+    src: &AccountId,
+    dst: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let Some(sle_issuance) = view.read(&Keylet::mptoken_issuance(mpt_id))? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    let issuer = sle_issuance.get_account(&sf::ISSUER);
+    if issuer == Some(*src) || issuer == Some(*dst) {
+        return Ok(TER::TesSuccess);
+    }
+    if !sle_issuance.is_flag(LSF_MPT_CAN_TRANSFER) {
+        return Ok(TER::TecNoAuth);
+    }
+    Ok(TER::TesSuccess)
+}
+
+/// Checks whether `mpt_id` permits DEX trading (`lsfMPTCanTrade`, `MPTokenHelpers::canTrade`).
+pub fn can_mpt_trade(view: &dyn ReadView, mpt_id: &[u8; 24]) -> Result<TER, TxEngineError> {
+    let Some(sle_issuance) = view.read(&Keylet::mptoken_issuance(mpt_id))? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    if !sle_issuance.is_flag(LSF_MPT_CAN_TRADE) {
+        return Ok(TER::TecNoPermission);
+    }
+    Ok(TER::TesSuccess)
+}
+
+/// Returns the billionths transfer rate for `mpt_id`: `1_000_000_000 + 10_000 * transfer_fee`.
+pub fn mpt_transfer_rate(view: &dyn ReadView, mpt_id: &[u8; 24]) -> Result<u64, TxEngineError> {
+    let Some(sle) = view.read(&Keylet::mptoken_issuance(mpt_id))? else {
+        return Ok(u64::from(QUALITY_ONE));
+    };
+    let fee = sle.get_u16(&sf::TRANSFER_FEE).unwrap_or(0);
+    Ok(1_000_000_000u64.saturating_add(10_000u64.saturating_mul(u64::from(fee))))
+}
+
+/// Returns how much `account` holds (or can issue if `FullBalance` and `account == issuer`) of `mpt_id`.
+pub fn account_holds_mpt(
+    view: &dyn ReadView,
+    account: &AccountId,
+    mpt_id: &[u8; 24],
+    freeze_handling: FreezeHandling,
+    zero_if_unauthorized: bool,
+    spendable_handling: SpendableHandling,
+) -> Result<STAmount, TxEngineError> {
+    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+    let issuance_k = Keylet::mptoken_issuance(mpt_id);
+
+    if spendable_handling == SpendableHandling::FullBalance && *account == issuer {
+        let Some(sle_issuance) = view.read(&issuance_k)? else {
+            return Ok(STAmount::mpt(0, false, *mpt_id)?);
+        };
+        let max_amt = sle_issuance
+            .get_u64(&sf::MAXIMUM_AMOUNT)
+            .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
+        let outstanding = sle_issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+        return Ok(STAmount::mpt(
+            max_amt.saturating_sub(outstanding),
+            false,
+            *mpt_id,
+        )?);
+    }
+
+    let Some(sle_mpt) = view.read(&Keylet::mptoken(&issuance_k.key, account))? else {
+        return Ok(STAmount::mpt(0, false, *mpt_id)?);
+    };
+    if freeze_handling == FreezeHandling::ZeroIfFrozen && is_mpt_frozen(view, account, mpt_id)? {
+        return Ok(STAmount::mpt(0, false, *mpt_id)?);
+    }
+    if zero_if_unauthorized && !is_mpt_authorized(view, account, mpt_id, false)?.is_tes_success() {
+        return Ok(STAmount::mpt(0, false, *mpt_id)?);
+    }
+    let bal = sle_mpt.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+    Ok(STAmount::mpt(bal, false, *mpt_id)?)
+}
+
+/// Transfers `amount` (non-negative MPT) directly from `sender` to `receiver` without transfer fee
+/// (`TokenHelpers::directSendNoFeeMPT`).
+pub fn mpt_send(
+    view: &mut dyn ApplyView,
+    sender: &AccountId,
+    receiver: &AccountId,
+    amount: &STAmount,
+) -> Result<TER, TxEngineError> {
+    let STAmount::Mpt {
+        value: amt,
+        negative: false,
+        mpt_id,
+    } = *amount
+    else {
+        return Ok(TER::TemBadAmount);
+    };
+    if sender == receiver || amt == 0 {
+        return Ok(TER::TesSuccess);
+    }
+
+    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+    let issuance_k = Keylet::mptoken_issuance(&mpt_id);
+    let Some(mut sle_issuance) = view.peek(&issuance_k)? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    let max_amount = sle_issuance
+        .get_u64(&sf::MAXIMUM_AMOUNT)
+        .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
+    let mut outstanding = sle_issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+
+    if *sender == issuer {
+        let mpt_v2 = view.rules().enabled(&feature_ids::MP_TOKENS_V2);
+        let limit = if mpt_v2 { u64::MAX } else { max_amount };
+        if amt > max_amount || outstanding > limit.saturating_sub(amt) {
+            return Ok(TER::TecPathDry);
+        }
+        outstanding += amt;
+        sle_issuance.set_u64(sf::OUTSTANDING_AMOUNT, outstanding)?;
+    } else {
+        let tok_k = Keylet::mptoken(&issuance_k.key, sender);
+        let Some(mut sle_tok) = view.peek(&tok_k)? else {
+            return Ok(TER::TecNoAuth);
+        };
+        let bal = sle_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+        if bal < amt {
+            return Ok(TER::TecInsufficientFunds);
+        }
+        sle_tok.set_u64(sf::MPT_AMOUNT, bal - amt)?;
+        view.update(tok_k.key, sle_tok)?;
+    }
+
+    if *receiver == issuer {
+        if outstanding < amt {
+            return Ok(TER::TecInternal);
+        }
+        sle_issuance.set_u64(sf::OUTSTANDING_AMOUNT, outstanding - amt)?;
+    } else {
+        let tok_k = Keylet::mptoken(&issuance_k.key, receiver);
+        let Some(mut sle_tok) = view.peek(&tok_k)? else {
+            return Ok(TER::TecNoAuth);
+        };
+        let bal = sle_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+        let Some(new_bal) = bal.checked_add(amt) else {
+            return Ok(TER::TecInternal);
+        };
+        if new_bal > K_MAX_MP_TOKEN_AMOUNT && !view.rules().enabled(&feature_ids::MP_TOKENS_V2) {
+            return Ok(TER::TecInternal);
+        }
+        sle_tok.set_u64(sf::MPT_AMOUNT, new_bal)?;
+        view.update(tok_k.key, sle_tok)?;
+    }
+
+    view.update(issuance_k.key, sle_issuance)?;
+    Ok(TER::TesSuccess)
+}
+
+/// Transfers `amount` (XRP, IOU, or MPT) directly from `sender` to `receiver` without charging a
+/// transfer fee (`TokenHelpers::directSendNoFee`).
+pub fn direct_send_no_fee(
+    view: &mut dyn ApplyView,
+    sender: &AccountId,
+    receiver: &AccountId,
+    amount: &STAmount,
+) -> Result<TER, TxEngineError> {
+    if sender == receiver || amount.is_zero() {
+        return Ok(TER::TesSuccess);
+    }
+    match *amount {
+        STAmount::Xrp {
+            drops,
+            negative: false,
+        } => {
+            if !sender.is_zero() {
+                let sk = Keylet::account(sender);
+                let Some(mut sle_s) = view.peek(&sk)? else {
+                    return Ok(TER::TerNoAccount);
+                };
+                let cur = match sle_s.get_amount(&sf::BALANCE) {
+                    Some(STAmount::Xrp {
+                        drops: d,
+                        negative: false,
+                    }) => d,
+                    _ => return Ok(TER::TecInternal),
+                };
+                if cur < drops {
+                    return Ok(TER::TecInsufficientFunds);
+                }
+                sle_s.set_amount(sf::BALANCE, STAmount::xrp(cur - drops)?)?;
+                view.update(sk.key, sle_s)?;
+            }
+            if !receiver.is_zero() {
+                let rk = Keylet::account(receiver);
+                let Some(mut sle_r) = view.peek(&rk)? else {
+                    return Ok(TER::TecNoDst);
+                };
+                let cur = match sle_r.get_amount(&sf::BALANCE) {
+                    Some(STAmount::Xrp {
+                        drops: d,
+                        negative: false,
+                    }) => d,
+                    _ => return Ok(TER::TecInternal),
+                };
+                sle_r.set_amount(sf::BALANCE, STAmount::xrp(cur.saturating_add(drops))?)?;
+                view.update(rk.key, sle_r)?;
+            }
+            Ok(TER::TesSuccess)
+        }
+        STAmount::Iou { .. } => ripple_credit(view, sender, receiver, amount),
+        STAmount::Mpt { .. } => mpt_send(view, sender, receiver, amount),
+        _ => Ok(TER::TemBadAmount),
     }
 }
 
@@ -1013,4 +1343,594 @@ pub fn delete_credential_sle(
 
     view.erase(cred_key, cred_sle)?;
     Ok(TER::TesSuccess)
+}
+
+/// Removes an empty root `DirectoryNode` if present and empty (`emptyDirDelete`).
+pub fn empty_dir_delete(view: &mut dyn ApplyView, dir: &Keylet) -> Result<bool, TxEngineError> {
+    let root_keylet = Keylet::page(dir.key, 0);
+    let Some(root) = view.peek(&root_keylet)? else {
+        return Ok(true);
+    };
+    let next = root.get_u64(&sf::INDEX_NEXT).unwrap_or(0);
+    let prev = root.get_u64(&sf::INDEX_PREVIOUS).unwrap_or(0);
+    let empty = root
+        .get_vector256(&sf::INDEXES)
+        .is_none_or(|v| v.is_empty());
+    if next == 0 && prev == 0 && empty {
+        view.erase(root_keylet.key, root)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Deletes `acct`'s `SignerList` SLE if present, unlinking from `OwnerDir`, adjusting `OwnerCount`
+/// (supporting both `lsfOneOwnerCount` and legacy `2 + N` entries), and erasing the SLE.
+pub fn signer_list_delete(
+    view: &mut dyn ApplyView,
+    acct: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let signers_k = Keylet::signers(acct);
+    let Some(signers_sle) = view.peek(&signers_k)? else {
+        return Ok(TER::TesSuccess);
+    };
+
+    let remove_count: i32 = if signers_sle.is_flag(LSF_ONE_OWNER_COUNT) {
+        1
+    } else {
+        let entry_count = signers_sle
+            .get_array(&sf::SIGNER_ENTRIES)
+            .map_or(0, |a| a.len());
+        2 + entry_count as i32
+    };
+
+    let hint = signers_sle.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+    if !owner_dir_remove(view, acct, hint, &signers_k.key, false)? {
+        return Ok(TER::TefBadLedger);
+    }
+
+    let _ = adjust_owner_count(view, acct, -remove_count)?;
+    view.erase(signers_k.key, signers_sle)?;
+    Ok(TER::TesSuccess)
+}
+
+/// Deletes a `DepositPreauth` SLE (`DepositPreauth::removeFromLedger`).
+pub fn deposit_preauth_delete(
+    view: &mut dyn ApplyView,
+    key: Hash256,
+    sle: STObject,
+) -> Result<TER, TxEngineError> {
+    let Some(account) = sle.get_account(&sf::ACCOUNT) else {
+        return Ok(TER::TecInternal);
+    };
+    let page = sle.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+    if !owner_dir_remove(view, &account, page, &key, false)? {
+        return Ok(TER::TefBadLedger);
+    }
+    let _ = adjust_owner_count(view, &account, -1)?;
+    view.erase(key, sle)?;
+    Ok(TER::TesSuccess)
+}
+
+/// Deletes an `NFTokenOffer` SLE (`nft::deleteTokenOffer`): removes from `ownerDir(offer.Owner)`
+/// via `OwnerNode`, removes from `nftSells`/`nftBuys` via `NFTokenOfferNode`, decrements
+/// `offer.Owner`'s `OwnerCount` by 1, and erases the offer.
+pub fn nftoken_offer_delete(
+    view: &mut dyn ApplyView,
+    offer_key: Hash256,
+    offer_sle: STObject,
+) -> Result<TER, TxEngineError> {
+    if offer_sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::NFTokenOffer.as_u16()) {
+        return Ok(TER::TecInternal);
+    }
+    let Some(owner) = offer_sle.get_account(&sf::OWNER) else {
+        return Ok(TER::TecInternal);
+    };
+    let Some(nftoken_id) = offer_sle.get_h256(&sf::NFTOKEN_ID) else {
+        return Ok(TER::TecInternal);
+    };
+    let owner_node = offer_sle.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+    if !owner_dir_remove(view, &owner, owner_node, &offer_key, false)? {
+        return Ok(TER::TefBadLedger);
+    }
+    let offer_node = offer_sle.get_u64(&sf::NFTOKEN_OFFER_NODE).unwrap_or(0);
+    let token_dir = if offer_sle.is_flag(LSF_SELL_NFTOKEN) {
+        Keylet::nft_sells(&nftoken_id)
+    } else {
+        Keylet::nft_buys(&nftoken_id)
+    };
+    if !dir_remove(view, &token_dir, offer_node, &offer_key, false)? {
+        return Ok(TER::TefBadLedger);
+    }
+    let _ = adjust_owner_count(view, &owner, -1)?;
+    view.erase(offer_key, offer_sle)?;
+    Ok(TER::TesSuccess)
+}
+
+/// Deletes a `DID` SLE (`DIDDelete::deleteSLE`).
+pub fn did_delete_sle(
+    view: &mut dyn ApplyView,
+    key: Hash256,
+    sle: STObject,
+    account: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let page = sle.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+    if !owner_dir_remove(view, account, page, &key, true)? {
+        return Ok(TER::TefBadLedger);
+    }
+    let _ = adjust_owner_count(view, account, -1)?;
+    view.erase(key, sle)?;
+    Ok(TER::TesSuccess)
+}
+
+/// Computes the owner reserve count (`1` for `<= 5` pairs, `2` for `6..=10` pairs) for an `Oracle`
+/// SLE (`OracleHelpers.h::calculateOracleReserve`).
+#[must_use]
+pub fn calculate_oracle_reserve(sle: &STObject) -> u32 {
+    let len = sle.get_array(&sf::PRICE_DATA_SERIES).map_or(0, |a| a.len());
+    if len > 5 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Deletes an `Oracle` SLE (`OracleDelete::deleteOracle`), adjusting `OwnerCount` by
+/// `calculate_oracle_reserve(sle)`.
+pub fn oracle_delete_sle(
+    view: &mut dyn ApplyView,
+    key: Hash256,
+    sle: STObject,
+    account: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let page = sle.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+    if !owner_dir_remove(view, account, page, &key, true)? {
+        return Ok(TER::TefBadLedger);
+    }
+    let count = calculate_oracle_reserve(&sle) as i32;
+    let _ = adjust_owner_count(view, account, -count)?;
+    view.erase(key, sle)?;
+    Ok(TER::TesSuccess)
+}
+
+/// Deletes a `Delegate` SLE (`DelegateSet::deleteDelegate`), removing from both `ownerDir(Account)`
+/// via `OwnerNode` and `ownerDir(Authorize)` via `DestinationNode`, decrementing `Account`'s
+/// `OwnerCount` by 1, and erasing the SLE.
+pub fn delegate_delete_sle(
+    view: &mut dyn ApplyView,
+    key: Hash256,
+    sle: STObject,
+) -> Result<TER, TxEngineError> {
+    let Some(delegator) = sle.get_account(&sf::ACCOUNT) else {
+        return Ok(TER::TecInternal);
+    };
+    let Some(delegatee) = sle.get_account(&sf::AUTHORIZE) else {
+        return Ok(TER::TecInternal);
+    };
+    let owner_page = sle.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+    if !owner_dir_remove(view, &delegator, owner_page, &key, false)? {
+        return Ok(TER::TefBadLedger);
+    }
+    if let Some(dest_page) = sle.get_u64(&sf::DESTINATION_NODE) {
+        if !owner_dir_remove(view, &delegatee, dest_page, &key, false)? {
+            return Ok(TER::TefBadLedger);
+        }
+    }
+    let _ = adjust_owner_count(view, &delegator, -1)?;
+    view.erase(key, sle)?;
+    Ok(TER::TesSuccess)
+}
+
+/// Deletes a zero-balance AMM `RippleState` trustline (`RippleStateHelpers::deleteAMMTrustLine`).
+pub fn delete_amm_trust_line(
+    view: &mut dyn ApplyView,
+    sle_state: STObject,
+    amm_account_id: Option<&AccountId>,
+) -> Result<TER, TxEngineError> {
+    if sle_state.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::RippleState.as_u16()) {
+        return Ok(TER::TecInternal);
+    }
+    let Some(low_iss) = sle_state
+        .get_amount(&sf::LOW_LIMIT)
+        .and_then(|a| match a.issue() {
+            Issue::Iou { issuer, .. } => Some(issuer),
+            _ => None,
+        })
+    else {
+        return Ok(TER::TecInternal);
+    };
+    let Some(high_iss) = sle_state
+        .get_amount(&sf::HIGH_LIMIT)
+        .and_then(|a| match a.issue() {
+            Issue::Iou { issuer, .. } => Some(issuer),
+            _ => None,
+        })
+    else {
+        return Ok(TER::TecInternal);
+    };
+    let (low, high) = if low_iss < high_iss {
+        (low_iss, high_iss)
+    } else {
+        (high_iss, low_iss)
+    };
+
+    let Some(sle_low) = view.peek(&Keylet::account(&low))? else {
+        return Ok(TER::TecInternal);
+    };
+    let Some(sle_high) = view.peek(&Keylet::account(&high))? else {
+        return Ok(TER::TecInternal);
+    };
+    let amm_low = sle_low.contains(&sf::AMMID);
+    let amm_high = sle_high.contains(&sf::AMMID);
+    if amm_low && amm_high {
+        return Ok(TER::TecInternal);
+    }
+    if !amm_low && !amm_high {
+        return Ok(TER::TerNoAmm);
+    }
+    if let Some(target) = amm_account_id {
+        if &low != target && &high != target {
+            return Ok(TER::TerNoAmm);
+        }
+    }
+
+    let has_low_reserve = sle_state.is_flag(LSF_LOW_RESERVE);
+    let has_high_reserve = sle_state.is_flag(LSF_HIGH_RESERVE);
+
+    let ter = trust_delete(view, sle_state, &low, &high)?;
+    if !ter.is_tes_success() {
+        return Ok(ter);
+    }
+    if has_low_reserve {
+        let _ = adjust_owner_count(view, &low, -1)?;
+    }
+    if has_high_reserve {
+        let _ = adjust_owner_count(view, &high, -1)?;
+    }
+    Ok(TER::TesSuccess)
+}
+
+// ============================================================================
+// Credentials & DepositPreauth verification helpers
+// ============================================================================
+
+/// Stateless validation of `sfCredentialIDs` (`credentials::checkFields`).
+#[must_use]
+pub fn credentials_check_fields(tx: &STObject, rules: &Rules) -> TER {
+    let Some(creds) = tx.get_vector256(&sf::CREDENTIAL_IDS) else {
+        return TER::TesSuccess;
+    };
+    if creds.is_empty() || creds.len() > K_MAX_CREDENTIALS_ARRAY_SIZE {
+        return TER::TemMalformed;
+    }
+    if rules.enabled(&feature_ids::FIX_CLEANUP3_4_0) && creds.iter().any(|h| h.is_zero()) {
+        return TER::TemMalformed;
+    }
+    let mut seen = BTreeSet::new();
+    for &h in creds {
+        if !seen.insert(h) {
+            return TER::TemMalformed;
+        }
+    }
+    TER::TesSuccess
+}
+
+/// Read-only preclaim validation of `sfCredentialIDs` (`credentials::valid`).
+pub fn credentials_valid(
+    view: &dyn ReadView,
+    tx: &STObject,
+    acct: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let Some(creds) = tx.get_vector256(&sf::CREDENTIAL_IDS) else {
+        return Ok(TER::TesSuccess);
+    };
+    for &h in creds {
+        let Some(sle_cred) = view.read(&Keylet::new(h, LedgerEntryType::Credential))? else {
+            return Ok(TER::TecBadCredentials);
+        };
+        if sle_cred.get_account(&sf::SUBJECT) != Some(*acct) {
+            return Ok(TER::TecBadCredentials);
+        }
+        if !sle_cred.is_flag(LSF_ACCEPTED) {
+            return Ok(TER::TecBadCredentials);
+        }
+    }
+    Ok(TER::TesSuccess)
+}
+
+fn remove_expired_credentials_list(
+    view: &mut dyn ApplyView,
+    cred_ids: &[Hash256],
+) -> Result<Result<bool, TER>, TxEngineError> {
+    let close_time = view.parent_close_time();
+    let mut found_expired = false;
+
+    for &h in cred_ids {
+        if view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0) && h.is_zero() {
+            return Ok(Err(TER::TecInternal));
+        }
+
+        let k = Keylet::new(h, LedgerEntryType::Credential);
+        if let Some(sle_cred) = view.peek(&k)? {
+            let exp = sle_cred.get_u32(&sf::EXPIRATION).unwrap_or(u32::MAX);
+            if after_time(close_time, exp) {
+                let err = delete_credential_sle(view, h, sle_cred)?;
+                if view.rules().enabled(&feature_ids::FIX_CLEANUP3_1_3) && !err.is_tes_success() {
+                    return Ok(Err(err));
+                }
+                found_expired = true;
+            }
+        }
+    }
+
+    Ok(Ok(found_expired))
+}
+
+/// Cleans up any expired `sfCredentialIDs` referenced by `tx`, returning `TER::TecExpired` if any
+/// were expired and deleted (`credentials::removeExpired`).
+pub fn cleanup_expired_credentials(
+    tx: &STObject,
+    view: &mut dyn ApplyView,
+) -> Result<TER, TxEngineError> {
+    let Some(cred_ids) = tx.get_vector256(&sf::CREDENTIAL_IDS) else {
+        return Ok(TER::TesSuccess);
+    };
+    match remove_expired_credentials_list(view, cred_ids)? {
+        Ok(true) => Ok(TER::TecExpired),
+        Ok(false) => Ok(TER::TesSuccess),
+        Err(ter) => Ok(ter),
+    }
+}
+
+/// Verifies `lsfDepositAuth` preauthorization via direct `DepositPreauth(dst, src)` or accepted
+/// `sfCredentialIDs` (`verifyDepositPreauth`).
+pub fn verify_deposit_preauth(
+    tx: &STObject,
+    view: &mut dyn ApplyView,
+    src: &AccountId,
+    dst: &AccountId,
+    dst_sle: &STObject,
+) -> Result<TER, TxEngineError> {
+    let cleanup_ter = cleanup_expired_credentials(tx, view)?;
+    if !cleanup_ter.is_tes_success() {
+        return Ok(cleanup_ter);
+    }
+
+    if !dst_sle.is_flag(LSF_DEPOSIT_AUTH) || src == dst {
+        return Ok(TER::TesSuccess);
+    }
+
+    if view.exists(&Keylet::deposit_preauth(dst, src))? {
+        return Ok(TER::TesSuccess);
+    }
+
+    let Some(cred_ids) = tx.get_vector256(&sf::CREDENTIAL_IDS) else {
+        return Ok(TER::TecNoPermission);
+    };
+
+    let mut cred_pairs: Vec<(AccountId, Vec<u8>)> = Vec::with_capacity(cred_ids.len());
+    for &h in cred_ids {
+        let Some(sle_cred) = view.read(&Keylet::new(h, LedgerEntryType::Credential))? else {
+            return Ok(TER::TefInternal);
+        };
+        let Some(issuer) = sle_cred.get_account(&sf::ISSUER) else {
+            return Ok(TER::TefInternal);
+        };
+        let Some(ctype) = sle_cred.get_vl(&sf::CREDENTIAL_TYPE) else {
+            return Ok(TER::TefInternal);
+        };
+        cred_pairs.push((issuer, ctype.to_vec()));
+    }
+    cred_pairs.sort();
+    let hashes: Vec<Hash256> = cred_pairs
+        .iter()
+        .map(|(iss, ctype)| {
+            Hash256(xrpl_crypto::sha512_half_chunks(&[
+                iss.as_bytes(),
+                ctype.as_slice(),
+            ]))
+        })
+        .collect();
+    if view.exists(&Keylet::deposit_preauth_creds(dst, &hashes))? {
+        Ok(TER::TesSuccess)
+    } else {
+        Ok(TER::TecNoPermission)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+    use crate::flags::{LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED, LSF_MPT_REQUIRE_AUTH};
+    use crate::view::{OpenView, Sandbox};
+
+    #[test]
+    fn mpt_transfer_freeze_auth_and_direct_send_no_fee() {
+        let issuer = AccountId([1u8; 20]);
+        let alice = AccountId([2u8; 20]);
+        let bob = AccountId([3u8; 20]);
+        let mpt_id = Keylet::make_mpt_id(10, &issuer);
+        let iss_k = Keylet::mptoken_issuance(&mpt_id);
+
+        let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), true);
+        view.raw_insert(
+            Keylet::account(&issuer).key,
+            &create_account_root(issuer, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.raw_insert(
+            Keylet::account(&alice).key,
+            &create_account_root(alice, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.raw_insert(
+            Keylet::account(&bob).key,
+            &create_account_root(bob, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+
+        let mut iss_sle = STObject::new();
+        iss_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::MPTokenIssuance.as_u16(),
+            )
+            .unwrap();
+        iss_sle.set_account(sf::ISSUER, issuer).unwrap();
+        iss_sle.set_u32(sf::SEQUENCE, 10).unwrap();
+        iss_sle
+            .set_u32(sf::FLAGS, LSF_MPT_CAN_TRANSFER | LSF_MPT_REQUIRE_AUTH)
+            .unwrap();
+        iss_sle.set_u16(sf::TRANSFER_FEE, 5000).unwrap(); // 5% -> 1_050_000_000
+        iss_sle.set_u64(sf::OUTSTANDING_AMOUNT, 1000).unwrap();
+        view.raw_insert(iss_k.key, &iss_sle).unwrap();
+
+        let mut alice_mpt = STObject::new();
+        alice_mpt
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+            .unwrap();
+        alice_mpt.set_account(sf::ACCOUNT, alice).unwrap();
+        alice_mpt
+            .set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(mpt_id))
+            .unwrap();
+        alice_mpt.set_u64(sf::MPT_AMOUNT, 500).unwrap();
+        alice_mpt.set_u32(sf::FLAGS, LSF_MPT_AUTHORIZED).unwrap();
+        view.raw_insert(Keylet::mptoken(&iss_k.key, &alice).key, &alice_mpt)
+            .unwrap();
+
+        let mut bob_mpt = STObject::new();
+        bob_mpt
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+            .unwrap();
+        bob_mpt.set_account(sf::ACCOUNT, bob).unwrap();
+        bob_mpt
+            .set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(mpt_id))
+            .unwrap();
+        bob_mpt.set_u64(sf::MPT_AMOUNT, 100).unwrap();
+        bob_mpt.set_u32(sf::FLAGS, LSF_MPT_AUTHORIZED).unwrap();
+        view.raw_insert(Keylet::mptoken(&iss_k.key, &bob).key, &bob_mpt)
+            .unwrap();
+
+        assert_eq!(mpt_transfer_rate(&view, &mpt_id).unwrap(), 1_050_000_000);
+        assert_eq!(
+            can_mpt_transfer(&view, &mpt_id, &alice, &bob).unwrap(),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            is_mpt_authorized(&view, &alice, &mpt_id, false).unwrap(),
+            TER::TesSuccess
+        );
+        assert!(!is_mpt_frozen(&view, &alice, &mpt_id).unwrap());
+
+        let mpt_zero = STAmount::mpt(0, false, mpt_id).unwrap();
+        let mut sb = Sandbox::new(&view, crate::flags::ApplyFlags::NONE);
+        assert_eq!(
+            account_funds(&sb, &alice, &mpt_zero, FreezeHandling::ZeroIfFrozen).unwrap(),
+            STAmount::mpt(500, false, mpt_id).unwrap()
+        );
+
+        let send_amt = STAmount::mpt(200, false, mpt_id).unwrap();
+        assert_eq!(
+            direct_send_no_fee(&mut sb, &alice, &bob, &send_amt).unwrap(),
+            TER::TesSuccess
+        );
+        assert_eq!(
+            account_funds(&sb, &alice, &mpt_zero, FreezeHandling::IgnoreFreeze).unwrap(),
+            STAmount::mpt(300, false, mpt_id).unwrap()
+        );
+        assert_eq!(
+            account_funds(&sb, &bob, &mpt_zero, FreezeHandling::IgnoreFreeze).unwrap(),
+            STAmount::mpt(300, false, mpt_id).unwrap()
+        );
+
+        // Lock alice's MPToken -> frozen, account_funds returns 0 under ZeroIfFrozen.
+        let mut locked = sb
+            .peek(&Keylet::mptoken(&iss_k.key, &alice))
+            .unwrap()
+            .unwrap();
+        locked
+            .set_u32(sf::FLAGS, LSF_MPT_AUTHORIZED | LSF_MPT_LOCKED)
+            .unwrap();
+        sb.update(Keylet::mptoken(&iss_k.key, &alice).key, locked)
+            .unwrap();
+        assert!(is_mpt_frozen(&sb, &alice, &mpt_id).unwrap());
+        assert_eq!(
+            account_funds(&sb, &alice, &mpt_zero, FreezeHandling::ZeroIfFrozen).unwrap(),
+            mpt_zero
+        );
+    }
+
+    #[test]
+    fn oracle_reserve_and_delegate_delete_sle() {
+        let alice = AccountId([4u8; 20]);
+        let bob = AccountId([5u8; 20]);
+
+        let mut pairs5 = xrpl_codec::STArray::new();
+        for _ in 0..5 {
+            pairs5.push(sf::PRICE_DATA, STObject::new()).unwrap();
+        }
+        let mut oracle5 = STObject::new();
+        oracle5.set_array(sf::PRICE_DATA_SERIES, pairs5).unwrap();
+        assert_eq!(calculate_oracle_reserve(&oracle5), 1);
+
+        let mut pairs6 = oracle5.get_array(&sf::PRICE_DATA_SERIES).unwrap().clone();
+        pairs6.push(sf::PRICE_DATA, STObject::new()).unwrap();
+        oracle5.set_array(sf::PRICE_DATA_SERIES, pairs6).unwrap();
+        assert_eq!(calculate_oracle_reserve(&oracle5), 2);
+
+        let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), true);
+        let mut a_root = create_account_root(alice, 100_000_000, 1).unwrap();
+        a_root.set_u32(sf::OWNER_COUNT, 1).unwrap();
+        view.raw_insert(Keylet::account(&alice).key, &a_root)
+            .unwrap();
+        view.raw_insert(
+            Keylet::account(&bob).key,
+            &create_account_root(bob, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+
+        let del_k = Keylet::delegate(&alice, &bob);
+        let mut owner_dir = STObject::new();
+        owner_dir
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+        owner_dir
+            .set_vector256(sf::INDEXES, vec![del_k.key])
+            .unwrap();
+        view.raw_insert(Keylet::owner_dir(&alice).key, &owner_dir)
+            .unwrap();
+        view.raw_insert(Keylet::owner_dir(&bob).key, &owner_dir)
+            .unwrap();
+
+        let mut del_sle = STObject::new();
+        del_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Delegate.as_u16())
+            .unwrap();
+        del_sle.set_account(sf::ACCOUNT, alice).unwrap();
+        del_sle.set_account(sf::AUTHORIZE, bob).unwrap();
+        del_sle.set_u64(sf::OWNER_NODE, 0).unwrap();
+        del_sle.set_u64(sf::DESTINATION_NODE, 0).unwrap();
+        view.raw_insert(del_k.key, &del_sle).unwrap();
+
+        let mut sb = Sandbox::new(&view, crate::flags::ApplyFlags::NONE);
+        assert_eq!(
+            delegate_delete_sle(&mut sb, del_k.key, del_sle).unwrap(),
+            TER::TesSuccess
+        );
+        assert!(!sb.exists(&del_k).unwrap());
+        assert_eq!(
+            sb.read(&Keylet::account(&alice))
+                .unwrap()
+                .unwrap()
+                .get_u32(&sf::OWNER_COUNT),
+            Some(0)
+        );
+        assert!(!sb.exists(&Keylet::owner_dir(&alice)).unwrap());
+        assert!(!sb.exists(&Keylet::owner_dir(&bob)).unwrap());
+    }
 }

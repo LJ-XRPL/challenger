@@ -2,6 +2,11 @@
 name = "xrpl-overlay"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "XRP Ledger peer-to-peer overlay: framing, protobuf wire codec, XRPL/2.2 handshake, TLS 1.3 transport and peer manager."
 
 [dependencies]
 xrpl-crypto.workspace = true
@@ -13,3 +18,7 @@ hex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+rustls-pki-types.workspace = true

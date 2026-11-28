@@ -2,6 +2,11 @@
 name = "xrpl-consensus"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "XRP Ledger consensus (RCPA) as a pure state machine: proposals, disputes, close-time agreement and validations."
 
 [dependencies]
 xrpl-crypto.workspace = true

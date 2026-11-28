@@ -53,6 +53,10 @@ pub enum OverlayError {
     #[error("handshake error: {0}")]
     Handshake(String),
 
+    /// TLS 1.3 transport, certificate, or exporter binding failure.
+    #[error("TLS error: {0}")]
+    Tls(String),
+
     /// Peer presented our own node public key.
     #[error("self-connection rejected")]
     SelfConnection,

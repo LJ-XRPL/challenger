@@ -382,6 +382,46 @@ impl ConsensusEngine {
         }
     }
 
+    /// Returns a read-only reference to the active [`ConsensusParms`].
+    #[must_use]
+    pub const fn parms(&self) -> &ConsensusParms {
+        &self.config.parms
+    }
+
+    /// Returns the current close-time avalanche stage.
+    #[must_use]
+    pub const fn close_time_avalanche_state(&self) -> AvalancheState {
+        self.close_time_avalanche_state
+    }
+
+    /// Returns active peer proposals keyed by 20-byte validator `node_id`.
+    #[must_use]
+    pub const fn peer_proposals(&self) -> &BTreeMap<[u8; 20], PeerProposal> {
+        &self.curr_peer_positions
+    }
+
+    /// Returns active disputed transactions for the current `Establish` round.
+    #[must_use]
+    pub fn disputes(&self) -> Vec<&DisputedTx> {
+        self.round
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.disputes.values().collect())
+    }
+
+    /// Returns the number of transactions currently queued in `open_txs`.
+    #[must_use]
+    pub fn open_tx_count(&self) -> usize {
+        self.open_txs.len()
+    }
+
+    /// Returns elapsed milliseconds in the active `Open` or `Establish` timer.
+    #[must_use]
+    pub fn round_elapsed_ms(&self) -> u64 {
+        self.round
+            .as_ref()
+            .map_or_else(|| self.open_time.read_ms(), |r| r.round_time.read_ms())
+    }
+
     /// Adds a serialized candidate transaction to the open transaction set.
     pub fn submit_open_tx(&mut self, raw_tx: Vec<u8>) -> Result<Hash256, ConsensusError> {
         self.open_txs.insert_raw(raw_tx)
@@ -2366,5 +2406,66 @@ mod tests {
         assert!(actions_max
             .iter()
             .any(|a| matches!(a, ConsensusAction::CloseLedger(_))));
+    }
+
+    #[test]
+    fn telemetry_getters_expose_open_establish_and_disputes_read_only() {
+        let (pk, sk) = make_key("tel-self");
+        let (peer_pk, peer_sk) = make_key("tel-peer");
+        let genesis = make_genesis();
+        let cfg = ConsensusConfig {
+            validator_keys: Some((pk, sk)),
+            parms: ConsensusParms {
+                ledger_idle_interval_ms: 3_000,
+                enforce_resolution_idle_floor: false,
+                ..ConsensusParms::default()
+            },
+            trusted_unl: vec![pk, peer_pk],
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: None,
+        };
+        let mut engine = ConsensusEngine::new(cfg, genesis.clone(), 100, 1_000);
+        assert_eq!(engine.parms().min_consensus_pct, 80);
+        assert_eq!(engine.close_time_avalanche_state(), AvalancheState::Init);
+        assert!(engine.peer_proposals().is_empty());
+        assert!(engine.disputes().is_empty());
+        assert_eq!(engine.open_tx_count(), 0);
+        assert_eq!(engine.round_elapsed_ms(), 0);
+
+        let raw_tx = make_valid_tx(1, 1);
+        engine.submit_open_tx(raw_tx.clone()).unwrap();
+        assert_eq!(engine.open_tx_count(), 1);
+        let _ = engine.timer_entry(101, 2_000);
+        assert_eq!(engine.phase(), ConsensusPhase::Open);
+        assert_eq!(engine.round_elapsed_ms(), 1_000);
+
+        // Transition Open -> Establish at 2_000ms (open_time >= ledger_min_close_ms)
+        let _ = engine.timer_entry(102, 3_000);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+        assert_eq!(engine.round_elapsed_ms(), 0);
+
+        // Peer proposes an empty TxSet -> dispute created for raw_tx
+        let peer_prop = PeerProposal::sign_new(
+            Proposal::new_initial(
+                peer_pk.node_id(),
+                genesis.hash256(),
+                Hash256::ZERO,
+                100,
+                102,
+            ),
+            &peer_pk,
+            &peer_sk,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(102, peer_prop).unwrap();
+        let _ = engine.got_tx_set(102, TxSet::new());
+        assert_eq!(engine.peer_proposals().len(), 1);
+        assert_eq!(engine.disputes().len(), 1);
+        assert!(engine.disputes()[0].our_vote());
+
+        let _ = engine.timer_entry(104, 5_000);
+        assert_eq!(engine.round_elapsed_ms(), 2_000);
     }
 }

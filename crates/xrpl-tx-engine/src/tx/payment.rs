@@ -2,20 +2,19 @@
 //!
 //! Matches `rippled`'s `Payment.h/.cpp` and `RippleCalc.cpp`.
 
-use std::collections::BTreeSet;
-
-use xrpl_codec::{sf, Currency, Issue, LedgerEntryType, STAmount, STObject};
-use xrpl_crypto::{AccountId, Hash256};
+use xrpl_codec::{sf, Currency, Issue, STAmount};
+use xrpl_crypto::AccountId;
 
 use crate::amendments::feature_ids;
 use crate::error::TxEngineError;
 use crate::flags::{
-    ApplyFlags, LSF_ACCEPTED, LSF_DEPOSIT_AUTH, LSF_PASSWORD_SPENT, TF_LIMIT_QUALITY,
-    TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT, TF_PAYMENT_MASK, TF_SPONSOR_CREATED_ACCOUNT,
+    ApplyFlags, LSF_PASSWORD_SPENT, TF_LIMIT_QUALITY, TF_NO_RIPPLE_DIRECT, TF_PARTIAL_PAYMENT,
+    TF_PAYMENT_MASK, TF_SPONSOR_CREATED_ACCOUNT,
 };
 use crate::helpers::{
-    account_reserve_apply, check_destination_and_tag, create_account_root, delete_credential_sle,
-    is_pseudo_account, read_account,
+    account_reserve_apply, check_destination_and_tag, create_account_root,
+    credentials_check_fields, credentials_valid, is_pseudo_account, read_account,
+    verify_deposit_preauth,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -29,8 +28,7 @@ pub const K_MAX_PATH_SIZE: usize = 6;
 /// Maximum number of steps in a single path (`Protocol.h::kMaxPathLength = 8`).
 pub const K_MAX_PATH_LENGTH: usize = 8;
 
-/// Maximum number of credential hashes in `sfCredentialIDs` (`Protocol.h::kMaxCredentialsArraySize = 8`).
-pub const K_MAX_CREDENTIALS_ARRAY_SIZE: usize = 8;
+pub use crate::helpers::K_MAX_CREDENTIALS_ARRAY_SIZE;
 
 /// `Payment` (`ttPAYMENT = 0`) transactor.
 #[derive(Debug, Clone, Copy, Default)]
@@ -62,143 +60,6 @@ fn get_max_source_amount(
             currency,
             issuer: account,
         },
-    }
-}
-
-fn check_credential_ids_preflight(tx: &STObject, rules: &crate::amendments::Rules) -> TER {
-    let Some(creds) = tx.get_vector256(&sf::CREDENTIAL_IDS) else {
-        return TER::TesSuccess;
-    };
-    if creds.is_empty() || creds.len() > K_MAX_CREDENTIALS_ARRAY_SIZE {
-        return TER::TemMalformed;
-    }
-    if rules.enabled(&feature_ids::FIX_CLEANUP3_4_0) && creds.iter().any(|h| h.is_zero()) {
-        return TER::TemMalformed;
-    }
-    let mut seen = BTreeSet::new();
-    for &h in creds {
-        if !seen.insert(h) {
-            return TER::TemMalformed;
-        }
-    }
-    TER::TesSuccess
-}
-
-fn check_credential_ids_preclaim(
-    view: &dyn ReadView,
-    tx: &STObject,
-    acct: &AccountId,
-) -> Result<TER, TxEngineError> {
-    let Some(creds) = tx.get_vector256(&sf::CREDENTIAL_IDS) else {
-        return Ok(TER::TesSuccess);
-    };
-    for &h in creds {
-        let Some(sle_cred) = view.read(&Keylet::new(h, LedgerEntryType::Credential))? else {
-            return Ok(TER::TecBadCredentials);
-        };
-        if sle_cred.get_account(&sf::SUBJECT) != Some(*acct) {
-            return Ok(TER::TecBadCredentials);
-        }
-        if !sle_cred.is_flag(LSF_ACCEPTED) {
-            return Ok(TER::TecBadCredentials);
-        }
-    }
-    Ok(TER::TesSuccess)
-}
-
-fn remove_expired_credentials(
-    view: &mut dyn ApplyView,
-    cred_ids: &[Hash256],
-) -> Result<Result<bool, TER>, TxEngineError> {
-    let close_time = view.parent_close_time();
-    let mut found_expired = false;
-
-    for &h in cred_ids {
-        if view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0) && h.is_zero() {
-            return Ok(Err(TER::TecInternal));
-        }
-
-        let k = Keylet::new(h, LedgerEntryType::Credential);
-        if let Some(sle_cred) = view.peek(&k)? {
-            let exp = sle_cred.get_u32(&sf::EXPIRATION).unwrap_or(u32::MAX);
-            if close_time > exp {
-                let err = delete_credential_sle(view, h, sle_cred)?;
-                if view.rules().enabled(&feature_ids::FIX_CLEANUP3_1_3) && !err.is_tes_success() {
-                    return Ok(Err(err));
-                }
-                found_expired = true;
-            }
-        }
-    }
-
-    Ok(Ok(found_expired))
-}
-
-fn cleanup_expired_credentials(
-    tx: &STObject,
-    view: &mut dyn ApplyView,
-) -> Result<TER, TxEngineError> {
-    let Some(cred_ids) = tx.get_vector256(&sf::CREDENTIAL_IDS) else {
-        return Ok(TER::TesSuccess);
-    };
-    match remove_expired_credentials(view, cred_ids)? {
-        Ok(true) => Ok(TER::TecExpired),
-        Ok(false) => Ok(TER::TesSuccess),
-        Err(ter) => Ok(ter),
-    }
-}
-
-fn verify_deposit_preauth(
-    tx: &STObject,
-    view: &mut dyn ApplyView,
-    src: &AccountId,
-    dst: &AccountId,
-    dst_sle: &STObject,
-) -> Result<TER, TxEngineError> {
-    let cleanup_ter = cleanup_expired_credentials(tx, view)?;
-    if !cleanup_ter.is_tes_success() {
-        return Ok(cleanup_ter);
-    }
-
-    if !dst_sle.is_flag(LSF_DEPOSIT_AUTH) || src == dst {
-        return Ok(TER::TesSuccess);
-    }
-
-    if view.exists(&Keylet::deposit_preauth(dst, src))? {
-        return Ok(TER::TesSuccess);
-    }
-
-    let Some(cred_ids) = tx.get_vector256(&sf::CREDENTIAL_IDS) else {
-        return Ok(TER::TecNoPermission);
-    };
-
-    let mut cred_pairs: Vec<(AccountId, Vec<u8>)> = Vec::with_capacity(cred_ids.len());
-    for &h in cred_ids {
-        let Some(sle_cred) = view.read(&Keylet::new(h, LedgerEntryType::Credential))? else {
-            return Ok(TER::TefInternal);
-        };
-        let Some(issuer) = sle_cred.get_account(&sf::ISSUER) else {
-            return Ok(TER::TefInternal);
-        };
-        let Some(ctype) = sle_cred.get_vl(&sf::CREDENTIAL_TYPE) else {
-            return Ok(TER::TefInternal);
-        };
-        cred_pairs.push((issuer, ctype.to_vec()));
-    }
-    cred_pairs.sort();
-    let hashes: Vec<Hash256> = cred_pairs
-        .iter()
-        .map(|(iss, ctype)| {
-            Hash256(xrpl_crypto::sha512_half_chunks(&[
-                iss.as_bytes(),
-                ctype.as_slice(),
-            ]))
-        })
-        .collect();
-    if view.exists(&Keylet::deposit_preauth_creds(dst, &hashes))? {
-        Ok(TER::TesSuccess)
-    } else {
-        Ok(TER::TecNoPermission)
     }
 }
 
@@ -315,7 +176,7 @@ impl Transactor for Payment {
             }
         }
 
-        check_credential_ids_preflight(tx, ctx.rules)
+        credentials_check_fields(tx, ctx.rules)
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
@@ -385,7 +246,7 @@ impl Transactor for Payment {
             }
         }
 
-        match check_credential_ids_preclaim(ctx.view, ctx.tx, &acct) {
+        match credentials_valid(ctx.view, ctx.tx, &acct) {
             Ok(ter) if !ter.is_tes_success() => return ter,
             Err(_) => return TER::TefInternal,
             Ok(_) => {}

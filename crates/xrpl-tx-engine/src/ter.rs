@@ -1,6 +1,6 @@
 //! Complete XRPL Transaction Engine Result (`TER`) codes.
 //!
-//! Matches `/home/luke/Archive/rippled-src/rippled/include/xrpl/protocol/TER.h`,
+//! Matches rippled `include/xrpl/protocol/TER.h`,
 //! `TER.cpp`, and `xrpl_codec::ter_code_to_name` (205 canonical codes across
 //! `tel*`, `tem*`, `tef*`, `ter*`, `tes*`, and `tec*`).
 

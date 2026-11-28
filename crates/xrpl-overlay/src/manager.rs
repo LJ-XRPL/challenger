@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::BytesMut;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -23,6 +24,9 @@ use crate::messages::{
 use crate::peer::{
     create_and_spawn_peer, OverlayEvent, PeerDirection, PeerHandle, PeerId, PeerInfo,
     PeerSessionArgs, PeerTable,
+};
+use crate::tls::{
+    accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
 };
 
 /// Configuration for [`OverlayManager::start`].
@@ -62,6 +66,8 @@ pub struct OverlayConfig {
     pub max_clock_skew_secs: u64,
     /// Supported protocol versions in preference order (default `[XRPL/2.3, XRPL/2.2]`).
     pub supported_versions: Vec<ProtocolVersion>,
+    /// Peer transport security mode (`Plain`, `Tls`, or `Auto`; default `Plain`).
+    pub transport_mode: TransportMode,
 }
 
 impl OverlayConfig {
@@ -90,6 +96,7 @@ impl OverlayConfig {
             user_agent: "xrpl-rs/0.1.0".to_owned(),
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             supported_versions: vec![ProtocolVersion::V2_3, ProtocolVersion::V2_2],
+            transport_mode: TransportMode::Plain,
         }
     }
 
@@ -119,6 +126,7 @@ impl OverlayConfig {
 struct OverlayInner {
     config: OverlayConfig,
     local_addr: SocketAddr,
+    tls: Option<TlsMaterial>,
     table: Arc<RwLock<PeerTable>>,
     event_tx: mpsc::Sender<OverlayEvent>,
     shutdown_tx: watch::Sender<bool>,
@@ -141,6 +149,12 @@ impl OverlayManager {
             ));
         }
 
+        let tls = if config.transport_mode != TransportMode::Plain {
+            Some(TlsMaterial::generate_ephemeral()?)
+        } else {
+            None
+        };
+
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
 
@@ -155,6 +169,7 @@ impl OverlayManager {
         let inner = Arc::new(OverlayInner {
             config,
             local_addr,
+            tls,
             table,
             event_tx,
             shutdown_tx,
@@ -188,9 +203,26 @@ impl OverlayHandle {
         self.inner.config.node_public_key
     }
 
-    /// Dials `addr`, performs the HTTP/1.1 Upgrade handshake, registers the peer,
-    /// and returns its assigned [`PeerId`].
+    /// Returns the configured [`TransportMode`] for this overlay node.
+    #[must_use]
+    pub fn transport_mode(&self) -> TransportMode {
+        self.inner.config.transport_mode
+    }
+
+    /// Dials `addr` using the manager's configured [`TransportMode`], performs the
+    /// HTTP/1.1 Upgrade handshake, registers the peer, and returns its assigned [`PeerId`].
     pub async fn connect(&self, addr: SocketAddr) -> Result<PeerId, OverlayError> {
+        self.connect_with_mode(addr, self.inner.config.transport_mode)
+            .await
+    }
+
+    /// Dials `addr` using an explicit [`TransportMode`] override (`Plain` or `Tls`/`Auto`),
+    /// performs the HTTP/1.1 Upgrade handshake, registers the peer, and returns its [`PeerId`].
+    pub async fn connect_with_mode(
+        &self,
+        addr: SocketAddr,
+        mode: TransportMode,
+    ) -> Result<PeerId, OverlayError> {
         if *self.inner.shutdown_tx.borrow() {
             return Err(OverlayError::ChannelClosed);
         }
@@ -201,25 +233,42 @@ impl OverlayHandle {
             }
         }
 
-        let timeout = self.inner.config.handshake_timeout;
-        let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        let deadline = tokio::time::Instant::now() + self.inner.config.handshake_timeout;
+        let tcp_stream = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
             .await
             .map_err(|_| OverlayError::Timeout("TCP connect"))??;
 
-        let local_tcp_addr = stream.local_addr()?;
-        let peer_tcp_addr = stream.peer_addr()?;
-        let hs_cfg = current_handshake_config(&self.inner);
+        let local_tcp_addr = tcp_stream.local_addr()?;
+        let peer_tcp_addr = tcp_stream.peer_addr()?;
+        let mut hs_cfg = current_handshake_config(&self.inner);
 
-        let outcome = tokio::time::timeout(
-            timeout,
-            perform_outbound_handshake(&mut stream, local_tcp_addr, peer_tcp_addr, &hs_cfg),
+        let mut peer_stream = match mode {
+            TransportMode::Plain => PeerStream::Plain(tcp_stream),
+            TransportMode::Tls | TransportMode::Auto => {
+                let connector = match &self.inner.tls {
+                    Some(tls) => tls.connector.clone(),
+                    None => TlsMaterial::generate_ephemeral()?.connector,
+                };
+                let (stream, tls_cookie) =
+                    tokio::time::timeout_at(deadline, connect_tls(&connector, addr, tcp_stream))
+                        .await
+                        .map_err(|_| OverlayError::Timeout("TLS handshake"))??;
+                // Override any static plain-TCP cookie with the TLS 1.3 exporter cookie.
+                hs_cfg.shared_cookie = Some(tls_cookie);
+                stream
+            }
+        };
+
+        let outcome = tokio::time::timeout_at(
+            deadline,
+            perform_outbound_handshake(&mut peer_stream, local_tcp_addr, peer_tcp_addr, &hs_cfg),
         )
         .await
         .map_err(|_| OverlayError::Timeout("outbound handshake"))??;
 
         register_authenticated_peer(
             &self.inner,
-            stream,
+            peer_stream,
             peer_tcp_addr,
             PeerDirection::Outbound,
             outcome.peer,
@@ -488,6 +537,11 @@ async fn handle_inbound_owned(
     if *inner.shutdown_tx.borrow() {
         return;
     }
+    let mut shutdown_rx = inner.shutdown_tx.subscribe();
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
     let Some(reservation) = InboundReservation::try_acquire(&inner.table, inner.config.max_peers)
     else {
         let addrs: Vec<SocketAddr> = {
@@ -498,19 +552,42 @@ async fn handle_inbound_owned(
                 .take(8)
                 .collect()
         };
-        let _ = write_service_unavailable(&mut stream, &addrs).await;
+        let reject_timeout = inner.config.handshake_timeout.min(Duration::from_secs(5));
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {}
+            _ = tokio::time::timeout(reject_timeout, async {
+                let use_tls = match inner.config.transport_mode {
+                    TransportMode::Plain => false,
+                    TransportMode::Tls => true,
+                    TransportMode::Auto => {
+                        let mut peek_buf = [0u8; 2];
+                        match stream.peek(&mut peek_buf).await {
+                            Ok(n) => looks_like_tls_client_hello(&peek_buf[..n]),
+                            Err(_) => false,
+                        }
+                    }
+                };
+                if use_tls {
+                    if let Some(tls) = &inner.tls {
+                        if let Ok((mut tls_stream, _)) = accept_tls(&tls.acceptor, stream).await {
+                            let _ = write_service_unavailable(&mut tls_stream, &addrs).await;
+                            let _ = tls_stream.shutdown().await;
+                        }
+                    }
+                } else {
+                    let _ = write_service_unavailable(&mut stream, &addrs).await;
+                }
+            }) => {}
+        }
         return;
     };
 
     let Ok(local_addr) = stream.local_addr() else {
         return;
     };
-    let hs_cfg = current_handshake_config(&inner);
-    let mut shutdown_rx = inner.shutdown_tx.subscribe();
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    let outcome = tokio::select! {
+    let mut hs_cfg = current_handshake_config(&inner);
+    let (peer_stream, outcome) = tokio::select! {
         biased;
         changed = shutdown_rx.changed() => {
             if changed.is_err() || *shutdown_rx.borrow() {
@@ -518,12 +595,33 @@ async fn handle_inbound_owned(
             }
             return;
         }
-        res = tokio::time::timeout(
-            inner.config.handshake_timeout,
-            perform_inbound_handshake(&mut stream, local_addr, peer_addr, &hs_cfg),
-        ) => {
+        res = tokio::time::timeout(inner.config.handshake_timeout, async {
+            let use_tls = match inner.config.transport_mode {
+                TransportMode::Plain => false,
+                TransportMode::Tls => true,
+                TransportMode::Auto => {
+                    let mut peek_buf = [0u8; 2];
+                    let n = stream.peek(&mut peek_buf).await?;
+                    looks_like_tls_client_hello(&peek_buf[..n])
+                }
+            };
+            let mut peer_stream = if use_tls {
+                let tls = inner.tls.as_ref().ok_or_else(|| {
+                    OverlayError::Tls("TLS material missing for inbound connection".to_owned())
+                })?;
+                let (tls_stream, tls_cookie) = accept_tls(&tls.acceptor, stream).await?;
+                // Override any static plain-TCP cookie with the TLS 1.3 exporter cookie.
+                hs_cfg.shared_cookie = Some(tls_cookie);
+                tls_stream
+            } else {
+                PeerStream::Plain(stream)
+            };
+            let outcome =
+                perform_inbound_handshake(&mut peer_stream, local_addr, peer_addr, &hs_cfg).await?;
+            Ok::<_, OverlayError>((peer_stream, outcome))
+        }) => {
             match res {
-                Ok(Ok(o)) => o,
+                Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => {
                     tracing::debug!("inbound handshake failed from {peer_addr}: {e}");
                     return;
@@ -538,7 +636,7 @@ async fn handle_inbound_owned(
 
     if let Err(e) = register_authenticated_peer(
         &inner,
-        stream,
+        peer_stream,
         peer_addr,
         PeerDirection::Inbound,
         outcome.peer,
@@ -553,7 +651,7 @@ async fn handle_inbound_owned(
 
 async fn register_authenticated_peer(
     inner: &Arc<OverlayInner>,
-    stream: TcpStream,
+    stream: PeerStream,
     addr: SocketAddr,
     direction: PeerDirection,
     handshake: crate::handshake::PeerHandshakeInfo,
@@ -603,11 +701,13 @@ async fn register_authenticated_peer(
         let peer_id = PeerId(tbl.next_id);
         tbl.next_id += 1;
 
+        let is_tls = stream.is_tls();
         let (handle, initial_info, ready_tx, session_join) =
             create_and_spawn_peer(PeerSessionArgs {
                 peer_id,
                 addr,
                 direction,
+                tls: is_tls,
                 handshake,
                 leftover,
                 stream,

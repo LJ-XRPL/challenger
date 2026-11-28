@@ -3,13 +3,12 @@
 //! Matches `rippled`'s `SignerListSet.h/.cpp` and `SignerEntries.cpp`.
 
 use xrpl_codec::{sf, LedgerEntryType, STArray, STObject};
-use xrpl_crypto::AccountId;
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add, owner_dir_remove};
+use crate::directory::{adjust_owner_count, owner_dir_add};
 use crate::error::TxEngineError;
 use crate::flags::{LSF_DISABLE_MASTER, LSF_ONE_OWNER_COUNT, TF_UNIVERSAL_MASK};
-use crate::helpers::{account_reserve_apply, SignerEntry, K_MAX_MULTI_SIGNERS};
+use crate::helpers::{account_reserve_apply, signer_list_delete, SignerEntry, K_MAX_MULTI_SIGNERS};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreflightContext, Transactor};
@@ -67,34 +66,6 @@ fn determine_operation(tx: &STObject) -> Result<SignerListOp, TER> {
     } else {
         Err(TER::TemMalformed)
     }
-}
-
-fn remove_signers_from_ledger(
-    view: &mut dyn ApplyView,
-    acct: &AccountId,
-) -> Result<TER, TxEngineError> {
-    let signers_k = Keylet::signers(acct);
-    let Some(signers_sle) = view.peek(&signers_k)? else {
-        return Ok(TER::TesSuccess);
-    };
-
-    let remove_count: i32 = if signers_sle.is_flag(LSF_ONE_OWNER_COUNT) {
-        1
-    } else {
-        let entry_count = signers_sle
-            .get_array(&sf::SIGNER_ENTRIES)
-            .map_or(0, |a| a.len());
-        2 + entry_count as i32
-    };
-
-    let hint = signers_sle.get_u64(&sf::OWNER_NODE).unwrap_or(0);
-    if !owner_dir_remove(view, acct, hint, &signers_k.key, false)? {
-        return Ok(TER::TefBadLedger);
-    }
-
-    let _ = adjust_owner_count(view, acct, -remove_count)?;
-    view.erase(signers_k.key, signers_sle)?;
-    Ok(TER::TesSuccess)
 }
 
 /// `SignerListSet` (`ttSIGNER_LIST_SET = 12`) transactor.
@@ -169,10 +140,10 @@ impl Transactor for SignerListSet {
                 if sle_acct.is_flag(LSF_DISABLE_MASTER) && !sle_acct.contains(&sf::REGULAR_KEY) {
                     return Ok(TER::TecNoAlternativeKey);
                 }
-                remove_signers_from_ledger(ctx.view, &acct)
+                signer_list_delete(ctx.view, &acct)
             }
             SignerListOp::Set { quorum, entries } => {
-                let rem_ter = remove_signers_from_ledger(ctx.view, &acct)?;
+                let rem_ter = signer_list_delete(ctx.view, &acct)?;
                 if !rem_ter.is_tes_success() {
                     return Ok(rem_ter);
                 }

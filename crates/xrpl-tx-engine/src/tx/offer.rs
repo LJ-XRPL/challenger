@@ -5,7 +5,7 @@
 
 use xrpl_codec::{
     sf, Currency, Issue, LedgerEntryType, PathSet, PathStep, STAmount, STArray, STObject,
-    K_MAX_NATIVE_N, MAX_IOU_EXP, MAX_IOU_MANTISSA,
+    K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE_N, MAX_IOU_EXP, MAX_IOU_MANTISSA,
 };
 use xrpl_crypto::{AccountId, Hash256};
 
@@ -18,7 +18,8 @@ use crate::flags::{
     TF_OFFER_CREATE_MASK, TF_PASSIVE, TF_SELL,
 };
 use crate::helpers::{
-    account_funds, account_reserve_apply, divide_rate, is_global_frozen, multiply_rate,
+    account_funds, account_reserve_apply, can_mpt_trade, divide_rate, is_global_frozen,
+    is_mpt_authorized, is_mpt_frozen, is_mpt_global_frozen, mpt_transfer_rate, multiply_rate,
     offer_delete, read_account, transfer_rate, FreezeHandling, QUALITY_ONE,
 };
 use crate::keylet::Keylet;
@@ -82,20 +83,42 @@ fn check_accept_asset(
     acct: &AccountId,
     issue: &Issue,
 ) -> Result<TER, TxEngineError> {
-    let Issue::Iou { currency, issuer } = issue else {
-        return Ok(TER::TesSuccess);
+    let (currency, issuer) = match *issue {
+        Issue::Xrp => return Ok(TER::TesSuccess),
+        Issue::Mpt { mpt_id } => {
+            let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+            if read_account(view, &issuer)?.is_none() {
+                return Ok(if flags.contains(ApplyFlags::RETRY) {
+                    TER::TerNoAccount
+                } else {
+                    TER::TecNoIssuer
+                });
+            }
+            if issuer == *acct {
+                return Ok(TER::TesSuccess);
+            }
+            let auth = is_mpt_authorized(view, acct, &mpt_id, true)?;
+            if !auth.is_tes_success() {
+                return Ok(auth);
+            }
+            if is_mpt_frozen(view, acct, &mpt_id)? {
+                return Ok(TER::TecLocked);
+            }
+            return Ok(TER::TesSuccess);
+        }
+        Issue::Iou { currency, issuer } => (currency, issuer),
     };
-    let Some(issuer_sle) = read_account(view, issuer)? else {
+    let Some(issuer_sle) = read_account(view, &issuer)? else {
         return Ok(if flags.contains(ApplyFlags::RETRY) {
             TER::TerNoAccount
         } else {
             TER::TecNoIssuer
         });
     };
-    if issuer == acct {
+    if issuer == *acct {
         return Ok(TER::TesSuccess);
     }
-    let trust_line = view.read(&Keylet::ripple_state(acct, issuer, currency))?;
+    let trust_line = view.read(&Keylet::ripple_state(acct, &issuer, &currency))?;
     if issuer_sle.is_flag(LSF_REQUIRE_AUTH) {
         let Some(ref line) = trust_line else {
             return Ok(if flags.contains(ApplyFlags::RETRY) {
@@ -104,7 +127,7 @@ fn check_accept_asset(
                 TER::TecNoLine
             });
         };
-        let auth_flag = if acct > issuer {
+        let auth_flag = if *acct > issuer {
             LSF_LOW_AUTH
         } else {
             LSF_HIGH_AUTH
@@ -150,6 +173,17 @@ fn replay_unfunded_deletes(
 impl Transactor for OfferCreate {
     fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
         if ctx.tx.contains(&sf::DOMAIN_ID) && !ctx.rules.enabled(&feature_ids::PERMISSIONED_DEX) {
+            return TER::TemDisabled;
+        }
+        let has_mpt = ctx
+            .tx
+            .get_amount(&sf::TAKER_PAYS)
+            .is_some_and(|a| matches!(a.issue(), Issue::Mpt { .. }))
+            || ctx
+                .tx
+                .get_amount(&sf::TAKER_GETS)
+                .is_some_and(|a| matches!(a.issue(), Issue::Mpt { .. }));
+        if has_mpt && !ctx.rules.enabled(&feature_ids::MP_TOKENS_V2) {
             return TER::TemDisabled;
         }
         TER::TesSuccess
@@ -239,23 +273,43 @@ impl Transactor for OfferCreate {
             return TER::TerNoAccount;
         };
 
-        if let Issue::Iou { issuer, .. } = pays.issue() {
-            if is_global_frozen(ctx.view, &issuer).unwrap_or(false) {
-                return TER::TecFrozen;
+        match pays.issue() {
+            Issue::Iou { issuer, .. } => {
+                if is_global_frozen(ctx.view, &issuer).unwrap_or(false) {
+                    return TER::TecFrozen;
+                }
             }
+            Issue::Mpt { mpt_id } => {
+                if is_mpt_global_frozen(ctx.view, &mpt_id).unwrap_or(false) {
+                    return TER::TecLocked;
+                }
+            }
+            Issue::Xrp => {}
         }
-        if let Issue::Iou { issuer, .. } = gets.issue() {
-            if is_global_frozen(ctx.view, &issuer).unwrap_or(false) {
-                return TER::TecFrozen;
+        match gets.issue() {
+            Issue::Iou { issuer, .. } => {
+                if is_global_frozen(ctx.view, &issuer).unwrap_or(false) {
+                    return TER::TecFrozen;
+                }
             }
+            Issue::Mpt { mpt_id } => {
+                if is_mpt_global_frozen(ctx.view, &mpt_id).unwrap_or(false) {
+                    return TER::TecLocked;
+                }
+            }
+            Issue::Xrp => {}
         }
 
-        let psb = PaymentSandbox::from_read_view(ctx.view, ctx.flags);
-        let Ok(funds) = account_funds(&psb, &acct, &gets, FreezeHandling::ZeroIfFrozen) else {
-            return TER::TefInternal;
-        };
-        if funds.is_zero() || funds.is_negative() {
-            return TER::TecUnfundedOffer;
+        let is_mpt_issuer_gets =
+            matches!(gets.issue(), Issue::Mpt { mpt_id } if mpt_id[4..24] == *acct.as_bytes());
+        if !is_mpt_issuer_gets {
+            let psb = PaymentSandbox::from_read_view(ctx.view, ctx.flags);
+            let Ok(funds) = account_funds(&psb, &acct, &gets, FreezeHandling::ZeroIfFrozen) else {
+                return TER::TefInternal;
+            };
+            if funds.is_zero() || funds.is_negative() {
+                return TER::TecUnfundedOffer;
+            }
         }
 
         if let Some(cancel_seq) = ctx.tx.get_u32(&sf::OFFER_SEQUENCE) {
@@ -283,6 +337,21 @@ impl Transactor for OfferCreate {
                 Ok(true) => {}
                 Ok(false) => return TER::TecNoPermission,
                 Err(_) => return TER::TefInternal,
+            }
+        }
+
+        if let Issue::Mpt { mpt_id } = pays.issue() {
+            match can_mpt_trade(ctx.view, &mpt_id) {
+                Ok(ter) if !ter.is_tes_success() => return ter,
+                Err(_) => return TER::TefInternal,
+                Ok(_) => {}
+            }
+        }
+        if let Issue::Mpt { mpt_id } = gets.issue() {
+            match can_mpt_trade(ctx.view, &mpt_id) {
+                Ok(ter) if !ter.is_tes_success() => return ter,
+                Err(_) => return TER::TefInternal,
+                Ok(_) => {}
             }
         }
 
@@ -368,16 +437,38 @@ impl Transactor for OfferCreate {
         let taker_out = sa_taker_pays;
 
         let in_start_balance = account_funds(&psb, &acct, &taker_in, FreezeHandling::ZeroIfFrozen)?;
-        if in_start_balance.is_zero() || in_start_balance.is_negative() {
+        let disallow_unfunded =
+            !matches!(taker_in.issue(), Issue::Mpt { mpt_id } if mpt_id[4..24] == *acct.as_bytes());
+        if disallow_unfunded && (in_start_balance.is_zero() || in_start_balance.is_negative()) {
             return Ok(TER::TecUnfundedOffer);
         }
 
         let gateway_xfer_rate = match taker_in.issue() {
             Issue::Iou { issuer, .. } if issuer != acct => transfer_rate(&psb, &issuer)?,
+            Issue::Mpt { mpt_id } if mpt_id[4..24] != *acct.as_bytes() => {
+                u32::try_from(mpt_transfer_rate(&psb, &mpt_id)?).unwrap_or(u32::MAX)
+            }
             _ => QUALITY_ONE,
         };
-        let mut send_max = multiply_rate(&taker_in, gateway_xfer_rate, true)?;
-        let threshold_in = send_max;
+        let (mut send_max, threshold_in) = match multiply_rate(&taker_in, gateway_xfer_rate, true) {
+            Ok(gross) => (gross, gross),
+            Err(err) => {
+                if !matches!(taker_in.issue(), Issue::Mpt { .. })
+                    || !psb.rules().enabled(&feature_ids::MP_TOKENS_V2)
+                {
+                    return Err(err);
+                }
+                let ratio_base = STAmount::iou_from_u64(
+                    taker_in.mantissa(),
+                    0,
+                    false,
+                    Currency::NO_CURRENCY,
+                    AccountId::ZERO,
+                )?;
+                let thresh = multiply_rate(&ratio_base, gateway_xfer_rate, true)?;
+                (in_start_balance, thresh)
+            }
+        };
         let mut threshold = Quality::from_amounts(&taker_out, &threshold_in);
         if b_passive {
             threshold = threshold.next_better();
@@ -402,7 +493,7 @@ impl Transactor for OfferCreate {
                     currency,
                     issuer,
                 )?,
-                Issue::Mpt { .. } => return Ok(TER::TemDisabled),
+                Issue::Mpt { mpt_id } => STAmount::mpt(K_MAX_MP_TOKEN_AMOUNT / 2, false, mpt_id)?,
             };
             (OfferCrossing::Sell, max_deliv)
         } else {
@@ -437,7 +528,7 @@ impl Transactor for OfferCreate {
         if flow_out.ter.is_tes_success() {
             let taker_in_balance =
                 account_funds(&psb, &acct, &taker_in, FreezeHandling::ZeroIfFrozen)?;
-            if taker_in_balance.is_zero() || taker_in_balance.is_negative() {
+            if disallow_unfunded && (taker_in_balance.is_zero() || taker_in_balance.is_negative()) {
                 after_in = STAmount::zero_for_issue(taker_in.issue());
                 after_out = STAmount::zero_for_issue(taker_out.issue());
             } else {

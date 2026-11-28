@@ -1,0 +1,393 @@
+//! One-click validator & local TLS cluster initialization (`xrpl-validator init`).
+
+use std::fmt::Write as _;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+use xrpl_crypto::{KeyType, NodePublicKey, Seed};
+use xrpl_overlay::TransportMode;
+use xrpl_tx_engine::AMENDMENTS_96;
+
+use crate::config::InitArgs;
+use crate::error::ValidatorError;
+
+/// Environment variable that overrides the host shown in operator dashboard URLs.
+pub const DASHBOARD_HOST_ENV: &str = "XRPL_DASHBOARD_HOST";
+
+/// Host shown in operator dashboard URLs.
+///
+/// Resolution order: the [`DASHBOARD_HOST_ENV`] environment variable, then this machine's
+/// Tailscale DNS name (when the `tailscale` CLI is installed and logged in), then `127.0.0.1`.
+/// This only affects printed URLs; it never changes which address the server binds.
+#[must_use]
+pub fn dashboard_host() -> String {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        std::env::var(DASHBOARD_HOST_ENV)
+            .ok()
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .or_else(tailscale_dns_name)
+            .unwrap_or_else(|| "127.0.0.1".to_owned())
+    })
+    .clone()
+}
+
+fn tailscale_dns_name() -> Option<String> {
+    let out = Command::new("tailscale")
+        .args(["status", "--self", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let name = status
+        .get("Self")?
+        .get("DNSName")?
+        .as_str()?
+        .trim_end_matches('.');
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Metadata for one initialized validator directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitNodeInfo {
+    /// Zero-based node index (`0` for single node, `0..cluster` for cluster).
+    pub index: usize,
+    /// Node root directory containing `xrpld.cfg` and `db/nudb`.
+    pub dir: PathBuf,
+    /// Path to generated `xrpld.cfg`.
+    pub config_path: PathBuf,
+    /// Generated Secp256k1 validator `n9...` public key.
+    pub public_key: NodePublicKey,
+    /// Bound RPC/Dashboard socket address.
+    pub rpc_addr: SocketAddr,
+    /// Bound P2P overlay socket address.
+    pub peer_addr: SocketAddr,
+    /// Operator dashboard URL (`http://<dashboard_host()>:<rpc_port>/dashboard`).
+    pub dashboard_url: String,
+}
+
+/// Summary returned by [`run_init`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitSummary {
+    /// Root output directory.
+    pub root_dir: PathBuf,
+    /// Number of nodes initialized.
+    pub cluster_size: usize,
+    /// Configured P2P transport mode.
+    pub peer_tls: TransportMode,
+    /// Initialized node descriptors.
+    pub nodes: Vec<InitNodeInfo>,
+}
+
+/// Generates validator keypair(s), `db/nudb` data directories, and ready-to-run `xrpld.cfg`
+/// configuration file(s) with TLS and all 96 mainnet amendments.
+pub fn run_init(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
+    if args.cluster == 0 {
+        return Err(ValidatorError::Config("--cluster must be >= 1".to_owned()));
+    }
+
+    let count_u16 = u16::try_from(args.cluster - 1).map_err(|_| {
+        ValidatorError::Config(format!("--cluster {} exceeds u16 port range", args.cluster))
+    })?;
+    let max_rpc = args
+        .rpc_port
+        .checked_add(count_u16)
+        .ok_or_else(|| ValidatorError::Config("--rpc-port + cluster overflows u16".to_owned()))?;
+    let max_peer = args
+        .peer_port
+        .checked_add(count_u16)
+        .ok_or_else(|| ValidatorError::Config("--peer-port + cluster overflows u16".to_owned()))?;
+
+    let rpc_range = args.rpc_port..=max_rpc;
+    for port in args.peer_port..=max_peer {
+        if rpc_range.contains(&port) {
+            return Err(ValidatorError::Config(format!(
+                "RPC port range {}..={max_rpc} overlaps peer port range {}..={max_peer}",
+                args.rpc_port, args.peer_port
+            )));
+        }
+    }
+
+    let node_dirs: Vec<PathBuf> = if args.cluster == 1 {
+        vec![args.dir.clone()]
+    } else {
+        (0..args.cluster)
+            .map(|i| args.dir.join(format!("node{i}")))
+            .collect()
+    };
+
+    if !args.force {
+        for dir in &node_dirs {
+            let cfg_path = dir.join("xrpld.cfg");
+            if cfg_path.exists() {
+                return Err(ValidatorError::Config(format!(
+                    "config already exists at `{}`; pass --force to overwrite",
+                    cfg_path.display()
+                )));
+            }
+        }
+    }
+
+    let mut seeds = Vec::with_capacity(args.cluster);
+    let mut pubkeys = Vec::with_capacity(args.cluster);
+    for _ in 0..args.cluster {
+        let seed = Seed::random();
+        let (pk, _) = seed.derive_node_keypair(KeyType::Secp256k1)?;
+        seeds.push(seed.to_base58());
+        pubkeys.push(pk);
+    }
+
+    let peer_connect_ip = if args.peer_ip.is_unspecified() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        args.peer_ip
+    };
+
+    let mut nodes = Vec::with_capacity(args.cluster);
+    for (i, node_dir) in node_dirs.iter().enumerate() {
+        let nudb_dir = node_dir.join("db").join("nudb");
+        fs::create_dir_all(&nudb_dir)?;
+
+        let rpc_port = args.rpc_port + i as u16;
+        let peer_port = args.peer_port + i as u16;
+        let rpc_addr = SocketAddr::new(args.rpc_ip, rpc_port);
+        let peer_addr = SocketAddr::new(args.peer_ip, peer_port);
+
+        let mut fixed_peers = Vec::new();
+        if args.cluster > 1 {
+            for j in 0..args.cluster {
+                if j != i {
+                    fixed_peers.push(SocketAddr::new(peer_connect_ip, args.peer_port + j as u16));
+                }
+            }
+        }
+
+        let cfg_text = render_xrpld_cfg(
+            rpc_addr,
+            peer_addr,
+            args.peer_tls,
+            &seeds[i],
+            &pubkeys,
+            &fixed_peers,
+            args.standalone,
+        );
+        let config_path = node_dir.join("xrpld.cfg");
+        fs::write(&config_path, cfg_text)?;
+
+        nodes.push(InitNodeInfo {
+            index: i,
+            dir: node_dir.clone(),
+            config_path,
+            public_key: pubkeys[i],
+            rpc_addr,
+            peer_addr,
+            dashboard_url: format!("http://{}:{rpc_port}/dashboard", dashboard_host()),
+        });
+    }
+
+    Ok(InitSummary {
+        root_dir: args.dir.clone(),
+        cluster_size: args.cluster,
+        peer_tls: args.peer_tls,
+        nodes,
+    })
+}
+
+fn render_xrpld_cfg(
+    rpc_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    peer_tls: TransportMode,
+    seed_b58: &str,
+    validators: &[NodePublicKey],
+    ips_fixed: &[SocketAddr],
+    standalone: bool,
+) -> String {
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(
+        out,
+        "# Generated by xrpl-validator init (standalone={standalone})"
+    );
+    let _ = writeln!(out, "[server]");
+    let _ = writeln!(out, "port_rpc_admin_local");
+    let _ = writeln!(out, "port_peer");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[port_rpc_admin_local]");
+    let _ = writeln!(out, "port = {}", rpc_addr.port());
+    let _ = writeln!(out, "ip = {}", rpc_addr.ip());
+    let _ = writeln!(out, "admin = 0.0.0.0");
+    let _ = writeln!(out, "protocol = http");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[port_peer]");
+    let _ = writeln!(out, "port = {}", peer_addr.port());
+    let _ = writeln!(out, "ip = {}", peer_addr.ip());
+    let _ = writeln!(out, "protocol = peer");
+    let _ = writeln!(out, "tls = {peer_tls}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[peer_tls]");
+    let _ = writeln!(out, "{peer_tls}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[node_db]");
+    let _ = writeln!(out, "type=NuDB");
+    let _ = writeln!(out, "path=db/nudb");
+    let _ = writeln!(out, "online_delete=512");
+    let _ = writeln!(out, "advisory_delete=0");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[database_path]");
+    let _ = writeln!(out, "db");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[debug_logfile]");
+    let _ = writeln!(out, "debug.log");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[ssl_verify]");
+    let _ = writeln!(out, "0");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[validation_seed]");
+    let _ = writeln!(out, "{seed_b58}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[validators]");
+    for pk in validators {
+        let _ = writeln!(out, "{}", pk.to_base58());
+    }
+    if !ips_fixed.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[ips_fixed]");
+        for addr in ips_fixed {
+            let _ = writeln!(out, "{} {}", addr.ip(), addr.port());
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[amendments]");
+    for info in &AMENDMENTS_96 {
+        let _ = writeln!(out, "{} {}", info.id, info.name);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CliCommand, ValidatorConfig};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/validator_unit_tmp")
+            .join(format!(
+                "{}_{}_{}",
+                name,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn init_single_node_generates_valid_tls_96_amendment_cfg_and_guards_overwrite() {
+        let dir = temp_dir("init_single");
+        let cmd = CliCommand::parse_from([
+            "init",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--rpc-port",
+            "5505",
+            "--peer-port",
+            "52235",
+        ])
+        .unwrap();
+        let CliCommand::Init(args) = cmd else {
+            panic!("expected Init");
+        };
+
+        let summary = run_init(&args).unwrap();
+        assert_eq!(summary.cluster_size, 1);
+        assert_eq!(summary.peer_tls, TransportMode::Tls);
+        assert_eq!(summary.nodes.len(), 1);
+        assert!(summary.nodes[0].dir.join("db").join("nudb").is_dir());
+        assert_eq!(
+            summary.nodes[0].dashboard_url,
+            format!("http://{}:5505/dashboard", dashboard_host())
+        );
+
+        let raw = fs::read_to_string(&summary.nodes[0].config_path).unwrap();
+        let cfg = ValidatorConfig::from_ini_str(&raw, &summary.nodes[0].dir).unwrap();
+        assert_eq!(cfg.rpc_addr, Some("0.0.0.0:5505".parse().unwrap()));
+        assert_eq!(cfg.peer_addr, "127.0.0.1:52235".parse().unwrap());
+        assert_eq!(cfg.peer_transport, TransportMode::Tls);
+        assert_eq!(cfg.amendments.len(), 96);
+        assert_eq!(cfg.validators, vec![summary.nodes[0].public_key]);
+        assert!(cfg.validator_keys.is_some());
+
+        // Refuses overwrite without --force
+        assert!(run_init(&args).is_err());
+
+        // Overwrites cleanly with --force
+        let mut force_args = args;
+        force_args.force = true;
+        let summary2 = run_init(&force_args).unwrap();
+        assert_ne!(summary2.nodes[0].public_key, summary.nodes[0].public_key);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn init_cluster_5_builds_full_tls_mesh_and_unl() {
+        let dir = temp_dir("init_cluster5");
+        let cmd = CliCommand::parse_from([
+            "--init",
+            dir.to_str().unwrap(),
+            "--cluster",
+            "5",
+            "--rpc-port",
+            "15000",
+            "--peer-port",
+            "15100",
+        ])
+        .unwrap();
+        let CliCommand::Init(args) = cmd else {
+            panic!("expected Init");
+        };
+
+        let summary = run_init(&args).unwrap();
+        assert_eq!(summary.cluster_size, 5);
+        assert_eq!(summary.nodes.len(), 5);
+
+        let all_keys: Vec<NodePublicKey> = summary.nodes.iter().map(|n| n.public_key).collect();
+        let unique_keys: std::collections::HashSet<_> = all_keys.iter().copied().collect();
+        assert_eq!(unique_keys.len(), 5);
+
+        for (i, node) in summary.nodes.iter().enumerate() {
+            let raw = fs::read_to_string(&node.config_path).unwrap();
+            let cfg = ValidatorConfig::from_ini_str(&raw, &node.dir).unwrap();
+            assert_eq!(
+                cfg.rpc_addr,
+                Some(format!("0.0.0.0:{}", 15000 + i).parse().unwrap())
+            );
+            assert_eq!(
+                cfg.peer_addr,
+                format!("127.0.0.1:{}", 15100 + i).parse().unwrap()
+            );
+            assert_eq!(cfg.peer_transport, TransportMode::Tls);
+            assert_eq!(cfg.validators, all_keys);
+            assert_eq!(cfg.ips_fixed.len(), 4);
+            assert!(!cfg.ips_fixed.contains(&cfg.peer_addr));
+            assert_eq!(cfg.amendments.len(), 96);
+            assert_eq!(
+                node.dashboard_url,
+                format!("http://{}:{}/dashboard", dashboard_host(), 15000 + i)
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}

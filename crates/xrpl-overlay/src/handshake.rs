@@ -747,6 +747,11 @@ where
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
+        if buf.first() == Some(&0x16) {
+            return Err(OverlayError::Handshake(
+                "received TLS handshake on plaintext overlay port".to_owned(),
+            ));
+        }
     }
 }
 

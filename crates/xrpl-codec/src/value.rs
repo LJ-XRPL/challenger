@@ -131,6 +131,11 @@ impl STArray {
     pub fn iter(&self) -> core::slice::Iter<'_, (SField, STObject)> {
         self.0.iter()
     }
+
+    /// Mutably iterates over `(SField, STObject)` elements.
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, (SField, STObject)> {
+        self.0.iter_mut()
+    }
 }
 
 /// Canonical XRPL `STObject` storing fields sorted by `SField::sort_key()`.
@@ -453,10 +458,28 @@ impl STObject {
         }
     }
 
+    /// Gets a mutable reference to a nested `STObject`.
+    #[must_use]
+    pub fn get_object_mut(&mut self, field: &SField) -> Option<&mut STObject> {
+        match self.get_mut(field) {
+            Some(STValue::Object(v)) => Some(v),
+            _ => None,
+        }
+    }
+
     /// Gets an `STArray` reference.
     #[must_use]
     pub fn get_array(&self, field: &SField) -> Option<&STArray> {
         match self.get(field) {
+            Some(STValue::Array(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Gets a mutable reference to an `STArray`.
+    #[must_use]
+    pub fn get_array_mut(&mut self, field: &SField) -> Option<&mut STArray> {
+        match self.get_mut(field) {
             Some(STValue::Array(v)) => Some(v),
             _ => None,
         }

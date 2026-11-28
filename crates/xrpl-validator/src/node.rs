@@ -9,10 +9,11 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
+use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id, K_MAX_NATIVE_N};
 use xrpl_consensus::{
-    ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusMode, ConsensusParms,
-    ConsensusPhase, LedgerExecutor, PeerProposal, Proposal, SeqProxy, SignedValidation, TxSet,
+    AvalancheState, ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusMode,
+    ConsensusParms, ConsensusPhase, LedgerExecutor, PeerProposal, Proposal, SeqProxy,
+    SignedValidation, TxSet,
 };
 use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
 use xrpl_nodestore::LedgerSnapshot;
@@ -21,19 +22,32 @@ use xrpl_overlay::messages::{
     NodeEvent, NodeStatus, PeerMessage, TMProposeSet, TMStatusChange, TMTransaction, TMValidation,
     TransactionStatus,
 };
-use xrpl_overlay::{OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId};
+use xrpl_overlay::{
+    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerDirection, PeerId, PeerState,
+    TrackingState,
+};
 use xrpl_shamap::{LedgerHeader, SHAMapKind};
 use xrpl_tx_engine::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
     LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
 };
-use xrpl_tx_engine::{is_pseudo_tx, ApplyFlags, Keylet, OpenView, ReadView, TransactionEngine};
+use xrpl_tx_engine::{
+    is_pseudo_tx, AmendmentRegistry, ApplyFlags, Keylet, OpenView, ReadView, TransactionEngine,
+};
 
 use crate::config::ValidatorConfig;
 use crate::error::{RpcError, ValidatorError};
 use crate::ledger_store::LedgerManager;
 use crate::rpc::spawn_rpc_server;
 use crate::sync::{CompletedSync, SyncEngine};
+use crate::telemetry::{
+    message_type_wire_name, AcquiringLedgerEntry, AmendmentItem, AmendmentsSummary,
+    AmendmentsTelemetry, AvalancheStageThreshold, AvalancheThresholds, ConsensusTelemetry,
+    DisputeEntry, FeeTelemetry, FlagLedgerCountdown, LedgerSummary, LedgerTelemetry, NodeTelemetry,
+    OpenLedgerTelemetry, OverlayMessageCounters, OverlayTelemetry, PeerTelemetry, ProposalEntry,
+    SyncTelemetry, TelemetrySnapshot, TrustedValidatorEntry, ValidationEntry,
+    CORE_OVERLAY_MESSAGE_TYPES,
+};
 
 const CONSENSUS_TICK_MS: u64 = 250;
 const STANDALONE_TX_BATCH_MS: u64 = 250;
@@ -99,6 +113,17 @@ impl ValidatorHandle {
             .map_err(|_| RpcError::bad_syntax("validator node dropped RPC reply"))?
     }
 
+    /// Fetches a comprehensive ground-level runtime telemetry snapshot.
+    pub async fn telemetry(&self) -> Result<TelemetrySnapshot, RpcError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(NodeCommand::Telemetry(tx))
+            .await
+            .map_err(|_| RpcError::bad_syntax("validator node has shut down"))?;
+        rx.await
+            .map_err(|_| RpcError::bad_syntax("validator node dropped telemetry reply"))
+    }
+
     /// Dials an outbound peer address via the node's overlay manager.
     pub async fn connect_peer(&self, addr: SocketAddr) -> Result<PeerId, ValidatorError> {
         let (tx, rx) = oneshot::channel();
@@ -151,6 +176,7 @@ impl RunningValidator {
 enum NodeCommand {
     ServerInfo(oneshot::Sender<Result<Value, RpcError>>),
     ConsensusInfo(oneshot::Sender<Result<Value, RpcError>>),
+    Telemetry(oneshot::Sender<TelemetrySnapshot>),
     Ledger {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
@@ -191,6 +217,7 @@ impl ValidatorNode {
             cfg.peer_addr,
         );
         overlay_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        overlay_cfg.transport_mode = cfg.peer_transport;
         overlay_cfg.network_id = cfg.network_id;
         overlay_cfg.closed_ledger = Some(lcl_hash);
         overlay_cfg.previous_ledger = Some(Hash256(lcl_snap.header.parent_hash));
@@ -291,6 +318,7 @@ impl ValidatorNode {
             cmd_rx,
             shutdown_rx,
             open_started: Instant::now(),
+            establish_started: None,
             deferred_txs: BTreeMap::new(),
             held_txs: BTreeMap::new(),
             seen_txs: HashSet::new(),
@@ -298,6 +326,8 @@ impl ValidatorNode {
             seen_validations: HashSet::new(),
             last_self_validation: None,
             amendment_votes_by_seq: BTreeMap::new(),
+            overlay_rx_counts: seeded_overlay_counters(),
+            overlay_tx_counts: seeded_overlay_counters(),
         };
 
         let node_task = tokio::spawn(state.run());
@@ -331,6 +361,7 @@ struct NodeRuntime {
     cmd_rx: mpsc::Receiver<NodeCommand>,
     shutdown_rx: watch::Receiver<bool>,
     open_started: Instant,
+    establish_started: Option<Instant>,
     deferred_txs: BTreeMap<Hash256, Vec<u8>>,
     held_txs: BTreeMap<Hash256, (Vec<u8>, u8)>,
     seen_txs: HashSet<Hash256>,
@@ -338,9 +369,22 @@ struct NodeRuntime {
     seen_validations: HashSet<Hash256>,
     last_self_validation: Option<SignedValidation>,
     amendment_votes_by_seq: BTreeMap<u32, BTreeMap<[u8; 20], Vec<Hash256>>>,
+    overlay_rx_counts: BTreeMap<String, u64>,
+    overlay_tx_counts: BTreeMap<String, u64>,
 }
 
 impl NodeRuntime {
+    fn record_validation_amendment_votes(&mut self, val: &SignedValidation) {
+        if self.engine.validation_tracker().is_trusted(&val.node_id) && val.is_full {
+            let votes = val
+                .stobject
+                .get_vector256(&sf::AMENDMENTS)
+                .map(<[Hash256]>::to_vec)
+                .unwrap_or_default();
+            self.record_amendment_vote(val.ledger_seq, val.node_id, votes);
+        }
+    }
+
     fn record_amendment_vote(&mut self, ledger_seq: u32, node_id: [u8; 20], votes: Vec<Hash256>) {
         if !ledger_seq.saturating_add(1).is_multiple_of(256) {
             return;
@@ -357,7 +401,7 @@ impl NodeRuntime {
 
     fn build_flag_pseudo_txs_for(&mut self, prev_header: &LedgerHeader) -> Vec<Vec<u8>> {
         let target_seq = prev_header.ledger_seq.saturating_add(1);
-        if !target_seq.is_multiple_of(256) {
+        if !xrpl_tx_engine::is_flag_ledger(target_seq) {
             return Vec::new();
         }
         let votes: Vec<Vec<Hash256>> = self
@@ -464,10 +508,14 @@ impl NodeRuntime {
                         first_seq,
                         last_seq,
                     );
-                    let _ = self
+                    if self
                         .overlay
                         .send_to(info.id, &PeerMessage::StatusChange(status))
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        self.inc_tx("mtSTATUS_CHANGE", 1);
+                    }
                 }
                 if let Some(val) = &self.last_self_validation {
                     let tm_val = TMValidation {
@@ -475,10 +523,14 @@ impl NodeRuntime {
                         checked_signature: Some(true),
                         hops: Some(0),
                     };
-                    let _ = self
+                    if self
                         .overlay
                         .send_to(info.id, &PeerMessage::Validation(tm_val))
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        self.inc_tx("mtVALIDATION", 1);
+                    }
                 }
             }
             OverlayEvent::PeerDisconnected { peer_id, .. } => {
@@ -495,6 +547,8 @@ impl NodeRuntime {
     async fn handle_peer_message(&mut self, peer_id: PeerId, msg: PeerMessage) {
         let now_s = self.now_s();
         let now_ms = self.now_mono_ms();
+        let rx_name = message_type_wire_name(msg.message_type());
+        self.inc_rx(&rx_name, 1);
 
         match msg {
             PeerMessage::StatusChange(sc) => {
@@ -558,10 +612,11 @@ impl NodeRuntime {
                         if is_trusted && val_is_full {
                             self.record_amendment_vote(val_seq, val_node_id, votes);
                         }
-                        let _ = self
+                        let sent = self
                             .overlay
                             .broadcast_except(peer_id, &PeerMessage::Validation(tm_val))
                             .await;
+                        self.inc_tx("mtVALIDATION", sent as u64);
                         self.process_actions(actions).await;
                     }
                     Err(e) => debug!(?peer_id, error = %e, "peer_validation rejected"),
@@ -571,7 +626,9 @@ impl NodeRuntime {
                 let reply = self
                     .sync
                     .build_get_ledger_reply(peer_id, &req, &mut self.ledger_mgr);
-                let _ = self.overlay.send_ledger_data(peer_id, reply).await;
+                if self.overlay.send_ledger_data(peer_id, reply).await.is_ok() {
+                    self.inc_tx("mtLEDGER_DATA", 1);
+                }
             }
             PeerMessage::LedgerData(ldata) => {
                 match self
@@ -656,11 +713,12 @@ impl NodeRuntime {
             receive_timestamp: Some(u64::from(self.now_s())),
             deferred: Some(false),
         });
-        if let Some(pid) = from_peer {
-            self.overlay.broadcast_except(pid, &relay).await;
+        let sent = if let Some(pid) = from_peer {
+            self.overlay.broadcast_except(pid, &relay).await
         } else {
-            self.overlay.broadcast(&relay).await;
-        }
+            self.overlay.broadcast(&relay).await
+        };
+        self.inc_tx("mtTRANSACTION", sent as u64);
     }
 
     async fn process_actions(&mut self, actions: Vec<ConsensusAction>) {
@@ -708,11 +766,12 @@ impl NodeRuntime {
                         removed_transactions: Vec::new(),
                         hops: Some(0),
                     };
-                    self.overlay.broadcast_proposal(tm_prop).await;
+                    let sent = self.overlay.broadcast_proposal(tm_prop).await;
+                    self.inc_tx("mtPROPOSE_LEDGER", sent as u64);
                 }
                 ConsensusAction::ShareDisputedTx { tx_id, raw_tx } => {
                     insert_bounded(&mut self.seen_txs, tx_id);
-                    let _ = self
+                    let sent = self
                         .overlay
                         .broadcast_transaction(TMTransaction {
                             raw_transaction: raw_tx,
@@ -721,6 +780,7 @@ impl NodeRuntime {
                             deferred: Some(false),
                         })
                         .await;
+                    self.inc_tx("mtTRANSACTION", sent as u64);
                 }
                 ConsensusAction::CloseLedger(req) => {
                     match self.ledger_mgr.close_ledger_with_outcome(&req) {
@@ -763,7 +823,8 @@ impl NodeRuntime {
                                 first_seq,
                                 last_seq.max(closed_seq),
                             );
-                            self.overlay.broadcast_status(status).await;
+                            let sent_status = self.overlay.broadcast_status(status).await;
+                            self.inc_tx("mtSTATUS_CHANGE", sent_status as u64);
 
                             match self.engine.on_ledger_closed_with_amendments(
                                 now_s,
@@ -772,6 +833,14 @@ impl NodeRuntime {
                                 outcome.validation_amendments,
                             ) {
                                 Ok(post) => {
+                                    // Record own BroadcastValidation amendment votes BEFORE
+                                    // building flag pseudo-txs and calling start_round_with_pseudo_txs
+                                    // (playback_proposals may transition Open -> Establish synchronously).
+                                    for act in &post {
+                                        if let ConsensusAction::BroadcastValidation(val) = act {
+                                            self.record_validation_amendment_votes(val);
+                                        }
+                                    }
                                     queue.extend(post);
                                     if self.engine.phase() == ConsensusPhase::Accepted {
                                         let pseudo_txs = self.build_flag_pseudo_txs_for(&closed);
@@ -817,14 +886,7 @@ impl NodeRuntime {
                     }
                 }
                 ConsensusAction::BroadcastValidation(val) => {
-                    if self.engine.validation_tracker().is_trusted(&val.node_id) && val.is_full {
-                        let votes = val
-                            .stobject
-                            .get_vector256(&sf::AMENDMENTS)
-                            .map(<[Hash256]>::to_vec)
-                            .unwrap_or_default();
-                        self.record_amendment_vote(val.ledger_seq, val.node_id, votes);
-                    }
+                    self.record_validation_amendment_votes(&val);
                     let tm_val = TMValidation {
                         validation: val.raw_bytes.clone(),
                         checked_signature: Some(true),
@@ -832,7 +894,8 @@ impl NodeRuntime {
                     };
                     insert_bounded(&mut self.seen_validations, tm_val.key());
                     self.last_self_validation = Some(val);
-                    self.overlay.broadcast_validation(tm_val).await;
+                    let sent = self.overlay.broadcast_validation(tm_val).await;
+                    self.inc_tx("mtVALIDATION", sent as u64);
                 }
                 ConsensusAction::LedgerValidated {
                     ledger_hash,
@@ -852,6 +915,11 @@ impl NodeRuntime {
                             )
                             .await;
                         if self.engine.phase() == ConsensusPhase::Accepted {
+                            for pending in &queue[idx..] {
+                                if let ConsensusAction::BroadcastValidation(val) = pending {
+                                    self.record_validation_amendment_votes(val);
+                                }
+                            }
                             let pseudo_txs = self.build_flag_pseudo_txs_for(&snap.header);
                             let next_actions = self.engine.start_round_with_pseudo_txs(
                                 now_s,
@@ -905,15 +973,16 @@ impl NodeRuntime {
                 }
             }
         }
+        self.sync_round_phase_timer();
     }
 
-    async fn broadcast_promoted_txs(&self, promoted: Vec<(Hash256, Vec<u8>)>) {
+    async fn broadcast_promoted_txs(&mut self, promoted: Vec<(Hash256, Vec<u8>)>) {
         if promoted.is_empty() {
             return;
         }
         let now_s = self.now_s();
         for (_tx_id, raw_tx) in promoted {
-            let _ = self
+            let sent = self
                 .overlay
                 .broadcast_transaction(TMTransaction {
                     raw_transaction: raw_tx,
@@ -922,6 +991,7 @@ impl NodeRuntime {
                     deferred: Some(false),
                 })
                 .await;
+            self.inc_tx("mtTRANSACTION", sent as u64);
         }
     }
 
@@ -1013,6 +1083,10 @@ impl NodeRuntime {
             NodeCommand::ConsensusInfo(reply) => {
                 let _ = reply.send(Ok(self.build_consensus_info()));
             }
+            NodeCommand::Telemetry(reply) => {
+                let snap = self.build_telemetry().await;
+                let _ = reply.send(snap);
+            }
             NodeCommand::Ledger { params, reply } => {
                 let _ = reply.send(self.handle_ledger_rpc(&params));
             }
@@ -1045,17 +1119,7 @@ impl NodeRuntime {
         let fees = self.ledger_mgr.fees();
         let cinfo = self.engine.consensus_info();
 
-        let server_state = if self.engine.mode() == ConsensusMode::WrongLedger {
-            "connected"
-        } else if self.proposing {
-            if val_seq > 1 || self.cfg.standalone || peers > 0 {
-                "validating"
-            } else {
-                "proposing"
-            }
-        } else {
-            "full"
-        };
+        let server_state = self.server_state_str(peers, val_seq);
 
         let pubkey_validator = self
             .cfg
@@ -1539,6 +1603,7 @@ impl NodeRuntime {
                     deferred: Some(false),
                 })
                 .await;
+            self.inc_tx("mtTRANSACTION", sent as u64);
             broadcast = sent > 0;
         } else if !fail_hard && apply_res.ter.is_ter_retry() {
             if self.held_txs.len() < 1024 {
@@ -1632,6 +1697,508 @@ impl NodeRuntime {
         res.insert("status".to_owned(), Value::String("success".to_owned()));
         res.insert(id_hex, entry);
         Ok(Value::Object(res))
+    }
+
+    fn inc_rx(&mut self, msg_type: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let entry = self
+            .overlay_rx_counts
+            .entry(msg_type.to_owned())
+            .or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
+
+    fn inc_tx(&mut self, msg_type: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let entry = self
+            .overlay_tx_counts
+            .entry(msg_type.to_owned())
+            .or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
+
+    fn sync_round_phase_timer(&mut self) {
+        match self.engine.phase() {
+            ConsensusPhase::Establish => {
+                if self.establish_started.is_none() {
+                    self.establish_started = Some(Instant::now());
+                }
+            }
+            ConsensusPhase::Open => {
+                self.establish_started = None;
+            }
+            ConsensusPhase::Processing | ConsensusPhase::Accepted => {}
+        }
+    }
+
+    fn server_state_str(&self, peer_count: usize, val_seq: u32) -> &'static str {
+        if self.engine.mode() == ConsensusMode::WrongLedger {
+            "connected"
+        } else if self.proposing {
+            if val_seq > 1 || self.cfg.standalone || peer_count > 0 {
+                "validating"
+            } else {
+                "proposing"
+            }
+        } else {
+            "full"
+        }
+    }
+
+    async fn build_telemetry(&mut self) -> TelemetrySnapshot {
+        let now_s = self.now_s();
+        let peer_infos = self.overlay.peers().await;
+        let peer_count = peer_infos.len();
+        let tls_peer_count = peer_infos.iter().filter(|p| p.tls).count();
+
+        let (lcl_seq, lcl_hash) = self.ledger_mgr.lcl();
+        let (val_seq, val_hash) = self.ledger_mgr.validated();
+        let lcl_snap = self.ledger_mgr.lcl_snapshot().ok();
+        let val_snap = self.ledger_mgr.get_snapshot(&val_hash).ok().flatten();
+
+        let lcl_summary = snapshot_to_summary(lcl_seq, lcl_hash, lcl_snap.as_ref());
+        let val_summary = snapshot_to_summary(val_seq, val_hash, val_snap.as_ref());
+
+        let last_burned_drops = lcl_snap
+            .as_ref()
+            .map_or(0, |s| self.ledger_mgr.last_burned_drops(&s.header));
+        let total_drops = lcl_summary.total_drops;
+        let total_burned_drops = K_MAX_NATIVE_N.saturating_sub(total_drops);
+        let drops_conserved =
+            lcl_summary.total_drops <= K_MAX_NATIVE_N && val_summary.total_drops <= K_MAX_NATIVE_N;
+
+        let fees = self.ledger_mgr.fees();
+        let history = self.ledger_mgr.recent_ledger_history(20);
+        let nodestore = self.ledger_mgr.nodestore_stats();
+
+        let pubkey_validator = self
+            .cfg
+            .validator_keys
+            .as_ref()
+            .map(|vk| vk.public_key.to_base58())
+            .or_else(|| {
+                if self.cfg.standalone {
+                    Some(self.cfg.node_public_key.to_base58())
+                } else {
+                    None
+                }
+            });
+
+        let node = NodeTelemetry {
+            build_version: format!("xrpl-rs-{}", env!("CARGO_PKG_VERSION")),
+            server_state: self.server_state_str(peer_count, val_seq).to_owned(),
+            pubkey_node: self.cfg.node_public_key.to_base58(),
+            pubkey_validator,
+            node_id: hex::encode_upper(self.cfg.node_public_key.node_id()),
+            standalone: self.cfg.standalone,
+            proposing: self.proposing,
+            network_id: self.cfg.network_id,
+            uptime_s: self.boot_instant.elapsed().as_secs(),
+            ripple_time_s: now_s,
+            rpc_addr: self.cfg.rpc_addr.map(|a| a.to_string()),
+            peer_addr: self.overlay.local_addr().to_string(),
+            transport_mode: self.overlay.transport_mode().to_string(),
+            complete_ledgers: self.ledger_mgr.complete_ledgers(),
+            quorum: self.effective_quorum,
+        };
+
+        let cinfo = self.engine.consensus_info();
+        let parms = self.engine.parms().clone();
+        let round_duration_ms = match self.engine.phase() {
+            ConsensusPhase::Establish => self.establish_started.map_or_else(
+                || self.engine.round_elapsed_ms(),
+                |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ),
+            ConsensusPhase::Open => {
+                u64::try_from(self.open_started.elapsed().as_millis()).unwrap_or(u64::MAX)
+            }
+            ConsensusPhase::Processing | ConsensusPhase::Accepted => self.engine.round_elapsed_ms(),
+        };
+
+        let stages = [
+            AvalancheState::Init,
+            AvalancheState::Mid,
+            AvalancheState::Late,
+            AvalancheState::Stuck,
+        ]
+        .into_iter()
+        .map(|s| {
+            let c = parms.cutoff(s);
+            AvalancheStageThreshold {
+                stage: format!("{s:?}"),
+                time_pct: c.consensus_time_pct,
+                required_pct: c.consensus_pct,
+            }
+        })
+        .collect();
+
+        let avalanche_thresholds = AvalancheThresholds {
+            stages,
+            init_pct: parms.av_init_pct,
+            mid_pct: parms.av_mid_pct,
+            late_pct: parms.av_late_pct,
+            stuck_pct: parms.av_stuck_pct,
+            min_consensus_pct: parms.min_consensus_pct,
+            av_ct_consensus_pct: parms.av_ct_consensus_pct,
+            av_min_rounds: parms.av_min_rounds,
+            av_stalled_rounds: parms.av_stalled_rounds,
+        };
+
+        let proposals: Vec<ProposalEntry> = self
+            .engine
+            .peer_proposals()
+            .values()
+            .map(|pp| ProposalEntry {
+                node_id: hex::encode_upper(pp.proposal.node_id),
+                public_key: pp.public_key.to_base58(),
+                prev_ledger: pp.proposal.prev_ledger.to_string(),
+                position: pp.proposal.position.to_string(),
+                propose_seq: pp.proposal.propose_seq,
+                close_time: pp.proposal.close_time,
+                time_seen: pp.proposal.time_seen,
+                is_bow_out: pp.proposal.is_bow_out(),
+            })
+            .collect();
+
+        let disputes: Vec<DisputeEntry> = self
+            .engine
+            .disputes()
+            .into_iter()
+            .map(|d| DisputeEntry {
+                tx_id: d.id().to_string(),
+                our_vote: d.our_vote(),
+                yays: d.yays(),
+                nays: d.nays(),
+                avalanche_state: format!("{:?}", d.avalanche_state()),
+                current_vote_counter: d.current_vote_counter(),
+            })
+            .collect();
+
+        let tracker = self.engine.validation_tracker();
+        let trusted_ids = tracker.trusted_node_ids();
+        let (laggards_count, offline_count) =
+            tracker.laggards(cinfo.ledger_seq, &trusted_ids, now_s);
+        let lcl_validations_count = tracker.trusted_full_count(&lcl_hash);
+        let current_vals = tracker.current_validations();
+
+        let mut unl_pk_by_id: BTreeMap<[u8; 20], NodePublicKey> = self
+            .cfg
+            .validators
+            .iter()
+            .map(|pk| (pk.node_id(), *pk))
+            .collect();
+        if let Some(vk) = &self.cfg.validator_keys {
+            if trusted_ids.contains(&vk.public_key.node_id()) {
+                unl_pk_by_id
+                    .entry(vk.public_key.node_id())
+                    .or_insert(vk.public_key);
+            }
+        }
+        let trusted_validators: Vec<TrustedValidatorEntry> = trusted_ids
+            .iter()
+            .map(|id| {
+                let latest = current_vals.get(id);
+                let online = latest.is_some_and(|v| {
+                    v.seen_time.saturating_add(parms.validation_freshness_s) > now_s
+                });
+                let pubkey = unl_pk_by_id
+                    .get(id)
+                    .map(NodePublicKey::to_base58)
+                    .or_else(|| latest.map(|v| v.signer_pub_key.to_base58()))
+                    .unwrap_or_else(|| hex::encode_upper(id));
+                TrustedValidatorEntry {
+                    node_id: hex::encode_upper(id),
+                    public_key: pubkey,
+                    latest_seq: latest.map(|v| v.ledger_seq),
+                    latest_hash: latest.map(|v| v.ledger_hash.to_string()),
+                    is_full: latest.map(|v| v.is_full),
+                    seen_time: latest.map(|v| v.seen_time),
+                    online,
+                }
+            })
+            .collect();
+
+        let mut validations_received: Vec<ValidationEntry> = current_vals
+            .values()
+            .map(|v| ValidationEntry {
+                node_id: hex::encode_upper(v.node_id),
+                signer_pub_key: v.signer_pub_key.to_base58(),
+                ledger_seq: v.ledger_seq,
+                ledger_hash: v.ledger_hash.to_string(),
+                consensus_hash: v.consensus_hash.map(|h| h.to_string()),
+                signing_time: v.signing_time,
+                seen_time: v.seen_time,
+                is_full: v.is_full,
+                trusted: v.trusted,
+                cookie: v.cookie,
+            })
+            .collect();
+        validations_received.sort_by(|a, b| {
+            b.ledger_seq
+                .cmp(&a.ledger_seq)
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+
+        let acquiring_ledgers: Vec<AcquiringLedgerEntry> = tracker
+            .acquiring_ledgers()
+            .into_iter()
+            .map(|(ledger_seq, ledger_hash, pcount)| AcquiringLedgerEntry {
+                ledger_seq,
+                ledger_hash: ledger_hash.to_string(),
+                peer_count: pcount,
+            })
+            .collect();
+
+        let consensus = ConsensusTelemetry {
+            phase: cinfo.phase.to_string(),
+            mode: cinfo.mode.to_string(),
+            consensus_state: cinfo.consensus_state.map(|s| format!("{s:?}")),
+            proposing: cinfo.proposing,
+            synched: cinfo.synched,
+            ledger_seq: cinfo.ledger_seq,
+            prev_ledger_hash: cinfo.prev_ledger_hash.to_string(),
+            propose_seq: cinfo.propose_seq,
+            round_duration_ms,
+            round_elapsed_ms: self.engine.round_elapsed_ms(),
+            prev_round_ms: cinfo.prev_round_ms,
+            converge_percent: cinfo.converge_percent,
+            close_resolution_s: cinfo.close_resolution,
+            have_time_consensus: cinfo.have_time_consensus,
+            clock_offset_s: self.engine.last_clock_offset_s(),
+            close_time_avalanche_state: format!("{:?}", self.engine.close_time_avalanche_state()),
+            avalanche_thresholds,
+            peer_proposals_count: cinfo.peer_proposals,
+            prev_proposers: cinfo.prev_proposers,
+            proposals,
+            disputed_txs_count: cinfo.disputed_txs,
+            disputes,
+            unl_size: tracker.unl_size(),
+            unl_quorum: tracker.quorum(),
+            lcl_validations_count,
+            validations_received_count: validations_received.len(),
+            laggards_count,
+            offline_count,
+            trusted_validators,
+            validations_received,
+            acquiring_ledgers,
+        };
+
+        let ledger = LedgerTelemetry {
+            lcl: lcl_summary,
+            validated: val_summary,
+            initial_drops: K_MAX_NATIVE_N,
+            total_drops,
+            total_burned_drops,
+            last_burned_drops,
+            drops_conserved,
+            open: OpenLedgerTelemetry {
+                seq: lcl_seq.saturating_add(1),
+                candidate_tx_count: self.open_view.tx_count() as usize,
+                engine_open_tx_count: self.engine.open_tx_count(),
+                deferred_tx_count: self.deferred_txs.len(),
+                held_tx_count: self.held_txs.len(),
+                seen_tx_count: self.seen_txs.len(),
+                fees: FeeTelemetry {
+                    base_drops: fees.base_drops,
+                    reserve_base_drops: fees.reserve_base_drops,
+                    reserve_increment_drops: fees.reserve_increment_drops,
+                },
+            },
+            history,
+        };
+
+        let peers: Vec<PeerTelemetry> = peer_infos
+            .into_iter()
+            .map(|p| PeerTelemetry {
+                id: p.id.to_string(),
+                addr: p.addr.to_string(),
+                direction: match p.direction {
+                    PeerDirection::Inbound => "inbound".to_owned(),
+                    PeerDirection::Outbound => "outbound".to_owned(),
+                },
+                tls: p.tls,
+                session_cookie_binding: if p.tls {
+                    "tls13_exporter_verified".to_owned()
+                } else {
+                    "plain_tcp".to_owned()
+                },
+                state: match p.state {
+                    PeerState::Connecting => "Connecting".to_owned(),
+                    PeerState::Handshaking => "Handshaking".to_owned(),
+                    PeerState::Active => "Active".to_owned(),
+                    PeerState::Disconnected => "Disconnected".to_owned(),
+                },
+                protocol_version: p.protocol_version.to_string(),
+                public_key: p.public_key.to_base58(),
+                node_id: hex::encode_upper(p.public_key.node_id()),
+                closed_ledger: p.closed_ledger.map(|h| h.to_string()),
+                previous_ledger: p.previous_ledger.map(|h| h.to_string()),
+                ledger_seq: p.ledger_seq,
+                node_status: p.node_status.map(|s| format!("{s:?}")),
+                tracking: match p.tracking {
+                    TrackingState::Unknown => "Unknown".to_owned(),
+                    TrackingState::Converged => "Converged".to_owned(),
+                    TrackingState::Diverged => "Diverged".to_owned(),
+                },
+                latency_ms: p
+                    .latency
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            })
+            .collect();
+
+        let rx = self.overlay_rx_counts.clone();
+        let mut tx = self.overlay_tx_counts.clone();
+        let sync_gets = self.sync.sent_get_ledger_count();
+        if sync_gets > 0 {
+            let entry = tx.entry("mtGET_LEDGER".to_owned()).or_insert(0);
+            *entry = entry.saturating_add(sync_gets);
+        }
+        let rx_total: u64 = rx.values().copied().sum();
+        let tx_total: u64 = tx.values().copied().sum();
+        let (pending_ledgers_count, pending_tx_sets_count) = self.sync.pending_counts();
+
+        let overlay = OverlayTelemetry {
+            transport_mode: self.overlay.transport_mode().to_string(),
+            peer_count,
+            tls_peer_count,
+            peers,
+            message_counters: OverlayMessageCounters {
+                rx,
+                tx,
+                rx_total,
+                tx_total,
+            },
+            sync: SyncTelemetry {
+                pending_ledgers_count,
+                pending_tx_sets_count,
+            },
+        };
+
+        let all_states = self.ledger_mgr.amendment_table().all_states();
+        let mut mainnet_96_enabled = 0usize;
+        let mut enabled_count = 0usize;
+        let mut supported_count = 0usize;
+        let mut vetoed_count = 0usize;
+        let mut obsolete_count = 0usize;
+        let mut majority_count = 0usize;
+
+        let mut items: Vec<AmendmentItem> = all_states
+            .into_iter()
+            .map(|e| {
+                let in_mainnet_96 = AmendmentRegistry::is_mainnet_amendment(&e.id);
+                if in_mainnet_96 && e.enabled {
+                    mainnet_96_enabled += 1;
+                }
+                if e.enabled {
+                    enabled_count += 1;
+                }
+                if e.supported {
+                    supported_count += 1;
+                }
+                if e.vetoed {
+                    vetoed_count += 1;
+                }
+                if e.obsolete {
+                    obsolete_count += 1;
+                }
+                if e.majority.is_some() {
+                    majority_count += 1;
+                }
+                AmendmentItem {
+                    id: e.id.to_string(),
+                    name: e.name.clone(),
+                    in_mainnet_96,
+                    enabled: e.enabled,
+                    supported: e.supported,
+                    vetoed: e.vetoed,
+                    obsolete: e.obsolete,
+                    majority: e.majority,
+                    count: e.count,
+                    threshold: e.threshold,
+                    validations: e.validations,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.in_mainnet_96
+                .cmp(&a.in_mainnet_96)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let amendments = AmendmentsTelemetry {
+            flag_ledger: FlagLedgerCountdown::from_lcl_seq(lcl_seq),
+            summary: AmendmentsSummary {
+                total: items.len(),
+                mainnet_96_total: 96,
+                mainnet_96_enabled,
+                enabled: enabled_count,
+                supported: supported_count,
+                vetoed: vetoed_count,
+                obsolete: obsolete_count,
+                majority: majority_count,
+            },
+            items,
+        };
+
+        TelemetrySnapshot {
+            schema_version: 1,
+            node,
+            consensus,
+            ledger,
+            overlay,
+            amendments,
+            nodestore,
+        }
+    }
+}
+
+fn seeded_overlay_counters() -> BTreeMap<String, u64> {
+    let mut map = BTreeMap::new();
+    for name in CORE_OVERLAY_MESSAGE_TYPES {
+        map.insert(name.to_owned(), 0);
+    }
+    map
+}
+
+fn snapshot_to_summary(seq: u32, hash: Hash256, snap: Option<&LedgerSnapshot>) -> LedgerSummary {
+    match snap {
+        Some(s) => LedgerSummary {
+            ledger_seq: s.header.ledger_seq,
+            ledger_hash: hex::encode_upper(s.header.hash),
+            parent_hash: hex::encode_upper(s.header.parent_hash),
+            account_hash: hex::encode_upper(s.header.account_hash),
+            tx_hash: hex::encode_upper(s.header.tx_hash),
+            total_drops: s.header.drops,
+            close_time: s.header.close_time,
+            close_time_resolution: s.header.close_time_resolution,
+            close_flags: s.header.close_flags,
+            close_agreed: s.header.close_agree(),
+            accepted: s.header.accepted,
+            validated: s.header.validated,
+            state_leaf_count: s.state_map.len(),
+            tx_leaf_count: s.tx_map.len(),
+        },
+        None => LedgerSummary {
+            ledger_seq: seq,
+            ledger_hash: hash.to_string(),
+            parent_hash: Hash256::ZERO.to_string(),
+            account_hash: Hash256::ZERO.to_string(),
+            tx_hash: Hash256::ZERO.to_string(),
+            total_drops: 0,
+            close_time: 0,
+            close_time_resolution: 10,
+            close_flags: 0,
+            close_agreed: false,
+            accepted: false,
+            validated: false,
+            state_leaf_count: 0,
+            tx_leaf_count: 0,
+        },
     }
 }
 
@@ -1845,6 +2412,7 @@ mod tests {
             cmd_rx,
             shutdown_rx,
             open_started: Instant::now(),
+            establish_started: None,
             deferred_txs: BTreeMap::new(),
             held_txs: BTreeMap::new(),
             seen_txs: HashSet::new(),
@@ -1852,6 +2420,8 @@ mod tests {
             seen_validations: HashSet::new(),
             last_self_validation: None,
             amendment_votes_by_seq: BTreeMap::new(),
+            overlay_rx_counts: seeded_overlay_counters(),
+            overlay_tx_counts: seeded_overlay_counters(),
         }
     }
 
@@ -2167,6 +2737,285 @@ mod tests {
         assert!(!rt.held_txs.contains_key(&tx_id));
         assert!(!rt.seen_txs.contains(&tx_id));
 
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn probe4_lagging_validator_includes_self_flag_vote_when_peers_trigger_establish() {
+        use xrpl_consensus::{
+            CloseLedgerRequest, ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusParms,
+            ConsensusPhase, LedgerExecutor, PeerProposal, Proposal, TxSet, ValidationPayload,
+        };
+        use xrpl_crypto::KeyType;
+        use xrpl_tx_engine::flags::TF_GOT_MAJORITY;
+        use xrpl_tx_engine::{build_enable_amendment_pseudo_tx, feature_ids};
+
+        let target_amendment = feature_ids::FIX_DIRECTORY_LIMIT;
+        let keys: Vec<_> = (0..6)
+            .map(|i| {
+                Seed::from_passphrase(&format!("probe4-val-{i}"))
+                    .derive_node_keypair(KeyType::Secp256k1)
+                    .unwrap()
+            })
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+
+        // Build NodeRuntime for V4 (index 4, which upvotes fixDirectoryLimit).
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        rt.cfg.node_public_key = keys[4].0;
+        rt.cfg.node_private_key = keys[4].1.clone();
+        rt.cfg.validators = unl.clone();
+        rt.cfg.quorum_override = Some(5);
+        rt.effective_quorum = 5;
+        rt.ledger_mgr
+            .amendment_table_mut()
+            .apply_upvote(target_amendment, Some("fixDirectoryLimit"));
+
+        // Separate peer LedgerManager for V0..V3/V5 to advance cleanly through 255.
+        let mut peer_mgr =
+            LedgerManager::new_in_memory_genesis(&[], xrpl_tx_engine::FeeSettings::default(), None)
+                .unwrap();
+        peer_mgr
+            .amendment_table_mut()
+            .apply_upvote(target_amendment, Some("fixDirectoryLimit"));
+
+        let now_s = ripple_epoch_now_u32();
+        let base_ct = (now_s.saturating_sub(2_600) / 10) * 10;
+        let ct_255 = ((now_s + 20 + 5) / 10) * 10;
+
+        let mut hdr_v4 = rt.ledger_mgr.lcl_snapshot().unwrap().header;
+        let mut hdr_peer = peer_mgr.lcl_snapshot().unwrap().header;
+        for seq in 2..=254u32 {
+            let ct = base_ct + seq * 10;
+            hdr_v4 = rt
+                .ledger_mgr
+                .close_ledger(&CloseLedgerRequest {
+                    parent_header: hdr_v4,
+                    tx_set: TxSet::new(),
+                    ordered_txs: Vec::new(),
+                    close_time: ct,
+                    close_time_agreed: true,
+                    close_time_resolution: 10,
+                    consensus_fail: false,
+                })
+                .unwrap();
+            hdr_peer = peer_mgr
+                .close_ledger(&CloseLedgerRequest {
+                    parent_header: hdr_peer,
+                    tx_set: TxSet::new(),
+                    ordered_txs: Vec::new(),
+                    close_time: ct,
+                    close_time_agreed: true,
+                    close_time_resolution: 10,
+                    consensus_fail: false,
+                })
+                .unwrap();
+        }
+        assert_eq!(hdr_v4.hash, hdr_peer.hash);
+
+        let hdr_255_peer = peer_mgr
+            .close_ledger(&CloseLedgerRequest {
+                parent_header: hdr_peer,
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: ct_255,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            })
+            .unwrap();
+        let hdr_255_hash = hdr_255_peer.hash256();
+
+        // Put V4's ConsensusEngine into ConsensusPhase::Processing of ledger 255.
+        let consensus_cfg = ConsensusConfig {
+            validator_keys: Some((keys[4].0, keys[4].1.clone())),
+            parms: ConsensusParms::default(),
+            trusted_unl: unl.clone(),
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: Some(5),
+        };
+        rt.engine = ConsensusEngine::new(consensus_cfg, hdr_v4.clone(), now_s, 0);
+        let _ = rt
+            .engine
+            .start_round(now_s, 0, hdr_v4.hash256(), hdr_v4.clone(), &[], true);
+        let _ = rt.engine.timer_entry(now_s + 20, 20_000);
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Establish);
+
+        for (pk, sk) in &keys {
+            if *pk == keys[4].0 {
+                continue;
+            }
+            let prop = Proposal {
+                node_id: pk.node_id(),
+                prev_ledger: hdr_v4.hash256(),
+                position: Hash256::ZERO,
+                propose_seq: 0,
+                close_time: ct_255,
+                time_seen: now_s + 20,
+            };
+            let signed_pp = PeerProposal::sign_new(prop, pk, sk).unwrap();
+            let _ = rt.engine.peer_proposal(now_s + 20, signed_pp).unwrap();
+        }
+        let mut close_255_action = None;
+        for step in 1..=10u32 {
+            let acts = rt
+                .engine
+                .timer_entry(now_s + 20 + step, 20_000 + u64::from(step) * 1_000);
+            if let Some(a) = acts
+                .into_iter()
+                .find(|a| matches!(a, ConsensusAction::CloseLedger(_)))
+            {
+                close_255_action = Some(a);
+                break;
+            }
+        }
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Processing);
+        let close_255_action =
+            close_255_action.expect("V4 must emit CloseLedger(255) before entering Processing");
+
+        // Attach a peer observer to capture V4's live TMProposeSet(256) broadcast.
+        let (obs_pk, obs_sk) = Seed::from_passphrase("probe4-observer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut obs_cfg = OverlayConfig::new(obs_pk, obs_sk, "127.0.0.1:0".parse().unwrap());
+        obs_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let (obs_overlay, mut obs_rx) = OverlayManager::start(obs_cfg).await.unwrap();
+        obs_overlay.connect(rt.overlay.local_addr()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = obs_rx.recv().await {
+                if matches!(ev, OverlayEvent::PeerConnected(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Build expected EnableAmendment(FIX_DIRECTORY_LIMIT, TF_GOT_MAJORITY) TxSet for 256.
+        let expected_tx = serialize(
+            &build_enable_amendment_pseudo_tx(target_amendment, 256, TF_GOT_MAJORITY).unwrap(),
+        )
+        .unwrap();
+        let mut expected_tx_set = TxSet::new();
+        expected_tx_set.insert_raw(expected_tx).unwrap();
+        let expected_tx_set_id = expected_tx_set.id();
+
+        // While V4 is still in Processing(255), peers V0, V1, V2, V3, V5 deliver Validation(255)
+        // (4 YES + 1 VETO = 4/5 -> not yet > 4 without V4's self-vote!) and ProposeSet(256)
+        // (5 > 6/2, triggering synchronous Open -> Establish inside start_round_with_pseudo_txs).
+        let ct_256 = base_ct + 256 * 10;
+        for idx in [0usize, 1, 2, 3, 5] {
+            let (pk, sk) = &keys[idx];
+            let amends = if idx == 5 {
+                None
+            } else {
+                Some(vec![target_amendment])
+            };
+            let payload = ValidationPayload {
+                ledger_seq: 255,
+                ledger_hash: hdr_255_hash,
+                signing_time: now_s,
+                is_full: true,
+                consensus_hash: Some(Hash256::ZERO),
+                close_time: Some(ct_255),
+                cookie: Some(1),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: amends,
+            };
+            let signed_val = SignedValidation::build_and_sign(&payload, pk, sk).unwrap();
+            rt.handle_peer_message(
+                PeerId(100 + idx as u64),
+                PeerMessage::Validation(TMValidation {
+                    validation: signed_val.raw_bytes,
+                    checked_signature: Some(true),
+                    hops: Some(0),
+                }),
+            )
+            .await;
+
+            let prop_256 = Proposal {
+                node_id: pk.node_id(),
+                prev_ledger: hdr_255_hash,
+                position: expected_tx_set_id,
+                propose_seq: 0,
+                close_time: ct_256,
+                time_seen: now_s,
+            };
+            let signed_prop_256 = PeerProposal::sign_new(prop_256, pk, sk).unwrap();
+            rt.handle_peer_message(
+                PeerId(100 + idx as u64),
+                PeerMessage::ProposeSet(TMProposeSet {
+                    propose_seq: 0,
+                    current_tx_hash: expected_tx_set_id,
+                    node_pub_key: pk.as_bytes().to_vec(),
+                    close_time: ct_256,
+                    signature: signed_prop_256.signature,
+                    previous_ledger: hdr_255_hash,
+                    checked_signature: Some(true),
+                    added_transactions: Vec::new(),
+                    removed_transactions: Vec::new(),
+                    hops: Some(0),
+                }),
+            )
+            .await;
+        }
+
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Processing);
+        assert_eq!(
+            rt.amendment_votes_by_seq.get(&255).map(BTreeMap::len),
+            Some(5),
+            "only the 5 peer votes should be recorded prior to CloseLedger(255)"
+        );
+
+        // Execute V4's CloseLedger(255) completion.
+        rt.process_actions(vec![close_255_action]).await;
+
+        assert_eq!(
+            rt.engine.phase(),
+            ConsensusPhase::Establish,
+            "5 peer ProposeSet(256) must synchronously advance V4 Open -> Establish"
+        );
+        assert_eq!(
+            rt.amendment_votes_by_seq.get(&255).map(BTreeMap::len),
+            Some(6),
+            "V4 self-vote must be recorded before building round 256 flag pseudo-txs"
+        );
+        assert!(
+            rt.ledger_mgr
+                .get_tx_set_cached(&expected_tx_set_id)
+                .is_some(),
+            "V4 ShareTxSet for 256 must include EnableAmendment(fixDirectoryLimit, TF_GOT_MAJORITY)"
+        );
+
+        let prop_256_broadcast = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = obs_rx.recv().await {
+                if let OverlayEvent::Message {
+                    message: PeerMessage::ProposeSet(p),
+                    ..
+                } = ev
+                {
+                    if p.previous_ledger == hdr_255_hash {
+                        return p;
+                    }
+                }
+            }
+            panic!("observer overlay closed before receiving V4 BroadcastProposal(256)");
+        })
+        .await
+        .expect("timed out waiting for V4 BroadcastProposal(256)");
+
+        assert_eq!(prop_256_broadcast.current_tx_hash, expected_tx_set_id);
+
+        obs_overlay.shutdown().await;
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }

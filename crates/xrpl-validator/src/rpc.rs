@@ -1,4 +1,4 @@
-//! Zero-dependency Tokio HTTP/1.1 `POST /` JSON-RPC admin server (`[port_rpc_admin_local]`).
+//! Zero-dependency Tokio HTTP/1.1 JSON-RPC, Telemetry, Prometheus Metrics, and Web Dashboard server (`[port_rpc_admin_local]`).
 
 use std::net::SocketAddr;
 
@@ -9,11 +9,15 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+use crate::dashboard::DASHBOARD_HTML;
 use crate::error::{RpcError, ValidatorError};
 use crate::node::ValidatorHandle;
+use crate::telemetry::render_prometheus_metrics;
 
 const MAX_RPC_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
+const DASHBOARD_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';";
 
 /// Binds the HTTP JSON-RPC listener on `bind_addr` and spawns its accept loop.
 pub async fn spawn_rpc_server(
@@ -66,15 +70,118 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle) 
     let req = match read_http_request(&mut stream).await {
         Ok(r) => r,
         Err((status, reason, msg)) => {
-            let _ = write_http_response(&mut stream, status, reason, msg.as_bytes()).await;
+            let _ = write_http_response(
+                &mut stream,
+                status,
+                reason,
+                "application/json; charset=utf-8",
+                None,
+                msg.as_bytes(),
+            )
+            .await;
             return;
         }
     };
 
+    if req.method.eq_ignore_ascii_case("GET") {
+        let path = req.path.split('?').next().unwrap_or("/");
+        match path {
+            "/" | "/dashboard" => {
+                let _ = write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    Some(DASHBOARD_CSP),
+                    DASHBOARD_HTML.as_bytes(),
+                )
+                .await;
+            }
+            "/api/telemetry" => match handle.telemetry().await {
+                Ok(snap) => {
+                    let bytes = serde_json::to_vec(&snap).unwrap_or_else(|_| {
+                        br#"{"error":"telemetry serialization failed"}"#.to_vec()
+                    });
+                    let _ = write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        None,
+                        &bytes,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let bytes = serde_json::to_vec(&err.into_envelope()).unwrap_or_default();
+                    let _ = write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "application/json; charset=utf-8",
+                        None,
+                        &bytes,
+                    )
+                    .await;
+                }
+            },
+            "/metrics" => match handle.telemetry().await {
+                Ok(snap) => {
+                    let text = render_prometheus_metrics(&snap);
+                    let _ = write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        None,
+                        text.as_bytes(),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "text/plain; charset=utf-8",
+                        None,
+                        err.message.as_bytes(),
+                    )
+                    .await;
+                }
+            },
+            _ => {
+                let bytes = serde_json::to_vec(&json!({
+                    "error": "not_found",
+                    "path": path,
+                }))
+                .unwrap_or_default();
+                let _ = write_http_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    "application/json; charset=utf-8",
+                    None,
+                    &bytes,
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
     if !req.method.eq_ignore_ascii_case("POST") {
-        let env = RpcError::bad_syntax("Only HTTP POST is supported.").into_envelope();
+        let env = RpcError::bad_syntax("Only HTTP GET and POST are supported.").into_envelope();
         let bytes = serde_json::to_vec(&env).unwrap_or_default();
-        let _ = write_http_response(&mut stream, 405, "Method Not Allowed", &bytes).await;
+        let _ = write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "application/json; charset=utf-8",
+            None,
+            &bytes,
+        )
+        .await;
         return;
     }
 
@@ -83,7 +190,15 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle) 
         br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#
             .to_vec()
     });
-    let _ = write_http_response(&mut stream, 200, "OK", &resp_bytes).await;
+    let _ = write_http_response(
+        &mut stream,
+        200,
+        "OK",
+        "application/json",
+        None,
+        &resp_bytes,
+    )
+    .await;
 }
 
 /// Parses a raw JSON-RPC request body, dispatches to [`ValidatorHandle`], and returns
@@ -139,6 +254,7 @@ pub async fn process_json_rpc_payload(body: &[u8], handle: &ValidatorHandle) -> 
 
 struct HttpRequest {
     method: String,
+    path: String,
     body: Vec<u8>,
 }
 
@@ -177,11 +293,12 @@ async fn read_http_request(
     let req_line = lines
         .next()
         .ok_or_else(|| (400, "Bad Request", "empty request".to_owned()))?;
-    let method = req_line
-        .split_whitespace()
+    let mut req_parts = req_line.split_whitespace();
+    let method = req_parts
         .next()
         .ok_or_else(|| (400, "Bad Request", "missing HTTP method".to_owned()))?
         .to_owned();
+    let path = req_parts.next().unwrap_or("/").to_owned();
 
     let mut content_len: usize = 0;
     for line in lines {
@@ -216,19 +333,29 @@ async fn read_http_request(
     }
     body.truncate(content_len);
 
-    Ok(HttpRequest { method, body })
+    Ok(HttpRequest { method, path, body })
 }
 
 async fn write_http_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
+    content_type: &str,
+    csp: Option<&str>,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
     );
+    if let Some(policy) = csp {
+        head.push_str("Content-Security-Policy: ");
+        head.push_str(policy);
+        head.push_str("\r\n");
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await
@@ -323,6 +450,129 @@ mod tests {
             a_gen["result"]["account_data"]["Balance"],
             "100000000000000000"
         );
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn raw_http_call(addr: SocketAddr, req_str: &str) -> (String, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req_str.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head.to_owned(), body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn http_dashboard_telemetry_metrics_and_post_compat_work() {
+        let dir = temp_dir("rpc_http_routes");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        cfg.amendments = xrpl_tx_engine::AMENDMENTS_96
+            .iter()
+            .map(|a| (a.id, a.name.to_owned()))
+            .collect();
+
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let rpc_addr = running.handle().rpc_addr().unwrap();
+
+        // 1. GET / and GET /dashboard return 200 HTML with XRP Brand Toolkit 2026 tokens & zero CDNs
+        for path in ["/", "/dashboard"] {
+            let (head, body) = raw_http_call(
+                rpc_addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "head={head}");
+            assert!(head.contains("Content-Type: text/html; charset=utf-8"));
+            assert!(head.contains("Content-Security-Policy:"));
+            assert!(head.contains("X-Content-Type-Options: nosniff"));
+            assert!(body.contains("#141414"));
+            assert!(body.contains("#21E46B"));
+            assert!(body.contains("viewBox=\"0 0 211 180\""));
+            assert!(!body.contains("https://"));
+            assert!(!body.contains("http://"));
+            assert!(!body.contains("innerHTML"));
+        }
+
+        // 2. GET /api/telemetry returns complete JSON snapshot without secrets
+        let (t_head, t_body) = raw_http_call(
+            rpc_addr,
+            "GET /api/telemetry?verbose=1 HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(t_head.starts_with("HTTP/1.1 200 OK"));
+        assert!(t_head.contains("Content-Type: application/json; charset=utf-8"));
+        assert!(!t_body.contains("validation_seed"));
+        assert!(!t_body.contains("node_private_key"));
+        let tel: Value = serde_json::from_str(&t_body).unwrap();
+        assert_eq!(tel["schema_version"], 1);
+        assert!(tel["node"]["pubkey_node"]
+            .as_str()
+            .unwrap()
+            .starts_with('n'));
+        assert_eq!(tel["ledger"]["lcl"]["ledger_seq"], 1);
+        assert_eq!(tel["ledger"]["drops_conserved"], true);
+        assert_eq!(tel["amendments"]["summary"]["mainnet_96_total"], 96);
+        assert_eq!(tel["amendments"]["summary"]["mainnet_96_enabled"], 96);
+        assert_eq!(tel["amendments"]["flag_ledger"]["next_flag_seq"], 256);
+        assert_eq!(tel["amendments"]["flag_ledger"]["ledgers_until_flag"], 255);
+        assert_eq!(tel["nodestore"]["backend"], "FileNodeStore");
+        assert!(tel["nodestore"]["object_count"].as_u64().unwrap() > 0);
+        assert!(tel["overlay"]["message_counters"]["rx"]
+            .get("mtPING")
+            .is_some());
+
+        // 3. GET /metrics returns Prometheus 0.0.4 text format
+        let (m_head, m_body) = raw_http_call(
+            rpc_addr,
+            "GET /metrics HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(m_head.starts_with("HTTP/1.1 200 OK"));
+        assert!(m_head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+        assert!(m_body.contains("# TYPE xrpl_ledger_seq gauge"));
+        assert!(m_body.contains("xrpl_ledger_seq 1\n"));
+        assert!(m_body.contains("xrpl_validated_ledger_seq 1\n"));
+        assert!(m_body.contains("xrpl_total_drops 100000000000000000\n"));
+        assert!(m_body.contains("xrpl_amendments_mainnet96_enabled 96\n"));
+        assert!(m_body.contains("xrpl_flag_ledger_countdown 255\n"));
+        assert!(m_body.contains("xrpl_overlay_messages_total{direction=\"rx\",type=\"mtPING\"}"));
+
+        // 4. GET /unknown -> 404; PUT / -> 405; POST / -> 200 JSON-RPC
+        let (nf_head, _) = raw_http_call(
+            rpc_addr,
+            "GET /unknown HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(nf_head.starts_with("HTTP/1.1 404 Not Found"));
+
+        let (put_head, _) = raw_http_call(
+            rpc_addr,
+            "PUT / HTTP/1.1\r\nHost: hermes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(put_head.starts_with("HTTP/1.1 405 Method Not Allowed"));
+
+        let rpc_req_body = r#"{"method":"server_info","params":[{}]}"#;
+        let (post_head, post_body) = raw_http_call(
+            rpc_addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: hermes\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                rpc_req_body.len(),
+                rpc_req_body
+            ),
+        )
+        .await;
+        assert!(post_head.starts_with("HTTP/1.1 200 OK"));
+        let post_val: Value = serde_json::from_str(&post_body).unwrap();
+        assert_eq!(post_val["result"]["status"], "success");
 
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);

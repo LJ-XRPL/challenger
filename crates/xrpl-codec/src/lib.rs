@@ -1,6 +1,4 @@
-//! Canonical XRPL binary serialization, `SField` registry, `STAmount` math,
-//! signing helpers, and JSON conversion compatible with `rippled`.
-
+#![doc = include_str!("../README.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
@@ -28,10 +26,11 @@ pub use json::{amount_from_json, amount_to_json, stobject_from_json, stobject_to
 pub use path::{Path, PathSet, PathStep};
 pub use ser::{deserialize, deserialize_with_options, serialize, serialize_for_signing};
 pub use sign::{
-    multisign_bytes, multisign_digest, multisign_transaction, proposal_signing_bytes,
-    proposal_signing_digest, sign_transaction, sign_validation, signing_bytes, signing_digest,
-    transaction_id, verify_multisigner, verify_transaction_signature, verify_validation_signature,
-    VF_FULLY_CANONICAL_SIG, VF_FULL_VALIDATION,
+    batch_signing_bytes, multisign_bytes, multisign_digest, multisign_transaction,
+    proposal_signing_bytes, proposal_signing_digest, sign_transaction, sign_validation,
+    signing_bytes, signing_digest, transaction_id, verify_batch_multisign,
+    verify_batch_single_sign, verify_multisigner, verify_transaction_signature,
+    verify_validation_signature, BATCH_HASH_PREFIX, VF_FULLY_CANONICAL_SIG, VF_FULL_VALIDATION,
 };
 pub use types::{
     ter_code_to_name, ter_name_to_code, Hash128, Hash160, Hash192, LedgerEntryType, STNumber,
