@@ -297,7 +297,7 @@ impl ValidatorNode {
             seen_proposals: HashSet::new(),
             seen_validations: HashSet::new(),
             last_self_validation: None,
-            amendment_votes_by_node: BTreeMap::new(),
+            amendment_votes_by_seq: BTreeMap::new(),
         };
 
         let node_task = tokio::spawn(state.run());
@@ -337,10 +337,23 @@ struct NodeRuntime {
     seen_proposals: HashSet<Hash256>,
     seen_validations: HashSet<Hash256>,
     last_self_validation: Option<SignedValidation>,
-    amendment_votes_by_node: BTreeMap<[u8; 20], Vec<Hash256>>,
+    amendment_votes_by_seq: BTreeMap<u32, BTreeMap<[u8; 20], Vec<Hash256>>>,
 }
 
 impl NodeRuntime {
+    fn record_amendment_vote(&mut self, ledger_seq: u32, node_id: [u8; 20], votes: Vec<Hash256>) {
+        if !ledger_seq.saturating_add(1).is_multiple_of(256) {
+            return;
+        }
+        self.amendment_votes_by_seq
+            .entry(ledger_seq)
+            .or_default()
+            .insert(node_id, votes);
+        while self.amendment_votes_by_seq.len() > 8 {
+            self.amendment_votes_by_seq.pop_first();
+        }
+    }
+
     fn now_s(&self) -> u32 {
         ripple_epoch_now_u32()
     }
@@ -505,16 +518,19 @@ impl NodeRuntime {
                     return;
                 };
                 let is_trusted = self.engine.validation_tracker().is_trusted(&val.node_id);
-                if is_trusted {
-                    let votes = val
-                        .stobject
-                        .get_vector256(&sf::AMENDMENTS)
-                        .map(<[Hash256]>::to_vec)
-                        .unwrap_or_default();
-                    self.amendment_votes_by_node.insert(val.node_id, votes);
-                }
+                let val_seq = val.ledger_seq;
+                let val_node_id = val.node_id;
+                let val_is_full = val.is_full;
+                let votes = val
+                    .stobject
+                    .get_vector256(&sf::AMENDMENTS)
+                    .map(<[Hash256]>::to_vec)
+                    .unwrap_or_default();
                 match self.engine.peer_validation(now_s, val) {
                     Ok(actions) => {
+                        if is_trusted && val_is_full {
+                            self.record_amendment_vote(val_seq, val_node_id, votes);
+                        }
                         let _ = self
                             .overlay
                             .broadcast_except(peer_id, &PeerMessage::Validation(tm_val))
@@ -677,8 +693,15 @@ impl NodeRuntime {
                         .await;
                 }
                 ConsensusAction::CloseLedger(req) => {
-                    let votes: Vec<Vec<Hash256>> =
-                        self.amendment_votes_by_node.values().cloned().collect();
+                    let target_seq = req.parent_header.ledger_seq.saturating_add(1);
+                    let votes = if target_seq.is_multiple_of(256) {
+                        self.amendment_votes_by_seq
+                            .get(&req.parent_header.ledger_seq)
+                            .map(|m| m.values().cloned().collect())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     self.ledger_mgr.set_pending_flag_votes(votes);
 
                     match self.ledger_mgr.close_ledger_with_outcome(&req) {
@@ -752,13 +775,13 @@ impl NodeRuntime {
                     }
                 }
                 ConsensusAction::BroadcastValidation(val) => {
-                    if self.engine.validation_tracker().is_trusted(&val.node_id) {
+                    if self.engine.validation_tracker().is_trusted(&val.node_id) && val.is_full {
                         let votes = val
                             .stobject
                             .get_vector256(&sf::AMENDMENTS)
                             .map(<[Hash256]>::to_vec)
                             .unwrap_or_default();
-                        self.amendment_votes_by_node.insert(val.node_id, votes);
+                        self.record_amendment_vote(val.ledger_seq, val.node_id, votes);
                     }
                     let tm_val = TMValidation {
                         validation: val.raw_bytes.clone(),
@@ -773,7 +796,10 @@ impl NodeRuntime {
                     ledger_hash,
                     ledger_seq,
                 } => {
-                    self.ledger_mgr.mark_validated(ledger_hash, ledger_seq);
+                    if let Err(e) = self.ledger_mgr.mark_validated(ledger_hash, ledger_seq) {
+                        warn!(error = %e, %ledger_hash, ledger_seq, "mark_validated failed");
+                        continue;
+                    }
                     if self.engine.phase() == ConsensusPhase::Accepted {
                         if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&ledger_hash) {
                             let next_actions = self.engine.start_round(
@@ -1760,7 +1786,7 @@ mod tests {
             seen_proposals: HashSet::new(),
             seen_validations: HashSet::new(),
             last_self_validation: None,
-            amendment_votes_by_node: BTreeMap::new(),
+            amendment_votes_by_seq: BTreeMap::new(),
         }
     }
 
@@ -1903,6 +1929,96 @@ mod tests {
         assert_eq!(res_tec["kept"], Value::Bool(false));
         assert_eq!(res_tec["broadcast"], Value::Bool(false));
         assert_eq!(res_tec["accepted"], Value::Bool(false));
+
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn amendment_votes_keyed_by_seq_ignore_stale_or_next_seq_overwrite() {
+        use xrpl_codec::sign_validation;
+        use xrpl_consensus::ValidationPayload;
+        use xrpl_crypto::KeyType;
+        use xrpl_tx_engine::feature_ids;
+
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let peer_seed = Seed::from_passphrase("peer-amend-seq-test");
+        let (peer_pk, peer_sk) = peer_seed.derive_node_keypair(KeyType::Secp256k1).unwrap();
+        let peer_node_id = peer_pk.node_id();
+
+        // Reconfigure consensus engine to trust peer_pk in UNL
+        let lcl_hdr = rt.ledger_mgr.lcl_snapshot().unwrap().header;
+        let consensus_cfg = ConsensusConfig {
+            validator_keys: Some((rt.cfg.node_public_key, rt.cfg.node_private_key.clone())),
+            parms: ConsensusParms::default(),
+            trusted_unl: vec![rt.cfg.node_public_key, peer_pk],
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: Some(1),
+        };
+        rt.engine = ConsensusEngine::new(consensus_cfg, lcl_hdr, rt.now_s(), 0);
+
+        let vote_id = feature_ids::FIX_DIRECTORY_LIMIT;
+        let now_s = rt.now_s();
+        let make_tm_val =
+            |seq: u32, hash_byte: u8, signing_time: u32, amends: Option<Vec<Hash256>>| {
+                let payload = ValidationPayload {
+                    ledger_seq: seq,
+                    ledger_hash: Hash256([hash_byte; 32]),
+                    signing_time,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(signing_time),
+                    cookie: Some(1),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: amends,
+                };
+                let signed =
+                    SignedValidation::build_and_sign(&payload, &peer_pk, &peer_sk).unwrap();
+                let _ = sign_validation;
+                TMValidation {
+                    validation: signed.raw_bytes,
+                    checked_signature: Some(true),
+                    hops: Some(0),
+                }
+            };
+
+        // 1. Peer validation at voting ledger 255 carries sfAmendments
+        rt.handle_peer_message(
+            PeerId(1),
+            PeerMessage::Validation(make_tm_val(255, 0x55, now_s, Some(vec![vote_id]))),
+        )
+        .await;
+        // 2. Peer validation at flag ledger 256 omits sfAmendments
+        rt.handle_peer_message(
+            PeerId(1),
+            PeerMessage::Validation(make_tm_val(256, 0x56, now_s + 1, None)),
+        )
+        .await;
+        // 3. Stale peer validation at ledger 254 arrives out of order without sfAmendments
+        rt.handle_peer_message(
+            PeerId(1),
+            PeerMessage::Validation(make_tm_val(254, 0x54, now_s + 2, None)),
+        )
+        .await;
+
+        assert_eq!(
+            rt.amendment_votes_by_seq
+                .get(&255)
+                .and_then(|m| m.get(&peer_node_id)),
+            Some(&vec![vote_id]),
+            "255 voting ledger votes must not be overwritten by 256 or stale 254 validations"
+        );
+        assert!(!rt.amendment_votes_by_seq.contains_key(&256));
+        assert!(!rt.amendment_votes_by_seq.contains_key(&254));
 
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);

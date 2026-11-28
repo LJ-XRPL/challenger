@@ -2023,6 +2023,74 @@ impl AmendmentTable {
         actions
     }
 
+    /// Computes deterministic UNL-level flag-ledger voting actions from trusted validations
+    /// independent of local node veto/support flags so all validators derive identical
+    /// `Keylet::amendments()` state without mutating `self`.
+    #[must_use]
+    pub fn do_unl_voting(
+        &self,
+        close_time: u32,
+        ledger_enabled: &BTreeSet<Hash256>,
+        majorities: &BTreeMap<Hash256, u32>,
+        validations: &[Vec<Hash256>],
+    ) -> Vec<AmendmentVoteAction> {
+        let trusted_count = validations.len() as u32;
+        let threshold = ((u64::from(trusted_count) * 80) / 100).max(1) as u32;
+        let mut vote_counts: BTreeMap<Hash256, u32> = BTreeMap::new();
+        for val_votes in validations {
+            let dedup: BTreeSet<Hash256> = val_votes.iter().copied().collect();
+            for id in dedup {
+                *vote_counts.entry(id).or_insert(0) += 1;
+            }
+        }
+
+        let mut actions = Vec::new();
+        let all_ids: BTreeSet<Hash256> = vote_counts
+            .keys()
+            .copied()
+            .chain(majorities.keys().copied())
+            .collect();
+
+        for id in all_ids {
+            if ledger_enabled.contains(&id) {
+                continue;
+            }
+            let count = vote_counts.get(&id).copied().unwrap_or(0);
+            let passes = if trusted_count == 1 {
+                count >= threshold
+            } else {
+                count > threshold
+            };
+            let maj_time = majorities.get(&id).copied();
+
+            match (maj_time, passes) {
+                (None, true) => {
+                    actions.push(AmendmentVoteAction {
+                        amendment: id,
+                        flags: TF_GOT_MAJORITY,
+                    });
+                }
+                (Some(_), false) => {
+                    actions.push(AmendmentVoteAction {
+                        amendment: id,
+                        flags: TF_LOST_MAJORITY,
+                    });
+                }
+                (Some(mt), true)
+                    if u64::from(mt).saturating_add(u64::from(self.majority_time_required))
+                        <= u64::from(close_time) =>
+                {
+                    actions.push(AmendmentVoteAction {
+                        amendment: id,
+                        flags: 0,
+                    });
+                }
+                _ => {}
+            }
+        }
+        actions
+    }
+
     /// Builds active [`Rules`] from all currently enabled entries.
     #[must_use]
     pub fn rules(&self) -> Rules {

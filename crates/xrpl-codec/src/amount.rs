@@ -1222,16 +1222,28 @@ impl STAmount {
                 if input.len() < 25 {
                     return Err(CodecError::UnexpectedEof);
                 }
+                let header_tag = hdr_bytes[0];
+                if header_tag != 0x60 && header_tag != 0x20 {
+                    return Err(CodecError::InvalidAmount("non-canonical MPT header byte"));
+                }
                 let negative = (value & K_POSITIVE) == 0;
                 let (&low_byte, rest2) = input.split_first().ok_or(CodecError::UnexpectedEof)?;
                 let mpt_val = (value << 8) | u64::from(low_byte);
+                if mpt_val > K_MAX_MP_TOKEN_AMOUNT {
+                    return Err(CodecError::InvalidAmount("MPT amount exceeds i64::MAX"));
+                }
+                if mpt_val == 0 && negative {
+                    return Err(CodecError::InvalidAmount(
+                        "negative MPT zero is not canonical",
+                    ));
+                }
                 let (mpt_bytes, rest3) = rest2.split_at(24);
                 *input = rest3;
                 let mut mpt_id = [0u8; 24];
                 mpt_id.copy_from_slice(mpt_bytes);
                 return Ok(Self::Mpt {
                     value: mpt_val,
-                    negative: if mpt_val == 0 { false } else { negative },
+                    negative,
                     mpt_id,
                 });
             }

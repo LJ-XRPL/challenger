@@ -3507,3 +3507,89 @@ fn expired_credential_ids_persistently_deleted_on_tec_expired_with_and_without_d
         iou(0, 0, usd(), gw)
     );
 }
+
+#[test]
+fn offer_create_extreme_ratio_urate_zero_with_tick_size_does_not_error() {
+    let (apk, ask, alice) = keypair(87, KeyType::Ed25519);
+    let (gpk, gsk, gw) = keypair(88, KeyType::Ed25519);
+    let (_, _, bob) = keypair(89, KeyType::Ed25519);
+
+    let mut rules = Rules::default();
+    rules.enable(feature_ids::TICK_SIZE);
+    let mut view = setup_ledger(
+        &[
+            (alice, 1000 * XRP, 1),
+            (gw, 1000 * XRP, 1),
+            (bob, 1000 * XRP, 1),
+        ],
+        rules,
+        false,
+    );
+
+    // Gateway sets TickSize = 4 and DefaultRipple
+    let mut g_seq = 1u32;
+    let mut gw_set = base_tx(TransactionType::AccountSet, gw, g_seq, BASE_FEE);
+    gw_set.set_u32(sf::SET_FLAG, ASF_DEFAULT_RIPPLE).unwrap();
+    gw_set.set_u8(sf::TICK_SIZE, 4).unwrap();
+    assert_eq!(
+        apply_signed(&mut view, gw_set, &gpk, &gsk, ApplyFlags::NONE).ter,
+        TER::TesSuccess
+    );
+    g_seq += 1;
+
+    // Alice trusts USD and EUR from gw and holds huge USD
+    let mut a_seq = 1u32;
+    for cur in [usd(), eur()] {
+        assert_eq!(
+            apply_signed(
+                &mut view,
+                trust_set_tx(alice, a_seq, iou(1, 80, cur, gw), 0),
+                &apk,
+                &ask,
+                ApplyFlags::NONE,
+            )
+            .ter,
+            TER::TesSuccess
+        );
+        a_seq += 1;
+    }
+    assert_eq!(
+        apply_signed(
+            &mut view,
+            payment_tx(gw, g_seq, alice, iou(1, 80, usd(), gw), 0),
+            &gpk,
+            &gsk,
+            ApplyFlags::NONE,
+        )
+        .ter,
+        TER::TesSuccess
+    );
+
+    // Case 1: TakerGets = 1e80 USD, TakerPays = 1e-81 EUR -> u_rate == 0 (underflow) with TickSize=4
+    let gets_huge = iou(1, 80, usd(), gw);
+    let pays_tiny = iou(1, -81, eur(), gw);
+    assert_eq!(STAmount::get_rate(&gets_huge, &pays_tiny), 0);
+
+    let tx_underflow = offer_create_tx(alice, a_seq, pays_tiny, gets_huge, 0);
+    let res1 = apply_signed(&mut view, tx_underflow, &apk, &ask, ApplyFlags::NONE);
+    assert_eq!(res1.ter, TER::TecKilled);
+    assert!(res1.applied);
+    a_seq += 1;
+
+    // Case 2: tfSell with extreme ratio (u_rate == 0)
+    let tx_sell = offer_create_tx(alice, a_seq, pays_tiny, gets_huge, TF_SELL);
+    let res2 = apply_signed(&mut view, tx_sell, &apk, &ask, ApplyFlags::NONE);
+    assert_eq!(res2.ter, TER::TecKilled);
+    assert!(res2.applied);
+    a_seq += 1;
+
+    // Case 3: Reverse extreme ratio: TakerGets = 1e-81 USD, TakerPays = 1e80 EUR -> u_rate == 0 (overflow)
+    let gets_tiny = iou(1, -81, usd(), gw);
+    let pays_huge = iou(1, 80, eur(), gw);
+    assert_eq!(STAmount::get_rate(&gets_tiny, &pays_huge), 0);
+
+    let tx_overflow = offer_create_tx(alice, a_seq, pays_huge, gets_tiny, 0);
+    let res3 = apply_signed(&mut view, tx_overflow, &apk, &ask, ApplyFlags::NONE);
+    assert_eq!(res3.ter, TER::TecKilled);
+    assert!(res3.applied);
+}

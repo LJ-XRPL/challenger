@@ -9,8 +9,8 @@ use xrpl_codec::{
     stobject_from_json, stobject_to_json, transaction_id, verify_multisigner,
     verify_transaction_signature, verify_validation_signature, CodecError, Currency, Issue,
     LedgerEntryType, PathSet, PathStep, RoundingMode, STAmount, STArray, STObject, TransactionType,
-    K_MAX_NATIVE, K_MAX_NATIVE_N, K_MP_TOKEN, MAX_IOU_EXP, MAX_IOU_MANTISSA, MIN_IOU_EXP,
-    MIN_IOU_MANTISSA, VF_FULLY_CANONICAL_SIG, VF_FULL_VALIDATION,
+    K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE, K_MAX_NATIVE_N, K_MP_TOKEN, MAX_IOU_EXP, MAX_IOU_MANTISSA,
+    MIN_IOU_EXP, MIN_IOU_MANTISSA, VF_FULLY_CANONICAL_SIG, VF_FULL_VALIDATION,
 };
 use xrpl_crypto::{AccountId, Hash256, HashPrefix, KeyType, Seed};
 
@@ -1035,4 +1035,57 @@ fn regression_json_amount_and_stissue_parity() {
         }
     }))
     .is_err());
+}
+
+#[test]
+fn mpt_wire_decode_rejects_above_max_and_dirty_header_bits() {
+    let mpt_id = [0x11u8; 24];
+
+    // Canonical positive max (i64::MAX) and negative max round-trip cleanly.
+    for neg in [false, true] {
+        let amt = STAmount::mpt(K_MAX_MP_TOKEN_AMOUNT, neg, mpt_id).unwrap();
+        let mut wire = Vec::new();
+        amt.encode(&mut wire).unwrap();
+        assert_eq!(wire.len(), 33);
+        let decoded = STAmount::decode(&mut wire.as_slice()).unwrap();
+        assert_eq!(decoded, amt);
+    }
+
+    // Reject value > K_MAX_MP_TOKEN_AMOUNT (i64::MAX + 1 and u64::MAX)
+    for bad_val in [K_MAX_MP_TOKEN_AMOUNT + 1, u64::MAX] {
+        for tag in [0x60u8, 0x20u8] {
+            let mut wire = Vec::with_capacity(33);
+            wire.push(tag);
+            wire.extend_from_slice(&bad_val.to_be_bytes());
+            wire.extend_from_slice(&mpt_id);
+            let err = STAmount::decode(&mut wire.as_slice()).unwrap_err();
+            assert!(
+                matches!(err, CodecError::InvalidAmount(_)),
+                "expected InvalidAmount for tag={tag:#x} val={bad_val}, got {err:?}"
+            );
+        }
+    }
+
+    // Reject dirty low bits in the MPT header byte (e.g., 0x61, 0x21, 0x7F)
+    for dirty_tag in [0x61u8, 0x21u8, 0x7Fu8, 0x3Fu8] {
+        let mut wire = Vec::with_capacity(33);
+        wire.push(dirty_tag);
+        wire.extend_from_slice(&100u64.to_be_bytes());
+        wire.extend_from_slice(&mpt_id);
+        let err = STAmount::decode(&mut wire.as_slice()).unwrap_err();
+        assert!(
+            matches!(err, CodecError::InvalidAmount(_)),
+            "expected InvalidAmount for dirty tag={dirty_tag:#x}, got {err:?}"
+        );
+    }
+
+    // Reject negative zero MPT (0x20 + 0)
+    let mut neg_zero_wire = Vec::with_capacity(33);
+    neg_zero_wire.push(0x20u8);
+    neg_zero_wire.extend_from_slice(&0u64.to_be_bytes());
+    neg_zero_wire.extend_from_slice(&mpt_id);
+    assert!(matches!(
+        STAmount::decode(&mut neg_zero_wire.as_slice()),
+        Err(CodecError::InvalidAmount(_))
+    ));
 }

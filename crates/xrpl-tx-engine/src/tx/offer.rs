@@ -343,20 +343,24 @@ impl Transactor for OfferCreate {
             if let Issue::Iou { issuer, .. } = sa_taker_gets.issue() {
                 u_tick_size = u_tick_size.min(read_tick_size(&psb, &issuer)?);
             }
-            if u_tick_size < K_MAX_TICK_SIZE {
+            if u_tick_size < K_MAX_TICK_SIZE && u_rate != 0 {
                 let rate_amt = Quality::from_amounts(&sa_taker_gets, &sa_taker_pays)
                     .round(u_tick_size)
                     .rate()?;
-                if b_sell {
-                    sa_taker_pays = sa_taker_gets.mul(&rate_amt, Some(sa_taker_pays.issue()))?;
-                } else {
-                    sa_taker_gets = sa_taker_pays.div(&rate_amt, Some(sa_taker_gets.issue()))?;
+                if !rate_amt.is_zero() {
+                    if b_sell {
+                        sa_taker_pays =
+                            sa_taker_gets.mul(&rate_amt, Some(sa_taker_pays.issue()))?;
+                    } else {
+                        sa_taker_gets =
+                            sa_taker_pays.div(&rate_amt, Some(sa_taker_gets.issue()))?;
+                    }
+                    if sa_taker_gets.is_zero() || sa_taker_pays.is_zero() {
+                        psb.into_commit().apply_to_parent(ctx.view)?;
+                        return Ok(TER::TesSuccess);
+                    }
+                    u_rate = STAmount::get_rate(&sa_taker_gets, &sa_taker_pays);
                 }
-                if sa_taker_gets.is_zero() || sa_taker_pays.is_zero() {
-                    psb.into_commit().apply_to_parent(ctx.view)?;
-                    return Ok(TER::TesSuccess);
-                }
-                u_rate = STAmount::get_rate(&sa_taker_gets, &sa_taker_pays);
             }
         }
 
@@ -438,7 +442,10 @@ impl Transactor for OfferCreate {
                 after_out = STAmount::zero_for_issue(taker_out.issue());
             } else {
                 let rate_amt = Quality::from_amounts(&taker_out, &taker_in).rate()?;
-                if b_sell {
+                if rate_amt.is_zero() {
+                    after_in = STAmount::zero_for_issue(taker_in.issue());
+                    after_out = STAmount::zero_for_issue(taker_out.issue());
+                } else if b_sell {
                     let non_gateway_in = divide_rate(&flow_out.actual_in, gateway_xfer_rate, true)?;
                     after_in = taker_in.sub(&non_gateway_in)?;
                     if after_in.is_negative() {
@@ -474,6 +481,15 @@ impl Transactor for OfferCreate {
             return Ok(TER::TecKilled);
         }
         if b_ioc {
+            psb.into_commit().apply_to_parent(ctx.view)?;
+            return Ok(TER::TesSuccess);
+        }
+        if u_rate == 0 {
+            if !crossed {
+                drop(psb);
+                replay_unfunded_deletes(ctx.view, &unfunded_deletes)?;
+                return Ok(TER::TecKilled);
+            }
             psb.into_commit().apply_to_parent(ctx.view)?;
             return Ok(TER::TesSuccess);
         }

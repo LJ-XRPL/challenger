@@ -251,39 +251,32 @@ impl LedgerManager {
 
             (val_seq, val_hash, val_snap, seq_to_hash, validated_seqs)
         } else {
-            let mut seq_to_hash = BTreeMap::new();
-            let mut seq = 1u32;
-            let mut consecutive_misses = 0u32;
-            while consecutive_misses < 16 {
-                if let Some(raw_hash) = store.fetch_ledger_hash_by_seq(seq)? {
-                    seq_to_hash.insert(seq, Hash256(raw_hash));
-                    consecutive_misses = 0;
-                } else {
-                    consecutive_misses += 1;
-                    if seq == 1 {
-                        break;
-                    }
-                }
-                seq = seq.saturating_add(1);
-            }
-
-            let Some((&max_seq, &max_hash)) = seq_to_hash.iter().next_back() else {
+            let Some(raw_hash) = store.fetch_ledger_hash_by_seq(1)? else {
                 return Err(ValidatorError::Database(
-                    "persisted database contains no ledgers; pass --start to initialize genesis"
+                    "persisted database contains no validated tip or genesis ledger; pass --start to initialize genesis"
                         .to_owned(),
                 ));
             };
-
-            let mut snap = load_ledger(store.as_ref(), &max_hash.0)?.ok_or_else(|| {
+            let gen_hash = Hash256(raw_hash);
+            let mut snap = load_ledger(store.as_ref(), &gen_hash.0)?.ok_or_else(|| {
                 ValidatorError::Database(format!(
-                    "highest indexed ledger seq {max_seq} ({max_hash}) is missing from NodeStore"
+                    "genesis ledger 1 ({gen_hash}) is missing from NodeStore"
                 ))
             })?;
+            if snap.header.ledger_seq != 1 {
+                return Err(ValidatorError::Database(format!(
+                    "genesis ledger seq mismatch: expected 1, found {}",
+                    snap.header.ledger_seq
+                )));
+            }
             // M4f carryover note #1: LedgerHeader::decode_raw clears in-memory accepted/validated flags.
             snap.header.accepted = true;
             snap.header.validated = true;
-            let validated_seqs: BTreeSet<u32> = seq_to_hash.keys().copied().collect();
-            (max_seq, max_hash, snap, seq_to_hash, validated_seqs)
+            let mut seq_to_hash = BTreeMap::new();
+            let mut validated_seqs = BTreeSet::new();
+            seq_to_hash.insert(1, gen_hash);
+            validated_seqs.insert(1);
+            (1u32, gen_hash, snap, seq_to_hash, validated_seqs)
         };
 
         let tmp_view = OpenView::from_maps(
@@ -418,13 +411,22 @@ impl LedgerManager {
         let hash = if let Some(h) = self.seq_to_hash.get(&seq).copied() {
             h
         } else if let Some(raw) = self.store.fetch_ledger_hash_by_seq(seq)? {
-            let h = Hash256(raw);
-            self.seq_to_hash.insert(seq, h);
-            h
+            Hash256(raw)
         } else {
             return Ok(None);
         };
         self.get_snapshot(&hash)
+    }
+
+    fn rules_for_snapshot(&self, snap: &LedgerSnapshot) -> Result<Rules, ValidatorError> {
+        let Some(bytes) = snap
+            .state_map
+            .try_get(Keylet::amendments().key.as_bytes())?
+        else {
+            return Ok(self.amendment_table.rules());
+        };
+        let sle = xrpl_codec::deserialize(bytes)?;
+        Ok(Rules::from_ids(read_enabled_amendments(&sle)))
     }
 
     /// Returns the current LCL `LedgerSnapshot`.
@@ -445,10 +447,11 @@ impl LedgerManager {
     /// Creates a new `OpenView` anchored on the current LCL.
     pub fn new_open_view(&mut self) -> Result<OpenView, ValidatorError> {
         let lcl = self.lcl_snapshot()?;
+        let rules = self.rules_for_snapshot(&lcl)?;
         Ok(OpenView::new_open(
             &lcl.header,
             &lcl.state_map,
-            self.rules(),
+            rules,
             self.fees,
         ))
     }
@@ -459,53 +462,100 @@ impl LedgerManager {
     }
 
     /// Marks `ledger_hash` (and its verified ancestor chain) as validated.
-    pub fn mark_validated(&mut self, ledger_hash: Hash256, ledger_seq: u32) {
-        if ledger_seq >= self.validated_seq {
+    pub fn mark_validated(
+        &mut self,
+        ledger_hash: Hash256,
+        ledger_seq: u32,
+    ) -> Result<(), ValidatorError> {
+        let Some(mut tip_snap) = self.get_snapshot(&ledger_hash)? else {
+            return Err(ValidatorError::Database(format!(
+                "cannot mark unacquired ledger {ledger_seq} ({ledger_hash}) as validated"
+            )));
+        };
+        if tip_snap.header.ledger_seq != ledger_seq {
+            return Err(ValidatorError::Database(format!(
+                "validated ledger seq mismatch for {ledger_hash}: expected {ledger_seq}, found {}",
+                tip_snap.header.ledger_seq
+            )));
+        }
+
+        let is_new_tip = ledger_seq >= self.validated_seq;
+        if is_new_tip {
             let changed = ledger_seq != self.validated_seq || ledger_hash != self.validated_hash;
-            self.validated_seq = ledger_seq;
-            self.validated_hash = ledger_hash;
             if changed {
-                let _ = self.try_persist_validated_tip();
+                if let Some(path) = &self.validated_meta_path {
+                    write_validated_tip(path, ledger_seq, ledger_hash)?;
+                }
+                self.validated_seq = ledger_seq;
+                self.validated_hash = ledger_hash;
             }
         }
-        let mut cur_hash = ledger_hash;
-        for _ in 0..4096 {
-            let Ok(Some(mut snap)) = self.get_snapshot(&cur_hash) else {
-                break;
-            };
-            let seq = snap.header.ledger_seq;
-            snap.header.accepted = true;
-            snap.header.validated = true;
-            self.seq_to_hash.insert(seq, cur_hash);
-            self.validated_seqs.insert(seq);
-            self.cache_snapshot(cur_hash, snap.clone());
 
-            if cur_hash == self.lcl_hash || seq > self.lcl_seq {
-                self.lcl_hash = cur_hash;
-                self.lcl_seq = seq;
-            }
-            if seq <= 1 || snap.header.parent_hash == [0u8; 32] {
-                break;
-            }
-            cur_hash = Hash256(snap.header.parent_hash);
+        tip_snap.header.accepted = true;
+        tip_snap.header.validated = true;
+        self.seq_to_hash.insert(ledger_seq, ledger_hash);
+        self.validated_seqs.insert(ledger_seq);
+        self.cache_snapshot(ledger_hash, tip_snap.clone());
+
+        if ledger_hash == self.lcl_hash || ledger_seq > self.lcl_seq {
+            self.lcl_hash = ledger_hash;
+            self.lcl_seq = ledger_seq;
         }
 
-        if let Ok(Some(snap)) = self.get_snapshot(&ledger_hash) {
+        let mut cur_seq = ledger_seq;
+        let mut cur_hash = Hash256(tip_snap.header.parent_hash);
+        while cur_seq > 1 && cur_hash.0 != [0u8; 32] {
+            let expected_seq = cur_seq - 1;
+            if self.validated_seqs.contains(&expected_seq)
+                && self.seq_to_hash.get(&expected_seq) == Some(&cur_hash)
+            {
+                break;
+            }
+            let (hdr_seq, parent_hash) =
+                if let Some(snap) = self.snapshots_by_hash.get_mut(&cur_hash) {
+                    if snap.header.ledger_seq != expected_seq {
+                        break;
+                    }
+                    snap.header.accepted = true;
+                    snap.header.validated = true;
+                    (snap.header.ledger_seq, snap.header.parent_hash)
+                } else {
+                    let Some(obj) = self.store.fetch(&cur_hash.0)? else {
+                        break;
+                    };
+                    if obj.object_type != NodeObjectType::HotLedger {
+                        break;
+                    }
+                    let hdr = LedgerHeader::decode_prefixed(&obj.data, false)?;
+                    if hdr.hash != cur_hash.0 || hdr.ledger_seq != expected_seq {
+                        break;
+                    }
+                    (hdr.ledger_seq, hdr.parent_hash)
+                };
+
+            self.seq_to_hash.insert(hdr_seq, cur_hash);
+            self.validated_seqs.insert(hdr_seq);
+            cur_seq = hdr_seq;
+            cur_hash = Hash256(parent_hash);
+        }
+
+        if is_new_tip {
             let view = OpenView::from_maps(
-                snap.header,
-                snap.state_map,
-                snap.tx_map,
+                tip_snap.header,
+                tip_snap.state_map,
+                tip_snap.tx_map,
                 self.rules(),
                 self.fees,
                 false,
             );
-            let _ = self.amendment_table.sync_from_ledger(&view);
-            if let Ok(Some(sle)) = view.read(&Keylet::fees()) {
+            self.amendment_table.sync_from_ledger(&view)?;
+            if let Some(sle) = view.read(&Keylet::fees())? {
                 if let Ok(parsed_fees) = FeeSettings::from_sle(&sle) {
                     self.fees = parsed_fees;
                 }
             }
         }
+        Ok(())
     }
 
     /// Persists an externally acquired closed ledger snapshot (`TMGetLedger`/`TMLedgerData`).
@@ -539,7 +589,7 @@ impl LedgerManager {
         // backfilled ancestor chain validated as well.
         if let Ok(Some(child)) = self.get_snapshot_by_seq(seq.saturating_add(1)) {
             if self.validated_seqs.contains(&(seq + 1)) && child.header.parent_hash == hash.0 {
-                self.mark_validated(hash, seq);
+                self.mark_validated(hash, seq)?;
             }
         }
         Ok(())
@@ -549,7 +599,25 @@ impl LedgerManager {
     pub fn switch_lcl(&mut self, hash: Hash256, seq: u32) {
         self.lcl_hash = hash;
         self.lcl_seq = seq;
+        self.seq_to_hash
+            .retain(|&s, _| s <= seq || self.validated_seqs.contains(&s));
         self.seq_to_hash.insert(seq, hash);
+        if let Ok(Some(snap)) = self.get_snapshot(&hash) {
+            let view = OpenView::from_maps(
+                snap.header,
+                snap.state_map,
+                snap.tx_map,
+                self.rules(),
+                self.fees,
+                false,
+            );
+            let _ = self.amendment_table.sync_from_ledger(&view);
+            if let Ok(Some(sle)) = view.read(&Keylet::fees()) {
+                if let Ok(parsed_fees) = FeeSettings::from_sle(&sle) {
+                    self.fees = parsed_fees;
+                }
+            }
+        }
     }
 
     /// Caches a candidate `TxSet` for serving `TMGetLedger(LiTsCandidate)`.
@@ -618,9 +686,10 @@ impl LedgerManager {
         view: &mut OpenView,
         close_time: u32,
     ) -> Result<(), ValidatorError> {
-        if !view.seq().is_multiple_of(256) || self.pending_flag_votes.is_empty() {
+        if !view.seq().is_multiple_of(256) {
             return Ok(());
         }
+        let votes = std::mem::take(&mut self.pending_flag_votes);
         let sle = view.read(&Keylet::amendments())?;
         let mut enabled_vec = sle
             .as_ref()
@@ -634,12 +703,9 @@ impl LedgerManager {
             .collect();
         let enabled_set: BTreeSet<Hash256> = enabled_vec.iter().copied().collect();
 
-        let actions = self.amendment_table.do_voting(
-            close_time,
-            &enabled_set,
-            &majorities_map,
-            &self.pending_flag_votes,
-        );
+        let actions =
+            self.amendment_table
+                .do_unl_voting(close_time, &enabled_set, &majorities_map, &votes);
         if actions.is_empty() {
             return Ok(());
         }
@@ -664,7 +730,6 @@ impl LedgerManager {
         let majorities_vec: Vec<(Hash256, u32)> = majorities_map.into_iter().collect();
         let new_sle = build_amendments_sle(&enabled_vec, &majorities_vec)?;
         view.raw_replace(Keylet::amendments().key, &new_sle)?;
-        self.amendment_table.sync_from_sle(&new_sle);
         Ok(())
     }
 }
@@ -691,12 +756,11 @@ impl LedgerExecutor for LedgerManager {
                 ))
             })?;
 
-        let mut view = OpenView::new_closing(
-            &req.parent_header,
-            &parent_snap.state_map,
-            self.rules(),
-            self.fees,
-        );
+        let rules = self
+            .rules_for_snapshot(&parent_snap)
+            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+        let mut view =
+            OpenView::new_closing(&req.parent_header, &parent_snap.state_map, rules, self.fees);
 
         update_skip_list(&mut view, &req.parent_header)
             .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
@@ -1058,7 +1122,7 @@ mod tests {
             let closed = mgr.close_ledger(&req).unwrap();
             l2_hash = closed.hash256();
             assert_eq!(closed.drops, K_MAX_NATIVE_N - 10);
-            mgr.mark_validated(l2_hash, 2);
+            mgr.mark_validated(l2_hash, 2).unwrap();
             mgr.sync_on_shutdown().unwrap();
         }
 
@@ -1104,7 +1168,7 @@ mod tests {
             };
             let l2_hdr = mgr.close_ledger(&req2).unwrap();
             l2_hash = l2_hdr.hash256();
-            mgr.mark_validated(l2_hash, 2);
+            mgr.mark_validated(l2_hash, 2).unwrap();
 
             // Close ledger 3 locally WITHOUT marking it validated (e.g., isolated/SIGTERM)
             let req3 = CloseLedgerRequest {
