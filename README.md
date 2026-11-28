@@ -54,10 +54,10 @@ The four middle crates do not depend on each other. In particular consensus know
 
 The short version of [docs/STATUS.md](docs/STATUS.md):
 
-- **It cannot join a public network.** TLS peering is only established between xrpl-rs nodes (the session cookie is derived differently from `rippled`), there is no validator-list fetch, no peer discovery, and no way to start from a network's ledger instead of local genesis.
+- **It cannot join a public network.** On this branch the TLS session cookie is still the rustls exporter, not `rippled`'s Finished-message cookie, so a handshake with `rippled` is not expected to complete. There is no validator-list fetch, no peer discovery, and no way to start from a network ledger instead of local genesis. The outbound Finished-message handshake that was run against testnet and devnet is on `main`, not here.
 - **Six JSON-RPC methods**, no WebSocket server, no path-finding or history queries.
 - **No transaction queue** or fee escalation.
-- **Its own storage format**, not NuDB or RocksDB.
+- **The validator opens its own log**, not NuDB, not RocksDB, and not `xrpl-bonneville`. The Bonneville crate is in this branch. The node does not open it.
 - **No authentication** on the HTTP port.
 
 ## Verify it yourself
