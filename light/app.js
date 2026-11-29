@@ -25,16 +25,17 @@ const state = {
 
 const worker = new Worker("./worker.js", { type: "module" });
 
-/* ---------- Navigation Tabs ---------- */
+/* ---------- Tab Navigation ---------- */
+function switchTab(tabName) {
+  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tabName}`));
+}
+
 document.querySelectorAll(".tab-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const target = btn.dataset.tab;
-    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
-    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${target}`));
-  });
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
-/* ---------- PWA Install Detection & Native Prompt ---------- */
+/* ---------- PWA Install Flow ---------- */
 const isStandalone =
   window.matchMedia("(display-mode: standalone)").matches ||
   window.navigator.standalone === true;
@@ -44,16 +45,19 @@ function updateInstallUI() {
   const topBtn = el("install-top-btn");
   const banner = el("pwa-banner");
   const nodeBtn = el("install-node-btn");
+  const statusPill = el("pwa-status-pill");
   const stateDesc = el("pwa-state-desc");
 
   if (isStandalone) {
-    topBtn.textContent = "PWA Active";
+    topBtn.textContent = "Installed";
     topBtn.classList.add("installed");
     topBtn.disabled = true;
     banner.classList.add("hidden");
-    nodeBtn.textContent = "Running as Installed PWA ✓";
+    statusPill.textContent = "Installed";
+    statusPill.classList.add("ok");
+    nodeBtn.textContent = "Running as Installed App";
     nodeBtn.disabled = true;
-    stateDesc.textContent = "Challenger Light is installed and running standalone on your device.";
+    stateDesc.textContent = "Challenger Light is installed and running standalone on this device.";
     return;
   }
 
@@ -61,22 +65,24 @@ function updateInstallUI() {
     banner.classList.add("hidden");
   }
   if (isIos) {
-    el("pwa-banner-sub").textContent = "Tap Install for 2-step Safari Home Screen setup";
+    el("pwa-banner-sub").textContent = "Safari: Share → Add to Home Screen";
   }
 }
 
 window.addEventListener("beforeinstallprompt", (e) => {
   e.preventDefault();
   state.deferredPrompt = e;
-  el("pwa-banner-sub").textContent = "Ready for 1-tap native install on this device";
+  el("pwa-banner-sub").textContent = "One-tap install · Runs full-screen offline-ready";
 });
 
 window.addEventListener("appinstalled", () => {
   state.deferredPrompt = null;
-  el("install-top-btn").textContent = "PWA Active";
+  el("install-top-btn").textContent = "Installed";
   el("install-top-btn").classList.add("installed");
   el("pwa-banner").classList.add("hidden");
-  pushFeed("PWA installed to home screen");
+  el("pwa-status-pill").textContent = "Installed";
+  el("pwa-status-pill").classList.add("ok");
+  pushFeed("PWA installed to device home screen");
 });
 
 async function triggerInstall() {
@@ -91,18 +97,17 @@ async function triggerInstall() {
     return;
   }
 
-  // Show clean native-style install sheet for iOS Safari / desktop browsers
   const steps = el("sheet-steps");
   if (isIos) {
     steps.innerHTML = `
-      <li><span class="step-num">1</span><span>Tap the <strong>Share</strong> button (square with arrow ↑) in Safari's bottom bar.</span></li>
-      <li><span class="step-num">2</span><span>Scroll down and tap <strong>Add to Home Screen</strong>.</span></li>
-      <li><span class="step-num">3</span><span>Launch <strong>Challenger</strong> from your Home Screen for full-screen mode.</span></li>
+      <li><span class="step-num">1</span><span>Tap the <strong>Share</strong> button in Safari's toolbar.</span></li>
+      <li><span class="step-num">2</span><span>Tap <strong>Add to Home Screen</strong>.</span></li>
+      <li><span class="step-num">3</span><span>Open <strong>Challenger</strong> from your Home Screen.</span></li>
     `;
   } else {
     steps.innerHTML = `
-      <li><span class="step-num">1</span><span>Open your browser menu (<strong>⋮</strong> in Chrome/Edge or <strong>Share</strong> in Safari).</span></li>
-      <li><span class="step-num">2</span><span>Select <strong>Install App</strong> or <strong>Add to Home Screen</strong>.</span></li>
+      <li><span class="step-num">1</span><span>Open your browser menu (<strong>⋮</strong> or <strong>Share</strong>).</span></li>
+      <li><span class="step-num">2</span><span>Choose <strong>Install App</strong> or <strong>Add to Home Screen</strong>.</span></li>
     `;
   }
   el("install-sheet").classList.add("open");
@@ -162,7 +167,7 @@ function setStatus(label, ok) {
 function pushFeed(line) {
   const ts = new Date().toISOString().slice(11, 19);
   state.feed.unshift(`${ts}  ${line}`);
-  if (state.feed.length > 80) state.feed.length = 80;
+  if (state.feed.length > 100) state.feed.length = 100;
   if (!state.feedPaused) {
     el("feed").textContent = state.feed.join("\n");
   }
@@ -172,7 +177,14 @@ function shortHex(h) {
   return h ? `${h.slice(0, 8)}…${h.slice(-6)}` : "—";
 }
 
-/* ---------- Quorum Matrix & Recent Ledgers ---------- */
+function formatXrpDisplay(xrpStr) {
+  if (!xrpStr) return "0";
+  const [whole, frac] = String(xrpStr).split(".");
+  const formattedWhole = Number(whole).toLocaleString();
+  return frac ? `${formattedWhole}.${frac}` : formattedWhole;
+}
+
+/* ---------- Validator Matrix & Ledger Chain ---------- */
 function renderDotMatrix(total, lit) {
   const box = el("dot-matrix");
   if (!total) return;
@@ -196,45 +208,53 @@ function renderRecentLedgers() {
   box.innerHTML = state.recentLedgers
     .map(
       (l) => `
-      <div class="list-row">
+      <div class="list-row mono" style="font-size:0.71rem;">
         <span><strong>#${l.seq.toLocaleString()}</strong> · ${shortHex(l.hash)}</span>
-        <span style="color:var(--ok);">${l.quorum}</span>
+        <span style="color:var(--ok-bright);">${l.quorum}</span>
       </div>`
     )
     .join("");
 }
 
+function enableVerifyButtons() {
+  el("verify-btn").disabled = false;
+  el("quick-verify-btn").disabled = false;
+}
+
 function updateQuorumUI(res) {
   state.totalVerifiedSigs = res.total_verified_sigs;
   el("sig-count").textContent = state.totalVerifiedSigs.toLocaleString();
-  el("sig-speed").textContent = `${state.lastSigUs} µs / sig`;
+  el("sig-speed").textContent = `${state.lastSigUs} µs`;
 
   if (res.ledger_seq >= state.latestSeenSeq) {
     state.latestSeenSeq = res.ledger_seq;
     state.latestLedgerHash = res.ledger_hash;
     el("ledger-seq").textContent = `#${res.ledger_seq.toLocaleString()}`;
-    el("ledger-hash").textContent = shortHex(res.ledger_hash);
+    el("ledger-hash").textContent = `Hash ${shortHex(res.ledger_hash)}`;
 
     const req = res.quorum_required || 1;
     const total = state.unl ? state.unl.validator_count : req;
     const pct = Math.min(100, Math.round((res.quorum_count / req) * 100));
-    el("quorum-ratio").textContent = `${res.quorum_count} / ${res.quorum_required} req`;
+    el("quorum-ratio").textContent = `${res.quorum_count} / ${total}`;
     el("quorum-bar").style.width = `${pct}%`;
     el("quorum-bar").dataset.met = res.quorum_met ? "1" : "0";
-    el("quorum-state").textContent = res.quorum_met ? "QUORUM AGREED" : "COLLECTING SIGS";
+    el("quorum-state").textContent = res.quorum_met ? "Verified by your device" : "Verifying validator quorum";
+    el("plain-summary").textContent = res.quorum_met
+      ? `${res.quorum_count} of ${total} trusted validators cryptographically agreed on this ledger. Verified locally in WebAssembly.`
+      : `Collecting independent validator signatures (${res.quorum_count} of ${req} required for 80% quorum)…`;
     renderDotMatrix(total, res.quorum_count);
   }
 
   if (res.quorum_met && res.ledger_seq > state.latestQuorumSeq) {
     state.latestQuorumSeq = res.ledger_seq;
     state.latestQuorumHash = res.ledger_hash;
-    el("verify-btn").disabled = false;
+    enableVerifyButtons();
     state.recentLedgers.unshift({
       seq: res.ledger_seq,
       hash: res.ledger_hash,
       quorum: `${res.quorum_count}/${state.unl ? state.unl.validator_count : res.quorum_required} ✓`,
     });
-    if (state.recentLedgers.length > 6) state.recentLedgers.length = 6;
+    if (state.recentLedgers.length > 8) state.recentLedgers.length = 8;
     renderRecentLedgers();
     pushFeed(`QUORUM #${res.ledger_seq} (${res.quorum_count}/${res.quorum_required}) ${shortHex(res.ledger_hash)}`);
   }
@@ -245,7 +265,7 @@ worker.onmessage = (event) => {
   const msg = event.data;
   switch (msg.type) {
     case "verifier_ready":
-      pushFeed(`WASM verifier ready (${msg.ms} ms)`);
+      pushFeed(`WASM verifier initialized (${msg.ms} ms)`);
       fetchAndVerifyUnl();
       break;
 
@@ -253,8 +273,8 @@ worker.onmessage = (event) => {
       state.unl = msg.summary;
       renderDotMatrix(msg.summary.validator_count, 0);
       el("unl-status").textContent =
-        `UNL #${msg.summary.sequence} · ${msg.summary.validator_count} validators (80% = ${msg.summary.quorum_required}) · verified locally in ${msg.ms} ms`;
-      pushFeed(`UNL #${msg.summary.sequence} verified (${msg.summary.validator_count} validators, ${msg.ms} ms)`);
+        `UNL #${msg.summary.sequence} · ${msg.summary.validator_count} validators (80% quorum = ${msg.summary.quorum_required}) · verified in ${msg.ms} ms`;
+      pushFeed(`UNL #${msg.summary.sequence} signature verified (${msg.summary.validator_count} validators, ${msg.ms} ms)`);
       break;
 
     case "validation_verified":
@@ -267,13 +287,13 @@ worker.onmessage = (event) => {
       state.headersByHash.set(h.hash, h);
       if (h.ledger_seq >= state.latestQuorumSeq) {
         el("account-root").textContent = shortHex(h.account_hash);
-        el("verify-btn").disabled = false;
+        enableVerifyButtons();
         if (!state.latestQuorumHash) {
           state.latestQuorumHash = h.hash;
           state.latestQuorumSeq = h.ledger_seq;
         }
       }
-      pushFeed(`HEADER #${h.ledger_seq} LWR\\0 ok (${msg.us} µs)${h.parent_linked ? " · chained" : ""}`);
+      pushFeed(`HEADER #${h.ledger_seq} LWR\\0 ok (${msg.us} µs)${h.parent_linked ? " · parent_hash linked" : ""}`);
       break;
     }
 
@@ -303,7 +323,7 @@ worker.onmessage = (event) => {
       state.pendingLookups.delete(msg.id);
       renderProofSuccess(msg.res, msg.ms);
       addVerifiedHistory(msg.res);
-      pushFeed(`PROOF OK ${msg.res.address.slice(0, 10)}… depth=${msg.res.path_depth} (${msg.ms} ms WASM)`);
+      pushFeed(`SHAMAP OK ${msg.res.address.slice(0, 10)}… depth=${msg.res.path_depth} (${msg.ms} ms local WASM)`);
       break;
     }
 
@@ -339,15 +359,15 @@ function connectRelay(cfg) {
   state.relayWs = cfg.wsBase;
   el("relay-host").textContent = cfg.display;
   el("relay-input").value = cfg.httpBase;
-  setStatus("CONNECTING", false);
+  setStatus("Connecting", false);
 
   const ws = new WebSocket(cfg.wsBase);
   ws.binaryType = "arraybuffer";
   state.ws = ws;
 
   ws.onopen = () => {
-    setStatus("LIVE", true);
-    pushFeed(`Connected to relay ${cfg.display}`);
+    setStatus("Live", true);
+    pushFeed(`Connected to transport relay ${cfg.display}`);
   };
 
   ws.onmessage = (event) => {
@@ -399,65 +419,70 @@ function connectRelay(cfg) {
   };
 
   ws.onclose = () => {
-    setStatus("RECONNECTING", false);
+    setStatus("Reconnecting", false);
     state.reconnectTimer = setTimeout(() => connectRelay(cfg), 3000);
   };
-  ws.onerror = () => setStatus("ERROR", false);
+  ws.onerror = () => setStatus("Offline", false);
 }
 
 /* ---------- Verify Account UI ---------- */
 function requestAccountProof(address) {
   const addr = address.trim();
   if (!addr) return;
+  el("addr-input").value = addr;
   const id = `p-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
   state.pendingLookups.set(id, { address: addr });
   worker.postMessage({ type: "account_to_keylet", id, address: addr });
 }
 
 function renderProofSuccess(res, ms) {
-  const checks = `
-    <div class="checks">
-      <div class="check-pill">UNL Publisher ✓</div>
-      <div class="check-pill">${res.quorum_validated ? "80% Quorum ✓" : "Header LWR\\0 ✓"}</div>
-      <div class="check-pill">SHAMap Depth ${res.path_depth} ✓</div>
-      <div class="check-pill">${ms} ms Local WASM</div>
-    </div>
-  `;
+  const balanceLine = res.included
+    ? `<div class="balance-amount">${formatXrpDisplay(res.balance_xrp)}<span>XRP</span></div>`
+    : `<div class="balance-amount">Unfunded<span>Proven Absent</span></div>`;
 
-  const body = res.included
+  const detailsRows = res.included
     ? `
-      <div class="proof-balance">${res.balance_xrp ?? "0"} <span>XRP</span></div>
-      ${checks}
-      <dl class="kv">
-        <div><dt>Account</dt><dd>${res.address}</dd></div>
-        <div><dt>Sequence</dt><dd>${res.sequence ?? "—"}</dd></div>
-        <div><dt>Owner count</dt><dd>${res.owner_count ?? 0}</dd></div>
-        <div><dt>Ledger</dt><dd>#${res.ledger_seq.toLocaleString()}</dd></div>
-        <div><dt>Account root</dt><dd>${shortHex(res.account_hash)}</dd></div>
-      </dl>
+      <div><dt>Account Sequence</dt><dd>${res.sequence ?? "—"}</dd></div>
+      <div><dt>Owner Count</dt><dd>${res.owner_count ?? 0}</dd></div>
+      <div><dt>Ledger Sequence</dt><dd>#${res.ledger_seq.toLocaleString()}</dd></div>
+      <div><dt>Ledger Hash (LWR\\0)</dt><dd>${shortHex(res.ledger_hash)}</dd></div>
+      <div><dt>Account Root</dt><dd>${shortHex(res.account_hash)}</dd></div>
+      <div><dt>AccountRoot Keylet</dt><dd>${shortHex(res.keylet)}</dd></div>
+      <div><dt>SHAMap Path Depth</dt><dd>${res.path_depth} nodes (${ms} ms WASM)</dd></div>
     `
     : `
-      <div class="proof-balance">UNFUNDED <span>ABSENT</span></div>
-      ${checks}
-      <dl class="kv">
-        <div><dt>Account</dt><dd>${res.address}</dd></div>
-        <div><dt>Ledger</dt><dd>#${res.ledger_seq.toLocaleString()}</dd></div>
-      </dl>
+      <div><dt>Ledger Sequence</dt><dd>#${res.ledger_seq.toLocaleString()}</dd></div>
+      <div><dt>Account Root</dt><dd>${shortHex(res.account_hash)}</dd></div>
+      <div><dt>Exclusion Depth</dt><dd>${res.path_depth} nodes (${ms} ms WASM)</dd></div>
     `;
 
   el("proof-out").innerHTML = `
-    <div class="proof-result">
-      <span class="badge ok">CRYPTOGRAPHICALLY VERIFIED · 0 BYTES TRUSTED</span>
-      ${body}
+    <div class="balance-card">
+      <span class="pill ok">Verified on your device · 0 bytes trusted</span>
+      ${balanceLine}
+      <div class="balance-addr">${res.address}</div>
+      <div class="proof-summary">
+        <div class="proof-tag">UNL Publisher ✓</div>
+        <div class="proof-tag">${res.quorum_validated ? "80% Quorum ✓" : "Header LWR\\0 ✓"}</div>
+        <div class="proof-tag">16-Way SHAMap ✓</div>
+        <div class="proof-tag">${ms} ms Local WASM</div>
+      </div>
+      <details class="tech-drawer">
+        <summary>
+          <span>Inspect Cryptographic Proof</span>
+          <span class="mono muted" style="font-size:0.68rem;">SHAMap · LWR\0</span>
+        </summary>
+        <dl class="kv">${detailsRows}</dl>
+      </details>
     </div>
   `;
 }
 
 function renderProofError(err) {
   el("proof-out").innerHTML = `
-    <div class="proof-result err">
-      <span class="badge" style="color:var(--err);">VERIFICATION FAILED</span>
-      <p class="mono" style="margin:0.6rem 0 0;font-size:0.75rem;">${err}</p>
+    <div class="balance-card err">
+      <span class="pill" style="color:var(--err);border-color:rgba(239,68,68,0.4);">Verification Failed</span>
+      <p class="mono" style="margin:0.65rem 0 0;font-size:0.75rem;color:var(--text-2);">${err}</p>
     </div>
   `;
 }
@@ -466,26 +491,40 @@ function addVerifiedHistory(res) {
   state.verifiedHistory = state.verifiedHistory.filter((x) => x.address !== res.address);
   state.verifiedHistory.unshift({
     address: res.address,
-    balance: res.included ? `${res.balance_xrp} XRP` : "Unfunded",
+    balance: res.included ? `${formatXrpDisplay(res.balance_xrp)} XRP` : "Unfunded",
   });
   if (state.verifiedHistory.length > 5) state.verifiedHistory.length = 5;
   el("history-card").style.display = "block";
   el("verified-history").innerHTML = state.verifiedHistory
     .map(
       (item) => `
-      <button type="button" class="list-row" style="width:100%;cursor:pointer;color:var(--text);" data-reverify="${item.address}">
+      <button type="button" class="list-row mono" style="width:100%;cursor:pointer;color:var(--text);font-size:0.72rem;" data-reverify="${item.address}">
         <span>${item.address.slice(0, 14)}…</span>
-        <span style="color:var(--ok);">${item.balance}</span>
+        <span style="color:var(--ok-bright);">${item.balance}</span>
       </button>`
     )
     .join("");
   document.querySelectorAll("[data-reverify]").forEach((b) => {
-    b.addEventListener("click", () => {
-      el("addr-input").value = b.dataset.reverify;
-      requestAccountProof(b.dataset.reverify);
-    });
+    b.addEventListener("click", () => requestAccountProof(b.dataset.reverify));
   });
 }
+
+/* Quick verify from Overview tab -> jumps straight to Verify tab */
+el("quick-verify-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const addr = el("quick-addr-input").value.trim();
+  if (!addr) return;
+  switchTab("verify");
+  requestAccountProof(addr);
+});
+
+document.querySelectorAll("[data-quick-addr]").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    el("quick-addr-input").value = chip.dataset.quickAddr;
+    switchTab("verify");
+    requestAccountProof(chip.dataset.quickAddr);
+  });
+});
 
 el("proof-form").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -493,10 +532,7 @@ el("proof-form").addEventListener("submit", (e) => {
 });
 
 document.querySelectorAll(".chip[data-addr]").forEach((chip) => {
-  chip.addEventListener("click", () => {
-    el("addr-input").value = chip.dataset.addr;
-    requestAccountProof(chip.dataset.addr);
-  });
+  chip.addEventListener("click", () => requestAccountProof(chip.dataset.addr));
 });
 
 el("pause-feed-btn").addEventListener("click", () => {
