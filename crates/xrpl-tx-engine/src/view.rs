@@ -422,7 +422,6 @@ pub struct OpenView {
     header: LedgerHeader,
     state_map: SHAMap,
     tx_map: SHAMap,
-    key_index: BTreeSet<[u8; 32]>,
     tx_ids: BTreeSet<[u8; 32]>,
     tx_count: u32,
     rules: Rules,
@@ -458,7 +457,6 @@ impl OpenView {
             header,
             state_map: SHAMap::new(SHAMapKind::State),
             tx_map: SHAMap::new(tx_kind),
-            key_index: BTreeSet::new(),
             tx_ids: BTreeSet::new(),
             tx_count: 0,
             rules,
@@ -498,7 +496,6 @@ impl OpenView {
         open: bool,
     ) -> Self {
         let state_map = parent_state_map.snapshot();
-        let key_index = state_map.iter().map(|(k, _)| *k).collect();
         let header = LedgerHeader {
             ledger_seq: parent_header.ledger_seq.saturating_add(1),
             drops: parent_header.drops,
@@ -522,7 +519,6 @@ impl OpenView {
             header,
             state_map,
             tx_map: SHAMap::new(tx_kind),
-            key_index,
             tx_ids: BTreeSet::new(),
             tx_count: 0,
             rules,
@@ -541,7 +537,6 @@ impl OpenView {
         fees: FeeSettings,
         open: bool,
     ) -> Self {
-        let key_index = state_map.iter().map(|(k, _)| *k).collect();
         let mut tx_ids = BTreeSet::new();
         let mut tx_count = 0u32;
         for (k, _) in tx_map.iter() {
@@ -552,7 +547,6 @@ impl OpenView {
             header,
             state_map,
             tx_map,
-            key_index,
             tx_ids,
             tx_count,
             rules,
@@ -606,7 +600,6 @@ impl OpenView {
     pub fn raw_insert(&mut self, key: Hash256, sle: &STObject) -> Result<(), TxEngineError> {
         let bytes = serialize(sle)?;
         self.state_map.insert(*key.as_bytes(), bytes)?;
-        self.key_index.insert(*key.as_bytes());
         Ok(())
     }
 
@@ -614,17 +607,12 @@ impl OpenView {
     pub fn raw_replace(&mut self, key: Hash256, sle: &STObject) -> Result<(), TxEngineError> {
         let bytes = serialize(sle)?;
         self.state_map.upsert(*key.as_bytes(), bytes)?;
-        self.key_index.insert(*key.as_bytes());
         Ok(())
     }
 
     /// Deletes an SLE directly from the state `SHAMap` (`rawErase`).
     pub fn raw_erase(&mut self, key: &Hash256) -> Result<bool, TxEngineError> {
-        let deleted = self.state_map.try_delete(key.as_bytes())?;
-        if deleted {
-            self.key_index.remove(key.as_bytes());
-        }
-        Ok(deleted)
+        Ok(self.state_map.try_delete(key.as_bytes())?)
     }
 
     /// Inserts a transaction (and optional metadata) into the transaction `SHAMap`.
@@ -730,15 +718,12 @@ impl ReadView for OpenView {
     }
 
     fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
-        if !self.key_index.contains(keylet.key.as_bytes()) {
-            return Ok(false);
-        }
-        if keylet.entry_type == LedgerEntryType::Any {
-            return Ok(true);
-        }
         let Some(bytes) = self.state_map.try_get(keylet.key.as_bytes())? else {
             return Ok(false);
         };
+        if keylet.entry_type == LedgerEntryType::Any {
+            return Ok(true);
+        }
         // Canonical SLEs serialize `sfLedgerEntryType` (type=1, field=1 => header 0x11) first.
         if bytes.len() >= 3 && bytes[0] == 0x11 {
             let raw_type = u16::from_be_bytes([bytes[1], bytes[2]]);
@@ -756,17 +741,9 @@ impl ReadView for OpenView {
     }
 
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
-        let next = self
-            .key_index
-            .range((Bound::Excluded(*key.as_bytes()), Bound::Unbounded))
-            .next()
-            .copied()?;
-        if let Some(lim) = limit {
-            if &next >= lim.as_bytes() {
-                return None;
-            }
-        }
-        Some(Hash256(next))
+        self.state_map
+            .succ(key.as_bytes(), limit.map(Hash256::as_bytes))
+            .map(Hash256)
     }
 
     fn tx_exists(&self, tx_id: &Hash256) -> bool {

@@ -4,8 +4,9 @@ use core::fmt;
 use core::ops::Deref;
 use core::str::FromStr;
 
+use ripemd::Ripemd160;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::CryptoError;
 
@@ -99,6 +100,24 @@ pub fn sha512_half_prefixed(prefix: HashPrefix, chunks: &[&[u8]]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest[..32]);
     out
+}
+
+/// Computes FIPS 180-4 SHA-256 over `data`.
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+/// Computes standard RIPEMD-160 over `data`.
+#[must_use]
+pub fn ripemd160(data: &[u8]) -> [u8; 20] {
+    Ripemd160::digest(data).into()
+}
+
+/// Computes `RIPEMD-160(SHA-256(data))`, matching `rippled::RipeshaHasher`.
+#[must_use]
+pub fn ripesha(data: &[u8]) -> [u8; 20] {
+    ripemd160(&sha256(data))
 }
 
 /// A 256-bit (32-byte) XRPL hash value (`UInt256`).
