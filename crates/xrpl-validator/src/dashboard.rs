@@ -267,6 +267,13 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 .rt-chart__legend span{display:inline-flex;align-items:center;gap:4px}
 .rt-chart__legend i{width:8px;height:8px;border-radius:2px;display:inline-block}
 .rt-chart canvas{width:100%;height:112px;display:block}
+.tip-pop{position:fixed;z-index:999;max-width:300px;padding:10px 12px;border-radius:8px;border:1px solid var(--hair-2);border-left:3px solid var(--green-400);background:var(--white);color:var(--black);box-shadow:0 12px 32px rgba(0,0,0,.45);pointer-events:none;opacity:0;transform:translateY(4px);transition:opacity .12s var(--ease),transform .12s var(--ease);font-size:12px;line-height:1.45}
+.tip-pop.is-vis{opacity:1;transform:translateY(0)}
+.tip-pop__t{font-weight:600;color:var(--green-400);margin-bottom:3px;font-size:12px}
+.tip-pop__b{color:var(--ink-2)}
+[data-tip]{cursor:help}
+.wf-tile[data-tip]:hover,.rt-chart[data-tip]:hover{border-color:rgba(33,228,107,.45)}
+.info-dot{display:inline-grid;place-items:center;width:15px;height:15px;border-radius:50%;border:1px solid var(--hair-2);font-size:10px;font-family:var(--mono);color:var(--gray-500);margin-left:5px;vertical-align:middle}
 @media (max-width:1180px){.wf-tiles{grid-template-columns:repeat(3,minmax(0,1fr))}.rt-charts{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001ms!important;transition-duration:.001ms!important}
@@ -340,23 +347,23 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
         </div>
 
         <div class="strip">
-          <div>
-            <div class="k">Validated Ledger</div>
+          <div data-tip-title="Validated Ledger" data-tip="Highest ledger sequence confirmed by a quorum of trusted UNL validators. Complete ranges show contiguous ledgers stored locally.">
+            <div class="k">Validated Ledger<span class="info-dot">?</span></div>
             <div class="v" id="kpiValidatedSeq">—</div>
             <div class="s mono wrap-break" id="kpiCompleteLedgers">complete: —</div>
           </div>
-          <div>
-            <div class="k">RCPA Consensus</div>
+          <div data-tip-title="RCPA Consensus" data-tip="Current Ripple Consensus Protocol Algorithm phase (open, establish, processing, accepted) and node mode (observing, proposing, wrongLedger, switchedLedger).">
+            <div class="k">RCPA Consensus<span class="info-dot">?</span></div>
             <div class="v" id="kpiPhase">—</div>
             <div class="s" id="kpiRoundMeta">mode: —</div>
           </div>
-          <div>
-            <div class="k">Overlay &amp; TLS</div>
+          <div data-tip-title="Overlay &amp; TLS" data-tip="Active P2P overlay peers connected over mutual TLS, plus cumulative inbound (rx) and outbound (tx) protocol frames.">
+            <div class="k">Overlay &amp; TLS<span class="info-dot">?</span></div>
             <div class="v" id="kpiPeers">—</div>
             <div class="s" id="kpiMsgTotals">rx 0 / tx 0</div>
           </div>
-          <div>
-            <div class="k">Amendments &amp; Flag 256</div>
+          <div data-tip-title="Amendments &amp; Flag 256" data-tip="Enabled protocol amendments active in the validated state tree and countdown to the next flag ledger (every 256th ledger where amendment votes tally).">
+            <div class="k">Amendments &amp; Flag 256<span class="info-dot">?</span></div>
             <div class="v" id="kpiAmends">—</div>
             <div class="s" id="kpiFlagCountdown">next flag: —</div>
           </div>
@@ -366,16 +373,16 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 
         <div class="wf-panel" id="challengerWaterfallPanel">
           <div class="wf-head">
-            <div class="wf-title">
-              <h3 class="h3">Challenger Pipeline Waterfall</h3>
+            <div class="wf-title" data-tip-title="Challenger Pipeline Waterfall" data-tip="End-to-end live flow from TLS peer ingress and open transaction pool through the priority event loop, sharded SHAMap sync, RCPA consensus, in-RAM CloseLedger, and off-loop FileNodeStore + Bonneville persistence. Hover any stage or tile for details.">
+              <h3 class="h3">Challenger Pipeline Waterfall<span class="info-dot">?</span></h3>
               <span class="chip chip--soft mono" id="wfSummaryBadge">live pipeline</span>
             </div>
-            <div class="seg" role="group" aria-label="Waterfall units">
+            <div class="seg" role="group" aria-label="Waterfall units" data-tip-title="Display Units" data-tip="Switch waterfall stage values between raw cumulative counts and percentage share of ingress / stage volume.">
               <button type="button" data-wf-unit="count" aria-pressed="true" style="height:28px;min-width:56px">Count</button>
               <button type="button" data-wf-unit="pct" aria-pressed="false" style="height:28px;min-width:56px">Pct %</button>
             </div>
           </div>
-          <div class="wf-strip" id="wfLedgerStrip" aria-label="Recent ledgers"></div>
+          <div class="wf-strip" id="wfLedgerStrip" aria-label="Recent ledgers" data-tip-title="Recent Ledgers Strip" data-tip="Most recent closed and validated ledgers tracked by this validator (green = validated by UNL quorum, lilac = active open ledger being built)."></div>
           <div class="wf-svg-wrap">
             <svg id="wfSvg" class="wf-svg" viewBox="0 0 1120 270" aria-label="Challenger pipeline waterfall">
               <defs>
@@ -421,42 +428,68 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
               <path id="wfAnimClose" class="wf-flow" d="M 560 212 C 635 212, 650 212, 745 212" stroke="#21E46B" stroke-width="2.5"/>
               <path id="wfAnimStore" class="wf-flow wf-flow--slow" d="M 745 212 C 830 212, 855 82, 965 82" stroke="#70EE97" stroke-width="2"/>
               <path id="wfAnimBonn" class="wf-flow wf-flow--slow" d="M 745 212 C 835 212, 860 186, 965 186" stroke="#21E46B" stroke-width="2"/>
-              <!-- Labels -->
-              <text x="12" y="66" class="wf-node-lbl">TLS Overlay</text>
-              <text x="12" y="83" id="wfValTls" class="wf-node-val wf-node-val--blue">0</text>
-              <text x="12" y="136" class="wf-node-lbl">Tx Pool</text>
-              <text x="12" y="153" id="wfValPool" class="wf-node-val wf-node-val--lilac">0</text>
-              <text x="128" y="252" class="wf-node-lbl">Ingress</text>
-              <text x="128" y="266" id="wfValIngress" class="wf-node-val">0</text>
-              <text x="235" y="126" class="wf-node-lbl" text-anchor="middle">Priority Loop</text>
-              <text x="235" y="142" id="wfValLoop" class="wf-node-val wf-node-val--blue" text-anchor="middle">0ms stall</text>
-              <text x="405" y="42" class="wf-node-lbl">Unused / Stale</text>
-              <text x="405" y="58" id="wfValUnused" class="wf-node-val wf-node-val--bad">0</text>
-              <text x="395" y="182" class="wf-node-lbl" text-anchor="middle">Consensus &amp; Shards</text>
-              <text x="395" y="198" id="wfValSync" class="wf-node-val wf-node-val--ok" text-anchor="middle">0 nodes</text>
-              <text x="570" y="92" class="wf-node-lbl">Held / Deferred</text>
-              <text x="570" y="108" id="wfValHeld" class="wf-node-val wf-node-val--warn">0</text>
-              <text x="560" y="232" class="wf-node-lbl" text-anchor="middle">RCPA + Tx Apply</text>
-              <text x="560" y="248" id="wfValRcpa" class="wf-node-val wf-node-val--ok" text-anchor="middle">0 vals</text>
-              <text x="755" y="152" class="wf-node-lbl">WrongLCL / Timeouts</text>
-              <text x="755" y="168" id="wfValWrong" class="wf-node-val wf-node-val--bad">0</text>
-              <text x="745" y="232" class="wf-node-lbl" text-anchor="middle">CloseLedger (RAM)</text>
-              <text x="745" y="248" id="wfValClose" class="wf-node-val wf-node-val--ok" text-anchor="middle">0ms</text>
-              <text x="975" y="78" class="wf-node-lbl">FileNodeStore</text>
-              <text x="975" y="94" id="wfValStore" class="wf-node-val wf-node-val--ok">0ms</text>
-              <text x="975" y="182" class="wf-node-lbl">Bonneville FlatState</text>
-              <text x="975" y="198" id="wfValBonn" class="wf-node-val wf-node-val--ok">0ms</text>
-              <text x="998" y="252" class="wf-node-lbl">Disk Reloads</text>
-              <text x="998" y="266" id="wfValReloads" class="wf-node-val wf-node-val--ok">0</text>
+              <!-- Labels (hoverable groups) -->
+              <g data-tip-title="TLS Overlay Ingress" data-tip="All authenticated P2P messages arriving over mutual TLS from XRPL peers (proposals, validations, transactions, SHAMap ledger data).">
+                <text x="12" y="66" class="wf-node-lbl">TLS Overlay</text>
+                <text x="12" y="83" id="wfValTls" class="wf-node-val wf-node-val--blue">0</text>
+              </g>
+              <g data-tip-title="Open Tx Pool" data-tip="Transactions currently tracked for the active open ledger: applied candidates plus deferred and held retry transactions.">
+                <text x="12" y="136" class="wf-node-lbl">Tx Pool</text>
+                <text x="12" y="153" id="wfValPool" class="wf-node-val wf-node-val--lilac">0</text>
+              </g>
+              <g data-tip-title="Total Ingress" data-tip="Combined volume entering Challenger from the P2P TLS overlay and local transaction pool.">
+                <text x="128" y="252" class="wf-node-lbl">Ingress</text>
+                <text x="128" y="266" id="wfValIngress" class="wf-node-val">0</text>
+              </g>
+              <g data-tip-title="Priority Event Loop" data-tip="Two-tier biased event loop that prioritizes consensus ticks, proposals, and validations ahead of bulk transactions, GetLedger, and RPC floods. Shows max stall observed (ms).">
+                <text x="235" y="126" class="wf-node-lbl" text-anchor="middle">Priority Loop</text>
+                <text x="235" y="142" id="wfValLoop" class="wf-node-val wf-node-val--blue" text-anchor="middle">0ms stall</text>
+              </g>
+              <g data-tip-title="Unused / Stale Sync Nodes" data-tip="SHAMap nodes discarded because another peer delivered them first or a reply arrived after its peer slot timed out. Low values mean efficient EWMA peer scheduling.">
+                <text x="405" y="42" class="wf-node-lbl">Unused / Stale</text>
+                <text x="405" y="58" id="wfValUnused" class="wf-node-val wf-node-val--bad">0</text>
+              </g>
+              <g data-tip-title="Consensus &amp; 6-Shard Sync" data-tip="Off-loop 6-shard SHAMap fetch coordinator that verifies and grafts incoming state/tx tree branches in parallel with 1 in-flight slot per peer.">
+                <text x="395" y="182" class="wf-node-lbl" text-anchor="middle">Consensus &amp; Shards</text>
+                <text x="395" y="198" id="wfValSync" class="wf-node-val wf-node-val--ok" text-anchor="middle">0 nodes</text>
+              </g>
+              <g data-tip-title="Held / Deferred Transactions" data-tip="Transactions waiting for account sequence gaps or fee escalation (deferred during Establish or held for retry on the next open ledger). Replay is time-budgeted to 20ms/turn.">
+                <text x="570" y="92" class="wf-node-lbl">Held / Deferred</text>
+                <text x="570" y="108" id="wfValHeld" class="wf-node-val wf-node-val--warn">0</text>
+              </g>
+              <g data-tip-title="RCPA &amp; Tx Execution" data-tip="Proposals and validations processed by the RCPA consensus engine alongside multi-pass canonical transaction execution.">
+                <text x="560" y="232" class="wf-node-lbl" text-anchor="middle">RCPA + Tx Apply</text>
+                <text x="560" y="248" id="wfValRcpa" class="wf-node-val wf-node-val--ok" text-anchor="middle">0 vals</text>
+              </g>
+              <g data-tip-title="WrongLCL / Peer Timeouts" data-tip="Count of WrongLedger switches (recovering onto the network's preferred ledger) and peer fetch slot timeouts.">
+                <text x="755" y="152" class="wf-node-lbl">WrongLCL / Timeouts</text>
+                <text x="755" y="168" id="wfValWrong" class="wf-node-val wf-node-val--bad">0</text>
+              </g>
+              <g data-tip-title="CloseLedger (In-RAM CoW)" data-tip="Time to execute agreed transactions and seal immutable Copy-on-Write SHAMaps in RAM. Disk persistence is offloaded to ledger-writer so consensus continues immediately.">
+                <text x="745" y="232" class="wf-node-lbl" text-anchor="middle">CloseLedger (RAM)</text>
+                <text x="745" y="248" id="wfValClose" class="wf-node-val wf-node-val--ok" text-anchor="middle">0ms</text>
+              </g>
+              <g data-tip-title="FileNodeStore (Off-Loop)" data-tip="Dedicated ledger-writer OS thread persisting dirty SHAMap nodes and ledger headers to FileNodeStore without blocking consensus.">
+                <text x="975" y="78" class="wf-node-lbl">FileNodeStore</text>
+                <text x="975" y="94" id="wfValStore" class="wf-node-val wf-node-val--ok">0ms</text>
+              </g>
+              <g data-tip-title="Bonneville FlatState" data-tip="Flat key-value state engine updated incrementally via SHAMap diffs (and fast-forwarding across catch-up gaps) on the off-loop ledger-writer thread.">
+                <text x="975" y="182" class="wf-node-lbl">Bonneville FlatState</text>
+                <text x="975" y="198" id="wfValBonn" class="wf-node-val wf-node-val--ok">0ms</text>
+              </g>
+              <g data-tip-title="Full-Ledger Disk Reloads" data-tip="Cumulative full-ledger load_ledger disk reloads. Should stay 0 in steady state thanks to the 8-snapshot CoW tip cache and O(depth) direct leaf lookups.">
+                <text x="998" y="252" class="wf-node-lbl">Disk Reloads</text>
+                <text x="998" y="266" id="wfValReloads" class="wf-node-val wf-node-val--ok">0</text>
+              </g>
             </svg>
           </div>
           <div class="wf-tiles" id="wfTiles" aria-label="Subsystem sparkline tiles"></div>
         </div>
 
         <div class="rt-charts">
-          <div class="rt-chart">
+          <div class="rt-chart" data-tip-title="Live Throughput Chart" data-tip="Rolling 60-sample history of inbound overlay messages/sec (blue filled area) and SHAMap nodes applied/sec during sync &amp; catch-up (green line).">
             <div class="rt-chart__head">
-              <span class="rt-chart__title">Throughput (Live)</span>
+              <span class="rt-chart__title">Throughput (Live)<span class="info-dot">?</span></span>
               <div class="rt-chart__legend">
                 <span><i style="background:#7AA8FF"></i><b id="chLegMsg">0 msg/s</b></span>
                 <span><i style="background:#21E46B"></i><b id="chLegNodes">0 nodes/s</b></span>
@@ -464,9 +497,9 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
             </div>
             <canvas id="chartThroughput"></canvas>
           </div>
-          <div class="rt-chart">
+          <div class="rt-chart" data-tip-title="Critical-Path Latency Chart" data-tip="Rolling 60-sample history of in-RAM CloseLedger execution (green), off-loop FileNodeStore write (blue), and Bonneville FlatState diff apply (lilac) in milliseconds.">
             <div class="rt-chart__head">
-              <span class="rt-chart__title">Critical-Path Latency</span>
+              <span class="rt-chart__title">Critical-Path Latency<span class="info-dot">?</span></span>
               <div class="rt-chart__legend">
                 <span><i style="background:#21E46B"></i><b id="chLegClose">close 0ms</b></span>
                 <span><i style="background:#7AA8FF"></i><b id="chLegPersist">write 0ms</b></span>
@@ -475,9 +508,9 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
             </div>
             <canvas id="chartLatency"></canvas>
           </div>
-          <div class="rt-chart">
+          <div class="rt-chart" data-tip-title="Tail Stall &amp; Memory Chart" data-tip="Rolling 60-sample history of main event-loop max stall latency in ms (coral) and process resident memory RSS in MB (yellow). Flat lines mean healthy isolation.">
             <div class="rt-chart__head">
-              <span class="rt-chart__title">Tail Stall &amp; Memory</span>
+              <span class="rt-chart__title">Tail Stall &amp; Memory<span class="info-dot">?</span></span>
               <div class="rt-chart__legend">
                 <span><i style="background:#FF7A52"></i><b id="chLegStall">stall 0ms</b></span>
                 <span><i style="background:#E1DB26"></i><b id="chLegRss">0 MB</b></span>
@@ -488,13 +521,13 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
         </div>
 
         <div class="grid g2" style="margin-top:16px">
-          <div class="card">
-            <h3 class="h3">Overlay waterfall</h3>
+          <div class="card" data-tip-title="Overlay Waterfall" data-tip="Per-message-type breakdown of inbound P2P frames (Status, Proposals, Validations, Transactions, LedgerData) and live messages/sec rate.">
+            <h3 class="h3">Overlay waterfall<span class="info-dot">?</span></h3>
             <div class="fall" id="waterfall"></div>
             <div class="spark" id="msgSpark" aria-label="Overlay messages per second"></div>
           </div>
-          <div class="card">
-            <h3 class="h3">Open ledger path</h3>
+          <div class="card" data-tip-title="Open Ledger Path" data-tip="Funnel of transactions from first seen through open-ledger queuing, deferral, held retries, and applied candidates, alongside UNL quorum health.">
+            <h3 class="h3">Open ledger path<span class="info-dot">?</span></h3>
             <div class="fall" id="txPath"></div>
             <dl class="kv" id="unlKv" style="margin-top:14px"></dl>
           </div>
@@ -1287,19 +1320,21 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     const tilesEl = byId("wfTiles");
     if(tilesEl){
       const tileSpecs = [
-        { name: "net (in)", meta: (ov.tls_peer_count || 0) + " TLS", val: curMsgS.toFixed(1) + "/s", color: "#7AA8FF", data: hist.msgS },
-        { name: "sync", meta: "slots " + (sync.peer_slots_sent || 0), val: fmtNum(curNodesS) + "/s", color: "#21E46B", data: hist.nodesS },
-        { name: "consensus", meta: cons.phase || "—", val: (cons.prev_round_ms || 0) + "ms", color: "#A98BFF", data: hist.roundMs },
-        { name: "tx pool", meta: "held " + (open.held_tx_count || 0), val: String(open.candidate_tx_count || 0) + " tx", color: "#E1DB26", data: hist.txPool },
-        { name: "close", meta: "RAM CoW", val: (rt.last_close_ledger_ms || 0) + "ms", color: "#21E46B", data: hist.closeMs },
-        { name: "writer", meta: "off-loop", val: (rt.last_store_persist_ms || 0) + "ms", color: "#7AA8FF", data: hist.persistMs },
-        { name: "bonneville", meta: "#" + (ns.bonneville_latest_seq || 0), val: (ns.bonneville_last_apply_ms || 0) + "ms", color: "#70EE97", data: hist.bonnMs },
-        { name: "tail", meta: "rel " + reloads, val: (rt.event_loop_max_stall_ms || 0) + "ms", color: "#FF7A52", data: hist.stallMs },
-        { name: "memory", meta: "snaps " + (ns.in_memory_snapshots || 0), val: rssMb.toFixed(0) + " MB", color: "#E1DB26", data: hist.rssMb }
+        { name: "net (in)", meta: (ov.tls_peer_count || 0) + " TLS", val: curMsgS.toFixed(1) + "/s", color: "#7AA8FF", data: hist.msgS, tip: "Inbound P2P overlay frames per second across all active mutual-TLS peers." },
+        { name: "sync", meta: "slots " + (sync.peer_slots_sent || 0), val: fmtNum(curNodesS) + "/s", color: "#21E46B", data: hist.nodesS, tip: "SHAMap state & tx nodes fetched and verified per second by the 6-shard coordinator (1 in-flight slot per peer)." },
+        { name: "consensus", meta: cons.phase || "—", val: (cons.prev_round_ms || 0) + "ms", color: "#A98BFF", data: hist.roundMs, tip: "RCPA consensus phase and duration of the previous closed consensus round in milliseconds." },
+        { name: "tx pool", meta: "held " + (open.held_tx_count || 0), val: String(open.candidate_tx_count || 0) + " tx", color: "#E1DB26", data: hist.txPool, tip: "Candidate transactions applied to the open ledger plus held/deferred retry transactions waiting for next close." },
+        { name: "close", meta: "RAM CoW", val: (rt.last_close_ledger_ms || 0) + "ms", color: "#21E46B", data: hist.closeMs, tip: "Wall-clock time to execute transactions and seal immutable Copy-on-Write SHAMaps in RAM (disk writes are offloaded)." },
+        { name: "writer", meta: "off-loop", val: (rt.last_store_persist_ms || 0) + "ms", color: "#7AA8FF", data: hist.persistMs, tip: "Background ledger-writer OS thread time to persist dirty SHAMap nodes to FileNodeStore." },
+        { name: "bonneville", meta: "#" + (ns.bonneville_latest_seq || 0), val: (ns.bonneville_last_apply_ms || 0) + "ms", color: "#70EE97", data: hist.bonnMs, tip: "Bonneville FlatState incremental diff-apply time and latest committed ledger sequence." },
+        { name: "tail", meta: "rel " + reloads, val: (rt.event_loop_max_stall_ms || 0) + "ms", color: "#FF7A52", data: hist.stallMs, tip: "Worst-case main event-loop handler stall (ms) and cumulative full-ledger disk reloads (target: 0)." },
+        { name: "memory", meta: "snaps " + (ns.in_memory_snapshots || 0), val: rssMb.toFixed(0) + " MB", color: "#E1DB26", data: hist.rssMb, tip: "Process Resident Set Size (RSS) in MB and number of CoW-shared ledger snapshots held in RAM (cap: 8)." }
       ];
       clearEl(tilesEl);
       tileSpecs.forEach(function(spec){
         const tile = el("div", "wf-tile");
+        tile.setAttribute("data-tip-title", spec.name + " · " + spec.meta);
+        tile.setAttribute("data-tip", spec.tip);
         const top = el("div", "wf-tile__top");
         top.appendChild(el("span", "wf-tile__name", spec.name));
         top.appendChild(el("span", "wf-tile__meta", spec.meta));
@@ -1446,6 +1481,64 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     });
   });
   byId("rpcForm").addEventListener("submit", runRpc);
+
+  // Floating hover/focus info tooltip engine (zero-dependency, works on HTML & SVG)
+  const tipPop = el("div", "tip-pop");
+  tipPop.setAttribute("role", "tooltip");
+  const tipTitle = el("div", "tip-pop__t");
+  const tipBody = el("div", "tip-pop__b");
+  tipPop.appendChild(tipTitle);
+  tipPop.appendChild(tipBody);
+  document.body.appendChild(tipPop);
+
+  let activeTipTarget = null;
+  function positionTip(x, y){
+    const pad = 14;
+    const rect = tipPop.getBoundingClientRect();
+    let left = x + pad;
+    let top = y + pad;
+    if(left + rect.width > window.innerWidth - 10){
+      left = Math.max(10, x - rect.width - pad);
+    }
+    if(top + rect.height > window.innerHeight - 10){
+      top = Math.max(10, y - rect.height - pad);
+    }
+    tipPop.style.left = left + "px";
+    tipPop.style.top = top + "px";
+  }
+  function showTip(target, x, y){
+    const text = target.getAttribute("data-tip");
+    if(!text) return;
+    const title = target.getAttribute("data-tip-title") || "";
+    tipTitle.textContent = title;
+    tipTitle.style.display = title ? "block" : "none";
+    tipBody.textContent = text;
+    tipPop.classList.add("is-vis");
+    positionTip(x, y);
+  }
+  function hideTip(){
+    activeTipTarget = null;
+    tipPop.classList.remove("is-vis");
+  }
+  document.addEventListener("mouseover", function(ev){
+    const t = ev.target && ev.target.closest ? ev.target.closest("[data-tip]") : null;
+    if(t){
+      activeTipTarget = t;
+      showTip(t, ev.clientX, ev.clientY);
+    } else if(activeTipTarget){
+      hideTip();
+    }
+  });
+  document.addEventListener("mousemove", function(ev){
+    if(activeTipTarget){
+      positionTip(ev.clientX, ev.clientY);
+    }
+  });
+  document.addEventListener("mouseout", function(ev){
+    if(!activeTipTarget) return;
+    const rel = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest("[data-tip]") : null;
+    if(!rel) hideTip();
+  });
 
   pollTelemetry();
   setPollInterval(2000);
