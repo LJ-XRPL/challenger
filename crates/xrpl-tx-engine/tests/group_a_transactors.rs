@@ -1883,7 +1883,9 @@ fn escrow_cryptoconditions_deposit_auth_self_escrow_and_fee_scaling() {
     );
     view.header_mut().parent_close_time = 50;
 
-    // 1. Preflight checks: non-XRP amount -> TemBadAmount; CancelAfter <= FinishAfter -> TemBadExpiration;
+    // 1. Preflight checks: non-XRP amount -> TemBadAmount when TokenEscrow is disabled,
+    //    TecNoPermission when TokenEscrow is enabled without lsfAllowTrustLineLocking;
+    //    CancelAfter <= FinishAfter -> TemBadExpiration;
     //    CancelAfter only without Condition -> TemMalformed; malformed Condition -> TemMalformed.
     let mut tx_iou = base_tx(TransactionType::EscrowCreate, alice, 1, 10);
     tx_iou.set_account(sf::DESTINATION, bob).unwrap();
@@ -1894,11 +1896,23 @@ fn escrow_cryptoconditions_deposit_auth_self_escrow_and_fee_scaling() {
         )
         .unwrap();
     tx_iou.set_u32(sf::FINISH_AFTER, 100).unwrap();
+    let signed_iou = sign_tx(tx_iou, &apk, &ask);
+    let mut view_no_token_escrow = view.clone();
+    let mut rules_no_te = view.rules().clone();
+    rules_no_te.disable(&feature_ids::TOKEN_ESCROW);
+    view_no_token_escrow.set_rules(rules_no_te);
     assert_eq!(
-        apply_transaction(&mut view, sign_tx(tx_iou, &apk, &ask), ApplyFlags::NONE)
+        apply_transaction(&mut view_no_token_escrow, signed_iou.clone(), ApplyFlags::NONE)
             .unwrap()
             .ter,
         TER::TemBadAmount
+    );
+    let mut view_with_te = view.clone();
+    assert_eq!(
+        apply_transaction(&mut view_with_te, signed_iou, ApplyFlags::NONE)
+            .unwrap()
+            .ter,
+        TER::TecNoPermission
     );
 
     let mut tx_exp = base_tx(TransactionType::EscrowCreate, alice, 1, 10);

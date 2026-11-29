@@ -994,7 +994,12 @@ pub fn mpt_send(
             return Ok(TER::TecInsufficientFunds);
         }
         view.credit_hook_mpt(sender, receiver, &mpt_id, amt, bal, available);
-        sle_tok.set_u64(sf::MPT_AMOUNT, bal - amt)?;
+        let next_bal = bal - amt;
+        if next_bal == 0 {
+            sle_tok.remove(&sf::MPT_AMOUNT);
+        } else {
+            sle_tok.set_u64(sf::MPT_AMOUNT, next_bal)?;
+        }
         view.update(tok_k.key, sle_tok)?;
     }
 

@@ -1494,7 +1494,7 @@ fn clawback_mpt_permissions_locked_partial_and_outstanding_invariant() {
     );
     assert_eq!(
         view.read(&tok_k).unwrap().unwrap().get_u64(&sf::MPT_AMOUNT),
-        Some(0)
+        None
     );
     assert_eq!(
         view.read(&iss_k)

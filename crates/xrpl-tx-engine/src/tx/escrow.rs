@@ -4,13 +4,20 @@
 //! Matches `rippled`'s `EscrowCreate.cpp`, `EscrowFinish.cpp`, `EscrowCancel.cpp`,
 //! `Condition.cpp`, `Fulfillment.cpp`, `PreimageSha256.h`, and `utils.h`.
 
-use xrpl_codec::{sf, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N};
+use xrpl_codec::{sf, LedgerEntryType, STAmount, STObject, K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE_N};
+use xrpl_crypto::AccountId;
 
 use crate::amendments::feature_ids;
 use crate::directory::{owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
-use crate::flags::LSF_DEPOSIT_AUTH;
-use crate::helpers::{check_destination_and_tag, is_pseudo_account, read_account};
+use crate::flags::{
+    LSF_ALLOW_TRUST_LINE_LOCKING, LSF_DEPOSIT_AUTH, LSF_MPT_CAN_ESCROW, LSF_MPT_LOCKED,
+};
+use crate::helpers::{
+    account_holds, check_destination_and_tag, divide_rate, is_frozen, is_mpt_frozen,
+    is_pseudo_account, mpt_transfer_rate, read_account, ripple_credit, transfer_rate,
+    FreezeHandling, SpendableHandling, QUALITY_ONE,
+};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{
@@ -496,6 +503,14 @@ impl Transactor for EscrowCreate {
                     return TER::TemBadAmount;
                 }
             }
+            Some(amt @ (STAmount::Iou { .. } | STAmount::Mpt { .. })) => {
+                if !ctx.rules.enabled(&feature_ids::TOKEN_ESCROW)
+                    || amt.is_negative()
+                    || amt.is_zero()
+                {
+                    return TER::TemBadAmount;
+                }
+            }
             _ => return TER::TemBadAmount,
         }
 
@@ -567,12 +582,17 @@ impl Transactor for EscrowCreate {
             return Ok(TER::TefInternal);
         };
 
-        let amount_drops = match ctx.tx.get_amount(&sf::AMOUNT) {
-            Some(STAmount::Xrp { drops, negative }) if !negative && drops > 0 => drops,
+        let amount = match ctx.tx.get_amount(&sf::AMOUNT) {
+            Some(a) if !a.is_negative() && !a.is_zero() => a,
             _ => return Ok(TER::TemBadAmount),
         };
+        let is_xrp = matches!(amount, STAmount::Xrp { .. });
+        if !is_xrp && !ctx.view.rules().enabled(&feature_ids::TOKEN_ESCROW) {
+            return Ok(TER::TemBadAmount);
+        }
 
-        // EscrowCreate checks post-fee Balance (`sle.Balance`) against reserve(+1) and balance - amount >= reserve(+1).
+        // EscrowCreate checks post-fee Balance (`sle.Balance`) against reserve(+1) and
+        // (for XRP) balance - amount >= reserve(+1).
         let balance = match sle.get_amount(&sf::BALANCE) {
             Some(STAmount::Xrp { drops, negative }) if !negative => drops,
             _ => 0,
@@ -595,8 +615,10 @@ impl Transactor for EscrowCreate {
             &sle,
             if sponsor.is_some() { 0 } else { reserve_n },
         );
-        if balance < amount_drops || balance - amount_drops < source_reserve {
-            return Ok(TER::TecUnfunded);
+        if let STAmount::Xrp { drops, .. } = amount {
+            if balance < drops || balance - drops < source_reserve {
+                return Ok(TER::TecUnfunded);
+            }
         }
 
         let dest = ctx
@@ -610,6 +632,103 @@ impl Transactor for EscrowCreate {
             check_destination_and_tag(&dest_sle, ctx.tx.contains(&sf::DESTINATION_TAG));
         if !dst_tag_ter.is_tes_success() {
             return Ok(dst_tag_ter);
+        }
+
+        // TokenEscrow (XLS-85d): validate issuer/lock flags and lock IOU or MPT funds.
+        let mut escrow_issuer: Option<AccountId> = None;
+        let mut escrow_transfer_rate: Option<u32> = None;
+        match amount {
+            STAmount::Xrp { .. } => {}
+            STAmount::Iou {
+                currency, issuer, ..
+            } => {
+                let Some(issuer_sle) = ctx.view.read(&Keylet::account(&issuer))? else {
+                    return Ok(TER::TecNoIssuer);
+                };
+                if acct != issuer && !issuer_sle.is_flag(LSF_ALLOW_TRUST_LINE_LOCKING) {
+                    return Ok(TER::TecNoPermission);
+                }
+                if acct != issuer {
+                    if is_frozen(ctx.view, &acct, &currency, &issuer)? {
+                        return Ok(TER::TecFrozen);
+                    }
+                    let held = account_holds(
+                        ctx.view,
+                        &acct,
+                        &currency,
+                        &issuer,
+                        FreezeHandling::ZeroIfFrozen,
+                        SpendableHandling::OnlyBalance,
+                    )?;
+                    if held < amount {
+                        return Ok(TER::TecInsufficientFunds);
+                    }
+                }
+                let ter = ripple_credit(ctx.view, &acct, &issuer, &amount)?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
+                let rate = transfer_rate(ctx.view, &issuer)?;
+                if rate != QUALITY_ONE && acct != issuer && dest != issuer {
+                    escrow_transfer_rate = Some(rate as u32);
+                }
+                escrow_issuer = Some(issuer);
+            }
+            STAmount::Mpt { value, mpt_id, .. } => {
+                let iss_k = Keylet::mptoken_issuance(&mpt_id);
+                let Some(mut iss_sle) = ctx.view.peek(&iss_k)? else {
+                    return Ok(TER::TecObjectNotFound);
+                };
+                let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                if !iss_sle.is_flag(LSF_MPT_CAN_ESCROW) {
+                    return Ok(TER::TecNoPermission);
+                }
+                if acct != issuer && is_mpt_frozen(ctx.view, &acct, &mpt_id)? {
+                    return Ok(TER::TecLocked);
+                }
+                let locked_iss = iss_sle.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
+                let Some(new_locked_iss) = locked_iss.checked_add(value) else {
+                    return Ok(TER::TecInternal);
+                };
+                if acct == issuer {
+                    let outstanding = iss_sle.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+                    let max_amt = iss_sle
+                        .get_u64(&sf::MAXIMUM_AMOUNT)
+                        .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
+                    if value > max_amt || outstanding > max_amt.saturating_sub(value) {
+                        return Ok(TER::TecInsufficientFunds);
+                    }
+                    iss_sle.set_u64(sf::OUTSTANDING_AMOUNT, outstanding + value)?;
+                } else {
+                    let tok_k = Keylet::mptoken(&iss_k.key, &acct);
+                    let Some(mut tok_sle) = ctx.view.peek(&tok_k)? else {
+                        return Ok(TER::TecObjectNotFound);
+                    };
+                    if tok_sle.is_flag(LSF_MPT_LOCKED) {
+                        return Ok(TER::TecLocked);
+                    }
+                    let bal = tok_sle.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+                    if bal < value {
+                        return Ok(TER::TecInsufficientFunds);
+                    }
+                    let next_bal = bal - value;
+                    if next_bal == 0 {
+                        tok_sle.remove(&sf::MPT_AMOUNT);
+                    } else {
+                        tok_sle.set_u64(sf::MPT_AMOUNT, next_bal)?;
+                    }
+                    let tok_locked = tok_sle.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
+                    tok_sle.set_u64(sf::LOCKED_AMOUNT, tok_locked.saturating_add(value))?;
+                    ctx.view.update(tok_k.key, tok_sle)?;
+                }
+                iss_sle.set_u64(sf::LOCKED_AMOUNT, new_locked_iss)?;
+                ctx.view.update(iss_k.key, iss_sle)?;
+                let rate = mpt_transfer_rate(ctx.view, &mpt_id)?;
+                if rate != u64::from(QUALITY_ONE) && acct != issuer && dest != issuer {
+                    escrow_transfer_rate = Some(rate as u32);
+                }
+                escrow_issuer = Some(issuer);
+            }
         }
 
         let escrow_seq = match ctx.tx.get_u32(&sf::SEQUENCE) {
@@ -629,16 +748,34 @@ impl Transactor for EscrowCreate {
         } else {
             None
         };
+        let issuer_node = if let Some(issuer) = escrow_issuer {
+            if issuer != acct && issuer != dest {
+                let Some(page) = owner_dir_add(ctx.view, &issuer, escrow_k.key)? else {
+                    return Ok(TER::TecDirFull);
+                };
+                Some(page)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let mut escrow_sle = STObject::new();
         escrow_sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Escrow.as_u16())?;
         escrow_sle.set_u32(sf::FLAGS, 0)?;
         escrow_sle.set_account(sf::ACCOUNT, acct)?;
         escrow_sle.set_account(sf::DESTINATION, dest)?;
-        escrow_sle.set_amount(sf::AMOUNT, STAmount::xrp(amount_drops)?)?;
+        escrow_sle.set_amount(sf::AMOUNT, amount)?;
         escrow_sle.set_u64(sf::OWNER_NODE, owner_node)?;
         if let Some(dn) = dest_node {
             escrow_sle.set_u64(sf::DESTINATION_NODE, dn)?;
+        }
+        if let Some(inode) = issuer_node {
+            escrow_sle.set_u64(sf::ISSUER_NODE, inode)?;
+        }
+        if let Some(tr) = escrow_transfer_rate {
+            escrow_sle.set_u32(sf::TRANSFER_RATE, tr)?;
         }
         if let Some(code) = ctx.tx.get_vl(&sf::BYTECODE) {
             escrow_sle.set_vl(sf::BYTECODE, code.to_vec())?;
@@ -672,8 +809,10 @@ impl Transactor for EscrowCreate {
 
         ctx.view.insert(escrow_k.key, escrow_sle)?;
 
-        sle.set_amount(sf::BALANCE, STAmount::xrp(balance - amount_drops)?)?;
-        ctx.view.update(acct_k.key, sle)?;
+        if let STAmount::Xrp { drops, .. } = amount {
+            sle.set_amount(sf::BALANCE, STAmount::xrp(balance - drops)?)?;
+            ctx.view.update(acct_k.key, sle)?;
+        }
         adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), reserve_n)?;
 
         Ok(TER::TesSuccess)
@@ -803,23 +942,103 @@ impl Transactor for EscrowFinish {
             }
         }
 
-        let amount_drops = match escrow.get_amount(&sf::AMOUNT) {
-            Some(STAmount::Xrp { drops, negative }) if !negative => drops,
+        let Some(amount) = escrow.get_amount(&sf::AMOUNT) else {
+            return Err(TxEngineError::CorruptLedgerState(
+                "missing escrow amount".to_string(),
+            ));
+        };
+        if let Some(issuer_node) = escrow.get_u64(&sf::ISSUER_NODE) {
+            let issuer = match amount {
+                STAmount::Iou { issuer, .. } => Some(issuer),
+                STAmount::Mpt { mpt_id, .. } => Some(AccountId::from_slice(&mpt_id[4..24])?),
+                STAmount::Xrp { .. } => None,
+            };
+            if let Some(issuer) = issuer {
+                if !owner_dir_remove(ctx.view, &issuer, issuer_node, &escrow_k.key, true)? {
+                    return Ok(TER::TefBadLedger);
+                }
+            }
+        }
+
+        match amount {
+            STAmount::Xrp {
+                drops: amount_drops,
+                negative: false,
+            } => {
+                let cur_bal = match dest_sle.get_amount(&sf::BALANCE) {
+                    Some(STAmount::Xrp { drops, negative }) if !negative => drops,
+                    _ => 0,
+                };
+                dest_sle.set_amount(
+                    sf::BALANCE,
+                    STAmount::xrp(cur_bal.saturating_add(amount_drops))?,
+                )?;
+                ctx.view.update(dest_k.key, dest_sle)?;
+            }
+            STAmount::Iou { issuer, .. } => {
+                let rate = escrow.get_u32(&sf::TRANSFER_RATE).unwrap_or(QUALITY_ONE);
+                let delivered =
+                    if rate != 0 && rate != QUALITY_ONE && escrow_owner != issuer && dest_id != issuer
+                    {
+                        divide_rate(&amount, rate, false)?
+                    } else {
+                        amount
+                    };
+                let ter = ripple_credit(ctx.view, &issuer, &dest_id, &delivered)?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
+            }
+            STAmount::Mpt {
+                value,
+                mpt_id,
+                negative: false,
+            } => {
+                let iss_k = Keylet::mptoken_issuance(&mpt_id);
+                let Some(mut iss_sle) = ctx.view.peek(&iss_k)? else {
+                    return Ok(TER::TecObjectNotFound);
+                };
+                let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                let iss_locked = iss_sle.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
+                let next_iss_locked = iss_locked.saturating_sub(value);
+                if next_iss_locked == 0 {
+                    iss_sle.remove(&sf::LOCKED_AMOUNT);
+                } else {
+                    iss_sle.set_u64(sf::LOCKED_AMOUNT, next_iss_locked)?;
+                }
+                if escrow_owner != issuer {
+                    let src_tok_k = Keylet::mptoken(&iss_k.key, &escrow_owner);
+                    if let Some(mut src_tok) = ctx.view.peek(&src_tok_k)? {
+                        let tok_locked = src_tok.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
+                        let next_tok_locked = tok_locked.saturating_sub(value);
+                        if next_tok_locked == 0 {
+                            src_tok.remove(&sf::LOCKED_AMOUNT);
+                        } else {
+                            src_tok.set_u64(sf::LOCKED_AMOUNT, next_tok_locked)?;
+                        }
+                        ctx.view.update(src_tok_k.key, src_tok)?;
+                    }
+                }
+                if dest_id == issuer {
+                    let out = iss_sle.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+                    iss_sle.set_u64(sf::OUTSTANDING_AMOUNT, out.saturating_sub(value))?;
+                } else {
+                    let dst_tok_k = Keylet::mptoken(&iss_k.key, &dest_id);
+                    let Some(mut dst_tok) = ctx.view.peek(&dst_tok_k)? else {
+                        return Ok(TER::TecNoAuth);
+                    };
+                    let bal = dst_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+                    dst_tok.set_u64(sf::MPT_AMOUNT, bal.saturating_add(value))?;
+                    ctx.view.update(dst_tok_k.key, dst_tok)?;
+                }
+                ctx.view.update(iss_k.key, iss_sle)?;
+            }
             _ => {
                 return Err(TxEngineError::CorruptLedgerState(
-                    "non-XRP or missing escrow amount".to_string(),
+                    "invalid negative escrow amount".to_string(),
                 ));
             }
-        };
-        let cur_bal = match dest_sle.get_amount(&sf::BALANCE) {
-            Some(STAmount::Xrp { drops, negative }) if !negative => drops,
-            _ => 0,
-        };
-        dest_sle.set_amount(
-            sf::BALANCE,
-            STAmount::xrp(cur_bal.saturating_add(amount_drops))?,
-        )?;
-        ctx.view.update(dest_k.key, dest_sle)?;
+        }
 
         // Update destination Balance BEFORE adjusting owner count so self-escrows do not clobber Balance.
         let reserve_n = escrow_owner_count(escrow.get_vl(&sf::BYTECODE));
@@ -890,28 +1109,92 @@ impl Transactor for EscrowCancel {
             }
         }
 
-        let amount_drops = match escrow.get_amount(&sf::AMOUNT) {
-            Some(STAmount::Xrp { drops, negative }) if !negative => drops,
+        let Some(amount) = escrow.get_amount(&sf::AMOUNT) else {
+            return Err(TxEngineError::CorruptLedgerState(
+                "missing escrow amount".to_string(),
+            ));
+        };
+        if let Some(issuer_node) = escrow.get_u64(&sf::ISSUER_NODE) {
+            let issuer = match amount {
+                STAmount::Iou { issuer, .. } => Some(issuer),
+                STAmount::Mpt { mpt_id, .. } => Some(AccountId::from_slice(&mpt_id[4..24])?),
+                STAmount::Xrp { .. } => None,
+            };
+            if let Some(issuer) = issuer {
+                if !owner_dir_remove(ctx.view, &issuer, issuer_node, &escrow_k.key, true)? {
+                    return Ok(TER::TefBadLedger);
+                }
+            }
+        }
+
+        match amount {
+            STAmount::Xrp {
+                drops: amount_drops,
+                negative: false,
+            } => {
+                let owner_k = Keylet::account(&escrow_owner);
+                let Some(mut owner_sle) = ctx.view.peek(&owner_k)? else {
+                    return Ok(TER::TefBadLedger);
+                };
+                let cur_bal = match owner_sle.get_amount(&sf::BALANCE) {
+                    Some(STAmount::Xrp { drops, negative }) if !negative => drops,
+                    _ => 0,
+                };
+                owner_sle.set_amount(
+                    sf::BALANCE,
+                    STAmount::xrp(cur_bal.saturating_add(amount_drops))?,
+                )?;
+                ctx.view.update(owner_k.key, owner_sle)?;
+            }
+            STAmount::Iou { issuer, .. } => {
+                let ter = ripple_credit(ctx.view, &issuer, &escrow_owner, &amount)?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
+            }
+            STAmount::Mpt {
+                value,
+                mpt_id,
+                negative: false,
+            } => {
+                let iss_k = Keylet::mptoken_issuance(&mpt_id);
+                let Some(mut iss_sle) = ctx.view.peek(&iss_k)? else {
+                    return Ok(TER::TecObjectNotFound);
+                };
+                let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                let iss_locked = iss_sle.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
+                let next_iss_locked = iss_locked.saturating_sub(value);
+                if next_iss_locked == 0 {
+                    iss_sle.remove(&sf::LOCKED_AMOUNT);
+                } else {
+                    iss_sle.set_u64(sf::LOCKED_AMOUNT, next_iss_locked)?;
+                }
+                if escrow_owner == issuer {
+                    let out = iss_sle.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+                    iss_sle.set_u64(sf::OUTSTANDING_AMOUNT, out.saturating_sub(value))?;
+                } else {
+                    let src_tok_k = Keylet::mptoken(&iss_k.key, &escrow_owner);
+                    if let Some(mut src_tok) = ctx.view.peek(&src_tok_k)? {
+                        let tok_locked = src_tok.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
+                        let next_tok_locked = tok_locked.saturating_sub(value);
+                        if next_tok_locked == 0 {
+                            src_tok.remove(&sf::LOCKED_AMOUNT);
+                        } else {
+                            src_tok.set_u64(sf::LOCKED_AMOUNT, next_tok_locked)?;
+                        }
+                        let bal = src_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+                        src_tok.set_u64(sf::MPT_AMOUNT, bal.saturating_add(value))?;
+                        ctx.view.update(src_tok_k.key, src_tok)?;
+                    }
+                }
+                ctx.view.update(iss_k.key, iss_sle)?;
+            }
             _ => {
                 return Err(TxEngineError::CorruptLedgerState(
-                    "non-XRP or missing escrow amount".to_string(),
+                    "invalid negative escrow amount".to_string(),
                 ));
             }
-        };
-
-        let owner_k = Keylet::account(&escrow_owner);
-        let Some(mut owner_sle) = ctx.view.peek(&owner_k)? else {
-            return Ok(TER::TefBadLedger);
-        };
-        let cur_bal = match owner_sle.get_amount(&sf::BALANCE) {
-            Some(STAmount::Xrp { drops, negative }) if !negative => drops,
-            _ => 0,
-        };
-        owner_sle.set_amount(
-            sf::BALANCE,
-            STAmount::xrp(cur_bal.saturating_add(amount_drops))?,
-        )?;
-        ctx.view.update(owner_k.key, owner_sle)?;
+        }
 
         let reserve_n = escrow_owner_count(escrow.get_vl(&sf::BYTECODE));
         crate::tx::sponsor::decrease_owner_count_for_object(
