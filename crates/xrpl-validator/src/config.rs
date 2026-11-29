@@ -165,6 +165,8 @@ pub struct InitArgs {
     pub cluster: usize,
     /// Mark config for standalone single-node operation.
     pub standalone: bool,
+    /// Optional deployment topology (`shielded-validator`).
+    pub topology: Option<String>,
     /// Overwrite existing `xrpld.cfg` files if present.
     pub force: bool,
     /// Print `init` help.
@@ -182,6 +184,7 @@ impl Default for InitArgs {
             peer_tls: TransportMode::Tls,
             cluster: 1,
             standalone: false,
+            topology: None,
             force: false,
             help: false,
         }
@@ -295,6 +298,15 @@ impl InitArgs {
                     parsed.cluster = parse_positive_quorum(&s["--cluster=".len()..])?;
                 }
                 "--standalone" | "-a" => parsed.standalone = true,
+                "--topology" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing topology name after --topology".to_owned())
+                    })?;
+                    parsed.topology = Some(val);
+                }
+                s if s.starts_with("--topology=") => {
+                    parsed.topology = Some(s["--topology=".len()..].to_owned());
+                }
                 "--force" | "-f" => parsed.force = true,
                 "--help" | "-h" => parsed.help = true,
                 other => {
@@ -319,13 +331,14 @@ impl InitArgs {
          \x20 --peer-ip <ip>        Peer bind IP (default: 127.0.0.1)\n\
          \x20 --peer-tls[=MODE]     Transport mode plain|tls|auto (default: tls)\n\
          \x20 --cluster [N]         Initialize N-node TLS UNL mesh (default 5 if bare)\n\
+         \x20 --topology <NAME>     Generate production topology (e.g. shielded-validator)\n\
          \x20 -a, --standalone      Configure single-node standalone mode\n\
          \x20 -f, --force           Overwrite existing xrpld.cfg files\n\
          \x20 -h, --help            Show init help\n"
     }
 }
 
-/// Top-level CLI dispatch command (`Run`, `Init`, or `PeerProbe`).
+/// Top-level CLI dispatch command (`Run`, `Init`, `PeerProbe`, or `Ops`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Run a validator node.
@@ -334,11 +347,17 @@ pub enum CliCommand {
     Init(InitArgs),
     /// Dial one peer over TLS with a throwaway key and report what it sends.
     PeerProbe(PeerProbeArgs),
+    /// Operator tooling subcommands (`doctor`, `keys`, `watch`, `shadow`, `amendments`, `snapshot`, `upgrade`).
+    Ops {
+        /// Subcommand name.
+        subcommand: String,
+        /// Remaining CLI arguments.
+        args: Vec<String>,
+    },
 }
 
 impl CliCommand {
-    /// Parses CLI arguments into [`CliCommand::Init`], [`CliCommand::PeerProbe`], or
-    /// [`CliCommand::Run`].
+    /// Parses CLI arguments into [`CliCommand`].
     pub fn parse_from<I, S>(args: I) -> Result<Self, ValidatorError>
     where
         I: IntoIterator<Item = S>,
@@ -348,6 +367,13 @@ impl CliCommand {
         match items.first().map(String::as_str) {
             Some("init") => Ok(Self::Init(InitArgs::parse_from(&items[1..])?)),
             Some("peer-probe") => Ok(Self::PeerProbe(PeerProbeArgs::parse_from(&items[1..])?)),
+            Some(
+                sub @ ("doctor" | "keys" | "watch" | "shadow" | "amendments" | "snapshot"
+                | "upgrade"),
+            ) => Ok(Self::Ops {
+                subcommand: (*sub).to_owned(),
+                args: items[1..].to_vec(),
+            }),
             Some("--init") => {
                 let mut rest = items[1..].to_vec();
                 if let Some(first) = rest.first() {

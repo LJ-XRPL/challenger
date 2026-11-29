@@ -1553,11 +1553,13 @@ name = "xrpl-validator"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "openssl",
  "rayon",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-openssl",
  "tracing",
  "tracing-subscriber",
  "xrpl-bonneville",

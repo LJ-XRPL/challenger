@@ -90,6 +90,14 @@ pub struct InitSummary {
 /// Generates validator keypair(s), `db/nudb` data directories, and ready-to-run `xrpld.cfg`
 /// configuration file(s) with TLS and all 96 mainnet amendments.
 pub fn run_init(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
+    if let Some(topo) = args.topology.as_deref() {
+        return match topo {
+            "shielded-validator" => init_shielded_validator_topology(args),
+            other => Err(ValidatorError::Config(format!(
+                "unknown --topology `{other}` (supported: shielded-validator)"
+            ))),
+        };
+    }
     if args.cluster == 0 {
         return Err(ValidatorError::Config("--cluster must be >= 1".to_owned()));
     }
@@ -279,6 +287,141 @@ fn render_xrpld_cfg(
         let _ = writeln!(out, "{} {}", info.id, info.name);
     }
     out
+}
+
+/// Generates a production 3-node shielded-validator topology:
+/// `hub-1` (public stock), `hub-2` (public stock), and `validator-private` (`[peer_private] 1`,
+/// peering ONLY with `hub-1` and `hub-2`), plus `docker-compose.yml` and `ufw-hardening.sh`.
+fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
+    let roles = [("hub-1", false, 51235u16, 5005u16), ("hub-2", false, 51236, 5006), ("validator-private", true, 51237, 5007)];
+    let mut nodes = Vec::with_capacity(3);
+    let mut fixed_validator_peers = Vec::new();
+    let mut hub_keys = Vec::new();
+
+    for (idx, &(name, is_validator, peer_port, rpc_port)) in roles.iter().enumerate() {
+        let dir = args.dir.join(name);
+        let cfg_path = dir.join("xrpld.cfg");
+        if !args.force && cfg_path.exists() {
+            return Err(ValidatorError::Config(format!(
+                "config already exists at `{}`; pass --force to overwrite",
+                cfg_path.display()
+            )));
+        }
+        fs::create_dir_all(dir.join("db/nudb"))?;
+        let seed = Seed::random();
+        let (pub_key, _) = seed.derive_node_keypair(KeyType::Secp256k1)?;
+        let seed_b58 = seed.to_base58();
+
+        let mut cfg = String::new();
+        let _ = writeln!(cfg, "# Challenger shielded-validator topology — {name}");
+        let _ = writeln!(cfg, "[server]\nport_rpc_admin_local\nport_peer\n");
+        let _ = writeln!(
+            cfg,
+            "[port_rpc_admin_local]\nport = {rpc_port}\nip = 127.0.0.1\nadmin = 127.0.0.1\nprotocol = http\n"
+        );
+        let bind_ip = if is_validator { "0.0.0.0" } else { "0.0.0.0" };
+        let _ = writeln!(
+            cfg,
+            "[port_peer]\nport = {peer_port}\nip = {bind_ip}\nprotocol = peer\n"
+        );
+        let _ = writeln!(cfg, "[node_db]\ntype=bonneville\npath=/data/db/bonneville\n");
+        let _ = writeln!(cfg, "[database_path]\n/data/db\n");
+        let _ = writeln!(cfg, "[peer_tls]\ntls\n");
+        if is_validator {
+            let _ = writeln!(cfg, "[peer_private]\n1\n");
+            let _ = writeln!(cfg, "[validation_seed]\n{seed_b58}\n");
+            let _ = writeln!(cfg, "[ips_fixed]\nhub-1 51235\nhub-2 51236\n");
+        } else {
+            let _ = writeln!(cfg, "[ips]\nr.ripple.com 51235\ns1.ripple.com 51235\n");
+            let _ = writeln!(cfg, "[ips_fixed]\nvalidator-private 51237\n");
+            fixed_validator_peers.push(format!("{name} {peer_port}"));
+            hub_keys.push(pub_key.to_base58());
+        }
+        let _ = writeln!(cfg, "[amendments]");
+        for a in AMENDMENTS_96 {
+            let _ = writeln!(cfg, "{} {}", hex::encode_upper(a.id.as_bytes()), a.name);
+        }
+        fs::write(&cfg_path, cfg)?;
+
+        nodes.push(InitNodeInfo {
+            index: idx,
+            dir,
+            config_path: cfg_path,
+            public_key: pub_key,
+            rpc_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), rpc_port),
+            peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer_port),
+            dashboard_url: format!("http://127.0.0.1:{rpc_port}/dashboard"),
+        });
+    }
+
+    let compose = r#"services:
+  hub-1:
+    image: ghcr.io/lj-xrpl/challenger:latest
+    command: ["--conf", "/data/xrpld.cfg", "--net"]
+    ports:
+      - "51235:51235"
+      - "127.0.0.1:5005:5005"
+    volumes:
+      - ./hub-1:/data
+    networks: [public_net, validator_internal]
+    restart: unless-stopped
+
+  hub-2:
+    image: ghcr.io/lj-xrpl/challenger:latest
+    command: ["--conf", "/data/xrpld.cfg", "--net"]
+    ports:
+      - "51236:51236"
+      - "127.0.0.1:5006:5006"
+    volumes:
+      - ./hub-2:/data
+    networks: [public_net, validator_internal]
+    restart: unless-stopped
+
+  validator-private:
+    image: ghcr.io/lj-xrpl/challenger:latest
+    command: ["--conf", "/data/xrpld.cfg", "--net"]
+    ports:
+      - "127.0.0.1:5007:5007"
+    volumes:
+      - ./validator-private:/data
+    networks: [validator_internal]
+    restart: unless-stopped
+
+networks:
+  public_net:
+  validator_internal:
+    internal: true
+"#;
+    fs::write(args.dir.join("docker-compose.yml"), compose)?;
+
+    let ufw = r#"#!/usr/bin/env bash
+set -euo pipefail
+# Shielded XRPL validator firewall rules: expose ONLY hub P2P ports publicly.
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow 22/tcp comment 'SSH'
+ufw allow 51235/tcp comment 'Challenger hub-1 P2P'
+ufw allow 51236/tcp comment 'Challenger hub-2 P2P'
+# Validator P2P (51237) and RPC/Dashboard (5005-5007) stay loopback / internal-only.
+ufw --force enable
+ufw status verbose
+"#;
+    fs::write(args.dir.join("ufw-hardening.sh"), ufw)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(
+            args.dir.join("ufw-hardening.sh"),
+            fs::Permissions::from_mode(0o755),
+        );
+    }
+
+    Ok(InitSummary {
+        root_dir: args.dir.clone(),
+        cluster_size: nodes.len(),
+        peer_tls: TransportMode::Tls,
+        nodes,
+    })
 }
 
 #[cfg(test)]

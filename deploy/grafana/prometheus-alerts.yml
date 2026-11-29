@@ -1,0 +1,43 @@
+groups:
+  - name: challenger_validator
+    interval: 15s
+    rules:
+      - alert: ChallengerValidatorDown
+        expr: up{job="challenger"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Challenger validator metrics endpoint is down ({{ $labels.instance }})"
+
+      - alert: ChallengerValidatedTipLagging
+        expr: xrpl_validated_tip_lag_ledgers >= 3
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Challenger validated tip is {{ $value }} ledgers behind peers"
+
+      - alert: ChallengerWrongLedgerBurst
+        expr: increase(xrpl_wrong_ledger_switches_total[5m]) >= 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Challenger switched ledgers {{ $value }} times in 5m (check clock skew / peers)"
+
+      - alert: ChallengerEventLoopStall
+        expr: xrpl_event_loop_max_stall_ms > 250
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Challenger event loop stall reached {{ $value }}ms"
+
+      - alert: ChallengerLedgerHistoryGap
+        expr: xrpl_complete_ledgers_gaps > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Challenger has {{ $value }} gap(s) in complete_ledgers"

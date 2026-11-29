@@ -1,0 +1,107 @@
+{
+  "title": "Challenger XRPL Validator",
+  "uid": "challenger-xrpl-validator",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Validated Tip Lag (Ledgers)",
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "xrpl_validated_tip_lag_ledgers", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 2 },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Last Ledger Close (ms)",
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "xrpl_last_close_ledger_ms", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Resident Memory (RSS)",
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "xrpl_process_resident_memory_bytes", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Complete Ledger Gaps",
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "xrpl_complete_ledgers_gaps", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Ledger Close & Persist Latency (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "targets": [
+        { "expr": "xrpl_last_close_ledger_ms", "legendFormat": "close_ledger", "refId": "A" },
+        { "expr": "xrpl_last_store_persist_ms", "legendFormat": "store_persist", "refId": "B" },
+        { "expr": "xrpl_last_ledger_acquire_ms", "legendFormat": "acquire_ledger", "refId": "C" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ms" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Overlay Message Rate (msg/s)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "targets": [
+        {
+          "expr": "sum by (direction) (rate(xrpl_overlay_messages_total[1m]))",
+          "legendFormat": "{{direction}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Event Loop Max Stall & Wrong-Ledger Switches",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
+      "targets": [
+        { "expr": "xrpl_event_loop_max_stall_ms", "legendFormat": "max_stall_ms", "refId": "A" },
+        { "expr": "rate(xrpl_wrong_ledger_switches_total[5m])", "legendFormat": "wrong_ledger/s", "refId": "B" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Sync Frontier & NodeStore Cache",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
+      "targets": [
+        { "expr": "rate(xrpl_sync_nodes_applied_total[1m])", "legendFormat": "nodes_applied/s", "refId": "A" },
+        { "expr": "rate(xrpl_sync_local_hits_total[1m])", "legendFormat": "local_hits/s", "refId": "B" },
+        { "expr": "xrpl_sync_stalled_peers", "legendFormat": "stalled_peers", "refId": "C" }
+      ]
+    }
+  ]
+}

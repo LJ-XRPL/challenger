@@ -432,3 +432,23 @@ python3 e2e/run_e2e.py --tier 1 --bin target/debug/xrpl-validator -v
 ```
 
 Environment variables for that runner (`XRPL_VALIDATOR_BIN`, `XRPL_E2E_KEEP_TMP`, `XRPL_E2E_VERBOSE`, `XRPL_E2E_DRY_RUN`) are documented in `e2e/README.md`. They are not read by `xrpl-validator`.
+
+
+---
+
+## Operator Tooling Suite (`challenger <subcommand>`)
+
+Challenger ships an integrated 3-tier operator CLI under `crates/xrpl-validator/src/ops/` plus a drop-in observability pack in `deploy/grafana/`:
+
+| Subcommand | Purpose | Example |
+|---|---|---|
+| `challenger doctor` | Pre-flight & live host audit (CPU, RAM, `ulimit -n`, NTP sync, TCP BBR, disk, hub P2P, live RPC) | `challenger doctor --rpc http://127.0.0.1:5005` |
+| `challenger keys` | Offline master keygen, ephemeral `[validator_token]` rotation, `MNF\0` inspection, `xrp-ledger.toml` domain attestation, `0xFFFFFFFF` revocation | `challenger keys create --out val.json` / `challenger keys token --keyfile val.json` |
+| `challenger watch` | Standalone webhook alerting watchdog (Slack/Discord/generic JSON) for RPC outages, ledger stalls, low peers, and state drops | `challenger watch --rpc http://127.0.0.1:5005 --webhook <URL>` |
+| `challenger shadow` | Side-by-side live parity monitor comparing Challenger's `ledger_hash`, `account_hash`, and `transaction_hash` against `rippled` | `challenger shadow --challenger-rpc http://127.0.0.1:5005 --rippled-rpc https://xrplcluster.com` |
+| `challenger amendments` | Live amendment table with flag-ledger countdown plus one-command `veto` / `unveto` | `challenger amendments --rpc http://127.0.0.1:5005` |
+| `challenger snapshot` | Cryptographically verified Bonneville state snapshots (`CHSNAP01`, recomputing full 16-way SHAMap `account_hash` and `LWR\0`) | `challenger snapshot export --db <DIR> --out tip.chsnap` / `verify` / `import` |
+| `challenger init --topology shielded-validator` | Generates a production 3-node shielded-validator bundle (`hub-1`, `hub-2`, private validator, `docker-compose.yml`, `ufw-hardening.sh`) | `challenger init --topology shielded-validator --dir ./prod` |
+| `challenger upgrade` | Release version check (`--check`) and ledger-boundary-aware restart + rejoin verifier (`--wait-boundary --restart-cmd ...`) | `challenger upgrade --check` |
+
+See [deploy/grafana/README.md](../deploy/grafana/README.md) for the drop-in Grafana dashboard (`challenger-dashboard.json`) and Prometheus Alertmanager rules (`prometheus-alerts.yml`).

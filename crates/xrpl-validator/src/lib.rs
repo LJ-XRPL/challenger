@@ -6,6 +6,7 @@ mod history_rpc;
 pub mod init;
 pub mod ledger_store;
 pub mod node;
+pub mod ops;
 pub mod probe;
 pub mod rpc;
 pub mod sync;

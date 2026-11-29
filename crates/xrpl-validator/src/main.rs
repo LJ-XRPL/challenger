@@ -79,6 +79,9 @@ async fn main() -> ExitCode {
                 }
             };
         }
+        CliCommand::Ops { subcommand, args } => {
+            return xrpl_validator::ops::run_ops_subcommand(&subcommand, &args).await;
+        }
         CliCommand::Run(c) => c,
     };
 
