@@ -1909,32 +1909,36 @@ fn update_skip_list(
 
     if (prev_index & 0xFF) == 0 {
         let keylet = Keylet::skip(prev_index);
-        let mut hashes: Vec<Hash256> = match view.read(&keylet)? {
-            Some(sle) => sle
-                .get_vector256(&sf::HASHES)
-                .map(<[Hash256]>::to_vec)
-                .unwrap_or_default(),
-            None => Vec::new(),
+        let mut sle = match view.read(&keylet)? {
+            Some(existing) => existing,
+            None => build_skip_sle(Vec::new(), prev_index)?,
         };
+        let mut hashes: Vec<Hash256> = sle
+            .get_vector256(&sf::HASHES)
+            .map(<[Hash256]>::to_vec)
+            .unwrap_or_default();
         hashes.push(prev_hash);
-        let sle = build_skip_sle(hashes, prev_index)?;
+        sle.set_vector256(sf::HASHES, hashes)?;
+        sle.set_u32(sf::LAST_LEDGER_SEQUENCE, prev_index)?;
         view.raw_replace(keylet.key, &sle)?;
     }
 
     let short_keylet = Keylet::skip_list();
-    let mut hashes: Vec<Hash256> = match view.read(&short_keylet)? {
-        Some(sle) => sle
-            .get_vector256(&sf::HASHES)
-            .map(<[Hash256]>::to_vec)
-            .unwrap_or_default(),
-        None => Vec::new(),
+    let mut sle = match view.read(&short_keylet)? {
+        Some(existing) => existing,
+        None => build_skip_sle(Vec::new(), prev_index)?,
     };
+    let mut hashes: Vec<Hash256> = sle
+        .get_vector256(&sf::HASHES)
+        .map(<[Hash256]>::to_vec)
+        .unwrap_or_default();
     if hashes.len() >= 256 {
         let drain_count = hashes.len() - 255;
         hashes.drain(0..drain_count);
     }
     hashes.push(prev_hash);
-    let sle = build_skip_sle(hashes, prev_index)?;
+    sle.set_vector256(sf::HASHES, hashes)?;
+    sle.set_u32(sf::LAST_LEDGER_SEQUENCE, prev_index)?;
     view.raw_replace(short_keylet.key, &sle)?;
     Ok(())
 }
