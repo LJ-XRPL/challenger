@@ -1,4 +1,6 @@
 target/
+**/target/
+bench/
 .git/
 e2e/
 docs/

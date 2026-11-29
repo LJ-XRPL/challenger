@@ -1,4 +1,4 @@
-FROM rust:1.85-slim AS builder
+FROM rust:slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential perl make pkg-config \
