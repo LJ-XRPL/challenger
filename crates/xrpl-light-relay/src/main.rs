@@ -807,6 +807,10 @@ async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
     headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    headers.insert(
+        header::CACHE_CONTROL,
+        "public, max-age=60, s-maxage=120".parse().unwrap(),
+    );
 
     if let Some(body) = state.cached_unl.read().await.clone() {
         return (StatusCode::OK, headers, body).into_response();
@@ -827,6 +831,7 @@ async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
@@ -834,8 +839,33 @@ async fn ws_handler(
     if current >= state.config.max_clients {
         return (StatusCode::SERVICE_UNAVAILABLE, "relay at max client capacity").into_response();
     }
+    let client_ip = extract_client_ip(&headers, addr.ip());
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| handle_ws_client(socket, addr.ip(), state))
+        .on_upgrade(move |socket| handle_ws_client(socket, client_ip, state))
+}
+
+/// Extracts the real client IP from `CF-Connecting-IP` or `X-Forwarded-For` when
+/// behind a trusted loopback reverse proxy (such as `cloudflared` or Caddy).
+fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
+    if !peer_ip.is_loopback() {
+        return peer_ip;
+    }
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return ip;
+    }
+    if let Some(ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return ip;
+    }
+    peer_ip
 }
 
 async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
@@ -1219,12 +1249,15 @@ async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Respons
     match tokio::fs::read(&full).await {
         Ok(bytes) => {
             let mime = mime_for_path(&full);
+            let cache_ctl = match full.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                "wasm" | "png" | "jpg" | "jpeg" | "webp" | "svg" => {
+                    "public, max-age=3600, s-maxage=3600"
+                }
+                _ => "no-cache, must-revalidate",
+            };
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
-            headers.insert(
-                header::CACHE_CONTROL,
-                "no-cache, must-revalidate".parse().unwrap(),
-            );
+            headers.insert(header::CACHE_CONTROL, cache_ctl.parse().unwrap());
             (StatusCode::OK, headers, bytes).into_response()
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -1393,5 +1426,18 @@ mod tests {
     fn pack_binary_frame_prefixes_tag() {
         let frame = pack_binary_frame(BIN_TAG_VALIDATION, &[0xaa, 0xbb]);
         assert_eq!(frame.as_slice(), &[BIN_TAG_VALIDATION, 0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn extract_client_ip_trusts_cf_header_only_on_loopback() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", "203.0.113.42".parse().unwrap());
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let pub_ip: IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, lo),
+            "203.0.113.42".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(extract_client_ip(&headers, pub_ip), pub_ip);
     }
 }

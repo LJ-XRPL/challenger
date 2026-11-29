@@ -17,7 +17,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=builder /src/target/release/xrpl-light-relay /usr/local/bin/xrpl-light-relay
 COPY light /srv/light
 
+USER 65534:65534
 EXPOSE 8080
 
 ENTRYPOINT ["xrpl-light-relay"]
-CMD ["--listen", "0.0.0.0:8080", "--network", "testnet", "--static-dir", "/srv/light"]
+CMD ["--listen", "0.0.0.0:8080", "--network", "mainnet", "--max-clients", "15000", "--static-dir", "/srv/light"]
