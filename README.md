@@ -38,7 +38,7 @@ The HTTP port has no password. `submit`, `feature`, and `consensus_info` require
 | [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 72 transaction types, invariant checks, the amendment table |
 | [`xrpl-validator`](crates/xrpl-validator) | The `challenger` node binary: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
 | [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
-| [`xrpl-pitwall`](crates/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
+| [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
 
 ```text
                     xrpl-validator

@@ -10,7 +10,7 @@ members = [
     "crates/xrpl-tx-engine",
     "crates/xrpl-validator",
     "crates/xrpl-bonneville",
-    "crates/xrpl-pitwall",
+    "tools/xrpl-pitwall",
 ]
 exclude = ["bench"]
 

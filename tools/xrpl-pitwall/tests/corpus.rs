@@ -1,6 +1,6 @@
 //! Offline golden corpus verification for `xrpl-pitwall`.
 //!
-//! Every `.json` fixture in `crates/xrpl-pitwall/fixtures/` was harvested directly from a
+//! Every `.json` fixture in `tools/xrpl-pitwall/fixtures/` was harvested directly from a
 //! validated `rippled` ledger and is replayed byte-for-byte against `xrpl-tx-engine`.
 
 use std::path::PathBuf;
