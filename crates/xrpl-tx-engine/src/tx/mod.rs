@@ -1,6 +1,6 @@
 //! XRPL transaction transactors and unified dispatch engine.
 //!
-//! Declares 60 wired XRPL transaction types and exposes [`TransactionEngine`],
+//! Declares 62 wired XRPL transaction types and exposes [`TransactionEngine`],
 //! [`apply_transaction`], and batch/delegation dispatch helpers.
 
 pub mod account_delete;
@@ -18,6 +18,7 @@ pub mod deposit_preauth;
 pub mod did;
 pub mod escrow;
 pub mod flow;
+pub mod ledger_state_fix;
 pub mod lending;
 pub mod mptoken;
 pub mod nftoken;
@@ -31,6 +32,7 @@ pub mod set_regular_key;
 pub mod signer_list_set;
 pub mod sponsor;
 pub mod ticket_create;
+pub mod transaction_proposal;
 pub mod trust_set;
 pub mod vault;
 
@@ -49,6 +51,7 @@ pub use delegate::DelegateSet;
 pub use deposit_preauth::DepositPreauth;
 pub use did::{DIDDelete, DIDSet};
 pub use escrow::{EscrowCancel, EscrowCreate, EscrowFinish};
+pub use ledger_state_fix::LedgerStateFix;
 pub use lending::LoanBrokerSet;
 pub use mptoken::{
     MPTokenAuthorize, MPTokenIssuanceCreate, MPTokenIssuanceDestroy, MPTokenIssuanceSet,
@@ -67,6 +70,7 @@ pub use set_regular_key::SetRegularKey;
 pub use signer_list_set::SignerListSet;
 pub use sponsor::SponsorshipSet;
 pub use ticket_create::TicketCreate;
+pub use transaction_proposal::TransactionProposalCancel;
 pub use trust_set::TrustSet;
 pub use vault::{VaultCreate, VaultDelete, VaultDeposit, VaultSet};
 
@@ -136,12 +140,14 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
         TransactionType::PermissionedDomainSet => Some(&PermissionedDomainSet),
         TransactionType::PermissionedDomainDelete => Some(&PermissionedDomainDelete),
         TransactionType::DelegateSet => Some(&DelegateSet),
+        TransactionType::LedgerStateFix => Some(&LedgerStateFix),
         TransactionType::VaultCreate => Some(&VaultCreate),
         TransactionType::VaultSet => Some(&VaultSet),
         TransactionType::VaultDelete => Some(&VaultDelete),
         TransactionType::VaultDeposit => Some(&VaultDeposit),
         TransactionType::LoanBrokerSet => Some(&LoanBrokerSet),
         TransactionType::SponsorshipSet => Some(&SponsorshipSet),
+        TransactionType::TransactionProposalCancel => Some(&TransactionProposalCancel),
         TransactionType::Batch => Some(&Batch),
         TransactionType::EnableAmendment => Some(&Change),
         TransactionType::SetFee => Some(&SetFee),
