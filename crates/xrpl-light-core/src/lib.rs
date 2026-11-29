@@ -539,9 +539,33 @@ impl LightVerifier {
                 if empty_proof.verify(&header.account_hash).is_ok() {
                     None
                 } else {
-                    return Err(LightError::Verification(
-                        "SHAMap Merkle proof verification failed against account_hash".to_owned(),
-                    ));
+                    // Check divergent-leaf exclusion proof (terminal node is a leaf with a different key).
+                    let divergent_ok = path.first().and_then(|blob| {
+                        match xrpl_shamap::DecodedNode::from_wire_bytes(blob).ok()? {
+                            xrpl_shamap::DecodedNode::Leaf { key: found_key, .. }
+                                if found_key != *key =>
+                            {
+                                let div = SHAMapProof {
+                                    kind: SHAMapKind::State,
+                                    key: *key,
+                                    path: path.to_vec(),
+                                    outcome: SHAMapProofOutcome::ExcludedDivergentLeaf {
+                                        found_key,
+                                    },
+                                };
+                                div.verify(&header.account_hash).ok()
+                            }
+                            _ => None,
+                        }
+                    });
+                    if divergent_ok.is_some() {
+                        None
+                    } else {
+                        return Err(LightError::Verification(
+                            "SHAMap Merkle proof verification failed against account_hash"
+                                .to_owned(),
+                        ));
+                    }
                 }
             }
         };

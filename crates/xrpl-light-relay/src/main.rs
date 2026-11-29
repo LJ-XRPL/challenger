@@ -31,10 +31,12 @@ use xrpl_codec::{deserialize_with_options, sf};
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
-    TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathRequest, TMProofPathResponse,
+    TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathResponse,
     TransportMode,
 };
-use xrpl_shamap::{LedgerHeader, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN};
+use xrpl_shamap::{
+    DecodedNode, LedgerHeader, SHAMapNodeID, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN,
+};
 
 const MAINNET_UNL_URL: &str = "https://vl.ripple.com";
 const MAINNET_PUBLISHER_KEY: &str =
@@ -314,6 +316,8 @@ struct AppState {
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
+    cookie_to_proof: Mutex<HashMap<u32, ProofKey>>,
+    next_cookie: AtomicU64,
     proof_cache: RwLock<HashMap<ProofKey, (Instant, TMProofPathResponse)>>,
     proof_rr: AtomicUsize,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
@@ -461,6 +465,8 @@ async fn main() {
         overlay: overlay.clone(),
         broadcast_tx,
         pending_proofs: Mutex::new(HashMap::new()),
+        cookie_to_proof: Mutex::new(HashMap::new()),
+        next_cookie: AtomicU64::new(1),
         proof_cache: RwLock::new(HashMap::new()),
         proof_rr: AtomicUsize::new(0),
         discovered_peers: Mutex::new(VecDeque::with_capacity(DISCOVERED_PEERS_CAPACITY)),
@@ -668,6 +674,26 @@ async fn run_overlay_loop(
                                     .record_header(hash, header.ledger_seq, Arc::clone(&frame))
                                     .await;
                                 let _ = state.broadcast_tx.send(BroadcastItem::Binary(frame));
+                            }
+                        }
+                    } else if matches!(
+                        data.info_type,
+                        TMLedgerInfoType::LiAsNode | TMLedgerInfoType::LiTxNode
+                    ) {
+                        if let Some(cookie) = data.request_cookie {
+                            let maybe_key = state.cookie_to_proof.lock().await.remove(&cookie);
+                            if let Some(proof_key) = maybe_key {
+                                let resp = ledger_data_to_proof_response(proof_key, data);
+                                if resp.error.is_none() && !resp.path.is_empty() {
+                                    state.put_cached_proof(proof_key, resp.clone()).await;
+                                }
+                                if let Some(waiters) =
+                                    state.pending_proofs.lock().await.remove(&proof_key)
+                                {
+                                    for tx in waiters {
+                                        let _ = tx.send(resp.clone());
+                                    }
+                                }
                             }
                         }
                     }
@@ -989,24 +1015,46 @@ async fn handle_proof_request(
         };
     }
 
-    // 3. Single-peer round-robin routing with automatic fallback on timeout.
-    let req = TMProofPathRequest {
-        key,
-        ledger_hash,
-        map_type,
+    // 3. Single-peer round-robin routing using universal TMGetLedger(LiAsNode/LiTxNode)
+    //    which EVERY rippled hub answers (unlike optional mtPROOF_PATH_REQ).
+    //    Request depths 0..=11 along `key` in a single 1-RTT packet.
+    let itype = match map_type {
+        TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
+        TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
     };
+    let mut node_ids = Vec::with_capacity(12);
+    for depth in 0u8..=11 {
+        if let Ok(nid) = SHAMapNodeID::new(depth, *key.as_bytes()) {
+            node_ids.push(nid.to_bytes());
+        }
+    }
+    let cookie = ((state.next_cookie.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) as u32).max(1);
+    state.cookie_to_proof.lock().await.insert(cookie, proof_key);
+
+    let msg = PeerMessage::GetLedger(TMGetLedger {
+        itype,
+        ltype: Some(TMLedgerType::LtClosed),
+        ledger_hash: Some(ledger_hash),
+        ledger_seq: None,
+        node_ids,
+        request_cookie: Some(u64::from(cookie)),
+        query_type: None,
+        query_depth: Some(1),
+    });
+
     let idx = state.proof_rr.fetch_add(1, Ordering::Relaxed) % peers.len();
     let primary = peers[idx].id;
-    let msg = PeerMessage::ProofPathRequest(req);
 
     if state.overlay.send_to(primary, &msg).await.is_err() {
         if peers.len() > 1 {
             let fallback = peers[(idx + 1) % peers.len()].id;
             if state.overlay.send_to(fallback, &msg).await.is_err() {
+                state.cookie_to_proof.lock().await.remove(&cookie);
                 state.pending_proofs.lock().await.remove(&proof_key);
                 return make_err("failed to send proof request to peers".to_owned());
             }
         } else {
+            state.cookie_to_proof.lock().await.remove(&cookie);
             state.pending_proofs.lock().await.remove(&proof_key);
             return make_err("failed to send proof request to peer".to_owned());
         }
@@ -1025,10 +1073,15 @@ async fn handle_proof_request(
         }
         Ok(Err(_)) => return make_err("proof request cancelled".to_owned()),
         Err(_) if peers.len() > 1 => {
-            let fallback = peers[(idx + 1) % peers.len()].id;
-            let _ = state.overlay.send_to(fallback, &msg).await;
+            // Fan out to all remaining connected peers on fallback.
+            for (i, p) in peers.iter().enumerate() {
+                if i != idx {
+                    let _ = state.overlay.send_to(p.id, &msg).await;
+                }
+            }
         }
         Err(_) => {
+            state.cookie_to_proof.lock().await.remove(&cookie);
             state.pending_proofs.lock().await.remove(&proof_key);
             return make_err("timed out waiting for peer proof response".to_owned());
         }
@@ -1042,9 +1095,67 @@ async fn handle_proof_request(
         }
         Ok(Err(_)) => make_err("proof request cancelled".to_owned()),
         Err(_) => {
+            state.cookie_to_proof.lock().await.remove(&cookie);
             state.pending_proofs.lock().await.remove(&proof_key);
             make_err("timed out waiting for peer proof response".to_owned())
         }
+    }
+}
+
+/// Converts a `TMLedgerData(LiAsNode/LiTxNode)` reply into a `TMProofPathResponse` ordered from
+/// terminal node (`path[0]`) to root (`path[last]`), matching `SHAMapProof::verify`.
+fn ledger_data_to_proof_response(proof_key: ProofKey, data: TMLedgerData) -> TMProofPathResponse {
+    let (ledger_hash, key, map_type) = proof_key;
+    if let Some(err) = data.error {
+        return TMProofPathResponse {
+            key,
+            ledger_hash,
+            map_type,
+            ledger_header: None,
+            path: Vec::new(),
+            error: Some(err),
+        };
+    }
+
+    // Collect (depth, nodedata) for nodes that lie along `key`'s nibble path.
+    // Supports both XRPL/2.3 (`node.id` for inner, `node.depth` for leaf) and legacy `node.nodeid`.
+    let mut by_depth: Vec<(u8, Vec<u8>)> = Vec::with_capacity(data.nodes.len());
+    for node in data.nodes {
+        let Ok(decoded) = DecodedNode::from_wire_bytes(&node.nodedata) else {
+            continue;
+        };
+        let nid = if let Some(raw_id) = node.id.as_deref().or(node.nodeid.as_deref()) {
+            let Ok(nid) = SHAMapNodeID::from_bytes(raw_id) else {
+                continue;
+            };
+            nid
+        } else if let (Some(d), DecodedNode::Leaf { key: leaf_key, .. }) = (node.depth, &decoded) {
+            let Ok(nid) = SHAMapNodeID::new(d as u8, *leaf_key) else {
+                continue;
+            };
+            nid
+        } else {
+            continue;
+        };
+        if !nid.is_prefix_of(key.as_bytes()) {
+            continue;
+        }
+        if !by_depth.iter().any(|(d, _)| *d == nid.depth()) {
+            by_depth.push((nid.depth(), node.nodedata));
+        }
+    }
+
+    // Order from deepest (terminal) node to root (depth 0).
+    by_depth.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let path: Vec<Vec<u8>> = by_depth.into_iter().map(|(_, blob)| blob).collect();
+
+    TMProofPathResponse {
+        key,
+        ledger_hash,
+        map_type,
+        ledger_header: None,
+        path,
+        error: None,
     }
 }
 
