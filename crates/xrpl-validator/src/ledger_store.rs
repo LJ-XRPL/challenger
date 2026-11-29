@@ -195,6 +195,7 @@ impl LedgerManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init_genesis_with_store(
         store: Arc<dyn NodeStore>,
         file_store: Option<Arc<FileNodeStore>>,
@@ -270,6 +271,7 @@ impl LedgerManager {
         Ok(mgr)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_existing_from_store(
         store: Arc<dyn NodeStore>,
         file_store: Option<Arc<FileNodeStore>>,

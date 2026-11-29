@@ -480,6 +480,7 @@ impl SyncEngine {
                     tx_map,
                 };
                 entry.last_request_ms = now_ms;
+                entry.attempts = 0;
             }
             TMLedgerInfoType::LiAsNode => {
                 if let LedgerSyncStage::FetchingNodes { state_map, .. } = &mut entry.stage {
@@ -487,6 +488,7 @@ impl SyncEngine {
                         warn!(%hash, error = %e, "LiAsNode did not apply");
                     }
                     entry.last_request_ms = now_ms;
+                    entry.attempts = 0;
                 }
             }
             TMLedgerInfoType::LiTxNode => {
@@ -495,6 +497,7 @@ impl SyncEngine {
                         warn!(%hash, error = %e, "LiTxNode did not apply");
                     }
                     entry.last_request_ms = now_ms;
+                    entry.attempts = 0;
                 }
             }
             TMLedgerInfoType::LiTsCandidate => unreachable!(),
@@ -564,6 +567,7 @@ impl SyncEngine {
         };
         let _ = ldata.apply_to_shamap(&mut entry.map);
         entry.last_request_ms = now_ms;
+        entry.attempts = 0;
 
         if entry.map.is_complete() {
             let mut completed = self.pending_tx_sets.remove(&hash).expect("checked");

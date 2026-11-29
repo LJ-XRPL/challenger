@@ -557,6 +557,7 @@ impl BranchSlot {
 pub(crate) struct InnerNode {
     pub(crate) branches: [BranchSlot; BRANCH_FACTOR],
     pub(crate) cached_hash: OnceLock<[u8; 32]>,
+    pub(crate) has_unloaded: bool,
 }
 
 impl Clone for InnerNode {
@@ -565,6 +566,7 @@ impl Clone for InnerNode {
             branches: self.branches.clone(),
             // Reset cached hash whenever CoW clones this inner node for mutation.
             cached_hash: OnceLock::new(),
+            has_unloaded: self.has_unloaded,
         }
     }
 }
@@ -574,22 +576,37 @@ impl InnerNode {
         Self {
             branches: std::array::from_fn(|_| BranchSlot::Empty),
             cached_hash: OnceLock::new(),
+            has_unloaded: false,
         }
     }
 
     pub(crate) fn from_child_hashes(child_hashes: &[[u8; 32]; BRANCH_FACTOR]) -> Self {
+        let mut has_unloaded = false;
         let branches = std::array::from_fn(|idx| {
             let h = child_hashes[idx];
             if h == [0u8; 32] {
                 BranchSlot::Empty
             } else {
+                has_unloaded = true;
                 BranchSlot::Unloaded(h)
             }
         });
         Self {
             branches,
             cached_hash: OnceLock::new(),
+            has_unloaded,
         }
+    }
+
+    pub(crate) fn refresh_has_unloaded(&mut self) {
+        self.has_unloaded = self.branches.iter().any(|slot| match slot {
+            BranchSlot::Empty => false,
+            BranchSlot::Unloaded(_) => true,
+            BranchSlot::Loaded(node) => match &**node {
+                TreeNode::Inner(child) => child.has_unloaded,
+                TreeNode::Leaf(_) => false,
+            },
+        });
     }
 
     pub(crate) fn is_empty(&self) -> bool {

@@ -21,7 +21,7 @@ impl SHAMap {
                 return false;
             }
         }
-        !has_unloaded_nodes(&self.root)
+        !self.root.has_unloaded
     }
 
     /// Returns up to `max` missing `(SHAMapNodeID, expected_hash)` pairs needed to
@@ -37,6 +37,9 @@ impl SHAMap {
                     return vec![(SHAMapNodeID::root(), expected)];
                 }
             }
+            return Vec::new();
+        }
+        if !self.root.has_unloaded {
             return Vec::new();
         }
 
@@ -59,7 +62,9 @@ impl SHAMap {
                     }
                     BranchSlot::Loaded(node) => {
                         if let TreeNode::Inner(child_inner) = &**node {
-                            queue.push_back((child_id, child_inner));
+                            if child_inner.has_unloaded {
+                                queue.push_back((child_id, child_inner));
+                            }
                         }
                     }
                 }
@@ -220,23 +225,6 @@ impl SHAMap {
     }
 }
 
-fn has_unloaded_nodes(inner: &InnerNode) -> bool {
-    for slot in &inner.branches {
-        match slot {
-            BranchSlot::Empty => {}
-            BranchSlot::Unloaded(_) => return true,
-            BranchSlot::Loaded(node) => {
-                if let TreeNode::Inner(child) = &**node {
-                    if has_unloaded_nodes(child) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 fn insert_synced_node(
     inner: &mut Arc<InnerNode>,
     depth: u8,
@@ -305,7 +293,9 @@ fn insert_synced_node(
             }
         };
 
-        InnerNode::make_mut(inner).branches[branch] = BranchSlot::Loaded(tree_node);
+        let inner_mut = InnerNode::make_mut(inner);
+        inner_mut.branches[branch] = BranchSlot::Loaded(tree_node);
+        inner_mut.refresh_has_unloaded();
         return Ok(());
     }
 
@@ -326,14 +316,16 @@ fn insert_synced_node(
                 let TreeNode::Inner(child_inner) = Arc::make_mut(child_arc) else {
                     unreachable!("checked Inner");
                 };
-                insert_synced_node(
+                let res = insert_synced_node(
                     child_inner,
                     depth + 1,
                     id,
                     target_depth,
                     expected_kind,
                     decoded,
-                )
+                );
+                inner_mut.refresh_has_unloaded();
+                res
             }
         },
     }
