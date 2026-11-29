@@ -332,17 +332,24 @@ impl PitwallReplayer {
                     break;
                 }
                 let mut to_fetch: Vec<Hash256> = Vec::new();
+                let mut next_prev_pages: Vec<Hash256> = Vec::new();
                 for key in missing {
                     probed.insert(key);
                     match ledger_state.get(&key) {
                         Some(Some(bytes)) => {
+                            if let Ok(sle) = deserialize(bytes) {
+                                if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
+                                    if !probed.contains(&prev) {
+                                        next_prev_pages.push(prev);
+                                    }
+                                }
+                            }
                             tx_pre_state.insert(key, bytes.clone());
                         }
                         Some(None) => {}
                         None => to_fetch.push(key),
                     }
                 }
-                let mut next_prev_pages: Vec<Hash256> = Vec::new();
                 if !to_fetch.is_empty() {
                     let fetched = self
                         .rpc
