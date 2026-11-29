@@ -1096,17 +1096,32 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     ]);
 
     const thresh = cons.avalanche_thresholds || {};
+    const tvList = cons.trusted_validators || [];
+    const hashCounts = {};
+    let topHashCount = 0;
+    let onlineTv = 0;
+    tvList.forEach(function(v){
+      if(v.online) onlineTv++;
+      if(v.latest_hash){
+        hashCounts[v.latest_hash] = (hashCounts[v.latest_hash] || 0) + 1;
+        if(hashCounts[v.latest_hash] > topHashCount) topHashCount = hashCounts[v.latest_hash];
+      }
+    });
+    const unlDenom = Math.max(1, cons.unl_size || tvList.length);
+    const unlAgreePct = tvList.length > 0 ? Math.round((topHashCount / unlDenom) * 100) : 0;
     byId("avalancheMeta").textContent =
-      "Close-time stage: " + (cons.close_time_avalanche_state || "Init") +
-      " | min_consensus=" + (thresh.min_consensus_pct || 80) + "% | ct_consensus=" + (thresh.av_ct_consensus_pct || 75) +
-      "% | min_rounds=" + (thresh.av_min_rounds || 2) + " | stalled_rounds=" + (thresh.av_stalled_rounds || 4);
+      "UNL agreement: " + topHashCount + "/" + (cons.unl_size || tvList.length) + " (" + unlAgreePct + "%)" +
+      " | Avalanche stage: " + (cons.close_time_avalanche_state || "Init") +
+      " | min_consensus=" + (thresh.min_consensus_pct || 80) + "% | ct_consensus=" + (thresh.av_ct_consensus_pct || 75) + "%";
 
     const avBar = byId("avalancheBar");
     clearEl(avBar);
     (thresh.stages || []).forEach(function(st){
       const box = el("div", "avalanche-step" + (st.stage === cons.close_time_avalanche_state ? " is-active" : ""));
+      box.setAttribute("data-tip-title", "RCPA Avalanche Stage · " + st.stage);
+      box.setAttribute("data-tip", "Protocol escalation threshold required at this stage (Init 50% -> Mid 65% -> Late 75% -> Stuck 85%). Staying in Init means fast consensus convergence.");
       box.appendChild(el("div", "small muted", st.stage + " (>= " + st.time_pct + "% time)"));
-      box.appendChild(el("div", "h3", st.required_pct + "% agree"));
+      box.appendChild(el("div", "h3", "min " + st.required_pct + "% threshold"));
       avBar.appendChild(box);
     });
 
