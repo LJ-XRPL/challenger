@@ -7,7 +7,7 @@ use xrpl_codec::{
     verify_transaction_signature, CodecError, LedgerEntryType, SField, STAmount, STObject,
     TransactionType, K_MAX_NATIVE_N,
 };
-use xrpl_crypto::{AccountId, Hash256, PublicKey};
+use xrpl_crypto::{AccountId, Hash256, HashPrefix, PublicKey};
 
 use crate::amendments::{feature_ids, Rules};
 use crate::error::TxEngineError;
@@ -117,18 +117,23 @@ pub trait Transactor {
     }
 }
 
-/// Default base fee calculation: `fees.base_drops * (1 + signer_count)`.
+/// Default base fee: one base fee, plus one per initiator or sponsor multisigner.
 #[must_use]
 pub fn default_base_fee(view: &dyn ReadView, tx: &STObject) -> u64 {
-    let signer_count = tx
-        .get_array(&sf::SIGNERS)
-        .map_or(0u64, |arr| arr.len() as u64);
-    view.fees()
-        .base_drops
-        .saturating_mul(1u64.saturating_add(signer_count))
+    let signer_count = |obj: &STObject| {
+        obj.get_array(&sf::SIGNERS)
+            .map_or(0, |arr| arr.len() as u64)
+    };
+    let sponsor_signers = tx
+        .get_object(&sf::SPONSOR_SIGNATURE)
+        .map_or(0, signer_count);
+    view.fees().base_drops.saturating_mul(
+        1u64.saturating_add(signer_count(tx))
+            .saturating_add(sponsor_signers),
+    )
 }
 
-/// Returns the transaction's signing/fee-paying initiator (`sfDelegate` if present, else `sfAccount`),
+/// Returns the transaction's signing initiator (`sfDelegate` if present, else `sfAccount`),
 /// matching `STTx::getInitiator()` (`STTx.cpp:659-670`).
 #[must_use]
 pub fn get_initiator(tx: &STObject) -> Option<AccountId> {
@@ -504,6 +509,135 @@ fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -
     }
 }
 
+fn check_sponsor_crypto(tx: &STObject, rules: &Rules) -> bool {
+    let Some(sig) = tx.get_object(&sf::SPONSOR_SIGNATURE) else {
+        return !tx.contains(&sf::SPONSOR_SIGNATURE);
+    };
+    let Ok(body) = serialize_for_signing(tx) else {
+        return false;
+    };
+    let role_prefix = rules.enabled(&feature_ids::FIX_CLEANUP3_4_0);
+    let verify = |obj: &STObject, prefix, chunks: &[&[u8]]| {
+        let key = obj
+            .get_vl(&sf::SIGNING_PUB_KEY)
+            .and_then(|pk| PublicKey::from_slice(pk).ok());
+        key.zip(obj.get_vl(&sf::TXN_SIGNATURE))
+            .is_some_and(|(pk, bytes)| pk.verify_prefixed(prefix, chunks, bytes))
+    };
+    if !sig.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]).is_empty() {
+        let prefix = if role_prefix {
+            HashPrefix::SponsorTxSign
+        } else {
+            HashPrefix::TxSign
+        };
+        return !sig.contains(&sf::SIGNERS) && verify(sig, prefix, &[body.as_slice()][..]);
+    }
+    if sig.contains(&sf::TXN_SIGNATURE) {
+        return false;
+    }
+    let Some(signers) = sig.get_array(&sf::SIGNERS) else {
+        return false;
+    };
+    if signers.is_empty() || signers.len() > K_MAX_MULTI_SIGNERS {
+        return false;
+    }
+    let prefix = if role_prefix {
+        HashPrefix::SponsorTxMultiSign
+    } else {
+        HashPrefix::TxMultiSign
+    };
+    let mut prev = AccountId::ZERO;
+    for (wrapper, signer) in signers.iter() {
+        let Some(acct) = signer.get_account(&sf::ACCOUNT) else {
+            return false;
+        };
+        if *wrapper != sf::SIGNER
+            || acct <= prev
+            || !verify(signer, prefix, &[body.as_slice(), acct.as_bytes()][..])
+        {
+            return false;
+        }
+        prev = acct;
+    }
+    true
+}
+
+pub(crate) fn is_fee_sponsored(tx: &STObject) -> bool {
+    tx.contains(&sf::SPONSOR) && tx.get_u32(&sf::SPONSOR_FLAGS).unwrap_or(0) & SPF_SPONSOR_FEE != 0
+}
+
+const SPF_SPONSOR_FEE: u32 = 1;
+pub(crate) const SPF_SPONSOR_RESERVE: u32 = 2;
+
+/// The v1 reserve-sponsorship allow-list from rippled's SponsorHelpers.cpp.
+fn is_reserve_sponsor_allowed(tx_type: Option<TransactionType>) -> bool {
+    use TransactionType::*;
+    matches!(
+        tx_type,
+        Some(
+            DelegateSet
+                | DepositPreauth
+                | Payment
+                | SignerListSet
+                | CheckCancel
+                | CheckCash
+                | CheckCreate
+                | EscrowCancel
+                | EscrowCreate
+                | EscrowFinish
+                | PaymentChannelClaim
+                | PaymentChannelCreate
+                | PaymentChannelFund
+                | Clawback
+                | MPTokenAuthorize
+                | MPTokenIssuanceCreate
+                | MPTokenIssuanceDestroy
+                | MPTokenIssuanceSet
+                | TrustSet
+                | CredentialAccept
+                | CredentialCreate
+                | CredentialDelete
+                | AccountSet
+                | SetRegularKey
+                | SponsorshipTransfer
+                | TransactionProposalCreate
+        )
+    )
+}
+
+fn preflight_sponsor(tx: &STObject, rules: &Rules) -> TER {
+    let sponsor = tx.contains(&sf::SPONSOR);
+    let sponsor_flags = tx.contains(&sf::SPONSOR_FLAGS);
+    let sponsor_sig = tx.contains(&sf::SPONSOR_SIGNATURE);
+    if (sponsor || sponsor_flags || sponsor_sig) && !rules.enabled(&feature_ids::SPONSOR) {
+        return TER::TemDisabled;
+    }
+    if sponsor != sponsor_flags {
+        return TER::TemInvalidFlag;
+    }
+    if sponsor_sig && !sponsor {
+        return TER::TemMalformed;
+    }
+    if sponsor_flags {
+        let flags = tx.get_u32(&sf::SPONSOR_FLAGS).unwrap_or(0);
+        if flags == 0 || flags & !(SPF_SPONSOR_FEE | SPF_SPONSOR_RESERVE) != 0 {
+            return TER::TemInvalidFlag;
+        }
+        if flags & SPF_SPONSOR_RESERVE != 0
+            && !is_reserve_sponsor_allowed(
+                tx.get_u16(&sf::TRANSACTION_TYPE)
+                    .and_then(TransactionType::from_u16),
+            )
+        {
+            return TER::TemInvalidFlag;
+        }
+    }
+    if sponsor && tx.get_account(&sf::SPONSOR) == tx.get_account(&sf::ACCOUNT) {
+        return TER::TemMalformed;
+    }
+    TER::TesSuccess
+}
+
 /// Runs stage 1 (`preflight`) for `transactor` over `tx`.
 pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightContext<'_>) -> TER {
     let feat_ter = transactor.check_extra_features(ctx);
@@ -598,6 +732,10 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         if is_ticket && ctx.tx.contains(&sf::ACCOUNT_TXN_ID) {
             return TER::TemInvalid;
         }
+        let sponsor_ter = preflight_sponsor(ctx.tx, ctx.rules);
+        if !sponsor_ter.is_tes_success() {
+            return sponsor_ter;
+        }
     }
 
     let tx_pf = transactor.preflight(ctx);
@@ -610,6 +748,12 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         let sig_ter = check_preflight_signatures(ctx.tx, ctx.flags, ctx.rules);
         if !sig_ter.is_tes_success() {
             return sig_ter;
+        }
+        if !ctx.flags.contains(ApplyFlags::BATCH)
+            && !ctx.flags.contains(ApplyFlags::DRY_RUN)
+            && !check_sponsor_crypto(ctx.tx, ctx.rules)
+        {
+            return TER::TemInvalid;
         }
     }
 
@@ -703,6 +847,34 @@ pub fn check_sign(
         return Ok(TER::TefBadAuth);
     }
 
+    if let Some(sig) = tx.get_object(&sf::SPONSOR_SIGNATURE) {
+        if !(flags.contains(ApplyFlags::DRY_RUN) && spk.is_empty() && !tx.contains(&sf::SIGNERS)) {
+            let Some(sponsor) = tx.get_account(&sf::SPONSOR) else {
+                return Ok(TER::TefInternal);
+            };
+            let Some(sponsor_sle) = view.read(&Keylet::account(&sponsor))? else {
+                return Ok(TER::TerNoAccount);
+            };
+            if is_pseudo_account(&sponsor_sle) {
+                return Ok(TER::TefBadAuth);
+            }
+            let ter = check_signing_key(view, sig, flags, sponsor, &sponsor_sle)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+        }
+    }
+    check_signing_key(view, tx, flags, acct, &sle)
+}
+
+fn check_signing_key(
+    view: &dyn ReadView,
+    tx: &STObject,
+    flags: ApplyFlags,
+    acct: AccountId,
+    sle: &STObject,
+) -> Result<TER, TxEngineError> {
+    let spk = tx.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]);
     if spk.is_empty() {
         if let Some(signers) = tx.get_array(&sf::SIGNERS) {
             return check_multi_sign(view, flags, &acct, signers);
@@ -724,7 +896,7 @@ pub fn check_sign(
         return Ok(TER::TesSuccess);
     }
     if signer_id == acct {
-        if is_master_disabled(&sle) {
+        if is_master_disabled(sle) {
             return Ok(TER::TefMasterDisabled);
         }
         return Ok(TER::TesSuccess);
@@ -812,7 +984,108 @@ fn check_multi_sign(
     Ok(TER::TesSuccess)
 }
 
-/// Checks fee sufficiency against load scaling and sender balance (`checkFee`).
+/// `checkSponsor`: without a co-signature the initiator needs a prefunded agreement.
+fn check_sponsor(view: &dyn ReadView, tx: &STObject) -> Result<TER, TxEngineError> {
+    use crate::tx::sponsor::{
+        LSF_SPONSORSHIP_REQUIRE_SIGN_FOR_FEE, LSF_SPONSORSHIP_REQUIRE_SIGN_FOR_RESERVE,
+    };
+
+    let Some(sponsor) = tx.get_account(&sf::SPONSOR) else {
+        return Ok(TER::TesSuccess);
+    };
+    let reserve = tx.get_u32(&sf::SPONSOR_FLAGS).unwrap_or(0) & SPF_SPONSOR_RESERVE != 0;
+    if reserve && tx.contains(&sf::DELEGATE) {
+        return Ok(TER::TemInvalid);
+    }
+    if !view.exists(&Keylet::account(&sponsor))? {
+        return Ok(TER::TerNoAccount);
+    }
+    if tx.contains(&sf::SPONSOR_SIGNATURE) {
+        return Ok(TER::TesSuccess);
+    }
+    let Some(initiator) = get_initiator(tx) else {
+        return Ok(TER::TemBadSrcAccount);
+    };
+    let Some(agreement) = view.read(&Keylet::sponsorship(&sponsor, &initiator))? else {
+        return Ok(TER::TerNoPermission);
+    };
+    if (is_fee_sponsored(tx) && agreement.is_flag(LSF_SPONSORSHIP_REQUIRE_SIGN_FOR_FEE))
+        || (reserve && agreement.is_flag(LSF_SPONSORSHIP_REQUIRE_SIGN_FOR_RESERVE))
+    {
+        return Ok(TER::TerNoPermission);
+    }
+    Ok(TER::TesSuccess)
+}
+
+#[derive(Clone, Copy)]
+enum FeePayer {
+    Initiator(Keylet),
+    SponsorPrefunded(Keylet),
+    SponsorCosigned(Keylet),
+}
+
+impl FeePayer {
+    fn keylet(self) -> Keylet {
+        match self {
+            Self::Initiator(key) | Self::SponsorPrefunded(key) | Self::SponsorCosigned(key) => key,
+        }
+    }
+
+    fn balance_field(self) -> SField {
+        match self {
+            Self::SponsorPrefunded(_) => sf::FEE_AMOUNT,
+            _ => sf::BALANCE,
+        }
+    }
+
+    fn balance(self, sle: &STObject) -> u64 {
+        match sle.get_amount(&self.balance_field()) {
+            Some(STAmount::Xrp {
+                drops,
+                negative: false,
+            }) => drops,
+            _ => 0,
+        }
+    }
+
+    fn spendable(self, view: &dyn ReadView, sle: &STObject) -> u64 {
+        let balance = self.balance(sle);
+        match self {
+            Self::SponsorPrefunded(_) => match sle.get_amount(&sf::MAX_FEE) {
+                Some(STAmount::Xrp {
+                    drops,
+                    negative: false,
+                }) => balance.min(drops),
+                _ => balance,
+            },
+            Self::SponsorCosigned(_) => {
+                balance.saturating_sub(crate::tx::sponsor::sponsor_account_reserve(view, sle, 0))
+            }
+            Self::Initiator(_) => balance,
+        }
+    }
+}
+
+/// `getFeePayer` prefers the prefunded entry even when the sponsor co-signed.
+fn get_fee_payer(
+    view: &dyn ReadView,
+    tx: &STObject,
+    initiator: &AccountId,
+) -> Result<FeePayer, TxEngineError> {
+    if let Some(sponsor) = tx
+        .get_account(&sf::SPONSOR)
+        .filter(|_| is_fee_sponsored(tx))
+    {
+        let agreement = Keylet::sponsorship(&sponsor, initiator);
+        if view.exists(&agreement)? {
+            return Ok(FeePayer::SponsorPrefunded(agreement));
+        }
+        return Ok(FeePayer::SponsorCosigned(Keylet::account(&sponsor)));
+    }
+    Ok(FeePayer::Initiator(Keylet::account(initiator)))
+}
+
+/// Checks fee sufficiency against load scaling and the selected fee payer (`checkFee`).
 pub fn check_fee(
     view: &dyn ReadView,
     tx: &STObject,
@@ -848,16 +1121,18 @@ pub fn check_fee(
         return Ok(TER::TesSuccess);
     }
 
-    let Some(payer) = get_initiator(tx) else {
+    let Some(initiator) = get_initiator(tx) else {
         return Ok(TER::TemBadSrcAccount);
     };
-    let Some(sle) = view.read(&Keylet::account(&payer))? else {
-        return Ok(TER::TerNoAccount);
+    let payer = get_fee_payer(view, tx, &initiator)?;
+    let Some(sle) = view.read(&payer.keylet())? else {
+        return Ok(if matches!(payer, FeePayer::SponsorPrefunded(_)) {
+            TER::TefInternal
+        } else {
+            TER::TerNoAccount
+        });
     };
-    let spendable = match sle.get_amount(&sf::BALANCE) {
-        Some(STAmount::Xrp { drops, negative }) if !negative => drops,
-        _ => 0,
-    };
+    let spendable = payer.spendable(view, &sle);
 
     if spendable < fee_paid {
         if spendable > 0 && !view.is_open() {
@@ -905,29 +1180,24 @@ fn consume_seq_proxy_and_pay_fee(
         sle.set_h256(sf::ACCOUNT_TXN_ID, tx_id)?;
     }
 
-    let payer = get_initiator(tx).unwrap_or(*acct);
-    let fee_paid = if payer == *acct {
-        let paid = requested_fee.min(pre_fee_balance);
-        let post_balance = pre_fee_balance.saturating_sub(paid);
-        sle.set_amount(sf::BALANCE, STAmount::xrp(post_balance)?)?;
-        view.update(acct_keylet.key, sle)?;
-        paid
+    view.update(acct_keylet.key, sle)?;
+    if requested_fee == 0 {
+        return Ok((pre_fee_balance, 0));
+    }
+    let payer = get_fee_payer(view, tx, &get_initiator(tx).unwrap_or(*acct))?;
+    let keylet = payer.keylet();
+    let mut payer_sle = view
+        .peek(&keylet)?
+        .ok_or(TxEngineError::MissingField("fee payer"))?;
+    let fee_paid = requested_fee.min(payer.spendable(view, &payer_sle));
+    let remaining = payer.balance(&payer_sle) - fee_paid;
+    let field = payer.balance_field();
+    if remaining == 0 && field == sf::FEE_AMOUNT {
+        payer_sle.remove(&field);
     } else {
-        view.update(acct_keylet.key, sle)?;
-        let payer_keylet = Keylet::account(&payer);
-        let mut payer_sle = view
-            .peek(&payer_keylet)?
-            .ok_or(TxEngineError::MissingField("AccountRoot"))?;
-        let payer_bal = match payer_sle.get_amount(&sf::BALANCE) {
-            Some(STAmount::Xrp { drops, negative }) if !negative => drops,
-            _ => 0,
-        };
-        let paid = requested_fee.min(payer_bal);
-        let post_balance = payer_bal.saturating_sub(paid);
-        payer_sle.set_amount(sf::BALANCE, STAmount::xrp(post_balance)?)?;
-        view.update(payer_keylet.key, payer_sle)?;
-        paid
-    };
+        payer_sle.set_amount(field, STAmount::xrp(remaining)?)?;
+    }
+    view.update(keylet.key, payer_sle)?;
 
     Ok((pre_fee_balance, fee_paid))
 }
@@ -1163,6 +1433,9 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         let mut ter = check_seq_proxy(open_view, tx)?;
         if ter.is_tes_success() {
             ter = check_prior_tx_and_last_ledger(open_view, tx, &tx_id)?;
+        }
+        if ter.is_tes_success() {
+            ter = check_sponsor(open_view, tx)?;
         }
         if ter.is_tes_success() {
             ter = check_sign(open_view, tx, flags)?;

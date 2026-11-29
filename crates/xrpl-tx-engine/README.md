@@ -1,6 +1,6 @@
 # xrpl-tx-engine
 
-Deterministic XRPL transaction engine: `OpenView` / `ApplyView` / `Sandbox`, canonical `Keylet`s, the `TER` code set, a 96-entry amendment table, directory and fee helpers, 25 post-apply invariant checks, and a four-stage `Transactor` pipeline. `transactor_for` dispatches 60 transaction types. Anything else returns `None`, and `TransactionEngine::apply` reports `TemDisabled`.
+Deterministic XRPL transaction engine: `OpenView` / `ApplyView` / `Sandbox`, canonical `Keylet`s, the `TER` code set, a 96-entry amendment table, directory and fee helpers, 25 post-apply invariant checks, and a four-stage `Transactor` pipeline. `transactor_for` dispatches 72 transaction types. Anything else returns `None`, and `TransactionEngine::apply` reports `TemDisabled`.
 
 It sits on layer 3. `Cargo.toml` depends only on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap`. It does not depend on `xrpl-consensus`. Consensus asks a `LedgerExecutor` to close a ledger; the validator implements that trait by calling this crate. Do not add a dependency from `xrpl-consensus` to `xrpl-tx-engine`.
 

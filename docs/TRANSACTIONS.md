@@ -1,6 +1,6 @@
 # Transaction types
 
-`xrpl_tx_engine::tx::transactor_for` is the dispatch table. It maps `xrpl_codec::TransactionType` to a `&'static dyn Transactor`. The match has **60** arms that return `Some`. Every other variant, including codec types that are not listed below, hits `_ => None`. `TransactionEngine::apply` then returns `TemDisabled` without running the pipeline. An unrecognized `u16` never reaches `transactor_for`; `TransactionType::from_u16` fails and apply returns `TemUnknown`.
+`xrpl_tx_engine::tx::transactor_for` is the dispatch table. It maps `xrpl_codec::TransactionType` to a `&'static dyn Transactor`. The match has **72** arms that return `Some`. Every other variant, including codec types that are not listed below, hits `_ => None`. `TransactionEngine::apply` then returns `TemDisabled` without running the pipeline. An unrecognized `u16` never reaches `transactor_for`; `TransactionType::from_u16` fails and apply returns `TemUnknown`.
 
 The nine types added after the table below was written are wired and are not in that table: `VaultCreate`, `VaultSet`, `VaultDelete`, `VaultDeposit`, `LoanBrokerSet`, `SponsorshipSet`, `ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, `ConfidentialMPTHolderKeyUpdate`. Where this table and `docs/STATUS.md` disagree, STATUS.md wins.
 

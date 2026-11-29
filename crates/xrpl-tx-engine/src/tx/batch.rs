@@ -21,7 +21,8 @@ use crate::helpers::{
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{
-    default_base_fee, get_initiator, ApplyContext, PreclaimContext, PreflightContext, Transactor,
+    default_base_fee, get_initiator, is_fee_sponsored, ApplyContext, PreclaimContext,
+    PreflightContext, Transactor,
 };
 use crate::tx::{calculate_base_fee_tx, preflight_tx};
 use crate::view::ReadView;
@@ -325,6 +326,10 @@ impl Transactor for Batch {
                     negative: false,
                 }) => {}
                 _ => return TER::TemBadFee,
+            }
+
+            if is_fee_sponsored(inner_tx) {
+                return TER::TemInvalidFlag;
             }
 
             let inner_flags = ApplyFlags::BATCH | (ctx.flags & ApplyFlags::DRY_RUN);

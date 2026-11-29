@@ -40,7 +40,7 @@ Ledger views (`ReadView`, `OpenView`, `ApplyView`, `Sandbox`, `PaymentSandbox`),
 
 `AMENDMENTS_96` in `crates/xrpl-tx-engine/src/amendments.rs` lists 96 amendments, all with `supported: true`, aligned with `fixtures/mainnet-features.txt`. `EXTRA_KNOWN_AMENDMENTS` lists 18 further names from `rippled`'s feature table. Five of those are `supported: false` (listed under gap (h)).
 
-`transactor_for` in `crates/xrpl-tx-engine/src/tx/mod.rs` wires 60 transaction types. That includes the previous 51, plus `VaultCreate`, `VaultSet`, `VaultDelete`, `VaultDeposit`, `LoanBrokerSet`, `SponsorshipSet`, `ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, and `ConfidentialMPTHolderKeyUpdate`. Any other `TransactionType` returns `None` and preflight yields `TemDisabled`. `VaultDeposit` is locally verified for a first XRP deposit into an empty public vault. A FixedPrecision vault cash credit still returns `tecPATH_DRY`.
+`transactor_for` in `crates/xrpl-tx-engine/src/tx/mod.rs` wires 72 transaction types. Still unwired, so they apply as `TemDisabled`: `VaultWithdraw`, `VaultClawback`, `LoanSet`, `LoanPay`, `SponsorshipTransfer`, and `TransactionProposalCreate`.
 
 Payment path execution for a transaction that already carries paths is in `src/tx/flow.rs`. That is not a path-finding RPC.
 

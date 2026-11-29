@@ -25,6 +25,10 @@ use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::tx::flow::{flow, OfferCrossing};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve, decrease_owner_count_for_object,
+    effective_tx_reserve_sponsor, object_reserve_sponsor,
+};
 use crate::view::{ApplyView, PaymentSandbox, ReadView};
 
 fn equal_tokens(a: &STAmount, b: &STAmount) -> bool {
@@ -245,9 +249,10 @@ impl Transactor for CheckCreate {
             return Ok(TER::TefInternal);
         };
 
-        let reserve = account_reserve_apply(ctx.view, &sle_src, 1);
-        if ctx.pre_fee_balance < reserve {
-            return Ok(TER::TecInsufficientReserve);
+        let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_src);
+        let ter = check_new_object_reserve(ctx, &sle_src, sponsor.as_ref())?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
 
         let seq = ctx
@@ -290,8 +295,11 @@ impl Transactor for CheckCreate {
         };
         sle_check.set_u64(sf::OWNER_NODE, owner_node)?;
 
+        if let Some(sponsor) = sponsor {
+            sle_check.set_account(sf::SPONSOR, sponsor)?;
+        }
         ctx.view.insert(check_k.key, sle_check)?;
-        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+        adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), 1)?;
 
         Ok(TER::TesSuccess)
     }
@@ -513,7 +521,7 @@ impl Transactor for CheckCash {
             return Ok(TER::TecFailedProcessing);
         }
 
-        let sponsored = sle_check.contains(&sf::SPONSOR);
+        let sponsored = object_reserve_sponsor(&psb, &sle_check)?.is_some();
         let opt_deliver_min = ctx.tx.get_amount(&sf::DELIVER_MIN);
 
         if src_id != acct {
@@ -730,7 +738,7 @@ impl Transactor for CheckCash {
             return Ok(TER::TefBadLedger);
         }
 
-        let _ = adjust_owner_count(&mut psb, &src_id, -1)?;
+        decrease_owner_count_for_object(&mut psb, &src_id, &sle_check, 1)?;
         psb.erase(check_k.key, sle_check)?;
         psb.into_commit().apply_to_parent(ctx.view)?;
 
@@ -809,7 +817,7 @@ impl Transactor for CheckCancel {
             return Ok(TER::TefBadLedger);
         }
 
-        let _ = adjust_owner_count(ctx.view, &src_id, -1)?;
+        decrease_owner_count_for_object(ctx.view, &src_id, &sle_check, 1)?;
         ctx.view.erase(check_k.key, sle_check)?;
 
         Ok(TER::TesSuccess)
