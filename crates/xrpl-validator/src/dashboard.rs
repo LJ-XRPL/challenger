@@ -229,6 +229,45 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   body.nav-open .side{transform:none;box-shadow:0 0 0 100vmax rgba(0,0,0,.45)}
   .top .menu{display:grid;place-items:center;width:44px;height:44px;flex-shrink:0}
 }
+/* ---------- Challenger Pipeline Waterfall & Real-Time Charts ---------- */
+.wf-panel{margin-top:16px;border:1px solid var(--hair);border-radius:12px;background:var(--gray-100);padding:14px 16px;overflow:hidden}
+.wf-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.wf-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.wf-strip{display:flex;align-items:center;gap:6px;overflow-x:auto;padding:4px 0 10px;margin-bottom:6px;border-bottom:1px solid var(--hair);scrollbar-width:thin}
+.wf-pill{font-family:var(--mono);font-size:12px;padding:3px 9px;border-radius:6px;border:1px solid var(--hair-2);background:var(--white);color:var(--ink-2);white-space:nowrap;flex-shrink:0}
+.wf-pill.is-val{border-color:rgba(33,228,107,.45);color:var(--green-400);background:var(--green-100)}
+.wf-pill.is-next{border-color:rgba(169,139,255,.65);color:var(--lilac-400);background:var(--lilac-100);font-weight:600}
+.wf-svg-wrap{width:100%;overflow-x:auto}
+.wf-svg{width:100%;min-width:760px;height:auto;display:block}
+.wf-ribbon{fill:none;stroke-linecap:round;transition:stroke-width .35s var(--ease),opacity .35s var(--ease)}
+.wf-flow{fill:none;stroke-linecap:round;stroke-dasharray:6 18;animation:wfFlow 1.6s linear infinite}
+.wf-flow--slow{animation-duration:2.8s}
+.wf-flow--fast{animation-duration:.9s}
+.wf-flow--idle{animation:none;opacity:.15}
+@keyframes wfFlow{from{stroke-dashoffset:48}to{stroke-dashoffset:0}}
+.wf-node-lbl{font-family:var(--sans);font-size:12px;fill:var(--ink-2);font-weight:500}
+.wf-node-val{font-family:var(--mono);font-size:12px;fill:var(--black);font-weight:600}
+.wf-node-val--ok{fill:var(--green-400)}
+.wf-node-val--warn{fill:var(--yellow-400)}
+.wf-node-val--bad{fill:var(--red-400)}
+.wf-node-val--blue{fill:var(--blue-500)}
+.wf-node-val--lilac{fill:var(--lilac-400)}
+.wf-tiles{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:8px;margin-top:12px}
+.wf-tile{border:1px solid var(--hair);border-radius:8px;background:var(--white);padding:8px 9px;min-width:0;display:flex;flex-direction:column;gap:4px}
+.wf-tile__top{display:flex;justify-content:space-between;align-items:baseline;gap:4px;font-size:11px}
+.wf-tile__name{font-weight:600;color:var(--black);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wf-tile__meta{font-family:var(--mono);font-size:10px;color:var(--gray-500);white-space:nowrap}
+.wf-tile__val{font-family:var(--mono);font-size:12px;font-weight:600;color:var(--green-400);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wf-tile canvas{width:100%;height:26px;display:block}
+.rt-charts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:16px}
+.rt-chart{border:1px solid var(--hair);border-radius:12px;background:var(--gray-100);padding:12px 14px;min-width:0}
+.rt-chart__head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+.rt-chart__title{font-size:13px;font-weight:600;color:var(--black)}
+.rt-chart__legend{display:flex;gap:10px;font-family:var(--mono);font-size:11px;color:var(--ink-2);flex-wrap:wrap}
+.rt-chart__legend span{display:inline-flex;align-items:center;gap:4px}
+.rt-chart__legend i{width:8px;height:8px;border-radius:2px;display:inline-block}
+.rt-chart canvas{width:100%;height:112px;display:block}
+@media (max-width:1180px){.wf-tiles{grid-template-columns:repeat(3,minmax(0,1fr))}.rt-charts{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001ms!important;transition-duration:.001ms!important}
 }
@@ -324,6 +363,130 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
         </div>
         <div class="pipe" id="ledgerPipe"></div>
         <p class="small muted fd-note">Ledger positions are this process. Rates are the change since the previous poll, not a network measurement.</p>
+
+        <div class="wf-panel" id="challengerWaterfallPanel">
+          <div class="wf-head">
+            <div class="wf-title">
+              <h3 class="h3">Challenger Pipeline Waterfall</h3>
+              <span class="chip chip--soft mono" id="wfSummaryBadge">live pipeline</span>
+            </div>
+            <div class="seg" role="group" aria-label="Waterfall units">
+              <button type="button" data-wf-unit="count" aria-pressed="true" style="height:28px;min-width:56px">Count</button>
+              <button type="button" data-wf-unit="pct" aria-pressed="false" style="height:28px;min-width:56px">Pct %</button>
+            </div>
+          </div>
+          <div class="wf-strip" id="wfLedgerStrip" aria-label="Recent ledgers"></div>
+          <div class="wf-svg-wrap">
+            <svg id="wfSvg" class="wf-svg" viewBox="0 0 1120 270" aria-label="Challenger pipeline waterfall">
+              <defs>
+                <linearGradient id="wfGradBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#7AA8FF" stop-opacity="0.85"/>
+                  <stop offset="100%" stop-color="#21E46B" stop-opacity="0.85"/>
+                </linearGradient>
+                <linearGradient id="wfGradGreen" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#21E46B" stop-opacity="0.9"/>
+                  <stop offset="100%" stop-color="#70EE97" stop-opacity="0.9"/>
+                </linearGradient>
+                <linearGradient id="wfGradWarn" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#7AA8FF" stop-opacity="0.6"/>
+                  <stop offset="100%" stop-color="#E1DB26" stop-opacity="0.85"/>
+                </linearGradient>
+                <linearGradient id="wfGradBad" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#A98BFF" stop-opacity="0.55"/>
+                  <stop offset="100%" stop-color="#FF7A52" stop-opacity="0.9"/>
+                </linearGradient>
+                <linearGradient id="wfGradLilac" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#7AA8FF" stop-opacity="0.75"/>
+                  <stop offset="100%" stop-color="#A98BFF" stop-opacity="0.9"/>
+                </linearGradient>
+              </defs>
+              <!-- Stage vertical guides -->
+              <line x1="120" y1="20" x2="120" y2="238" stroke="rgba(240,243,247,0.10)" stroke-width="1"/>
+              <line x1="990" y1="20" x2="990" y2="238" stroke="rgba(240,243,247,0.10)" stroke-width="1"/>
+              <!-- Base ribbons -->
+              <path id="wfPathTls" class="wf-ribbon" d="M 65 72 C 95 72, 95 106, 130 106 L 235 106" stroke="url(#wfGradBlue)" stroke-width="4" opacity="0.45"/>
+              <path id="wfPathPool" class="wf-ribbon" d="M 65 142 C 95 142, 95 106, 130 106" stroke="url(#wfGradLilac)" stroke-width="3" opacity="0.45"/>
+              <path id="wfPathUnused" class="wf-ribbon" d="M 235 106 C 300 106, 305 46, 395 46" stroke="url(#wfGradBad)" stroke-width="2" opacity="0.55"/>
+              <path id="wfPathLoop" class="wf-ribbon" d="M 235 106 C 305 106, 315 162, 395 162" stroke="url(#wfGradBlue)" stroke-width="5" opacity="0.5"/>
+              <path id="wfPathHeld" class="wf-ribbon" d="M 395 162 C 460 162, 470 96, 560 96" stroke="url(#wfGradWarn)" stroke-width="2" opacity="0.55"/>
+              <path id="wfPathSync" class="wf-ribbon" d="M 395 162 C 465 162, 475 212, 560 212" stroke="url(#wfGradBlue)" stroke-width="5" opacity="0.5"/>
+              <path id="wfPathWrong" class="wf-ribbon" d="M 560 212 C 635 212, 650 156, 745 156" stroke="url(#wfGradBad)" stroke-width="2" opacity="0.55"/>
+              <path id="wfPathClose" class="wf-ribbon" d="M 560 212 C 635 212, 650 212, 745 212" stroke="url(#wfGradGreen)" stroke-width="5" opacity="0.55"/>
+              <path id="wfPathStore" class="wf-ribbon" d="M 745 212 C 830 212, 855 82, 965 82" stroke="url(#wfGradGreen)" stroke-width="4" opacity="0.55"/>
+              <path id="wfPathBonn" class="wf-ribbon" d="M 745 212 C 835 212, 860 186, 965 186" stroke="url(#wfGradGreen)" stroke-width="4" opacity="0.55"/>
+              <!-- Animated particle streams -->
+              <path id="wfAnimTls" class="wf-flow" d="M 65 72 C 95 72, 95 106, 130 106 L 235 106" stroke="#7AA8FF" stroke-width="2.5"/>
+              <path id="wfAnimLoop" class="wf-flow" d="M 235 106 C 305 106, 315 162, 395 162" stroke="#7AA8FF" stroke-width="2.5"/>
+              <path id="wfAnimSync" class="wf-flow" d="M 395 162 C 465 162, 475 212, 560 212" stroke="#21E46B" stroke-width="2.5"/>
+              <path id="wfAnimClose" class="wf-flow" d="M 560 212 C 635 212, 650 212, 745 212" stroke="#21E46B" stroke-width="2.5"/>
+              <path id="wfAnimStore" class="wf-flow wf-flow--slow" d="M 745 212 C 830 212, 855 82, 965 82" stroke="#70EE97" stroke-width="2"/>
+              <path id="wfAnimBonn" class="wf-flow wf-flow--slow" d="M 745 212 C 835 212, 860 186, 965 186" stroke="#21E46B" stroke-width="2"/>
+              <!-- Labels -->
+              <text x="12" y="66" class="wf-node-lbl">TLS Overlay</text>
+              <text x="12" y="83" id="wfValTls" class="wf-node-val wf-node-val--blue">0</text>
+              <text x="12" y="136" class="wf-node-lbl">Tx Pool</text>
+              <text x="12" y="153" id="wfValPool" class="wf-node-val wf-node-val--lilac">0</text>
+              <text x="128" y="252" class="wf-node-lbl">Ingress</text>
+              <text x="128" y="266" id="wfValIngress" class="wf-node-val">0</text>
+              <text x="235" y="126" class="wf-node-lbl" text-anchor="middle">Priority Loop</text>
+              <text x="235" y="142" id="wfValLoop" class="wf-node-val wf-node-val--blue" text-anchor="middle">0ms stall</text>
+              <text x="405" y="42" class="wf-node-lbl">Unused / Stale</text>
+              <text x="405" y="58" id="wfValUnused" class="wf-node-val wf-node-val--bad">0</text>
+              <text x="395" y="182" class="wf-node-lbl" text-anchor="middle">Consensus &amp; Shards</text>
+              <text x="395" y="198" id="wfValSync" class="wf-node-val wf-node-val--ok" text-anchor="middle">0 nodes</text>
+              <text x="570" y="92" class="wf-node-lbl">Held / Deferred</text>
+              <text x="570" y="108" id="wfValHeld" class="wf-node-val wf-node-val--warn">0</text>
+              <text x="560" y="232" class="wf-node-lbl" text-anchor="middle">RCPA + Tx Apply</text>
+              <text x="560" y="248" id="wfValRcpa" class="wf-node-val wf-node-val--ok" text-anchor="middle">0 vals</text>
+              <text x="755" y="152" class="wf-node-lbl">WrongLCL / Timeouts</text>
+              <text x="755" y="168" id="wfValWrong" class="wf-node-val wf-node-val--bad">0</text>
+              <text x="745" y="232" class="wf-node-lbl" text-anchor="middle">CloseLedger (RAM)</text>
+              <text x="745" y="248" id="wfValClose" class="wf-node-val wf-node-val--ok" text-anchor="middle">0ms</text>
+              <text x="975" y="78" class="wf-node-lbl">FileNodeStore</text>
+              <text x="975" y="94" id="wfValStore" class="wf-node-val wf-node-val--ok">0ms</text>
+              <text x="975" y="182" class="wf-node-lbl">Bonneville FlatState</text>
+              <text x="975" y="198" id="wfValBonn" class="wf-node-val wf-node-val--ok">0ms</text>
+              <text x="998" y="252" class="wf-node-lbl">Disk Reloads</text>
+              <text x="998" y="266" id="wfValReloads" class="wf-node-val wf-node-val--ok">0</text>
+            </svg>
+          </div>
+          <div class="wf-tiles" id="wfTiles" aria-label="Subsystem sparkline tiles"></div>
+        </div>
+
+        <div class="rt-charts">
+          <div class="rt-chart">
+            <div class="rt-chart__head">
+              <span class="rt-chart__title">Throughput (Live)</span>
+              <div class="rt-chart__legend">
+                <span><i style="background:#7AA8FF"></i><b id="chLegMsg">0 msg/s</b></span>
+                <span><i style="background:#21E46B"></i><b id="chLegNodes">0 nodes/s</b></span>
+              </div>
+            </div>
+            <canvas id="chartThroughput"></canvas>
+          </div>
+          <div class="rt-chart">
+            <div class="rt-chart__head">
+              <span class="rt-chart__title">Critical-Path Latency</span>
+              <div class="rt-chart__legend">
+                <span><i style="background:#21E46B"></i><b id="chLegClose">close 0ms</b></span>
+                <span><i style="background:#7AA8FF"></i><b id="chLegPersist">write 0ms</b></span>
+                <span><i style="background:#A98BFF"></i><b id="chLegBonn">bonn 0ms</b></span>
+              </div>
+            </div>
+            <canvas id="chartLatency"></canvas>
+          </div>
+          <div class="rt-chart">
+            <div class="rt-chart__head">
+              <span class="rt-chart__title">Tail Stall &amp; Memory</span>
+              <div class="rt-chart__legend">
+                <span><i style="background:#FF7A52"></i><b id="chLegStall">stall 0ms</b></span>
+                <span><i style="background:#E1DB26"></i><b id="chLegRss">0 MB</b></span>
+              </div>
+            </div>
+            <canvas id="chartTailMem"></canvas>
+          </div>
+        </div>
+
         <div class="grid g2" style="margin-top:16px">
           <div class="card">
             <h3 class="h3">Overlay waterfall</h3>
@@ -542,6 +705,85 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   let lastRateSnap = null;
   let lastRates = {};
   const rateSamples = [];
+  let wfUnit = "count";
+  let prevNodesApplied = null;
+  const MAX_HIST = 60;
+  const hist = {
+    msgS: [], nodesS: [], closeMs: [], persistMs: [], bonnMs: [],
+    stallMs: [], rssMb: [], txPool: [], roundMs: []
+  };
+  function pushHist(arr, val){
+    arr.push(Number.isFinite(val) ? Math.max(0, val) : 0);
+    if(arr.length > MAX_HIST) arr.shift();
+  }
+  function fmtNum(n){
+    n = Number(n) || 0;
+    if(n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if(n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+    return String(Math.round(n));
+  }
+  function fmtWf(val, denom){
+    if(wfUnit === "pct"){
+      if(!denom || denom <= 0) return "0.0%";
+      return ((val * 100) / denom).toFixed(1) + "%";
+    }
+    return fmtNum(val);
+  }
+  function drawSeriesCanvas(canvas, seriesList, fillFirst){
+    if(!canvas || !canvas.getContext) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(120, canvas.clientWidth || 300);
+    const h = Math.max(24, canvas.clientHeight || 100);
+    if(canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)){
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    // Subtle baseline & mid grid
+    ctx.strokeStyle = "rgba(240,243,247,0.08)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, h - 1); ctx.lineTo(w, h - 1);
+    ctx.moveTo(0, Math.round(h * 0.5)); ctx.lineTo(w, Math.round(h * 0.5));
+    ctx.stroke();
+
+    seriesList.forEach(function(s, idx){
+      const arr = s.data || [];
+      if(arr.length < 2) return;
+      const maxVal = s.max || Math.max(1, arr.reduce(function(m, v){ return Math.max(m, v); }, 0));
+      const padT = 6, padB = 4, usableH = Math.max(6, h - padT - padB);
+      const stepX = w / Math.max(1, MAX_HIST - 1);
+      const startX = w - (arr.length - 1) * stepX;
+
+      ctx.beginPath();
+      arr.forEach(function(v, i){
+        const x = startX + i * stepX;
+        const y = padT + usableH * (1 - Math.min(1, v / maxVal));
+        if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      if(fillFirst && idx === 0){
+        ctx.save();
+        ctx.lineTo(w, h - padB);
+        ctx.lineTo(startX, h - padB);
+        ctx.closePath();
+        ctx.fillStyle = s.fill || "rgba(122,168,255,0.22)";
+        ctx.fill();
+        ctx.restore();
+        ctx.beginPath();
+        arr.forEach(function(v, i){
+          const x = startX + i * stepX;
+          const y = padT + usableH * (1 - Math.min(1, v / maxVal));
+          if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+      }
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.width || 1.75;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+    });
+  }
 
   function byId(id){ return document.getElementById(id); }
   function clearEl(el){ while(el.firstChild){ el.removeChild(el.firstChild); } }
@@ -900,11 +1142,22 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       fallRow(fall, stage[0], stage[1], maxCount, rate);
     });
     const rxTotal = ov.message_counters ? (ov.message_counters.rx_total || 0) : 0;
+    let curMsgS = 0;
+    let curNodesS = 0;
+    const syncObj = ov.sync || {};
+    const nodesApplied = syncObj.nodes_applied_total || 0;
     if(prevCounters && dt){
-      const msgS = Math.max(0, (rxTotal - (prevCounters.__rx || 0)) / dt);
-      rateSamples.push(msgS);
+      curMsgS = Math.max(0, (rxTotal - (prevCounters.__rx || 0)) / dt);
+      rateSamples.push(curMsgS);
       if(rateSamples.length > 30) rateSamples.shift();
+      if(prevNodesApplied !== null){
+        curNodesS = Math.max(0, (nodesApplied - prevNodesApplied) / dt);
+      }
     }
+    if(fresh){
+      prevNodesApplied = nodesApplied;
+    }
+    renderChallengerWaterfall(snap, curMsgS, curNodesS, fresh);
     const spark = byId("msgSpark");
     clearEl(spark);
     const peak = rateSamples.reduce(function(m, n){ return Math.max(m, n); }, 0);
@@ -943,6 +1196,147 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       ["Store", (snap.nodestore && snap.nodestore.backend) || "—", false],
       ["Cache hit", snap.nodestore ? (((snap.nodestore.cache_hit_ratio || 0) * 100).toFixed(1) + "%") : "—", false]
     ]);
+  }
+
+  function renderChallengerWaterfall(snap, curMsgS, curNodesS, fresh){
+    const node = snap.node || {};
+    const cons = snap.consensus || {};
+    const ledg = snap.ledger || {};
+    const open = ledg.open || {};
+    const ov = snap.overlay || {};
+    const sync = ov.sync || {};
+    const ns = snap.nodestore || {};
+    const rt = snap.runtime || {};
+    const rxTotal = ov.message_counters ? (ov.message_counters.rx_total || 0) : 0;
+    const rxMap = (ov.message_counters && ov.message_counters.rx) || {};
+    const valCount = rxMap.mtVALIDATION || 0;
+    const propCount = rxMap.mtPROPOSE_LEDGER || 0;
+    const nodesApplied = sync.nodes_applied_total || 0;
+    const unusedStale = (sync.nodes_unused_total || 0) + (sync.stale_replies_ignored_total || 0);
+    const poolTotal = (open.candidate_tx_count || 0) + (open.deferred_tx_count || 0) + (open.held_tx_count || 0);
+    const heldDef = (open.deferred_tx_count || 0) + (open.held_tx_count || 0);
+    const wrongTimeouts = (rt.wrong_ledger_switches_total || 0) + (sync.peer_slot_timeouts_total || 0);
+    const rssMb = (rt.rss_bytes || 0) / (1024 * 1024);
+
+    if(fresh){
+      pushHist(hist.msgS, curMsgS);
+      pushHist(hist.nodesS, curNodesS);
+      pushHist(hist.closeMs, rt.last_close_ledger_ms || 0);
+      pushHist(hist.persistMs, rt.last_store_persist_ms || 0);
+      pushHist(hist.bonnMs, ns.bonneville_last_apply_ms || 0);
+      pushHist(hist.stallMs, rt.event_loop_max_stall_ms || 0);
+      pushHist(hist.rssMb, rssMb);
+      pushHist(hist.txPool, poolTotal);
+      pushHist(hist.roundMs, cons.prev_round_ms || 0);
+    }
+
+    // Recent ledger strip (Firedancer slot strip style)
+    const strip = byId("wfLedgerStrip");
+    if(strip){
+      clearEl(strip);
+      const recent = (ledg.history || []).slice(0, 12).reverse();
+      recent.forEach(function(h){
+        strip.appendChild(el("span", "wf-pill" + (h.validated ? " is-val" : ""), "#" + h.ledger_seq));
+      });
+      const openSeq = open.seq || ((ledg.lcl ? ledg.lcl.ledger_seq : 0) + 1);
+      strip.appendChild(el("span", "wf-pill is-next", "next #" + openSeq));
+    }
+
+    const sumBadge = byId("wfSummaryBadge");
+    if(sumBadge){
+      sumBadge.textContent = (node.server_state || "syncing") + " | " + curMsgS.toFixed(0) + " msg/s | " + fmtNum(curNodesS) + " nodes/s | lag " + (rt.validated_tip_lag_ledgers || 0);
+    }
+
+    // Update SVG waterfall labels
+    const ingressTotal = Math.max(1, rxTotal + poolTotal);
+    byId("wfValTls").textContent = fmtWf(rxTotal, ingressTotal) + " (" + (ov.tls_peer_count || 0) + " TLS)";
+    byId("wfValPool").textContent = fmtWf(poolTotal, ingressTotal);
+    byId("wfValIngress").textContent = fmtNum(rxTotal + poolTotal);
+    byId("wfValLoop").textContent = "stall " + (rt.event_loop_max_stall_ms || 0) + "ms";
+    byId("wfValUnused").textContent = fmtWf(unusedStale, Math.max(1, nodesApplied + unusedStale));
+    byId("wfValSync").textContent = fmtNum(nodesApplied) + " nodes";
+    byId("wfValHeld").textContent = fmtWf(heldDef, Math.max(1, poolTotal));
+    byId("wfValRcpa").textContent = fmtNum(valCount + propCount) + " msgs";
+    byId("wfValWrong").textContent = String(rt.wrong_ledger_switches_total || 0) + " / " + String(sync.peer_slot_timeouts_total || 0);
+    byId("wfValClose").textContent = (rt.last_close_ledger_ms || 0) + "ms";
+    byId("wfValStore").textContent = (rt.last_store_persist_ms || 0) + "ms (" + fmtNum(ns.object_count || 0) + ")";
+    byId("wfValBonn").textContent = (ns.bonneville_last_apply_ms || 0) + "ms (#" + (ns.bonneville_latest_seq || 0) + ")";
+    const relEl = byId("wfValReloads");
+    const reloads = ns.load_ledger_from_disk_total || 0;
+    relEl.textContent = String(reloads);
+    relEl.setAttribute("class", "wf-node-val " + (reloads === 0 ? "wf-node-val--ok" : "wf-node-val--bad"));
+
+    // Dynamic ribbon widths & particle animation speeds
+    const activeFlow = curMsgS > 0.5 || curNodesS > 1;
+    ["wfAnimTls", "wfAnimLoop", "wfAnimSync", "wfAnimClose", "wfAnimStore", "wfAnimBonn"].forEach(function(id){
+      const p = byId(id);
+      if(!p) return;
+      if(!activeFlow){
+        p.setAttribute("class", "wf-flow wf-flow--idle");
+      } else if(curNodesS > 1000 || curMsgS > 40){
+        p.setAttribute("class", "wf-flow wf-flow--fast");
+      } else {
+        p.setAttribute("class", "wf-flow");
+      }
+    });
+    byId("wfPathUnused").setAttribute("stroke-width", unusedStale > 0 ? "3" : "1.5");
+    byId("wfPathHeld").setAttribute("stroke-width", heldDef > 0 ? "3" : "1.5");
+    byId("wfPathWrong").setAttribute("stroke-width", wrongTimeouts > 0 ? "3" : "1.5");
+
+    // 9 Firedancer-style bottom stage sparkline tiles
+    const tilesEl = byId("wfTiles");
+    if(tilesEl){
+      const tileSpecs = [
+        { name: "net (in)", meta: (ov.tls_peer_count || 0) + " TLS", val: curMsgS.toFixed(1) + "/s", color: "#7AA8FF", data: hist.msgS },
+        { name: "sync", meta: "slots " + (sync.peer_slots_sent || 0), val: fmtNum(curNodesS) + "/s", color: "#21E46B", data: hist.nodesS },
+        { name: "consensus", meta: cons.phase || "—", val: (cons.prev_round_ms || 0) + "ms", color: "#A98BFF", data: hist.roundMs },
+        { name: "tx pool", meta: "held " + (open.held_tx_count || 0), val: String(open.candidate_tx_count || 0) + " tx", color: "#E1DB26", data: hist.txPool },
+        { name: "close", meta: "RAM CoW", val: (rt.last_close_ledger_ms || 0) + "ms", color: "#21E46B", data: hist.closeMs },
+        { name: "writer", meta: "off-loop", val: (rt.last_store_persist_ms || 0) + "ms", color: "#7AA8FF", data: hist.persistMs },
+        { name: "bonneville", meta: "#" + (ns.bonneville_latest_seq || 0), val: (ns.bonneville_last_apply_ms || 0) + "ms", color: "#70EE97", data: hist.bonnMs },
+        { name: "tail", meta: "rel " + reloads, val: (rt.event_loop_max_stall_ms || 0) + "ms", color: "#FF7A52", data: hist.stallMs },
+        { name: "memory", meta: "snaps " + (ns.in_memory_snapshots || 0), val: rssMb.toFixed(0) + " MB", color: "#E1DB26", data: hist.rssMb }
+      ];
+      clearEl(tilesEl);
+      tileSpecs.forEach(function(spec){
+        const tile = el("div", "wf-tile");
+        const top = el("div", "wf-tile__top");
+        top.appendChild(el("span", "wf-tile__name", spec.name));
+        top.appendChild(el("span", "wf-tile__meta", spec.meta));
+        tile.appendChild(top);
+        const valEl = el("div", "wf-tile__val", spec.val);
+        valEl.style.color = spec.color;
+        tile.appendChild(valEl);
+        const cv = document.createElement("canvas");
+        tile.appendChild(cv);
+        tilesEl.appendChild(tile);
+        drawSeriesCanvas(cv, [{ data: spec.data, color: spec.color, fill: "rgba(33,228,107,0.14)", width: 1.5 }], true);
+      });
+    }
+
+    // 3 Real-Time Rolling Performance Charts
+    byId("chLegMsg").textContent = curMsgS.toFixed(1) + " msg/s";
+    byId("chLegNodes").textContent = fmtNum(curNodesS) + " nodes/s";
+    drawSeriesCanvas(byId("chartThroughput"), [
+      { data: hist.msgS, color: "#7AA8FF", fill: "rgba(122,168,255,0.22)", width: 2 },
+      { data: hist.nodesS, color: "#21E46B", width: 2 }
+    ], true);
+
+    byId("chLegClose").textContent = "close " + (rt.last_close_ledger_ms || 0) + "ms";
+    byId("chLegPersist").textContent = "write " + (rt.last_store_persist_ms || 0) + "ms";
+    byId("chLegBonn").textContent = "bonn " + (ns.bonneville_last_apply_ms || 0) + "ms";
+    drawSeriesCanvas(byId("chartLatency"), [
+      { data: hist.closeMs, color: "#21E46B", fill: "rgba(33,228,107,0.14)", width: 2 },
+      { data: hist.persistMs, color: "#7AA8FF", width: 1.8 },
+      { data: hist.bonnMs, color: "#A98BFF", width: 1.8 }
+    ], true);
+
+    byId("chLegStall").textContent = "stall " + (rt.event_loop_max_stall_ms || 0) + "ms";
+    byId("chLegRss").textContent = rssMb.toFixed(0) + " MB";
+    drawSeriesCanvas(byId("chartTailMem"), [
+      { data: hist.stallMs, color: "#FF7A52", fill: "rgba(255,122,82,0.18)", width: 2 },
+      { data: hist.rssMb, color: "#E1DB26", width: 1.8 }
+    ], true);
   }
 
   async function pollTelemetry(){
@@ -1009,6 +1403,15 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 
   document.querySelectorAll("[data-poll]").forEach(function(btn){
     btn.addEventListener("click", function(){ setPollInterval(Number(btn.getAttribute("data-poll"))); });
+  });
+  document.querySelectorAll("[data-wf-unit]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      wfUnit = btn.getAttribute("data-wf-unit") || "count";
+      document.querySelectorAll("[data-wf-unit]").forEach(function(b){
+        b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+      });
+      if(lastSnap) renderTelemetry(lastSnap);
+    });
   });
   byId("refreshBtn").addEventListener("click", pollTelemetry);
   byId("themeBtn").addEventListener("click", function(){
