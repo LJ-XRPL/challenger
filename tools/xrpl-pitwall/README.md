@@ -125,22 +125,75 @@ Pitwall fixtures are pure JSON + canonical XRPL hex with **zero Rust-specific en
 - **Input fixture**: [`schema/fixture-v1.schema.json`](schema/fixture-v1.schema.json) (`"schema": "xrpl-pitwall/fixture/1.0.0"`, with `parent_drops` encoded as a decimal string for JS/TypeScript IEEE-754 safety, plus optional `apply_flags` and `provenance`)
 - **Adapter output**: [`schema/exec-response-v1.schema.json`](schema/exec-response-v1.schema.json)
 
-### 2. Plug in any client with `--exec <CMD>`
-Write a thin stdin/stdout adapter for your client that:
-1. Reads one `fixture-v1` JSON object from `stdin`.
-2. Hydrates an in-memory ledger view from `pre_state`, `enabled_amendments` (plus `XRPL_RETIRE` defaults), `fees`, `parent_close_time`, and `tx_index`.
-3. Executes `tx_blob` and writes one `exec-response-v1` JSON object to `stdout`:
-   ```json
-   {
-     "ter": "tesSUCCESS",
-     "meta_blob": "201C00000000F8...",
-     "post_state": {
-       "LEDGER_INDEX_HEX": "SLE_BINARY_HEX_OR_NULL"
-     }
-   }
-   ```
+Example `fixture-v1` payload (abbreviated hex):
 
-Then verify your client directly against Pitwall's harvested fixtures:
+```json
+{
+  "schema": "xrpl-pitwall/fixture/1.0.0",
+  "label": "devnet#97227/tx009/Payment/ABCD1234",
+  "network_id": 2,
+  "ledger_seq": 97227,
+  "parent_hash": "8F1B...9C02",
+  "parent_close_time": 849272980,
+  "close_time_resolution": 10,
+  "parent_drops": "99999986610278912",
+  "enabled_amendments": ["41765F66...013D3A"],
+  "fees": {
+    "base_drops": 10,
+    "reserve_base_drops": 1000000,
+    "reserve_increment_drops": 200000,
+    "reference_fee_units": 10
+  },
+  "tx_index": 9,
+  "tx_blob": "1200002280000000...",
+  "pre_state": {
+    "1B90C220...51D8": "1100612200000000...",
+    "59A3E4E6...34E2": "1100612200000000..."
+  },
+  "expected_ter": "tesSUCCESS",
+  "expected_meta_blob": "201C00000009F8...",
+  "expected_post_state": {
+    "1B90C220...51D8": "1100612200000000...",
+    "59A3E4E6...34E2": "1100612200000000..."
+  },
+  "provenance": {
+    "network": "devnet",
+    "tx_hash": "ABCD1234..."
+  }
+}
+```
+
+### 2. Execution semantics checklist (for adapter authors)
+To match `rippled` byte-for-byte on every `fixture-v1` vector, an external client adapter **must**:
+
+1. **Closing-view `close_time`**: Initialize the closing view's `close_time` to `parent_close_time + close_time_resolution` (matching `rippled`'s `Ledger::Ledger(open_ledger_t, prevLedger)`). Leaving `close_time = 0` will diverge on time-stamping transactors such as `LoanSet.StartDate`.
+2. **Retired amendments**: Union `enabled_amendments` with all permanently-active `XRPL_RETIRE` amendments (e.g., `SortedDirectories`). Modern `rippled` omits retired amendments from Devnet/Testnet genesis `Amendments` SLEs.
+3. **`TransactionIndex`**: Set the view's transaction counter to `tx_index` so `sfTransactionIndex` in `TransactionMetaData` matches `rippled`'s exact binary metadata.
+4. **`ApplyFlags` & `NetworkID`**: Apply `apply_flags` (default `0` = `tapNONE`) and enforce `network_id` replay protection when `network_id` is non-null.
+5. **`post_state` response**: Return every key present in the input fixture's `expected_post_state` mapped to its post-execution canonical SLE hex, or `null` if the entry was deleted. Any diagnostic logging should go to `stderr` so `stdout` remains pure JSON; exit non-zero on internal errors.
+
+### 3. Plug in any client with `--exec <CMD>`
+Minimal adapter skeleton (Python pseudo-code — works identically in Go, Zig, C++, TypeScript, or Rust):
+
+```python
+#!/usr/bin/env python3
+import json, sys
+
+fixture = json.load(sys.stdin)
+# 1. Build in-memory view from fixture["pre_state"], fixture["enabled_amendments"] (+ XRPL_RETIRE),
+#    fixture["fees"], parent_close_time, close_time = parent_close_time + close_time_resolution,
+#    and tx_index = fixture["tx_index"].
+# 2. Execute bytes.fromhex(fixture["tx_blob"]) with apply_flags and network_id.
+ter, meta_bytes, view = execute_tx(fixture)
+
+post_state = {
+    key: (view.get_raw(key).hex().upper() if view.get_raw(key) is not None else None)
+    for key in fixture.get("expected_post_state", {})
+}
+json.dump({"ter": ter, "meta_blob": meta_bytes.hex().upper(), "post_state": post_state}, sys.stdout)
+```
+
+Verify your client directly against Pitwall's harvested fixtures:
 
 ```bash
 ./target/release/xrpl-pitwall verify tools/xrpl-pitwall/fixtures \
@@ -149,7 +202,7 @@ Then verify your client directly against Pitwall's harvested fixtures:
 
 Challenger ships its own reference adapter via `xrpl-pitwall eval` (reads `fixture-v1` on `stdin`, writes `exec-response-v1` on `stdout`).
 
-### 3. N-way differential compatibility matrix (`matrix`)
+### 4. N-way differential compatibility matrix (`matrix`)
 Compare `rippled` (reference) against Challenger and any number of third-party clients in a single pass:
 
 ```bash
@@ -159,8 +212,26 @@ Compare `rippled` (reference) against Challenger and any number of third-party c
   --markdown
 ```
 
-### 4. Standalone corpus releases (no Rust required)
+Example output:
+
+```markdown
+| Fixture | rippled | challenger | other-client |
+|---|---|---|---|
+| `devnet#97227/tx009/Payment/` | `tesSUCCESS` | PASS | PASS |
+| `devnet#97228/tx007/LoanBrokerCoverDeposit/` | `tecFROZEN` | PASS | PASS |
+| **Total** | **ref** | **15/15 (100.0%)** | **15/15 (100.0%)** |
+```
+
+### 5. Standalone corpus releases (no Rust required)
 Run [`scripts/package-corpus.sh`](scripts/package-corpus.sh) (or copy the ready-to-use GitHub Actions workflow [`ci/pitwall-corpus.yml`](ci/pitwall-corpus.yml) into `.github/workflows/`) to package `schema/` + `fixtures/` + `README.md` into a standalone `xrpl-pitwall-corpus-<tag>.tar.gz` + `SHA256SUMS` release artifact that non-Rust client teams can download directly without cloning the Rust workspace.
+
+---
+
+## Known limitations & troubleshooting
+
+- **`--network-id` values**: Pass `--network-id 2` for Devnet, `--network-id 1` for Testnet, and **omit** `--network-id` for Mainnet (`NetworkID` is only required on networks with ID > 1024 or when explicitly checked).
+- **Public RPC rate limits**: Public endpoints (`s.devnet.rippletest.net`, `xrplcluster.com`) may throttle large `--count` sweeps when `--check-post-state` is enabled. For continuous 24/7 `follow` runs, point `--rpc` at a private or local `rippled` node.
+- **Orderbook range scans (`OfferCreate` / pathfinding)**: `OpenView`'s read tracker captures point lookups (`read`/`exists`), not `SHAMap::succ` range scans across arbitrary orderbook quality pages. `OfferCreate` transactions that cross resting offers outside their `AffectedNodes` may require pre-seeding the resting `BookDirectory` root in `pre_state`.
 
 ---
 
