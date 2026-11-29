@@ -29,8 +29,9 @@ use xrpl_shamap::{
     SealedBranch, ShardApply, ShardFrontier, SyncShard, BRANCH_FACTOR,
 };
 
-/// Node ids in one ask.
-pub(crate) const FETCH_BATCH: usize = 256;
+/// Node ids in one ask. 64 ids at `query_depth = 2` descends two tree levels per
+/// RTT while staying safely under a rippled peer's 8,192-node reply cap.
+pub(crate) const FETCH_BATCH: usize = 64;
 /// Shard workers, whatever the core count.
 const MAX_WORKERS: usize = BRANCH_FACTOR;
 /// Replies and requests the node loop may have waiting for the coordinator.

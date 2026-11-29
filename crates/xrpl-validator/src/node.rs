@@ -52,7 +52,7 @@ use crate::telemetry::{
 use crate::tx_queue::TxQueue;
 use crate::validator_list::{fetch_periodically, ValidatorList};
 
-const CONSENSUS_TICK_MS: u64 = 250;
+const CONSENSUS_TICK_MS: u64 = 50;
 const STANDALONE_TX_BATCH_MS: u64 = 250;
 const STANDALONE_IDLE_CLOSE_MS: u64 = 2_000;
 const PEER_RECONNECT_INTERVAL_MS: u64 = 1_500;
@@ -702,6 +702,9 @@ impl NodeRuntime {
             OverlayEvent::PeerConnected(info) => {
                 self.sync
                     .on_peer_connected(info.id, info.protocol_version, info.ledger_seq);
+                self.sync
+                    .on_peer_ready(self.now_mono_ms(), &self.overlay)
+                    .await;
                 if let Ok(snap) = self.ledger_mgr.lcl_snapshot() {
                     let (first_seq, last_seq) = self.ledger_mgr.validated_seq_bounds();
                     let status = build_status_change(
@@ -795,7 +798,39 @@ impl NodeRuntime {
                     self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
                 }
             }
+            PeerMessage::HaveTransactionSet(have_set)
+                if self.bootstrap.is_none()
+                    && have_set.status == xrpl_overlay::messages::TxSetStatus::TsHave =>
+            {
+                if !have_set.hash.is_zero()
+                    && self.ledger_mgr.get_tx_set_cached(&have_set.hash).is_none()
+                {
+                    self.sync
+                        .start_acquire_tx_set_with_peer(
+                            have_set.hash,
+                            Some(peer_id),
+                            now_ms,
+                            &self.overlay,
+                        )
+                        .await;
+                }
+            }
             PeerMessage::ProposeSet(tm_prop) if self.bootstrap.is_none() => {
+                if !tm_prop.current_tx_hash.is_zero()
+                    && self
+                        .ledger_mgr
+                        .get_tx_set_cached(&tm_prop.current_tx_hash)
+                        .is_none()
+                {
+                    self.sync
+                        .start_acquire_tx_set_with_peer(
+                            tm_prop.current_tx_hash,
+                            Some(peer_id),
+                            now_ms,
+                            &self.overlay,
+                        )
+                        .await;
+                }
                 let Ok(pk) = NodePublicKey::from_slice(&tm_prop.node_pub_key) else {
                     return;
                 };
@@ -2715,12 +2750,12 @@ async fn run_peer_connector(
             .iter()
             .filter(|p| p.direction == PeerDirection::Outbound)
             .count()
-            < 12
+            < 16
         {
             for (&addr, (_, retry)) in learned
                 .iter_mut()
                 .filter(|(addr, (_, retry))| *retry <= now && !connected_addrs.contains(addr))
-                .take(6)
+                .take(8)
             {
                 *retry = now + Duration::from_secs(30);
                 candidates.push(addr);
@@ -2773,6 +2808,16 @@ async fn run_peer_connector(
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
+                }
+            }
+            Some(addr) = discovered.recv() => {
+                let now = Instant::now();
+                if addr != local_addr && !targets.contains(&addr) {
+                    if let Some((last_seen, _)) = learned.get_mut(&addr) {
+                        *last_seen = now;
+                    } else if learned.len() < 64 {
+                        learned.insert(addr, (now, now));
+                    }
                 }
             }
             () = tokio::time::sleep(delay) => {}

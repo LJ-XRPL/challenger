@@ -38,12 +38,12 @@ const SYNC_FETCH_DEPTH: u32 = 1;
 /// All other pending ledgers are hashes or verified headers only.
 const MAX_RESIDENT_SYNC_TREES: usize = 1;
 
-/// Picks `query_depth` so small/shallow asks fetch multiple levels per RTT while
-/// wide batches stay at `SYNC_FETCH_DEPTH` under the peer's 8,192-node reply cap.
+/// Picks `query_depth` so small/shallow and 64-id batches descend multiple tree
+/// levels per RTT while staying safely under a rippled peer's 8,192-node reply cap.
 const fn adaptive_fetch_depth(batch_len: usize) -> u32 {
     if batch_len <= 8 {
         3
-    } else if batch_len <= 32 {
+    } else if batch_len <= 64 {
         2
     } else {
         SYNC_FETCH_DEPTH
@@ -148,6 +148,8 @@ struct PendingTxSetSync {
     map: SHAMap,
     last_request_ms: u64,
     attempts: u32,
+    /// Peers that announced this `TxSet` (via `TMProposeSet` or `TMHaveSet`), queried first.
+    hint_peers: Vec<PeerId>,
 }
 
 /// Coordinates inbound `TMGetLedger` serving and outbound `TxSet` / `LedgerSnapshot` syncing.
@@ -163,6 +165,8 @@ pub struct SyncEngine {
     peer_slots: HashMap<PeerId, PeerSlot>,
     /// Peers whose last request timed out or errored; deprioritized until they answer.
     stalled_peers: HashSet<PeerId>,
+    /// Per-peer EWMA reply latency in milliseconds; fastest peers get batches first.
+    peer_rtt_ms: HashMap<PeerId, u64>,
     peer_versions: HashMap<PeerId, ProtocolVersion>,
     peer_ledger_seqs: HashMap<PeerId, u32>,
     sent_get_ledger_count: u64,
@@ -198,6 +202,7 @@ impl SyncEngine {
             pending_tx_sets: HashMap::new(),
             peer_slots: HashMap::new(),
             stalled_peers: HashSet::new(),
+            peer_rtt_ms: HashMap::new(),
             peer_versions: HashMap::new(),
             peer_ledger_seqs: HashMap::new(),
             sent_get_ledger_count: 0,
@@ -321,6 +326,7 @@ impl SyncEngine {
         self.peer_versions.remove(&peer_id);
         self.peer_ledger_seqs.remove(&peer_id);
         self.stalled_peers.remove(&peer_id);
+        self.peer_rtt_ms.remove(&peer_id);
         if let Some(slot) = self.peer_slots.remove(&peer_id) {
             if slot.state == PeerSlotState::Sent {
                 if let PeerSlotKind::Nodes { acq, batch, .. } = slot.kind {
@@ -341,6 +347,32 @@ impl SyncEngine {
         let id = self.next_acq;
         self.next_acq = self.next_acq.wrapping_add(1).max(1);
         id
+    }
+
+    fn record_peer_rtt(&mut self, peer_id: PeerId, sample_ms: u64) {
+        self.peer_rtt_ms
+            .entry(peer_id)
+            .and_modify(|ewma| {
+                // 3/4 old + 1/4 new EWMA smooths single-packet jitter while tracking fast peers.
+                *ewma = (*ewma * 3 + sample_ms) / 4;
+            })
+            .or_insert(sample_ms);
+    }
+
+    /// Dispatches any pending active asks or base header requests right after a peer connects.
+    pub async fn on_peer_ready(&mut self, now_ms: u64, overlay: &OverlayHandle) {
+        self.dispatch_active_asks(now_ms, overlay).await;
+        let base_hash = self
+            .pending_ledgers
+            .iter()
+            .filter_map(|(&h, p)| {
+                matches!(p.stage, LedgerSyncStage::AwaitingBase).then_some((p.is_backfill, h))
+            })
+            .min_by_key(|&(is_backfill, _)| is_backfill)
+            .map(|(_, h)| h);
+        if let Some(hash) = base_hash {
+            self.send_base_request(hash, now_ms, overlay).await;
+        }
     }
 
     /// Serves an inbound [`TMGetLedger`] request from local [`LedgerManager`] state.
@@ -507,19 +539,41 @@ impl SyncEngine {
         now_ms: u64,
         overlay: &OverlayHandle,
     ) {
-        if self.pending_tx_sets.contains_key(&tx_set_hash)
-            || tx_set_hash.is_zero()
-            || self.pending_tx_sets.len() >= MAX_PENDING_SYNCS
-        {
+        self.start_acquire_tx_set_with_peer(tx_set_hash, None, now_ms, overlay)
+            .await;
+    }
+
+    /// Initiates (or adds a peer hint to) acquisition of a candidate [`TxSet`].
+    pub async fn start_acquire_tx_set_with_peer(
+        &mut self,
+        tx_set_hash: Hash256,
+        hint_peer: Option<PeerId>,
+        now_ms: u64,
+        overlay: &OverlayHandle,
+    ) {
+        if tx_set_hash.is_zero() {
+            return;
+        }
+        if let Some(existing) = self.pending_tx_sets.get_mut(&tx_set_hash) {
+            if let Some(peer) = hint_peer {
+                if !existing.hint_peers.contains(&peer) && existing.hint_peers.len() < 8 {
+                    existing.hint_peers.push(peer);
+                }
+            }
+            return;
+        }
+        if self.pending_tx_sets.len() >= MAX_PENDING_SYNCS {
             return;
         }
         let map = SHAMap::new_syncing(SHAMapKind::TransactionNoMeta, tx_set_hash.0);
+        let hint_peers = hint_peer.into_iter().collect();
         self.pending_tx_sets.insert(
             tx_set_hash,
             PendingTxSetSync {
                 map,
                 last_request_ms: now_ms,
                 attempts: 0,
+                hint_peers,
             },
         );
         self.send_tx_set_requests(tx_set_hash, now_ms, overlay)
@@ -690,7 +744,9 @@ impl SyncEngine {
                     Self::slot_matches_reply(slot, hash, TMLedgerInfoType::LiBase, ldata.request_cookie)
                 });
                 if matched {
-                    self.peer_slots.remove(&peer_id);
+                    if let Some(slot) = self.peer_slots.remove(&peer_id) {
+                        self.record_peer_rtt(peer_id, now_ms.saturating_sub(slot.sent_ms));
+                    }
                 }
 
                 if !self
@@ -771,10 +827,12 @@ impl SyncEngine {
                     return Ok(None);
                 };
                 let request = slot.request;
+                let rtt_ms = now_ms.saturating_sub(slot.sent_ms);
                 // Keep the peer slot occupied until the coordinator acknowledges that every
                 // shard touched by this reply has finished applying its nodes.
                 slot.state = PeerSlotState::Applying;
                 self.stalled_peers.remove(&peer_id);
+                self.record_peer_rtt(peer_id, rtt_ms);
 
                 if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
                     if matches!(entry.stage, LedgerSyncStage::Active { acq: a, .. } if a == acq) {
@@ -1138,18 +1196,32 @@ impl SyncEngine {
         if peers.is_empty() {
             return;
         }
+        let connected: HashSet<PeerId> = peers.iter().map(|p| p.id).collect();
         let cookie = self.alloc_cookie();
-        let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
-            return;
+        let (node_ids, target_peer) = {
+            let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
+                return;
+            };
+            let missing = entry.map.missing_nodes(SYNC_MAX_MISSING_BATCH);
+            if missing.is_empty() {
+                return;
+            }
+            let node_ids: Vec<[u8; 33]> =
+                missing.into_iter().map(|(id, _)| id.to_bytes()).collect();
+            entry.last_request_ms = now_ms;
+            let attempt = entry.attempts as usize;
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.hint_peers.retain(|p| connected.contains(p));
+            let target = if let Some(&hint) = entry.hint_peers.get(attempt) {
+                hint
+            } else {
+                // Fall back to lowest-RTT peer when hint peers are absent or exhausted.
+                let mut by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
+                by_rtt.sort_by_key(|id| self.peer_rtt_ms.get(id).copied().unwrap_or(120));
+                by_rtt[attempt % by_rtt.len()]
+            };
+            (node_ids, target)
         };
-        let missing = entry.map.missing_nodes(SYNC_MAX_MISSING_BATCH);
-        if missing.is_empty() {
-            return;
-        }
-        let node_ids: Vec<[u8; 33]> = missing.into_iter().map(|(id, _)| id.to_bytes()).collect();
-        entry.last_request_ms = now_ms;
-        let idx = (entry.attempts as usize) % peers.len();
-        entry.attempts = entry.attempts.saturating_add(1);
 
         let req = TMGetLedger {
             itype: TMLedgerInfoType::LiTsCandidate,
@@ -1161,52 +1233,42 @@ impl SyncEngine {
             query_type: None,
             query_depth: Some(3),
         };
-        if overlay.request_ledger(peers[idx].id, req).await.is_ok() {
+        if overlay.request_ledger(target_peer, req).await.is_ok() {
             self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
         }
     }
 
-    /// Orders globally-free peers so responsive peers come first and rotates round-robin.
+    /// Orders globally-free peers so responsive, seq-covering, lowest-RTT peers come first.
     fn ordered_free_peers(
         &mut self,
         peers: &[xrpl_overlay::PeerInfo],
         min_seq: Option<u32>,
     ) -> Vec<PeerId> {
-        let mut healthy = Vec::new();
-        let mut stalled = Vec::new();
-        for peer in peers {
-            if self.peer_slots.contains_key(&peer.id) {
-                continue;
-            }
-            if self.stalled_peers.contains(&peer.id) {
-                stalled.push(peer.id);
-            } else {
-                healthy.push(peer.id);
-            }
+        let mut free: Vec<PeerId> = peers
+            .iter()
+            .map(|p| p.id)
+            .filter(|id| !self.peer_slots.contains_key(id))
+            .collect();
+        if free.is_empty() {
+            return free;
         }
-        if let Some(seq) = min_seq {
-            let mut covering = Vec::new();
-            let mut other = Vec::new();
-            for id in healthy {
-                if self.peer_ledger_seqs.get(&id).is_none_or(|&s| s >= seq) {
-                    covering.push(id);
-                } else {
-                    other.push(id);
-                }
-            }
-            healthy = covering;
-            healthy.extend(other);
-        }
-        if !healthy.is_empty() {
-            let rot = self.next_peer_cursor % healthy.len();
-            healthy.rotate_left(rot);
-        }
-        if !stalled.is_empty() {
-            let rot = self.next_peer_cursor % stalled.len();
-            stalled.rotate_left(rot);
-        }
-        healthy.extend(stalled);
-        healthy
+        // Rotate first to break ties fairly among peers with unknown/equal RTT, then sort by
+        // (stalled, !covers_seq, ewma_rtt_ms) so the fastest peers always get asks first.
+        let rot = self.next_peer_cursor % free.len();
+        free.rotate_left(rot);
+        free.sort_by_key(|id| {
+            let stalled = self.stalled_peers.contains(id);
+            let misses_seq = min_seq.is_some_and(|seq| {
+                self.peer_ledger_seqs
+                    .get(id)
+                    .is_some_and(|&s| s < seq)
+            });
+            // Unmeasured peers get a modest default (120ms) so we probe them early without
+            // displacing proven sub-50ms peers.
+            let rtt = self.peer_rtt_ms.get(id).copied().unwrap_or(120);
+            (stalled, misses_seq, rtt)
+        });
+        free
     }
 
     /// Sends one `LiBase` header request for `hash` to a single globally-free peer.
