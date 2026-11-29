@@ -586,6 +586,22 @@ impl Transactor for MPTokenIssuanceSet {
             }
         }
 
+        if let Some(issuer_key) = ctx.tx.get_vl(&sf::ISSUER_ENCRYPTION_KEY) {
+            if issuer_key.is_empty() {
+                sle.remove(&sf::ISSUER_ENCRYPTION_KEY);
+            } else {
+                sle.set_vl(sf::ISSUER_ENCRYPTION_KEY, issuer_key.to_vec())?;
+            }
+        }
+
+        if let Some(auditor_key) = ctx.tx.get_vl(&sf::AUDITOR_ENCRYPTION_KEY) {
+            if auditor_key.is_empty() {
+                sle.remove(&sf::AUDITOR_ENCRYPTION_KEY);
+            } else {
+                sle.set_vl(sf::AUDITOR_ENCRYPTION_KEY, auditor_key.to_vec())?;
+            }
+        }
+
         ctx.view.update(target_k.key, sle)?;
         Ok(TER::TesSuccess)
     }

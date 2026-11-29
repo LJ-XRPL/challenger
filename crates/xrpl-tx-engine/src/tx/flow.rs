@@ -937,7 +937,7 @@ fn check_create_mpt(
     sle.set_u32(sf::FLAGS, 0)?;
     sle.set_account(sf::ACCOUNT, *holder)?;
     sle.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(*mpt_id))?;
-    sle.set_u64(sf::MPT_AMOUNT, 0)?;
+    // `sfMPTAmount` is `soeDEFAULT` (default 0) on `ltMPTOKEN` — omit when zero.
     sle.set_u64(sf::OWNER_NODE, owner_node)?;
     view.insert(tok_k.key, sle)?;
     let _ = adjust_owner_count(view, holder, 1)?;
@@ -997,7 +997,12 @@ fn flow_mpt_send(
             return Ok(TER::TecInsufficientFunds);
         }
         sb.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
-        sle_tok.set_u64(sf::MPT_AMOUNT, bal - amt)?;
+        let next_bal = bal - amt;
+        if next_bal == 0 {
+            sle_tok.remove(&sf::MPT_AMOUNT);
+        } else {
+            sle_tok.set_u64(sf::MPT_AMOUNT, next_bal)?;
+        }
         sb.update(tok_k.key, sle_tok)?;
     }
 
