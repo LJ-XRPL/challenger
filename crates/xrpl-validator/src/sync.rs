@@ -943,7 +943,7 @@ impl SyncEngine {
         let base = ledger_mgr
             .resident_base_state(header.ledger_seq)
             .map(|(_, map)| map);
-        let local = Some(ledger_mgr.local_node_source());
+        let local = (!ledger_mgr.is_store_empty()).then(|| ledger_mgr.local_node_source());
         let window = overlay.peers().await.len().max(1);
         if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
             entry.ledger_seq = Some(header.ledger_seq);

@@ -1284,30 +1284,32 @@ impl NodeRuntime {
                         warn!(error = %e, %ledger_hash, ledger_seq, "mark_validated failed");
                         continue;
                     }
-                    if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&ledger_hash) {
+                    if let Some(header) = self.ledger_mgr.get_header(&ledger_hash) {
                         self.sync
                             .backfill_missing_ancestors(
-                                &snap.header,
+                                &header,
                                 now_ms,
-                                &mut self.ledger_mgr,
+                                &self.ledger_mgr,
                                 &self.overlay,
                             )
                             .await;
                         if self.engine.phase() == ConsensusPhase::Accepted {
-                            self.update_negative_unl(&snap);
-                            let pseudo_txs = self.build_flag_pseudo_txs_for(&snap.header);
-                            let next_actions = self.engine.start_round_with_pseudo_txs(
-                                now_s,
-                                now_ms,
-                                ledger_hash,
-                                snap.header,
-                                &[],
-                                self.proposing,
-                                pseudo_txs,
-                            );
-                            queue.extend(next_actions);
-                            let promoted = self.sync_open_view_to_engine();
-                            self.broadcast_promoted_txs(promoted).await;
+                            if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&ledger_hash) {
+                                self.update_negative_unl(&snap);
+                                let pseudo_txs = self.build_flag_pseudo_txs_for(&snap.header);
+                                let next_actions = self.engine.start_round_with_pseudo_txs(
+                                    now_s,
+                                    now_ms,
+                                    ledger_hash,
+                                    snap.header,
+                                    &[],
+                                    self.proposing,
+                                    pseudo_txs,
+                                );
+                                queue.extend(next_actions);
+                                let promoted = self.sync_open_view_to_engine();
+                                self.broadcast_promoted_txs(promoted).await;
+                            }
                         }
                     }
                 }

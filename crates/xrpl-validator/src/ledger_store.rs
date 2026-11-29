@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -73,6 +73,7 @@ fn trim_allocator() {}
 struct StorageMetrics {
     load_ledger_from_disk_total: AtomicU64,
     last_store_persist_ms: AtomicU64,
+    bonneville_latest_seq: AtomicU32,
     bonneville_last_apply_ms: AtomicU64,
     bonneville_last_diff_entries: AtomicUsize,
 }
@@ -206,6 +207,9 @@ fn commit_flat_locked(
     flat.apply_ledger(seq, &header.encode_raw(false), &changes)
         .map_err(flat_err)?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    metrics
+        .bonneville_latest_seq
+        .store(seq, Ordering::Relaxed);
     metrics
         .bonneville_last_apply_ms
         .store(elapsed_ms, Ordering::Relaxed);
@@ -545,6 +549,14 @@ impl LedgerManager {
             None => default_fees,
         };
 
+        let store_metrics = Arc::new(StorageMetrics::default());
+        if let Some(flat_lock) = &flat {
+            if let Ok(g) = flat_lock.lock() {
+                store_metrics
+                    .bonneville_latest_seq
+                    .store(g.latest_seq(), Ordering::Relaxed);
+            }
+        }
         let mut mgr = Self {
             store,
             file_store,
@@ -563,7 +575,7 @@ impl LedgerManager {
             network_id,
             tx_sets_cache: HashMap::new(),
             validated_meta_path,
-            store_metrics: Arc::new(StorageMetrics::default()),
+            store_metrics,
         };
         mgr.cache_snapshot(max_hash, snap);
         Ok(mgr)
@@ -710,6 +722,18 @@ impl LedgerManager {
         header.accepted = true;
         header.validated = self.is_hash_validated(header.ledger_seq, hash);
         Some(header)
+    }
+
+    /// Returns `true` if `NodeStore` currently contains zero objects (e.g. cold bootstrap).
+    #[must_use]
+    pub fn is_store_empty(&self) -> bool {
+        if let Some(fs) = &self.file_store {
+            fs.len().unwrap_or(0) == 0
+        } else if let Some(mem) = &self.memory_store {
+            mem.len().unwrap_or(0) == 0
+        } else {
+            false
+        }
     }
 
     /// A lookup of stored tree nodes by hash, usable from another thread. A
@@ -1282,10 +1306,9 @@ impl LedgerManager {
             .load_ledger_from_disk_total
             .load(Ordering::Relaxed);
         let bonneville_latest_seq = self
-            .flat
-            .as_ref()
-            .and_then(|f| f.lock().ok().map(|g| g.latest_seq()))
-            .unwrap_or(0);
+            .store_metrics
+            .bonneville_latest_seq
+            .load(Ordering::Relaxed);
         let bonneville_last_apply_ms = self
             .store_metrics
             .bonneville_last_apply_ms
