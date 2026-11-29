@@ -215,6 +215,7 @@ pub struct ConsensusEngine {
     acquired: BTreeMap<Hash256, TxSet>,
     requested_tx_sets: BTreeSet<Hash256>,
     dead_nodes: BTreeSet<[u8; 20]>,
+    initial_close_time_peers: BTreeSet<[u8; 20]>,
     raw_close_times: ConsensusCloseTimes,
     prev_proposers: usize,
     prev_round_time_ms: u64,
@@ -283,6 +284,7 @@ impl ConsensusEngine {
             acquired: BTreeMap::new(),
             requested_tx_sets: BTreeSet::new(),
             dead_nodes: BTreeSet::new(),
+            initial_close_time_peers: BTreeSet::new(),
             raw_close_times: ConsensusCloseTimes::default(),
             prev_proposers: 0,
             prev_round_time_ms,
@@ -581,6 +583,7 @@ impl ConsensusEngine {
         self.requested_tx_sets.clear();
         self.raw_close_times = ConsensusCloseTimes::default();
         self.dead_nodes.clear();
+        self.initial_close_time_peers.clear();
 
         self.close_resolution = get_next_ledger_time_resolution(
             self.prev_ledger.close_time_resolution,
@@ -783,7 +786,7 @@ impl ConsensusEngine {
 
         self.curr_peer_positions.insert(peer_id, new_peer_pos);
 
-        if is_initial {
+        if is_initial && self.initial_close_time_peers.insert(peer_id) {
             *self.raw_close_times.peers.entry(close_time).or_insert(0) += 1;
         }
 
@@ -1347,7 +1350,8 @@ impl ConsensusEngine {
             return;
         }
 
-        if !self.have_close_time_consensus {
+        let state = self.round.as_ref().map_or(ConsensusState::No, |r| r.state);
+        if state == ConsensusState::Yes && !self.have_close_time_consensus {
             return;
         }
 
@@ -1477,8 +1481,8 @@ impl ConsensusEngine {
             let (needed_weight, new_state) = parms.get_needed_weight(
                 self.close_time_avalanche_state,
                 self.converge_percent,
-                0,
-                0,
+                self.establish_counter,
+                parms.av_min_rounds,
             );
             if let Some(s) = new_state {
                 self.close_time_avalanche_state = s;
@@ -1490,7 +1494,8 @@ impl ConsensusEngine {
                 participants += 1;
             }
 
-            let mut thresh_vote = participants_needed(participants, needed_weight);
+            let effective_ct_weight = needed_weight.min(parms.av_ct_consensus_pct);
+            let mut thresh_vote = participants_needed(participants, effective_ct_weight);
             let thresh_consensus = participants_needed(participants, parms.av_ct_consensus_pct);
 
             // Walk in reverse time order so ties break to the earliest close time

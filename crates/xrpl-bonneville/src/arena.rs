@@ -204,6 +204,21 @@ impl Slab {
         Ok(())
     }
 
+    /// Verifies that the intrusive free list has exact length `self.free_count`,
+    /// every index is `< self.len`, and every visited slot has its free marker word zero.
+    pub(crate) fn validate_free_list(&self) -> bool {
+        let mut cur = self.free_head;
+        let mut count = 0u32;
+        while cur != NIL {
+            if cur >= self.len || count >= self.free_count || !self.is_free(cur) {
+                return false;
+            }
+            cur = le_u32(&self.slot(cur)[..4]);
+            count += 1;
+        }
+        count == self.free_count
+    }
+
     fn clear(&mut self) {
         self.chunks = Vec::new();
         self.len = 0;
@@ -439,6 +454,60 @@ impl Arena {
                 f(idx);
             }
         }
+    }
+
+    /// Returns `true` if `l` is within the leaf slab high-water mark.
+    #[inline]
+    pub(crate) fn is_valid_leaf_ref(&self, l: u32) -> bool {
+        l < self.leaves.len()
+    }
+
+    /// Returns `true` if `n` encodes a valid inner slab class (`0..16`) and index within that slab's high-water mark.
+    #[inline]
+    pub(crate) fn is_valid_inner_ref(&self, n: u32) -> bool {
+        let class = (n >> CLASS_SHIFT) as usize;
+        let idx = n & INDEX_MASK;
+        class < 16 && idx < self.inner[class].len()
+    }
+
+    /// Validates all live inner node masks and child references after restoring from a checkpoint.
+    pub(crate) fn validate_restored(&self) -> bool {
+        if !self.leaves.validate_free_list() || !self.inner.iter().all(Slab::validate_free_list) {
+            return false;
+        }
+        for (class, slab) in self.inner.iter().enumerate() {
+            let expected_children = (class + 1) as u32;
+            for idx in 0..slab.len() {
+                if slab.is_free(idx) {
+                    continue;
+                }
+                let n = ((class as u32) << CLASS_SHIFT) | idx;
+                let view = self.inner(n);
+                let mask = view.mask();
+                let leaf_mask = view.leaf_mask();
+                if mask.count_ones() != expected_children || (leaf_mask & !mask) != 0 {
+                    return false;
+                }
+                for slot in view.expand() {
+                    match slot {
+                        Slot::Empty => {}
+                        Slot::Leaf(c) => {
+                            if !self.is_valid_leaf_ref(c) || self.leaves.is_free(c) {
+                                return false;
+                            }
+                        }
+                        Slot::Inner(c) => {
+                            let c_class = (c >> CLASS_SHIFT) as usize;
+                            let c_idx = c & INDEX_MASK;
+                            if !self.is_valid_inner_ref(c) || self.inner[c_class].is_free(c_idx) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }
 

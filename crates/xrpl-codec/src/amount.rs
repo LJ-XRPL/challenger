@@ -286,6 +286,11 @@ impl Issue {
                 out.extend_from_slice(issuer.as_bytes());
             }
             Self::Mpt { mpt_id } => {
+                if mpt_id[4..24] == [0u8; 20] {
+                    return Err(CodecError::InvalidIssue(
+                        "MPT issuer cannot be zero account",
+                    ));
+                }
                 // STIssue::add: issuer (20B) || noAccount (20B) || seq (4B LE-on-wire)
                 out.extend_from_slice(&mpt_id[4..24]);
                 out.extend_from_slice(AccountId::NO_ACCOUNT.as_bytes());

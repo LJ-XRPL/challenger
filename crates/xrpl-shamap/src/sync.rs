@@ -104,6 +104,14 @@ impl SHAMap {
     }
 
     fn apply_root_node(&mut self, decoded: DecodedNode) -> Result<(), SHAMapError> {
+        if self.is_immutable() {
+            return Err(SHAMapError::Immutable);
+        }
+        if !self.is_syncing() || !self.root.is_empty() {
+            return Err(SHAMapError::InvalidState(
+                "add_root_node requires an empty syncing SHAMap",
+            ));
+        }
         let expected = self.expected_root_hash.ok_or(SHAMapError::InvalidState(
             "add_root_node requires a syncing SHAMap",
         ))?;
@@ -128,6 +136,9 @@ impl SHAMap {
         id: &SHAMapNodeID,
         decoded: DecodedNode,
     ) -> Result<(), SHAMapError> {
+        if self.is_immutable() {
+            return Err(SHAMapError::Immutable);
+        }
         if id.is_root() {
             if self.root.is_empty() && self.expected_root_hash.is_some() {
                 return self.apply_root_node(decoded);

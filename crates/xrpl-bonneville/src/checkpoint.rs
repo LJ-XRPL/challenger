@@ -198,6 +198,9 @@ fn read_checkpoint(r: &mut impl Read, file_bytes: u64) -> Option<Loaded> {
             if m.entry != slab.meta().entry || m.free_count > m.len {
                 return None;
             }
+            if m.free_head != crate::arena::NIL && m.free_head >= m.len {
+                return None;
+            }
             // Guard against absurd lengths before allocating.
             if u64::from(m.len) * u64::from(m.entry) > file_bytes {
                 return None;
@@ -219,6 +222,30 @@ fn read_checkpoint(r: &mut impl Read, file_bytes: u64) -> Option<Loaded> {
     r.read_exact(&mut end).ok()?;
     if &end != END {
         return None;
+    }
+    if !arena.validate_restored() {
+        return None;
+    }
+    for v in &meta.versions {
+        if v.root != crate::arena::NIL && !arena.is_valid_inner_ref(v.root) {
+            return None;
+        }
+        if !v
+            .garbage_inner
+            .iter()
+            .chain(v.created_inner.iter())
+            .all(|&n| arena.is_valid_inner_ref(n))
+        {
+            return None;
+        }
+        if !v
+            .garbage_leaf
+            .iter()
+            .chain(v.created_leaf.iter())
+            .all(|&l| arena.is_valid_leaf_ref(l))
+        {
+            return None;
+        }
     }
     Some(Loaded {
         arena,

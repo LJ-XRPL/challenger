@@ -286,7 +286,7 @@ fn verify_convert_back_sigma(
     balance: ProjectivePoint,
     context: &[u8; 32],
 ) -> Option<bool> {
-    let mut scalars = proof.chunks_exact(32).map(nonzero_scalar);
+    let mut scalars = proof.as_chunks::<32>().0.iter().map(|s| nonzero_scalar(s));
     let e = scalars.next()??;
     let z_b = scalars.next()??;
     let z_rho = scalars.next()??;

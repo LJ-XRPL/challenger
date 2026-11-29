@@ -15,7 +15,7 @@ use crate::types::{
     ter_code_to_name, ter_name_to_code, Hash128, Hash160, Hash192, LedgerEntryType, STNumber,
     STType, TransactionType,
 };
-use crate::value::{STArray, STObject, STValue};
+use crate::value::{STArray, STObject, STValue, MAX_DEPTH};
 
 /// Converts an `STObject` into its canonical `rippled` `serde_json::Value` object.
 pub fn stobject_to_json(obj: &STObject) -> Result<Value, CodecError> {
@@ -28,6 +28,13 @@ pub fn stobject_to_json(obj: &STObject) -> Result<Value, CodecError> {
 
 /// Parses a `serde_json::Value` object into an `STObject`.
 pub fn stobject_from_json(val: &Value) -> Result<STObject, CodecError> {
+    stobject_from_json_inner(val, 0)
+}
+
+fn stobject_from_json_inner(val: &Value, depth: usize) -> Result<STObject, CodecError> {
+    if depth > MAX_DEPTH {
+        return Err(CodecError::MaxDepthExceeded);
+    }
     let map = val
         .as_object()
         .ok_or_else(|| CodecError::InvalidJson("expected JSON object".to_string()))?;
@@ -35,7 +42,7 @@ pub fn stobject_from_json(val: &Value) -> Result<STObject, CodecError> {
     for (name, field_val) in map {
         let field =
             SField::from_name(name).ok_or_else(|| CodecError::UnknownFieldName(name.clone()))?;
-        let parsed = stvalue_from_json(field, field_val)?;
+        let parsed = stvalue_from_json(field, field_val, depth + 1)?;
         obj.insert_unique(*field, parsed)?;
     }
     Ok(obj)
@@ -140,7 +147,10 @@ fn stvalue_to_json(field: &SField, val: &STValue) -> Result<Value, CodecError> {
     }
 }
 
-fn stvalue_from_json(field: &SField, val: &Value) -> Result<STValue, CodecError> {
+fn stvalue_from_json(field: &SField, val: &Value, depth: usize) -> Result<STValue, CodecError> {
+    if depth > MAX_DEPTH {
+        return Err(CodecError::MaxDepthExceeded);
+    }
     match field.st_type {
         STType::UInt8 => {
             if *field == sf::TRANSACTION_RESULT {
@@ -280,7 +290,7 @@ fn stvalue_from_json(field: &SField, val: &Value) -> Result<STValue, CodecError>
             };
             Ok(STValue::Number(STNumber::new(signed_m, exp)))
         }
-        STType::Object => Ok(STValue::Object(stobject_from_json(val)?)),
+        STType::Object => Ok(STValue::Object(stobject_from_json_inner(val, depth)?)),
         STType::Array => {
             let items = val.as_array().ok_or_else(|| {
                 CodecError::InvalidJson(format!("{} must be JSON array", field.name))
@@ -299,7 +309,7 @@ fn stvalue_from_json(field: &SField, val: &Value) -> Result<STValue, CodecError>
                 let (wrapper_name, inner_val) = obj_map.iter().next().unwrap();
                 let wrapper_field = SField::from_name(wrapper_name)
                     .ok_or_else(|| CodecError::UnknownFieldName(wrapper_name.clone()))?;
-                let inner_obj = stobject_from_json(inner_val)?;
+                let inner_obj = stobject_from_json_inner(inner_val, depth + 1)?;
                 arr.push(*wrapper_field, inner_obj)?;
             }
             Ok(STValue::Array(arr))
@@ -313,6 +323,9 @@ fn stvalue_from_json(field: &SField, val: &Value) -> Result<STValue, CodecError>
                 let steps_arr = path_val
                     .as_array()
                     .ok_or_else(|| CodecError::InvalidJson("path must be JSON array".into()))?;
+                if steps_arr.is_empty() {
+                    return Err(CodecError::InvalidPathSet("empty path in PathSet"));
+                }
                 let mut path: Path = Vec::with_capacity(steps_arr.len());
                 for step_val in steps_arr {
                     let step_obj = step_val.as_object().ok_or_else(|| {
@@ -341,6 +354,13 @@ fn stvalue_from_json(field: &SField, val: &Value) -> Result<STValue, CodecError>
                         return Err(CodecError::InvalidPathSet(
                             "step cannot contain both currency and mpt_issuance_id",
                         ));
+                    }
+                    if account.is_none()
+                        && currency.is_none()
+                        && issuer.is_none()
+                        && mpt_id.is_none()
+                    {
+                        return Err(CodecError::InvalidPathSet("empty path step in PathSet"));
                     }
                     path.push(PathStep {
                         account,
@@ -508,6 +528,11 @@ fn issue_from_json(val: &Value) -> Result<Issue, CodecError> {
             ));
         }
         let mpt_id = Hash192::from_str(json_str(mpt_val, "mpt_issuance_id")?)?.0;
+        if mpt_id[4..24] == [0u8; 20] {
+            return Err(CodecError::InvalidIssue(
+                "MPT issuer cannot be zero account",
+            ));
+        }
         return Ok(Issue::Mpt { mpt_id });
     }
     let curr_str = map

@@ -232,7 +232,7 @@ impl OverlayHandle {
         }
         {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
-            if tbl.by_id.len() + tbl.pending_inbound >= self.inner.config.max_peers {
+            if tbl.by_id.len() >= self.inner.config.max_peers {
                 return Err(OverlayError::MaxPeersReached(self.inner.config.max_peers));
             }
         }

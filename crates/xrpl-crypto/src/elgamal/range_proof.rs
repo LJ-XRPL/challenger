@@ -119,7 +119,7 @@ fn verify_inner(proof: &[u8], commitments: &[Point], context: &[u8; 32]) -> Opti
         return None;
     }
     let (points, scalars) = proof.split_at(point_count * EC_POINT_LEN);
-    let mut points = points.chunks_exact(EC_POINT_LEN);
+    let mut points = points.as_chunks::<EC_POINT_LEN>().0.iter();
     let (a_bytes, s_bytes, t1_bytes, t2_bytes) = (
         points.next()?,
         points.next()?,
@@ -131,10 +131,14 @@ fn verify_inner(proof: &[u8], commitments: &[Point], context: &[u8; 32]) -> Opti
     let t1 = parse_point(t1_bytes)?;
     let t2 = parse_point(t2_bytes)?;
     let lr = points
-        .map(|bytes| parse_point(bytes).map(|point| (bytes, point)))
+        .map(|bytes| parse_point(bytes).map(|point| (bytes.as_slice(), point)))
         .collect::<Option<Vec<_>>>()?;
     let (left, right) = lr.split_at(rounds);
-    let mut scalars = scalars.chunks_exact(32).map(nonzero_scalar);
+    let mut scalars = scalars
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|s| nonzero_scalar(s));
     let a_final = scalars.next()??;
     let b_final = scalars.next()??;
     let t_hat = scalars.next()??;

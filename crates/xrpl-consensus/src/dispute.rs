@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use xrpl_codec::{deserialize, sf};
+use xrpl_codec::{deserialize_with_options, sf};
 use xrpl_crypto::{sha512_half_prefixed, Hash256, HashPrefix};
 use xrpl_shamap::{SHAMap, SHAMapDiffKind, SHAMapKind};
 
@@ -195,7 +195,7 @@ pub fn canonical_tx_order(tx_set: &TxSet) -> Result<Vec<OrderedTx>, ConsensusErr
         // rippled inserts undecodable txs into a failed set and keeps canonical
         // order for the rest (RCLConsensus.cpp). Failing the whole set makes the
         // engine fall back to a different order and forks the ledger.
-        let Ok(obj) = deserialize(raw_slice) else {
+        let Ok(obj) = deserialize_with_options(raw_slice, false) else {
             continue;
         };
         let Some(account) = obj.get_account(&sf::ACCOUNT) else {

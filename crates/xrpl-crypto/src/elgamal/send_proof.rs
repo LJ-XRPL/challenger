@@ -91,7 +91,7 @@ struct SendStatement<'a> {
 
 impl SendStatement<'_> {
     fn verify_sigma(&self, proof: &[u8], context: &[u8; 32]) -> Option<bool> {
-        let mut scalars = proof.chunks_exact(32).map(nonzero_scalar);
+        let mut scalars = proof.as_chunks::<32>().0.iter().map(|s| nonzero_scalar(s));
         let e = scalars.next()??;
         let z_m = scalars.next()??;
         let z_r = scalars.next()??;

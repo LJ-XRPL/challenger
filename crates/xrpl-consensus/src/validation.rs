@@ -674,6 +674,7 @@ impl ValidationTracker {
         for hash in expired_ledgers {
             self.by_ledger.remove(&hash);
             self.by_ledger_last_access.remove(&hash);
+            self.known_ledgers.remove(&hash);
         }
 
         let expired_seqs: Vec<u32> = self

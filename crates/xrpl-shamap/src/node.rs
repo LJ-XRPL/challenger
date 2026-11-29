@@ -341,6 +341,7 @@ fn decode_wire_bytes(bytes: &[u8], strict: bool) -> Result<DecodedNode, SHAMapEr
                 )));
             }
             let mut child_hashes = Box::new([[0u8; 32]; BRANCH_FACTOR]);
+            let mut prev_branch: Option<usize> = None;
             for chunk in body.as_chunks::<33>().0 {
                 let branch = chunk[32] as usize;
                 if branch >= BRANCH_FACTOR {
@@ -348,6 +349,17 @@ fn decode_wire_bytes(bytes: &[u8], strict: bool) -> Result<DecodedNode, SHAMapEr
                         "compressed inner branch index out of range: {branch}"
                     )));
                 }
+                if prev_branch.is_some_and(|p| branch <= p) {
+                    return Err(SHAMapError::InvalidWireNode(format!(
+                        "compressed inner branch index not strictly ascending: {branch}"
+                    )));
+                }
+                if chunk[..32] == [0u8; 32] {
+                    return Err(SHAMapError::InvalidWireNode(
+                        "compressed inner chunk has zero hash".to_owned(),
+                    ));
+                }
+                prev_branch = Some(branch);
                 child_hashes[branch].copy_from_slice(&chunk[..32]);
             }
             let hash = compute_inner_hash(&child_hashes);

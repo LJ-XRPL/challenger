@@ -39,6 +39,11 @@ impl SHAMap {
     ///
     /// Returns differences sorted in ascending 256-bit key order.
     pub fn try_diff(&self, other: &SHAMap) -> Result<Vec<SHAMapDiffItem>, SHAMapError> {
+        if self.kind != other.kind {
+            return Err(SHAMapError::InvalidState(
+                "cannot diff SHAMaps of different SHAMapKind",
+            ));
+        }
         if Arc::ptr_eq(&self.root, &other.root) || self.root_hash() == other.root_hash() {
             return Ok(Vec::new());
         }

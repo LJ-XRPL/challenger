@@ -64,7 +64,7 @@ fn serialize_object_body(
             continue;
         }
         field.encode_header(out)?;
-        serialize_value(field, val, with_signing_fields, depth + 1, out)?;
+        serialize_value(field, val, depth + 1, out)?;
         if matches!(field.st_type, STType::Object) {
             out.push(OBJECT_END_MARKER);
         } else if matches!(field.st_type, STType::Array) {
@@ -77,7 +77,6 @@ fn serialize_object_body(
 fn serialize_value(
     field: &SField,
     val: &STValue,
-    with_signing_fields: bool,
     depth: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), CodecError> {
@@ -110,7 +109,7 @@ fn serialize_value(
             out.extend_from_slice(&num.mantissa.to_be_bytes());
             out.extend_from_slice(&num.exponent.to_be_bytes());
         }
-        STValue::Object(inner) => serialize_object_body(inner, with_signing_fields, depth, out)?,
+        STValue::Object(inner) => serialize_object_body(inner, true, depth, out)?,
         STValue::Array(arr) => {
             for (elem_field, elem_obj) in arr.iter() {
                 if elem_field.st_type != STType::Object {
@@ -120,7 +119,7 @@ fn serialize_value(
                     });
                 }
                 elem_field.encode_header(out)?;
-                serialize_object_body(elem_obj, with_signing_fields, depth + 1, out)?;
+                serialize_object_body(elem_obj, true, depth + 1, out)?;
                 out.push(OBJECT_END_MARKER);
             }
         }
@@ -172,7 +171,7 @@ fn deserialize_object_body(
         }
         prev_sort_key = Some(sort_key);
 
-        let val = deserialize_value(field, input, depth + 1, require_canonical_order)?;
+        let val = deserialize_value(field, input, depth + 1)?;
         obj.insert_unique(*field, val)?;
     }
 
@@ -187,7 +186,6 @@ fn deserialize_value(
     field: &SField,
     input: &mut &[u8],
     depth: usize,
-    require_canonical_order: bool,
 ) -> Result<STValue, CodecError> {
     if depth > MAX_DEPTH {
         return Err(CodecError::MaxDepthExceeded);
@@ -223,15 +221,14 @@ fn deserialize_value(
             Ok(STValue::Number(STNumber::new(mantissa, exponent)))
         }
         STType::Object => {
-            let (inner, reached_end) =
-                deserialize_object_body(input, true, depth, require_canonical_order)?;
+            let (inner, reached_end) = deserialize_object_body(input, true, depth, false)?;
             if !reached_end {
                 return Err(CodecError::MissingTerminator);
             }
             Ok(STValue::Object(inner))
         }
         STType::Array => {
-            let arr = deserialize_array(input, depth, require_canonical_order)?;
+            let arr = deserialize_array(input, depth)?;
             Ok(STValue::Array(arr))
         }
         STType::PathSet => Ok(STValue::PathSet(PathSet::decode(input)?)),
@@ -253,11 +250,7 @@ fn deserialize_value(
     }
 }
 
-fn deserialize_array(
-    input: &mut &[u8],
-    depth: usize,
-    require_canonical_order: bool,
-) -> Result<STArray, CodecError> {
+fn deserialize_array(input: &mut &[u8], depth: usize) -> Result<STArray, CodecError> {
     let mut arr = STArray::new();
     while !input.is_empty() {
         let (type_code, field_code) = decode_header(input)?;
@@ -283,8 +276,7 @@ fn deserialize_array(
         if depth + 1 > MAX_DEPTH {
             return Err(CodecError::MaxDepthExceeded);
         }
-        let (elem_obj, reached_end) =
-            deserialize_object_body(input, true, depth + 1, require_canonical_order)?;
+        let (elem_obj, reached_end) = deserialize_object_body(input, true, depth + 1, false)?;
         if !reached_end {
             return Err(CodecError::MissingTerminator);
         }
@@ -371,5 +363,48 @@ mod tests {
             .set_object(sf::TRANSACTION_META_DATA, inner)
             .unwrap();
         assert_eq!(serialize(&too_deep), Err(CodecError::MaxDepthExceeded));
+    }
+
+    #[test]
+    fn serialize_for_signing_strips_only_top_level_not_signing_fields() {
+        let mut inner = STObject::new();
+        inner.set_u32(sf::SEQUENCE, 7).unwrap();
+        inner
+            .set_vl(sf::TXN_SIGNATURE, vec![0xAA, 0xBB, 0xCC])
+            .unwrap();
+
+        let mut arr = STArray::new();
+        arr.push(sf::RAW_TRANSACTION, inner.clone()).unwrap();
+
+        let mut outer = STObject::new();
+        outer.set_u32(sf::SEQUENCE, 1).unwrap();
+        outer.set_object(sf::NEW_FIELDS, inner).unwrap();
+        outer.set_array(sf::RAW_TRANSACTIONS, arr).unwrap();
+        outer
+            .set_vl(sf::TXN_SIGNATURE, vec![0x11, 0x22, 0x33])
+            .unwrap();
+
+        let signing_bytes = serialize_for_signing(&outer).unwrap();
+        let decoded = deserialize(&signing_bytes).unwrap();
+        // Top-level TxnSignature is omitted, but nested TxnSignature fields remain intact.
+        assert!(decoded.get_vl(&sf::TXN_SIGNATURE).is_none());
+        assert_eq!(
+            decoded
+                .get_object(&sf::NEW_FIELDS)
+                .unwrap()
+                .get_vl(&sf::TXN_SIGNATURE),
+            Some(&[0xAA, 0xBB, 0xCC][..])
+        );
+        assert_eq!(
+            decoded
+                .get_array(&sf::RAW_TRANSACTIONS)
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap()
+                .1
+                .get_vl(&sf::TXN_SIGNATURE),
+            Some(&[0xAA, 0xBB, 0xCC][..])
+        );
     }
 }

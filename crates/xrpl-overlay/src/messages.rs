@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use xrpl_codec::{
-    deserialize as codec_deserialize, proposal_signing_bytes, proposal_signing_digest,
-    verify_validation_signature, write_vl, STObject,
+    deserialize as codec_deserialize, deserialize_with_options, proposal_signing_bytes,
+    proposal_signing_digest, verify_validation_signature, write_vl, STObject,
 };
 use xrpl_crypto::{
     sha512_half, sha512_half_prefixed, Hash256, HashPrefix, KeyType, NodePrivateKey, NodePublicKey,
@@ -616,7 +616,7 @@ impl TMTransaction {
 
     /// Decodes `raw_transaction` into an [`STObject`].
     pub fn decode_stobject(&self) -> Result<STObject, OverlayError> {
-        Ok(codec_deserialize(&self.raw_transaction)?)
+        Ok(deserialize_with_options(&self.raw_transaction, false)?)
     }
 }
 

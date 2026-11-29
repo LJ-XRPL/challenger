@@ -143,10 +143,17 @@ impl LedgerHeader {
             accepted: false,
         };
 
+        let computed = compute_ledger_header_hash(&header);
         if has_hash {
             header.hash.copy_from_slice(&bytes[118..150]);
+            if header.hash != computed {
+                return Err(SHAMapError::HashMismatch {
+                    expected: header.hash,
+                    actual: computed,
+                });
+            }
         } else {
-            header.hash = compute_ledger_header_hash(&header);
+            header.hash = computed;
         }
 
         Ok(header)

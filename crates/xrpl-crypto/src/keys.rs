@@ -277,6 +277,20 @@ fn ed25519_canonical(sig: &[u8]) -> bool {
 pub struct PublicKey([u8; 33]);
 
 impl PublicKey {
+    /// Checks only length (`33`) and prefix byte (`0xED`, `0x02`, `0x03`) without curve point
+    /// decompression, matching `rippled::publicKeyType(Slice)`.
+    #[must_use]
+    pub const fn public_key_type(slice: &[u8]) -> Option<KeyType> {
+        if slice.len() != 33 {
+            return None;
+        }
+        match slice[0] {
+            0xED => Some(KeyType::Ed25519),
+            0x02 | 0x03 => Some(KeyType::Secp256k1),
+            _ => None,
+        }
+    }
+
     /// Validates and wraps a 33-byte public key.
     pub fn from_bytes(bytes: [u8; 33]) -> Result<Self, CryptoError> {
         match bytes[0] {
@@ -1186,12 +1200,13 @@ impl Seed {
             KeyType::Secp256k1 => {
                 let root_sk = derive_deterministic_root_key(&self.0)?;
                 let generator = root_sk.derive_public_key(KeyType::Secp256k1)?;
-                let tweak_bytes = calculate_tweak(generator.as_bytes(), ordinal)?;
+                let mut tweak_bytes = calculate_tweak(generator.as_bytes(), ordinal)?;
 
                 let root_k256 = K256SecretKey::from_slice(root_sk.as_bytes())
                     .map_err(|_| CryptoError::KeyDerivationFailed)?;
-                let tweak_k256 = K256SecretKey::from_slice(&tweak_bytes)
-                    .map_err(|_| CryptoError::KeyDerivationFailed)?;
+                let tweak_k256_res = K256SecretKey::from_slice(&tweak_bytes);
+                zeroize_bytes(&mut tweak_bytes);
+                let tweak_k256 = tweak_k256_res.map_err(|_| CryptoError::KeyDerivationFailed)?;
 
                 let root_scalar = root_k256.to_nonzero_scalar();
                 let tweak_scalar = tweak_k256.to_nonzero_scalar();
@@ -1242,10 +1257,11 @@ fn calculate_tweak(generator: &[u8; 33], ordinal: u32) -> Result<[u8; 32], Crypt
     let ordinal_be = ordinal.to_be_bytes();
     for subseq in 0..MAX_DERIVATION_ATTEMPTS {
         let subseq_be = subseq.to_be_bytes();
-        let candidate = sha512_half_chunks(&[generator, &ordinal_be, &subseq_be]);
+        let mut candidate = sha512_half_chunks(&[generator, &ordinal_be, &subseq_be]);
         if K256SigningKey::from_slice(&candidate).is_ok() {
             return Ok(candidate);
         }
+        zeroize_bytes(&mut candidate);
     }
     Err(CryptoError::KeyDerivationFailed)
 }

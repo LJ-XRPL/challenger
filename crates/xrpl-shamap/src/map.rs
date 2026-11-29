@@ -295,6 +295,11 @@ impl SHAMap {
             return Ok(());
         }
         if let Some(b) = base {
+            if self.kind != b.kind {
+                return Err(SHAMapError::InvalidState(
+                    "cannot diff SHAMaps of different SHAMapKind",
+                ));
+            }
             if Arc::ptr_eq(&self.root, &b.root) || self.root_hash() == b.root_hash() {
                 return Ok(());
             }

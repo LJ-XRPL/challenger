@@ -677,6 +677,11 @@ fn write_index_atomic(
     let tmp_path = idx_path.with_extension("idx.tmp");
     write_index_file(&tmp_path, indexed_log_end, entries, seq_index)?;
     fs::rename(&tmp_path, idx_path)?;
+    if let Some(parent) = idx_path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
