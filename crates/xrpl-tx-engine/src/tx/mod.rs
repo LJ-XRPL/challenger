@@ -299,6 +299,22 @@ pub fn apply_batch_transactions(
     load_fee_track: Option<&LoadFeeTrack>,
     network_id: Option<u32>,
 ) -> Result<bool, TxEngineError> {
+    apply_batch_transactions_with_flags(
+        view,
+        batch_tx,
+        ApplyFlags::NONE,
+        load_fee_track,
+        network_id,
+    )
+}
+
+fn apply_batch_transactions_with_flags(
+    view: &mut OpenView,
+    batch_tx: &STObject,
+    outer_flags: ApplyFlags,
+    load_fee_track: Option<&LoadFeeTrack>,
+    network_id: Option<u32>,
+) -> Result<bool, TxEngineError> {
     let Some(raw_txs) = batch_tx.get_array(&sf::RAW_TRANSACTIONS) else {
         return Ok(false);
     };
@@ -333,7 +349,7 @@ pub fn apply_batch_transactions(
         let result = apply_inner_batch_tx(
             &mut per_tx_view,
             inner_tx,
-            ApplyFlags::BATCH,
+            outer_flags | ApplyFlags::BATCH,
             load_fee_track,
             network_id,
             parent_batch_id,
@@ -443,7 +459,13 @@ impl TransactionEngine {
         match res {
             Ok(outcome) => {
                 if outcome.applied && outcome.ter.is_tes_success() && tt == TransactionType::Batch {
-                    let _ = apply_batch_transactions(view, tx, track, self.network_id)?;
+                    let _ = apply_batch_transactions_with_flags(
+                        view,
+                        tx,
+                        flags,
+                        track,
+                        self.network_id,
+                    )?;
                 }
                 Ok(outcome)
             }

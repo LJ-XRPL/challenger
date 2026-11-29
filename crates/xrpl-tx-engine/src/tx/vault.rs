@@ -1017,10 +1017,7 @@ fn vault_phase_blocks_deposit(view: &dyn ReadView, vault: &STObject) -> bool {
     let now = view.parent_close_time();
     let sub = vault.get_u32(&sf::SUBSCRIPTION_DATE).unwrap_or(0);
     // Subscription includes `now == SubscriptionDate`. Investment starts strictly after.
-    if now <= sub {
-        return false;
-    }
-    true
+    now > sub
 }
 
 fn domain_allows(
@@ -2489,7 +2486,7 @@ impl VaultClawback {
         } else {
             asset
         };
-        Ok(Number::ZERO.to_stamount(issue, NEAREST)?)
+        Number::ZERO.to_stamount(issue, NEAREST)
     }
 
     fn preclaim_inner(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {

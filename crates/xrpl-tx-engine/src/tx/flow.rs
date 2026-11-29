@@ -820,19 +820,24 @@ impl XrpEndpointStep {
             Some(STAmount::Xrp { drops, negative }) if !negative => drops,
             _ => return Err(TxEngineError::MissingField("Balance")),
         };
+        let cur_amt = STAmount::xrp(cur)?;
+        let amt = STAmount::xrp(res)?;
         let next = if self.is_last {
-            cur.checked_add(res)
-                .ok_or_else(|| TxEngineError::CorruptLedgerState("XRP balance overflow".into()))?
+            let n = cur
+                .checked_add(res)
+                .ok_or_else(|| TxEngineError::CorruptLedgerState("XRP balance overflow".into()))?;
+            sb.credit_hook_iou(&AccountId::ZERO, &self.acc, &amt, &cur_amt.neg());
+            n
         } else {
             if cur < res {
                 return Ok((STAmount::zero_xrp(), STAmount::zero_xrp()));
             }
+            sb.credit_hook_iou(&self.acc, &AccountId::ZERO, &amt, &cur_amt);
             cur - res
         };
         sle.set_amount(sf::BALANCE, STAmount::xrp(next)?)?;
         sb.update(acct_keylet.key, sle)?;
         self.cache = Some(res);
-        let amt = STAmount::xrp(res)?;
         Ok((amt, amt))
     }
 }
@@ -956,6 +961,7 @@ fn flow_mpt_send(
         .get_u64(&sf::MAXIMUM_AMOUNT)
         .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
     let mut outstanding = sle_issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+    let available = (max_amount as i64).saturating_sub(outstanding as i64);
 
     if *sender == issuer {
         if !allow_overflow {
@@ -979,6 +985,7 @@ fn flow_mpt_send(
         if bal < amt {
             return Ok(TER::TecInsufficientFunds);
         }
+        sb.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
         sle_tok.set_u64(sf::MPT_AMOUNT, bal - amt)?;
         sb.update(tok_k.key, sle_tok)?;
     }
@@ -1000,6 +1007,7 @@ fn flow_mpt_send(
         if new_bal > K_MAX_MP_TOKEN_AMOUNT && !sb.rules().enabled(&feature_ids::MP_TOKENS_V2) {
             return Ok(TER::TecInternal);
         }
+        sb.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
         sle_tok.set_u64(sf::MPT_AMOUNT, new_bal)?;
         sb.update(tok_k.key, sle_tok)?;
     }
@@ -2050,6 +2058,8 @@ impl BookStep {
                     if cur < drops {
                         return Ok(TER::TecUnfunded);
                     }
+                    let cur_amt = STAmount::xrp(cur)?;
+                    sb.credit_hook_iou(from, &AccountId::ZERO, amount, &cur_amt);
                     sle.set_amount(sf::BALANCE, STAmount::xrp(cur - drops)?)?;
                     sb.update(fk.key, sle)?;
                 }
@@ -2065,7 +2075,9 @@ impl BookStep {
                         }) => d,
                         _ => return Ok(TER::TecInternal),
                     };
+                    let cur_amt = STAmount::xrp(cur)?;
                     sle.set_amount(sf::BALANCE, STAmount::xrp(cur.saturating_add(drops))?)?;
+                    sb.credit_hook_iou(&AccountId::ZERO, to, amount, &cur_amt.neg());
                     sb.update(tk.key, sle)?;
                 }
                 Ok(TER::TesSuccess)

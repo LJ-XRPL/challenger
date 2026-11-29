@@ -1155,6 +1155,7 @@ fn consume_seq_proxy_and_pay_fee(
     tx: &STObject,
     tx_id: Hash256,
     requested_fee: u64,
+    update_account_txn_id: bool,
 ) -> Result<(u64, u64), TxEngineError> {
     if let Some(ticket_seq) = tx.get_u32(&sf::TICKET_SEQUENCE) {
         let ticket_key = Keylet::ticket(acct, ticket_seq).key;
@@ -1181,7 +1182,7 @@ fn consume_seq_proxy_and_pay_fee(
         _ => 0,
     };
 
-    if sle.contains(&sf::ACCOUNT_TXN_ID) {
+    if update_account_txn_id && sle.contains(&sf::ACCOUNT_TXN_ID) {
         sle.set_h256(sf::ACCOUNT_TXN_ID, tx_id)?;
     }
 
@@ -1483,7 +1484,14 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     let (pre_fee_balance, mut fee_charged) = if pseudo {
         (0, 0)
     } else {
-        consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?
+        consume_seq_proxy_and_pay_fee(
+            &mut sandbox,
+            &acct,
+            tx,
+            tx_id,
+            requested_fee,
+            preclaim_ter.is_tes_success(),
+        )?
     };
 
     let mut result = if preclaim_ter.is_tes_success() {
@@ -1555,8 +1563,14 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
 
         sandbox.discard();
         if !pseudo {
-            let (_, reset_fee) =
-                consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?;
+            let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
+                &mut sandbox,
+                &acct,
+                tx,
+                tx_id,
+                requested_fee,
+                false,
+            )?;
             fee_charged = reset_fee;
         }
 
@@ -1597,8 +1611,14 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         }
         sandbox.discard();
         if !pseudo {
-            let (_, reset_fee) =
-                consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee)?;
+            let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
+                &mut sandbox,
+                &acct,
+                tx,
+                tx_id,
+                requested_fee,
+                false,
+            )?;
             fee_charged = reset_fee;
         }
         result = enforce_invariants(

@@ -44,6 +44,15 @@ pub trait ReadView {
     fn tx_exists(&self, tx_id: &Hash256) -> bool;
     /// Returns the number of transactions currently in this ledger.
     fn tx_count(&self) -> u32;
+
+    /// Hook called by balance readers to adjust MPT balances for deferred credits (`balanceHookMPT`).
+    fn balance_hook_mpt(&self, _account: &AccountId, mpt_id: &[u8; 24], amount: i64) -> STAmount {
+        let clamped = amount.max(0) as u64;
+        STAmount::mpt(clamped, false, *mpt_id).unwrap_or_else(|_| STAmount::zero_xrp())
+    }
+
+    /// Collects nested MPT adjustments from inner-to-outer `PaymentSandbox` layers.
+    fn collect_mpt_adjustments(&self, _mpt_id: &[u8; 24], _out: &mut Vec<MptIssuerEntry>) {}
 }
 
 /// Overlay mutation tracked inside an [`ApplyTable`].
@@ -81,10 +90,33 @@ pub struct IouAdjustment {
     pub orig_balance: STAmount,
 }
 
+/// Per-holder MPT deferred-credit state (`DeferredCredits::HolderValueMPT` in `PaymentSandbox.h`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MptHolderEntry {
+    /// Debits sent by this holder.
+    pub debit: u64,
+    /// Holder's balance prior to the first credit/debit in this sandbox.
+    pub orig_balance: u64,
+}
+
+/// Per-MPT issuance deferred-credit state (`DeferredCredits::IssuerValueMPT` in `PaymentSandbox.h`).
+#[derive(Debug, Clone, Default)]
+pub struct MptIssuerEntry {
+    /// Per-holder debit and original-balance tracking.
+    pub holders: BTreeMap<AccountId, MptHolderEntry>,
+    /// Credits issued by the issuer to holders.
+    pub credit: u64,
+    /// Issuer's available balance (`MaximumAmount - OutstandingAmount`) prior to the first credit/debit.
+    pub orig_balance: i64,
+    /// Self-debit on an offer selling MPT owned by the issuer.
+    pub self_debit: u64,
+}
+
 /// Deferred-credit & owner-count table for [`PaymentSandbox`] (`rippled::detail::DeferredCredits`).
 #[derive(Debug, Clone, Default)]
 pub struct DeferredCredits {
     iou: BTreeMap<(AccountId, AccountId, Currency), IouCreditEntry>,
+    mpt: BTreeMap<[u8; 24], MptIssuerEntry>,
     owner_counts: BTreeMap<AccountId, u32>,
 }
 
@@ -165,6 +197,75 @@ impl DeferredCredits {
         }
     }
 
+    /// Records an MPT transfer from `sender` to `receiver` (`creditMPT`).
+    pub fn credit_mpt(
+        &mut self,
+        sender: &AccountId,
+        receiver: &AccountId,
+        mpt_id: &[u8; 24],
+        amt: u64,
+        pre_credit_balance_holder: u64,
+        pre_credit_balance_issuer: i64,
+    ) {
+        if sender == receiver {
+            return;
+        }
+        let Ok(issuer) = AccountId::from_slice(&mpt_id[4..24]) else {
+            return;
+        };
+        let is_sender_issuer = *sender == issuer;
+
+        if let Some(v) = self.mpt.get_mut(mpt_id) {
+            if is_sender_issuer {
+                v.credit = v.credit.saturating_add(amt);
+                v.holders.entry(*receiver).or_insert(MptHolderEntry {
+                    debit: 0,
+                    orig_balance: pre_credit_balance_holder,
+                });
+            } else {
+                v.holders
+                    .entry(*sender)
+                    .and_modify(|h| h.debit = h.debit.saturating_add(amt))
+                    .or_insert(MptHolderEntry {
+                        debit: amt,
+                        orig_balance: pre_credit_balance_holder,
+                    });
+            }
+        } else {
+            let mut v = MptIssuerEntry {
+                holders: BTreeMap::new(),
+                credit: 0,
+                orig_balance: pre_credit_balance_issuer,
+                self_debit: 0,
+            };
+            if is_sender_issuer {
+                v.credit = amt;
+                v.holders.insert(
+                    *receiver,
+                    MptHolderEntry {
+                        debit: 0,
+                        orig_balance: pre_credit_balance_holder,
+                    },
+                );
+            } else {
+                v.holders.insert(
+                    *sender,
+                    MptHolderEntry {
+                        debit: amt,
+                        orig_balance: pre_credit_balance_holder,
+                    },
+                );
+            }
+            self.mpt.insert(*mpt_id, v);
+        }
+    }
+
+    /// Returns the MPT adjustment entry for `mpt_id`, if any (`adjustmentsMPT`).
+    #[must_use]
+    pub fn adjustments_mpt(&self, mpt_id: &[u8; 24]) -> Option<&MptIssuerEntry> {
+        self.mpt.get(mpt_id)
+    }
+
     /// Records `max(cur, next)` owner count for `account` (`DeferredCredits::ownerCount`).
     pub fn record_owner_count(&mut self, account: &AccountId, cur: u32, next: u32) {
         let v = cur.max(next);
@@ -192,6 +293,23 @@ impl DeferredCredits {
                 }
             } else {
                 self.iou.insert(*k, from_val.clone());
+            }
+        }
+        for (k, from_val) in &child.mpt {
+            if let Some(to_val) = self.mpt.get_mut(k) {
+                to_val.credit = to_val.credit.saturating_add(from_val.credit);
+                to_val.self_debit = to_val.self_debit.saturating_add(from_val.self_debit);
+                for (holder, hv) in &from_val.holders {
+                    to_val
+                        .holders
+                        .entry(*holder)
+                        .and_modify(|existing| {
+                            existing.debit = existing.debit.saturating_add(hv.debit)
+                        })
+                        .or_insert(*hv);
+                }
+            } else {
+                self.mpt.insert(*k, from_val.clone());
             }
         }
         for (acct, &cnt) in &child.owner_counts {
@@ -245,6 +363,18 @@ pub trait ApplyView: ReadView {
         _to: &AccountId,
         _amount: &STAmount,
         _pre_credit_sender_balance: &STAmount,
+    ) {
+    }
+
+    /// Hook called when an MPT transfer occurs inside this view (`creditHookMPT`).
+    fn credit_hook_mpt(
+        &mut self,
+        _from: &AccountId,
+        _to: &AccountId,
+        _mpt_id: &[u8; 24],
+        _amt: u64,
+        _pre_credit_balance_holder: u64,
+        _pre_credit_balance_issuer: i64,
     ) {
     }
 
@@ -1230,6 +1360,44 @@ impl ReadView for PaymentSandbox<'_> {
     fn tx_count(&self) -> u32 {
         self.base.as_read().tx_count()
     }
+
+    fn collect_mpt_adjustments(&self, mpt_id: &[u8; 24], out: &mut Vec<MptIssuerEntry>) {
+        if let Some(adj) = self.credits.adjustments_mpt(mpt_id) {
+            out.push(adj.clone());
+        }
+        self.base.as_read().collect_mpt_adjustments(mpt_id, out);
+    }
+
+    fn balance_hook_mpt(&self, account: &AccountId, mpt_id: &[u8; 24], amount: i64) -> STAmount {
+        let Ok(issuer) = AccountId::from_slice(&mpt_id[4..24]) else {
+            let clamped = amount.max(0) as u64;
+            return STAmount::mpt(clamped, false, *mpt_id).unwrap_or_else(|_| STAmount::zero_xrp());
+        };
+        let account_is_holder = *account != issuer;
+        let mut adjustments = Vec::new();
+        self.collect_mpt_adjustments(mpt_id, &mut adjustments);
+
+        let mut delta: i64 = 0;
+        let mut last_bal: i64 = amount;
+        let mut min_bal: i64 = amount;
+
+        for adj in adjustments {
+            if account_is_holder {
+                if let Some(hv) = adj.holders.get(account) {
+                    delta = delta.saturating_add(hv.debit as i64);
+                    last_bal = hv.orig_balance as i64;
+                }
+            } else {
+                delta = delta.saturating_add(adj.credit as i64);
+                last_bal = adj.orig_balance;
+            }
+            min_bal = min_bal.min(last_bal);
+        }
+
+        let adjusted = amount.min(last_bal.saturating_sub(delta)).min(min_bal);
+        let clamped = adjusted.max(0) as u64;
+        STAmount::mpt(clamped, false, *mpt_id).unwrap_or_else(|_| STAmount::zero_xrp())
+    }
 }
 
 impl ApplyView for PaymentSandbox<'_> {
@@ -1344,6 +1512,25 @@ impl ApplyView for PaymentSandbox<'_> {
     ) {
         self.credits
             .credit_iou(from, to, amount, pre_credit_sender_balance);
+    }
+
+    fn credit_hook_mpt(
+        &mut self,
+        from: &AccountId,
+        to: &AccountId,
+        mpt_id: &[u8; 24],
+        amt: u64,
+        pre_credit_balance_holder: u64,
+        pre_credit_balance_issuer: i64,
+    ) {
+        self.credits.credit_mpt(
+            from,
+            to,
+            mpt_id,
+            amt,
+            pre_credit_balance_holder,
+            pre_credit_balance_issuer,
+        );
     }
 
     fn collect_owner_count_max(&self, account: &AccountId, max_count: &mut Option<u32>) {

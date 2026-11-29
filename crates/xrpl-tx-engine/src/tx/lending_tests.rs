@@ -25,7 +25,6 @@ use crate::tx::amm_math::Number;
 use crate::tx::apply_transaction;
 use crate::view::{ApplyView, OpenView, ReadView, Sandbox};
 
-
 const BAL: u64 = 100_000_000_000;
 
 type Keys = (PublicKey, SecretKey, AccountId);
@@ -101,7 +100,9 @@ pub(super) fn env_with(rules: Rules, asset: Issue, version: Option<u8>, scale: O
             LSF_DISABLE_MASTER | LSF_DEFAULT_RIPPLE | LSF_DEPOSIT_AUTH,
         )
         .unwrap();
-    pseudo.set_h256(xrpl_codec::sf::VAULT_ID, vault_k.key).unwrap();
+    pseudo
+        .set_h256(xrpl_codec::sf::VAULT_ID, vault_k.key)
+        .unwrap();
     view.raw_insert(Keylet::account(&vault_pseudo).key, &pseudo)
         .unwrap();
 
@@ -290,13 +291,7 @@ pub(super) fn owner_count(view: &OpenView, acct: &AccountId) -> u32 {
         .unwrap_or(0)
 }
 
-pub(super) fn deposit(
-    e: &mut Env,
-    who: &Keys,
-    seq: u32,
-    broker: &Keylet,
-    amount: STAmount,
-) -> TER {
+pub(super) fn deposit(e: &mut Env, who: &Keys, seq: u32, broker: &Keylet, amount: STAmount) -> TER {
     let key = broker.key;
     let t = tx(who, seq, TransactionType::LoanBrokerCoverDeposit, |t| {
         t.set_h256(xrpl_codec::sf::LOAN_BROKER_ID, key).unwrap();
@@ -381,7 +376,11 @@ pub(super) fn mpt_balance(view: &OpenView, id: &[u8; 24], holder: &AccountId) ->
 }
 
 /// A permissioned domain owned by `owner` accepting `(cred_issuer, "KYC")`.
-pub(super) fn seed_domain(view: &mut OpenView, owner: AccountId, cred_issuer: AccountId) -> Hash256 {
+pub(super) fn seed_domain(
+    view: &mut OpenView,
+    owner: AccountId,
+    cred_issuer: AccountId,
+) -> Hash256 {
     use xrpl_codec::sf;
     let k = Keylet::permissioned_domain(&owner, 50);
     let mut accepted = STArray::new();
@@ -460,7 +459,15 @@ fn cover_deposit_iou_rounds_down_to_cover_scale() {
         }
         let iss = keypair(3).2;
         let currency = Currency::from_iso("IOU").unwrap();
-        let mut e = env_with(r, Issue::Iou { currency, issuer: iss }, Some(1), None);
+        let mut e = env_with(
+            r,
+            Issue::Iou {
+                currency,
+                issuer: iss,
+            },
+            Some(1),
+            None,
+        );
         let alice = e.alice.2;
         let amt = iou(&e, 1000, 0);
         fund_iou(&mut e, alice, amt);
@@ -484,7 +491,10 @@ fn cover_deposit_iou_rounds_down_to_cover_scale() {
 
         let before = cover(&e.view, &broker);
         assert_eq!(
-            { let x = iou(&e, 18, -15); deposit(&mut e, &a, 4, &broker, x) },
+            {
+                let x = iou(&e, 18, -15);
+                deposit(&mut e, &a, 4, &broker, x)
+            },
             TER::TesSuccess
         );
         let delta = cover(&e.view, &broker) - before;
@@ -533,7 +543,15 @@ fn cover_deposit_fixed_precision_floors_posterior_and_open_limit() {
     let iss = keypair(3).2;
     let currency = Currency::from_iso("IOU").unwrap();
     let r = devnet_rules(&[feature_ids::LENDING_PROTOCOL_V1_2]);
-    let mut e = env_with(r, Issue::Iou { currency, issuer: iss }, Some(2), Some(6));
+    let mut e = env_with(
+        r,
+        Issue::Iou {
+            currency,
+            issuer: iss,
+        },
+        Some(2),
+        Some(6),
+    );
     let alice = e.alice.2;
     let funds = iou(&e, 10, 9);
     fund_iou(&mut e, alice, funds);
@@ -541,26 +559,32 @@ fn cover_deposit_fixed_precision_floors_posterior_and_open_limit() {
     let a = e.alice.clone();
 
     assert_eq!(
-        { let x = iou(&e, 1, -7); deposit(&mut e, &a, 2, &broker, x) },
+        {
+            let x = iou(&e, 1, -7);
+            deposit(&mut e, &a, 2, &broker, x)
+        },
         TER::TecPrecisionLoss
     );
     let alice_before = line_balance(&e.view, &alice, &e);
     assert_eq!(
-        { let x = iou(&e, 18, -7); deposit(&mut e, &a, 3, &broker, x) },
+        {
+            let x = iou(&e, 18, -7);
+            deposit(&mut e, &a, 3, &broker, x)
+        },
         TER::TesSuccess
     );
     assert_eq!(cover(&e.view, &broker), num(1, -6));
     assert_eq!(line_balance(&e.view, &pseudo, &e), num(1, -6));
-    assert_eq!(
-        alice_before - line_balance(&e.view, &alice, &e),
-        num(1, -6)
-    );
+    assert_eq!(alice_before - line_balance(&e.view, &alice, &e), num(1, -6));
     let to_limit = num(9, 9) - num(1, -6);
     let amt = iou(&e, to_limit.mantissa(), to_limit.exponent());
     assert_eq!(deposit(&mut e, &a, 4, &broker, amt), TER::TesSuccess);
     assert_eq!(cover(&e.view, &broker), num(9, 9));
     assert_eq!(
-        { let x = iou(&e, 1, -6); deposit(&mut e, &a, 5, &broker, x) },
+        {
+            let x = iou(&e, 1, -6);
+            deposit(&mut e, &a, 5, &broker, x)
+        },
         TER::TecLimitExceeded
     );
     assert_eq!(cover(&e.view, &broker), num(9, 9));
@@ -643,7 +667,9 @@ pub(super) fn open_line(e: &mut Env, holder: AccountId, limit: STAmount) {
     let currency = e.currency;
     let issuer = e.issuer.2;
     let limit = match limit {
-        STAmount::Iou { value, currency, .. } => STAmount::Iou {
+        STAmount::Iou {
+            value, currency, ..
+        } => STAmount::Iou {
             value,
             currency,
             issuer: holder,
@@ -678,7 +704,15 @@ fn cover_withdraw_iou_self_third_party_and_limits() {
     // View.cpp::canWithdraw / withdrawToDestExceedsLimit for a third-party destination.
     let iss = keypair(3).2;
     let currency = Currency::from_iso("IOU").unwrap();
-    let mut e = env_with(devnet_rules(&[]), Issue::Iou { currency, issuer: iss }, Some(1), None);
+    let mut e = env_with(
+        devnet_rules(&[]),
+        Issue::Iou {
+            currency,
+            issuer: iss,
+        },
+        Some(1),
+        None,
+    );
     let alice = e.alice.2;
     let evan = e.evan.2;
     let funds = iou(&e, 1000, 0);
@@ -689,9 +723,15 @@ fn cover_withdraw_iou_self_third_party_and_limits() {
     assert_eq!(deposit(&mut e, &a, 2, &broker, ten), TER::TesSuccess);
 
     let sub_ulp = iou(&e, 1, -16);
-    assert_eq!(withdraw(&mut e, &a, 3, &broker, sub_ulp, |_| {}), TER::TecPrecisionLoss);
+    assert_eq!(
+        withdraw(&mut e, &a, 3, &broker, sub_ulp, |_| {}),
+        TER::TecPrecisionLoss
+    );
     let three = iou(&e, 3, 0);
-    assert_eq!(withdraw(&mut e, &a, 4, &broker, three, |_| {}), TER::TesSuccess);
+    assert_eq!(
+        withdraw(&mut e, &a, 4, &broker, three, |_| {}),
+        TER::TesSuccess
+    );
     assert_eq!(cover(&e.view, &broker), num(7, 0));
     assert_eq!(line_balance(&e.view, &pseudo, &e), num(7, 0));
     assert_eq!(line_balance(&e.view, &alice, &e), num(993, 0));
@@ -699,12 +739,21 @@ fn cover_withdraw_iou_self_third_party_and_limits() {
     // No line at the destination, then a line whose limit is too small.
     let one = iou(&e, 1, 0);
     let to_evan = |t: &mut STObject| t.set_account(xrpl_codec::sf::DESTINATION, evan).unwrap();
-    assert_eq!(withdraw(&mut e, &a, 5, &broker, one, to_evan), TER::TecNoLine);
+    assert_eq!(
+        withdraw(&mut e, &a, 5, &broker, one, to_evan),
+        TER::TecNoLine
+    );
     let limit = iou(&e, 15, -1);
     open_line(&mut e, evan, limit);
     let two = iou(&e, 2, 0);
-    assert_eq!(withdraw(&mut e, &a, 6, &broker, two, to_evan), TER::TecNoLine);
-    assert_eq!(withdraw(&mut e, &a, 7, &broker, one, to_evan), TER::TesSuccess);
+    assert_eq!(
+        withdraw(&mut e, &a, 6, &broker, two, to_evan),
+        TER::TecNoLine
+    );
+    assert_eq!(
+        withdraw(&mut e, &a, 7, &broker, one, to_evan),
+        TER::TesSuccess
+    );
     assert_eq!(line_balance(&e.view, &evan, &e), num(1, 0));
     assert_eq!(cover(&e.view, &broker), num(6, 0));
     // Cannot withdraw more than the cover.
@@ -715,7 +764,10 @@ fn cover_withdraw_iou_self_third_party_and_limits() {
     );
     // A pseudo-account destination is rejected first.
     let to_pseudo = |t: &mut STObject| t.set_account(xrpl_codec::sf::DESTINATION, pseudo).unwrap();
-    assert_eq!(withdraw(&mut e, &a, 9, &broker, one, to_pseudo), TER::TecPseudoAccount);
+    assert_eq!(
+        withdraw(&mut e, &a, 9, &broker, one, to_pseudo),
+        TER::TecPseudoAccount
+    );
 }
 
 #[test]
@@ -733,15 +785,26 @@ fn cover_withdraw_xrp_destination_tag_and_deposit_auth() {
     });
     let to_evan = |t: &mut STObject| t.set_account(xrpl_codec::sf::DESTINATION, evan).unwrap();
     let one = STAmount::xrp(1_000_000).unwrap();
-    assert_eq!(withdraw(&mut e, &a, 3, &broker, one, to_evan), TER::TecDstTagNeeded);
+    assert_eq!(
+        withdraw(&mut e, &a, 3, &broker, one, to_evan),
+        TER::TecDstTagNeeded
+    );
     edit_entry(&mut e.view, &Keylet::account(&evan), |s| {
         s.clear_flag(crate::flags::LSF_REQUIRE_DEST_TAG);
         s.set_flag(LSF_DEPOSIT_AUTH);
     });
-    assert_eq!(withdraw(&mut e, &a, 4, &broker, one, to_evan), TER::TecNoPermission);
-    edit_entry(&mut e.view, &Keylet::account(&evan), |s| s.clear_flag(LSF_DEPOSIT_AUTH));
+    assert_eq!(
+        withdraw(&mut e, &a, 4, &broker, one, to_evan),
+        TER::TecNoPermission
+    );
+    edit_entry(&mut e.view, &Keylet::account(&evan), |s| {
+        s.clear_flag(LSF_DEPOSIT_AUTH)
+    });
     let evan_before = xrp_balance(&e.view, &evan);
-    assert_eq!(withdraw(&mut e, &a, 5, &broker, one, to_evan), TER::TesSuccess);
+    assert_eq!(
+        withdraw(&mut e, &a, 5, &broker, one, to_evan),
+        TER::TesSuccess
+    );
     assert_eq!(xrp_balance(&e.view, &evan), evan_before + 1_000_000);
     assert_eq!(xrp_balance(&e.view, &pseudo), 9_000_000);
     assert_eq!(cover(&e.view, &broker), num(9_000_000, 0));
@@ -755,7 +818,15 @@ fn cover_withdraw_fixed_precision_rounds_and_keeps_minimum_cover() {
     let iss = keypair(3).2;
     let currency = Currency::from_iso("IOU").unwrap();
     let r = devnet_rules(&[feature_ids::LENDING_PROTOCOL_V1_2]);
-    let mut e = env_with(r, Issue::Iou { currency, issuer: iss }, Some(2), Some(6));
+    let mut e = env_with(
+        r,
+        Issue::Iou {
+            currency,
+            issuer: iss,
+        },
+        Some(2),
+        Some(6),
+    );
     let alice = e.alice.2;
     let evan = e.evan.2;
     let funds = iou(&e, 10, 9);
@@ -772,21 +843,28 @@ fn cover_withdraw_fixed_precision_rounds_and_keeps_minimum_cover() {
     assert_eq!(line_balance(&e.view, &alice, &e) - alice_before, num(1, -6));
     assert_eq!(line_balance(&e.view, &pseudo, &e), num(9_999_999, -6));
     let x = iou(&e, 1, -7);
-    assert_eq!(withdraw(&mut e, &a, 4, &broker, x, |_| {}), TER::TecPrecisionLoss);
+    assert_eq!(
+        withdraw(&mut e, &a, 4, &broker, x, |_| {}),
+        TER::TecPrecisionLoss
+    );
 
     // A third-party limit is checked against the rounded amount actually sent.
     let limit = iou(&e, 15, -7);
     open_line(&mut e, evan, limit);
     let to_evan = |t: &mut STObject| t.set_account(xrpl_codec::sf::DESTINATION, evan).unwrap();
     let x = iou(&e, 18, -7);
-    assert_eq!(withdraw(&mut e, &a, 5, &broker, x, to_evan), TER::TesSuccess);
+    assert_eq!(
+        withdraw(&mut e, &a, 5, &broker, x, to_evan),
+        TER::TesSuccess
+    );
     assert_eq!(line_balance(&e.view, &evan, &e), num(1, -6));
 
     // Minimum cover: pretend 1e-6 of debt at a 50% minimum cover rate.
     edit_entry(&mut e.view, &broker, |b| {
         b.set_number(xrpl_codec::sf::DEBT_TOTAL, STNumber::new(1, -6))
             .unwrap();
-        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 50_000).unwrap();
+        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 50_000)
+            .unwrap();
         b.set_u32(xrpl_codec::sf::COVER_RATE_LIQUIDATION, 50_000)
             .unwrap();
     });
@@ -831,7 +909,10 @@ fn cover_withdraw_mpt_self_creates_holding() {
     let a = e.alice.clone();
     let before = owner_count(&e.view, &alice);
     let five = STAmount::mpt(5, false, id).unwrap();
-    assert_eq!(withdraw(&mut e, &a, 2, &broker, five, |_| {}), TER::TesSuccess);
+    assert_eq!(
+        withdraw(&mut e, &a, 2, &broker, five, |_| {}),
+        TER::TesSuccess
+    );
     assert_eq!(mpt_balance(&e.view, &id, &alice), 5);
     assert_eq!(mpt_balance(&e.view, &id, &pseudo), 5);
     assert_eq!(owner_count(&e.view, &alice), before + 1);
@@ -847,7 +928,14 @@ fn cover_withdraw_mpt_waives_can_transfer_after_fix320() {
     let id = Keylet::make_mpt_id(1, &iss);
     let mut e = env_with(devnet_rules(&[]), Issue::Mpt { mpt_id: id }, Some(1), None);
     let alice = e.alice.2;
-    seed_mpt(&mut e.view, iss, MPT_TRANSFERABLE, None, None, &[(alice, 100, false)]);
+    seed_mpt(
+        &mut e.view,
+        iss,
+        MPT_TRANSFERABLE,
+        None,
+        None,
+        &[(alice, 100, false)],
+    );
     let (broker, pseudo) = create_broker(&mut e);
     let a = e.alice.clone();
     let ten = STAmount::mpt(10, false, id).unwrap();
@@ -858,7 +946,10 @@ fn cover_withdraw_mpt_waives_can_transfer_after_fix320() {
     let one = STAmount::mpt(1, false, id).unwrap();
     assert_eq!(deposit(&mut e, &a, 3, &broker, one), TER::TecNoAuth);
     let four = STAmount::mpt(4, false, id).unwrap();
-    assert_eq!(withdraw(&mut e, &a, 4, &broker, four, |_| {}), TER::TesSuccess);
+    assert_eq!(
+        withdraw(&mut e, &a, 4, &broker, four, |_| {}),
+        TER::TesSuccess
+    );
     assert_eq!(mpt_balance(&e.view, &id, &alice), 94);
     assert_eq!(mpt_balance(&e.view, &id, &pseudo), 6);
     assert_eq!(cover(&e.view, &broker), num(6, 0));
@@ -902,7 +993,15 @@ fn iou_broker_with_cover(fix320: bool, cover_amt: STAmount) -> (Env, Keylet, Acc
     }
     let iss = keypair(3).2;
     let currency = Currency::from_iso("IOU").unwrap();
-    let mut e = env_with(r, Issue::Iou { currency, issuer: iss }, Some(1), None);
+    let mut e = env_with(
+        r,
+        Issue::Iou {
+            currency,
+            issuer: iss,
+        },
+        Some(1),
+        None,
+    );
     let alice = e.alice.2;
     let funds = iou(&e, 1, 17);
     fund_iou(&mut e, alice, funds);
@@ -925,14 +1024,26 @@ fn cover_clawback_iou_amounts_minimum_and_permissions() {
     // preflight shapes
     assert_eq!(clawback(&mut e, 1, None, None), TER::TemInvalid);
     let xrp = STAmount::xrp(1).unwrap();
-    assert_eq!(clawback(&mut e, 1, Some(&broker), Some(xrp)), TER::TemBadAmount);
+    assert_eq!(
+        clawback(&mut e, 1, Some(&broker), Some(xrp)),
+        TER::TemBadAmount
+    );
     let neg = iou(&e, -1, 0);
-    assert_eq!(clawback(&mut e, 1, Some(&broker), Some(neg)), TER::TemBadAmount);
+    assert_eq!(
+        clawback(&mut e, 1, Some(&broker), Some(neg)),
+        TER::TemBadAmount
+    );
 
     let sub_ulp = iou(&e, 1, -16);
-    assert_eq!(clawback(&mut e, 1, Some(&broker), Some(sub_ulp)), TER::TecPrecisionLoss);
+    assert_eq!(
+        clawback(&mut e, 1, Some(&broker), Some(sub_ulp)),
+        TER::TecPrecisionLoss
+    );
     let three = iou(&e, 3, 0);
-    assert_eq!(clawback(&mut e, 2, Some(&broker), Some(three)), TER::TesSuccess);
+    assert_eq!(
+        clawback(&mut e, 2, Some(&broker), Some(three)),
+        TER::TesSuccess
+    );
     assert_eq!(cover(&e.view, &broker), num(7, 0));
     assert_eq!(line_balance(&e.view, &pseudo, &e), num(7, 0));
 
@@ -941,20 +1052,30 @@ fn cover_clawback_iou_amounts_minimum_and_permissions() {
     assert_eq!(clawback(&mut e, 3, None, Some(by_pseudo)), TER::TesSuccess);
     assert_eq!(cover(&e.view, &broker), num(6, 0));
     let by_stranger = STAmount::iou_from_u64(1, 0, false, e.currency, e.evan.2).unwrap();
-    assert_eq!(clawback(&mut e, 4, None, Some(by_stranger)), TER::TecObjectNotFound);
+    assert_eq!(
+        clawback(&mut e, 4, None, Some(by_stranger)),
+        TER::TecObjectNotFound
+    );
 
     // 50% of 4 of debt must stay: at most 6 - 2 = 4 can be clawed back.
     edit_entry(&mut e.view, &broker, |b| {
         b.set_number(xrpl_codec::sf::DEBT_TOTAL, STNumber::new(4, 0))
             .unwrap();
-        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 50_000).unwrap();
+        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 50_000)
+            .unwrap();
         b.set_u32(xrpl_codec::sf::COVER_RATE_LIQUIDATION, 50_000)
             .unwrap();
     });
     let five = iou(&e, 5, 0);
-    assert_eq!(clawback(&mut e, 5, Some(&broker), Some(five)), TER::TesSuccess);
+    assert_eq!(
+        clawback(&mut e, 5, Some(&broker), Some(five)),
+        TER::TesSuccess
+    );
     assert_eq!(cover(&e.view, &broker), num(2, 0));
-    assert_eq!(clawback(&mut e, 6, Some(&broker), None), TER::TecInsufficientFunds);
+    assert_eq!(
+        clawback(&mut e, 6, Some(&broker), None),
+        TER::TecInsufficientFunds
+    );
 
     // Only the issuer, and only with AllowTrustLineClawback.
     let a = e.alice.clone();
@@ -970,7 +1091,10 @@ fn cover_clawback_iou_amounts_minimum_and_permissions() {
     edit_entry(&mut e.view, &broker, |b| {
         b.remove(&xrpl_codec::sf::DEBT_TOTAL);
     });
-    assert_eq!(clawback(&mut e, 7, Some(&broker), None), TER::TecNoPermission);
+    assert_eq!(
+        clawback(&mut e, 7, Some(&broker), None),
+        TER::TecNoPermission
+    );
 }
 
 #[test]
@@ -1002,7 +1126,8 @@ fn cover_clawback_minimum_cover_rounding_by_fix320() {
         edit_entry(&mut e.view, &broker, |b| {
             b.set_number(xrpl_codec::sf::DEBT_TOTAL, STNumber::new(15, -14))
                 .unwrap();
-            b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 100_000).unwrap();
+            b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 100_000)
+                .unwrap();
             b.set_u32(xrpl_codec::sf::COVER_RATE_LIQUIDATION, 100_000)
                 .unwrap();
         });
@@ -1029,7 +1154,8 @@ fn cover_clawback_max_claw_rounds_downward() {
             STNumber::new(5_000_000_000_000_001, -30),
         )
         .unwrap();
-        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 100_000).unwrap();
+        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 100_000)
+            .unwrap();
         b.set_u32(xrpl_codec::sf::COVER_RATE_LIQUIDATION, 100_000)
             .unwrap();
     });
@@ -1055,8 +1181,14 @@ fn number_large330_cusp_rounding() {
         assert_eq!(cover.sub_round(min, ToNearest).unwrap(), k_max_rep); // 808 < 808.5
         assert_eq!(cover.sub_round(min, Upward).unwrap(), k_max_rep_up);
         // 808.5 ties to kMaxRepUp; 809 rounds up; 807 + tiny Upward leaves kMaxRep.
-        assert_eq!(cover.sub_round(num(1915, -4), ToNearest).unwrap(), k_max_rep_up);
-        assert_eq!(cover.sub_round(num(191, -3), ToNearest).unwrap(), k_max_rep_up);
+        assert_eq!(
+            cover.sub_round(num(1915, -4), ToNearest).unwrap(),
+            k_max_rep_up
+        );
+        assert_eq!(
+            cover.sub_round(num(191, -3), ToNearest).unwrap(),
+            k_max_rep_up
+        );
         let tiny = num(1, -40);
         assert_eq!(k_max_rep.add_round(tiny, Upward).unwrap(), k_max_rep_up);
         assert_eq!(k_max_rep_up.sub_round(tiny, Downward).unwrap(), k_max_rep);
@@ -1085,7 +1217,8 @@ fn cover_clawback_large330_cusp_claw_all() {
     edit_entry(&mut e.view, &broker, |b| {
         b.set_number(xrpl_codec::sf::DEBT_TOTAL, STNumber::new(192, -3))
             .unwrap();
-        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 100_000).unwrap();
+        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 100_000)
+            .unwrap();
         b.set_u32(xrpl_codec::sf::COVER_RATE_LIQUIDATION, 100_000)
             .unwrap();
     });
@@ -1094,7 +1227,9 @@ fn cover_clawback_large330_cusp_claw_all() {
         issuer: e.issuer.2,
     };
     let near = xrpl_codec::RoundingMode::ToNearest;
-    let rippled = num(9_223_372_036_854_775_807, -3).to_stamount(asset, near).unwrap();
+    let rippled = num(9_223_372_036_854_775_807, -3)
+        .to_stamount(asset, near)
+        .unwrap();
     assert_eq!(Number::from_amount(&rippled), num(9_223_372_036_854_776, 0));
     assert_eq!(clawback(&mut e, 1, Some(&broker), None), TER::TesSuccess);
     assert_eq!(cover(&e.view, &broker), Number::ZERO);
@@ -1130,7 +1265,8 @@ fn cover_clawback_large330_cusp_mpt_claw() {
     edit_entry(&mut e.view, &broker, |b| {
         b.set_number(xrpl_codec::sf::DEBT_TOTAL, STNumber::new(2, -1))
             .unwrap();
-        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 100_000).unwrap();
+        b.set_u32(xrpl_codec::sf::COVER_RATE_MINIMUM, 100_000)
+            .unwrap();
         b.set_u32(xrpl_codec::sf::COVER_RATE_LIQUIDATION, 100_000)
             .unwrap();
     });
@@ -1145,7 +1281,15 @@ fn cover_clawback_fixed_precision_and_mpt() {
     let iss = keypair(3).2;
     let currency = Currency::from_iso("IOU").unwrap();
     let r = devnet_rules(&[feature_ids::LENDING_PROTOCOL_V1_2]);
-    let mut e = env_with(r, Issue::Iou { currency, issuer: iss }, Some(2), Some(6));
+    let mut e = env_with(
+        r,
+        Issue::Iou {
+            currency,
+            issuer: iss,
+        },
+        Some(2),
+        Some(6),
+    );
     let alice = e.alice.2;
     let funds = iou(&e, 10, 9);
     fund_iou(&mut e, alice, funds);
@@ -1159,7 +1303,10 @@ fn cover_clawback_fixed_precision_and_mpt() {
     assert_eq!(cover(&e.view, &broker), num(9_999_999, -6));
     assert_eq!(line_balance(&e.view, &pseudo, &e), num(9_999_999, -6));
     let x = iou(&e, 1, -7);
-    assert_eq!(clawback(&mut e, 2, Some(&broker), Some(x)), TER::TecPrecisionLoss);
+    assert_eq!(
+        clawback(&mut e, 2, Some(&broker), Some(x)),
+        TER::TecPrecisionLoss
+    );
     assert_eq!(clawback(&mut e, 3, Some(&broker), None), TER::TesSuccess);
     assert_eq!(cover(&e.view, &broker), Number::ZERO);
     assert_eq!(line_balance(&e.view, &pseudo, &e), Number::ZERO);
@@ -1168,21 +1315,41 @@ fn cover_clawback_fixed_precision_and_mpt() {
     let id = Keylet::make_mpt_id(1, &iss);
     let mut e = env_with(devnet_rules(&[]), Issue::Mpt { mpt_id: id }, Some(1), None);
     let alice = e.alice.2;
-    seed_mpt(&mut e.view, iss, MPT_TRANSFERABLE, None, None, &[(alice, 100, false)]);
+    seed_mpt(
+        &mut e.view,
+        iss,
+        MPT_TRANSFERABLE,
+        None,
+        None,
+        &[(alice, 100, false)],
+    );
     let (broker, pseudo) = create_broker(&mut e);
     let a = e.alice.clone();
     let ten = STAmount::mpt(10, false, id).unwrap();
     assert_eq!(deposit(&mut e, &a, 2, &broker, ten), TER::TesSuccess);
     let one = STAmount::mpt(1, false, id).unwrap();
-    assert_eq!(clawback(&mut e, 1, Some(&broker), Some(one)), TER::TecNoPermission);
+    assert_eq!(
+        clawback(&mut e, 1, Some(&broker), Some(one)),
+        TER::TecNoPermission
+    );
     edit_entry(&mut e.view, &Keylet::mptoken_issuance(&id), |i| {
         i.set_flag(crate::flags::LSF_MPT_CAN_CLAWBACK)
     });
-    assert_eq!(clawback(&mut e, 2, Some(&broker), Some(one)), TER::TesSuccess);
+    assert_eq!(
+        clawback(&mut e, 2, Some(&broker), Some(one)),
+        TER::TesSuccess
+    );
     assert_eq!(mpt_balance(&e.view, &id, &pseudo), 9);
     assert_eq!(cover(&e.view, &broker), num(9, 0));
-    let iss_sle = e.view.read(&Keylet::mptoken_issuance(&id)).unwrap().unwrap();
-    assert_eq!(iss_sle.get_u64(&xrpl_codec::sf::OUTSTANDING_AMOUNT), Some(99));
+    let iss_sle = e
+        .view
+        .read(&Keylet::mptoken_issuance(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        iss_sle.get_u64(&xrpl_codec::sf::OUTSTANDING_AMOUNT),
+        Some(99)
+    );
 }
 
 // ===========================================================================
@@ -1215,7 +1382,15 @@ fn broker_delete_iou_pays_out_cover_and_deletes_pseudo() {
     // removes the broker, its pseudo-account, holding and directory links.
     let iss = keypair(3).2;
     let currency = Currency::from_iso("IOU").unwrap();
-    let mut e = env_with(devnet_rules(&[]), Issue::Iou { currency, issuer: iss }, Some(1), None);
+    let mut e = env_with(
+        devnet_rules(&[]),
+        Issue::Iou {
+            currency,
+            issuer: iss,
+        },
+        Some(1),
+        None,
+    );
     let alice = e.alice.2;
     let vault_pseudo = keypair(4).2;
     let funds = iou(&e, 1000, 0);
@@ -1229,13 +1404,22 @@ fn broker_delete_iou_pays_out_cover_and_deletes_pseudo() {
     assert_eq!(line_balance(&e.view, &alice, &e), num(990, 0));
 
     let ev = e.evan.clone();
-    assert_eq!(broker_delete(&mut e, &ev, 1, broker.key), TER::TecNoPermission);
+    assert_eq!(
+        broker_delete(&mut e, &ev, 1, broker.key),
+        TER::TecNoPermission
+    );
     assert_eq!(broker_delete(&mut e, &a, 3, Hash256::ZERO), TER::TemInvalid);
-    assert_eq!(broker_delete(&mut e, &a, 3, Hash256([7; 32])), TER::TecNoEntry);
+    assert_eq!(
+        broker_delete(&mut e, &a, 3, Hash256([7; 32])),
+        TER::TecNoEntry
+    );
     edit_entry(&mut e.view, &broker, |b| {
         b.set_u32(xrpl_codec::sf::OWNER_COUNT, 1).unwrap()
     });
-    assert_eq!(broker_delete(&mut e, &a, 4, broker.key), TER::TecHasObligations);
+    assert_eq!(
+        broker_delete(&mut e, &a, 4, broker.key),
+        TER::TecHasObligations
+    );
     // Debt that rounds to zero TowardsZero at the vault scale (-12 for AssetsTotal 1000) is
     // tolerated; one unit at that scale is not.
     let vault_k = Keylet::new(e.vault_id, LedgerEntryType::Vault);
@@ -1248,7 +1432,10 @@ fn broker_delete_iou_pays_out_cover_and_deletes_pseudo() {
         b.set_number(xrpl_codec::sf::DEBT_TOTAL, STNumber::new(1, -12))
             .unwrap();
     });
-    assert_eq!(broker_delete(&mut e, &a, 5, broker.key), TER::TecHasObligations);
+    assert_eq!(
+        broker_delete(&mut e, &a, 5, broker.key),
+        TER::TecHasObligations
+    );
     edit_entry(&mut e.view, &broker, |b| {
         b.set_number(xrpl_codec::sf::DEBT_TOTAL, STNumber::new(9, -13))
             .unwrap();
@@ -1280,7 +1467,14 @@ fn broker_delete_mpt_owner_holding_by_fix350() {
         }
         let mut e = env_with(r, Issue::Mpt { mpt_id: id }, Some(1), None);
         let alice = e.alice.2;
-        seed_mpt(&mut e.view, iss, MPT_TRANSFERABLE, None, None, &[(alice, 10, false)]);
+        seed_mpt(
+            &mut e.view,
+            iss,
+            MPT_TRANSFERABLE,
+            None,
+            None,
+            &[(alice, 10, false)],
+        );
         let (broker, pseudo) = create_broker(&mut e);
         let a = e.alice.clone();
         let ten = STAmount::mpt(10, false, id).unwrap();
@@ -1294,7 +1488,10 @@ fn broker_delete_mpt_owner_holding_by_fix350() {
             assert_eq!(owner_count(&e.view, &alice), oc - 2 + 1);
             assert!(!e.view.exists(&Keylet::account(&pseudo)).unwrap());
             let iss_k = Keylet::mptoken_issuance(&id);
-            assert!(!e.view.exists(&Keylet::mptoken(&iss_k.key, &pseudo)).unwrap());
+            assert!(!e
+                .view
+                .exists(&Keylet::mptoken(&iss_k.key, &pseudo))
+                .unwrap());
         } else {
             assert_eq!(ter, TER::TecNoAuth);
             assert!(e.view.exists(&broker).unwrap());
@@ -1311,7 +1508,14 @@ fn broker_delete_fix350_releases_reserve_before_owner_holding() {
     let id = Keylet::make_mpt_id(1, &iss);
     let mut e = env_with(devnet_rules(&[]), Issue::Mpt { mpt_id: id }, Some(1), None);
     let alice = e.alice.2;
-    seed_mpt(&mut e.view, iss, MPT_TRANSFERABLE, None, None, &[(alice, 10, false)]);
+    seed_mpt(
+        &mut e.view,
+        iss,
+        MPT_TRANSFERABLE,
+        None,
+        None,
+        &[(alice, 10, false)],
+    );
     let (broker, _pseudo) = create_broker(&mut e);
     let a = e.alice.clone();
     let ten = STAmount::mpt(10, false, id).unwrap();
@@ -1360,8 +1564,11 @@ fn seed_loan(e: &mut Env, broker: &Keylet, version: u8, principal: i64, interest
         loan.set_u32(sf::GRACE_PERIOD, 50).unwrap();
         loan.set_u32(sf::NEXT_PAYMENT_DUE_DATE, 1500).unwrap();
         loan.set_u32(sf::PAYMENT_REMAINING, 10).unwrap();
-        loan.set_number(sf::PERIODIC_PAYMENT, STNumber::new(principal + interest + fee, -1))
-            .unwrap();
+        loan.set_number(
+            sf::PERIODIC_PAYMENT,
+            STNumber::new(principal + interest + fee, -1),
+        )
+        .unwrap();
         loan.set_number(sf::PRINCIPAL_OUTSTANDING, STNumber::new(principal, 0))
             .unwrap();
         loan.set_number(
@@ -1378,8 +1585,13 @@ fn seed_loan(e: &mut Env, broker: &Keylet, version: u8, principal: i64, interest
 
         let mut b = sb.peek(broker).unwrap().unwrap();
         b.set_u32(sf::OWNER_COUNT, 1).unwrap();
-        let debt = if version == 0 { principal + interest } else { principal };
-        b.set_number(sf::DEBT_TOTAL, STNumber::new(debt, 0)).unwrap();
+        let debt = if version == 0 {
+            principal + interest
+        } else {
+            principal
+        };
+        b.set_number(sf::DEBT_TOTAL, STNumber::new(debt, 0))
+            .unwrap();
         b.set_u32(sf::COVER_RATE_MINIMUM, 10_000).unwrap();
         b.set_u32(sf::COVER_RATE_LIQUIDATION, 50_000).unwrap();
         sb.update(broker.key, b).unwrap();
@@ -1393,9 +1605,12 @@ fn seed_loan(e: &mut Env, broker: &Keylet, version: u8, principal: i64, interest
             0 => v
                 .set_number(sf::ASSETS_TOTAL, STNumber::new(1000 + interest, 0))
                 .unwrap(),
-            1 => v.set_number(sf::ASSETS_TOTAL, STNumber::new(1000, 0)).unwrap(),
+            1 => v
+                .set_number(sf::ASSETS_TOTAL, STNumber::new(1000, 0))
+                .unwrap(),
             _ => {
-                v.set_number(sf::ASSETS_TOTAL, STNumber::new(1000, 0)).unwrap();
+                v.set_number(sf::ASSETS_TOTAL, STNumber::new(1000, 0))
+                    .unwrap();
                 v.set_number(sf::ASSETS_DEPLOYED, STNumber::new(principal, 0))
                     .unwrap();
                 v.set_number(sf::YIELD_UNREALIZED, STNumber::new(interest, 0))
@@ -1420,8 +1635,9 @@ fn vault_num(e: &Env, f: &xrpl_codec::SField) -> Number {
         .read(&Keylet::new(e.vault_id, LedgerEntryType::Vault))
         .unwrap()
         .unwrap();
-    v.get_number(f)
-        .map_or(Number::ZERO, |n| Number::new(n.mantissa, n.exponent).unwrap())
+    v.get_number(f).map_or(Number::ZERO, |n| {
+        Number::new(n.mantissa, n.exponent).unwrap()
+    })
 }
 
 fn entry_num(view: &OpenView, k: &Keylet, f: &xrpl_codec::SField) -> Number {
@@ -1429,7 +1645,9 @@ fn entry_num(view: &OpenView, k: &Keylet, f: &xrpl_codec::SField) -> Number {
         .unwrap()
         .unwrap()
         .get_number(f)
-        .map_or(Number::ZERO, |n| Number::new(n.mantissa, n.exponent).unwrap())
+        .map_or(Number::ZERO, |n| {
+            Number::new(n.mantissa, n.exponent).unwrap()
+        })
 }
 
 const DEFAULT: u32 = crate::tx::lending_assets::TF_LOAN_DEFAULT;
@@ -1440,7 +1658,15 @@ const UNIMPAIR: u32 = crate::tx::lending_assets::TF_LOAN_UNIMPAIR;
 fn manage_env(r: Rules, version: u8, scale: Option<u8>) -> (Env, Keylet, AccountId, AccountId) {
     let iss = keypair(3).2;
     let currency = Currency::from_iso("IOU").unwrap();
-    let mut e = env_with(r, Issue::Iou { currency, issuer: iss }, Some(version), scale);
+    let mut e = env_with(
+        r,
+        Issue::Iou {
+            currency,
+            issuer: iss,
+        },
+        Some(version),
+        scale,
+    );
     let alice = e.alice.2;
     let funds = iou(&e, 1000, 0);
     fund_iou(&mut e, alice, funds);
@@ -1473,10 +1699,16 @@ fn loan_manage_cash_basis_impair_unimpair_default() {
     assert_eq!(vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED), num(100, 0));
     assert_eq!(manage(&mut e, &a, 6, IMPAIR), TER::TecNoPermission);
     assert_eq!(manage(&mut e, &a, 7, UNIMPAIR), TER::TesSuccess);
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED), Number::ZERO);
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED),
+        Number::ZERO
+    );
     let loan = e.view.read(&loan_k()).unwrap().unwrap();
     assert!(!loan.is_flag(crate::tx::lending_assets::LSF_LOAN_IMPAIRED));
-    assert_eq!(loan.get_u32(&xrpl_codec::sf::NEXT_PAYMENT_DUE_DATE), Some(1500));
+    assert_eq!(
+        loan.get_u32(&xrpl_codec::sf::NEXT_PAYMENT_DUE_DATE),
+        Some(1500)
+    );
     // Default only after NextPaymentDueDate + GracePeriod (exclusive post-fix340).
     assert_eq!(manage(&mut e, &a, 8, IMPAIR), TER::TesSuccess);
     e.view.header_mut().parent_close_time = 1550;
@@ -1485,10 +1717,19 @@ fn loan_manage_cash_basis_impair_unimpair_default() {
     assert_eq!(manage(&mut e, &a, 10, DEFAULT), TER::TesSuccess);
     // Cover: min(10% of 100 DebtTotal -> 10, x50% -> 5, PrincipalOutstanding 100) = 5.
     assert_eq!(cover(&e.view, &broker), num(95, 0));
-    assert_eq!(entry_num(&e.view, &broker, &xrpl_codec::sf::DEBT_TOTAL), Number::ZERO);
+    assert_eq!(
+        entry_num(&e.view, &broker, &xrpl_codec::sf::DEBT_TOTAL),
+        Number::ZERO
+    );
     assert_eq!(vault_num(&e, &xrpl_codec::sf::ASSETS_TOTAL), num(905, 0));
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::ASSETS_AVAILABLE), num(905, 0));
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED), Number::ZERO);
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::ASSETS_AVAILABLE),
+        num(905, 0)
+    );
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED),
+        Number::ZERO
+    );
     assert_eq!(line_balance(&e.view, &pseudo, &e), num(95, 0));
     assert_eq!(line_balance(&e.view, &vault_pseudo, &e), num(905, 0));
     let loan = e.view.read(&loan_k()).unwrap().unwrap();
@@ -1519,15 +1760,24 @@ fn loan_manage_pre_fix340_moves_due_dates_and_inclusive_default() {
     e.view.header_mut().parent_close_time = 1200;
     assert_eq!(manage(&mut e, &a, 3, IMPAIR), TER::TesSuccess);
     let loan = e.view.read(&loan_k()).unwrap().unwrap();
-    assert_eq!(loan.get_u32(&xrpl_codec::sf::NEXT_PAYMENT_DUE_DATE), Some(1200));
+    assert_eq!(
+        loan.get_u32(&xrpl_codec::sf::NEXT_PAYMENT_DUE_DATE),
+        Some(1200)
+    );
     assert_eq!(manage(&mut e, &a, 4, UNIMPAIR), TER::TesSuccess);
     let loan = e.view.read(&loan_k()).unwrap().unwrap();
-    assert_eq!(loan.get_u32(&xrpl_codec::sf::NEXT_PAYMENT_DUE_DATE), Some(1500));
+    assert_eq!(
+        loan.get_u32(&xrpl_codec::sf::NEXT_PAYMENT_DUE_DATE),
+        Some(1500)
+    );
     e.view.header_mut().parent_close_time = 1600;
     assert_eq!(manage(&mut e, &a, 5, IMPAIR), TER::TesSuccess);
     assert_eq!(manage(&mut e, &a, 6, UNIMPAIR), TER::TesSuccess);
     let loan = e.view.read(&loan_k()).unwrap().unwrap();
-    assert_eq!(loan.get_u32(&xrpl_codec::sf::NEXT_PAYMENT_DUE_DATE), Some(2600));
+    assert_eq!(
+        loan.get_u32(&xrpl_codec::sf::NEXT_PAYMENT_DUE_DATE),
+        Some(2600)
+    );
     e.view.header_mut().parent_close_time = 2650;
     assert_eq!(manage(&mut e, &a, 7, DEFAULT), TER::TesSuccess);
 }
@@ -1546,7 +1796,10 @@ fn loan_manage_legacy_exposure_is_value_less_fee() {
     // DebtTotal 109 -> minimum 10.9 -> 5.45 covered; AssetsTotal 1009 - (109 - 5.45).
     assert_eq!(cover(&e.view, &broker), num(9455, -2));
     assert_eq!(vault_num(&e, &xrpl_codec::sf::ASSETS_TOTAL), num(90545, -2));
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::ASSETS_AVAILABLE), num(90545, -2));
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::ASSETS_AVAILABLE),
+        num(90545, -2)
+    );
     assert_eq!(line_balance(&e.view, &vault_pseudo, &e), num(90545, -2));
 }
 
@@ -1570,11 +1823,26 @@ fn loan_manage_fixed_precision_default_floors_cover_on_available_grid() {
     e.view.header_mut().parent_close_time = 1551;
     assert_eq!(manage(&mut e, &a, 4, DEFAULT), TER::TesSuccess);
     assert_eq!(cover(&e.view, &broker), num(95, 0));
-    assert_eq!(entry_num(&e.view, &broker, &xrpl_codec::sf::DEBT_TOTAL), num(1, -6));
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::ASSETS_AVAILABLE), num(905, 0));
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::ASSETS_DEPLOYED), Number::ZERO);
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::YIELD_UNREALIZED), Number::ZERO);
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED), Number::ZERO);
+    assert_eq!(
+        entry_num(&e.view, &broker, &xrpl_codec::sf::DEBT_TOTAL),
+        num(1, -6)
+    );
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::ASSETS_AVAILABLE),
+        num(905, 0)
+    );
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::ASSETS_DEPLOYED),
+        Number::ZERO
+    );
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::YIELD_UNREALIZED),
+        Number::ZERO
+    );
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED),
+        Number::ZERO
+    );
     assert_eq!(vault_num(&e, &xrpl_codec::sf::ASSETS_TOTAL), num(905, 0));
     assert_eq!(line_balance(&e.view, &pseudo, &e), num(95, 0));
     assert_eq!(line_balance(&e.view, &vault_pseudo, &e), num(905, 0));
@@ -1604,7 +1872,10 @@ fn loan_manage_fixed_precision_impair_limited_by_deployed() {
     });
     assert_eq!(manage(&mut e, &a, 4, IMPAIR), TER::TesSuccess);
     assert_eq!(manage(&mut e, &a, 5, UNIMPAIR), TER::TesSuccess);
-    assert_eq!(vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED), Number::ZERO);
+    assert_eq!(
+        vault_num(&e, &xrpl_codec::sf::LOSS_UNREALIZED),
+        Number::ZERO
+    );
     assert_eq!(vault_num(&e, &xrpl_codec::sf::ASSETS_TOTAL), num(1000, 0));
 }
 

@@ -201,7 +201,10 @@ fn is_deep_frozen_asset(
 }
 
 /// `checkGlobalFrozen`.
-pub(crate) fn check_global_frozen(view: &dyn ReadView, asset: &Issue) -> Result<TER, TxEngineError> {
+pub(crate) fn check_global_frozen(
+    view: &dyn ReadView,
+    asset: &Issue,
+) -> Result<TER, TxEngineError> {
     Ok(if is_global_frozen_asset(view, asset)? {
         frozen_ter(asset)
     } else {
@@ -430,10 +433,8 @@ fn require_auth_mpt(
             return Ok(TER::TefInternal);
         };
         if let Some(vault_id) = sle_issuer.get_h256(&sf::VAULT_ID) {
-            let Some(vault) = view.read(&Keylet::new(
-                vault_id,
-                xrpl_codec::LedgerEntryType::Vault,
-            ))?
+            let Some(vault) =
+                view.read(&Keylet::new(vault_id, xrpl_codec::LedgerEntryType::Vault))?
             else {
                 return Ok(TER::TefInternal);
             };
@@ -445,9 +446,7 @@ fn require_auth_mpt(
                 Issue::Iou { currency, issuer } => {
                     require_auth_iou(view, &currency, &issuer, account, auth)?
                 }
-                Issue::Mpt { mpt_id } => {
-                    require_auth_mpt(view, &mpt_id, account, auth, depth + 1)?
-                }
+                Issue::Mpt { mpt_id } => require_auth_mpt(view, &mpt_id, account, auth, depth + 1)?,
             };
             if !err.is_tes_success() {
                 return Ok(err);
@@ -512,14 +511,16 @@ pub(crate) fn can_transfer(
                 return Ok(TER::TefInternal);
             };
             let ripple_disabled = |acct: &AccountId| -> Result<bool, TxEngineError> {
-                Ok(match view.read(&Keylet::ripple_state(acct, issuer, currency))? {
-                    Some(line) => line.is_flag(if issuer > acct {
-                        LSF_HIGH_NO_RIPPLE
-                    } else {
-                        LSF_LOW_NO_RIPPLE
-                    }),
-                    None => !sle_issuer.is_flag(LSF_DEFAULT_RIPPLE),
-                })
+                Ok(
+                    match view.read(&Keylet::ripple_state(acct, issuer, currency))? {
+                        Some(line) => line.is_flag(if issuer > acct {
+                            LSF_HIGH_NO_RIPPLE
+                        } else {
+                            LSF_LOW_NO_RIPPLE
+                        }),
+                        None => !sle_issuer.is_flag(LSF_DEFAULT_RIPPLE),
+                    },
+                )
             };
             if ripple_disabled(from)? && ripple_disabled(to)? {
                 return Ok(TER::TerNoRipple);
@@ -605,7 +606,8 @@ pub(crate) fn account_holds(
             let zero = STAmount::zero_iou(*currency, *issuer)?;
             let mut line = view.read(&Keylet::ripple_state(account, issuer, currency))?;
             if line.is_some() && zero_if_frozen {
-                let frozen = read_account(view, issuer)?.is_some_and(|s| s.is_flag(LSF_GLOBAL_FREEZE))
+                let frozen = read_account(view, issuer)?
+                    .is_some_and(|s| s.is_flag(LSF_GLOBAL_FREEZE))
                     || is_individual_frozen_asset(view, account, asset)?
                     || is_deep_frozen_asset(view, account, asset)?;
                 if frozen {
@@ -621,7 +623,11 @@ pub(crate) fn account_holds(
                 bal = bal.neg();
             }
             if full_balance {
-                let opp = if high { &sf::LOW_LIMIT } else { &sf::HIGH_LIMIT };
+                let opp = if high {
+                    &sf::LOW_LIMIT
+                } else {
+                    &sf::HIGH_LIMIT
+                };
                 if let Some(limit) = line.get_amount(opp) {
                     bal = bal.add(&limit)?;
                 }
@@ -1101,7 +1107,10 @@ const BROKER_NUMBER_FIELDS: [xrpl_codec::SField; 3] =
 /// `associateAsset(broker, asset)`: rounds each present `NeedsAsset` number to the asset
 /// under the ambient `ToNearest` mode and drops it when it becomes zero. Out-of-range
 /// values throw in `rippled` (`tefEXCEPTION`).
-pub(crate) fn associate_broker_asset(broker: &mut STObject, asset: Issue) -> Result<TER, TxEngineError> {
+pub(crate) fn associate_broker_asset(
+    broker: &mut STObject,
+    asset: Issue,
+) -> Result<TER, TxEngineError> {
     associate_asset_fields(broker, asset, &BROKER_NUMBER_FIELDS)
 }
 
@@ -1173,9 +1182,10 @@ fn authorized_deposit_preauth(
         else {
             return Ok(TER::TefInternal);
         };
-        let (Some(issuer), Some(ctype)) =
-            (cred.get_account(&sf::ISSUER), cred.get_vl(&sf::CREDENTIAL_TYPE))
-        else {
+        let (Some(issuer), Some(ctype)) = (
+            cred.get_account(&sf::ISSUER),
+            cred.get_vl(&sf::CREDENTIAL_TYPE),
+        ) else {
             return Ok(TER::TefInternal);
         };
         let pair = (issuer, ctype.to_vec());
@@ -1313,7 +1323,8 @@ pub(crate) fn add_empty_holding_unsponsored(
             if read_account(view, issuer)?.is_some_and(|s| s.is_flag(LSF_GLOBAL_FREEZE)) {
                 return Ok(TER::TecFrozen);
             }
-            let (Some(src), Some(dst)) = (read_account(view, issuer)?, read_account(view, account)?)
+            let (Some(src), Some(dst)) =
+                (read_account(view, issuer)?, read_account(view, account)?)
             else {
                 return Ok(TER::TefInternal);
             };
@@ -1489,7 +1500,13 @@ pub(crate) fn remove_empty_holding(
             let Some(sle) = read_account(view, account)? else {
                 return Ok(TER::TecInternal);
             };
-            if sle.get_amount(&sf::BALANCE).as_ref().and_then(xrp_drops).unwrap_or(0) != 0 {
+            if sle
+                .get_amount(&sf::BALANCE)
+                .as_ref()
+                .and_then(xrp_drops)
+                .unwrap_or(0)
+                != 0
+            {
                 return Ok(TER::TecHasObligations);
             }
             Ok(TER::TesSuccess)
@@ -1507,7 +1524,8 @@ pub(crate) fn remove_empty_holding(
             if !account_is_issuer && line.get_amount(&sf::BALANCE).is_some_and(|b| !b.is_zero()) {
                 return Ok(TER::TecHasObligations);
             }
-            let limit_issuer = |f: &xrpl_codec::SField| match line.get_amount(f).map(|a| a.issue()) {
+            let limit_issuer = |f: &xrpl_codec::SField| match line.get_amount(f).map(|a| a.issue())
+            {
                 Some(Issue::Iou { issuer, .. }) => Ok(issuer),
                 _ => Err(TxEngineError::MissingField("Limit")),
             };
@@ -1616,7 +1634,10 @@ pub(crate) fn is_payment_late(view: &dyn ReadView, loan: &STObject) -> bool {
 /// `loanVaultExposure(vault, loan)`: cash basis (`CashBasis` and later) is
 /// `PrincipalOutstanding`; instant recognition is `TotalValueOutstanding -
 /// ManagementFeeOutstanding`.
-pub(crate) fn loan_vault_exposure(vault: &STObject, loan: &STObject) -> Result<Number, TxEngineError> {
+pub(crate) fn loan_vault_exposure(
+    vault: &STObject,
+    loan: &STObject,
+) -> Result<Number, TxEngineError> {
     if vault_version(vault) >= VaultVersion::CashBasis {
         return number_field(loan, &sf::PRINCIPAL_OUTSTANDING);
     }

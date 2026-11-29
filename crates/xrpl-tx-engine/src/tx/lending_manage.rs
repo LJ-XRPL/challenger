@@ -123,14 +123,20 @@ fn default_loan_fixed_precision(
     }
     let debt = number_field(broker, &sf::DEBT_TOTAL)?.sub_round(principal, near)?;
     set_number_field(broker, sf::DEBT_TOTAL, debt)?;
-    let cover_left = number_field(broker, &sf::COVER_AVAILABLE)?
-        .sub_round(Number::from_amount(&cover), near)?;
+    let cover_left =
+        number_field(broker, &sf::COVER_AVAILABLE)?.sub_round(Number::from_amount(&cover), near)?;
     set_number_field(broker, sf::COVER_AVAILABLE, cover_left)?;
     mark_defaulted(loan)?;
     if cover.is_zero() {
         return Ok(TER::TesSuccess);
     }
-    account_send(view, &account_of(broker)?, &account_of(vault)?, &cover, true)
+    account_send(
+        view,
+        &account_of(broker)?,
+        &account_of(vault)?,
+        &cover,
+        true,
+    )
 }
 
 /// `LoanManage::defaultLoan`.
@@ -187,7 +193,14 @@ fn default_loan(
         if number_field(vault, &sf::LOSS_UNREALIZED)? < total_default {
             return Ok(TER::TefBadLedger);
         }
-        adjust_imprecise_number(vault, sf::LOSS_UNREALIZED, -total_default, asset, v_scale, near)?;
+        adjust_imprecise_number(
+            vault,
+            sf::LOSS_UNREALIZED,
+            -total_default,
+            asset,
+            v_scale,
+            near,
+        )?;
     }
 
     adjust_imprecise_number(broker, sf::DEBT_TOTAL, -total_default, asset, v_scale, near)?;
@@ -203,7 +216,13 @@ fn default_loan(
 
     mark_defaulted(loan)?;
     let amount = default_covered.to_stamount(asset, near)?;
-    account_send(view, &account_of(broker)?, &account_of(vault)?, &amount, true)
+    account_send(
+        view,
+        &account_of(broker)?,
+        &account_of(vault)?,
+        &amount,
+        true,
+    )
 }
 
 /// `LoanManage::impairLoan`.

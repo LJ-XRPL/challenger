@@ -338,7 +338,8 @@ impl Transactor for LoanSet {
         }
         // Like rippled's preflight2, verify detached signatures before checking fee
         // sufficiency. Ledger-dependent counterparty authorization stays in preclaim.
-        if let Some(sig) = counter_sig.filter(|_| !inner && !ctx.flags.contains(ApplyFlags::DRY_RUN))
+        if let Some(sig) =
+            counter_sig.filter(|_| !inner && !ctx.flags.contains(ApplyFlags::DRY_RUN))
         {
             use HashPrefix::*;
             let prefixes = if ctx.rules.enabled(&feature_ids::FIX_CLEANUP3_4_0) {
@@ -383,7 +384,7 @@ fn power(base: Number, exponent: u32) -> Result<Number, TxEngineError> {
     }
     let half = power(base, exponent / 2)?;
     let square = half.mul_round(half, NEAR)?;
-    if exponent % 2 == 0 {
+    if exponent.is_multiple_of(2) {
         Ok(square)
     } else {
         square.mul_round(base, NEAR)
@@ -957,7 +958,9 @@ mod tests {
         bad_both
             .set_object(
                 sf::COUNTERPARTY_SIGNATURE,
-                good.get_object(&sf::COUNTERPARTY_SIGNATURE).unwrap().clone(),
+                good.get_object(&sf::COUNTERPARTY_SIGNATURE)
+                    .unwrap()
+                    .clone(),
             )
             .unwrap();
         // rippled's preflight2 rejects a bad detached signature with temINVALID.
@@ -998,20 +1001,40 @@ mod tests {
         let before_debt = read_number(&env, &broker, sf::DEBT_TOTAL);
         let before_line = fixtures::line_balance(&env.view, &borrower, &env);
         let tx = loan_tx(&env, broker.key, |tx| {
-            tx.set_number(sf::PRINCIPAL_REQUESTED, STNumber::new(1000, 0)).unwrap();
-            tx.set_number(sf::LOAN_ORIGINATION_FEE, STNumber::new(125, -3)).unwrap();
+            tx.set_number(sf::PRINCIPAL_REQUESTED, STNumber::new(1000, 0))
+                .unwrap();
+            tx.set_number(sf::LOAN_ORIGINATION_FEE, STNumber::new(125, -3))
+                .unwrap();
             tx.set_u32(sf::INTEREST_RATE, 10_000).unwrap(); // 10% annual
             tx.set_u32(sf::PAYMENT_INTERVAL, 30 * 24 * 60 * 60).unwrap();
         });
         assert_eq!(fixtures::apply(&mut env.view, tx), TER::TesSuccess);
-        assert_eq!(read_number(&env, &vault, sf::ASSETS_AVAILABLE),
-            before_cash.add_round(fixtures::num(-1000, 0), NEAR).unwrap(), "vault cash");
-        assert_eq!(read_number(&env, &vault, sf::ASSETS_TOTAL),
-            fixtures::num(1_000_008_219_078_082, -9), "vault total");
-        assert_eq!(read_number(&env, &broker, sf::DEBT_TOTAL),
-            before_debt.add_round(fixtures::num(10_082_191_780_822, -10), NEAR).unwrap(), "broker debt");
-        assert_eq!(fixtures::line_balance(&env.view, &borrower, &env),
-            before_line.add_round(fixtures::num(999_875, -3), NEAR).unwrap(), "borrower IOU line");
+        assert_eq!(
+            read_number(&env, &vault, sf::ASSETS_AVAILABLE),
+            before_cash
+                .add_round(fixtures::num(-1000, 0), NEAR)
+                .unwrap(),
+            "vault cash"
+        );
+        assert_eq!(
+            read_number(&env, &vault, sf::ASSETS_TOTAL),
+            fixtures::num(1_000_008_219_078_082, -9),
+            "vault total"
+        );
+        assert_eq!(
+            read_number(&env, &broker, sf::DEBT_TOTAL),
+            before_debt
+                .add_round(fixtures::num(10_082_191_780_822, -10), NEAR)
+                .unwrap(),
+            "broker debt"
+        );
+        assert_eq!(
+            fixtures::line_balance(&env.view, &borrower, &env),
+            before_line
+                .add_round(fixtures::num(999_875, -3), NEAR)
+                .unwrap(),
+            "borrower IOU line"
+        );
     }
 
     #[test]

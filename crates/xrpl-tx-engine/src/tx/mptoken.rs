@@ -302,7 +302,7 @@ impl Transactor for MPTokenIssuanceDestroy {
         if !owner_dir_remove(ctx.view, &acct, page, &iss_k.key, false)? {
             return Ok(TER::TefBadLedger);
         }
-        let _ = adjust_owner_count(ctx.view, &acct, -1)?;
+        crate::tx::sponsor::decrease_owner_count_for_object(ctx.view, &acct, &sle_mpt, 1)?;
         ctx.view.erase(iss_k.key, sle_mpt)?;
         Ok(TER::TesSuccess)
     }
@@ -718,7 +718,7 @@ impl Transactor for MPTokenAuthorize {
                 if !owner_dir_remove(ctx.view, &acct, page, &tok_k.key, false)? {
                     return Ok(TER::TecInternal);
                 }
-                let _ = adjust_owner_count(ctx.view, &acct, -1)?;
+                crate::tx::sponsor::decrease_owner_count_for_object(ctx.view, &acct, &sle_mpt, 1)?;
                 ctx.view.erase(tok_k.key, sle_mpt)?;
                 return Ok(TER::TesSuccess);
             }

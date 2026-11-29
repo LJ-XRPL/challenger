@@ -251,7 +251,7 @@ pub fn xrp_liquid(
 }
 
 /// Computes spendable XRP drops above reserve (`xrpLiquid`) from an [`ApplyView`]
-/// (respecting `owner_count_hook`).
+/// (respecting `owner_count_hook` and `balance_hook_iou`).
 pub fn xrp_liquid_apply(
     view: &dyn ApplyView,
     account: &AccountId,
@@ -260,9 +260,20 @@ pub fn xrp_liquid_apply(
     let Some(sle) = view.read(&Keylet::account(account))? else {
         return Ok(0);
     };
-    let balance = match sle.get_amount(&sf::BALANCE) {
-        Some(STAmount::Xrp { drops, negative }) if !negative => drops,
+    let full_balance = match sle.get_amount(&sf::BALANCE) {
+        Some(
+            amt @ STAmount::Xrp {
+                negative: false, ..
+            },
+        ) => amt,
         _ => return Ok(0),
+    };
+    let balance = match view.balance_hook_iou(account, &AccountId::ZERO, &full_balance) {
+        STAmount::Xrp {
+            drops,
+            negative: false,
+        } => drops,
+        _ => 0,
     };
     let reserve = account_reserve_apply(view, &sle, owner_delta);
     Ok(balance.saturating_sub(reserve))
@@ -788,6 +799,14 @@ pub fn is_mpt_authorized(
     if sle_token.is_none() && !weak_auth {
         return Ok(TER::TecNoAuth);
     }
+    if let Some(domain_id) = sle_issuance.get_h256(&sf::DOMAIN_ID) {
+        if has_domain_credential(view, holder, domain_id)? {
+            return Ok(TER::TesSuccess);
+        }
+        if sle_token.is_none() {
+            return Ok(TER::TecNoAuth);
+        }
+    }
     if sle_issuance.is_flag(LSF_MPT_REQUIRE_AUTH)
         && sle_token
             .as_ref()
@@ -858,11 +877,11 @@ pub fn account_holds_mpt(
             .get_u64(&sf::MAXIMUM_AMOUNT)
             .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
         let outstanding = sle_issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
-        return Ok(STAmount::mpt(
-            max_amt.saturating_sub(outstanding),
-            false,
-            *mpt_id,
-        )?);
+        let avail = max_amt.saturating_sub(outstanding);
+        if view.rules().enabled(&feature_ids::MP_TOKENS_V2) {
+            return Ok(view.balance_hook_mpt(account, mpt_id, avail as i64));
+        }
+        return Ok(STAmount::mpt(avail, false, *mpt_id)?);
     }
 
     let Some(sle_mpt) = view.read(&Keylet::mptoken(&issuance_k.key, account))? else {
@@ -875,6 +894,9 @@ pub fn account_holds_mpt(
         return Ok(STAmount::mpt(0, false, *mpt_id)?);
     }
     let bal = sle_mpt.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
+    if view.rules().enabled(&feature_ids::MP_TOKENS_V2) {
+        return Ok(view.balance_hook_mpt(account, mpt_id, bal as i64));
+    }
     Ok(STAmount::mpt(bal, false, *mpt_id)?)
 }
 
@@ -907,6 +929,7 @@ pub fn mpt_send(
         .get_u64(&sf::MAXIMUM_AMOUNT)
         .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
     let mut outstanding = sle_issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
+    let available = (max_amount as i64).saturating_sub(outstanding as i64);
 
     if *sender == issuer {
         let mpt_v2 = view.rules().enabled(&feature_ids::MP_TOKENS_V2);
@@ -925,6 +948,7 @@ pub fn mpt_send(
         if bal < amt {
             return Ok(TER::TecInsufficientFunds);
         }
+        view.credit_hook_mpt(sender, receiver, &mpt_id, amt, bal, available);
         sle_tok.set_u64(sf::MPT_AMOUNT, bal - amt)?;
         view.update(tok_k.key, sle_tok)?;
     }
@@ -946,6 +970,7 @@ pub fn mpt_send(
         if new_bal > K_MAX_MP_TOKEN_AMOUNT && !view.rules().enabled(&feature_ids::MP_TOKENS_V2) {
             return Ok(TER::TecInternal);
         }
+        view.credit_hook_mpt(sender, receiver, &mpt_id, amt, bal, available);
         sle_tok.set_u64(sf::MPT_AMOUNT, new_bal)?;
         view.update(tok_k.key, sle_tok)?;
     }
@@ -985,6 +1010,8 @@ pub fn direct_send_no_fee(
                 if cur < drops {
                     return Ok(TER::TecInsufficientFunds);
                 }
+                let cur_amt = STAmount::xrp(cur)?;
+                view.credit_hook_iou(sender, &AccountId::ZERO, amount, &cur_amt);
                 sle_s.set_amount(sf::BALANCE, STAmount::xrp(cur - drops)?)?;
                 view.update(sk.key, sle_s)?;
             }
@@ -1000,7 +1027,9 @@ pub fn direct_send_no_fee(
                     }) => d,
                     _ => return Ok(TER::TecInternal),
                 };
+                let cur_amt = STAmount::xrp(cur)?;
                 sle_r.set_amount(sf::BALANCE, STAmount::xrp(cur.saturating_add(drops))?)?;
+                view.credit_hook_iou(&AccountId::ZERO, receiver, amount, &cur_amt.neg());
                 view.update(rk.key, sle_r)?;
             }
             Ok(TER::TesSuccess)
@@ -1355,8 +1384,7 @@ pub fn delete_credential_sle(
             return Ok(TER::TefBadLedger);
         }
         if is_owner {
-            let _ =
-                crate::tx::sponsor::decrease_owner_count_for_object(view, account, &cred_sle, 1)?;
+            crate::tx::sponsor::decrease_owner_count_for_object(view, account, &cred_sle, 1)?;
         }
         Ok(TER::TesSuccess)
     };
@@ -1426,12 +1454,7 @@ pub fn signer_list_delete(
         return Ok(TER::TefBadLedger);
     }
 
-    let _ = crate::tx::sponsor::decrease_owner_count_for_object(
-        view,
-        acct,
-        &signers_sle,
-        remove_count,
-    )?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, acct, &signers_sle, remove_count)?;
     view.erase(signers_k.key, signers_sle)?;
     Ok(TER::TesSuccess)
 }
@@ -1558,7 +1581,7 @@ pub fn delegate_delete_sle(
             return Ok(TER::TefBadLedger);
         }
     }
-    let _ = crate::tx::sponsor::decrease_owner_count_for_object(view, &delegator, &sle, 1)?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, &delegator, &sle, 1)?;
     view.erase(key, sle)?;
     Ok(TER::TesSuccess)
 }

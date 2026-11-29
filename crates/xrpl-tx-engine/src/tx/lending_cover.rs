@@ -33,7 +33,10 @@ fn vault_keylet(id: xrpl_crypto::Hash256) -> Keylet {
     Keylet::new(id, LedgerEntryType::Vault)
 }
 
-fn required_account(obj: &STObject, field: &xrpl_codec::SField) -> Result<AccountId, TxEngineError> {
+fn required_account(
+    obj: &STObject,
+    field: &xrpl_codec::SField,
+) -> Result<AccountId, TxEngineError> {
     obj.get_account(field)
         .ok_or(TxEngineError::MissingField("AccountID field"))
 }
@@ -291,7 +294,10 @@ impl Transactor for LoanBrokerCoverWithdraw {
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
         let tx = ctx.tx;
-        if tx.get_h256(&sf::LOAN_BROKER_ID).is_none_or(|id| id.is_zero()) {
+        if tx
+            .get_h256(&sf::LOAN_BROKER_ID)
+            .is_none_or(|id| id.is_zero())
+        {
             return TER::TemInvalid;
         }
         let Some(amount) = tx.get_amount(&sf::AMOUNT) else {
@@ -300,7 +306,10 @@ impl Transactor for LoanBrokerCoverWithdraw {
         if !is_positive(&amount) || !amount.is_legal_net() {
             return TER::TemBadAmount;
         }
-        if tx.get_account(&sf::DESTINATION).is_some_and(|d| d.is_zero()) {
+        if tx
+            .get_account(&sf::DESTINATION)
+            .is_some_and(|d| d.is_zero())
+        {
             return TER::TemMalformed;
         }
         crate::helpers::credentials_check_fields(tx, ctx.rules)
@@ -481,7 +490,10 @@ fn cover_withdraw_preclaim(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineErr
 // ---------------------------------------------------------------------------
 
 /// `determineBrokerID(view, tx)`.
-fn determine_broker_id(view: &dyn ReadView, tx: &STObject) -> Result<Result<xrpl_crypto::Hash256, TER>, TxEngineError> {
+fn determine_broker_id(
+    view: &dyn ReadView,
+    tx: &STObject,
+) -> Result<Result<xrpl_crypto::Hash256, TER>, TxEngineError> {
     if let Some(id) = tx.get_h256(&sf::LOAN_BROKER_ID) {
         return Ok(Ok(id));
     }
@@ -562,8 +574,12 @@ fn determine_claw_amount(
     if vault_version(vault) != VaultVersion::FixedPrecision {
         return Ok(Ok(requested));
     }
-    let rounded =
-        debit_to_posterior_broker_cover_scale(vault, broker, &requested, RoundingMode::TowardsZero)?;
+    let rounded = debit_to_posterior_broker_cover_scale(
+        vault,
+        broker,
+        &requested,
+        RoundingMode::TowardsZero,
+    )?;
     if rounded.is_zero() {
         return Ok(Err(TER::TecPrecisionLoss));
     }
@@ -629,7 +645,8 @@ impl Transactor for LoanBrokerCoverClawback {
         let asset = vault_asset(&vault)?;
         let fix320 = ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0);
         let amount = tx.get_amount(&sf::AMOUNT);
-        let Ok(claw) = determine_claw_amount(&broker, asset, amount.as_ref(), &vault, fix320)? else {
+        let Ok(claw) = determine_claw_amount(&broker, asset, amount.as_ref(), &vault, fix320)?
+        else {
             return Ok(TER::TecInternal);
         };
         if claw.is_native() {
@@ -737,7 +754,11 @@ impl Transactor for LoanBrokerDelete {
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
-        if ctx.tx.get_h256(&sf::LOAN_BROKER_ID).is_none_or(|id| id.is_zero()) {
+        if ctx
+            .tx
+            .get_h256(&sf::LOAN_BROKER_ID)
+            .is_none_or(|id| id.is_zero())
+        {
             return TER::TemInvalid;
         }
         TER::TesSuccess
@@ -768,8 +789,13 @@ impl Transactor for LoanBrokerDelete {
         let broker_pseudo = required_account(&broker, &sf::ACCOUNT)?;
 
         let owner_node = broker.get_u64(&sf::OWNER_NODE).unwrap_or(0);
-        if !crate::directory::owner_dir_remove(ctx.view, &account, owner_node, &broker_k.key, false)?
-        {
+        if !crate::directory::owner_dir_remove(
+            ctx.view,
+            &account,
+            owner_node,
+            &broker_k.key,
+            false,
+        )? {
             return Ok(TER::TefBadLedger);
         }
         let vault_node = broker.get_u64(&sf::VAULT_NODE).unwrap_or(0);
@@ -878,8 +904,8 @@ fn broker_delete_preclaim(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineErro
         }
     }
 
-    let cover = number_field(&broker, &sf::COVER_AVAILABLE)?
-        .to_stamount(asset, RoundingMode::ToNearest)?;
+    let cover =
+        number_field(&broker, &sf::COVER_AVAILABLE)?.to_stamount(asset, RoundingMode::ToNearest)?;
     if !cover.is_zero() && !cover.is_negative() {
         let pseudo = required_account(&broker, &sf::ACCOUNT)?;
         if rules.enabled(&feature_ids::FIX_CLEANUP3_5_0) {
