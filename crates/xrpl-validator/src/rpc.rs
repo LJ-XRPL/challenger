@@ -147,6 +147,9 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
                 )
                 .await;
             }
+            "/api/events" => {
+                serve_telemetry_sse(&mut stream, &handle).await;
+            }
             "/api/telemetry" => {
                 let force_live = req.path.contains("live=1") || req.path.contains("verbose=1");
                 if !force_live {
@@ -421,6 +424,82 @@ async fn read_http_request(
     body.truncate(content_len);
 
     Ok(HttpRequest { method, path, body })
+}
+
+async fn serve_telemetry_sse(stream: &mut TcpStream, handle: &ValidatorHandle) {
+    let header = "HTTP/1.1 200 OK\r\n\
+Content-Type: text/event-stream; charset=utf-8\r\n\
+Cache-Control: no-cache, no-transform\r\n\
+Connection: keep-alive\r\n\
+X-Accel-Buffering: no\r\n\r\n";
+    if tokio::time::timeout(RPC_WRITE_TIMEOUT, stream.write_all(header.as_bytes()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut rx = handle.subscribe_telemetry();
+    // Push the latest cached snapshot immediately if available; otherwise fetch once.
+    let initial = rx.borrow_and_update().clone();
+    if let Some(cached) = initial {
+        if write_sse_json(stream, &cached.json_bytes).await.is_err() {
+            return;
+        }
+    } else if let Ok(snap) = handle.telemetry().await {
+        if let Ok(bytes) = serde_json::to_vec(&snap) {
+            if write_sse_json(stream, &bytes).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await; // consume immediate first tick
+
+    loop {
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let next = rx.borrow_and_update().clone();
+                if let Some(cached) = next {
+                    if write_sse_json(stream, &cached.json_bytes).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ = keepalive.tick() => {
+                if tokio::time::timeout(RPC_WRITE_TIMEOUT, stream.write_all(b": keepalive\n\n"))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn write_sse_json(stream: &mut TcpStream, json_bytes: &[u8]) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(json_bytes.len() + 8);
+    frame.extend_from_slice(b"data: ");
+    frame.extend_from_slice(json_bytes);
+    frame.extend_from_slice(b"\n\n");
+    match tokio::time::timeout(RPC_WRITE_TIMEOUT, async {
+        stream.write_all(&frame).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "SSE write timeout",
+        )),
+    }
 }
 
 async fn write_http_response(
@@ -761,6 +840,43 @@ mod tests {
         assert!(m_body.contains("xrpl_amendments_mainnet96_enabled 96\n"));
         assert!(m_body.contains("xrpl_flag_ledger_countdown 255\n"));
         assert!(m_body.contains("xrpl_overlay_messages_total{direction=\"rx\",type=\"mtPING\"}"));
+
+        // 3b. GET /api/events streams text/event-stream with an initial JSON frame
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(rpc_addr).await.unwrap();
+            stream
+                .write_all(b"GET /api/events HTTP/1.1\r\nHost: hermes\r\nAccept: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
+                    .await
+                    .expect("SSE frame timeout")
+                    .unwrap();
+                assert!(n > 0, "SSE stream closed unexpectedly");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Ok(s) = std::str::from_utf8(&buf) {
+                    if s.contains("data: {") && s.contains("\n\n") {
+                        break;
+                    }
+                }
+            }
+            let sse_text = String::from_utf8(buf).unwrap();
+            assert!(sse_text.starts_with("HTTP/1.1 200 OK"));
+            assert!(sse_text.contains("Content-Type: text/event-stream; charset=utf-8"));
+            assert!(sse_text.contains("Cache-Control: no-cache"));
+            let data_line = sse_text
+                .lines()
+                .find(|l| l.starts_with("data: "))
+                .expect("missing SSE data line");
+            let sse_val: Value = serde_json::from_str(&data_line["data: ".len()..]).unwrap();
+            assert_eq!(sse_val["schema_version"], 1);
+            assert_eq!(sse_val["ledger"]["lcl"]["ledger_seq"], 1);
+        }
 
         // 4. GET /unknown -> 404; PUT / -> 405; POST / -> 200 JSON-RPC
         let (nf_head, _) = raw_http_call(

@@ -319,10 +319,10 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
         <input type="search" id="globalFilter" placeholder="Filter amendments, peers, hashes, or disputes...">
       </div>
       <div class="top__right">
-        <span class="livepill" id="livePill"><i></i><span id="liveText">Polling 2s</span></span>
-        <div class="seg" role="group" aria-label="Polling interval">
+        <span class="livepill" id="livePill"><i></i><span id="liveText">Live · SSE</span></span>
+        <div class="seg" role="group" aria-label="Realtime sync mode">
+          <button type="button" data-poll="-1" aria-pressed="true">SSE</button>
           <button type="button" data-poll="1000">1s</button>
-          <button type="button" data-poll="2000" aria-pressed="true">2s</button>
           <button type="button" data-poll="5000">5s</button>
           <button type="button" data-poll="0">Pause</button>
         </div>
@@ -486,6 +486,14 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
           <div class="wf-tiles" id="wfTiles" aria-label="Subsystem sparkline tiles"></div>
         </div>
 
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:14px 0 6px;gap:8px;flex-wrap:wrap">
+          <span class="rt-chart__title" style="opacity:.85">Realtime Telemetry Charts <span style="opacity:.65;font-weight:400">(hover for crosshair)</span></span>
+          <div class="seg" role="group" aria-label="Chart history window">
+            <button type="button" data-win="60" aria-pressed="true">1m</button>
+            <button type="button" data-win="120">2m</button>
+            <button type="button" data-win="300">5m</button>
+          </div>
+        </div>
         <div class="rt-charts">
           <div class="rt-chart" data-tip-title="Live Throughput Chart" data-tip="Rolling 60-sample history of inbound overlay messages/sec (blue filled area) and SHAMap nodes applied/sec during sync &amp; catch-up (green line).">
             <div class="rt-chart__head">
@@ -742,15 +750,25 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   let prevNodesApplied = null;
   let lastAmendKey = "";
   let pollInFlight = false;
+  let sseSource = null;
   const tileDom = {};
-  const MAX_HIST = 60;
+  const MAX_HIST = 300;
+  let chartWindow = 60;
+  const chartState = {};
   const hist = {
+    ts: [],
     msgS: [], nodesS: [], closeMs: [], persistMs: [], bonnMs: [],
     stallMs: [], rssMb: [], txPool: [], roundMs: []
   };
   function pushHist(arr, val){
     arr.push(Number.isFinite(val) ? Math.max(0, val) : 0);
     if(arr.length > MAX_HIST) arr.shift();
+  }
+  function pushTs(){
+    const d = new Date();
+    const s = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0");
+    hist.ts.push(s);
+    if(hist.ts.length > MAX_HIST) hist.ts.shift();
   }
   function fmtNum(n){
     n = Number(n) || 0;
@@ -765,8 +783,52 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     }
     return fmtNum(val);
   }
-  function drawSeriesCanvas(canvas, seriesList, fillFirst){
+  function fmtAxisVal(v, unit){
+    if(v >= 1e6) return (v / 1e6).toFixed(1) + "M" + (unit || "");
+    if(v >= 1e3) return (v / 1e3).toFixed(1) + "k" + (unit || "");
+    if(v >= 10 || v === 0) return Math.round(v) + (unit || "");
+    return v.toFixed(1) + (unit || "");
+  }
+  function drawSmoothPath(ctx, pts){
+    if(pts.length < 2) return;
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for(let i = 0; i < pts.length - 1; i++){
+      const p0 = pts[i > 0 ? i - 1 : i];
+      const p1 = pts[i];
+      const p2 = pts[i + 1];
+      const p3 = pts[i + 2 < pts.length ? i + 2 : i + 1];
+      const cp1x = p1.x + (p2.x - p0.x) / 6;
+      const cp1y = p1.y + (p2.y - p0.y) / 6;
+      const cp2x = p2.x - (p3.x - p1.x) / 6;
+      const cp2y = p2.y - (p3.y - p1.y) / 6;
+      ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+    }
+  }
+  function drawSeriesCanvas(canvas, seriesList, fillFirst, opts){
     if(!canvas || !canvas.getContext) return;
+    opts = opts || {};
+    const interactive = !!opts.interactive;
+    const win = opts.window || (interactive ? chartWindow : 60);
+    if(interactive && canvas.id){
+      let st = chartState[canvas.id];
+      if(!st){
+        st = chartState[canvas.id] = { hoverX: null, seriesList: seriesList, fillFirst: fillFirst, opts: opts };
+        canvas.style.cursor = "crosshair";
+        canvas.addEventListener("mousemove", function(ev){
+          const r = canvas.getBoundingClientRect();
+          st.hoverX = ev.clientX - r.left;
+          drawSeriesCanvas(canvas, st.seriesList, st.fillFirst, st.opts);
+        });
+        canvas.addEventListener("mouseleave", function(){
+          st.hoverX = null;
+          drawSeriesCanvas(canvas, st.seriesList, st.fillFirst, st.opts);
+        });
+      } else {
+        st.seriesList = seriesList;
+        st.fillFirst = fillFirst;
+        st.opts = opts;
+      }
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(120, canvas.clientWidth || 300);
     const h = Math.max(24, canvas.clientHeight || 100);
@@ -777,48 +839,165 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    // Subtle baseline & mid grid
+
+    const padL = interactive ? 40 : 2;
+    const padR = interactive ? 8 : 2;
+    const padT = interactive ? 10 : 5;
+    const padB = interactive ? 8 : 3;
+    const plotW = Math.max(20, w - padL - padR);
+    const plotH = Math.max(8, h - padT - padB);
+
+    // Subtle horizontal gridlines + Y-axis labels on interactive charts
     ctx.strokeStyle = "rgba(240,243,247,0.08)";
     ctx.lineWidth = 1;
+    const gridRows = interactive ? [0, 0.5, 1] : [0.5, 1];
     ctx.beginPath();
-    ctx.moveTo(0, h - 1); ctx.lineTo(w, h - 1);
-    ctx.moveTo(0, Math.round(h * 0.5)); ctx.lineTo(w, Math.round(h * 0.5));
+    gridRows.forEach(function(frac){
+      const gy = Math.round(padT + plotH * frac) + 0.5;
+      ctx.moveTo(padL, gy);
+      ctx.lineTo(w - padR, gy);
+    });
     ctx.stroke();
 
-    seriesList.forEach(function(s, idx){
-      const arr = s.data || [];
-      if(arr.length < 2) return;
-      const maxVal = s.max || Math.max(1, arr.reduce(function(m, v){ return Math.max(m, v); }, 0));
-      const padT = 6, padB = 4, usableH = Math.max(6, h - padT - padB);
-      const stepX = w / Math.max(1, MAX_HIST - 1);
-      const startX = w - (arr.length - 1) * stepX;
+    const anyShared = seriesList.some(function(s){ return !!s.sharedScale; });
+    let firstRawMax = 0;
+    seriesList.forEach(function(s, i){
+      if(i === 0 || (anyShared && s.sharedScale)){
+        const sl = (s.data || []).slice(-win);
+        for(let k = 0; k < sl.length; k++){ if(sl[k] > firstRawMax) firstRawMax = sl[k]; }
+      }
+    });
+    const firstMax = Math.max(1, firstRawMax * 1.12);
+    if(interactive){
+      ctx.fillStyle = "rgba(200,210,225,0.52)";
+      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      const unit = (seriesList[0] && seriesList[0].unit) || "";
+      ctx.fillText(fmtAxisVal(firstMax, unit), padL - 5, padT + 2);
+      ctx.fillText(fmtAxisVal(firstMax * 0.5, unit), padL - 5, padT + plotH * 0.5);
+      ctx.fillText("0", padL - 5, padT + plotH - 1);
+    }
 
-      ctx.beginPath();
-      arr.forEach(function(v, i){
-        const x = startX + i * stepX;
-        const y = padT + usableH * (1 - Math.min(1, v / maxVal));
-        if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    const hoverX = (interactive && canvas.id && chartState[canvas.id]) ? chartState[canvas.id].hoverX : null;
+    const stepX = plotW / Math.max(1, win - 1);
+    let hoverIdx = null;
+    let hoverPxX = null;
+    const hoverReadouts = [];
+
+    seriesList.forEach(function(s, idx){
+      const full = s.data || [];
+      const arr = full.slice(-win);
+      if(arr.length < 2) return;
+      const rawMax = arr.reduce(function(m, v){ return Math.max(m, v); }, 0);
+      const maxVal = s.sharedScale ? firstMax : Math.max(1, rawMax * 1.12);
+      const startX = padL + plotW - (arr.length - 1) * stepX;
+
+      const pts = arr.map(function(v, i){
+        return {
+          x: startX + i * stepX,
+          y: padT + plotH * (1 - Math.min(1, v / maxVal)),
+          v: v
+        };
       });
+
       if(fillFirst && idx === 0){
         ctx.save();
-        ctx.lineTo(w, h - padB);
-        ctx.lineTo(startX, h - padB);
+        ctx.beginPath();
+        drawSmoothPath(ctx, pts);
+        ctx.lineTo(pts[pts.length - 1].x, padT + plotH);
+        ctx.lineTo(pts[0].x, padT + plotH);
         ctx.closePath();
-        ctx.fillStyle = s.fill || "rgba(122,168,255,0.22)";
+        const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+        grad.addColorStop(0, s.fill || "rgba(33,228,107,0.28)");
+        grad.addColorStop(1, "rgba(20,20,20,0.0)");
+        ctx.fillStyle = grad;
         ctx.fill();
         ctx.restore();
-        ctx.beginPath();
-        arr.forEach(function(v, i){
-          const x = startX + i * stepX;
-          const y = padT + usableH * (1 - Math.min(1, v / maxVal));
-          if(i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        });
       }
+
+      ctx.beginPath();
+      drawSmoothPath(ctx, pts);
       ctx.strokeStyle = s.color;
-      ctx.lineWidth = s.width || 1.75;
+      ctx.lineWidth = s.width || 1.85;
       ctx.lineJoin = "round";
+      ctx.lineCap = "round";
       ctx.stroke();
+
+      // Glowing live head dot on newest sample
+      const last = pts[pts.length - 1];
+      if(interactive && last){
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(last.x, last.y, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = s.color;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(last.x, last.y, 6, 0, Math.PI * 2);
+        ctx.strokeStyle = s.color;
+        ctx.globalAlpha = 0.35;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if(hoverX !== null && hoverX >= padL && hoverX <= w - padR){
+        const ci = Math.max(0, Math.min(pts.length - 1, Math.round((hoverX - startX) / stepX)));
+        const hp = pts[ci];
+        if(hp){
+          if(hoverIdx === null){
+            hoverIdx = arr.length - 1 - ci;
+            hoverPxX = hp.x;
+          }
+          hoverReadouts.push({ label: s.label || "", val: hp.v, unit: s.unit || "", color: s.color, x: hp.x, y: hp.y });
+        }
+      }
     });
+
+    // Draw interactive hover crosshair + snapped rings + readout pill
+    if(hoverPxX !== null && hoverReadouts.length > 0){
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = "rgba(240,243,247,0.35)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(hoverPxX) + 0.5, padT);
+      ctx.lineTo(Math.round(hoverPxX) + 0.5, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      hoverReadouts.forEach(function(r){
+        ctx.beginPath();
+        ctx.arc(r.x, r.y, 4, 0, Math.PI * 2);
+        ctx.fillStyle = "#141414";
+        ctx.fill();
+        ctx.strokeStyle = r.color;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      });
+
+      const tsLabel = hist.ts.length > hoverIdx ? hist.ts[hist.ts.length - 1 - hoverIdx] : "";
+      const textParts = (tsLabel ? [tsLabel] : []).concat(hoverReadouts.map(function(r){
+        return (r.label ? r.label + " " : "") + fmtAxisVal(r.val, r.unit);
+      }));
+      const pillText = textParts.join(" · ");
+      ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      const tw = ctx.measureText(pillText).width + 14;
+      const bx = Math.max(padL + 2, Math.min(w - padR - tw - 2, hoverPxX - tw / 2));
+      const by = padT + 2;
+      ctx.fillStyle = "rgba(20,20,20,0.92)";
+      ctx.strokeStyle = "rgba(240,243,247,0.22)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.rect(bx, by, tw, 18);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#F0F3F7";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(pillText, bx + 7, by + 9.5);
+      ctx.restore();
+    }
   }
 
   function byId(id){ return document.getElementById(id); }
@@ -1262,6 +1441,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     const rssMb = (rt.rss_bytes || 0) / (1024 * 1024);
 
     if(fresh){
+      pushTs();
       pushHist(hist.msgS, curMsgS);
       pushHist(hist.nodesS, curNodesS);
       pushHist(hist.closeMs, rt.last_close_ledger_ms || 0);
@@ -1370,25 +1550,25 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     byId("chLegMsg").textContent = curMsgS.toFixed(1) + " msg/s";
     byId("chLegNodes").textContent = fmtNum(curNodesS) + " nodes/s";
     drawSeriesCanvas(byId("chartThroughput"), [
-      { data: hist.msgS, color: "#7AA8FF", fill: "rgba(122,168,255,0.22)", width: 2 },
-      { data: hist.nodesS, color: "#21E46B", width: 2 }
-    ], true);
+      { label: "msg/s", unit: "/s", data: hist.msgS, color: "#7AA8FF", fill: "rgba(122,168,255,0.28)", width: 2 },
+      { label: "nodes/s", unit: "/s", data: hist.nodesS, color: "#21E46B", width: 2 }
+    ], true, { interactive: true });
 
     byId("chLegClose").textContent = "close " + (rt.last_close_ledger_ms || 0) + "ms";
     byId("chLegPersist").textContent = "write " + (rt.last_store_persist_ms || 0) + "ms";
     byId("chLegBonn").textContent = "bonn " + (ns.bonneville_last_apply_ms || 0) + "ms";
     drawSeriesCanvas(byId("chartLatency"), [
-      { data: hist.closeMs, color: "#21E46B", fill: "rgba(33,228,107,0.14)", width: 2 },
-      { data: hist.persistMs, color: "#7AA8FF", width: 1.8 },
-      { data: hist.bonnMs, color: "#A98BFF", width: 1.8 }
-    ], true);
+      { label: "close", unit: "ms", sharedScale: true, data: hist.closeMs, color: "#21E46B", fill: "rgba(33,228,107,0.22)", width: 2 },
+      { label: "write", unit: "ms", sharedScale: true, data: hist.persistMs, color: "#7AA8FF", width: 1.8 },
+      { label: "bonn", unit: "ms", sharedScale: true, data: hist.bonnMs, color: "#A98BFF", width: 1.8 }
+    ], true, { interactive: true });
 
     byId("chLegStall").textContent = "stall " + (rt.event_loop_max_stall_ms || 0) + "ms";
     byId("chLegRss").textContent = rssMb.toFixed(0) + " MB";
     drawSeriesCanvas(byId("chartTailMem"), [
-      { data: hist.stallMs, color: "#FF7A52", fill: "rgba(255,122,82,0.18)", width: 2 },
-      { data: hist.rssMb, color: "#E1DB26", width: 1.8 }
-    ], true);
+      { label: "stall", unit: "ms", data: hist.stallMs, color: "#FF7A52", fill: "rgba(255,122,82,0.22)", width: 2 },
+      { label: "RSS", unit: "MB", data: hist.rssMb, color: "#E1DB26", width: 1.8 }
+    ], true, { interactive: true });
   }
 
   async function pollTelemetry(){
@@ -1415,20 +1595,68 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       pollInFlight = false;
     }
   }
+  function closeSse(){
+    if(sseSource){
+      try{ sseSource.close(); } catch(_){}
+      sseSource = null;
+    }
+  }
+  function connectSse(){
+    closeSse();
+    const pill = byId("livePill");
+    const txt = byId("liveText");
+    if(typeof EventSource === "undefined"){
+      setPollInterval(1000);
+      return;
+    }
+    pill.className = "livepill";
+    txt.textContent = "Connecting SSE…";
+    const es = new EventSource("/api/events");
+    sseSource = es;
+    es.onopen = function(){
+      if(sseSource !== es) return;
+      pill.className = "livepill";
+      txt.textContent = "Live · SSE";
+    };
+    es.onmessage = function(ev){
+      if(sseSource !== es || !ev || !ev.data) return;
+      try{
+        const snap = JSON.parse(ev.data);
+        pill.className = "livepill";
+        txt.textContent = "Live · SSE";
+        renderTelemetry(snap);
+      } catch(_){}
+    };
+    es.onerror = function(){
+      if(sseSource !== es) return;
+      pill.className = "livepill is-err";
+      txt.textContent = "SSE reconnecting…";
+    };
+  }
   document.addEventListener("visibilitychange", function(){
-    if(!document.hidden && pollMs > 0){ pollTelemetry(); }
+    if(!document.hidden){
+      if(pollMs === -1 && (!sseSource || sseSource.readyState === 2)){
+        connectSse();
+      } else if(pollMs > 0){
+        pollTelemetry();
+      }
+    }
   });
 
   function setPollInterval(ms){
     pollMs = ms;
     if(timerId){ clearInterval(timerId); timerId = null; }
+    closeSse();
     document.querySelectorAll("[data-poll]").forEach(function(btn){
       btn.setAttribute("aria-pressed", Number(btn.getAttribute("data-poll")) === ms ? "true" : "false");
     });
-    if(ms > 0){
+    if(ms === -1){
+      connectSse();
+    } else if(ms > 0){
       timerId = setInterval(pollTelemetry, ms);
       byId("livePill").className = "livepill";
       byId("liveText").textContent = "Live " + (ms / 1000) + "s";
+      pollTelemetry();
     } else {
       byId("livePill").className = "livepill is-paused";
       byId("liveText").textContent = "Paused";
@@ -1467,6 +1695,20 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 
   document.querySelectorAll("[data-poll]").forEach(function(btn){
     btn.addEventListener("click", function(){ setPollInterval(Number(btn.getAttribute("data-poll"))); });
+  });
+  document.querySelectorAll("[data-win]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      const w = Number(btn.getAttribute("data-win")) || 60;
+      chartWindow = w;
+      document.querySelectorAll("[data-win]").forEach(function(b){
+        b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+      });
+      Object.keys(chartState).forEach(function(id){
+        const cv = byId(id);
+        const st = chartState[id];
+        if(cv && st) drawSeriesCanvas(cv, st.seriesList, st.fillFirst, st.opts);
+      });
+    });
   });
   document.querySelectorAll("[data-wf-unit]").forEach(function(btn){
     btn.addEventListener("click", function(){
@@ -1574,7 +1816,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   });
 
   pollTelemetry();
-  setPollInterval(2000);
+  setPollInterval(-1);
 })();
 </script>
 </body>

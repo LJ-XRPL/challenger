@@ -150,6 +150,14 @@ impl ValidatorHandle {
         self.telemetry_rx.borrow().clone()
     }
 
+    /// Subscribes to real-time pre-serialized telemetry updates (for SSE `/api/events`).
+    #[must_use]
+    pub(crate) fn subscribe_telemetry(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<Arc<CachedTelemetry>>> {
+        self.telemetry_rx.clone()
+    }
+
     /// Dials an outbound peer address via the node's overlay manager.
     pub async fn connect_peer(&self, addr: SocketAddr) -> Result<PeerId, ValidatorError> {
         let (tx, rx) = oneshot::channel();
