@@ -82,6 +82,7 @@ struct StorageMetrics {
     bonneville_latest_seq: AtomicU32,
     bonneville_last_apply_ms: AtomicU64,
     bonneville_last_diff_entries: AtomicUsize,
+    bonneville_disabled: std::sync::atomic::AtomicBool,
 }
 
 /// Distinguishes acquired-ledger writes from locally closed ledger writes on `ledger-writer`.
@@ -190,6 +191,9 @@ fn commit_flat_locked(
     state: &SHAMap,
     metrics: &StorageMetrics,
 ) -> Result<(), ValidatorError> {
+    if metrics.bonneville_disabled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let mut flat = flat_lock
         .lock()
         .map_err(|_| ValidatorError::Database("bonneville flat state lock poisoned".into()))?;
@@ -222,11 +226,12 @@ fn commit_flat_locked(
     match flat.apply_ledger(seq, &header.encode_raw(false), &changes) {
         Ok(_) => {}
         Err(xrpl_bonneville::FlatStateError::Limit(msg)) => {
+            metrics.bonneville_disabled.store(true, Ordering::Relaxed);
             tracing::warn!(
                 seq,
                 diff_count,
                 error = %msg,
-                "skipping bonneville flat-state commit for oversized initial ledger batch"
+                "disabling bonneville flat-state for this process after oversized initial ledger batch"
             );
             return Ok(());
         }
