@@ -20,8 +20,8 @@ use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
 use xrpl_nodestore::LedgerSnapshot;
 use xrpl_overlay::handshake::RIPPLE_EPOCH_UNIX_OFFSET;
 use xrpl_overlay::messages::{
-    NodeEvent, NodeStatus, PeerMessage, TMEndpointV2, TMEndpoints, TMProposeSet, TMStatusChange,
-    TMTransaction, TMValidation, TransactionStatus,
+    NodeEvent, NodeStatus, PeerMessage, TMEndpointV2, TMEndpoints, TMManifest, TMManifests,
+    TMProposeSet, TMStatusChange, TMTransaction, TMValidation, TransactionStatus,
 };
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerDirection, PeerId, PeerState,
@@ -322,6 +322,13 @@ impl ValidatorNode {
             .map(|s| s.header.clone())
             .unwrap_or_default();
         let mut engine = ConsensusEngine::new(consensus_cfg, initial_header, now_s, 0);
+        if proposing {
+            engine.set_fee_vote(
+                Some(cfg.fees.base_drops),
+                Some(u64::from(cfg.fees.reserve_base_drops)),
+                Some(u64::from(cfg.fees.reserve_increment_drops)),
+            );
+        }
         let open_view = if let Some(snapshot) = &lcl_snap {
             engine
                 .validation_tracker_mut()
@@ -931,6 +938,27 @@ impl NodeRuntime {
                         .is_ok()
                     {
                         self.inc_tx("mtVALIDATION", 1);
+                    }
+                }
+                if let Some(manifest) = self
+                    .cfg
+                    .validator_keys
+                    .as_ref()
+                    .and_then(|vk| vk.manifest.as_ref())
+                {
+                    let tm_man = TMManifests {
+                        list: vec![TMManifest {
+                            stobject: manifest.clone(),
+                        }],
+                        history: None,
+                    };
+                    if self
+                        .overlay
+                        .send_to(info.id, &PeerMessage::Manifests(tm_man))
+                        .await
+                        .is_ok()
+                    {
+                        self.inc_tx("mtMANIFESTS", 1);
                     }
                 }
                 if let Some(ep_msg) = self.build_endpoints_message().await {

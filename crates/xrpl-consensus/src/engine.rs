@@ -232,6 +232,7 @@ pub struct ConsensusEngine {
     last_expire_s: u32,
     validation_tracker: ValidationTracker,
     validator_signers: Option<BTreeMap<NodePublicKey, NodePublicKey>>,
+    fee_vote: (Option<u64>, Option<u64>, Option<u64>),
 }
 
 impl ConsensusEngine {
@@ -301,7 +302,19 @@ impl ConsensusEngine {
             last_expire_s: now_s,
             validation_tracker,
             validator_signers: None,
+            fee_vote: (None, None, None),
         }
+    }
+
+    /// Configures preferred fee schedule votes attached to `STValidation` on flag-voting ledgers
+    /// (`ledger_seq % 256 == 255`, matching `rippled`'s `FeeVoteImpl::doValidation`).
+    pub fn set_fee_vote(
+        &mut self,
+        base_fee_drops: Option<u64>,
+        reserve_base_drops: Option<u64>,
+        reserve_increment_drops: Option<u64>,
+    ) {
+        self.fee_vote = (base_fee_drops, reserve_base_drops, reserve_increment_drops);
     }
 
     /// Returns the local node ID (`[0; 20]` if no validator keys are configured).
@@ -932,13 +945,18 @@ impl ConsensusEngine {
             if let Some((pk, sk)) = &self.config.validator_keys {
                 let sign_time = now_s.max(self.last_validation_time_s.saturating_add(1));
                 self.last_validation_time_s = sign_time;
-                let amendments = if ledger_seq.saturating_add(1).is_multiple_of(256)
-                    && !validation_amendments.is_empty()
-                {
+                let is_voting_ledger = ledger_seq.saturating_add(1).is_multiple_of(256);
+                let amendments = if is_voting_ledger && !validation_amendments.is_empty() {
                     Some(validation_amendments)
                 } else {
                     None
                 };
+                let (base_fee_drops, reserve_base_drops, reserve_increment_drops) =
+                    if is_voting_ledger {
+                        self.fee_vote
+                    } else {
+                        (None, None, None)
+                    };
 
                 let payload = ValidationPayload {
                     ledger_seq,
@@ -951,9 +969,9 @@ impl ConsensusEngine {
                     validated_hash: self.validated_hash,
                     load_fee: None,
                     server_version: None,
-                    base_fee_drops: None,
-                    reserve_base_drops: None,
-                    reserve_increment_drops: None,
+                    base_fee_drops,
+                    reserve_base_drops,
+                    reserve_increment_drops,
                     amendments,
                 };
                 let mut signed_val = SignedValidation::build_and_sign(&payload, pk, sk)?;
