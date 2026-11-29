@@ -29,6 +29,17 @@ export class LightVerifier {
         return ret[0] !== 0;
     }
     /**
+     * Cryptographically verifies a live `TMManifest` (`MNF\0`) blob from raw bytes.
+     * @param {Uint8Array | number[]} bytes
+     * @returns {boolean}
+     */
+    ingest_manifest_bytes(bytes) {
+        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.lightverifier_ingest_manifest_bytes(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
      * Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
      * Returns a JSON string with the verified UNL summary.
      * @param {string} unl_json
@@ -116,8 +127,7 @@ export class LightVerifier {
         }
     }
     /**
-     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader`, recomputes its `LWR\0` hash in Rust,
-     * and checks whether it matches a quorum-validated ledger hash and links to its parent.
+     * Hex wrapper around [`Self::verify_ledger_header_bytes`].
      * @param {string} raw_hex
      * @returns {string}
      */
@@ -142,8 +152,33 @@ export class LightVerifier {
         }
     }
     /**
-     * Decodes a raw `STValidation` binary blob, verifies its `VAL\0` signature locally in WASM,
-     * checks UNL membership, and updates quorum state.
+     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader` slice, recomputes its `LWR\0` hash in
+     * Rust, and checks whether it matches a quorum-validated ledger hash and links to its parent.
+     * @param {Uint8Array | number[]} bytes
+     * @returns {string}
+     */
+    verify_ledger_header_bytes(bytes) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lightverifier_verify_ledger_header_bytes(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Hex wrapper around [`Self::verify_validation_bytes`].
      * @param {string} raw_hex
      * @returns {string}
      */
@@ -154,6 +189,32 @@ export class LightVerifier {
             const ptr0 = passStringToWasm0(raw_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len0 = WASM_VECTOR_LEN;
             const ret = wasm.lightverifier_verify_validation(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
+     * checks UNL membership, and updates quorum state.
+     * @param {Uint8Array | number[]} bytes
+     * @returns {string}
+     */
+    verify_validation_bytes(bytes) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lightverifier_verify_validation_bytes(this.__wbg_ptr, ptr0, len0);
             var ptr2 = ret[0];
             var len2 = ret[1];
             if (ret[3]) {
@@ -240,6 +301,13 @@ function getUint8ArrayMemory0() {
 
 function isLikeNone(x) {
     return x === undefined || x === null;
+}
+
+function passArray8ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 1, 1) >>> 0;
+    getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
 }
 
 function passStringToWasm0(arg, malloc, realloc) {

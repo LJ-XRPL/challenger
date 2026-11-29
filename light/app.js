@@ -210,6 +210,7 @@ function connectRelay(cfg) {
   setStatus("CONNECTING", false);
 
   const ws = new WebSocket(cfg.wsBase);
+  ws.binaryType = "arraybuffer";
   state.ws = ws;
 
   ws.onopen = () => {
@@ -218,6 +219,11 @@ function connectRelay(cfg) {
   };
 
   ws.onmessage = (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      const buf = event.data;
+      worker.postMessage({ type: "bin", buf }, [buf]);
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(event.data);

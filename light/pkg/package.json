@@ -9,7 +9,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/LJ-XRPL/xrpl-rs"
+    "url": "https://github.com/LJ-XRPL/challenger"
   },
   "files": [
     "xrpl_light_wasm_bg.wasm",

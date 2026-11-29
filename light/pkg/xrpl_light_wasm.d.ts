@@ -12,6 +12,10 @@ export class LightVerifier {
      */
     ingest_manifest(raw_hex: string): boolean;
     /**
+     * Cryptographically verifies a live `TMManifest` (`MNF\0`) blob from raw bytes.
+     */
+    ingest_manifest_bytes(bytes: Uint8Array | number[]): boolean;
+    /**
      * Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
      * Returns a JSON string with the verified UNL summary.
      */
@@ -26,15 +30,23 @@ export class LightVerifier {
      */
     verify_account_proof(ledger_hash_hex: string, ledger_header_hex: string | null | undefined, address: string, path_hex_json: string): string;
     /**
-     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader`, recomputes its `LWR\0` hash in Rust,
-     * and checks whether it matches a quorum-validated ledger hash and links to its parent.
+     * Hex wrapper around [`Self::verify_ledger_header_bytes`].
      */
     verify_ledger_header(raw_hex: string): string;
     /**
-     * Decodes a raw `STValidation` binary blob, verifies its `VAL\0` signature locally in WASM,
-     * checks UNL membership, and updates quorum state.
+     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader` slice, recomputes its `LWR\0` hash in
+     * Rust, and checks whether it matches a quorum-validated ledger hash and links to its parent.
+     */
+    verify_ledger_header_bytes(bytes: Uint8Array | number[]): string;
+    /**
+     * Hex wrapper around [`Self::verify_validation_bytes`].
      */
     verify_validation(raw_hex: string): string;
+    /**
+     * Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
+     * checks UNL membership, and updates quorum state.
+     */
+    verify_validation_bytes(bytes: Uint8Array | number[]): string;
 }
 
 /**
@@ -49,11 +61,14 @@ export interface InitOutput {
     readonly __wbg_lightverifier_free: (a: number, b: number) => void;
     readonly account_to_keylet: (a: number, b: number) => [number, number, number, number];
     readonly lightverifier_ingest_manifest: (a: number, b: number, c: number) => [number, number, number];
+    readonly lightverifier_ingest_manifest_bytes: (a: number, b: number, c: number) => number;
     readonly lightverifier_ingest_unl: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly lightverifier_new: (a: number, b: number) => [number, number, number];
     readonly lightverifier_verify_account_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly lightverifier_verify_ledger_header: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lightverifier_verify_ledger_header_bytes: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lightverifier_verify_validation: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lightverifier_verify_validation_bytes: (a: number, b: number, c: number) => [number, number, number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

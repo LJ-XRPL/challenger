@@ -36,6 +36,27 @@ self.onmessage = async (event) => {
         });
         break;
       }
+      case "bin": {
+        if (!verifier) return;
+        const view = new Uint8Array(msg.buf);
+        if (view.length < 2) return;
+        const tag = view[0];
+        const payload = view.subarray(1);
+        if (tag === 0x01) {
+          const t0 = performance.now();
+          const res = JSON.parse(verifier.verify_validation_bytes(payload));
+          const us = Math.round((performance.now() - t0) * 1000);
+          self.postMessage({ type: "validation_verified", res, us });
+        } else if (tag === 0x02) {
+          verifier.ingest_manifest_bytes(payload);
+        } else if (tag === 0x03) {
+          const t0 = performance.now();
+          const res = JSON.parse(verifier.verify_ledger_header_bytes(payload));
+          const us = Math.round((performance.now() - t0) * 1000);
+          self.postMessage({ type: "header_verified", res, us });
+        }
+        break;
+      }
       case "manifest": {
         if (!verifier) return;
         verifier.ingest_manifest(msg.rawHex);

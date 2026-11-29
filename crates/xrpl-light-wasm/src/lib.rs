@@ -300,22 +300,25 @@ impl LightVerifier {
             .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
     }
 
+    /// Cryptographically verifies a live `TMManifest` (`MNF\0`) blob from raw bytes.
+    pub fn ingest_manifest_bytes(&mut self, bytes: &[u8]) -> bool {
+        let Some(m) = Manifest::decode(bytes) else {
+            return false;
+        };
+        self.record_manifest(m)
+    }
+
     /// Cryptographically verifies a live `TMManifest` (`MNF\0`) blob and updates key mappings.
     pub fn ingest_manifest(&mut self, raw_hex: &str) -> Result<bool, JsValue> {
         let bytes = hex::decode(raw_hex.trim())
             .map_err(|e| JsValue::from_str(&format!("invalid manifest hex: {e}")))?;
-        let Some(m) = Manifest::decode(&bytes) else {
-            return Ok(false);
-        };
-        Ok(self.record_manifest(m))
+        Ok(self.ingest_manifest_bytes(&bytes))
     }
 
-    /// Decodes a raw `STValidation` binary blob, verifies its `VAL\0` signature locally in WASM,
+    /// Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
     /// checks UNL membership, and updates quorum state.
-    pub fn verify_validation(&mut self, raw_hex: &str) -> Result<String, JsValue> {
-        let bytes = hex::decode(raw_hex.trim())
-            .map_err(|e| JsValue::from_str(&format!("invalid validation hex: {e}")))?;
-        let obj = deserialize_with_options(&bytes, false)
+    pub fn verify_validation_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        let obj = deserialize_with_options(bytes, false)
             .map_err(|e| JsValue::from_str(&format!("failed to decode STValidation: {e}")))?;
 
         let valid_sig = verify_validation_signature(&obj).unwrap_or(false);
@@ -373,12 +376,17 @@ impl LightVerifier {
             .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
     }
 
-    /// Decodes a 118-byte (or 150-byte) raw `LedgerHeader`, recomputes its `LWR\0` hash in Rust,
-    /// and checks whether it matches a quorum-validated ledger hash and links to its parent.
-    pub fn verify_ledger_header(&mut self, raw_hex: &str) -> Result<String, JsValue> {
+    /// Hex wrapper around [`Self::verify_validation_bytes`].
+    pub fn verify_validation(&mut self, raw_hex: &str) -> Result<String, JsValue> {
         let bytes = hex::decode(raw_hex.trim())
-            .map_err(|e| JsValue::from_str(&format!("invalid header hex: {e}")))?;
-        let header = decode_header_bytes(&bytes)
+            .map_err(|e| JsValue::from_str(&format!("invalid validation hex: {e}")))?;
+        self.verify_validation_bytes(&bytes)
+    }
+
+    /// Decodes a 118-byte (or 150-byte) raw `LedgerHeader` slice, recomputes its `LWR\0` hash in
+    /// Rust, and checks whether it matches a quorum-validated ledger hash and links to its parent.
+    pub fn verify_ledger_header_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        let header = decode_header_bytes(bytes)
             .map_err(|e| JsValue::from_str(&format!("invalid ledger header: {e}")))?;
 
         let parent_linked = self.headers.contains_key(&header.parent_hash);
@@ -402,6 +410,13 @@ impl LightVerifier {
         };
         serde_json::to_string(&result)
             .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
+    }
+
+    /// Hex wrapper around [`Self::verify_ledger_header_bytes`].
+    pub fn verify_ledger_header(&mut self, raw_hex: &str) -> Result<String, JsValue> {
+        let bytes = hex::decode(raw_hex.trim())
+            .map_err(|e| JsValue::from_str(&format!("invalid header hex: {e}")))?;
+        self.verify_ledger_header_bytes(&bytes)
     }
 
     /// Verifies a 16-way SHAMap Merkle proof for an XRPL classic `r...` address against a
