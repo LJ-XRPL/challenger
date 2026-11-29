@@ -1,6 +1,6 @@
-# xrpl-rs
+# Challenger
 
-A Rust implementation of the XRP Ledger server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, and a validator binary that ties them together.
+A Rust implementation of the XRP Ledger validator server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, the Bonneville flat-state engine, the Pitwall differential execution oracle, and the `challenger` validator binary that ties them together.
 
 > **Status: experimental. Locally verified, not proven.**
 > Everything here has been checked against this repository's own tests, vectors taken from `rippled`, and local clusters of this binary. The outbound peer handshake has also been verified live against testnet and devnet. This validator has **not** been run against XRPL mainnet, has **not** been shown to agree with a `rippled` node on a shared network, and has **not** had an external security review. Do not use it with real funds or mainnet keys. [docs/STATUS.md](docs/STATUS.md) lists exactly what exists, what is missing, and the evidence for each.
@@ -10,8 +10,8 @@ A Rust implementation of the XRP Ledger server, written against [`rippled`](http
 You need a stable Rust toolchain and `bash`.
 
 ```bash
-git clone https://github.com/LJ-XRPL/xrpl-rs
-cd xrpl-rs
+git clone https://github.com/LJ-XRPL/challenger
+cd challenger
 ./scripts/one-click-validator.sh --cluster 5
 ```
 
@@ -36,8 +36,9 @@ The HTTP port has no password. `submit`, `feature`, and `consensus_info` require
 | [`xrpl-overlay`](crates/xrpl-overlay) | Peer framing, protobuf wire codec, `XRPL/2.2` and `XRPL/2.3` handshake, TLS 1.2/1.3 transport, peer manager |
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
 | [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 72 transaction types, invariant checks, the amendment table |
-| [`xrpl-validator`](crates/xrpl-validator) | The node: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
+| [`xrpl-validator`](crates/xrpl-validator) | The `challenger` node binary: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
 | [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
+| [`xrpl-pitwall`](crates/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
 
 ```text
                     xrpl-validator

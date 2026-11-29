@@ -1,6 +1,6 @@
 # Security
 
-`xrpl-rs` is experimental software. It has not been audited. It is not proven against XRPL mainnet or testnet.
+`challenger` is experimental software. It has not been audited. It is not proven against XRPL mainnet or testnet.
 
 Do not use it with real funds. Do not put mainnet keys, mainnet validator tokens, or production seeds on a process running this code. Do not point it at a public network. Local tests and local clusters of this binary are the only verification described in [docs/STATUS.md](docs/STATUS.md).
 
@@ -8,7 +8,7 @@ Do not use it with real funds. Do not put mainnet keys, mainnet validator tokens
 
 Report vulnerabilities privately through GitHub security advisories on this repository:
 
-[https://github.com/LJ-XRPL/xrpl-rs/security/advisories](https://github.com/LJ-XRPL/xrpl-rs/security/advisories)
+[https://github.com/LJ-XRPL/challenger/security/advisories](https://github.com/LJ-XRPL/challenger/security/advisories)
 
 Use GitHub private vulnerability reporting. Do not open a public GitHub issue for a security report. Do not post exploit details in a pull request, commit message, or public comment until a fix is released.
 

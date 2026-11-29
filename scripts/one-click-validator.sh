@@ -151,7 +151,7 @@ if [[ "${RELEASE_MODE}" -eq 1 ]]; then
   CARGO_FLAGS+=(--release)
 fi
 
-BIN_PATH="${REPO_ROOT}/target/${PROFILE_DIR}/xrpl-validator"
+BIN_PATH="${REPO_ROOT}/target/${PROFILE_DIR}/challenger"
 
 if [[ "${NO_BUILD}" -eq 0 ]]; then
   if [[ -z "${CARGO_BIN}" ]]; then

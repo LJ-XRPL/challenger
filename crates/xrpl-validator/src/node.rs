@@ -1904,7 +1904,7 @@ impl NodeRuntime {
             .unwrap_or_else(|| "none".to_owned());
 
         let mut info = json!({
-            "build_version": format!("xrpl-rs-{}", env!("CARGO_PKG_VERSION")),
+            "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
             "complete_ledgers": self.ledger_mgr.complete_ledgers(),
             "hostid": "xrpl-validator",
             "io_latency_ms": 0,
@@ -2560,7 +2560,7 @@ impl NodeRuntime {
             });
 
         let node = NodeTelemetry {
-            build_version: format!("xrpl-rs-{}", env!("CARGO_PKG_VERSION")),
+            build_version: format!("challenger-{}", env!("CARGO_PKG_VERSION")),
             server_state: self.server_state_str(peer_count, val_seq).to_owned(),
             pubkey_node: self.cfg.node_public_key.to_base58(),
             pubkey_validator,

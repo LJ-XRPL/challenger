@@ -16,7 +16,7 @@ from pathlib import Path
 E2E_ROOT: Path = Path(__file__).resolve().parent
 TESTS_DIR: Path = E2E_ROOT / "tests"
 REPO_ROOT: Path = E2E_ROOT.parent
-DEFAULT_BIN: Path = REPO_ROOT / "target" / "debug" / "xrpl-validator"
+DEFAULT_BIN: Path = REPO_ROOT / "target" / "debug" / "challenger"
 LOCAL_CFG_DIR: Path = REPO_ROOT / "fixtures"
 MAINNET_FEATURES_PATH: Path = LOCAL_CFG_DIR / "mainnet-features.txt"
 XRPLD_CFG_PATH: Path = LOCAL_CFG_DIR / "xrpld.cfg"

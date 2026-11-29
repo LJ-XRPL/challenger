@@ -97,7 +97,7 @@ impl OverlayConfig {
             previous_ledger: None,
             closed_ledger_seq: None,
             shared_cookie: None,
-            user_agent: "xrpl-rs/0.1.0".to_owned(),
+            user_agent: "challenger/0.1.0".to_owned(),
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             supported_versions: vec![ProtocolVersion::V2_3, ProtocolVersion::V2_2],
             transport_mode: TransportMode::Plain,

@@ -419,7 +419,7 @@ impl HandshakeConfig {
             closed_ledger: None,
             previous_ledger: None,
             supported_versions: vec![ProtocolVersion::V2_3, ProtocolVersion::V2_2],
-            user_agent: "xrpl-rs/0.1.0".to_owned(),
+            user_agent: "challenger/0.1.0".to_owned(),
             local_network_time: None,
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,

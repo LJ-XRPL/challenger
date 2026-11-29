@@ -26,7 +26,7 @@ from .crypto import (
 from .rpc import RpcClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BIN_PATH = REPO_ROOT / "target" / "debug" / "xrpl-validator"
+DEFAULT_BIN_PATH = REPO_ROOT / "target" / "debug" / "challenger"
 LOCAL_XRPLD_CFG = REPO_ROOT / "fixtures" / "xrpld.cfg"
 LOCAL_MAINNET_FEATURES = REPO_ROOT / "fixtures" / "mainnet-features.txt"
 AMENDMENT_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+(\S+)\s*$")

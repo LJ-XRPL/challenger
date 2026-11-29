@@ -6,10 +6,10 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "XRP Ledger validator node built from the xrpl-rs crates, with JSON-RPC, telemetry dashboard and one-command setup."
+description = "Challenger: XRP Ledger validator node built from the xrpl-* crates, with JSON-RPC, telemetry dashboard and one-command setup."
 
 [[bin]]
-name = "xrpl-validator"
+name = "challenger"
 path = "src/main.rs"
 
 [dependencies]

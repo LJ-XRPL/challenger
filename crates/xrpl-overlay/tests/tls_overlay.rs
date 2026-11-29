@@ -331,7 +331,7 @@ async fn tls_two_and_three_node_handshake_broadcast_ping_and_sync() {
     // Two OpenSSL 3 ends negotiate TLS 1.3; the handshake headers surface as user_agent.
     for info in [&ev_ab, &ev_b, &ev_c] {
         assert_eq!(info.tls_version.as_deref(), Some("TLSv1.3"));
-        assert_eq!(info.user_agent.as_deref(), Some("xrpl-rs/0.1.0"));
+        assert_eq!(info.user_agent.as_deref(), Some("challenger/0.1.0"));
     }
     assert_eq!(ev_ab.state, PeerState::Active);
     assert!(node_a.peers().await.iter().all(|p| p.tls));

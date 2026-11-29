@@ -1030,7 +1030,7 @@ mod tests {
         assert_eq!(report.connections.len(), 1);
         let conn = &report.connections[0];
         assert_eq!(conn.peer_public_key, server_pk.to_base58());
-        assert_eq!(conn.server.as_deref(), Some("xrpl-rs/0.1.0"));
+        assert_eq!(conn.server.as_deref(), Some("challenger/0.1.0"));
         assert_eq!(conn.tls_version.as_deref(), Some("TLSv1.3"));
         assert_eq!(conn.ended, "observation window elapsed, still connected");
         assert!(conn.connected_secs >= 1.9);
