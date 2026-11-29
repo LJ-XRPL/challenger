@@ -1022,10 +1022,19 @@ impl Transactor for EscrowFinish {
             STAmount::Iou {
                 currency, issuer, ..
             } => {
-                if issuer != dest_id
-                    && is_deep_frozen(ctx.view, &dest_id, &currency, &issuer)?
-                {
-                    return Ok(TER::TecFrozen);
+                if issuer != dest_id {
+                    let auth_ter = crate::tx::lending_assets::require_auth(
+                        ctx.view,
+                        &amount.issue(),
+                        &dest_id,
+                        crate::tx::lending_assets::AuthType::StrongAuth,
+                    )?;
+                    if !auth_ter.is_tes_success() {
+                        return Ok(auth_ter);
+                    }
+                    if is_deep_frozen(ctx.view, &dest_id, &currency, &issuer)? {
+                        return Ok(TER::TecFrozen);
+                    }
                 }
                 let rate = escrow.get_u32(&sf::TRANSFER_RATE).unwrap_or(QUALITY_ONE);
                 let delivered = if rate != 0
