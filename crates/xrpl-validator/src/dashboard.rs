@@ -10,7 +10,7 @@ pub const DASHBOARD_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>xrpl-rs Validator Telemetry</title>
+<title>Challenger</title>
 <style>
 :root{
   --white:#141414; --black:#F0F3F7;
@@ -136,6 +136,19 @@ code,kbd,.mono,.addr{font-family:var(--mono);font-size:var(--fs-small);font-weig
 .strip .k{font-size:var(--fs-small);color:var(--gray-500)}
 .strip .v{font-size:var(--fs-heading);font-weight:600;letter-spacing:-.015em;line-height:1.25;margin-top:6px}
 .strip .s{font-size:var(--fs-small);color:var(--gray-500);margin-top:4px}
+.pipe{display:flex;flex-wrap:wrap;border:1px solid var(--hair);margin-top:16px}
+.pipe>div{flex:1 1 140px;padding:14px 16px;border-right:1px solid var(--hair);min-width:0}
+.pipe>div:last-child{border-right:0}
+.pipe .k{font-size:var(--fs-small);color:var(--gray-500)}
+.pipe .v{font-size:22px;font-weight:600;letter-spacing:-.02em;margin-top:4px}
+.pipe .d{font-size:var(--fs-small);color:var(--gray-500);margin-top:2px}
+.fall{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.fall-row{display:grid;grid-template-columns:148px minmax(0,1fr) 88px;gap:8px;align-items:center;font-size:var(--fs-small)}
+.fall-row .bar{height:8px;background:var(--gray-200);border-radius:999px;overflow:hidden}
+.fall-row .bar i{display:block;height:100%;background:var(--green-400)}
+.spark{display:flex;align-items:flex-end;gap:2px;height:44px;margin-top:12px}
+.spark i{flex:1;background:var(--green-400);min-height:2px;border-radius:1px}
+.fd-note{margin-top:8px}
 
 .kv{display:grid;grid-template-columns:160px minmax(0,1fr);gap:8px 16px;font-size:var(--fs-small)}
 .kv dt{color:var(--gray-500)}
@@ -194,7 +207,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       <svg viewBox="0 0 211 180" fill="none" aria-hidden="true">
         <path d="M135.007 43.7415C127.265 51.6966 117.426 56.0898 105.496 56.0898C93.5668 56.0898 83.7273 51.6966 75.9853 43.7415L34.1255 0H0.00763497L57.7784 57.7678C70.5469 70.5356 87.2893 78.6966 105.504 78.6966C123.718 78.6966 140.461 70.5356 153.229 57.7678L211 0H176.882L135.022 43.7415H135.007ZM176.874 180H210.992L153.222 122.232C140.453 109.464 123.711 101.303 105.496 101.303C87.2817 101.303 70.5393 109.464 57.7708 122.232L0 180H34.1179L75.9777 136.258C83.7196 128.303 93.5591 123.91 105.489 123.91C117.418 123.91 127.258 128.303 134.999 136.258L176.859 180H176.874Z" fill="currentColor"/>
       </svg>
-      <span>xrpl-rs</span>
+      <span>Challenger</span>
     </div>
 
     <nav id="sideNav">
@@ -242,7 +255,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       <section id="overview" class="paper">
         <div class="hero-top">
           <div>
-            <div class="eyebrow">XRPL Rust Validator Node &middot; Ground-Level Telemetry</div>
+            <div class="eyebrow">Challenger · operator view</div>
             <h1 class="h1" id="heroTitle">xrpl-validator</h1>
             <p class="lede" id="heroSubtitle">Initializing runtime telemetry from /api/telemetry...</p>
           </div>
@@ -273,6 +286,20 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
             <div class="k">Amendments &amp; Flag 256</div>
             <div class="v" id="kpiAmends">—</div>
             <div class="s" id="kpiFlagCountdown">next flag: —</div>
+          </div>
+        </div>
+        <div class="pipe" id="ledgerPipe"></div>
+        <p class="small muted fd-note">Ledger positions are this process. Rates are the change since the previous poll, not a network measurement.</p>
+        <div class="grid g2" style="margin-top:16px">
+          <div class="card">
+            <h3 class="h3">Overlay waterfall</h3>
+            <div class="fall" id="waterfall"></div>
+            <div class="spark" id="msgSpark" aria-label="Overlay messages per second"></div>
+          </div>
+          <div class="card">
+            <h3 class="h3">Open ledger path</h3>
+            <div class="fall" id="txPath"></div>
+            <dl class="kv" id="unlKv" style="margin-top:14px"></dl>
           </div>
         </div>
       </section>
@@ -476,6 +503,11 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   let timerId = null;
   let lastSnap = null;
   let amendMode = "all";
+  let prevCounters = null;
+  let prevPollAt = 0;
+  let lastRateSnap = null;
+  let lastRates = {};
+  const rateSamples = [];
 
   function byId(id){ return document.getElementById(id); }
   function clearEl(el){ while(el.firstChild){ el.removeChild(el.firstChild); } }
@@ -760,6 +792,122 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       ["LRU Cache", "hits=" + (ns.cache_hits || 0) + " misses=" + (ns.cache_misses || 0) + " ratio=" + (((ns.cache_hit_ratio || 0) * 100).toFixed(1)) + "% (" + (ns.cache_len || 0) + "/" + (ns.cache_capacity || 0) + ")", false],
       ["Disk Files", "nodes.log=" + (ns.log_bytes || 0) + " B | nodes.idx=" + (ns.idx_bytes || 0) + " B", false],
       ["In-Memory Caches", "snapshots=" + (ns.in_memory_snapshots || 0) + " | tx_sets=" + (ns.cached_tx_sets || 0), false]
+    ]);
+    renderOperator(snap);
+  }
+
+  function pipeCell(parent, label, value, delta){
+    const box = el("div");
+    box.appendChild(el("div", "k", label));
+    box.appendChild(el("div", "v mono", value));
+    box.appendChild(el("div", "d mono", delta));
+    parent.appendChild(box);
+  }
+  function fallRow(parent, label, count, maxCount, rate){
+    const row = el("div", "fall-row");
+    row.appendChild(el("span", "", label));
+    const bar = el("div", "bar");
+    const fill = el("i");
+    const pct = maxCount > 0 ? Math.max(2, Math.round((count / maxCount) * 100)) : 0;
+    fill.style.width = pct + "%";
+    bar.appendChild(fill);
+    row.appendChild(bar);
+    row.appendChild(el("span", "mono", rate));
+    parent.appendChild(row);
+  }
+  function counterOf(map, key){
+    if(!map || map[key] === undefined || map[key] === null) return 0;
+    return Number(map[key]) || 0;
+  }
+  function renderOperator(snap){
+    const node = snap.node || {};
+    const cons = snap.consensus || {};
+    const ledg = snap.ledger || {};
+    const ov = snap.overlay || {};
+    const open = ledg.open || {};
+    const validated = ledg.validated ? ledg.validated.ledger_seq : 0;
+    const lcl = ledg.lcl ? ledg.lcl.ledger_seq : 0;
+    const openSeq = open.seq || 0;
+    const acquiring = (cons.acquiring_ledgers || []).length;
+    const pending = ov.sync ? (ov.sync.pending_ledgers_count || 0) : 0;
+    const pipe = byId("ledgerPipe");
+    clearEl(pipe);
+    pipeCell(pipe, "Validated", "#" + validated, node.server_state || "—");
+    pipeCell(pipe, "Last closed", "#" + lcl, (lcl - validated >= 0 ? "+" : "") + (lcl - validated));
+    pipeCell(pipe, "Open", "#" + openSeq, (openSeq - lcl >= 0 ? "+" : "") + (openSeq - lcl));
+    pipeCell(pipe, "Acquiring", String(acquiring), "ledgers");
+    pipeCell(pipe, "Sync pending", String(pending), "closed");
+    pipeCell(pipe, "Round", (cons.round_duration_ms || 0) + " ms", cons.phase || "—");
+
+    const now = Date.now();
+    const fresh = snap !== lastRateSnap;
+    const dt = fresh && prevPollAt ? Math.max(0.001, (now - prevPollAt) / 1000) : 0;
+    const rx = (ov.message_counters && ov.message_counters.rx) || {};
+    const tx = (ov.message_counters && ov.message_counters.tx) || {};
+    const stages = [
+      ["Transactions in", counterOf(rx, "mtTRANSACTION")],
+      ["Proposals in", counterOf(rx, "mtPROPOSE_LEDGER")],
+      ["Validations in", counterOf(rx, "mtVALIDATION")],
+      ["Ledger data in", counterOf(rx, "mtLEDGER_DATA")],
+      ["Ledger fetches out", counterOf(tx, "mtGET_LEDGER")],
+      ["Sent", ov.message_counters ? (ov.message_counters.tx_total || 0) : 0]
+    ];
+    const maxCount = stages.reduce(function(m, s){ return Math.max(m, s[1]); }, 0);
+    const fall = byId("waterfall");
+    clearEl(fall);
+    stages.forEach(function(stage){
+      let rate = lastRates[stage[0]] || "—";
+      if(fresh && prevCounters && dt){
+        const before = prevCounters[stage[0]] || 0;
+        const perS = (stage[1] - before) / dt;
+        rate = (perS >= 0 ? perS.toFixed(1) : "0.0") + "/s";
+        lastRates[stage[0]] = rate;
+      }
+      fallRow(fall, stage[0], stage[1], maxCount, rate);
+    });
+    const rxTotal = ov.message_counters ? (ov.message_counters.rx_total || 0) : 0;
+    if(prevCounters && dt){
+      const msgS = Math.max(0, (rxTotal - (prevCounters.__rx || 0)) / dt);
+      rateSamples.push(msgS);
+      if(rateSamples.length > 30) rateSamples.shift();
+    }
+    const spark = byId("msgSpark");
+    clearEl(spark);
+    const peak = rateSamples.reduce(function(m, n){ return Math.max(m, n); }, 0);
+    rateSamples.forEach(function(n){
+      const bar = el("i");
+      bar.style.height = (peak > 0 ? Math.max(4, Math.round((n / peak) * 100)) : 4) + "%";
+      spark.appendChild(bar);
+    });
+    if(fresh){
+      const next = { __rx: rxTotal };
+      stages.forEach(function(stage){ next[stage[0]] = stage[1]; });
+      prevCounters = next;
+      prevPollAt = now;
+      lastRateSnap = snap;
+    }
+
+    const path = byId("txPath");
+    clearEl(path);
+    const steps = [
+      ["Seen", open.seen_tx_count || 0],
+      ["Queued", open.engine_open_tx_count || 0],
+      ["Deferred", open.deferred_tx_count || 0],
+      ["Held", open.held_tx_count || 0],
+      ["Applied", open.candidate_tx_count || 0]
+    ];
+    const pathMax = steps.reduce(function(m, s){ return Math.max(m, s[1]); }, 0);
+    steps.forEach(function(step){
+      fallRow(path, step[0], step[1], pathMax, String(step[1]));
+    });
+    const online = (cons.trusted_validators || []).filter(function(v){ return v.online; }).length;
+    renderKv(byId("unlKv"), [
+      ["UNL", String(cons.unl_size || 0) + " / quorum " + (cons.unl_quorum || 0), false],
+      ["Online", String(online), false],
+      ["Offline", String(cons.offline_count || 0), false],
+      ["Laggards", String(cons.laggards_count || 0), false],
+      ["Store", (snap.nodestore && snap.nodestore.backend) || "—", false],
+      ["Cache hit", snap.nodestore ? (((snap.nodestore.cache_hit_ratio || 0) * 100).toFixed(1) + "%") : "—", false]
     ]);
   }
 

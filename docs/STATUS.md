@@ -51,14 +51,14 @@ Depends on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap` only.
 The node process (`crates/xrpl-validator/src/main.rs`, `src/node.rs`):
 
 - CLI (`--conf`, `--standalone`, `--start`, `--quorum`, `--peer-tls`, `init`, `peer-probe`, and the other flags in `CliArgs::help_text`) and an `xrpld.cfg` INI parser (`src/config.rs`).
-- Genesis ledger 1 with the standard genesis account, or reload of an existing `FileNodeStore` (`src/ledger_store.rs`, `open_or_init`).
+- Genesis ledger 1 with the standard genesis account, or reload of an existing store (`src/ledger_store.rs`, `open_or_init`). `type=` must be `bonneville`. Any other type is refused. State-object diffs for each validated close go to `xrpl-bonneville`. The transaction tree stays in the file log (`nodes.log`). A rippled NuDB or RocksDB directory is not opened.
 - Overlay plus consensus loop, signed validations, flag-ledger amendment voting, and a sync engine that can fetch a ledger or tx-set by hash from already-connected peers and backfill missing ancestors (`src/sync.rs`).
-- JSON-RPC on `[port_rpc_admin_local]` only: `server_info`, `consensus_info`, `ledger`, `account_info`, `submit`, `feature` (`ValidatorHandle::call_rpc` in `src/node.rs`).
+- JSON-RPC on `[port_rpc_admin_local]` only: `server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature` (`ValidatorHandle::call_rpc` in `src/node.rs`). `ledger_data` refuses an open ledger. There is no `sign` method.
 - On that same HTTP port: `GET /` and `GET /dashboard` (HTML), `GET /api/telemetry`, `GET /metrics` (`src/rpc.rs`).
 - `xrpl-validator init` writes a config and key material for one node or a local mesh (`src/init.rs`).
 - `xrpl-validator peer-probe <host:port>` dials one peer over TLS with a throwaway node key, listens, and reports the handshake, message counts, decode errors, and signature checks (`src/probe.rs`). It is a diagnostic. It does not sync, relay, or submit.
 
-Outbound peers are the addresses in `[ips]` and `[ips_fixed]`, redialed by `run_peer_connector`. There is no other peer source.
+Outbound peers are the addresses in `[ips]` and `[ips_fixed]`, redialed by `run_peer_connector`. When the node is not standalone, an `mtENDPOINTS` version 2 message from a connected peer can add up to 32 more addresses (`handle_peer_message` in `src/node.rs`).
 
 ## How it has been verified
 
@@ -81,12 +81,12 @@ All of the following are local except the last row, which is the only public-net
 - A `rippled` node dialing this node. Only the outbound direction has been run against `rippled` (gap (a)).
 - Staying connected to a `rippled` peer for longer than the 200-second probe window, TLS 1.2 against `rippled` (both live sessions negotiated TLS 1.3), and compressed frames from `rippled`.
 - Agreement of a ledger, transaction result, or validation produced by this node with a `rippled` node on a shared network. The probe checks signatures on what the network relays and re-hashes one ledger header. It does not build or validate a network ledger.
-- A live fetch of a publisher's validator list, live use of `mtENDPOINTS`, and acquiring a real network ledger. The code for a configured publisher, bounded endpoint dialing, and an operator-pinned bootstrap hash is in this tree. The passing test was local (gaps (b), (c), and (d)).
+- A live fetch of a publisher's validator list, live use of `mtENDPOINTS`, and acquiring a real network ledger. The code is in this tree and the passing test was local (gaps (b), (c), and (d)).
 - WebSocket, path-finding, and the rest of the `rippled` RPC surface. `ledger_data` and `account_tx` are implemented and were tested locally (gap (e)).
-- The validator opening a NuDB directory, a RocksDB directory, or `xrpl-bonneville` (gap (f)).
-- The fee queue. It is drafted in this tree and was not part of a passing test run. Path-finding RPCs and history deletion are still absent (gap (g)).
+- Opening a NuDB directory or a RocksDB directory. A new database opens `xrpl-bonneville` for state objects. The transaction tree still uses the local file log (gap (f)).
+- A live comparison of the fee queue with `rippled`. The queue is wired into submit and into the next open ledger. It has no test of its own, and consensus replay of an agreed set is not fee-scaled. `LoadFeeTrack` is not attached on this path (gap (g)).
 - Behaviour of the five amendments marked `supported: false`, and of transaction types that are not wired (gap (h)).
-- A password on the HTTP port, read timeouts, and a connection cap. Admin methods are gated by the source-address allowlist, tested locally. An empty list denies access (gap (i)).
+- A password on the HTTP port, read timeouts, and a connection cap. Admin methods are gated by the source-address allowlist, tested locally. An empty list denies access. Generated configs allow loopback only (gap (i)).
 - An external security audit. There has not been one. See [SECURITY.md](../SECURITY.md).
 
 ## Known gaps
@@ -134,7 +134,7 @@ What it does not show:
 - **TLS 1.2 against `rippled`.** Both live sessions negotiated TLS 1.3. TLS 1.2 is exercised locally only.
 - **Mainnet**, and connections longer than 200 seconds.
 - **Compressed frames.** This node does not offer `X-Protocol-Ctl: compr=lz4`, so the peers sent none. `try_decode_frame` still rejects a compressed frame.
-- **Following the network.** The probe listens. It does not apply manifests, fetch a UNL, use the endpoints it is told about, or acquire a ledger beyond that one header. A validator pointed at a `rippled` peer through `[ips_fixed]` with `[peer_tls] tls` can now complete the handshake, and that is all it can do there: gaps (b), (c), and (d) are unchanged.
+- **Following the network.** The probe listens. It does not apply manifests, fetch a UNL, use the endpoints it is told about, or acquire a ledger beyond that one header. Those three paths exist in the node and were tested locally against a fake publisher and a fake peer (`tests/network_start.rs`). They have not been run against a public publisher or a public hub.
 
 Two things the live runs turned up:
 
@@ -149,55 +149,51 @@ target/debug/xrpl-validator peer-probe s.altnet.rippletest.net:51235 --network-i
 target/debug/xrpl-validator peer-probe s.devnet.rippletest.net:51235 --network-id 2 --seconds 200
 ```
 
-### (b) Validator list fetch and manifests — partial
+### (b) Validator list fetch and manifests — present, tested locally only
 
 | Piece | Verdict | Evidence |
 |---|---|---|
-| Protobuf decode of `mtMANIFESTS` and `mtVALIDATOR_LIST_COLLECTION` | present | `TMManifests`, `TMValidatorListCollection` in `crates/xrpl-overlay/src/messages.rs`; type ids in `src/framing.rs` |
-| Apply those messages, or fetch a publisher site | absent | `handle_peer_message` in `crates/xrpl-validator/src/node.rs` ends in `_ => {}`. No send of either message anywhere under `crates/xrpl-validator/`. No HTTP client. Config sections parsed in `src/config.rs` do not include a validator-list site or URL |
-| Static UNL | present | `[validators]` in `xrpld.cfg` (`src/config.rs`). Standalone mode can insert the local validator key (`src/node.rs`). `UNLModify` exists as a pseudo-transaction in `crates/xrpl-tx-engine/src/tx/pseudo.rs` |
+| Protobuf decode of `mtMANIFESTS` and `mtVALIDATOR_LIST_COLLECTION` | present | `TMManifests`, `TMValidatorListCollection` in `crates/xrpl-overlay/src/messages.rs` |
+| Fetch a publisher site and apply the signed list | present, local test only | `[validator_list_sites]` and `[validator_list_keys]` in `src/config.rs`. `fetch_periodically` and `ValidatorList::ingest` in `src/validator_list.rs`, called from `src/node.rs`. `tests/network_start.rs` fetches a local signed list and applies one listed key |
+| Apply a peer manifest | present | `PeerMessage::Manifests` in `handle_peer_message` calls `ingest_peer_manifest` |
+| Static UNL | present | `[validators]` in `xrpld.cfg`. Standalone mode can insert the local validator key |
 
-A node does not learn validators from the network. The UNL is whatever was written into the config.
+No public publisher has been fetched. A live UNL is not a claim this tree has earned.
 
-### (c) Peer discovery (`mtENDPOINTS` / peerfinder) — absent
+### (c) Peer discovery (`mtENDPOINTS`) — present, tested locally only
 
-`TMEndpoints` is decoded in `crates/xrpl-overlay/src/messages.rs` and dropped by the same `_ => {}` arm in `crates/xrpl-validator/src/node.rs`. Nothing in the validator crate sends endpoints. There is no peerfinder module.
+When the node is not standalone, `handle_peer_message` accepts `mtENDPOINTS` version 2 and offers up to 32 addresses to the connector (`src/node.rs`). `tests/network_start.rs` learns one peer that way and then fetches a ledger from it. There is no peerfinder module, and the node does not send its own endpoint list. Standalone ignores the message. This has not been run against a public hub.
 
-Peers come only from `[ips]` and `[ips_fixed]`, dialed in a loop by `run_peer_connector` (`crates/xrpl-validator/src/node.rs`). Inbound connections that complete the handshake are accepted. Addresses are not learned from traffic.
+### (d) Bootstrap from a published ledger — present, tested locally only
 
-### (d) Bootstrap from a network ledger — absent
-
-`LedgerManager::open_or_init` (`crates/xrpl-validator/src/ledger_store.rs`) either creates genesis ledger 1 (`--start`, genesis account, full native balance, amendments from config) or opens an existing `nodes.log`. An empty database without `--start` is an error. There is no config key for a published ledger hash, a network genesis, or a download URL. The parsed section set in `src/config.rs` has no such section.
-
-After start, `SyncEngine::start_acquire_ledger` (`crates/xrpl-validator/src/sync.rs`) can fetch a ledger **by hash** when consensus emits `AcquireLedger`, and can backfill ancestors. That is catch-up along a hash the local engine has already decided to acquire, between peers of this program. `switch_lcl` refuses to replace an already-validated sequence with a different hash (`ledger_store.rs`). A node that has validated its own ledger 1 cannot adopt a public network's ledger 1.
+`[bootstrap_ledger]` holds one published hash (`src/config.rs`). An empty database without `--start` and without that hash is an error. With the hash, and without `--start` or `--standalone`, the node stays in `syncing` until that hash is acquired (`finish_bootstrap` in `src/node.rs`). `tests/network_start.rs` acquires a hash from a local peer and reopens on it. `switch_lcl` still refuses to replace an already-validated sequence with a different hash. A node that has validated its own ledger 1 cannot adopt a public network's ledger 1. No public ledger has been acquired.
 
 ### (e) JSON-RPC, WebSocket, `[port_ws_admin_local]` — partial
 
 | Surface | Verdict | Evidence |
 |---|---|---|
-| JSON-RPC methods `server_info`, `consensus_info`, `ledger`, `account_info`, `submit`, `feature` | present | `ValidatorHandle::call_rpc` in `crates/xrpl-validator/src/node.rs`. Unknown methods return `unknownCmd` |
-| HTTP dashboard, telemetry, Prometheus text | present | `GET /`, `/dashboard`, `/api/telemetry`, `/metrics` in `crates/xrpl-validator/src/rpc.rs`. Same listener as RPC (`spawn_rpc_server` only) |
-| WebSocket server | absent | No upgrade handling, no `ws_addr` use outside `src/config.rs` |
-| `[port_ws_admin_local]` | absent (parsed only) | Stored on `ValidatorConfig::ws_addr` (`src/config.rs`). `ValidatorNode::start` binds `cfg.rpc_addr` and never `ws_addr`. The unit test at the bottom of `config.rs` checks parsing, not a listen socket |
-| The rest of the `rippled` RPC surface (`account_tx`, `tx`, `ledger_data`, `book_offers`, `ripple_path_find`, `subscribe`, and so on) | absent | Not in the `call_rpc` match |
+| JSON-RPC methods `server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature` | present | `ValidatorHandle::call_rpc` in `crates/xrpl-validator/src/node.rs`. Unknown methods return `unknownCmd`. `ledger_data` refuses an open ledger |
+| HTTP dashboard, telemetry, Prometheus text | present | `GET /`, `/dashboard`, `/api/telemetry`, `/metrics` in `src/rpc.rs` |
+| WebSocket server | absent | No upgrade handling. `ValidatorNode::start` binds `cfg.rpc_addr` and never `ws_addr` |
+| `[port_ws_admin_local]` | absent (parsed only) | Stored on `ValidatorConfig::ws_addr`. The unit test checks parsing, not a listen socket |
+| `tx`, `book_offers`, `ripple_path_find`, `subscribe`, `sign`, and the rest | absent | Not in the `call_rpc` match |
 
 `fixtures/xrpld.cfg` contains a `[port_ws_admin_local]` section. That shows the parser accepts the section. It does not show that the port is served.
 
-### (f) Storage backend — absent as a NuDB/RocksDB store
+### (f) Storage backend — Bonneville for state, file log for the transaction tree
 
-The on-disk backend is the custom log in `crates/xrpl-nodestore/src/file.rs` (`XRPLNSL1` / `XRPLNSI1`). `LedgerManager::open_or_init` always calls `FileNodeStore::open` (`crates/xrpl-validator/src/ledger_store.rs`). `NodeDbConfig::db_type` defaults to the string `NuDB` and is parsed from `[node_db] type` (`src/config.rs`), and `src/init.rs` writes `type=NuDB`, but `db_type` is never read by the store. A `rippled` NuDB or RocksDB directory will not open as this database.
-
-The 9-byte object header is a separate claim (type codes in `src/object.rs`). Sharing that header does not make the log format compatible.
+`open_or_init` refuses any `[node_db] type` other than `bonneville` (`src/ledger_store.rs`). `init` writes `type=bonneville`. State-object diffs for a validated close go to `xrpl-bonneville` (`commit_flat`). The transaction tree still lives in the file log (`nodes.log` / `nodes.idx`, magics `XRPLNSL1` / `XRPLNSI1`). A rippled NuDB or RocksDB directory will not open. The directory path is still `db/nudb`. That name is not the engine.
 
 ### (g) Transaction queue, path-finding RPCs, history — partial
 
 | Piece | Verdict | Evidence |
 |---|---|---|
-| Fee-escalating transaction queue (`TxQ`, `terQUEUED`, `telCAN_NOT_QUEUE*`) | absent on the node | Those `TER` names exist in `crates/xrpl-tx-engine/src/ter.rs`. No queue type uses them. `LoadFeeTrack` in `src/fees.rs` can scale a fee, and `TransactionEngine::with_load_fee_track` can attach one (`src/tx/mod.rs`). `crates/xrpl-validator` never constructs a `LoadFeeTrack`. `handle_inbound_transaction` and submit apply with `ApplyFlags::NONE` (`src/node.rs`). `FeeEscalation` is one of the 96 and is marked `supported: true` (`src/amendments.rs`) but nothing in the validator consults that flag for fees |
-| Retry hold | present, and it is not a TxQ | `held_txs` in `src/node.rs` keeps up to 1024 transactions that returned a retry `TER`, for up to 6 attempts |
+| Fee-escalating transaction queue | present, not compared with rippled | `TxQueue` in `src/tx_queue.rs`, constructed in `ValidatorNode::start` and used by `admit_transaction`. Above the last-closed count (floor 32, or 1000 when standalone) and with `FeeEscalation` on, a fee below the required level is `terQUEUED` instead of applied. Capacity 1024. Drained highest-fee first when the next ledger opens. No test of its own. Consensus replay of an agreed set is not fee-scaled |
+| Server-load fee scaler | absent on the node | `LoadFeeTrack` exists in `crates/xrpl-tx-engine/src/fees.rs`. The validator does not call `with_load_fee_track` |
+| Retry hold | present, and it is not the fee queue | `held_txs` keeps up to 1024 transactions that returned a retry `TER`, for up to 6 attempts |
 | Path-finding RPCs | absent | No `ripple_path_find` or `book_offers` in `call_rpc`. `src/tx/flow.rs` only executes paths already on a transaction |
-| `online_delete`, `advisory_delete`, `[ledger_history]` | absent (parsed only) | Fields on `NodeDbConfig` and `LedgerHistorySetting` in `src/config.rs`. `init.rs` writes `online_delete=512`. No other crate reads `online_delete` or `ledger_history`. Closed ledgers stay in the log until something outside this program deletes the directory |
-| History RPCs (`account_tx`, `tx`, `ledger_data`) | absent | Not in `call_rpc`. `recent_ledger_history` in `ledger_store.rs` is an in-memory telemetry list, not retention |
+| `online_delete`, `advisory_delete`, `[ledger_history]` | absent (parsed only) | `init.rs` writes `online_delete=512`. Nothing deletes closed ledgers |
+| History RPCs | partial | `ledger_data` and `account_tx` are in `call_rpc` and implemented in `src/history_rpc.rs`. `tx` is not |
 
 ### (h) Amendments marked unsupported — partial
 
@@ -235,9 +231,9 @@ Enabling an unsupported or unwired amendment on a ledger this node validates is 
 | Read or write timeout | absent | `read_http_request` loops on `TcpStream::read` with no deadline |
 | Connection cap or slow-loris handling | absent | `spawn_rpc_server` accepts and spawns with no limit |
 | Authentication | absent | No `Authorization` check, no shared secret, no admin password |
-| `admin =` allow-list | absent (parsed only) | `PortConfig::admin` in `src/config.rs`. `rpc.rs` never reads it. `init.rs` writes `admin = 0.0.0.0`. The RPC listener will answer any client that can open the TCP port |
+| `admin =` allow-list | present, tested locally | `is_rpc_admin` in `src/rpc.rs`. `submit`, `feature`, and `consensus_info` are refused when the peer is not on the list. An empty list denies them. `init` writes `admin = 127.0.0.1` (or `::1`). `tests` in `rpc.rs` cover the allowlist |
 
-`submit` is on that same unauthenticated port.
+`submit` is on that port, and it requires the allowlist. There is still no password.
 
 ## Bottom line
 

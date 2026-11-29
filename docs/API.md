@@ -442,12 +442,11 @@ A single-feature call does not wrap the object in `features`. It puts the object
 
 ## Methods that are not implemented
 
-The dispatch is a closed list of the six methods above. Anything else returns HTTP 200 and `unknownCmd` (32). Confirmed absent:
+The dispatch is a closed list of eight methods: the six above, plus `ledger_data` and `account_tx`. `ledger_data` reads a closed ledger (`src/history_rpc.rs`) and refuses an open one. `account_tx` reads a range of at most 256 ledgers from the local store. Anything else returns HTTP 200 and `unknownCmd` (32). Confirmed absent:
 
 | Expected rippled method | Result |
 |---|---|
 | `tx` | `unknownCmd` |
-| `account_tx` | `unknownCmd` |
 | `account_lines` | `unknownCmd` |
 | `account_objects` | `unknownCmd` |
 | `account_channels` | `unknownCmd` |
@@ -460,7 +459,6 @@ The dispatch is a closed list of the six methods above. Anything else returns HT
 | `server_state` | `unknownCmd` |
 | `ping` | `unknownCmd` |
 | `ledger_closed` | `unknownCmd` |
-| `ledger_data` | `unknownCmd` |
 | `ledger_entry` | `unknownCmd` |
 | `sign` | `unknownCmd` |
 | `submit_multisigned` | `unknownCmd` |

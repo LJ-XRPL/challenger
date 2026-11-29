@@ -342,8 +342,8 @@ port_peer
 
 [port_rpc_admin_local]
 port = 5005
-ip = 0.0.0.0
-admin = 0.0.0.0
+ip = 127.0.0.1
+admin = 127.0.0.1
 protocol = http
 
 [port_peer]
@@ -356,7 +356,7 @@ tls = tls
 tls
 
 [node_db]
-type=NuDB
+type=bonneville
 path=db/nudb
 online_delete=512
 advisory_delete=0

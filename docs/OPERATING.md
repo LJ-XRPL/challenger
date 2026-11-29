@@ -107,7 +107,7 @@ Initialization is skipped on a later run if the config already exists. Ports, pe
 | `--no-build` | build | Skip `cargo build`. The binary must already exist at `target/debug/xrpl-validator` or `target/release/xrpl-validator`. |
 | `-f`, `--force` | off | Re-run `init --force` (new keys, overwrite `xrpld.cfg`) and start with `--start` (wipe ledger files and write a fresh genesis). |
 
-The script does not pass `--rpc-ip` or `--peer-ip`. `init` defaults apply: RPC/dashboard bind `0.0.0.0`, overlay bind `127.0.0.1`.
+The script does not pass `--rpc-ip` or `--peer-ip`. `init` defaults apply: RPC and overlay both bind `127.0.0.1`.
 
 ### Single node
 
@@ -251,10 +251,10 @@ There is no top-level `xrpld.cfg` in cluster mode.
 A generated file contains:
 
 - `[server]` listing `port_rpc_admin_local` and `port_peer`
-- `[port_rpc_admin_local]` with `protocol = http`, `admin = 0.0.0.0`, and the RPC bind you asked for
+- `[port_rpc_admin_local]` with `protocol = http`, `admin = 127.0.0.1` (or `::1`), and the RPC bind you asked for
 - `[port_peer]` with `protocol = peer` and `tls = <mode>`
 - `[peer_tls]` set to the same mode
-- `[node_db]` `type=NuDB`, `path=db/nudb`, `online_delete=512`, `advisory_delete=0`
+- `[node_db]` `type=bonneville`, `path=db/nudb`, `online_delete=512`, `advisory_delete=0`
 - `[database_path]` `db`
 - `[debug_logfile]` `debug.log` (relative to the config file's directory)
 - `[ssl_verify]` `0`
@@ -297,7 +297,7 @@ The side nav jumps to the sections below and shows a short count (validated sequ
 
 | Section | What it shows |
 |---|---|
-| Overview | Server state, transport mode, uptime. Four counters: validated ledger sequence and `complete_ledgers`; consensus phase, mode, and round duration; TLS peer count and total peer count, plus overlay rx/tx totals; enabled mainnet-96 amendments and the next flag-ledger sequence. |
+| Overview | Server state, transport mode, uptime. Four counters: validated ledger sequence and `complete_ledgers`; consensus phase, mode, and round duration; TLS peer count and total peer count, plus overlay rx/tx totals; enabled mainnet-96 amendments and the next flag-ledger sequence. Below that, an operator band in the shape of a Firedancer tile view: ledger positions (validated, last closed, open, acquiring, sync), an overlay message waterfall with per-poll rates, a short message-rate bar, and the open-ledger path (seen, queued, deferred, held, applied) next to UNL online/offline counts. Every number is from `GET /api/telemetry`. |
 | RCPA Consensus | Synced vs `WrongLedger`. Round fields: phase, optional consensus decision, target sequence, previous ledger hash, propose sequence, round duration, converge percent, close resolution, time-consensus flag, clock offset, UNL validations vs quorum, laggards, offline. Avalanche stages at 50%, 65%, 75%, 85% agreement. Tables of peer proposals (key, sequence or `LEAVE`, close time, tx-set position), disputed transactions (id, local YES/NO, yays, nays, stage), and the trusted UNL (key, online/stale, latest sequence and hash, full vs partial, seen time). |
 | Ledger & SHAMap | Last-closed and validated sequence and hashes, parent hash, account-state root (`MLN\0`) and tx-set root (`SND\0`) with leaf counts, close time and resolution. XRP conservation: genesis drops `100000000000000000`, current drops, burned drops, open-ledger sequence, open/deferred/held/seen counts, fee schedule. A table of recent closed ledgers (up to 20, newest first) with burned drops. |
 | Overlay & TLS | Connected peers: id, `n…` key, remote address, inbound/outbound, TLS and session-cookie binding, protocol (`XRPL/2.2` or `XRPL/2.3`), tracking, ledger sequence, smoothed RTT. Per-type overlay rx/tx counters. A badge with pending ledger and tx-set sync counts. |
@@ -404,11 +404,11 @@ Exit code is `0` after a clean shutdown, and `1` on parse, config, startup, or s
 
 Read this before binding a generated config on a reachable network.
 
-**The HTTP port has no authentication.** `POST /` (any path) runs JSON-RPC, including `submit` and `feature` with `vetoed`. `GET /`, `GET /dashboard`, `GET /api/telemetry`, and `GET /metrics` are also unauthenticated. The page's RPC inspector will submit whatever blob you paste.
+**The HTTP port has no password.** `submit`, `feature`, and `consensus_info` are refused unless the client address is on the `admin` allowlist. An empty list denies them. `GET /`, `GET /dashboard`, `GET /api/telemetry`, and `GET /metrics` are not on that list. The page's RPC inspector will submit whatever blob you paste, and that call still has to come from an allowlisted address.
 
-The config parser stores `admin = ...` on each port and defines an RPC error `noPermission` (code 6). Nothing in the server consults the admin list, and `noPermission` is never returned. `admin = 127.0.0.1` does not restrict clients. `protocol = https` is treated as "this port is the HTTP port" and is still plain HTTP. There is no TLS terminator in this process.
+`protocol = https` is treated as "this port is the HTTP port" and is still plain HTTP. There is no TLS terminator in this process.
 
-**Generated configs bind RPC to `0.0.0.0`.** That is the `init` default (`--rpc-ip`). A run with no config file binds `127.0.0.1:5005` instead. If you use `init` or the one-click script, assume the dashboard and JSON-RPC are reachable on every interface unless you change the bind or firewall the port.
+**Generated configs bind RPC to `127.0.0.1`.** That is the `init` default (`--rpc-ip`). Pass `--rpc-ip 0.0.0.0` only if you mean to. A run with no config file also binds `127.0.0.1:5005`.
 
 **Seeds are plaintext in `xrpld.cfg`.** `[validation_seed]` is the validator signing seed. `[validator_token]`, if you write one yourself, contains `validation_secret_key` as hex inside base64. `init` does not chmod the file. Telemetry and `server_info` do not include the seed; anyone who can read the file or the directory has it. Restrict the directory yourself (`chmod 600` on the cfg is a reasonable start) and do not copy it into logs or tickets.
 
@@ -416,7 +416,7 @@ The config parser stores `admin = ...` on each port and defines an RPC error `no
 
 Practical minimum for a machine that is not only yours:
 
-- `init --rpc-ip 127.0.0.1`, or edit `ip` under `[port_rpc_admin_local]` before the first start, **or** firewall the RPC port so only your admin host can reach it.
+- Leave the RPC bind at `127.0.0.1` unless you mean to expose it. `init` already does that. Firewall the port if you set `--rpc-ip` to anything else.
 - Leave `--peer-ip` at `127.0.0.1` unless you have a reason to expose the overlay.
 - Do not put the data directory on a shared filesystem.
 

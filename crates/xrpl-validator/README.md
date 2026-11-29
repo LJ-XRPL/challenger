@@ -1,8 +1,8 @@
 # xrpl-validator
 
-Layer-4 node: a library plus the `xrpl-validator` binary. It parses a rippled-style `xrpld.cfg`, opens a `LedgerManager` on a NuDB (or memory) node store, runs the overlay, drives `xrpl-consensus` through a `LedgerExecutor` implemented in this crate, applies transactions with `xrpl-tx-engine`, and serves a small JSON-RPC admin API, a telemetry snapshot, a Prometheus text endpoint, and a self-contained HTML dashboard.
+Layer-4 node: a library plus the `xrpl-validator` binary. It parses a rippled-style `xrpld.cfg`, opens a `LedgerManager` that writes state objects to `xrpl-bonneville` and the transaction tree to the local file log, runs the overlay, drives `xrpl-consensus` through a `LedgerExecutor` implemented in this crate, applies transactions with `xrpl-tx-engine`, and serves a small JSON-RPC admin API, a telemetry snapshot, a Prometheus text endpoint, and a self-contained HTML dashboard.
 
-Workspace dependencies are all seven lower crates: `xrpl-crypto`, `xrpl-codec`, `xrpl-shamap`, `xrpl-nodestore`, `xrpl-overlay`, `xrpl-consensus`, and `xrpl-tx-engine`. Consensus still does not depend on the transaction engine. This crate is the trait boundary: `LedgerManager` implements `ConsensusAdaptor` (`close_ledger` / `close_ledger_with_outcome`, `get_ledger`, `get_tx_set`).
+Workspace dependencies include the lower crates: `xrpl-crypto`, `xrpl-codec`, `xrpl-shamap`, `xrpl-nodestore`, `xrpl-overlay`, `xrpl-consensus`, `xrpl-tx-engine`, and `xrpl-bonneville`. Consensus still does not depend on the transaction engine. This crate is the trait boundary: `LedgerManager` implements `ConsensusAdaptor` (`close_ledger` / `close_ledger_with_outcome`, `get_ledger`, `get_tx_set`).
 
 Status: verified locally only (the tests in `tests/validator_cluster.rs`: standalone apply, five-node clusters, fork recovery, flag-ledger voting, TLS, and the init/dashboard/metrics path). Not proven against XRPL mainnet or testnet.
 
@@ -44,7 +44,7 @@ let info = running
 running.shutdown().await?;
 ```
 
-`ValidatorHandle::call_rpc` accepts only the six methods listed below. `telemetry` returns a `TelemetrySnapshot`. `connect_peer` dials an overlay address. `rpc_addr` is the bound HTTP socket, if `[port_rpc_admin_local]` was configured.
+`ValidatorHandle::call_rpc` accepts the eight methods listed in [docs/API.md](../../docs/API.md). `telemetry` returns a `TelemetrySnapshot`. `connect_peer` dials an overlay address. `rpc_addr` is the bound HTTP socket, if `[port_rpc_admin_local]` was configured.
 
 Generate a config without starting a node:
 
@@ -117,7 +117,7 @@ Implemented methods (`ValidatorHandle::call_rpc`):
 | `submit` | Requires hex `tx_blob`. Applies immediately. `fail_hard` sets `ApplyFlags::FAIL_HARD`. Returns `engine_result`, `applied`, `broadcast`, `kept`. Retryable `ter*` results may be held (cap 1024). |
 | `feature` | No `feature`: the amendment table. With `feature` (name or id): one entry. Optional boolean `vetoed` updates the in-memory veto. |
 
-Unknown methods return `unknownCmd`. There is no `tx`, `account_tx`, `ledger_data`, `path_find`, `subscribe`, or admin-peer method in `call_rpc`.
+Unknown methods return `unknownCmd`. `ledger_data` and `account_tx` are also implemented (`src/history_rpc.rs`). There is no `tx`, `path_find`, `subscribe`, or `sign`.
 
 ## Dashboard, telemetry, metrics
 
@@ -152,7 +152,7 @@ xrpl-validator --conf ./xrpl-validator-data/node0/xrpld.cfg --start
 | `-a, --standalone` | off |
 | `-f, --force` | off (refuse to overwrite an existing `xrpld.cfg`) |
 
-A single node writes `xrpld.cfg` and `db/nudb` directly under `--dir`. A cluster writes `node0` .. `node{N-1}`, puts every generated validator key in every `[validators]` list, and fills `[ips_fixed]` with the other nodes. RPC and peer port ranges must not overlap. The generated file sets `[peer_tls]` and `tls =` on `[port_peer]`, `[node_db] type=NuDB`, and the amendment list from `AMENDMENTS_96`.
+A single node writes `xrpld.cfg` and `db/nudb` directly under `--dir`. The directory name is historical. `[node_db] type` is `bonneville`. A cluster writes `node0` .. `node{N-1}`, puts every generated validator key in every `[validators]` list, and fills `[ips_fixed]` with the other nodes. RPC and peer port ranges must not overlap. The generated file sets `[peer_tls]` and `tls =` on `[port_peer]`, `admin = 127.0.0.1`, and the amendment list from `AMENDMENTS_96`.
 
 ## Tests
 
@@ -169,8 +169,8 @@ A single node writes `xrpld.cfg` and `db/nudb` directly under `--dir`. A cluster
 
 ## Known limits
 
-- JSON-RPC is the six methods above. WebSocket is parsed and not served.
+- JSON-RPC is the eight methods in [docs/API.md](../../docs/API.md). WebSocket is parsed and not served.
 - `server_info` reports `io_latency_ms: 0`.
 - The production overlay’s outbound peer handshake was verified live against `rippled` on testnet and devnet. This does not establish public-network consensus or inbound peering from `rippled`. See [the live results](../../docs/STATUS.md).
-- Idle interval is 3 seconds and the resolution idle floor is off, which is faster than `ConsensusParms::default()` (15 seconds, floor on). That is a local-cluster default, not a claim about mainnet timing.
+- A non-standalone idle interval is 15 seconds, with the resolution floor on, matching `rippled`. Standalone closes a quiet ledger after 2 seconds.
 - Not proven against XRPL mainnet or testnet.
