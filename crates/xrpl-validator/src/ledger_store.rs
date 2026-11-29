@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use xrpl_bonneville::{FlatState, FlatStateConfig, FlatStateError};
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     CloseLedgerRequest, CloseLedgerResult, ConsensusAdaptor, ConsensusError, LedgerExecutor,
@@ -18,7 +19,6 @@ use xrpl_nodestore::{
     MemoryNodeStore, NodeObjectType, NodeStore,
 };
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind, LCF_NO_CONSENSUS_TIME};
-use xrpl_bonneville::{FlatState, FlatStateConfig, FlatStateError};
 use xrpl_tx_engine::{
     build_amendments_sle, build_enable_amendment_pseudo_tx, create_account_root, feature_ids,
     is_flag_ledger, read_enabled_amendments, read_majorities, update_negative_unl, AmendmentTable,
@@ -1008,7 +1008,17 @@ impl LedgerManager {
         history
     }
 
+    /// Writes the validated tip only when that ledger is actually in the store.
+    ///
+    /// An uninitialized bootstrap keeps seq 0 and the zero hash in memory. Writing
+    /// that sentinel makes the next open refuse the directory.
     fn try_persist_validated_tip(&self) -> Result<(), ValidatorError> {
+        if self.validated_seq == 0 || self.validated_hash.is_zero() {
+            return Ok(());
+        }
+        if self.store.fetch(&self.validated_hash.0)?.is_none() {
+            return Ok(());
+        }
         if let Some(path) = &self.validated_meta_path {
             write_validated_tip(path, self.validated_seq, self.validated_hash)?;
         }
@@ -1308,6 +1318,9 @@ fn read_validated_tip(path: &Path) -> Result<Option<(u32, Hash256)>, ValidatorEr
     let seq = u32::from_be_bytes(bytes[4..8].try_into().expect("4-byte seq"));
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&bytes[8..40]);
+    if seq == 0 || hash == [0u8; 32] {
+        return Ok(None);
+    }
     Ok(Some((seq, Hash256(hash))))
 }
 
@@ -1981,5 +1994,33 @@ mod tests {
                 .header
                 .validated
         );
+    }
+
+    #[test]
+    fn unacquired_bootstrap_shutdown_does_not_brick_restart() {
+        let dir = temp_dir("bootstrap_tip");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.start_fresh = false;
+        cfg.standalone = false;
+        cfg.resolved_node_db_path = dir;
+        cfg.bootstrap_ledger = Some(Hash256([0x11; 32]));
+
+        let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert_eq!(mgr.validated(), (0, Hash256::ZERO));
+        mgr.sync_on_shutdown().unwrap();
+        drop(mgr);
+
+        let mgr = LedgerManager::open_or_init(&cfg).expect("restart after unacquired bootstrap");
+        assert_eq!(mgr.validated(), (0, Hash256::ZERO));
+        drop(mgr);
+
+        write_validated_tip(
+            &cfg.resolved_node_db_path.join(VALIDATED_TIP_FILENAME),
+            0,
+            Hash256::ZERO,
+        )
+        .unwrap();
+        let mgr = LedgerManager::open_or_init(&cfg).expect("seq 0 tip is not a ledger");
+        assert_eq!(mgr.validated(), (0, Hash256::ZERO));
     }
 }

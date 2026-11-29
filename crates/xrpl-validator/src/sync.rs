@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tracing::debug;
+use tracing::{debug, info, warn};
 use xrpl_consensus::TxSet;
 use xrpl_crypto::Hash256;
 use xrpl_overlay::handshake::ProtocolVersion;
@@ -16,6 +16,19 @@ use crate::ledger_store::LedgerManager;
 
 const SYNC_RETRY_INTERVAL_MS: u64 = 1_200;
 const SYNC_MAX_MISSING_BATCH: usize = 64;
+/// Nodes asked in one `TMGetLedger` while acquiring a ledger.
+const SYNC_FETCH_BATCH: usize = 256;
+/// One outstanding node request per peer. Parallelism is across peers. A second
+/// request per peer stacked fat replies on the single-threaded apply path.
+const SYNC_INFLIGHT_PER_PEER: usize = 1;
+/// How long a node request may sit unanswered before its ids can be asked again.
+/// The 1.2s header retry is shorter than applying a depth-3 reply, so using it
+/// here re-asked nodes that were already in flight. This is a stall, not a pace.
+const SYNC_FETCH_STALL_MS: u64 = 8_000;
+/// `query_depth` sent with a node batch. Depth 3 on a 256-id ask fills the
+/// peer's 8,192-node reply cap and pegs apply. Depth 1 returns the asked nodes
+/// plus their children, which this loop can apply and then ask again.
+const SYNC_FETCH_DEPTH: u32 = 1;
 
 /// Completion event produced by [`SyncEngine::handle_ledger_data`].
 #[derive(Debug, Clone)]
@@ -37,11 +50,20 @@ enum LedgerSyncStage {
 }
 
 #[derive(Debug)]
+struct InflightGetLedger {
+    peer: PeerId,
+    ids: Vec<[u8; 33]>,
+    sent_ms: u64,
+}
+
+#[derive(Debug)]
 struct PendingLedgerSync {
     ledger_seq: Option<u32>,
     stage: LedgerSyncStage,
     last_request_ms: u64,
     attempts: u32,
+    /// Batches already asked of a peer and not yet answered or expired.
+    in_flight: Vec<InflightGetLedger>,
 }
 
 #[derive(Debug)]
@@ -116,6 +138,9 @@ impl SyncEngine {
     pub fn on_peer_disconnected(&mut self, peer_id: PeerId) {
         self.peer_versions.remove(&peer_id);
         self.peer_ledger_seqs.remove(&peer_id);
+        for entry in self.pending_ledgers.values_mut() {
+            entry.in_flight.retain(|req| req.peer != peer_id);
+        }
     }
 
     fn alloc_cookie(&mut self) -> u32 {
@@ -326,6 +351,7 @@ impl SyncEngine {
                 stage: LedgerSyncStage::AwaitingBase,
                 last_request_ms: now_ms,
                 attempts: 0,
+                in_flight: Vec::new(),
             },
         );
         self.send_ledger_requests(ledger_hash, now_ms, overlay)
@@ -375,12 +401,21 @@ impl SyncEngine {
     /// Processes an incoming [`TMLedgerData`] response, returning any completed ledger or `TxSet`.
     pub async fn handle_ledger_data(
         &mut self,
+        peer_id: PeerId,
         ldata: &TMLedgerData,
         now_ms: u64,
         ledger_mgr: &mut LedgerManager,
         overlay: &OverlayHandle,
     ) -> Result<Option<CompletedSync>, ValidatorError> {
-        if ldata.error.is_some() {
+        if let Some(err) = ldata.error {
+            warn!(
+                hash = %ldata.ledger_hash,
+                error = ?err,
+                "ledger data reply carried an error"
+            );
+            self.release_peer_fetch(&ldata.ledger_hash, peer_id);
+            self.send_ledger_requests(ldata.ledger_hash, now_ms, overlay)
+                .await;
             return Ok(None);
         }
 
@@ -392,6 +427,11 @@ impl SyncEngine {
 
         let hash = ldata.ledger_hash;
         let Some(entry) = self.pending_ledgers.get_mut(&hash) else {
+            warn!(
+                %hash,
+                info = ?ldata.info_type,
+                "ledger data for a hash this node is not fetching"
+            );
             return Ok(None);
         };
 
@@ -403,7 +443,7 @@ impl SyncEngine {
                 let (header, state_root_wire, tx_root_wire) = match ldata.decode_base_header() {
                     Ok(v) => v,
                     Err(e) => {
-                        debug!(%hash, error = %e, "ignoring malformed LiBase response");
+                        warn!(%hash, error = %e, "ignoring malformed LiBase response");
                         return Ok(None);
                     }
                 };
@@ -412,12 +452,21 @@ impl SyncEngine {
                     SHAMap::new_syncing(SHAMapKind::TransactionWithMeta, header.tx_hash);
 
                 if let Some(root_wire) = state_root_wire {
-                    let _ = state_map.add_root_node_wire(root_wire);
+                    if let Err(e) = state_map.add_root_node_wire(root_wire) {
+                        warn!(%hash, error = %e, "LiBase state root did not apply");
+                    }
                 }
                 if let Some(root_wire) = tx_root_wire {
-                    let _ = tx_map.add_root_node_wire(root_wire);
+                    if let Err(e) = tx_map.add_root_node_wire(root_wire) {
+                        warn!(%hash, error = %e, "LiBase tx root did not apply");
+                    }
                 }
 
+                info!(
+                    %hash,
+                    seq = header.ledger_seq,
+                    "pinned ledger header applied"
+                );
                 entry.ledger_seq = Some(header.ledger_seq);
                 entry.stage = LedgerSyncStage::FetchingNodes {
                     header: Box::new(header),
@@ -428,18 +477,27 @@ impl SyncEngine {
             }
             TMLedgerInfoType::LiAsNode => {
                 if let LedgerSyncStage::FetchingNodes { state_map, .. } = &mut entry.stage {
-                    let _ = ldata.apply_to_shamap(state_map);
+                    if let Err(e) = ldata.apply_to_shamap(state_map) {
+                        warn!(%hash, error = %e, "LiAsNode did not apply");
+                    }
                     entry.last_request_ms = now_ms;
                 }
             }
             TMLedgerInfoType::LiTxNode => {
                 if let LedgerSyncStage::FetchingNodes { tx_map, .. } = &mut entry.stage {
-                    let _ = ldata.apply_to_shamap(tx_map);
+                    if let Err(e) = ldata.apply_to_shamap(tx_map) {
+                        warn!(%hash, error = %e, "LiTxNode did not apply");
+                    }
                     entry.last_request_ms = now_ms;
                 }
             }
             TMLedgerInfoType::LiTsCandidate => unreachable!(),
         }
+
+        // Free this peer's slot before the next ask. Applied nodes are already
+        // in the tree; anything this reply did not carry can be asked of another
+        // peer immediately, instead of sitting out a timer.
+        self.release_peer_fetch(&hash, peer_id);
 
         let is_complete = matches!(
             &self.pending_ledgers.get(&hash).map(|p| &p.stage),
@@ -588,6 +646,15 @@ impl SyncEngine {
         if peers.is_empty() {
             return;
         }
+        if self
+            .pending_ledgers
+            .get(&hash)
+            .is_some_and(|entry| matches!(entry.stage, LedgerSyncStage::FetchingNodes { .. }))
+        {
+            self.fill_fetch_pipeline(hash, now_ms, overlay, &peers)
+                .await;
+            return;
+        }
         let cookie_a = self.alloc_cookie();
         let cookie_b = self.alloc_cookie();
 
@@ -678,6 +745,154 @@ impl SyncEngine {
             }
         }
     }
+
+    fn release_peer_fetch(&mut self, hash: &Hash256, peer_id: PeerId) {
+        let Some(entry) = self.pending_ledgers.get_mut(hash) else {
+            return;
+        };
+        // A reply means this peer's ask is done, whether or not it echoed the
+        // cookie. Waiting out the stall would re-ask nodes already on the wire.
+        entry.in_flight.retain(|req| req.peer != peer_id);
+    }
+
+    /// Asks every peer that has a free slot for a distinct batch of missing nodes.
+    ///
+    /// Protocol constraints stay: node-id count under the peer hard cap, and the
+    /// tree is still accepted only when its root hash matches. The pace does not:
+    /// each peer has one slot, a reply frees it immediately, and a stall of
+    /// several seconds is the only re-ask.
+    async fn fill_fetch_pipeline(
+        &mut self,
+        hash: Hash256,
+        now_ms: u64,
+        overlay: &OverlayHandle,
+        peers: &[xrpl_overlay::PeerInfo],
+    ) {
+        let planned = {
+            let Some(entry) = self.pending_ledgers.get_mut(&hash) else {
+                return;
+            };
+            entry
+                .in_flight
+                .retain(|req| now_ms.saturating_sub(req.sent_ms) < SYNC_FETCH_STALL_MS);
+            let peer_ids: Vec<PeerId> = peers.iter().map(|peer| peer.id).collect();
+            let slots = free_peer_slots(&peer_ids, &entry.in_flight, SYNC_INFLIGHT_PER_PEER);
+            if slots.is_empty() {
+                return;
+            }
+            let inflight_ids: HashSet<[u8; 33]> = entry
+                .in_flight
+                .iter()
+                .flat_map(|req| req.ids.iter().copied())
+                .collect();
+            let LedgerSyncStage::FetchingNodes {
+                header,
+                state_map,
+                tx_map,
+            } = &entry.stage
+            else {
+                return;
+            };
+            let seq = header.ledger_seq;
+            let want = slots.len().saturating_mul(SYNC_FETCH_BATCH);
+            let mut state_ids = fresh_missing(state_map, &inflight_ids, want);
+            let mut tx_ids = fresh_missing(tx_map, &inflight_ids, want);
+            let mut planned = Vec::new();
+            for peer in slots {
+                if let Some(ids) = take_batch(&mut state_ids, SYNC_FETCH_BATCH) {
+                    planned.push((peer, TMLedgerInfoType::LiAsNode, seq, ids));
+                } else if let Some(ids) = take_batch(&mut tx_ids, SYNC_FETCH_BATCH) {
+                    planned.push((peer, TMLedgerInfoType::LiTxNode, seq, ids));
+                } else {
+                    break;
+                }
+            }
+            planned
+        };
+        if planned.is_empty() {
+            return;
+        }
+        debug!(
+            peers = peers.len(),
+            batches = planned.len(),
+            nodes = planned
+                .iter()
+                .map(|(_, _, _, ids)| ids.len())
+                .sum::<usize>(),
+            "fetch pipeline filled"
+        );
+        for (peer, itype, seq, ids) in planned {
+            let cookie = self.alloc_cookie();
+            let req = TMGetLedger {
+                itype,
+                ltype: Some(TMLedgerType::LtClosed),
+                ledger_hash: Some(hash),
+                ledger_seq: Some(seq),
+                node_ids: ids.clone(),
+                request_cookie: Some(u64::from(cookie)),
+                query_type: None,
+                query_depth: Some(SYNC_FETCH_DEPTH),
+            };
+            if overlay.request_ledger(peer, req).await.is_ok() {
+                if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
+                    entry.last_request_ms = now_ms;
+                    entry.in_flight.push(InflightGetLedger {
+                        peer,
+                        ids,
+                        sent_ms: now_ms,
+                    });
+                }
+                self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// One entry per free in-flight slot. A full peer is omitted; the others are repeated
+/// up to `cap`. A single global batch would return one slot no matter how many peers.
+fn free_peer_slots(peers: &[PeerId], in_flight: &[InflightGetLedger], cap: usize) -> Vec<PeerId> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut used: HashMap<PeerId, usize> = HashMap::new();
+    for req in in_flight {
+        *used.entry(req.peer).or_default() += 1;
+    }
+    let mut slots = Vec::new();
+    for &peer in peers {
+        let busy = used.get(&peer).copied().unwrap_or(0);
+        for _ in busy..cap {
+            slots.push(peer);
+        }
+    }
+    slots
+}
+
+fn fresh_missing(map: &SHAMap, in_flight: &HashSet<[u8; 33]>, want: usize) -> Vec<[u8; 33]> {
+    if want == 0 {
+        return Vec::new();
+    }
+    let raw = map.missing_nodes(want + in_flight.len());
+    let mut out = Vec::new();
+    for (id, _) in raw {
+        let bytes = id.to_bytes();
+        if in_flight.contains(&bytes) {
+            continue;
+        }
+        out.push(bytes);
+        if out.len() == want {
+            break;
+        }
+    }
+    out
+}
+
+fn take_batch(ids: &mut Vec<[u8; 33]>, n: usize) -> Option<Vec<[u8; 33]>> {
+    if ids.is_empty() || n == 0 {
+        return None;
+    }
+    let n = n.min(ids.len());
+    Some(ids.drain(..n).collect())
 }
 
 #[cfg(test)]
@@ -810,5 +1025,68 @@ mod tests {
         assert_eq!(sync.pending_ledgers.get(&h3).unwrap().ledger_seq, Some(3));
 
         overlay.shutdown().await;
+    }
+
+    #[test]
+    fn fetch_slots_are_per_peer_not_one_global_batch() {
+        let peers = [PeerId(1), PeerId(2), PeerId(3)];
+        let idle = free_peer_slots(&peers, &[], SYNC_INFLIGHT_PER_PEER);
+        assert_eq!(
+            idle.len(),
+            peers.len() * SYNC_INFLIGHT_PER_PEER,
+            "a rippled-shaped single batch would leave the other peers idle"
+        );
+
+        let busy = vec![
+            InflightGetLedger {
+                peer: PeerId(2),
+                ids: vec![[9; 33]],
+                sent_ms: 0,
+            },
+            InflightGetLedger {
+                peer: PeerId(2),
+                ids: vec![[8; 33]],
+                sent_ms: 0,
+            },
+        ];
+        let slots = free_peer_slots(&peers, &busy, SYNC_INFLIGHT_PER_PEER);
+        assert!(!slots.contains(&PeerId(2)));
+        assert_eq!(slots.len(), 2);
+
+        let inflight: HashSet<[u8; 33]> = busy
+            .iter()
+            .flat_map(|req| req.ids.iter().copied())
+            .collect();
+        let mut missing: Vec<[u8; 33]> = (0..20)
+            .map(|i| {
+                let mut id = [0u8; 33];
+                id[0] = i;
+                id
+            })
+            .filter(|id| !inflight.contains(id))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut batches = 0;
+        while batches < slots.len() {
+            let Some(batch) = take_batch(&mut missing, 3) else {
+                break;
+            };
+            for id in &batch {
+                assert!(!inflight.contains(id));
+                assert!(seen.insert(*id), "same node asked twice");
+            }
+            batches += 1;
+        }
+        assert_eq!(batches, 2);
+    }
+
+    #[test]
+    fn node_fetch_does_not_reask_on_the_header_retry_timer() {
+        assert!(
+            SYNC_FETCH_STALL_MS > SYNC_RETRY_INTERVAL_MS * 4,
+            "expiring a node ask on the 1.2s timer re-asks work still in flight"
+        );
+        assert_eq!(SYNC_FETCH_DEPTH, 1, "depth 3 on a 256-id ask pegs apply");
+        assert_eq!(SYNC_INFLIGHT_PER_PEER, 1);
     }
 }

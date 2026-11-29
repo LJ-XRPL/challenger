@@ -779,7 +779,13 @@ impl NodeRuntime {
             PeerMessage::LedgerData(ldata) => {
                 match self
                     .sync
-                    .handle_ledger_data(&ldata, now_ms, &mut self.ledger_mgr, &self.overlay)
+                    .handle_ledger_data(
+                        peer_id,
+                        &ldata,
+                        now_ms,
+                        &mut self.ledger_mgr,
+                        &self.overlay,
+                    )
                     .await
                 {
                     Ok(Some(CompletedSync::Ledger(hdr))) => {
