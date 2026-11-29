@@ -3,7 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0a0b0e">
+<meta name="theme-color" content="#141414" id="meta-theme-color">
+<meta name="color-scheme" content="dark light">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Challenger">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -19,28 +20,79 @@
 <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
+  /* XRP Brand Toolkit 2026 — shared with Challenger validator dashboard & XRPL Institutional */
   :root {
-    --bg: #0a0b0e;
-    --sidebar-bg: #0d0f14;
-    --surface: #111318;
-    --surface-2: #171a21;
-    --surface-3: #1e222b;
-    --border: rgba(255, 255, 255, 0.08);
-    --border-strong: rgba(255, 255, 255, 0.14);
-    --text: #f3f5f8;
-    --text-2: #b4bcc8;
-    --mute: #7c8596;
-    --ok: #10b981;
-    --ok-bright: #34d399;
-    --ok-soft: rgba(16, 185, 129, 0.12);
-    --ok-border: rgba(16, 185, 129, 0.28);
-    --warn: #f59e0b;
-    --err: #ef4444;
-    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-    --radius: 14px;
+    --white: #141414;
+    --black: #F0F3F7;
+    --gray-100: #1D1F22;
+    --gray-200: #282B2F;
+    --gray-300: #3A3E44;
+    --gray-400: #8A919A;
+    --gray-500: #A1A8B0;
+    --green-100: #102A1A;
+    --green-200: #70EE97;
+    --green-300: #21E46B;
+    --green-400: #21E46B;
+    --green-500: #70EE97;
+    --lilac-100: #231A38;
+    --lilac-400: #A98BFF;
+    --red-100: #3A1810;
+    --red-400: #FF7A52;
+    --yellow-100: #26231A;
+    --yellow-400: #E1DB26;
+    --blue-100: #132238;
+    --blue-500: #7AA8FF;
+    --ink: #E6EAF0;
+    --ink-2: #CAD4DF;
+    --on-accent: #141414;
+    --hair: rgba(240, 243, 247, 0.12);
+    --hair-2: rgba(240, 243, 247, 0.22);
+
+    --bg: var(--white);
+    --sidebar-bg: var(--white);
+    --surface: var(--gray-100);
+    --surface-2: var(--gray-200);
+    --surface-3: var(--gray-300);
+    --border: var(--hair);
+    --border-strong: var(--hair-2);
+    --text: var(--black);
+    --text-2: var(--ink-2);
+    --mute: var(--gray-500);
+    --ok: var(--green-400);
+    --ok-bright: var(--green-400);
+    --ok-soft: var(--green-100);
+    --ok-border: rgba(33, 228, 107, 0.34);
+    --warn: var(--yellow-400);
+    --err: var(--red-400);
+
+    --sans: "Booton", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --display: "Booton", "Inter Tight", "Inter", system-ui, -apple-system, sans-serif;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --radius: 10px;
+  }
+  [data-theme="light"] {
+    --white: #FFFFFF;
+    --black: #141414;
+    --gray-100: #F0F3F7;
+    --gray-200: #E6EAF0;
+    --gray-300: #CAD4DF;
+    --gray-400: #8A919A;
+    --gray-500: #72777E;
+    --green-100: #EAFCF1;
+    --green-200: #70EE97;
+    --green-300: #21E46B;
+    --green-400: #0DAA3E;
+    --green-500: #078139;
+    --red-400: #DA4518;
+    --yellow-400: #D4C02D;
+    --ink: #202326;
+    --ink-2: #3b3e42;
+    --on-accent: #FFFFFF;
+    --hair: rgba(20, 20, 20, 0.10);
+    --hair-2: rgba(20, 20, 20, 0.16);
+    --ok-border: rgba(13, 170, 62, 0.30);
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
@@ -77,9 +129,7 @@
     justify-content: space-between;
     gap: 0.75rem;
     padding: calc(0.7rem + env(safe-area-inset-top)) 1rem 0.7rem;
-    background: rgba(10, 11, 14, 0.92);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
+    background: var(--white);
     border-bottom: 1px solid var(--border);
     z-index: 10;
   }
@@ -230,7 +280,7 @@
 
   /* Primary Verification Status Hero */
   .status-card {
-    background: linear-gradient(180deg, #131720 0%, var(--surface) 100%);
+    background: var(--surface);
     border: 1px solid var(--border-strong);
   }
   .verified-line {
@@ -251,8 +301,9 @@
   .verified-badge svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2.2; }
   .ledger-big {
     margin: 0.75rem 0 0;
-    font-size: clamp(1.85rem, 4vw, 2.65rem);
-    font-weight: 700;
+    font-family: var(--display);
+    font-size: clamp(2rem, 4vw, 2.85rem);
+    font-weight: 400;
     letter-spacing: -0.03em;
     font-variant-numeric: tabular-nums;
     line-height: 1.05;
@@ -393,10 +444,10 @@
   .btn-primary {
     min-height: 44px;
     padding: 0 1.1rem;
-    border-radius: 10px;
+    border-radius: 8px;
     border: 0;
     background: var(--ok);
-    color: #032117;
+    color: var(--on-accent);
     font-family: var(--sans);
     font-size: 0.82rem;
     font-weight: 600;
@@ -540,8 +591,8 @@
   pre.audit-log {
     margin: 0;
     padding: 0.9rem;
-    border-radius: 12px;
-    background: #0c0d11;
+    border-radius: var(--radius);
+    background: var(--gray-100);
     border: 1px solid var(--border);
     font-family: var(--mono);
     font-size: 0.69rem;
@@ -557,8 +608,8 @@
   .code-box {
     margin: 0.55rem 0 0;
     padding: 0.75rem;
-    border-radius: 10px;
-    background: #0c0d11;
+    border-radius: 8px;
+    background: var(--gray-200);
     border: 1px solid var(--border);
     font-family: var(--mono);
     font-size: 0.69rem;
@@ -580,9 +631,7 @@
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     padding: 0.45rem 0.5rem calc(0.5rem + env(safe-area-inset-bottom));
-    background: rgba(14, 16, 21, 0.96);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
+    background: var(--white);
     border-top: 1px solid var(--border);
   }
   .tab-btn {
@@ -659,7 +708,7 @@
     }
     .side-btn svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.8; flex: 0 0 auto; }
     .side-btn:hover { background: rgba(255,255,255,0.04); color: var(--text); }
-    .side-btn.active { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
+    .side-btn.active { background: var(--gray-100); color: var(--black); font-weight: 600; box-shadow: inset 2px 0 0 var(--green-400); }
     .side-btn.active svg { stroke: var(--ok-bright); }
 
     .sidebar-foot {
@@ -685,7 +734,7 @@
       gap: 1rem;
       padding: calc(0.9rem + env(safe-area-inset-top)) 1.75rem 0.9rem;
       border-bottom: 1px solid var(--border);
-      background: rgba(10, 11, 14, 0.85);
+      background: var(--white);
     }
     .workspace-title {
       margin: 0;
@@ -780,8 +829,10 @@
   <!-- Tablet / Desktop Sidebar -->
   <aside class="sidebar" aria-label="Sidebar navigation">
     <div class="brand">
-      <img src="./icon-192.png" alt="Challenger Light">
-      <div>
+      <svg viewBox="0 0 211 180" fill="none" aria-hidden="true" style="height:17px;width:auto;color:var(--black);flex-shrink:0;">
+        <path d="M135.007 43.7415C127.265 51.6966 117.426 56.0898 105.496 56.0898C93.5668 56.0898 83.7273 51.6966 75.9853 43.7415L34.1255 0H0.00763497L57.7784 57.7678C70.5469 70.5356 87.2893 78.6966 105.504 78.6966C123.718 78.6966 140.461 70.5356 153.229 57.7678L211 0H176.882L135.022 43.7415H135.007ZM176.874 180H210.992L153.222 122.232C140.453 109.464 123.711 101.303 105.496 101.303C87.2817 101.303 70.5393 109.464 57.7708 122.232L0 180H34.1179L75.9777 136.258C83.7196 128.303 93.5591 123.91 105.489 123.91C117.418 123.91 127.258 128.303 134.999 136.258L176.859 180H176.874Z" fill="currentColor"/>
+      </svg>
+      <div style="padding-left:10px;border-left:1px solid var(--hair-2);">
         <div class="brand-name">Challenger Light</div>
         <div class="brand-sub">
           <i class="dot" data-conn-dot></i>
@@ -821,8 +872,10 @@
   <!-- Mobile Top App Bar -->
   <header class="app-bar">
     <div class="brand">
-      <img src="./icon-192.png" alt="Challenger Light">
-      <div>
+      <svg viewBox="0 0 211 180" fill="none" aria-hidden="true" style="height:17px;width:auto;color:var(--black);flex-shrink:0;">
+        <path d="M135.007 43.7415C127.265 51.6966 117.426 56.0898 105.496 56.0898C93.5668 56.0898 83.7273 51.6966 75.9853 43.7415L34.1255 0H0.00763497L57.7784 57.7678C70.5469 70.5356 87.2893 78.6966 105.504 78.6966C123.718 78.6966 140.461 70.5356 153.229 57.7678L211 0H176.882L135.022 43.7415H135.007ZM176.874 180H210.992L153.222 122.232C140.453 109.464 123.711 101.303 105.496 101.303C87.2817 101.303 70.5393 109.464 57.7708 122.232L0 180H34.1179L75.9777 136.258C83.7196 128.303 93.5591 123.91 105.489 123.91C117.418 123.91 127.258 128.303 134.999 136.258L176.859 180H176.874Z" fill="currentColor"/>
+      </svg>
+      <div style="padding-left:10px;border-left:1px solid var(--hair-2);">
         <div class="brand-name">Challenger Light</div>
         <div class="brand-sub">
           <i class="dot" data-conn-dot></i>
@@ -840,6 +893,7 @@
       <div class="workspace-pills">
         <span class="pill ok">Local WASM · 0B Trusted</span>
         <span class="pill" data-peer-count>0 hubs</span>
+        <button type="button" class="btn-secondary" data-theme-toggle style="min-height:30px;padding:0 0.65rem;font-size:0.7rem;">Light / Dark</button>
       </div>
     </div>
 

@@ -25,6 +25,26 @@ const state = {
 
 const worker = new Worker("./worker.js", { type: "module" });
 
+/* ---------- Theme Toggle (XRP Brand Toolkit 2026 Dark / Light) ---------- */
+function applyTheme(theme) {
+  if (theme === "light") {
+    document.documentElement.dataset.theme = "light";
+    if (el("meta-theme-color")) el("meta-theme-color").setAttribute("content", "#FFFFFF");
+  } else {
+    delete document.documentElement.dataset.theme;
+    if (el("meta-theme-color")) el("meta-theme-color").setAttribute("content", "#141414");
+  }
+  localStorage.setItem("challenger_theme", theme);
+}
+
+applyTheme(localStorage.getItem("challenger_theme") || "dark");
+document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    applyTheme(next);
+  });
+});
+
 /* ---------- Tab Navigation (syncs mobile tabs + tablet/desktop sidebar) ---------- */
 const TAB_TITLES = {
   overview: "Overview",
