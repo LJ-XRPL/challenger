@@ -1,0 +1,19 @@
+[package]
+name = "xrpl-light-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Pure-Rust, zero-trust XRPL light-client verifier shared by WASM, desktop local RPC, and mobile UniFFI."
+
+[dependencies]
+base64 = "0.22"
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+xrpl-codec.workspace = true
+xrpl-crypto.workspace = true
+xrpl-shamap.workspace = true

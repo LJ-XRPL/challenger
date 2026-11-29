@@ -39,8 +39,11 @@ The HTTP port has no password. `submit`, `feature`, and `consensus_info` require
 | [`xrpl-validator`](crates/xrpl-validator) | The `challenger` node binary: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
 | [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
 | [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
+| [`xrpl-light-core`](crates/xrpl-light-core) | Pure-Rust zero-trust verifier shared by WASM, laptop local RPC, and mobile UniFFI |
 | [`xrpl-light-relay`](crates/xrpl-light-relay) | Stateless, untrusted `XRPL/2.3` peer-to-WebSocket relay for Challenger Light |
-| [`xrpl-light-wasm`](crates/xrpl-light-wasm) | 290 KB WebAssembly verifier for phones (UNL, `VAL\0` quorum, `LWR\0` headers, SHAMap proofs) |
+| [`xrpl-light-client`](crates/xrpl-light-client) | `challenger-light` zero-trust local JSON-RPC server (`127.0.0.1:5005`) |
+| [`xrpl-light-wasm`](crates/xrpl-light-wasm) | 290 KB WebAssembly verifier + drop-in JS SDK (`light/challenger-light.js`) |
+| [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI Swift (iOS) and Kotlin (Android) bindings around `xrpl-light-core` |
 
 ```text
                     xrpl-validator

@@ -724,18 +724,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "xrpl-light-wasm"
+name = "xrpl-light-core"
 version = "0.1.0"
 dependencies = [
  "base64",
- "getrandom",
  "hex",
  "serde",
  "serde_json",
- "wasm-bindgen",
+ "thiserror",
  "xrpl-codec",
  "xrpl-crypto",
  "xrpl-shamap",
+]
+
+[[package]]
+name = "xrpl-light-wasm"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "hex",
+ "serde_json",
+ "wasm-bindgen",
+ "xrpl-light-core",
 ]
 
 [[package]]

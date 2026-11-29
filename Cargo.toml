@@ -10,10 +10,12 @@ members = [
     "crates/xrpl-tx-engine",
     "crates/xrpl-validator",
     "crates/xrpl-bonneville",
+    "crates/xrpl-light-core",
     "crates/xrpl-light-relay",
+    "crates/xrpl-light-client",
     "tools/xrpl-pitwall",
 ]
-exclude = ["bench", "crates/xrpl-light-wasm"]
+exclude = ["bench", "crates/xrpl-light-wasm", "crates/xrpl-light-ffi"]
 
 [workspace.package]
 version = "0.1.0"
@@ -53,3 +55,4 @@ xrpl-overlay = { path = "crates/xrpl-overlay" }
 xrpl-consensus = { path = "crates/xrpl-consensus" }
 xrpl-tx-engine = { path = "crates/xrpl-tx-engine" }
 xrpl-bonneville = { path = "crates/xrpl-bonneville" }
+xrpl-light-core = { path = "crates/xrpl-light-core" }

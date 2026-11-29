@@ -216,23 +216,26 @@ xrpl-light-relay \
 
 ---
 
-## Embedding `xrpl-light-wasm` in Your Own App
+## Embedding & Zero-Trust Local RPC
 
-See [crates/xrpl-light-wasm/README.md](../crates/xrpl-light-wasm/README.md) for the full JS/TS API. Minimal example:
+Challenger Light shares one pure-Rust verifier ([`crates/xrpl-light-core`](../crates/xrpl-light-core)) across three zero-trust targets:
 
-```js
-import init, { LightVerifier, account_to_keylet } from "./pkg/xrpl_light_wasm.js";
+1. **Laptop / Desktop Local JSON-RPC (`challenger-light`)** — real `http://127.0.0.1:5005` endpoint that peers directly with XRPL hubs over `XRPL/2.3` TLS (no relay needed) and verifies every SHAMap proof locally:
+   ```bash
+   cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005
+   curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'
+   ```
+2. **Mobile Web / PWA Drop-In JS SDK (`light/challenger-light.js`)** — `xrpl.js`-style `request({ command: "account_info" | "ledger" | "server_info" })` backed by local WASM verification:
+   ```js
+   import { ChallengerLightClient } from "./challenger-light.js";
 
-await init();
-const verifier = new LightVerifier(PUBLISHER_KEY_HEX);
-verifier.ingest_unl(unlJsonString, rippleEpochNow);
+   const client = new ChallengerLightClient({ relays: ["https://your-relay.example.com"] });
+   await client.connect();
+   const info = await client.request({ command: "account_info", account: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" });
+   ```
+3. **Native iOS (Swift) & Android (Kotlin) (`crates/xrpl-light-ffi`)** — UniFFI bindings wrapping `xrpl-light-core`. See [crates/xrpl-light-ffi/README.md](../crates/xrpl-light-ffi/README.md) for Swift/Kotlin binding generation.
 
-const val = JSON.parse(verifier.verify_validation(rawValidationHex));
-const keylet = account_to_keylet("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh");
-const proof = JSON.parse(
-  verifier.verify_account_proof(ledgerHashHex, headerHex, address, JSON.stringify(pathHex))
-);
-```
+See [crates/xrpl-light-wasm/README.md](../crates/xrpl-light-wasm/README.md) for the low-level WASM API.
 
 ---
 

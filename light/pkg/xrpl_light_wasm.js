@@ -15,7 +15,7 @@ export class LightVerifier {
         wasm.__wbg_lightverifier_free(ptr, 0);
     }
     /**
-     * Cryptographically verifies a live `TMManifest` (`MNF\0`) blob and updates key mappings.
+     * Hex wrapper around [`Self::ingest_manifest_bytes`].
      * @param {string} raw_hex
      * @returns {boolean}
      */
@@ -41,7 +41,6 @@ export class LightVerifier {
     }
     /**
      * Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
-     * Returns a JSON string with the verified UNL summary.
      * @param {string} unl_json
      * @param {number} now_ripple_epoch
      * @returns {string}
@@ -83,8 +82,7 @@ export class LightVerifier {
         return this;
     }
     /**
-     * Verifies a 16-way SHAMap Merkle proof for an XRPL classic `r...` address against a
-     * `LedgerHeader` (either supplied in `ledger_header_hex` or previously verified by hash).
+     * Verifies a 16-way SHAMap Merkle proof for a classic `r...` XRPL address.
      * @param {string} ledger_hash_hex
      * @param {string | null | undefined} ledger_header_hex
      * @param {string} address
@@ -152,8 +150,8 @@ export class LightVerifier {
         }
     }
     /**
-     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader` slice, recomputes its `LWR\0` hash in
-     * Rust, and checks whether it matches a quorum-validated ledger hash and links to its parent.
+     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader` slice, recomputes its `LWR\0` hash,
+     * and checks parent linkage & quorum status.
      * @param {Uint8Array | number[]} bytes
      * @returns {string}
      */

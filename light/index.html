@@ -402,6 +402,20 @@
     <pre class="feed" id="feed">Booting Rust/WASM verifier worker…</pre>
   </section>
 
+  <section aria-label="Zero-trust local RPC">
+    <details>
+      <summary>Zero-Trust Local RPC (Laptop · JS SDK · Mobile)</summary>
+      <p style="margin:0.5rem 0 0;color:var(--mute);font-size:0.95rem;"><strong>Laptop / Desktop</strong> — run a real <code>http://127.0.0.1:5005</code> JSON-RPC proxy that peers directly with XRPL hubs and verifies every proof locally (zero relay):</p>
+      <code class="cmd">cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005
+curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'</code>
+      <p style="margin:0.85rem 0 0;color:var(--mute);font-size:0.95rem;"><strong>Web Apps / Mobile PWAs</strong> — drop-in zero-trust JS/WASM provider (<code>./challenger-light.js</code>):</p>
+      <code class="cmd">import { ChallengerLightClient } from "./challenger-light.js";
+const client = new ChallengerLightClient({ relays: [location.origin] });
+await client.connect();
+const info = await client.request({ command: "account_info", account: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" });</code>
+    </details>
+  </section>
+
   <section aria-label="Bring your own relay">
     <details>
       <summary>Bring Your Own Relay (Open Source)</summary>

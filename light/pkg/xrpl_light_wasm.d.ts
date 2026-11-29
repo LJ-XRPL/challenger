@@ -8,7 +8,7 @@ export class LightVerifier {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Cryptographically verifies a live `TMManifest` (`MNF\0`) blob and updates key mappings.
+     * Hex wrapper around [`Self::ingest_manifest_bytes`].
      */
     ingest_manifest(raw_hex: string): boolean;
     /**
@@ -17,7 +17,6 @@ export class LightVerifier {
     ingest_manifest_bytes(bytes: Uint8Array | number[]): boolean;
     /**
      * Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
-     * Returns a JSON string with the verified UNL summary.
      */
     ingest_unl(unl_json: string, now_ripple_epoch: number): string;
     /**
@@ -25,8 +24,7 @@ export class LightVerifier {
      */
     constructor(publisher_key_hex: string);
     /**
-     * Verifies a 16-way SHAMap Merkle proof for an XRPL classic `r...` address against a
-     * `LedgerHeader` (either supplied in `ledger_header_hex` or previously verified by hash).
+     * Verifies a 16-way SHAMap Merkle proof for a classic `r...` XRPL address.
      */
     verify_account_proof(ledger_hash_hex: string, ledger_header_hex: string | null | undefined, address: string, path_hex_json: string): string;
     /**
@@ -34,8 +32,8 @@ export class LightVerifier {
      */
     verify_ledger_header(raw_hex: string): string;
     /**
-     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader` slice, recomputes its `LWR\0` hash in
-     * Rust, and checks whether it matches a quorum-validated ledger hash and links to its parent.
+     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader` slice, recomputes its `LWR\0` hash,
+     * and checks parent linkage & quorum status.
      */
     verify_ledger_header_bytes(bytes: Uint8Array | number[]): string;
     /**

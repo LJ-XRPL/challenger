@@ -1423,6 +1423,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrpl-light-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "hex",
+ "openssl",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-openssl",
+ "tracing",
+ "tracing-subscriber",
+ "xrpl-codec",
+ "xrpl-crypto",
+ "xrpl-light-core",
+ "xrpl-overlay",
+ "xrpl-shamap",
+]
+
+[[package]]
+name = "xrpl-light-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "xrpl-codec",
+ "xrpl-crypto",
+ "xrpl-shamap",
+]
+
+[[package]]
 name = "xrpl-light-relay"
 version = "0.1.0"
 dependencies = [

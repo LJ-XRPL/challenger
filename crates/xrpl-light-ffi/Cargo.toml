@@ -1,0 +1,18 @@
+[package]
+name = "xrpl-light-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Luke Judges"]
+repository = "https://github.com/LJ-XRPL/challenger"
+readme = "README.md"
+description = "UniFFI bindings (Swift for iOS, Kotlin for Android) around xrpl-light-core."
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+hex = "0.4"
+thiserror = "1.0"
+uniffi = "0.28"
+xrpl-light-core = { path = "../xrpl-light-core" }
