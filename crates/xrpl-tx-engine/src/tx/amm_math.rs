@@ -388,6 +388,79 @@ fn combine_guard(digit: u128, prev_sticky: bool) -> GuardSign {
     }
 }
 
+/// `kMaxRep` (`i64::MAX`) and `kMaxRepUp` (`(kMaxRep / 10 + 1) * 10`) from rippled's `Number.h`.
+const K_MAX_REP: u128 = NUMBER_MAX_MANTISSA as u128;
+const K_MAX_REP_UP: u128 = (K_MAX_REP / 10 + 1) * 10;
+const TEN_POW_19: u128 = 10_000_000_000_000_000_000;
+
+thread_local! {
+    /// `MantissaRange::CuspRoundingFix::Enabled330`: set for the duration of a transaction whose
+    /// rules select `MantissaScale::Large330` (`Rules.cpp::setCurrentTransactionRules`).
+    static CUSP_330: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII scope for the per-transaction Number mantissa scale, mirroring rippled's
+/// `NumberMantissaScaleGuard` created by `createGuards`. Only the `Large330` cusp rule is
+/// modelled; the other scales keep this type's existing behaviour.
+#[derive(Debug)]
+pub struct NumberScaleGuard {
+    prev: bool,
+}
+
+impl NumberScaleGuard {
+    /// `Large330` iff large numbers are enabled (`SingleAssetVault`, `LendingProtocol` or
+    /// `MPTokensV2`) and `fixCleanup3_3_0` is enabled.
+    #[must_use]
+    pub fn for_rules(rules: &Rules) -> Self {
+        let large = rules.enabled(&feature_ids::SINGLE_ASSET_VAULT)
+            || rules.enabled(&feature_ids::LENDING_PROTOCOL)
+            || rules.enabled(&feature_ids::MP_TOKENS_V2);
+        Self::set(large && rules.enabled(&feature_ids::FIX_CLEANUP3_3_0))
+    }
+
+    /// Sets the `Large330` cusp rule on or off until the guard drops.
+    #[must_use]
+    pub fn set(large330: bool) -> Self {
+        Self {
+            prev: CUSP_330.with(|c| c.replace(large330)),
+        }
+    }
+}
+
+impl Drop for NumberScaleGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        CUSP_330.with(|c| c.set(prev));
+    }
+}
+
+/// `Number::Guard::pushOverflow` + `doRoundUp` for `Enabled330`: a 19-digit result in
+/// `[kMaxRep, kMaxRepUp)` rounds to `kMaxRep` or `kMaxRepUp` (the two representable values
+/// around it) instead of being cut to 18 digits. `m` is the 19-digit truncation and `guard` the
+/// dropped remainder. Returns `None` outside the cusp.
+fn cusp330_round(
+    m: u128,
+    guard: GuardSign,
+    negative: bool,
+    rounding: RoundingMode,
+) -> Option<bool> {
+    if !(K_MAX_REP..K_MAX_REP_UP).contains(&m) || (m == K_MAX_REP && guard == GuardSign::Exact) {
+        return None;
+    }
+    // pushOverflow step 1 bumps 807/808 by the guard; step 2 maps (807, 810) to a digit 0/3/6
+    // that the final round() reads. Net effect: round among {kMaxRep, kMaxRepUp}.
+    let up = match rounding {
+        RoundingMode::ToNearest => {
+            m == K_MAX_REP + 2
+                || (m == K_MAX_REP + 1 && matches!(guard, GuardSign::Half | GuardSign::AboveHalf))
+        }
+        RoundingMode::Upward => !negative,
+        RoundingMode::Downward => negative,
+        RoundingMode::TowardsZero => false,
+    };
+    Some(up)
+}
+
 #[inline]
 fn should_round_away(negative: bool, guard: GuardSign, is_odd: bool, mode: RoundingMode) -> bool {
     match guard {
@@ -509,6 +582,40 @@ impl Number {
         let mut sticky = guard != GuardSign::Exact;
         let mut last_digit = 0u128;
         let mut shifted = false;
+        if CUSP_330.with(std::cell::Cell::get) {
+            // First cut to 19 digits, where Large330 decides the [kMaxRep, kMaxRepUp) cusp.
+            while mag >= TEN_POW_19 {
+                if shifted {
+                    sticky |= last_digit != 0;
+                }
+                last_digit = mag % 10;
+                mag /= 10;
+                exp = exp.saturating_add(1);
+                shifted = true;
+            }
+            let g19 = if shifted {
+                combine_guard(last_digit, sticky)
+            } else {
+                guard
+            };
+            if exp >= NUMBER_MIN_EXP {
+                if let Some(up) = cusp330_round(mag, g19, negative, rounding) {
+                    let (m, e) = if up {
+                        (K_MAX_REP_UP / 10, exp.saturating_add(1))
+                    } else {
+                        (K_MAX_REP, exp)
+                    };
+                    if e > NUMBER_MAX_EXP {
+                        return Err(TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow));
+                    }
+                    let m = m as i64;
+                    return Ok(Self {
+                        mantissa: if negative { -m } else { m },
+                        exponent: e,
+                    });
+                }
+            }
+        }
         while mag > max_m {
             if shifted {
                 sticky |= last_digit != 0;

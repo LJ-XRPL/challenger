@@ -1120,7 +1120,28 @@ pub fn ripple_credit(
             && qin_zero
             && qout_zero
         {
-            let _ = adjust_owner_count(view, sender, -1)?;
+            // directSendNoFeeIOU releases sponsorship only for the debited side.
+            // The opposite side may still have its own reserve and sponsor.
+            if view.rules().enabled(&feature_ids::SPONSOR) {
+                let sponsor_field = if b_sender_high {
+                    sf::HIGH_SPONSOR
+                } else {
+                    sf::LOW_SPONSOR
+                };
+                let sponsor = match sle.get_account(&sponsor_field) {
+                    Some(id) if view.exists(&Keylet::account(&id))? => Some(id),
+                    _ => None,
+                };
+                crate::tx::sponsor::adjust_owner_count_sponsored(
+                    view,
+                    sender,
+                    sponsor.as_ref(),
+                    -1,
+                )?;
+                sle.remove(&sponsor_field);
+            } else {
+                let _ = adjust_owner_count(view, sender, -1)?;
+            }
             sle.clear_flag(sender_res_flag);
             if sender_bal.is_zero() && !sle.is_flag(receiver_res_flag) {
                 must_delete = true;
@@ -1789,6 +1810,104 @@ mod tests {
     use crate::fees::FeeSettings;
     use crate::flags::{LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED, LSF_MPT_REQUIRE_AUTH};
     use crate::view::{OpenView, Sandbox};
+
+    #[test]
+    fn ripple_credit_releases_the_debited_sides_reserve_sponsor() {
+        let alice = AccountId([2; 20]);
+        let bob = AccountId([3; 20]);
+        let holder_sponsor = AccountId([4; 20]);
+        let issuer_sponsor = AccountId([5; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+        for (holder, issuer) in [(alice, bob), (bob, alice)] {
+            for keep_line in [false, true] {
+                let rules = Rules::from_ids([feature_ids::SPONSOR]);
+                let mut view = OpenView::genesis(rules, FeeSettings::default(), true);
+                for account in [holder, issuer, holder_sponsor, issuer_sponsor] {
+                    let root = create_account_root(account, 100_000_000, 1).unwrap();
+                    view.raw_insert(Keylet::account(&account).key, &root)
+                        .unwrap();
+                }
+                let mut sb = Sandbox::new(&view, crate::flags::ApplyFlags::NONE);
+                let amount = STAmount::iou_from_u64(5, 0, false, usd, issuer).unwrap();
+                assert_eq!(
+                    ripple_credit(&mut sb, &issuer, &holder, &amount).unwrap(),
+                    TER::TesSuccess
+                );
+
+                let line_key = Keylet::ripple_state(&holder, &issuer, &usd);
+                let mut line = sb.peek(&line_key).unwrap().unwrap();
+                let (holder_field, issuer_field, holder_flag, issuer_flag, issuer_limit) =
+                    if holder < issuer {
+                        (
+                            sf::LOW_SPONSOR,
+                            sf::HIGH_SPONSOR,
+                            LSF_LOW_RESERVE,
+                            LSF_HIGH_RESERVE,
+                            sf::HIGH_LIMIT,
+                        )
+                    } else {
+                        (
+                            sf::HIGH_SPONSOR,
+                            sf::LOW_SPONSOR,
+                            LSF_HIGH_RESERVE,
+                            LSF_LOW_RESERVE,
+                            sf::LOW_LIMIT,
+                        )
+                    };
+                line.set_account(holder_field, holder_sponsor).unwrap();
+                if keep_line {
+                    line.set_flag(issuer_flag);
+                    line.set_amount(issuer_limit, amount).unwrap();
+                    line.set_account(issuer_field, issuer_sponsor).unwrap();
+                    let _ = adjust_owner_count(&mut sb, &issuer, 1).unwrap();
+                }
+                sb.update(line_key.key, line).unwrap();
+                for (account, field) in [
+                    (holder, sf::SPONSORED_OWNER_COUNT),
+                    (holder_sponsor, sf::SPONSORING_OWNER_COUNT),
+                    (issuer, sf::SPONSORED_OWNER_COUNT),
+                    (issuer_sponsor, sf::SPONSORING_OWNER_COUNT),
+                ]
+                .into_iter()
+                .take(if keep_line { 4 } else { 2 })
+                {
+                    let key = Keylet::account(&account);
+                    let mut root = sb.peek(&key).unwrap().unwrap();
+                    root.set_u32(field, 1).unwrap();
+                    sb.update(key.key, root).unwrap();
+                }
+
+                assert_eq!(
+                    ripple_credit(&mut sb, &holder, &issuer, &amount).unwrap(),
+                    TER::TesSuccess
+                );
+                let holder_root = sb.read(&Keylet::account(&holder)).unwrap().unwrap();
+                assert_eq!(holder_root.get_u32(&sf::OWNER_COUNT), Some(0));
+                assert!(!holder_root.contains(&sf::SPONSORED_OWNER_COUNT));
+                let sponsor_root = sb.read(&Keylet::account(&holder_sponsor)).unwrap().unwrap();
+                assert!(!sponsor_root.contains(&sf::SPONSORING_OWNER_COUNT));
+                if keep_line {
+                    let line = sb.read(&line_key).unwrap().unwrap();
+                    assert!(!line.is_flag(holder_flag));
+                    assert!(!line.contains(&holder_field));
+                    assert!(line.is_flag(issuer_flag));
+                    assert_eq!(line.get_account(&issuer_field), Some(issuer_sponsor));
+                    assert!(line.get_amount(&sf::BALANCE).unwrap().is_zero());
+                    assert_eq!(
+                        sb.read(&Keylet::account(&issuer_sponsor))
+                            .unwrap()
+                            .unwrap()
+                            .get_u32(&sf::SPONSORING_OWNER_COUNT),
+                        Some(1)
+                    );
+                } else {
+                    assert!(!sb.exists(&line_key).unwrap());
+                    assert!(!sb.exists(&Keylet::owner_dir(&holder)).unwrap());
+                    assert!(!sb.exists(&Keylet::owner_dir(&issuer)).unwrap());
+                }
+            }
+        }
+    }
 
     #[test]
     fn mpt_transfer_freeze_auth_and_direct_send_no_fee() {

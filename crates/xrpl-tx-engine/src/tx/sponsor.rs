@@ -128,7 +128,7 @@ fn adjust_default_u32(
 /// account's `SponsoredOwnerCount` and the sponsor's `SponsoringOwnerCount` move with the
 /// owner count, and a positive delta draws down `Sponsorship(sponsor, account)`'s
 /// `RemainingOwnerCount`.
-fn adjust_owner_count_sponsored(
+pub(crate) fn adjust_owner_count_sponsored(
     view: &mut dyn ApplyView,
     account: &AccountId,
     sponsor: Option<&AccountId>,

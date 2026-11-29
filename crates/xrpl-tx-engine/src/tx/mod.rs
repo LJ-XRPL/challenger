@@ -20,6 +20,11 @@ pub mod escrow;
 pub mod flow;
 pub mod ledger_state_fix;
 pub mod lending;
+pub mod lending_assets;
+pub mod lending_cover;
+pub mod lending_manage;
+#[cfg(test)]
+mod lending_tests;
 pub mod mptoken;
 pub mod nftoken;
 pub mod offer;
@@ -148,6 +153,12 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
         TransactionType::VaultDelete => Some(&VaultDelete),
         TransactionType::VaultDeposit => Some(&VaultDeposit),
         TransactionType::LoanBrokerSet => Some(&LoanBrokerSet),
+        TransactionType::LoanDelete => Some(&lending::LoanDelete),
+        TransactionType::LoanBrokerCoverDeposit => Some(&lending_cover::LoanBrokerCoverDeposit),
+        TransactionType::LoanBrokerCoverWithdraw => Some(&lending_cover::LoanBrokerCoverWithdraw),
+        TransactionType::LoanBrokerCoverClawback => Some(&lending_cover::LoanBrokerCoverClawback),
+        TransactionType::LoanBrokerDelete => Some(&lending_cover::LoanBrokerDelete),
+        TransactionType::LoanManage => Some(&lending_manage::LoanManage),
         TransactionType::SponsorshipSet => Some(&SponsorshipSet),
         TransactionType::TransactionProposalCancel => Some(&TransactionProposalCancel),
         TransactionType::Batch => Some(&Batch),
