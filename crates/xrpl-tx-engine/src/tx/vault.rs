@@ -4,20 +4,23 @@
 //!
 //! Reserve sponsorship (`featureSponsor`) is not modelled, as elsewhere in this engine.
 
-use xrpl_codec::{sf, Hash192, Issue, LedgerEntryType, RoundingMode, SField, STNumber, STObject};
+use xrpl_codec::{
+    sf, Hash192, Issue, LedgerEntryType, RoundingMode, SField, STAmount, STNumber, STObject,
+};
 use xrpl_crypto::{AccountId, Hash256};
 
 use crate::amendments::{feature_ids, Rules};
 use crate::directory::{adjust_owner_count, owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
 use crate::flags::{
-    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_HIGH_RESERVE, LSF_LOW_RESERVE,
-    LSF_MPT_AUTHORIZED, LSF_MPT_CAN_ESCROW, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER,
-    LSF_MPT_LOCKED, LSF_MPT_REQUIRE_AUTH, TF_UNIVERSAL,
+    lsf_credential, LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_HIGH_RESERVE,
+    LSF_LOW_RESERVE, LSF_MPT_AUTHORIZED, LSF_MPT_CAN_ESCROW, LSF_MPT_CAN_TRADE,
+    LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED, LSF_MPT_REQUIRE_AUTH, TF_UNIVERSAL,
 };
 use crate::helpers::{
-    has_expired, is_frozen, is_global_frozen, is_mpt_frozen, is_pseudo_account, trust_create,
-    trust_delete, TrustCreateParams,
+    can_mpt_transfer, direct_send_no_fee, has_expired, is_frozen, is_global_frozen,
+    is_mpt_authorized, is_mpt_frozen, is_pseudo_account, trust_create, trust_delete, xrp_liquid,
+    TrustCreateParams,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -1017,6 +1020,478 @@ fn domain_keylet(id: Hash256) -> Keylet {
 }
 
 // ---------------------------------------------------------------------------
+// VaultDeposit (68)
+// ---------------------------------------------------------------------------
+
+/// `VaultDeposit` (`ttVAULT_DEPOSIT = 68`).
+///
+/// Share conversion uses [`Number`] where the asset total fits rippled's mantissa, and integer
+/// division where an integral total needs [`WideTotal`]. An overflow returns `tecPATH_DRY`, the
+/// same code rippled's `Number` throw becomes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VaultDeposit;
+
+fn amount_positive(amount: &STAmount) -> bool {
+    !amount.is_zero() && !amount.is_negative()
+}
+
+fn vault_phase_blocks_deposit(view: &dyn ReadView, vault: &STObject) -> bool {
+    if vault.get_u8(&sf::VAULT_KIND) != Some(VaultKind::ClosedEnded as u8) {
+        return false;
+    }
+    let now = view.parent_close_time();
+    let sub = vault.get_u32(&sf::SUBSCRIPTION_DATE).unwrap_or(0);
+    // Subscription includes `now == SubscriptionDate`. Investment starts strictly after.
+    if now <= sub {
+        return false;
+    }
+    true
+}
+
+fn domain_allows(
+    view: &dyn ReadView,
+    issuance: &STObject,
+    subject: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let Some(domain_id) = issuance.get_h256(&sf::DOMAIN_ID) else {
+        return Ok(TER::TecNoAuth);
+    };
+    if domain_id.is_zero() {
+        return Ok(TER::TecNoAuth);
+    }
+    let Some(domain) = read_entry(view, &domain_keylet(domain_id))? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    let Some(accepted) = domain.get_array(&sf::ACCEPTED_CREDENTIALS) else {
+        return Ok(TER::TecNoAuth);
+    };
+    let mut found_expired = false;
+    for (_, cred) in accepted.iter() {
+        let Some(issuer) = cred.get_account(&sf::ISSUER) else {
+            continue;
+        };
+        let Some(kind) = cred.get_vl(&sf::CREDENTIAL_TYPE) else {
+            continue;
+        };
+        let Some(sle) = read_entry(view, &Keylet::credential(subject, &issuer, kind))? else {
+            continue;
+        };
+        if has_expired(view, sle.get_u32(&sf::EXPIRATION)) {
+            found_expired = true;
+            continue;
+        }
+        if sle.is_flag(lsf_credential::LSF_ACCEPTED) {
+            return Ok(TER::TesSuccess);
+        }
+    }
+    Ok(if found_expired {
+        TER::TecExpired
+    } else {
+        TER::TecNoAuth
+    })
+}
+
+fn depositor_can_cover(
+    view: &dyn ReadView,
+    account: &AccountId,
+    amount: &STAmount,
+) -> Result<bool, TxEngineError> {
+    Ok(match amount.issue() {
+        Issue::Xrp => xrp_liquid(view, account, 0)? >= amount.mantissa(),
+        Issue::Iou { currency, issuer } => {
+            if *account == issuer {
+                true
+            } else {
+                let Some(line) = view.read(&Keylet::ripple_state(account, &issuer, &currency))?
+                else {
+                    return Ok(false);
+                };
+                match line.get_amount(&sf::BALANCE) {
+                    Some(bal) => {
+                        !bal.is_negative()
+                            && bal.mantissa() >= amount.mantissa()
+                            && bal.exponent() >= amount.exponent()
+                    }
+                    None => false,
+                }
+            }
+        }
+        Issue::Mpt { mpt_id } => {
+            let iss_k = Keylet::mptoken_issuance(&mpt_id);
+            let Some(tok) = view.read(&Keylet::mptoken(&iss_k.key, account))? else {
+                return Ok(false);
+            };
+            tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0) >= amount.mantissa()
+        }
+    })
+}
+
+fn wide_to_number(total: WideTotal) -> Result<Number, ()> {
+    if total.m == 0 {
+        return Ok(Number::ZERO);
+    }
+    let m = i64::try_from(total.m).map_err(|_| ())?;
+    Number::new(m, total.e).map_err(|_| ())
+}
+
+fn shares_from_assets(
+    vault: &STObject,
+    issuance: &STObject,
+    assets: &STAmount,
+) -> Result<STAmount, TER> {
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).ok_or(TER::TecInternal)?.0;
+    let scale = i32::from(vault.get_u8(&sf::SCALE).unwrap_or(0));
+    let total = get_assets_total(vault).map_err(|_| TER::TecInternal)?;
+    if total.is_zero() {
+        let shares_n = Number::new(
+            i64::try_from(assets.mantissa()).map_err(|_| TER::TecPathDry)?,
+            i32::from(assets.exponent()) + scale,
+        )
+        .map_err(|_| TER::TecPathDry)?;
+        return shares_to_mpt(share_id, shares_n);
+    }
+    if assets.exponent() == 0 && matches!(assets.issue(), Issue::Xrp | Issue::Mpt { .. }) {
+        if let Some(shares) = integral_shares(&total, issuance, assets.mantissa()) {
+            return STAmount::mpt(shares, false, share_id).map_err(|_| TER::TecPathDry);
+        }
+    }
+    let share_total = Number::from_amount(
+        &STAmount::mpt(
+            issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0),
+            false,
+            share_id,
+        )
+        .map_err(|_| TER::TecPathDry)?,
+    );
+    let asset_total = wide_to_number(total).map_err(|_| TER::TecPathDry)?;
+    if asset_total.is_zero() {
+        return Err(TER::TecPathDry);
+    }
+    let shares_n = share_total
+        .mul_round(Number::from_amount(assets), RoundingMode::TowardsZero)
+        .map_err(|_| TER::TecPathDry)?
+        .div_round(asset_total, RoundingMode::TowardsZero)
+        .map_err(|_| TER::TecPathDry)?;
+    shares_to_mpt(share_id, shares_n)
+}
+
+fn integral_shares(total: &WideTotal, issuance: &STObject, assets: u64) -> Option<u64> {
+    let denom = wide_as_u128(total)?;
+    if denom == 0 {
+        return None;
+    }
+    let outstanding = u128::from(issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0));
+    let shares = outstanding.checked_mul(u128::from(assets))? / denom;
+    u64::try_from(shares).ok()
+}
+
+fn wide_as_u128(total: &WideTotal) -> Option<u128> {
+    if total.m == 0 {
+        return Some(0);
+    }
+    if total.e >= 0 {
+        10u128.checked_pow(total.e as u32)?.checked_mul(total.m)
+    } else {
+        let div = 10u128.checked_pow((-total.e) as u32)?;
+        Some(total.m / div)
+    }
+}
+
+fn shares_to_mpt(share_id: [u8; 24], shares: Number) -> Result<STAmount, TER> {
+    if shares.is_negative() || shares.is_zero() {
+        return STAmount::mpt(0, false, share_id).map_err(|_| TER::TecInternal);
+    }
+    let exp = shares.exponent();
+    let mag = shares.mantissa().unsigned_abs();
+    let value = if exp == 0 {
+        mag
+    } else if exp > 0 {
+        mag.checked_mul(10u64.checked_pow(exp as u32).ok_or(TER::TecPathDry)?)
+            .ok_or(TER::TecPathDry)?
+    } else {
+        mag / 10u64.checked_pow((-exp) as u32).ok_or(TER::TecPathDry)?
+    };
+    STAmount::mpt(value, false, share_id).map_err(|_| TER::TecPathDry)
+}
+
+fn assets_from_shares(
+    vault: &STObject,
+    issuance: &STObject,
+    shares: &STAmount,
+) -> Result<STAmount, TER> {
+    let asset = vault_asset(vault).map_err(|_| TER::TecInternal)?;
+    let scale = i32::from(vault.get_u8(&sf::SCALE).unwrap_or(0));
+    let total = get_assets_total(vault).map_err(|_| TER::TecInternal)?;
+    if total.is_zero() {
+        let n = Number::new(
+            i64::try_from(shares.mantissa()).map_err(|_| TER::TecPathDry)?,
+            i32::from(shares.exponent()) - scale,
+        )
+        .map_err(|_| TER::TecPathDry)?;
+        return n
+            .to_stamount(asset, RoundingMode::TowardsZero)
+            .map_err(|_| TER::TecPathDry);
+    }
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).ok_or(TER::TecInternal)?.0;
+    let share_total = Number::from_amount(
+        &STAmount::mpt(
+            issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0),
+            false,
+            share_id,
+        )
+        .map_err(|_| TER::TecPathDry)?,
+    );
+    if share_total.is_zero() {
+        return Err(TER::TecPathDry);
+    }
+    let asset_total = wide_to_number(total).map_err(|_| TER::TecPathDry)?;
+    let assets_n = asset_total
+        .mul_round(Number::from_amount(shares), RoundingMode::TowardsZero)
+        .map_err(|_| TER::TecPathDry)?
+        .div_round(share_total, RoundingMode::TowardsZero)
+        .map_err(|_| TER::TecPathDry)?;
+    assets_n
+        .to_stamount(asset, RoundingMode::TowardsZero)
+        .map_err(|_| TER::TecPathDry)
+}
+
+fn credit_vault_cash(vault: &mut STObject, delta: &STAmount) -> Result<TER, TxEngineError> {
+    if vault_version(vault) == VaultVersion::FixedPrecision {
+        return Ok(TER::TecPathDry);
+    }
+    let add = Number::from_amount(delta);
+    for field in [sf::ASSETS_TOTAL, sf::ASSETS_AVAILABLE] {
+        let cur = vault_number(vault, &field)?;
+        let sum = match cur.add_round(add, RoundingMode::Downward) {
+            Ok(n) => n,
+            Err(_) => return Ok(TER::TecPathDry),
+        };
+        vault.set_number(field, st_number(sum))?;
+    }
+    Ok(TER::TesSuccess)
+}
+
+impl VaultDeposit {
+    fn preclaim_inner(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {
+        let vault_id = ctx
+            .tx
+            .get_h256(&sf::VAULT_ID)
+            .ok_or(TxEngineError::MissingField("VaultID"))?;
+        let Some(vault) = read_entry(ctx.view, &vault_keylet(vault_id))? else {
+            return Ok(TER::TecNoEntry);
+        };
+        let account = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let amount = ctx
+            .tx
+            .get_amount(&sf::AMOUNT)
+            .ok_or(TxEngineError::MissingField("Amount"))?;
+        let asset = vault_asset(&vault)?;
+        if amount.issue() != asset {
+            return Ok(TER::TecWrongAsset);
+        }
+        let pseudo = vault
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        if let Issue::Mpt { mpt_id } = asset {
+            let ter = can_mpt_transfer(ctx.view, &mpt_id, &account, &pseudo)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+        }
+        let share_id = vault
+            .get_h192(&sf::SHARE_MPT_ID)
+            .ok_or(TxEngineError::MissingField("ShareMPTID"))?
+            .0;
+        if (Issue::Mpt { mpt_id: share_id }) == amount.issue() {
+            return Ok(TER::TefInternal);
+        }
+        let Some(issuance) = read_entry(ctx.view, &Keylet::mptoken_issuance(&share_id))? else {
+            return Ok(TER::TefInternal);
+        };
+        if issuance.is_flag(LSF_MPT_LOCKED) {
+            return Ok(TER::TefInternal);
+        }
+        if ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0) {
+            if is_asset_frozen(ctx.view, &account, &asset)? {
+                return Ok(if matches!(asset, Issue::Iou { .. }) {
+                    TER::TecFrozen
+                } else {
+                    TER::TecLocked
+                });
+            }
+            if is_mpt_frozen(ctx.view, &account, &share_id)? {
+                return Ok(TER::TecLocked);
+            }
+        } else if is_asset_frozen(ctx.view, &account, &asset)? {
+            return Ok(if matches!(asset, Issue::Iou { .. }) {
+                TER::TecFrozen
+            } else {
+                TER::TecLocked
+            });
+        } else if is_mpt_frozen(ctx.view, &account, &share_id)? {
+            return Ok(TER::TecLocked);
+        }
+        if vault.is_flag(LSF_VAULT_PRIVATE) && Some(account) != vault.get_account(&sf::OWNER) {
+            let ter = domain_allows(ctx.view, &issuance, &account)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+        }
+        if let Issue::Mpt { mpt_id } = asset {
+            let ter = is_mpt_authorized(ctx.view, &account, &mpt_id, false)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+        }
+        if ctx
+            .view
+            .rules()
+            .enabled(&feature_ids::LENDING_PROTOCOL_V1_1)
+            && vault_phase_blocks_deposit(ctx.view, &vault)
+        {
+            return Ok(TER::TecExpired);
+        }
+        if !depositor_can_cover(ctx.view, &account, &amount)? {
+            return Ok(TER::TecInsufficientFunds);
+        }
+        Ok(TER::TesSuccess)
+    }
+}
+
+impl Transactor for VaultDeposit {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if !ctx.rules.enabled(&feature_ids::SINGLE_ASSET_VAULT)
+            || !ctx.rules.enabled(&feature_ids::MP_TOKENS_V1)
+        {
+            return TER::TemDisabled;
+        }
+        TER::TesSuccess
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        let Some(id) = ctx.tx.get_h256(&sf::VAULT_ID) else {
+            return TER::TemMalformed;
+        };
+        if id.is_zero() {
+            return TER::TemMalformed;
+        }
+        match ctx.tx.get_amount(&sf::AMOUNT) {
+            Some(amount) if amount_positive(&amount) => TER::TesSuccess,
+            Some(_) => TER::TemBadAmount,
+            None => TER::TemMalformed,
+        }
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        match Self::preclaim_inner(ctx) {
+            Ok(ter) => ter,
+            Err(_) => TER::TefException,
+        }
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let vault_id = ctx
+            .tx
+            .get_h256(&sf::VAULT_ID)
+            .ok_or(TxEngineError::MissingField("VaultID"))?;
+        let Some(mut vault) = ctx.view.peek(&vault_keylet(vault_id))? else {
+            return Ok(TER::TefInternal);
+        };
+        let account = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let offered = ctx
+            .tx
+            .get_amount(&sf::AMOUNT)
+            .ok_or(TxEngineError::MissingField("Amount"))?;
+        if !amount_positive(&offered) {
+            return Ok(TER::TecInternal);
+        }
+        let share_id = vault
+            .get_h192(&sf::SHARE_MPT_ID)
+            .ok_or(TxEngineError::MissingField("ShareMPTID"))?
+            .0;
+        let Some(issuance) = ctx.view.read(&Keylet::mptoken_issuance(&share_id))? else {
+            return Ok(TER::TefInternal);
+        };
+        let pseudo = vault
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let owner = vault.get_account(&sf::OWNER);
+        if vault.is_flag(LSF_VAULT_PRIVATE) && Some(account) != owner {
+            let ter = mptoken_issuer_authorize(ctx.view, &share_id, &pseudo, &account)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+        } else if ctx
+            .view
+            .read(&Keylet::mptoken(
+                &Keylet::mptoken_issuance(&share_id).key,
+                &account,
+            ))?
+            .is_none()
+        {
+            let ter = mptoken_holder_create(ctx.view, ctx.pre_fee_balance, &share_id, &account)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+        }
+
+        let shares = match shares_from_assets(&vault, &issuance, &offered) {
+            Ok(shares) => shares,
+            Err(ter) => return Ok(ter),
+        };
+        if shares.is_zero() {
+            return Ok(TER::TecPrecisionLoss);
+        }
+        let deposited = match assets_from_shares(&vault, &issuance, &shares) {
+            Ok(assets) => assets,
+            Err(ter) => return Ok(ter),
+        };
+        if deposited.is_negative() || deposited > offered {
+            return Ok(TER::TecInternal);
+        }
+        if deposited.is_zero() {
+            return Ok(TER::TecPrecisionLoss);
+        }
+
+        let ter = credit_vault_cash(&mut vault, &deposited)?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
+        }
+        let maximum = vault_number(&vault, &sf::ASSETS_MAXIMUM)?;
+        if !maximum.is_zero() {
+            let total = get_assets_total(&vault)?;
+            let max_wide = WideTotal::from_st(st_number(maximum))?;
+            if !total.lt(max_wide) && total != max_wide {
+                return Ok(TER::TecLimitExceeded);
+            }
+        }
+        ctx.view.update(vault_keylet(vault_id).key, vault.clone())?;
+
+        let ter = direct_send_no_fee(ctx.view, &account, &pseudo, &deposited)?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
+        }
+        let ter = direct_send_no_fee(ctx.view, &pseudo, &account, &shares)?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
+        }
+        let asset = vault_asset(&vault)?;
+        let ter = associate_vault_asset(&mut vault, asset)?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
+        }
+        ctx.view.update(vault_keylet(vault_id).key, vault)?;
+        Ok(TER::TesSuccess)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // VaultSet (66)
 // ---------------------------------------------------------------------------
 
@@ -1521,10 +1996,11 @@ mod tests {
     /// Fails if the SingleAssetVault gate is removed from any wired `check_extra_features`.
     #[test]
     fn check_extra_features_gates_on_single_asset_vault() {
-        let wired: [(&dyn Transactor, TransactionType); 3] = [
+        let wired: [(&dyn Transactor, TransactionType); 4] = [
             (&VaultCreate, TransactionType::VaultCreate),
             (&VaultSet, TransactionType::VaultSet),
             (&VaultDelete, TransactionType::VaultDelete),
+            (&VaultDeposit, TransactionType::VaultDeposit),
         ];
         for (t, tt) in wired {
             assert_eq!(extra_features(t, tt, false), TER::TemDisabled, "{tt:?} off");

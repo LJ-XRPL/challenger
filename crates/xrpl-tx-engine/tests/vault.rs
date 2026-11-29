@@ -109,6 +109,10 @@ fn gate_tx(tt: TransactionType, a: &Acct) -> STObject {
         TransactionType::VaultCreate => tx.set_issue(sf::ASSET, Issue::Xrp).unwrap(),
         _ => tx.set_h256(sf::VAULT_ID, Hash256([9u8; 32])).unwrap(),
     }
+    if tt == TransactionType::VaultDeposit {
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(1).unwrap())
+            .unwrap();
+    }
     if tt == TransactionType::VaultSet {
         tx.set_vl(sf::DATA, vec![1]).unwrap();
     }
@@ -116,10 +120,11 @@ fn gate_tx(tt: TransactionType, a: &Acct) -> STObject {
     tx
 }
 
-const WIRED: [TransactionType; 3] = [
+const WIRED: [TransactionType; 4] = [
     TransactionType::VaultCreate,
     TransactionType::VaultSet,
     TransactionType::VaultDelete,
+    TransactionType::VaultDeposit,
 ];
 
 #[test]
@@ -158,7 +163,6 @@ fn wired_vault_types_are_temdisabled_without_the_amendment() {
 #[test]
 fn deposit_withdraw_clawback_stay_unwired() {
     for tt in [
-        TransactionType::VaultDeposit,
         TransactionType::VaultWithdraw,
         TransactionType::VaultClawback,
     ] {
@@ -241,6 +245,46 @@ fn vault_create_xrp_transaction_is_good() {
         .unwrap()
         .is_some());
     assert_eq!(owner_count(&view, &owner.id), 3);
+}
+
+/// First XRP deposit into an empty public vault mints shares 1:1 at scale 0.
+#[test]
+fn vault_deposit_xrp_mints_shares() {
+    let owner = acct(3);
+    let mut view = ledger(vault_rules(true), &[(owner.id, 1000 * XRP, 0)]);
+    assert_eq!(
+        run(&mut view, create_tx(&owner, 1, Issue::Xrp), &owner),
+        TER::TesSuccess
+    );
+    let vault_k = Keylet::vault(&owner.id, 1);
+    let deposit = 10 * XRP;
+    let mut tx = base_tx(TransactionType::VaultDeposit, &owner, 2, 0);
+    tx.set_h256(sf::VAULT_ID, vault_k.key).unwrap();
+    tx.set_amount(sf::AMOUNT, STAmount::xrp(deposit).unwrap())
+        .unwrap();
+    assert_eq!(run(&mut view, tx, &owner), TER::TesSuccess);
+
+    let vault = view.read(&vault_k).unwrap().expect("vault");
+    let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+    let share = vault.get_h192(&sf::SHARE_MPT_ID).unwrap();
+    let iss = view
+        .read(&Keylet::mptoken_issuance(&share.0))
+        .unwrap()
+        .expect("issuance");
+    assert_eq!(iss.get_u64(&sf::OUTSTANDING_AMOUNT), Some(deposit));
+    let holding = view
+        .read(&Keylet::mptoken(
+            &Keylet::mptoken_issuance(&share.0).key,
+            &owner.id,
+        ))
+        .unwrap()
+        .expect("shares");
+    assert_eq!(holding.get_u64(&sf::MPT_AMOUNT), Some(deposit));
+    let pseudo_bal = read_account(&view, &pseudo).unwrap().unwrap();
+    assert_eq!(
+        pseudo_bal.get_amount(&sf::BALANCE),
+        Some(STAmount::xrp(deposit).unwrap())
+    );
 }
 
 /// rippled: testCreateFailXRP "explicitly select withdrawal policy".

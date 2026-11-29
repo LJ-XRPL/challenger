@@ -1,6 +1,6 @@
 //! XRPL transaction transactors and unified dispatch engine.
 //!
-//! Declares 59 wired XRPL transaction types and exposes [`TransactionEngine`],
+//! Declares 60 wired XRPL transaction types and exposes [`TransactionEngine`],
 //! [`apply_transaction`], and batch/delegation dispatch helpers.
 
 pub mod account_delete;
@@ -68,7 +68,7 @@ pub use signer_list_set::SignerListSet;
 pub use sponsor::SponsorshipSet;
 pub use ticket_create::TicketCreate;
 pub use trust_set::TrustSet;
-pub use vault::{VaultCreate, VaultDelete, VaultSet};
+pub use vault::{VaultCreate, VaultDelete, VaultDeposit, VaultSet};
 
 use xrpl_codec::{sf, transaction_id, CodecError, STObject, TransactionType};
 use xrpl_crypto::Hash256;
@@ -139,6 +139,7 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
         TransactionType::VaultCreate => Some(&VaultCreate),
         TransactionType::VaultSet => Some(&VaultSet),
         TransactionType::VaultDelete => Some(&VaultDelete),
+        TransactionType::VaultDeposit => Some(&VaultDeposit),
         TransactionType::LoanBrokerSet => Some(&LoanBrokerSet),
         TransactionType::SponsorshipSet => Some(&SponsorshipSet),
         TransactionType::Batch => Some(&Batch),

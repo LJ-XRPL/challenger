@@ -1,8 +1,8 @@
 # Transaction types
 
-`xrpl_tx_engine::tx::transactor_for` is the dispatch table. It maps `xrpl_codec::TransactionType` to a `&'static dyn Transactor`. The match has **59** arms that return `Some`. Every other variant, including codec types that are not listed below, hits `_ => None`. `TransactionEngine::apply` then returns `TemDisabled` without running the pipeline. An unrecognized `u16` never reaches `transactor_for`; `TransactionType::from_u16` fails and apply returns `TemUnknown`.
+`xrpl_tx_engine::tx::transactor_for` is the dispatch table. It maps `xrpl_codec::TransactionType` to a `&'static dyn Transactor`. The match has **60** arms that return `Some`. Every other variant, including codec types that are not listed below, hits `_ => None`. `TransactionEngine::apply` then returns `TemDisabled` without running the pipeline. An unrecognized `u16` never reaches `transactor_for`; `TransactionType::from_u16` fails and apply returns `TemUnknown`.
 
-The eight types added after the table below was written are wired and are not in that table: `VaultCreate`, `VaultSet`, `VaultDelete`, `LoanBrokerSet`, `SponsorshipSet`, `ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, `ConfidentialMPTHolderKeyUpdate`. Where this table and `docs/STATUS.md` disagree, STATUS.md wins.
+The nine types added after the table below was written are wired and are not in that table: `VaultCreate`, `VaultSet`, `VaultDelete`, `VaultDeposit`, `LoanBrokerSet`, `SponsorshipSet`, `ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, `ConfidentialMPTHolderKeyUpdate`. Where this table and `docs/STATUS.md` disagree, STATUS.md wins.
 
 Gating below is only what the transactor's `check_extra_features` or `preflight` actually returns. A dash means this crate does not reject the type for a missing amendment. Behavioral amendments (fee math, flag masks, keylet field fixes) are not listed unless they return `TemDisabled` or `TemInvalidFlag`.
 

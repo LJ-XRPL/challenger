@@ -1,6 +1,6 @@
 # xrpl-tx-engine
 
-Deterministic XRPL transaction engine: `OpenView` / `ApplyView` / `Sandbox`, canonical `Keylet`s, the `TER` code set, a 96-entry amendment table, directory and fee helpers, 25 post-apply invariant checks, and a four-stage `Transactor` pipeline. `transactor_for` dispatches 59 transaction types. Anything else returns `None`, and `TransactionEngine::apply` reports `TemDisabled`.
+Deterministic XRPL transaction engine: `OpenView` / `ApplyView` / `Sandbox`, canonical `Keylet`s, the `TER` code set, a 96-entry amendment table, directory and fee helpers, 25 post-apply invariant checks, and a four-stage `Transactor` pipeline. `transactor_for` dispatches 60 transaction types. Anything else returns `None`, and `TransactionEngine::apply` reports `TemDisabled`.
 
 It sits on layer 3. `Cargo.toml` depends only on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap`. It does not depend on `xrpl-consensus`. Consensus asks a `LedgerExecutor` to close a ledger; the validator implements that trait by calling this crate. Do not add a dependency from `xrpl-consensus` to `xrpl-tx-engine`.
 
@@ -95,7 +95,7 @@ After a successful or fee-claiming apply, `enforce_invariants` runs the checks i
 
 ## Known limits
 
-- 59 types are dispatched. Still unwired, so they apply as `TemDisabled`: `VaultDeposit`, `VaultWithdraw`, `VaultClawback`, every lending type except `LoanBrokerSet`, `SponsorshipTransfer`, `ConfidentialMPTConvert`, `ConfidentialMPTConvertBack`, `ConfidentialMPTSend`, `ConfidentialMPTClawback`, plus XChain and the hook/nickname placeholders. Wired does not mean a public-ledger follow is safe. Deposit, withdraw, clawback, and the lending math types were left unwired because a partial apply would disagree with `rippled`.
+- 60 types are dispatched. Still unwired, so they apply as `TemDisabled`: `VaultWithdraw`, `VaultClawback`, every lending type except `LoanBrokerSet`, `SponsorshipTransfer`, `ConfidentialMPTConvert`, `ConfidentialMPTConvertBack`, `ConfidentialMPTSend`, `ConfidentialMPTClawback`, plus XChain and the hook/nickname placeholders. Wired does not mean a public-ledger follow is safe. Withdraw, clawback, and the lending math types were left unwired because a partial apply would disagree with `rippled`. `VaultDeposit` is wired and locally verified for a first XRP deposit into an empty public vault; a FixedPrecision cash credit still returns `tecPATH_DRY`.
 - Amendment gates are whatever `check_extra_features` / `preflight` return. Several long-enabled families (escrow, payment channels, checks, NFToken mint/burn/offer, account delete) have no type-level `TemDisabled` gate in this crate. Whether that matches current rippled for retired amendments was not re-checked here.
 - `InvariantScope`'s doc comment says 11 protocol invariants; `enforce_invariants` runs 25 checks.
 - Not proven against XRPL mainnet or testnet. Local tests and rippled-derived vectors are not a livenet proof.

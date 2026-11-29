@@ -35,7 +35,7 @@ The HTTP port has no password. `submit`, `feature`, and `consensus_info` require
 | [`xrpl-nodestore`](crates/xrpl-nodestore) | Content-addressed object store (memory and append-only file) and ledger persistence |
 | [`xrpl-overlay`](crates/xrpl-overlay) | Peer framing, protobuf wire codec, `XRPL/2.2` and `XRPL/2.3` handshake, TLS 1.2/1.3 transport, peer manager |
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
-| [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 59 transaction types, invariant checks, the amendment table |
+| [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 60 transaction types, invariant checks, the amendment table |
 | [`xrpl-validator`](crates/xrpl-validator) | The node: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
 | [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
 

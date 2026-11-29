@@ -40,7 +40,7 @@ Ledger views (`ReadView`, `OpenView`, `ApplyView`, `Sandbox`, `PaymentSandbox`),
 
 `AMENDMENTS_96` in `crates/xrpl-tx-engine/src/amendments.rs` lists 96 amendments, all with `supported: true`, aligned with `fixtures/mainnet-features.txt`. `EXTRA_KNOWN_AMENDMENTS` lists 18 further names from `rippled`'s feature table. Five of those are `supported: false` (listed under gap (h)).
 
-`transactor_for` in `crates/xrpl-tx-engine/src/tx/mod.rs` wires 59 transaction types. That includes the previous 51, plus `VaultCreate`, `VaultSet`, `VaultDelete`, `LoanBrokerSet`, `SponsorshipSet`, `ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, and `ConfidentialMPTHolderKeyUpdate`. Any other `TransactionType` returns `None` and preflight yields `TemDisabled`.
+`transactor_for` in `crates/xrpl-tx-engine/src/tx/mod.rs` wires 60 transaction types. That includes the previous 51, plus `VaultCreate`, `VaultSet`, `VaultDelete`, `VaultDeposit`, `LoanBrokerSet`, `SponsorshipSet`, `ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, and `ConfidentialMPTHolderKeyUpdate`. Any other `TransactionType` returns `None` and preflight yields `TemDisabled`. `VaultDeposit` is locally verified for a first XRP deposit into an empty public vault. A FixedPrecision vault cash credit still returns `tecPATH_DRY`.
 
 Payment path execution for a transaction that already carries paths is in `src/tx/flow.rs`. That is not a path-finding RPC.
 
@@ -213,7 +213,7 @@ All 96 entries in `AMENDMENTS_96` (`crates/xrpl-tx-engine/src/amendments.rs`) ha
 
 `supported: true` is not the same as a wired transactor. `transactor_for` (`crates/xrpl-tx-engine/src/tx/mod.rs`) does not handle, and therefore returns `TemDisabled` for:
 
-- `VaultDeposit`, `VaultWithdraw`, `VaultClawback` (`VaultCreate`, `VaultSet`, and `VaultDelete` are wired)
+- `VaultWithdraw`, `VaultClawback` (`VaultCreate`, `VaultSet`, `VaultDelete`, and `VaultDeposit` are wired)
 - `LoanBrokerDelete`, `LoanBrokerCoverDeposit`, `LoanBrokerCoverWithdraw`, `LoanBrokerCoverClawback`, `LoanSet`, `LoanDelete`, `LoanManage`, `LoanPay` (`LoanBrokerSet` is wired)
 - `ConfidentialMPTConvert`, `ConfidentialMPTConvertBack`, `ConfidentialMPTSend`, `ConfidentialMPTClawback` (`ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, and `ConfidentialMPTHolderKeyUpdate` are wired)
 - `SponsorshipTransfer` (`SponsorshipSet` is wired)
