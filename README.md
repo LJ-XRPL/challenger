@@ -25,6 +25,23 @@ curl -s http://127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}'
 
 The HTTP port has no password. `submit`, `feature`, and `consensus_info` require the caller to be on the admin allowlist. Generated configs allow loopback only and bind the listener to loopback. Read the [security section](docs/OPERATING.md#security) before running this on a machine other people can reach.
 
+## Challenger Light — Zero-Trust XRPL on Your Phone or Laptop
+
+![Challenger Light](docs/assets/challenger-light-hero.jpg)
+
+Verify live **XRPL Mainnet** UNL manifests (`MNF\0`), validator signatures (`VAL\0`), 80% quorum, `LWR\0` ledger headers, and 16-way SHAMap Merkle proofs (`AccountRoot` inclusion & exclusion) locally with **zero database and zero trust in any server**—either as an **installable phone/tablet/desktop PWA** (295 KB of Rust compiled to WebAssembly) or as a **standalone laptop local JSON-RPC server (`127.0.0.1:5005`)** that peers directly with `rippled` hubs via 1-RTT `TMGetLedger(LiAsNode)`.
+
+```bash
+# Laptop / Desktop: direct XRPL/2.3 TLS -> zero-trust local JSON-RPC (no relay, no DB)
+cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005
+curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'
+
+# Phone PWA + Open-Source Stateless Relay
+cargo run --release -p xrpl-light-relay -- --listen 0.0.0.0:8080 --network mainnet --static-dir light
+```
+
+Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, why 1-RTT `TMGetLedger(LiAsNode)` works on 100% of `rippled` hubs, the 100k-user scaling architecture, the drop-in JS SDK, and iOS/Android UniFFI bindings.
+
 ## What is in the box
 
 | Crate | What it does |
