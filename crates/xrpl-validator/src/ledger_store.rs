@@ -743,6 +743,11 @@ impl LedgerManager {
             .snapshots_by_hash
             .get(&self.lcl_hash)
             .or_else(|| self.snapshots_by_hash.get(&self.validated_hash))
+            .or_else(|| {
+                self.snapshots_by_hash
+                    .values()
+                    .max_by_key(|s| s.header.ledger_seq)
+            })
             .map(|s| &s.state_map);
         let Some(mut snap) =
             xrpl_nodestore::load_ledger_with_base(self.store.as_ref(), &hash.0, base_state)?
@@ -1286,11 +1291,11 @@ impl LedgerManager {
         } = persisted;
         let seq = header.ledger_seq;
 
-        // Cache ledgers within the recent tip window so same-seq and 1..=4-ledger
-        // WrongLedger fork recoveries never drop their freshly-acquired CoW tree and
-        // trigger a full `load_ledger` disk reload in `new_open_view()`.
-        if !already_validated
-            && seq >= self.lcl_seq.saturating_sub(ACQUIRED_TIP_CACHE_WINDOW)
+        // Cache ledgers within the recent tip window (including already-validated
+        // preferred ledgers!) so WrongLedger fork/catchup switches never drop their
+        // freshly-acquired CoW tree and trigger a 10 GiB `load_ledger` disk reload
+        // in `new_open_view()` 1ms later.
+        if seq >= self.lcl_seq.saturating_sub(ACQUIRED_TIP_CACHE_WINDOW)
             && !self.snapshots_by_hash.contains_key(&hash)
         {
             let snap = LedgerSnapshot {
