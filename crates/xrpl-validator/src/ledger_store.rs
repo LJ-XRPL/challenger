@@ -1594,12 +1594,12 @@ impl LedgerManager {
             let Some(header) = self.get_header(&hash) else {
                 continue;
             };
-            // Leaf counts come from resident trees only. Reading an old ledger back
-            // from the store for a count would load its whole state on every poll.
+            // Avoid O(N) full-tree `SHAMap::len()` walks over 20M-entry Mainnet state
+            // maps inside the 500ms telemetry tick (`tx_map` is tiny and safe to count).
             let (state_leaf_count, tx_leaf_count) = self
                 .snapshots_by_hash
                 .get(&hash)
-                .map_or((0, 0), |snap| (snap.state_map.len(), snap.tx_map.len()));
+                .map_or((0, 0), |snap| (0, snap.tx_map.len()));
             let burned_drops = self.last_burned_drops(&header);
             history.push(LedgerHistoryEntry {
                 ledger_seq: header.ledger_seq,

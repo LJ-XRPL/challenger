@@ -3200,7 +3200,9 @@ fn header_to_summary(
             close_agreed: h.close_agree(),
             accepted: h.accepted,
             validated: h.validated,
-            state_leaf_count: snap.map_or(0, |s| s.state_map.len()),
+            // Avoid O(N) full-tree `SHAMap::len()` walks over 20M-entry Mainnet state
+            // maps inside the 500ms telemetry tick.
+            state_leaf_count: 0,
             tx_leaf_count: snap.map_or(0, |s| s.tx_map.len()),
         },
         None => LedgerSummary {

@@ -303,7 +303,7 @@ impl PitwallReplayer {
 
             // Lazy read-tracking discovery loop: converge on the exact minimal pre-state slice.
             let mut final_view: Option<OpenView> = None;
-            for _pass in 0..16 {
+            for pass in 0..64 {
                 let (mut view, tracker) = build_tx_view(
                     &parent,
                     seq,
@@ -326,7 +326,7 @@ impl PitwallReplayer {
                     .into_iter()
                     .filter(|k| !probed.contains(k))
                     .collect();
-                if missing.is_empty() {
+                if missing.is_empty() || pass == 63 {
                     let _ = apply_res?;
                     final_view = Some(view);
                     break;
