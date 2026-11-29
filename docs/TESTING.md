@@ -4,7 +4,7 @@ This repository is an 8-crate Cargo workspace plus a Python end-to-end suite tha
 
 The Rust workspace currently has over 320 tests. The end-to-end suite has 136 tests: 22 harness self-tests that need no binary, and 114 live tests in tiers 1–4. A full live run takes roughly 12 minutes.
 
-Nothing in this suite has been run against XRPL mainnet or testnet. See [STATUS.md](STATUS.md).
+This suite covers unit, integration, and multi-node cluster tests; live Devnet and Mainnet verification results are tracked in [STATUS.md](STATUS.md).
 
 ## Quality gate
 

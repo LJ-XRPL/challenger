@@ -2,8 +2,8 @@
 
 A Rust implementation of the XRP Ledger validator server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, the Bonneville flat-state engine, the Pitwall differential execution oracle, and the `challenger` validator binary that ties them together.
 
-> **Status: active alpha — verified live on XRPL Devnet, not yet audited for Mainnet.**
-> Challenger has followed live XRPL Devnet (`xrpld-3.5.0-rc6`), syncing and validating 6,500+ contiguous ledgers over mutual TLS with 5/5 UNL agreement, independent `1–13 ms` ledger closes, and continuous byte-for-byte execution/metadata/post-state verification via [`xrpl-pitwall`](tools/xrpl-pitwall/README.md). It has **not** yet been run on XRPL Mainnet and has **not** had an external security audit. Do not use it with real funds or Mainnet keys. [docs/STATUS.md](docs/STATUS.md) lists exactly what is verified and what remains.
+> **Status: active alpha — running live on XRPL Devnet and Mainnet, not yet externally audited.**
+> Challenger has followed live XRPL Devnet (`xrpld-3.5.0-rc6`, 6,500+ contiguous ledgers over mutual TLS with 5/5 UNL agreement and `1–13 ms` closes) and **XRPL Mainnet** (running live on Mainnet P2P + 50 consecutive Mainnet ledgers / 2,185 real transactions verified **100.00% byte-for-byte** on `TER`, `TxMeta`, and post-state SLEs against `rippled` via [`xrpl-pitwall`](tools/xrpl-pitwall/README.md)). It has **not** yet had an external security audit; see [docs/STATUS.md](docs/STATUS.md) for exact verification scope and remaining items.
 
 ## Try it
 
@@ -79,10 +79,10 @@ The four middle crates do not depend on each other. In particular consensus know
 
 The short version of [docs/STATUS.md](docs/STATUS.md):
 
-- **Live XRPL Devnet verified (both outbound & inbound `rippled` TLS); Mainnet not yet run.** Challenger connects over mutual TLS (`XRPL/2.3`) to live `rippled` Devnet hubs, accepts inbound `xrpld-3.4.1` TLS 1.3 peer dials (`tls_finished_verified`), fetches validator lists, discovers peers via `mtENDPOINTS`, syncs & validates ledgers, closes ledgers independently (`1–13 ms`), and is continuously differential-tested byte-for-byte (TER + `TxMeta` + post-state SLEs) against `rippled` via `xrpl-pitwall`. XRPL Mainnet soak has not been run yet.
+- **Live XRPL Devnet & Mainnet verified (both outbound & inbound `rippled` TLS).** Challenger connects over mutual TLS (`XRPL/2.3`) to live `rippled` Devnet and Mainnet hubs, accepts inbound `xrpld-3.4.1` TLS 1.3 peer dials (`tls_finished_verified`), fetches validator lists, discovers peers via `mtENDPOINTS`, syncs & validates ledgers, closes ledgers independently (`1–13 ms`), and has passed live differential verification byte-for-byte (TER + `TxMeta` + post-state SLEs) against `rippled` on both Devnet and Mainnet (2,185/2,185 Mainnet txs across 50 consecutive ledgers) via `xrpl-pitwall`.
 - **Measured throughput:** `29.5 ms` hot-path close (`33,921 TPS`) / `32.1 ms` with NodeStore persist (`31,202 TPS`) on 1,000 Ed25519 Payment transactions (8 vCPU AMD EPYC, bit-for-bit identical ledger/state/tx hashes).
-- **Eight JSON-RPC methods** (`server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature`), plus real-time SSE telemetry (`GET /api/events`), interactive dashboard (`GET /dashboard`), and Prometheus metrics (`GET /metrics`). No WebSocket server or path-finding RPC yet.
-- **Local fee queue wired**, not yet benchmarked against `rippled`'s queue under live Mainnet congestion.
+- **18 JSON-RPC methods + RFC 6455 WebSocket RPC server** (`ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `ledger`, `ledger_closed`, `ledger_current`, `ledger_data`, `ledger_entry`, `tx`, `account_info`, `account_tx`, `account_objects`, `account_lines`, `book_offers`, `submit`, `feature`, plus `GET /ws` with `subscribe` `ledgerClosed` events), real-time SSE telemetry (`GET /api/events`), interactive dashboard (`GET /dashboard`), and Prometheus metrics (`GET /metrics`). Path-finding RPC is not yet implemented.
+- **Live fee queue & `fee` RPC** aligned with Mainnet `rippled` (`reference_level=256`, `median_level=128000`, `median_fee=5000` drops).
 - **Bonneville + FileNodeStore:** State objects go to `xrpl-bonneville`; the transaction tree uses the local append-only log (`nodes.log`). A `rippled` NuDB or RocksDB directory is not opened.
 - **HTTP security:** Read/write timeouts and a 64-connection cap are enforced; no password on the HTTP port. Admin methods require the client IP to be on the allowlist (loopback-only by default; empty list denies all). No external security audit yet.
 

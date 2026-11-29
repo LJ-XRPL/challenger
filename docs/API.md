@@ -2,7 +2,7 @@
 
 What the `xrpl-validator` HTTP listener actually serves. The listener is started only when a config (or the no-file default) has an HTTP port. See [CONFIGURATION.md](CONFIGURATION.md) for how that port is chosen, and [OPERATING.md](OPERATING.md) for how to start a node.
 
-Scope: local nodes and local clusters. This is not a rippled wire-compatibility certificate, and it is not a mainnet or public-testnet API.
+Scope: Challenger JSON-RPC (18 methods), RFC 6455 WebSocket RPC (`/ws`), telemetry SSE (`/api/events`), and Prometheus metrics (`/metrics`). See [STATUS.md](STATUS.md) for current Devnet/Mainnet verification scope.
 
 There is no authentication on any route. See [OPERATING.md](OPERATING.md#security).
 

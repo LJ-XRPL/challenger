@@ -2,7 +2,7 @@
 
 `xrpl-rs` is a Rust reimplementation of an XRP Ledger server, organised as an eight-crate Cargo workspace (`Cargo.toml`, edition 2021, package version `0.1.0`, MIT licensed). The binary is `xrpl-validator` (`crates/xrpl-validator/src/main.rs`). Lower crates do not talk to the network. The validator is the only crate that wires them together.
 
-This tree is checked with local unit tests, vectors derived from `rippled`, and local multi-validator clusters (`crates/xrpl-validator/tests/validator_cluster.rs`, `crates/xrpl-consensus/tests/multi_validator.rs`, `e2e/`). It has not been proven against XRPL mainnet or testnet.
+Verified with workspace unit tests, `rippled`-derived vectors, multi-validator clusters (`crates/xrpl-validator/tests/validator_cluster.rs`, `crates/xrpl-consensus/tests/multi_validator.rs`, `e2e/`), live XRPL Devnet following, and live XRPL Mainnet peering & differential execution (`xrpl-pitwall`). See [STATUS.md](STATUS.md) for current scope and audit status.
 
 ## Crate graph
 

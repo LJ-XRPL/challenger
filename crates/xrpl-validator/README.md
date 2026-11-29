@@ -4,7 +4,7 @@ Layer-4 node: a library plus the `xrpl-validator` binary. It parses a rippled-st
 
 Workspace dependencies include the lower crates: `xrpl-crypto`, `xrpl-codec`, `xrpl-shamap`, `xrpl-nodestore`, `xrpl-overlay`, `xrpl-consensus`, `xrpl-tx-engine`, and `xrpl-bonneville`. Consensus still does not depend on the transaction engine. This crate is the trait boundary: `LedgerManager` implements `ConsensusAdaptor` (`close_ledger` / `close_ledger_with_outcome`, `get_ledger`, `get_tx_set`).
 
-Status: verified locally only (the tests in `tests/validator_cluster.rs`: standalone apply, five-node clusters, fork recovery, flag-ledger voting, TLS, and the init/dashboard/metrics path). Not proven against XRPL mainnet or testnet.
+Status: active alpha — running live on XRPL Devnet and Mainnet (plus full unit/cluster tests in `tests/validator_cluster.rs`). Not yet externally audited; see [docs/STATUS.md](../../docs/STATUS.md).
 
 ## Module map
 
@@ -173,4 +173,4 @@ A single node writes `xrpld.cfg` and `db/nudb` directly under `--dir`. The direc
 - `server_info` reports `io_latency_ms: 0`.
 - The production overlay’s outbound peer handshake was verified live against `rippled` on testnet and devnet. This does not establish public-network consensus or inbound peering from `rippled`. See [the live results](../../docs/STATUS.md).
 - A non-standalone idle interval is 15 seconds, with the resolution floor on, matching `rippled`. Standalone closes a quiet ledger after 2 seconds.
-- Not proven against XRPL mainnet or testnet.
+- Not yet externally audited (see `SECURITY.md`).

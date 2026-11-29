@@ -4,7 +4,7 @@ Sans-IO Ripple Consensus Protocol Algorithm (RCPA) state machine: open/establish
 
 It sits on layer 3. `Cargo.toml` depends only on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap`. It does not depend on `xrpl-tx-engine`. Closing a ledger is a `LedgerExecutor` / `ConsensusAdaptor` call that returns a header (and, optionally, which transactions applied). `xrpl-validator` implements that trait in `ledger_store.rs` and feeds the resulting `ConsensusAction`s back in. The engine itself does not apply transactions.
 
-Status: verified locally only (unit-level helpers and `tests/multi_validator.rs` on in-process clusters). Not proven against XRPL mainnet or testnet.
+Status: verified on in-process multi-validator clusters (`tests/multi_validator.rs`) and live XRPL Devnet/Mainnet peering & consensus following. Not yet externally audited.
 
 ## Module map
 
@@ -128,4 +128,4 @@ UNL quorum is `calculate_quorum`: `max(ceil(0.8 * effective_unl), ceil(0.6 * ful
 - This crate does not execute transactions, store ledgers, or speak the overlay. A wrong `LedgerExecutor` produces a wrong ledger hash even if the vote is right.
 - Default avalanche cutoffs are 50/65/75/85, not `ConsensusParms::rippled_modern()` (late 70, stuck 95). The validator binary uses the default table.
 - `quorum_override` bypasses the 80%/60% rule. The validator passes `--quorum` through as that override.
-- Not proven against XRPL mainnet or testnet, and not run against a live rippled UNL.
+- Multi-month Mainnet UNL partition/dispute behavior has not been externally audited yet.

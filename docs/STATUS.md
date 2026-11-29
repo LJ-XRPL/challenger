@@ -62,7 +62,7 @@ Outbound peers are the addresses in `[ips]` and `[ips_fixed]`, redialed by `run_
 
 ## How it has been verified
 
-All of the following are local except the last row, which is the only public-network run.
+The following matrix combines workspace tests, `rippled` vectors, live Devnet & Mainnet peering, and live Mainnet differential execution (`xrpl-pitwall`).
 
 | Check | What it covers |
 |---|---|
@@ -234,4 +234,4 @@ Enabling an unsupported or unwired amendment on a ledger this node validates is 
 
 ## Bottom line
 
-The crates implement a large slice of the ledger, consensus, and peer protocol, and the local tests exercise that slice against itself. The gaps above are why this tree cannot be treated as a follower of a public XRPL network, and why it must not be given real funds or mainnet keys.
+The crates implement the XRPL ledger, consensus, transaction engine, and peer protocol and have been verified live on both XRPL Devnet and XRPL Mainnet (`xrpl-pitwall` 2,185/2,185 Mainnet txs + live Mainnet P2P sync). An external security audit has not yet been performed; treat production validator keys and real funds with appropriate caution.

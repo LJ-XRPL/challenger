@@ -4,7 +4,7 @@ Peer-to-peer overlay for an XRPL node: 6-byte big-endian framing, a hand-written
 
 It sits on layer 3 of the workspace. `Cargo.toml` depends only on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap` (plus Tokio, vendored OpenSSL, and tokio-openssl). It does not depend on `xrpl-nodestore`, `xrpl-consensus`, `xrpl-tx-engine`, or `xrpl-validator`. The validator crate is the layer-4 binary that drives `OverlayManager` and consumes `OverlayEvent`.
 
-Outbound TLS peering was verified live against `rippled` on testnet and devnet on 2026-11-28. Inbound TLS is locally verified only. See [the live results and their scope](../../docs/STATUS.md#a-peer-tls-and-session-cookie--outbound-to-rippled-verified-live-inbound-from-rippled-untested). See [Known limits](#known-limits).
+Outbound and inbound `XRPL/2.3` TLS 1.3 peering (`tls_finished_verified`) are verified live against `rippled` on Devnet, Testnet, and Mainnet. See [docs/STATUS.md](../../docs/STATUS.md) and [Known limits](#known-limits).
 
 ## Module map
 

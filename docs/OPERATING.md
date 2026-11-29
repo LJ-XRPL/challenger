@@ -2,7 +2,7 @@
 
 This guide is for running a **local** single node or a **local** cluster of the `xrpl-validator` binary in this repository.
 
-It has been checked against unit tests, rippled-derived test vectors, and local multi-validator clusters. It has **not** been proven against XRPL mainnet or the public testnet. Do not point this process at the public network and treat the result as a live validator.
+Verified against unit tests, `rippled`-derived vectors, multi-validator clusters, live XRPL Devnet, and live XRPL Mainnet peering & differential execution (`xrpl-pitwall`). No external security audit has been performed yet; see [STATUS.md](STATUS.md) before using production validator keys.
 
 The binary does not speak to a public UNL, does not ship a WebSocket server, and does not authenticate its HTTP port. See [Security](#security).
 

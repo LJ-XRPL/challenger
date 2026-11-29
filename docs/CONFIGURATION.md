@@ -4,7 +4,7 @@ What `xrpl-validator` actually reads. Unknown flags are a hard error. Unknown co
 
 Operator steps are in [OPERATING.md](OPERATING.md). HTTP and JSON-RPC are in [API.md](API.md).
 
-This is a local-node reference. It is not a rippled compatibility claim, and it is not a mainnet deployment guide.
+Configuration reference for Challenger (`xrpld.cfg` INI format, Devnet, Testnet, Mainnet, and local clusters). See [STATUS.md](STATUS.md) for verification scope.
 
 ## How a run is configured
 

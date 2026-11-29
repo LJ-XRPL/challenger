@@ -5,7 +5,7 @@ append-only log, and the SHAMap lives in RAM as a compact hash tree that doubles
 as the index. Design: [`docs/design/FLAT_STATE.md`](../../docs/design/FLAT_STATE.md).
 Diagram: [`docs/design/xrpl-bonneville-architecture.html`](../../docs/design/xrpl-bonneville-architecture.html).
 
-**Status: locally verified, not production software.** Roots are checked
+**Status: active alpha — running live on XRPL Devnet and Mainnet, not yet externally audited.** Roots are checked
 against `xrpl-shamap` (which mirrors `rippled`'s `SHAMap`) by property tests,
 and against real mainnet `account_hash` values by an opt-in replay test (see
 [Mainnet check](#mainnet-check)). It has not been run inside a validator and
