@@ -1,0 +1,27 @@
+services:
+  challenger:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: challenger:latest
+    container_name: challenger
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 4g
+    cpus: 6
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    ports:
+      # RPC & Dashboard strictly bound to host loopback (use Tailscale Serve / SSH tunnel)
+      - "127.0.0.1:5095:5095"
+      # Native XRPL mutual-TLS P2P peer port
+      - "51295:51295"
+    volumes:
+      - ${CHALLENGER_DATA_DIR:-./data}:/data:rw
+    command: ["--conf", "/data/xrpld.cfg", "--load", "--net", "--fg"]
