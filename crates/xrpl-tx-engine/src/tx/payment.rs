@@ -426,6 +426,12 @@ impl Transactor for Payment {
             if ter_result.is_ter_retry() {
                 ter_result = TER::TecPathDry;
             }
+            if matches!(dst_amount, STAmount::Mpt { .. })
+                && !ctx.view.rules().enabled(&feature_ids::MP_TOKENS_V2)
+                && matches!(ter_result, TER::TecPathDry | TER::TecInsufficientFunds)
+            {
+                ter_result = TER::TecPathPartial;
+            }
             return Ok(ter_result);
         }
 

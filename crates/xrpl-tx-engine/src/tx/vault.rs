@@ -905,8 +905,17 @@ fn depositor_can_cover(
                 };
                 match line.get_amount(&sf::BALANCE) {
                     Some(mut bal) => {
-                        if *account > issuer {
+                        let account_high = *account > issuer;
+                        if account_high {
                             bal = bal.neg();
+                        }
+                        let opp_field = if account_high {
+                            &sf::LOW_LIMIT
+                        } else {
+                            &sf::HIGH_LIMIT
+                        };
+                        if let Some(opp_limit) = line.get_amount(opp_field) {
+                            bal = bal.add(&opp_limit)?;
                         }
                         bal >= *amount
                     }
