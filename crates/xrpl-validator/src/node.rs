@@ -268,11 +268,14 @@ impl ValidatorNode {
             }
         }
 
-        let parms = ConsensusParms {
-            ledger_idle_interval_ms: cfg.idle_interval_ms,
-            enforce_resolution_idle_floor: cfg.enforce_resolution_idle_floor,
-            ..ConsensusParms::rippled_modern()
-        };
+        let parms = cfg
+            .consensus_parms_override
+            .clone()
+            .unwrap_or_else(|| ConsensusParms {
+                ledger_idle_interval_ms: cfg.idle_interval_ms,
+                enforce_resolution_idle_floor: cfg.enforce_resolution_idle_floor,
+                ..ConsensusParms::rippled_modern()
+            });
         let consensus_cfg = ConsensusConfig {
             validator_keys: validator_keys.clone(),
             parms,
@@ -498,6 +501,16 @@ impl NodeRuntime {
         }
     }
 
+    fn update_negative_unl_for(&mut self, header: &LedgerHeader) {
+        match self.ledger_mgr.negative_unl_for(header) {
+            Ok(disabled) => self
+                .engine
+                .validation_tracker_mut()
+                .set_negative_unl(disabled),
+            Err(e) => warn!(error = %e, "could not read ledger Negative UNL"),
+        }
+    }
+
     fn refresh_flag_pseudo_txs(&mut self) {
         if self.engine.phase() != ConsensusPhase::Open {
             return;
@@ -705,12 +718,13 @@ impl NodeRuntime {
                 self.sync
                     .on_peer_ready(self.now_mono_ms(), &self.overlay)
                     .await;
-                if let Ok(snap) = self.ledger_mgr.lcl_snapshot() {
+                let (_, lcl_hash) = self.ledger_mgr.lcl();
+                if let Some(header) = self.ledger_mgr.get_header(&lcl_hash) {
                     let (first_seq, last_seq) = self.ledger_mgr.validated_seq_bounds();
                     let status = build_status_change(
                         self.proposing,
                         NodeEvent::NeAcceptedLedger,
-                        &snap.header,
+                        &header,
                         self.now_s(),
                         first_seq,
                         last_seq,
@@ -1250,9 +1264,7 @@ impl NodeRuntime {
                             self.inc_tx("mtSTATUS_CHANGE", sent_status as u64);
 
                             if xrpl_tx_engine::is_flag_ledger(closed_seq) {
-                                if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&closed_hash) {
-                                    self.update_negative_unl(&snap);
-                                }
+                                self.update_negative_unl_for(&closed);
                             }
                             match self.engine.on_ledger_closed_with_amendments(
                                 now_s,
@@ -1284,15 +1296,14 @@ impl NodeRuntime {
                         Err(e) => {
                             warn!(error = %e, "close_ledger failed");
                             if self.engine.phase() == ConsensusPhase::Processing {
-                                if let Ok(lcl_snap) = self.ledger_mgr.lcl_snapshot() {
-                                    let lcl_hash = lcl_snap.header.hash256();
-                                    let pseudo_txs =
-                                        self.build_flag_pseudo_txs_for(&lcl_snap.header);
+                                let (_, lcl_hash) = self.ledger_mgr.lcl();
+                                if let Some(lcl_header) = self.ledger_mgr.get_header(&lcl_hash) {
+                                    let pseudo_txs = self.build_flag_pseudo_txs_for(&lcl_header);
                                     let next_actions = self.engine.start_round_with_pseudo_txs(
                                         now_s,
                                         now_ms,
                                         lcl_hash,
-                                        lcl_snap.header,
+                                        lcl_header,
                                         &[],
                                         self.proposing,
                                         pseudo_txs,
@@ -1334,22 +1345,20 @@ impl NodeRuntime {
                             )
                             .await;
                         if self.engine.phase() == ConsensusPhase::Accepted {
-                            if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&ledger_hash) {
-                                self.update_negative_unl(&snap);
-                                let pseudo_txs = self.build_flag_pseudo_txs_for(&snap.header);
-                                let next_actions = self.engine.start_round_with_pseudo_txs(
-                                    now_s,
-                                    now_ms,
-                                    ledger_hash,
-                                    snap.header,
-                                    &[],
-                                    self.proposing,
-                                    pseudo_txs,
-                                );
-                                queue.extend(next_actions);
-                                let promoted = self.sync_open_view_to_engine();
-                                self.broadcast_promoted_txs(promoted).await;
-                            }
+                            self.update_negative_unl_for(&header);
+                            let pseudo_txs = self.build_flag_pseudo_txs_for(&header);
+                            let next_actions = self.engine.start_round_with_pseudo_txs(
+                                now_s,
+                                now_ms,
+                                ledger_hash,
+                                header,
+                                &[],
+                                self.proposing,
+                                pseudo_txs,
+                            );
+                            queue.extend(next_actions);
+                            let promoted = self.sync_open_view_to_engine();
+                            self.broadcast_promoted_txs(promoted).await;
                         }
                     }
                 }
@@ -1592,8 +1601,8 @@ impl NodeRuntime {
     async fn build_server_info(&mut self) -> Value {
         let peers = self.overlay.peer_count().await;
         let (val_seq, val_hash) = self.ledger_mgr.validated();
-        let val_snap = self.ledger_mgr.get_snapshot(&val_hash).ok().flatten();
-        let close_time = val_snap.as_ref().map_or(0, |s| s.header.close_time);
+        let val_header = self.ledger_mgr.get_header(&val_hash);
+        let close_time = val_header.as_ref().map_or(0, |h| h.close_time);
         let fees = self.ledger_mgr.fees();
         let cinfo = self.engine.consensus_info();
 
@@ -2228,15 +2237,25 @@ impl NodeRuntime {
 
         let (lcl_seq, lcl_hash) = self.ledger_mgr.lcl();
         let (val_seq, val_hash) = self.ledger_mgr.validated();
-        let lcl_snap = self.ledger_mgr.lcl_snapshot().ok();
-        let val_snap = self.ledger_mgr.get_snapshot(&val_hash).ok().flatten();
-
-        let lcl_summary = snapshot_to_summary(lcl_seq, lcl_hash, lcl_snap.as_ref());
-        let val_summary = snapshot_to_summary(val_seq, val_hash, val_snap.as_ref());
-
-        let last_burned_drops = lcl_snap
+        let lcl_snap = self.ledger_mgr.get_resident_snapshot(&lcl_hash);
+        let val_snap = self.ledger_mgr.get_resident_snapshot(&val_hash);
+        let lcl_header = lcl_snap
             .as_ref()
-            .map_or(0, |s| self.ledger_mgr.last_burned_drops(&s.header));
+            .map(|s| s.header.clone())
+            .or_else(|| self.ledger_mgr.get_header(&lcl_hash));
+        let val_header = val_snap
+            .as_ref()
+            .map(|s| s.header.clone())
+            .or_else(|| self.ledger_mgr.get_header(&val_hash));
+
+        let lcl_summary =
+            header_to_summary(lcl_seq, lcl_hash, lcl_header.as_ref(), lcl_snap.as_ref());
+        let val_summary =
+            header_to_summary(val_seq, val_hash, val_header.as_ref(), val_snap.as_ref());
+
+        let last_burned_drops = lcl_header
+            .as_ref()
+            .map_or(0, |h| self.ledger_mgr.last_burned_drops(h));
         let total_drops = lcl_summary.total_drops;
         let total_burned_drops = K_MAX_NATIVE_N.saturating_sub(total_drops);
         let drops_conserved =
@@ -2642,23 +2661,28 @@ fn seeded_overlay_counters() -> BTreeMap<String, u64> {
     map
 }
 
-fn snapshot_to_summary(seq: u32, hash: Hash256, snap: Option<&LedgerSnapshot>) -> LedgerSummary {
-    match snap {
-        Some(s) => LedgerSummary {
-            ledger_seq: s.header.ledger_seq,
-            ledger_hash: hex::encode_upper(s.header.hash),
-            parent_hash: hex::encode_upper(s.header.parent_hash),
-            account_hash: hex::encode_upper(s.header.account_hash),
-            tx_hash: hex::encode_upper(s.header.tx_hash),
-            total_drops: s.header.drops,
-            close_time: s.header.close_time,
-            close_time_resolution: s.header.close_time_resolution,
-            close_flags: s.header.close_flags,
-            close_agreed: s.header.close_agree(),
-            accepted: s.header.accepted,
-            validated: s.header.validated,
-            state_leaf_count: s.state_map.len(),
-            tx_leaf_count: s.tx_map.len(),
+fn header_to_summary(
+    seq: u32,
+    hash: Hash256,
+    header: Option<&LedgerHeader>,
+    snap: Option<&LedgerSnapshot>,
+) -> LedgerSummary {
+    match header {
+        Some(h) => LedgerSummary {
+            ledger_seq: h.ledger_seq,
+            ledger_hash: hex::encode_upper(h.hash),
+            parent_hash: hex::encode_upper(h.parent_hash),
+            account_hash: hex::encode_upper(h.account_hash),
+            tx_hash: hex::encode_upper(h.tx_hash),
+            total_drops: h.drops,
+            close_time: h.close_time,
+            close_time_resolution: h.close_time_resolution,
+            close_flags: h.close_flags,
+            close_agreed: h.close_agree(),
+            accepted: h.accepted,
+            validated: h.validated,
+            state_leaf_count: snap.map_or(0, |s| s.state_map.len()),
+            tx_leaf_count: snap.map_or(0, |s| s.tx_map.len()),
         },
         None => LedgerSummary {
             ledger_seq: seq,

@@ -1964,3 +1964,79 @@ async fn init_cluster_tls_telemetry_dashboard_and_metrics_end_to_end() {
         r.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn five_validator_subsecond_consensus_benchmark() {
+    let dir = TempClusterDir::new("subsecond_bench");
+    let fast_parms = xrpl_consensus::ConsensusParms {
+        ledger_idle_interval_ms: 250,
+        enforce_resolution_idle_floor: false,
+        ledger_min_close_ms: 150,
+        ledger_min_consensus_ms: 150,
+        av_min_rounds: 1,
+        ..xrpl_consensus::ConsensusParms::rippled_modern()
+    };
+
+    let mut configs = Vec::with_capacity(5);
+    for i in 0..5 {
+        let mut cfg = make_node_config(
+            dir.0.join(format!("node{i}")),
+            &format!("subsec-val-{i}"),
+            false,
+            true,
+        );
+        cfg.quorum_override = Some(4);
+        cfg.consensus_parms_override = Some(fast_parms.clone());
+        configs.push(cfg);
+    }
+    let unl: Vec<_> = configs.iter().map(|c| c.node_public_key).collect();
+    for cfg in &mut configs {
+        cfg.validators = unl.clone();
+    }
+
+    let mut running = Vec::with_capacity(5);
+    for cfg in &configs {
+        running.push(ValidatorNode::start(cfg.clone()).await.unwrap());
+    }
+    for i in 0..running.len() {
+        for j in (i + 1)..running.len() {
+            let addr = running[j].handle().peer_addr();
+            let _ = running[i].handle().connect_peer(addr).await;
+        }
+    }
+    let handles: Vec<_> = running.iter().map(RunningValidator::handle).collect();
+
+    // Warm up to ledger 2 so TLS handshakes and initial round are excluded from steady-state timing.
+    let _ = wait_cluster_converged(&handles, 2, 10).await;
+
+    let bench_ledgers = 10u32;
+    let target_seq = 2 + bench_ledgers;
+    let started = Instant::now();
+    let _ = wait_cluster_converged(&handles, target_seq, 15).await;
+    let elapsed = started.elapsed();
+    let ms_per_ledger = elapsed.as_secs_f64() * 1_000.0 / f64::from(bench_ledgers);
+
+    let tele = handles[0].telemetry().await.unwrap();
+    eprintln!(
+        "[subsecond-bench] 5-validator TLS consensus: {bench_ledgers} ledgers in {:.2}s ({:.1} ms/ledger), tip={target_seq} ({}), last_close={}ms, max_stall={}ms, disk_reloads={}",
+        elapsed.as_secs_f64(),
+        ms_per_ledger,
+        &tele.ledger.validated.ledger_hash[..12],
+        tele.runtime.last_close_ledger_ms,
+        tele.runtime.event_loop_max_stall_ms,
+        tele.nodestore.load_ledger_from_disk_total,
+    );
+
+    assert!(
+        ms_per_ledger < 1_000.0,
+        "expected sub-second 5-validator consensus (<1000 ms/ledger), got {ms_per_ledger:.1} ms/ledger"
+    );
+    assert_eq!(
+        tele.nodestore.load_ledger_from_disk_total, 0,
+        "steady-state consensus should perform zero full-ledger disk reloads"
+    );
+
+    for node in running {
+        node.shutdown().await.unwrap();
+    }
+}

@@ -1,6 +1,9 @@
 //! Closed-ledger snapshot persistence (`LedgerHeader` + `State` / `TransactionWithMeta` `SHAMap`s).
 
-use xrpl_shamap::{compute_ledger_header_hash, LedgerHeader, SHAMap, SHAMapError, SHAMapKind};
+use xrpl_shamap::{
+    compute_ledger_header_hash, select_branch, DecodedNode, LedgerHeader, SHAMap, SHAMapError,
+    SHAMapKind,
+};
 
 use crate::error::NodeStoreError;
 use crate::object::{NodeObject, NodeObjectType};
@@ -156,6 +159,52 @@ pub fn load_ledger(
         state_map,
         tx_map,
     }))
+}
+
+/// Looks up a single leaf payload by `key` directly along its SHAMap path in `store`,
+/// fetching only `O(depth)` nodes (~5–8 reads) instead of hydrating the full tree.
+pub fn load_shamap_leaf(
+    store: &dyn NodeStore,
+    kind: SHAMapKind,
+    root_hash: [u8; 32],
+    key: &[u8; 32],
+) -> Result<Option<Vec<u8>>, NodeStoreError> {
+    if root_hash == [0u8; 32] {
+        return Ok(None);
+    }
+    let expected_type = expected_node_object_type(kind);
+    let mut cur_hash = root_hash;
+    for depth in 0..64u8 {
+        let obj = store
+            .fetch(&cur_hash)?
+            .ok_or(NodeStoreError::MissingNode { hash: cur_hash })?;
+        validate_shamap_object_type(obj.object_type, expected_type)?;
+        let decoded = DecodedNode::from_prefixed_bytes(&obj.data)?;
+        let actual_hash = decoded.hash();
+        if actual_hash != cur_hash {
+            return Err(NodeStoreError::SHAMap(SHAMapError::HashMismatch {
+                expected: cur_hash,
+                actual: actual_hash,
+            }));
+        }
+        match decoded {
+            DecodedNode::Leaf {
+                key: leaf_key,
+                data,
+                ..
+            } => {
+                return Ok((&leaf_key == key).then_some(data));
+            }
+            DecodedNode::Inner { child_hashes, .. } => {
+                let next_hash = child_hashes[select_branch(depth, key) as usize];
+                if next_hash == [0u8; 32] {
+                    return Ok(None);
+                }
+                cur_hash = next_hash;
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Loads a closed [`LedgerSnapshot`] by ledger sequence number using `store`'s

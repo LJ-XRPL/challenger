@@ -542,6 +542,9 @@ pub struct ValidatorConfig {
     pub idle_interval_ms: u64,
     /// Whether to enforce `2 * close_time_resolution` idle floor, as `rippled` does.
     pub enforce_resolution_idle_floor: bool,
+    /// Optional full [`xrpl_consensus::ConsensusParms`] override for private/custom networks
+    /// and benchmarks. `None` uses `ConsensusParms::rippled_modern()`.
+    pub consensus_parms_override: Option<xrpl_consensus::ConsensusParms>,
 }
 
 impl ValidatorConfig {
@@ -621,6 +624,7 @@ impl ValidatorConfig {
             quorum_override: None,
             idle_interval_ms: 15_000,
             enforce_resolution_idle_floor: true,
+            consensus_parms_override: None,
         }
     }
 
@@ -878,6 +882,7 @@ impl ValidatorConfig {
             quorum_override: None,
             idle_interval_ms: 15_000,
             enforce_resolution_idle_floor: true,
+            consensus_parms_override: None,
         })
     }
 

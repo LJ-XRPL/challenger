@@ -17,8 +17,8 @@ use xrpl_consensus::{
 };
 use xrpl_crypto::{AccountId, Hash256, KeyType, Seed};
 use xrpl_nodestore::{
-    load_ledger, save_ledger, save_ledger_with_base, FileNodeStore, LedgerSnapshot,
-    MemoryNodeStore, NodeObjectType, NodeStore,
+    load_ledger, load_shamap_leaf, save_ledger, save_ledger_with_base, FileNodeStore,
+    LedgerSnapshot, MemoryNodeStore, NodeObjectType, NodeStore,
 };
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind, LCF_NO_CONSENSUS_TIME};
 use xrpl_tx_engine::{
@@ -703,6 +703,16 @@ impl LedgerManager {
         Ok(Some(snap))
     }
 
+    /// Returns the `LedgerSnapshot` for `hash` only if it is currently resident in RAM,
+    /// without ever triggering a full-ledger disk reload (`load_ledger`).
+    #[must_use]
+    pub fn get_resident_snapshot(&self, hash: &Hash256) -> Option<LedgerSnapshot> {
+        let mut snap = self.snapshots_by_hash.get(hash)?.clone();
+        snap.header.accepted = true;
+        snap.header.validated = self.is_hash_validated(snap.header.ledger_seq, hash);
+        Some(snap)
+    }
+
     /// Returns the header of a local ledger without loading its trees.
     #[must_use]
     pub fn get_header(&self, hash: &Hash256) -> Option<LedgerHeader> {
@@ -799,6 +809,41 @@ impl LedgerManager {
         else {
             return Ok(HashSet::new());
         };
+        Self::parse_negative_unl(raw)
+    }
+
+    /// Reads a single state leaf for `header` from resident RAM if cached, or via an
+    /// `O(depth)` direct `NodeStore` traversal (`load_shamap_leaf`) otherwise.
+    fn read_state_leaf(
+        &self,
+        header: &LedgerHeader,
+        key: &Hash256,
+    ) -> Result<Option<Vec<u8>>, ValidatorError> {
+        let hash = header.hash256();
+        if let Some(snap) = self.snapshots_by_hash.get(&hash) {
+            return Ok(snap.state_map.try_get(key.as_bytes())?.map(ToOwned::to_owned));
+        }
+        Ok(load_shamap_leaf(
+            self.store.as_ref(),
+            SHAMapKind::State,
+            header.account_hash,
+            key.as_bytes(),
+        )?)
+    }
+
+    /// Reads the `NegativeUNL` ledger entry for `header` without loading the full state tree.
+    pub(crate) fn negative_unl_for(
+        &self,
+        header: &LedgerHeader,
+    ) -> Result<HashSet<[u8; 20]>, ValidatorError> {
+        let key = Keylet::negative_unl().key;
+        let Some(raw) = self.read_state_leaf(header, &key)? else {
+            return Ok(HashSet::new());
+        };
+        Self::parse_negative_unl(&raw)
+    }
+
+    fn parse_negative_unl(raw: &[u8]) -> Result<HashSet<[u8; 20]>, ValidatorError> {
         let sle = xrpl_codec::deserialize(raw)?;
         Ok(sle
             .get_array(&sf::DISABLED_VALIDATORS)
@@ -885,6 +930,52 @@ impl LedgerManager {
         Ok(out)
     }
 
+    /// Syncs `amendment_table` and `fees` from `header`'s state tree using resident RAM if
+    /// cached, or `O(depth)` direct `NodeStore` leaf lookups (`load_shamap_leaf`) otherwise.
+    fn sync_amendments_and_fees_for(&mut self, header: &LedgerHeader) -> Result<(), ValidatorError> {
+        let hash = header.hash256();
+        let amend_key = Keylet::amendments().key;
+        let fees_key = Keylet::fees().key;
+
+        let (amend_bytes, fees_bytes) = if let Some(snap) = self.snapshots_by_hash.get(&hash) {
+            (
+                snap.state_map
+                    .try_get(amend_key.as_bytes())?
+                    .map(ToOwned::to_owned),
+                snap.state_map
+                    .try_get(fees_key.as_bytes())?
+                    .map(ToOwned::to_owned),
+            )
+        } else {
+            (
+                load_shamap_leaf(
+                    self.store.as_ref(),
+                    SHAMapKind::State,
+                    header.account_hash,
+                    amend_key.as_bytes(),
+                )?,
+                load_shamap_leaf(
+                    self.store.as_ref(),
+                    SHAMapKind::State,
+                    header.account_hash,
+                    fees_key.as_bytes(),
+                )?,
+            )
+        };
+
+        if let Some(raw) = amend_bytes {
+            let sle = xrpl_codec::deserialize(&raw)?;
+            self.amendment_table.sync_from_sle(&sle);
+        }
+        if let Some(raw) = fees_bytes {
+            let sle = xrpl_codec::deserialize(&raw)?;
+            if let Ok(parsed_fees) = FeeSettings::from_sle(&sle) {
+                self.fees = parsed_fees;
+            }
+        }
+        Ok(())
+    }
+
     /// Marks `ledger_hash` (and its verified ancestor chain) as validated.
     pub fn mark_validated(
         &mut self,
@@ -913,14 +1004,7 @@ impl LedgerManager {
                 "cannot replace validated ledger {ledger_seq} with {ledger_hash}"
             )));
         }
-        // Only a new validated tip needs its trees, for amendments and fees. A
-        // backfilled ancestor is marked from its header and stays in the store.
         let is_new_tip = ledger_seq >= self.validated_seq;
-        let tip_snap = if is_new_tip {
-            Some(self.get_snapshot(&ledger_hash)?.ok_or_else(unacquired)?)
-        } else {
-            None
-        };
         if is_new_tip {
             let changed = ledger_seq != self.validated_seq || ledger_hash != self.validated_hash;
             if changed {
@@ -934,14 +1018,7 @@ impl LedgerManager {
 
         self.seq_to_hash.insert(ledger_seq, ledger_hash);
         self.validated_seqs.insert(ledger_seq);
-        let tip_snap = tip_snap.map(|mut snap| {
-            snap.header.accepted = true;
-            snap.header.validated = true;
-            snap
-        });
-        if let Some(snap) = &tip_snap {
-            self.cache_snapshot(ledger_hash, snap.clone());
-        } else if let Some(snap) = self.snapshots_by_hash.get_mut(&ledger_hash) {
+        if let Some(snap) = self.snapshots_by_hash.get_mut(&ledger_hash) {
             snap.header.accepted = true;
             snap.header.validated = true;
         }
@@ -986,21 +1063,8 @@ impl LedgerManager {
             cur_hash = Hash256(parent_hash);
         }
 
-        if let Some(tip_snap) = tip_snap {
-            let view = OpenView::from_maps(
-                tip_snap.header,
-                tip_snap.state_map,
-                tip_snap.tx_map,
-                self.rules(),
-                self.fees,
-                false,
-            );
-            self.amendment_table.sync_from_ledger(&view)?;
-            if let Some(sle) = view.read(&Keylet::fees())? {
-                if let Ok(parsed_fees) = FeeSettings::from_sle(&sle) {
-                    self.fees = parsed_fees;
-                }
-            }
+        if is_new_tip {
+            self.sync_amendments_and_fees_for(&tip_header)?;
         }
         Ok(())
     }
@@ -1174,21 +1238,8 @@ impl LedgerManager {
         if !self.validated_seqs.contains(&seq) {
             self.seq_to_hash.insert(seq, hash);
         }
-        if let Ok(Some(snap)) = self.get_snapshot(&hash) {
-            let view = OpenView::from_maps(
-                snap.header,
-                snap.state_map,
-                snap.tx_map,
-                self.rules(),
-                self.fees,
-                false,
-            );
-            let _ = self.amendment_table.sync_from_ledger(&view);
-            if let Ok(Some(sle)) = view.read(&Keylet::fees()) {
-                if let Ok(parsed_fees) = FeeSettings::from_sle(&sle) {
-                    self.fees = parsed_fees;
-                }
-            }
+        if let Some(header) = self.get_header(&hash) {
+            let _ = self.sync_amendments_and_fees_for(&header);
         }
     }
 
