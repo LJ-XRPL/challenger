@@ -12,8 +12,9 @@ use crate::flags::{
     TF_PAYMENT_MASK, TF_SPONSOR_CREATED_ACCOUNT,
 };
 use crate::helpers::{
-    account_reserve_read, check_destination_and_tag, create_account_root, credentials_check_fields,
-    credentials_valid, is_pseudo_account, read_account, verify_deposit_preauth,
+    account_reserve_read, can_mpt_transfer, check_destination_and_tag, create_account_root,
+    credentials_check_fields, credentials_valid, is_mpt_authorized, is_mpt_frozen,
+    is_pseudo_account, read_account, verify_deposit_preauth,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -343,6 +344,38 @@ impl Transactor for Payment {
         let ripple = has_paths || send_max.is_some() || !dst_amount.is_native();
 
         if ripple {
+            if let STAmount::Mpt { mpt_id, .. } = dst_amount {
+                if !ctx.view.rules().enabled(&feature_ids::MP_TOKENS_V2) {
+                    // Direct MPT payment pre-checks matching rippled Payment.cpp:679-715
+                    // (before MPTokensV2 routes direct MPT payments through RippleCalc/flow).
+                    let ter = is_mpt_authorized(ctx.view, &acct, &mpt_id, false)?;
+                    if !ter.is_tes_success() {
+                        return Ok(ter);
+                    }
+                    let ter = is_mpt_authorized(ctx.view, &dst_acct, &mpt_id, false)?;
+                    if !ter.is_tes_success() {
+                        return Ok(ter);
+                    }
+                    let ter = can_mpt_transfer(ctx.view, &mpt_id, &acct, &dst_acct)?;
+                    if !ter.is_tes_success() {
+                        return Ok(ter);
+                    }
+                    let auth_ter =
+                        verify_deposit_preauth(ctx.tx, ctx.view, &acct, &dst_acct, &sle_dst)?;
+                    if !auth_ter.is_tes_success() {
+                        return Ok(auth_ter);
+                    }
+                    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                    if acct != issuer
+                        && dst_acct != issuer
+                        && (is_mpt_frozen(ctx.view, &acct, &mpt_id)?
+                            || is_mpt_frozen(ctx.view, &dst_acct, &mpt_id)?)
+                    {
+                        return Ok(TER::TecLocked);
+                    }
+                }
+            }
+
             let auth_ter = verify_deposit_preauth(ctx.tx, ctx.view, &acct, &dst_acct, &sle_dst)?;
             if !auth_ter.is_tes_success() {
                 return Ok(auth_ter);
