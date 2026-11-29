@@ -20,8 +20,8 @@ use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
 use xrpl_nodestore::LedgerSnapshot;
 use xrpl_overlay::handshake::RIPPLE_EPOCH_UNIX_OFFSET;
 use xrpl_overlay::messages::{
-    NodeEvent, NodeStatus, PeerMessage, TMProposeSet, TMStatusChange, TMTransaction, TMValidation,
-    TransactionStatus,
+    NodeEvent, NodeStatus, PeerMessage, TMEndpointV2, TMEndpoints, TMProposeSet, TMStatusChange,
+    TMTransaction, TMValidation, TransactionStatus,
 };
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerDirection, PeerId, PeerState,
@@ -434,6 +434,7 @@ impl ValidatorNode {
             shutdown_rx,
             telemetry_tx,
             last_telemetry_publish: Instant::now() - Duration::from_secs(10),
+            last_endpoints_gossip: Instant::now(),
             open_started: Instant::now(),
             establish_started: None,
             deferred_txs: BTreeMap::new(),
@@ -497,6 +498,7 @@ struct NodeRuntime {
     shutdown_rx: watch::Receiver<bool>,
     telemetry_tx: watch::Sender<Option<Arc<CachedTelemetry>>>,
     last_telemetry_publish: Instant,
+    last_endpoints_gossip: Instant,
     open_started: Instant,
     establish_started: Option<Instant>,
     deferred_txs: BTreeMap<Hash256, Vec<u8>>,
@@ -514,6 +516,8 @@ struct NodeRuntime {
     wrong_ledger_switches_total: u64,
 }
 
+/// Periodic `mtENDPOINTS` v2 self/peer gossip interval (matches `rippled` PeerFinder).
+const ENDPOINTS_GOSSIP_INTERVAL_S: u64 = 60;
 /// Max concurrent off-loop `TMGetLedger` historical disk reads so peer floods cannot
 /// exhaust blocking threads or stall consensus.
 const MAX_CONCURRENT_GET_LEDGER_READS: usize = 4;
@@ -754,6 +758,12 @@ impl NodeRuntime {
         {
             self.publish_telemetry_cache().await;
         }
+        if !self.cfg.standalone
+            && self.last_endpoints_gossip.elapsed() >= Duration::from_secs(ENDPOINTS_GOSSIP_INTERVAL_S)
+        {
+            self.last_endpoints_gossip = Instant::now();
+            self.gossip_endpoints().await;
+        }
         let now_s = self.now_s();
         let now_ms = self.now_mono_ms();
 
@@ -841,6 +851,45 @@ impl NodeRuntime {
         Ok(())
     }
 
+    async fn build_endpoints_message(&self) -> Option<TMEndpoints> {
+        if self.cfg.standalone {
+            return None;
+        }
+        let listen_port = self.overlay.local_addr().port();
+        if listen_port == 0 {
+            return None;
+        }
+        let mut endpoints_v2 = Vec::with_capacity(9);
+        // `hops == 0` with unspecified IP tells `rippled`'s PeerFinder to pair our observed
+        // remote IP with our listening peer port and gossip it at `hops == 1`.
+        endpoints_v2.push(TMEndpointV2 {
+            endpoint: format!("0.0.0.0:{listen_port}"),
+            hops: 0,
+        });
+        for peer in self.overlay.peers().await.into_iter().take(8) {
+            if peer.state == PeerState::Active && peer.addr.port() != 0 {
+                endpoints_v2.push(TMEndpointV2 {
+                    endpoint: peer.addr.to_string(),
+                    hops: 1,
+                });
+            }
+        }
+        Some(TMEndpoints {
+            version: 2,
+            endpoints_v2,
+        })
+    }
+
+    async fn gossip_endpoints(&mut self) {
+        let Some(msg) = self.build_endpoints_message().await else {
+            return;
+        };
+        let sent = self.overlay.broadcast(&PeerMessage::Endpoints(msg)).await;
+        if sent > 0 {
+            self.inc_tx("mtENDPOINTS", sent as u64);
+        }
+    }
+
     async fn handle_overlay_event(&mut self, ev: OverlayEvent) {
         match ev {
             OverlayEvent::PeerConnected(info) => {
@@ -882,6 +931,16 @@ impl NodeRuntime {
                         .is_ok()
                     {
                         self.inc_tx("mtVALIDATION", 1);
+                    }
+                }
+                if let Some(ep_msg) = self.build_endpoints_message().await {
+                    if self
+                        .overlay
+                        .send_to(info.id, &PeerMessage::Endpoints(ep_msg))
+                        .await
+                        .is_ok()
+                    {
+                        self.inc_tx("mtENDPOINTS", 1);
                     }
                 }
             }
@@ -3301,6 +3360,7 @@ mod tests {
             shutdown_rx,
             telemetry_tx,
             last_telemetry_publish: Instant::now() - Duration::from_secs(10),
+            last_endpoints_gossip: Instant::now(),
             open_started: Instant::now(),
             establish_started: None,
             deferred_txs: BTreeMap::new(),
