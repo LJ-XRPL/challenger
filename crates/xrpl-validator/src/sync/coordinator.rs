@@ -29,19 +29,19 @@ use xrpl_shamap::{
     SealedBranch, ShardApply, ShardFrontier, SyncShard, BRANCH_FACTOR,
 };
 
-/// Node ids in one ask. 64 ids at `query_depth = 2` descends two tree levels per
-/// RTT while staying safely under a rippled peer's 8,192-node reply cap.
-pub(crate) const FETCH_BATCH: usize = 64;
+/// Node ids in one ask. 128 ids at `query_depth = 2` descends two tree levels per
+/// RTT (~2,048 nodes max) while staying 4x safely under a rippled peer's 8,192-node reply cap.
+pub(crate) const FETCH_BATCH: usize = 128;
 /// Shard workers, whatever the core count.
 const MAX_WORKERS: usize = BRANCH_FACTOR;
 /// Replies and requests the node loop may have waiting for the coordinator.
-pub(crate) const COMMAND_QUEUE: usize = 64;
+pub(crate) const COMMAND_QUEUE: usize = 128;
 /// Events the coordinator may have waiting for the node loop.
-const EVENT_QUEUE: usize = 256;
+const EVENT_QUEUE: usize = 512;
 /// Commands one worker may have waiting.
-const WORKER_QUEUE: usize = 32;
+const WORKER_QUEUE: usize = 64;
 /// Missing ids one shard reports after each batch.
-const FRONTIER_PER_SHARD: usize = 512;
+const FRONTIER_PER_SHARD: usize = 1024;
 
 /// Reads a tree node this process already stores, by hash, as `NodeStore`-prefixed bytes.
 pub(crate) type LocalSource = Arc<dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Send + Sync>;

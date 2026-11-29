@@ -87,7 +87,7 @@ impl OverlayConfig {
             node_private_key,
             listen_addr,
             network_id: None,
-            max_peers: 21,
+            max_peers: 32,
             handshake_timeout: Duration::from_secs(15),
             ping_interval: Duration::from_secs(60),
             ping_timeout: Duration::from_secs(60),

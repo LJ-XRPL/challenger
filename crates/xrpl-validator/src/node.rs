@@ -401,7 +401,7 @@ impl ValidatorNode {
             None
         };
 
-        let (discovery_tx, discovery_rx) = mpsc::channel(32);
+        let (discovery_tx, discovery_rx) = mpsc::channel(128);
         let connector_task = if !cfg.standalone {
             let mut targets = cfg.ips_fixed.clone();
             for addr in &cfg.ips {
@@ -3283,7 +3283,7 @@ async fn run_peer_connector(
             if addr != local_addr && !targets.contains(&addr) {
                 if let Some((last_seen, _)) = learned.get_mut(&addr) {
                     *last_seen = now;
-                } else if learned.len() < 64 {
+                } else if learned.len() < 128 {
                     learned.insert(addr, (now, now));
                 }
             }
@@ -3293,12 +3293,12 @@ async fn run_peer_connector(
             .iter()
             .filter(|p| p.direction == PeerDirection::Outbound)
             .count()
-            < 16
+            < 24
         {
             for (&addr, (_, retry)) in learned
                 .iter_mut()
                 .filter(|(addr, (_, retry))| *retry <= now && !connected_addrs.contains(addr))
-                .take(8)
+                .take(12)
             {
                 *retry = now + Duration::from_secs(30);
                 candidates.push(addr);

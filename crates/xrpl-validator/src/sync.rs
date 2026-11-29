@@ -23,7 +23,7 @@ use crate::ledger_store::LedgerManager;
 use crate::telemetry::SyncTelemetry;
 
 const SYNC_RETRY_INTERVAL_MS: u64 = 1_200;
-const SYNC_MAX_MISSING_BATCH: usize = 64;
+const SYNC_MAX_MISSING_BATCH: usize = 128;
 const SYNC_MAX_ATTEMPTS: u32 = 32;
 const MAX_PENDING_SYNCS: usize = 64;
 /// One outstanding request per peer globally across all ledger fetches (headers and nodes).
@@ -39,12 +39,12 @@ const SYNC_FETCH_DEPTH: u32 = 1;
 /// All other pending ledgers are hashes or verified headers only.
 const MAX_RESIDENT_SYNC_TREES: usize = 1;
 
-/// Picks `query_depth` so small/shallow and 64-id batches descend multiple tree
+/// Picks `query_depth` so small/shallow and 128-id batches descend multiple tree
 /// levels per RTT while staying safely under a rippled peer's 8,192-node reply cap.
 const fn adaptive_fetch_depth(batch_len: usize) -> u32 {
-    if batch_len <= 8 {
+    if batch_len <= 16 {
         3
-    } else if batch_len <= 64 {
+    } else if batch_len <= 128 {
         2
     } else {
         SYNC_FETCH_DEPTH
