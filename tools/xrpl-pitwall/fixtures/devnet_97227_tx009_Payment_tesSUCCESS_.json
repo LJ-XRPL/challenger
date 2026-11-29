@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "label": "devnet#97227/tx009/Payment/",
   "network_id": 2,
   "ledger_seq": 97227,

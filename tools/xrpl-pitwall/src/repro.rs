@@ -13,10 +13,20 @@ use xrpl_tx_engine::{ApplyFlags, FeeSettings, OpenView, TransactionEngine};
 
 use crate::error::PitwallError;
 
+/// Current Pitwall conformance fixture schema version (`fixture-v1.schema.json`).
+pub const PITWALL_SCHEMA_VERSION: u32 = 1;
+
+const fn default_schema_version() -> u32 {
+    PITWALL_SCHEMA_VERSION
+}
+
 /// Minimal self-contained binary reproducer for a single XRPL transaction harvested from a
 /// validated `rippled` ledger (Mainnet, Testnet, or Devnet).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxReproducer {
+    /// Fixture schema version (`1` for `fixture-v1.schema.json`).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     /// Human-readable label / provenance (e.g. `"devnet#97005/tx03/Payment/ABCD1234"`).
     pub label: String,
     /// Optional `NetworkID` (None for Mainnet/Testnet, `Some(2)` for Devnet, etc.).
@@ -72,9 +82,21 @@ pub struct ReplayOutcome {
     pub diffs: Vec<String>,
 }
 
-/// Replays a [`TxReproducer`] completely offline through `xrpl-tx-engine` and verifies
-/// byte-for-byte parity on `TER`, `TransactionMetaData`, and post-state SLEs.
-pub fn replay_reproducer(repro: &TxReproducer) -> Result<ReplayOutcome, PitwallError> {
+/// Output produced by an XRPL client execution adapter (`exec-response-v1.schema.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecResponse {
+    /// TER token name produced by the client (e.g. `"tesSUCCESS"`).
+    pub ter: String,
+    /// Canonical binary `TransactionMetaData` hex (empty string if not applied).
+    pub meta_blob: String,
+    /// Post-state SLE bytes (uppercase hex, or `None` if deleted) for keys in `expected_post_state`.
+    #[serde(default)]
+    pub post_state: BTreeMap<String, Option<String>>,
+}
+
+/// Executes a [`TxReproducer`] through Challenger's built-in `xrpl-tx-engine` and returns
+/// an [`ExecResponse`] (used both by [`replay_reproducer`] and `xrpl-pitwall eval`).
+pub fn eval_builtin(repro: &TxReproducer) -> Result<ExecResponse, PitwallError> {
     let mut parent_hash = [0u8; 32];
     if !repro.parent_hash.is_empty() {
         let raw = hex::decode(&repro.parent_hash)?;
@@ -127,20 +149,45 @@ pub fn replay_reproducer(repro: &TxReproducer) -> Result<ReplayOutcome, PitwallE
 
     let res = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE)?;
     let actual_ter = res.ter.token().to_string();
-
-    let mut diffs = Vec::new();
-    if actual_ter != repro.expected_ter {
-        diffs.push(format!(
-            "TER mismatch: actual={} expected={}",
-            actual_ter, repro.expected_ter
-        ));
-    }
-
-    let expected_meta_bytes = hex::decode(&repro.expected_meta_blob)?;
     let actual_meta_bytes = match &res.meta {
         Some(m) => m.to_bytes()?,
         None => Vec::new(),
     };
+
+    let mut post_state = BTreeMap::new();
+    for k_hex in repro.expected_post_state.keys() {
+        let key = decode_hash256(k_hex)?;
+        let actual_opt = view
+            .state_map()
+            .try_get(key.as_bytes())
+            .map_err(|e| PitwallError::TxEngine(e.into()))?
+            .map(hex::encode_upper);
+        post_state.insert(k_hex.clone(), actual_opt);
+    }
+
+    Ok(ExecResponse {
+        ter: actual_ter,
+        meta_blob: hex::encode_upper(&actual_meta_bytes),
+        post_state,
+    })
+}
+
+/// Compares any client's [`ExecResponse`] byte-for-byte against a [`TxReproducer`]'s
+/// expected `rippled` outputs and produces field-level diffs on mismatch.
+pub fn compare_exec_response(
+    repro: &TxReproducer,
+    actual: &ExecResponse,
+) -> Result<ReplayOutcome, PitwallError> {
+    let mut diffs = Vec::new();
+    if actual.ter != repro.expected_ter {
+        diffs.push(format!(
+            "TER mismatch: actual={} expected={}",
+            actual.ter, repro.expected_ter
+        ));
+    }
+
+    let expected_meta_bytes = hex::decode(&repro.expected_meta_blob)?;
+    let actual_meta_bytes = hex::decode(&actual.meta_blob)?;
     let meta_matched = actual_meta_bytes == expected_meta_bytes;
     if !meta_matched {
         diffs.push(format!(
@@ -163,13 +210,13 @@ pub fn replay_reproducer(repro: &TxReproducer) -> Result<ReplayOutcome, PitwallE
 
     let mut post_state_mismatches = 0usize;
     for (k_hex, expected_opt) in &repro.expected_post_state {
-        let key = decode_hash256(k_hex)?;
-        let actual_opt = view
-            .state_map()
-            .try_get(key.as_bytes())
-            .map_err(|e| PitwallError::TxEngine(e.into()))?
-            .map(|b| hex::encode_upper(b));
-        if actual_opt.as_deref() != expected_opt.as_deref() {
+        let actual_opt = actual
+            .post_state
+            .get(k_hex)
+            .and_then(|v| v.as_ref())
+            .map(|s| s.to_ascii_uppercase());
+        let expected_norm = expected_opt.as_ref().map(|s| s.to_ascii_uppercase());
+        if actual_opt != expected_norm {
             post_state_mismatches += 1;
             diffs.push(format!(
                 "Post-state SLE mismatch for {}: actual={} expected={}",
@@ -177,11 +224,11 @@ pub fn replay_reproducer(repro: &TxReproducer) -> Result<ReplayOutcome, PitwallE
                 actual_opt
                     .as_ref()
                     .map_or_else(|| "NONE".to_string(), |s| format!("{}B", s.len() / 2)),
-                expected_opt
+                expected_norm
                     .as_ref()
                     .map_or_else(|| "NONE".to_string(), |s| format!("{}B", s.len() / 2)),
             ));
-            if let (Some(a_hex), Some(e_hex)) = (&actual_opt, expected_opt) {
+            if let (Some(a_hex), Some(e_hex)) = (&actual_opt, &expected_norm) {
                 if let (Ok(ab), Ok(eb)) = (hex::decode(a_hex), hex::decode(e_hex)) {
                     if let (Ok(ao), Ok(eo)) = (deserialize(&ab), deserialize(&eb)) {
                         if let (Ok(aj), Ok(ej)) = (stobject_to_json(&ao), stobject_to_json(&eo)) {
@@ -198,16 +245,23 @@ pub fn replay_reproducer(repro: &TxReproducer) -> Result<ReplayOutcome, PitwallE
         }
     }
 
-    let matched = actual_ter == repro.expected_ter && meta_matched && post_state_mismatches == 0;
+    let matched = actual.ter == repro.expected_ter && meta_matched && post_state_mismatches == 0;
     Ok(ReplayOutcome {
         label: repro.label.clone(),
         matched,
-        actual_ter,
+        actual_ter: actual.ter.clone(),
         expected_ter: repro.expected_ter.clone(),
         meta_matched,
         post_state_mismatches,
         diffs,
     })
+}
+
+/// Replays a [`TxReproducer`] completely offline through Challenger's `xrpl-tx-engine` and
+/// verifies byte-for-byte parity on `TER`, `TransactionMetaData`, and post-state SLEs.
+pub fn replay_reproducer(repro: &TxReproducer) -> Result<ReplayOutcome, PitwallError> {
+    let actual = eval_builtin(repro)?;
+    compare_exec_response(repro, &actual)
 }
 
 /// Loads a [`TxReproducer`] JSON file from disk.

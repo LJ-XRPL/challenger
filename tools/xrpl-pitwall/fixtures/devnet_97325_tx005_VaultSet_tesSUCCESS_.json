@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "label": "devnet#97325/tx005/VaultSet/",
   "network_id": 2,
   "ledger_seq": 97325,

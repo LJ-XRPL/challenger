@@ -19,7 +19,9 @@ use xrpl_tx_engine::{
 };
 
 use crate::error::PitwallError;
-use crate::repro::{replay_reproducer, save_reproducer, ReplayOutcome, TxReproducer};
+use crate::repro::{
+    replay_reproducer, save_reproducer, ReplayOutcome, TxReproducer, PITWALL_SCHEMA_VERSION,
+};
 use crate::rpc::{RippledLedger, RippledRpcClient, RippledTx};
 
 /// Configuration for [`PitwallReplayer`].
@@ -313,6 +315,7 @@ impl PitwallReplayer {
             );
 
             let repro = TxReproducer {
+                schema_version: PITWALL_SCHEMA_VERSION,
                 label: label.clone(),
                 network_id: self.opts.network_id,
                 ledger_seq: seq,

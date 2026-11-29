@@ -1,0 +1,62 @@
+name: Pitwall Conformance Corpus
+
+on:
+  push:
+    branches: [main]
+    tags: ["pitwall-corpus-v*"]
+    paths:
+      - "tools/xrpl-pitwall/**"
+      - "crates/xrpl-tx-engine/**"
+      - ".github/workflows/pitwall-corpus.yml"
+  pull_request:
+    paths:
+      - "tools/xrpl-pitwall/**"
+      - "crates/xrpl-tx-engine/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-corpus:
+    name: Verify Pitwall Golden Corpus (Offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run offline corpus & external --exec driver tests
+        run: cargo test -p xrpl-pitwall
+      - name: Print compatibility matrix
+        run: cargo run -p xrpl-pitwall --release -- matrix tools/xrpl-pitwall/fixtures --client builtin --markdown
+
+  publish-corpus-tarball:
+    name: Package Standalone Conformance Corpus Tarball
+    needs: verify-corpus
+    if: startsWith(github.ref, 'refs/tags/pitwall-corpus-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build standalone corpus tarball (schema + fixtures + README)
+        run: |
+          TAG="${GITHUB_REF_NAME:-snapshot-$(git rev-parse --short HEAD)}"
+          OUT="xrpl-pitwall-corpus-${TAG}"
+          mkdir -p "dist/${OUT}"
+          cp -r tools/xrpl-pitwall/schema tools/xrpl-pitwall/fixtures tools/xrpl-pitwall/README.md "dist/${OUT}/"
+          tar -C dist -czf "dist/${OUT}.tar.gz" "${OUT}"
+          (cd dist && sha256sum "${OUT}.tar.gz" > SHA256SUMS)
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xrpl-pitwall-corpus
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+      - name: Attach corpus tarball to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/pitwall-corpus-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS \
+            --title "XRPL Pitwall Conformance Corpus ${GITHUB_REF_NAME}" \
+            --notes "Language-agnostic XRPL transaction conformance vectors (fixture-v1 schema + harvested rippled golden fixtures). Zero Rust dependencies required."

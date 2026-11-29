@@ -107,10 +107,60 @@ cargo test -p xrpl-pitwall --offline
 | `--out <DIR>` | `replay`, `follow` | Directory where diverging transactions are auto-saved as minimized JSON reproducers. |
 | `--harvest-golden <DIR>` | `replay`, `follow` | Directory where one passing reproducer per unique `(TransactionType, TER)` is saved. |
 | `--check-post-state` | `replay`, `follow` | Also fetch and assert exact binary equality on post-state SLEs (catches `smd::NEVER` diffs). |
+| `--exec <CMD>` | `verify` | Run fixtures against any external XRPL client speaking the `exec-response-v1` stdin/stdout JSON contract. |
+| `--client <SPEC>` | `matrix` | Add a client column (`builtin` or `name=<CMD>`). May be repeated for N-way differential comparison. |
+| `--markdown` | `matrix` | Emit a GitHub-flavored Markdown compatibility matrix table. |
 
-Exit codes for `replay` and `verify`:
-- `0`: all transactions/fixtures matched `rippled` byte-for-byte.
-- `2` (`replay`) / `1` (`verify`): one or more divergences detected.
+Exit codes for `replay`, `verify`, and `matrix`:
+- `0`: all transactions/fixtures matched `rippled` byte-for-byte across all clients.
+- `2` (`replay`, `matrix`) / `1` (`verify`): one or more divergences detected.
+
+---
+
+## Multi-client interoperability (any language)
+
+Pitwall fixtures are pure JSON + canonical XRPL hex with **zero Rust-specific encoding**, so any team building an XRPL client in Go, Zig, C++, TypeScript, Python, or Rust can use the exact same test bench.
+
+### 1. Versioned JSON Schemas
+- **Input fixture**: [`schema/fixture-v1.schema.json`](schema/fixture-v1.schema.json) (`"schema_version": 1`)
+- **Adapter output**: [`schema/exec-response-v1.schema.json`](schema/exec-response-v1.schema.json)
+
+### 2. Plug in any client with `--exec <CMD>`
+Write a thin stdin/stdout adapter for your client that:
+1. Reads one `fixture-v1` JSON object from `stdin`.
+2. Hydrates an in-memory ledger view from `pre_state`, `enabled_amendments` (plus `XRPL_RETIRE` defaults), `fees`, `parent_close_time`, and `tx_index`.
+3. Executes `tx_blob` and writes one `exec-response-v1` JSON object to `stdout`:
+   ```json
+   {
+     "ter": "tesSUCCESS",
+     "meta_blob": "201C00000000F8...",
+     "post_state": {
+       "LEDGER_INDEX_HEX": "SLE_BINARY_HEX_OR_NULL"
+     }
+   }
+   ```
+
+Then verify your client directly against Pitwall's harvested fixtures:
+
+```bash
+./target/release/xrpl-pitwall verify tools/xrpl-pitwall/fixtures \
+  --exec "./my-xrpl-client --pitwall-eval"
+```
+
+Challenger ships its own reference adapter via `xrpl-pitwall eval` (reads `fixture-v1` on `stdin`, writes `exec-response-v1` on `stdout`).
+
+### 3. N-way differential compatibility matrix (`matrix`)
+Compare `rippled` (reference) against Challenger and any number of third-party clients in a single pass:
+
+```bash
+./target/release/xrpl-pitwall matrix tools/xrpl-pitwall/fixtures \
+  --client builtin \
+  --client "other-client=./my-xrpl-client --pitwall-eval" \
+  --markdown
+```
+
+### 4. Standalone corpus releases (no Rust required)
+Run [`scripts/package-corpus.sh`](scripts/package-corpus.sh) (or copy the ready-to-use GitHub Actions workflow [`ci/pitwall-corpus.yml`](ci/pitwall-corpus.yml) into `.github/workflows/`) to package `schema/` + `fixtures/` + `README.md` into a standalone `xrpl-pitwall-corpus-<tag>.tar.gz` + `SHA256SUMS` release artifact that non-Rust client teams can download directly without cloning the Rust workspace.
 
 ---
 

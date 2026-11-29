@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "label": "devnet#97319/tx008/MPTokenAuthorize/",
   "network_id": 2,
   "ledger_seq": 97319,

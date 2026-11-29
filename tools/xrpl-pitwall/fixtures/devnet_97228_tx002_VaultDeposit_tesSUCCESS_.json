@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "label": "devnet#97228/tx002/VaultDeposit/",
   "network_id": 2,
   "ledger_seq": 97228,

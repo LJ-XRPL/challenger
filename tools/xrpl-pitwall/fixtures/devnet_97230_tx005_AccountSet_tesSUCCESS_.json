@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "label": "devnet#97230/tx005/AccountSet/",
   "network_id": 2,
   "ledger_seq": 97230,

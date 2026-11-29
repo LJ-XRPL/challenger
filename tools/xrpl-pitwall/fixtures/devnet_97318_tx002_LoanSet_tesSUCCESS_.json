@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "label": "devnet#97318/tx002/LoanSet/",
   "network_id": 2,
   "ledger_seq": 97318,

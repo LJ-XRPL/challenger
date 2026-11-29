@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/LJ-XRPL/challenger/blob/main/tools/xrpl-pitwall/schema/exec-response-v1.schema.json",
+  "title": "XRPL Pitwall External Client Adapter Response (v1)",
+  "description": "JSON object written to stdout by an external XRPL client adapter invoked via `xrpl-pitwall verify --exec <CMD>` or `xrpl-pitwall matrix --client name=<CMD>` after reading one v1 fixture JSON from stdin.",
+  "type": "object",
+  "required": ["ter", "meta_blob"],
+  "properties": {
+    "ter": {
+      "type": "string",
+      "description": "TER token name produced by the client (e.g. 'tesSUCCESS', 'tecLIMIT_EXCEEDED')."
+    },
+    "meta_blob": {
+      "type": "string",
+      "pattern": "^[0-9A-Fa-f]*$",
+      "description": "Canonical XRPL binary TransactionMetaData hex produced by the client (empty string if not applied)."
+    },
+    "post_state": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "null"],
+        "pattern": "^[0-9A-Fa-f]+$"
+      },
+      "description": "Post-state SLE bytes (uppercase hex, or null if deleted) for every key listed in the input fixture's `expected_post_state`."
+    }
+  }
+}

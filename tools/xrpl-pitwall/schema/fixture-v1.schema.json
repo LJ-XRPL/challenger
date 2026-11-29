@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/LJ-XRPL/challenger/blob/main/tools/xrpl-pitwall/schema/fixture-v1.schema.json",
+  "title": "XRPL Pitwall Conformance Fixture (v1)",
+  "description": "Language-agnostic, self-contained binary transaction reproducer harvested from a validated XRPL ledger. Contains only the minimal pre-state SLE slice needed to deterministically execute the transaction and assert byte-for-byte parity on TER, TransactionMetaData, and post-state SLEs.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "label",
+    "ledger_seq",
+    "parent_hash",
+    "parent_close_time",
+    "close_time_resolution",
+    "parent_drops",
+    "enabled_amendments",
+    "fees",
+    "tx_index",
+    "tx_blob",
+    "pre_state",
+    "expected_ter",
+    "expected_meta_blob"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Fixture schema version (always 1 for v1)."
+    },
+    "label": {
+      "type": "string",
+      "description": "Human-readable provenance label, e.g. 'devnet#97227/tx009/Payment/ABCD1234'."
+    },
+    "network_id": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Optional XRPL NetworkID (null for Mainnet, 1 for Testnet, 2 for Devnet)."
+    },
+    "ledger_seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Sequence number of the closing ledger in which the transaction executes (parent_seq + 1)."
+    },
+    "parent_hash": {
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{64})?$",
+      "description": "Parent ledger hash (64-char hex, or empty string if omitted)."
+    },
+    "parent_close_time": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Parent ledger close time in Ripple epoch seconds."
+    },
+    "close_time_resolution": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 255,
+      "description": "Parent ledger close time resolution in seconds (typically 10)."
+    },
+    "parent_drops": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total XRP drops in the parent ledger."
+    },
+    "enabled_amendments": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9A-Fa-f]{64}$"
+      },
+      "description": "Enabled 256-bit amendment IDs from the parent ledger's Amendments SLE. Implementations MUST also treat XRPL_RETIRE amendments as active."
+    },
+    "fees": {
+      "type": "object",
+      "required": [
+        "base_drops",
+        "reserve_base_drops",
+        "reserve_increment_drops",
+        "reference_fee_units"
+      ],
+      "properties": {
+        "base_drops": { "type": "integer", "minimum": 0 },
+        "reserve_base_drops": { "type": "integer", "minimum": 0 },
+        "reserve_increment_drops": { "type": "integer", "minimum": 0 },
+        "reference_fee_units": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tx_index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Zero-based TransactionIndex within the ledger (stamped into sfTransactionIndex in TxMeta)."
+    },
+    "tx_blob": {
+      "type": "string",
+      "pattern": "^[0-9A-Fa-f]+$",
+      "description": "Canonical XRPL binary serialized transaction blob (hex)."
+    },
+    "pre_state": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9A-Fa-f]+$"
+      },
+      "description": "Minimal pre-state ledger entries keyed by 64-char hex LedgerIndex -> canonical binary SLE hex."
+    },
+    "expected_ter": {
+      "type": "string",
+      "description": "Expected XRPL TER token name from rippled (e.g. 'tesSUCCESS', 'tecFROZEN')."
+    },
+    "expected_meta_blob": {
+      "type": "string",
+      "pattern": "^[0-9A-Fa-f]*$",
+      "description": "Expected canonical binary TransactionMetaData blob from rippled (hex)."
+    },
+    "expected_post_state": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "null"],
+        "pattern": "^[0-9A-Fa-f]+$"
+      },
+      "description": "Optional map of 64-char hex LedgerIndex -> expected canonical binary post-state SLE hex (or null if deleted)."
+    }
+  }
+}

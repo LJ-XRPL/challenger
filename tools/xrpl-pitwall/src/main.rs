@@ -1,11 +1,15 @@
-//! `xrpl-pitwall` CLI: continuous differential execution oracle and auto-minimized
-//! reproducer harness comparing Challenger (`xrpl-tx-engine`) against `rippled`.
+//! `xrpl-pitwall` CLI: continuous differential execution oracle, pluggable multi-client
+//! conformance verifier, and auto-minimized reproducer harness against `rippled`.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use xrpl_pitwall::{verify_dir, PitwallError, PitwallOptions, PitwallReplayer, RippledRpcClient};
+use xrpl_pitwall::{
+    eval_builtin, run_matrix, verify_dir_with_client, ClientTarget, PitwallError, PitwallOptions,
+    PitwallReplayer, RippledRpcClient, TxReproducer,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -26,8 +30,10 @@ async fn main() -> ExitCode {
         "replay" => cmd_replay(&args[1..]).await,
         "follow" => cmd_follow(&args[1..]).await,
         "verify" => cmd_verify(&args[1..]),
+        "eval" => cmd_eval(),
+        "matrix" => cmd_matrix(&args[1..]),
         other => Err(PitwallError::InvalidArg(format!(
-            "unknown subcommand `{other}` (expected replay | follow | verify)"
+            "unknown subcommand `{other}` (expected replay | follow | verify | eval | matrix)"
         ))),
     };
 
@@ -42,7 +48,7 @@ async fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "xrpl-pitwall — Challenger vs rippled differential execution oracle
+        "xrpl-pitwall — XRPL differential execution oracle & multi-client conformance harness
 
 USAGE:
   xrpl-pitwall replay --rpc <URL> [--start <SEQ>] [--count <N>] [--network-id <ID>]
@@ -50,7 +56,9 @@ USAGE:
                       [--check-post-state]
   xrpl-pitwall follow --rpc <URL> [--poll-ms <MS>] [--network-id <ID>] [--label <NAME>]
                       [--out <DIVERGENCE_DIR>] [--harvest-golden <DIR>] [--check-post-state]
-  xrpl-pitwall verify <FILE_OR_DIR>"
+  xrpl-pitwall verify <FILE_OR_DIR> [--exec <CMD>]
+  xrpl-pitwall eval                           (reads fixture-v1 JSON from stdin, writes exec-response-v1 JSON to stdout)
+  xrpl-pitwall matrix <FILE_OR_DIR> [--client builtin] [--client name=<CMD>]... [--markdown]"
     );
 }
 
@@ -262,10 +270,42 @@ async fn cmd_follow(args: &[String]) -> Result<ExitCode, PitwallError> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<ExitCode, PitwallError> {
-    let target = args
-        .first()
+    let mut target: Option<PathBuf> = None;
+    let mut exec_cmd: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--exec" => {
+                i += 1;
+                exec_cmd = Some(
+                    args.get(i)
+                        .ok_or_else(|| PitwallError::InvalidArg("--exec requires a command".into()))?
+                        .clone(),
+                );
+            }
+            arg if !arg.starts_with('-') && target.is_none() => {
+                target = Some(PathBuf::from(arg));
+            }
+            other => {
+                return Err(PitwallError::InvalidArg(format!("unknown flag: {other}")));
+            }
+        }
+        i += 1;
+    }
+
+    let target = target
         .ok_or_else(|| PitwallError::InvalidArg("verify requires a file or directory".into()))?;
-    let results = verify_dir(&PathBuf::from(target))?;
+    let client = match exec_cmd {
+        Some(cmd) => ClientTarget::External {
+            name: "external".to_string(),
+            cmd,
+        },
+        None => ClientTarget::Builtin {
+            name: "challenger".to_string(),
+        },
+    };
+
+    let results = verify_dir_with_client(&target, &client)?;
     let mut passed = 0usize;
     let mut failed = 0usize;
     for (path, outcome) in &results {
@@ -280,10 +320,73 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode, PitwallError> {
             }
         }
     }
-    println!("\nVERIFIED: {passed}/{} passed, {failed} failed", results.len());
+    println!(
+        "\nVERIFIED [{}]: {passed}/{} passed, {failed} failed",
+        client.name(),
+        results.len()
+    );
     if failed == 0 {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::FAILURE)
+    }
+}
+
+fn cmd_eval() -> Result<ExitCode, PitwallError> {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let repro: TxReproducer = serde_json::from_str(&input)?;
+    let resp = eval_builtin(&repro)?;
+    println!("{}", serde_json::to_string(&resp)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_matrix(args: &[String]) -> Result<ExitCode, PitwallError> {
+    let mut target: Option<PathBuf> = None;
+    let mut clients: Vec<ClientTarget> = Vec::new();
+    let mut markdown = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--client" => {
+                i += 1;
+                let spec = args.get(i).ok_or_else(|| {
+                    PitwallError::InvalidArg("--client requires `builtin` or `name=<cmd>`".into())
+                })?;
+                clients.push(ClientTarget::parse_spec(spec)?);
+            }
+            "--markdown" => {
+                markdown = true;
+            }
+            arg if !arg.starts_with('-') && target.is_none() => {
+                target = Some(PathBuf::from(arg));
+            }
+            other => {
+                return Err(PitwallError::InvalidArg(format!("unknown flag: {other}")));
+            }
+        }
+        i += 1;
+    }
+
+    let target = target
+        .ok_or_else(|| PitwallError::InvalidArg("matrix requires a file or directory".into()))?;
+    if clients.is_empty() {
+        clients.push(ClientTarget::Builtin {
+            name: "challenger".to_string(),
+        });
+    }
+
+    let report = run_matrix(&target, &clients)?;
+    if markdown {
+        print!("{}", report.render_markdown());
+    } else {
+        print!("{}", report.render_markdown());
+    }
+
+    if report.all_passed() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(2))
     }
 }
