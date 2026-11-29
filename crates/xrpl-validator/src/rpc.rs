@@ -147,59 +147,94 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
                 )
                 .await;
             }
-            "/api/telemetry" => match handle.telemetry().await {
-                Ok(snap) => {
-                    let bytes = serde_json::to_vec(&snap).unwrap_or_else(|_| {
-                        br#"{"error":"telemetry serialization failed"}"#.to_vec()
-                    });
-                    let _ = write_http_response(
-                        &mut stream,
-                        200,
-                        "OK",
-                        "application/json; charset=utf-8",
-                        None,
-                        &bytes,
-                    )
-                    .await;
+            "/api/telemetry" => {
+                let force_live = req.path.contains("live=1") || req.path.contains("verbose=1");
+                if !force_live {
+                    if let Some(cached) = handle.cached_telemetry() {
+                        if cached.updated_at.elapsed() < Duration::from_secs(3) {
+                            let _ = write_http_response(
+                                &mut stream,
+                                200,
+                                "OK",
+                                "application/json; charset=utf-8",
+                                None,
+                                &cached.json_bytes,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
                 }
-                Err(err) => {
-                    let bytes = serde_json::to_vec(&err.into_envelope()).unwrap_or_default();
-                    let _ = write_http_response(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        "application/json; charset=utf-8",
-                        None,
-                        &bytes,
-                    )
-                    .await;
+                match handle.telemetry().await {
+                    Ok(snap) => {
+                        let bytes = serde_json::to_vec(&snap).unwrap_or_else(|_| {
+                            br#"{"error":"telemetry serialization failed"}"#.to_vec()
+                        });
+                        let _ = write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            None,
+                            &bytes,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let bytes = serde_json::to_vec(&err.into_envelope()).unwrap_or_default();
+                        let _ = write_http_response(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "application/json; charset=utf-8",
+                            None,
+                            &bytes,
+                        )
+                        .await;
+                    }
                 }
-            },
-            "/metrics" => match handle.telemetry().await {
-                Ok(snap) => {
-                    let text = render_prometheus_metrics(&snap);
-                    let _ = write_http_response(
-                        &mut stream,
-                        200,
-                        "OK",
-                        "text/plain; version=0.0.4; charset=utf-8",
-                        None,
-                        text.as_bytes(),
-                    )
-                    .await;
+            }
+            "/metrics" => {
+                if let Some(cached) = handle.cached_telemetry() {
+                    if cached.updated_at.elapsed() < Duration::from_secs(3) {
+                        let _ = write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "text/plain; version=0.0.4; charset=utf-8",
+                            None,
+                            &cached.prometheus_bytes,
+                        )
+                        .await;
+                        return;
+                    }
                 }
-                Err(err) => {
-                    let _ = write_http_response(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        "text/plain; charset=utf-8",
-                        None,
-                        err.message.as_bytes(),
-                    )
-                    .await;
+                match handle.telemetry().await {
+                    Ok(snap) => {
+                        let text = render_prometheus_metrics(&snap);
+                        let _ = write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "text/plain; version=0.0.4; charset=utf-8",
+                            None,
+                            text.as_bytes(),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = write_http_response(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "text/plain; charset=utf-8",
+                            None,
+                            err.message.as_bytes(),
+                        )
+                        .await;
+                    }
                 }
-            },
+            }
             _ => {
                 let bytes = serde_json::to_vec(&json!({
                     "error": "not_found",

@@ -740,6 +740,9 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   const rateSamples = [];
   let wfUnit = "count";
   let prevNodesApplied = null;
+  let lastAmendKey = "";
+  let pollInFlight = false;
+  const tileDom = {};
   const MAX_HIST = 60;
   const hist = {
     msgS: [], nodesS: [], closeMs: [], persistMs: [], bonnMs: [],
@@ -1067,31 +1070,38 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     byId("flagSeqs").textContent =
       "LCL #" + (flag.current_lcl_seq || 1) + " -> Next Flag #" + (flag.next_flag_seq || 256) + " (" + (flag.ledgers_until_flag || 0) + " remaining)";
 
-    const amBody = byId("amendmentsBody");
-    clearEl(amBody);
-    (am.items || []).filter(function(item){
-      if(amendMode === "enabled" && !item.enabled) return false;
-      if(amendMode === "majority" && item.majority === null) return false;
-      if(amendMode === "vetoed" && !item.vetoed) return false;
-      if(amendMode === "pending" && item.enabled) return false;
-      return filterMatch((item.name || "") + " " + item.id);
-    }).forEach(function(item){
-      const tr = el("tr");
-      tr.appendChild(el("td", "", item.name || "(unnamed)"));
-      tr.appendChild(el("td", "mono", shortHex(item.id, 12, 8)));
-      const tdSt = el("td");
-      if(item.enabled) tdSt.appendChild(statusSpan("st--on", "enabled"));
-      else if(item.majority !== null && item.majority !== undefined) tdSt.appendChild(statusSpan("st--run", "majority"));
-      else if(item.vetoed) tdSt.appendChild(statusSpan("st--bad", "vetoed"));
-      else if(item.obsolete) tdSt.appendChild(statusSpan("st--warn", "obsolete"));
-      else tdSt.appendChild(statusSpan("st--open", item.supported ? "supported" : "unsupported"));
-      tr.appendChild(tdSt);
-      tr.appendChild(el("td", "", item.in_mainnet_96 ? "96-set" : "extra"));
-      const votesStr = (item.count !== null && item.count !== undefined) ? (item.count + " / " + (item.threshold || 0) + " (" + (item.validations || 0) + ")") : "—";
-      tr.appendChild(el("td", "r", votesStr));
-      tr.appendChild(el("td", "", item.majority !== null && item.majority !== undefined ? String(item.majority) : "—"));
-      amBody.appendChild(tr);
-    });
+    const amendKey = amendMode + "|" + (byId("globalFilter").value || "") + "|" +
+      (amSum.enabled_count || 0) + "|" + (amSum.majority_count || 0) + "|" + (amSum.vetoed_count || 0) + "|" + ((am.items || []).length);
+    if(amendKey !== lastAmendKey){
+      lastAmendKey = amendKey;
+      const amBody = byId("amendmentsBody");
+      clearEl(amBody);
+      const frag = document.createDocumentFragment();
+      (am.items || []).filter(function(item){
+        if(amendMode === "enabled" && !item.enabled) return false;
+        if(amendMode === "majority" && item.majority === null) return false;
+        if(amendMode === "vetoed" && !item.vetoed) return false;
+        if(amendMode === "pending" && item.enabled) return false;
+        return filterMatch((item.name || "") + " " + item.id);
+      }).forEach(function(item){
+        const tr = el("tr");
+        tr.appendChild(el("td", "", item.name || "(unnamed)"));
+        tr.appendChild(el("td", "mono", shortHex(item.id, 12, 8)));
+        const tdSt = el("td");
+        if(item.enabled) tdSt.appendChild(statusSpan("st--on", "enabled"));
+        else if(item.majority !== null && item.majority !== undefined) tdSt.appendChild(statusSpan("st--run", "majority"));
+        else if(item.vetoed) tdSt.appendChild(statusSpan("st--bad", "vetoed"));
+        else if(item.obsolete) tdSt.appendChild(statusSpan("st--warn", "obsolete"));
+        else tdSt.appendChild(statusSpan("st--open", item.supported ? "supported" : "unsupported"));
+        tr.appendChild(tdSt);
+        tr.appendChild(el("td", "", item.in_mainnet_96 ? "96-set" : "extra"));
+        const votesStr = (item.count !== null && item.count !== undefined) ? (item.count + " / " + (item.threshold || 0) + " (" + (item.validations || 0) + ")") : "—";
+        tr.appendChild(el("td", "r", votesStr));
+        tr.appendChild(el("td", "", item.majority !== null && item.majority !== undefined ? String(item.majority) : "—"));
+        frag.appendChild(tr);
+      });
+      amBody.appendChild(frag);
+    }
 
     // NodeStore
     renderKv(byId("nodestoreKv"), [
@@ -1330,22 +1340,29 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
         { name: "tail", meta: "rel " + reloads, val: (rt.event_loop_max_stall_ms || 0) + "ms", color: "#FF7A52", data: hist.stallMs, tip: "Worst-case main event-loop handler stall (ms) and cumulative full-ledger disk reloads (target: 0)." },
         { name: "memory", meta: "snaps " + (ns.in_memory_snapshots || 0), val: rssMb.toFixed(0) + " MB", color: "#E1DB26", data: hist.rssMb, tip: "Process Resident Set Size (RSS) in MB and number of CoW-shared ledger snapshots held in RAM (cap: 8)." }
       ];
-      clearEl(tilesEl);
+      // Mount the 9 sparkline tiles + canvases ONCE; update textContent & redraw in-place.
       tileSpecs.forEach(function(spec){
-        const tile = el("div", "wf-tile");
-        tile.setAttribute("data-tip-title", spec.name + " · " + spec.meta);
-        tile.setAttribute("data-tip", spec.tip);
-        const top = el("div", "wf-tile__top");
-        top.appendChild(el("span", "wf-tile__name", spec.name));
-        top.appendChild(el("span", "wf-tile__meta", spec.meta));
-        tile.appendChild(top);
-        const valEl = el("div", "wf-tile__val", spec.val);
-        valEl.style.color = spec.color;
-        tile.appendChild(valEl);
-        const cv = document.createElement("canvas");
-        tile.appendChild(cv);
-        tilesEl.appendChild(tile);
-        drawSeriesCanvas(cv, [{ data: spec.data, color: spec.color, fill: "rgba(33,228,107,0.14)", width: 1.5 }], true);
+        let rec = tileDom[spec.name];
+        if(!rec){
+          const tile = el("div", "wf-tile");
+          tile.setAttribute("data-tip", spec.tip);
+          const top = el("div", "wf-tile__top");
+          top.appendChild(el("span", "wf-tile__name", spec.name));
+          const metaEl = el("span", "wf-tile__meta", spec.meta);
+          top.appendChild(metaEl);
+          tile.appendChild(top);
+          const valEl = el("div", "wf-tile__val", spec.val);
+          valEl.style.color = spec.color;
+          tile.appendChild(valEl);
+          const cv = document.createElement("canvas");
+          tile.appendChild(cv);
+          tilesEl.appendChild(tile);
+          rec = tileDom[spec.name] = { tile: tile, metaEl: metaEl, valEl: valEl, cv: cv };
+        }
+        rec.tile.setAttribute("data-tip-title", spec.name + " · " + spec.meta);
+        rec.metaEl.textContent = spec.meta;
+        rec.valEl.textContent = spec.val;
+        drawSeriesCanvas(rec.cv, [{ data: spec.data, color: spec.color, fill: "rgba(33,228,107,0.14)", width: 1.5 }], true);
       });
     }
 
@@ -1375,10 +1392,16 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   }
 
   async function pollTelemetry(){
+    if(pollInFlight || document.hidden) return;
+    pollInFlight = true;
     const pill = byId("livePill");
     const txt = byId("liveText");
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const abortId = ctrl ? setTimeout(function(){ ctrl.abort(); }, 4000) : null;
     try{
-      const resp = await fetch("/api/telemetry", { cache: "no-store" });
+      const opts = { cache: "no-store" };
+      if(ctrl) opts.signal = ctrl.signal;
+      const resp = await fetch("/api/telemetry", opts);
       if(!resp.ok) throw new Error("HTTP " + resp.status);
       const snap = await resp.json();
       pill.className = "livepill" + (pollMs === 0 ? " is-paused" : "");
@@ -1386,9 +1409,15 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       renderTelemetry(snap);
     } catch(err){
       pill.className = "livepill is-err";
-      txt.textContent = "Error: " + err.message;
+      txt.textContent = err && err.name === "AbortError" ? "Timeout (4s)" : ("Error: " + err.message);
+    } finally {
+      if(abortId) clearTimeout(abortId);
+      pollInFlight = false;
     }
   }
+  document.addEventListener("visibilitychange", function(){
+    if(!document.hidden && pollMs > 0){ pollTelemetry(); }
+  });
 
   function setPollInterval(ms){
     pollMs = ms;
@@ -1492,16 +1521,17 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   document.body.appendChild(tipPop);
 
   let activeTipTarget = null;
+  let tipW = 260;
+  let tipH = 64;
   function positionTip(x, y){
     const pad = 14;
-    const rect = tipPop.getBoundingClientRect();
     let left = x + pad;
     let top = y + pad;
-    if(left + rect.width > window.innerWidth - 10){
-      left = Math.max(10, x - rect.width - pad);
+    if(left + tipW > window.innerWidth - 10){
+      left = Math.max(10, x - tipW - pad);
     }
-    if(top + rect.height > window.innerHeight - 10){
-      top = Math.max(10, y - rect.height - pad);
+    if(top + tipH > window.innerHeight - 10){
+      top = Math.max(10, y - tipH - pad);
     }
     tipPop.style.left = left + "px";
     tipPop.style.top = top + "px";
@@ -1514,6 +1544,9 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     tipTitle.style.display = title ? "block" : "none";
     tipBody.textContent = text;
     tipPop.classList.add("is-vis");
+    const rect = tipPop.getBoundingClientRect();
+    tipW = rect.width || 260;
+    tipH = rect.height || 64;
     positionTip(x, y);
   }
   function hideTip(){

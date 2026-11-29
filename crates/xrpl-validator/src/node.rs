@@ -45,7 +45,8 @@ use crate::sync::{
     serve_get_ledger_from_store, CompletedSync, FetchEvent, GetLedgerReply, SyncEngine,
 };
 use crate::telemetry::{
-    message_type_wire_name, read_process_memory_bytes, AcquiringLedgerEntry, AmendmentItem,
+    message_type_wire_name, read_process_memory_bytes, render_prometheus_metrics,
+    AcquiringLedgerEntry, AmendmentItem,
     AmendmentsSummary, AmendmentsTelemetry, AvalancheStageThreshold, AvalancheThresholds,
     ConsensusTelemetry, DisputeEntry, FeeTelemetry, FlagLedgerCountdown, LedgerSummary,
     LedgerTelemetry, NodeTelemetry, OpenLedgerTelemetry, OverlayMessageCounters, OverlayTelemetry,
@@ -60,12 +61,24 @@ const STANDALONE_TX_BATCH_MS: u64 = 250;
 const STANDALONE_IDLE_CLOSE_MS: u64 = 2_000;
 const PEER_RECONNECT_INTERVAL_MS: u64 = 1_500;
 const MAX_SEEN_CACHE: usize = 16_384;
+/// Refresh interval for the lock-free `watch` telemetry cache served to `/api/telemetry` & `/metrics`.
+const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
+
+/// Pre-serialized telemetry payload published off the validator loop onto a lock-free `watch`
+/// channel so unlimited HTTP dashboard / Prometheus readers incur zero consensus-loop load.
+#[derive(Debug)]
+pub(crate) struct CachedTelemetry {
+    pub json_bytes: Arc<Vec<u8>>,
+    pub prometheus_bytes: Arc<Vec<u8>>,
+    pub updated_at: Instant,
+}
 
 /// Cloneable handle for querying and controlling a running [`ValidatorNode`].
 #[derive(Debug, Clone)]
 pub struct ValidatorHandle {
     cmd_tx: mpsc::Sender<NodeCommand>,
     shutdown_tx: watch::Sender<bool>,
+    telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
     local_peer_addr: SocketAddr,
     rpc_addr: Option<SocketAddr>,
     node_public_key: NodePublicKey,
@@ -130,6 +143,12 @@ impl ValidatorHandle {
             .map_err(|_| RpcError::bad_syntax("validator node has shut down"))?;
         rx.await
             .map_err(|_| RpcError::bad_syntax("validator node dropped telemetry reply"))
+    }
+
+    /// Returns the latest pre-serialized telemetry snapshot without touching the validator loop.
+    #[must_use]
+    pub(crate) fn cached_telemetry(&self) -> Option<Arc<CachedTelemetry>> {
+        self.telemetry_rx.borrow().clone()
     }
 
     /// Dials an outbound peer address via the node's overlay manager.
@@ -308,10 +327,12 @@ impl ValidatorNode {
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (telemetry_tx, telemetry_rx) = watch::channel(None);
 
         let mut handle = ValidatorHandle {
             cmd_tx,
             shutdown_tx: shutdown_tx.clone(),
+            telemetry_rx,
             local_peer_addr,
             rpc_addr: None,
             node_public_key: cfg.node_public_key,
@@ -404,6 +425,8 @@ impl ValidatorNode {
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
             shutdown_rx,
+            telemetry_tx,
+            last_telemetry_publish: Instant::now() - Duration::from_secs(10),
             open_started: Instant::now(),
             establish_started: None,
             deferred_txs: BTreeMap::new(),
@@ -465,6 +488,8 @@ struct NodeRuntime {
     get_ledger_semaphore: Arc<Semaphore>,
     cmd_rx: mpsc::Receiver<NodeCommand>,
     shutdown_rx: watch::Receiver<bool>,
+    telemetry_tx: watch::Sender<Option<Arc<CachedTelemetry>>>,
+    last_telemetry_publish: Instant,
     open_started: Instant,
     establish_started: Option<Instant>,
     deferred_txs: BTreeMap<Hash256, Vec<u8>>,
@@ -699,7 +724,30 @@ impl NodeRuntime {
         self.engine.set_validator_signers(&keys);
     }
 
+    async fn publish_telemetry_cache(&mut self) {
+        if self.telemetry_tx.receiver_count() == 0 {
+            return;
+        }
+        let snap = self.build_telemetry().await;
+        let json_bytes = Arc::new(
+            serde_json::to_vec(&snap)
+                .unwrap_or_else(|_| br#"{"error":"telemetry serialization failed"}"#.to_vec()),
+        );
+        let prometheus_bytes = Arc::new(render_prometheus_metrics(&snap).into_bytes());
+        let _ = self.telemetry_tx.send(Some(Arc::new(CachedTelemetry {
+            json_bytes,
+            prometheus_bytes,
+            updated_at: Instant::now(),
+        })));
+        self.last_telemetry_publish = Instant::now();
+    }
+
     async fn on_tick(&mut self) {
+        if self.last_telemetry_publish.elapsed()
+            >= Duration::from_millis(TELEMETRY_PUBLISH_INTERVAL_MS)
+        {
+            self.publish_telemetry_cache().await;
+        }
         let now_s = self.now_s();
         let now_ms = self.now_mono_ms();
 
@@ -3209,6 +3257,7 @@ mod tests {
         let open_view = ledger_mgr.new_open_view().unwrap();
         let (_cmd_tx, cmd_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (telemetry_tx, _telemetry_rx) = watch::channel(None);
         NodeRuntime {
             tx_queue: TxQueue::new(standalone),
             static_unl: cfg.validators.clone(),
@@ -3233,6 +3282,8 @@ mod tests {
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
             shutdown_rx,
+            telemetry_tx,
+            last_telemetry_publish: Instant::now() - Duration::from_secs(10),
             open_started: Instant::now(),
             establish_started: None,
             deferred_txs: BTreeMap::new(),
