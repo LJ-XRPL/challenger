@@ -1643,7 +1643,12 @@ impl Transactor for AMMDeposit {
                 } else {
                     bal2
                 };
-                let tokens = lp_tokens_out(&bal, &amt, &lpt_bal, tfee, &rules)?;
+                let raw_tokens = lp_tokens_out(&bal, &amt, &lpt_bal, tfee, &rules)?;
+                let tokens = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+                    crate::tx::amm_math::adjust_lp_tokens(&lpt_bal, &raw_tokens, IsDeposit::Yes)?
+                } else {
+                    raw_tokens
+                };
                 if tokens.is_zero() {
                     return Ok(if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
                         TER::TecAmmInvalidTokens
@@ -1698,7 +1703,12 @@ impl Transactor for AMMDeposit {
                     bal2
                 };
                 if !amt.is_zero() {
-                    let tokens = lp_tokens_out(&bal, &amt, &lpt_bal, tfee, &rules)?;
+                    let raw_tokens = lp_tokens_out(&bal, &amt, &lpt_bal, tfee, &rules)?;
+                let tokens = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+                    crate::tx::amm_math::adjust_lp_tokens(&lpt_bal, &raw_tokens, IsDeposit::Yes)?
+                } else {
+                    raw_tokens
+                };
                     if tokens.is_zero() {
                         return Ok(if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
                             TER::TecAmmInvalidTokens
@@ -2256,7 +2266,12 @@ impl Transactor for AMMWithdraw {
                 if amt > bal {
                     return Ok(TER::TecAmmFailed);
                 }
-                let tokens = lp_tokens_in(&bal, &amt, &lpt_bal, tfee, &rules)?;
+                let raw_tokens = lp_tokens_in(&bal, &amt, &lpt_bal, tfee, &rules)?;
+                let tokens = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+                    crate::tx::amm_math::adjust_lp_tokens(&lpt_bal, &raw_tokens, IsDeposit::No)?
+                } else {
+                    raw_tokens
+                };
                 if tokens.is_zero() {
                     return Ok(if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
                         TER::TecAmmInvalidTokens

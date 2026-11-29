@@ -1349,7 +1349,7 @@ pub fn solve_quadratic_eq_smallest(
         .div_round(two.mul_round(a, rounding)?, rounding)
 }
 
-/// Computes LP tokens minted for a single-asset deposit (`lpTokensOut`, `AMMHelpers.cpp:62-97`).
+/// Computes LP tokens minted for a single-asset deposit (`lpTokensOut`, `AMMHelpers.cpp:62-82`).
 pub fn lp_tokens_out(
     asset1_balance: &STAmount,
     asset1_deposit: &STAmount,
@@ -1363,44 +1363,20 @@ pub fn lp_tokens_out(
     let d1 = Number::from_amount(asset1_deposit);
     let lpt = Number::from_amount(lpt_amm_balance);
     let r = d1 / b1;
+    let c = (f2 * f2 + r / f1).sqrt()? - f2;
 
     if !rules.enabled(&feature_ids::FIX_AM_MV1_3) {
-        let c = (f2 * f2 + r / f1).sqrt()? - f2;
         let t = lpt * (r - c) / (Number::ONE + c);
         return t.to_stamount(lpt_amm_balance.issue(), RoundingMode::ToNearest);
     }
 
-    // With fixAMMv1_3: direct downward-rounded quadratic form:
-    // t = L * ((r - f2) + sqrt(f2^2 + r/f1)?) wait: c = sqrt(f2^2 + r/f1) - f2;
-    // Notice (r - c) / (1 + c) evaluated with Downward rounding:
-    let rm = RoundingMode::Downward;
-    let f1_d = Number::ONE.sub_round(
-        Number::from_u16(tfee)
-            .div_round(Number::from_u64(TRADING_FEE_DENOM), RoundingMode::Upward)?,
-        rm,
-    )?;
-    let f2_d = Number::ONE
-        .sub_round(
-            Number::from_u16(tfee).div_round(Number::from_u64(2 * TRADING_FEE_DENOM), rm)?,
-            RoundingMode::Upward,
-        )?
-        .div_round(f1_d, rm)?;
-    let r_d = d1.div_round(b1, rm)?;
-    let rad = f2_d
-        .mul_round(f2_d, rm)?
-        .add_round(r_d.div_round(f1_d, rm)?, rm)?;
-    let s = rad.root2_round(RoundingMode::Upward)?;
-    let c_up = s.sub_round(f2_d, RoundingMode::Upward)?;
-    let num = lpt.mul_round(r_d.sub_round(c_up, rm)?, rm)?;
-    let den = Number::ONE.add_round(c_up, RoundingMode::Upward)?;
-    let t = num.div_round(den, rm)?;
-    if t.is_negative() {
-        return Ok(STAmount::zero_for_issue(lpt_amm_balance.issue()));
-    }
-    t.to_stamount(lpt_amm_balance.issue(), rm)
+    // minimize tokens out: multiply(lptAMMBalance, frac, Downward)
+    let frac = (r - c) / (Number::ONE + c);
+    lpt.mul_round(frac, RoundingMode::Downward)?
+        .to_stamount(lpt_amm_balance.issue(), RoundingMode::Downward)
 }
 
-/// Computes single-asset deposit amount required to mint `lp_tokens` (`ammAssetIn`, `AMMHelpers.cpp:100-124`).
+/// Computes single-asset deposit amount required to mint `lp_tokens` (`ammAssetIn`, `AMMHelpers.cpp:95-118`).
 pub fn amm_asset_in(
     asset1_balance: &STAmount,
     lpt_amm_balance: &STAmount,
@@ -1419,33 +1395,18 @@ pub fn amm_asset_in(
     let a = Number::ONE / (t2 * t2);
     let b = (Number::TWO * d) / t2 - Number::ONE / f1;
     let c = d * d - f2 * f2;
+    let frac = solve_quadratic_eq(a, b, c, RoundingMode::ToNearest)?;
 
     if !rules.enabled(&feature_ids::FIX_AM_MV1_3) {
-        let root = solve_quadratic_eq(a, b, c, RoundingMode::ToNearest)?;
-        return (b1 * root).to_stamount(asset1_balance.issue(), RoundingMode::ToNearest);
+        return (b1 * frac).to_stamount(asset1_balance.issue(), RoundingMode::ToNearest);
     }
 
-    let rm = RoundingMode::Upward;
-    let t1_u = tok.div_round(lpt, rm)?;
-    let t2_u = Number::ONE.add_round(t1_u, RoundingMode::Downward)?;
-    let d_u = f2.sub_round(t1_u.div_round(t2_u, RoundingMode::Downward)?, rm)?;
-    let a_d = Number::ONE.div_round(
-        t2_u.mul_round(t2_u, RoundingMode::Upward)?,
-        RoundingMode::Downward,
-    )?;
-    let b_u = Number::TWO
-        .mul_round(d_u, rm)?
-        .div_round(t2_u, rm)?
-        .sub_round(Number::ONE.div_round(f1, RoundingMode::Downward)?, rm)?;
-    let c_u = d_u
-        .mul_round(d_u, rm)?
-        .sub_round(f2.mul_round(f2, RoundingMode::Downward)?, rm)?;
-    let root = solve_quadratic_eq(a_d, b_u, c_u, rm)?;
-    b1.mul_round(root, rm)?
-        .to_stamount(asset1_balance.issue(), rm)
+    // maximize deposit: multiply(asset1Balance, frac, Upward)
+    b1.mul_round(frac, RoundingMode::Upward)?
+        .to_stamount(asset1_balance.issue(), RoundingMode::Upward)
 }
 
-/// Computes LP tokens burned for withdrawing `asset1_withdraw` of a single asset (`lpTokensIn`, `AMMHelpers.cpp:127-152`).
+/// Computes LP tokens burned for withdrawing `asset1_withdraw` of a single asset (`lpTokensIn`, `AMMHelpers.cpp:124-143`).
 pub fn lp_tokens_in(
     asset1_balance: &STAmount,
     asset1_withdraw: &STAmount,
@@ -1458,34 +1419,20 @@ pub fn lp_tokens_in(
     let lpt = Number::from_amount(lpt_amm_balance);
     let fr = w1 / b1;
     let f1 = get_fee(tfee);
+    let c = fr * f1 + Number::TWO - f1;
 
     if !rules.enabled(&feature_ids::FIX_AM_MV1_3) {
-        let c = fr * f1 + Number::TWO - f1;
         let t = lpt * (c - (c * c - Number::from_u64(4) * fr).sqrt()?) / Number::TWO;
         return t.to_stamount(lpt_amm_balance.issue(), RoundingMode::ToNearest);
     }
 
-    let rm = RoundingMode::Upward;
-    let fr_u = w1.div_round(b1, rm)?;
-    let c_u = fr_u
-        .mul_round(f1, rm)?
-        .add_round(Number::TWO, rm)?
-        .sub_round(f1, rm)?;
-    let disc = c_u.mul_round(c_u, RoundingMode::Downward)?.sub_round(
-        Number::from_u64(4).mul_round(fr_u, RoundingMode::Upward)?,
-        RoundingMode::Downward,
-    )?;
-    if disc.is_negative() {
-        return Ok(STAmount::zero_for_issue(lpt_amm_balance.issue()));
-    }
-    let s = disc.root2_round(RoundingMode::Downward)?;
-    let t = lpt
-        .mul_round(c_u.sub_round(s, rm)?, rm)?
-        .div_round(Number::TWO, rm)?;
-    t.to_stamount(lpt_amm_balance.issue(), rm)
+    // maximize tokens in: multiply(lptAMMBalance, frac, Upward)
+    let frac = (c - (c * c - Number::from_u64(4) * fr).sqrt()?) / Number::TWO;
+    lpt.mul_round(frac, RoundingMode::Upward)?
+        .to_stamount(lpt_amm_balance.issue(), RoundingMode::Upward)
 }
 
-/// Computes single-asset withdrawal amount for burning `lp_tokens` (`ammAssetOut`, `AMMHelpers.cpp:155-178`).
+/// Computes single-asset withdrawal amount for burning `lp_tokens` (`ammAssetOut`, `AMMHelpers.cpp:155-173`).
 pub fn amm_asset_out(
     asset_balance: &STAmount,
     lpt_amm_balance: &STAmount,
@@ -1504,38 +1451,38 @@ pub fn amm_asset_out(
         return b.to_stamount(asset_balance.issue(), RoundingMode::ToNearest);
     }
 
-    let rm = RoundingMode::Downward;
-    let t1_d = tok.div_round(lpt, rm)?;
-    // Rewritten positive form: b = B * t1 * ((2 - f) - t1) / (1 - t1 * f)
-    let two_minus_f = Number::TWO.sub_round(f, rm)?;
-    let num = t1_d.mul_round(two_minus_f.sub_round(t1_d, rm)?, rm)?;
-    let den = Number::ONE.sub_round(
-        t1_d.mul_round(f, RoundingMode::Downward)?,
-        RoundingMode::Upward,
-    )?;
-    if den.is_zero() || den.is_negative() || num.is_negative() {
-        return Ok(STAmount::zero_for_issue(asset_balance.issue()));
-    }
+    // minimize withdraw: multiply(assetBalance, frac, Downward)
+    let frac = (t1 * t1 - t1 * (Number::TWO - f)) / (t1 * f - Number::ONE);
     b_amt
-        .mul_round(num.div_round(den, rm)?, rm)?
-        .to_stamount(asset_balance.issue(), rm)
+        .mul_round(frac, RoundingMode::Downward)?
+        .to_stamount(asset_balance.issue(), RoundingMode::Downward)
 }
 
-/// Adjusts `lp_tokens` by 1 ULP if precision changed `lpt_amm_balance +/- lp_tokens` (`adjustLPTokens`, `AMMHelpers.cpp:181-194`).
+/// Adjusts `lp_tokens` by 1 ULP if precision changed `lpt_amm_balance +/- lp_tokens` (`adjustLPTokens`, `AMMHelpers.cpp:181-190`).
 pub fn adjust_lp_tokens(
     lpt_amm_balance: &STAmount,
     lp_tokens: &STAmount,
     is_deposit: IsDeposit,
 ) -> Result<STAmount, TxEngineError> {
-    let new_lpt = match is_deposit {
-        IsDeposit::Yes => lpt_amm_balance.add(lp_tokens)?,
-        IsDeposit::No => lpt_amm_balance.sub(lp_tokens)?,
-    };
+    let issue = lpt_amm_balance.issue();
+    let lpt = Number::from_amount(lpt_amm_balance);
+    let tok = Number::from_amount(lp_tokens);
+    let rm = RoundingMode::Downward;
+    // In rippled, `(lptAMMBalance + lpTokens) - lptAMMBalance` and
+    // `(lpTokens - lptAMMBalance) + lptAMMBalance` are STAmount ops under
+    // Number::RoundingMode::Downward, so the intermediate result is quantized
+    // to 16-digit STAmount precision before the second operation.
     let diff = match is_deposit {
-        IsDeposit::Yes => new_lpt.sub(lpt_amm_balance)?,
-        IsDeposit::No => lpt_amm_balance.sub(&new_lpt)?,
+        IsDeposit::Yes => {
+            let sum_st = lpt.add_round(tok, rm)?.to_stamount(issue, rm)?;
+            Number::from_amount(&sum_st).sub_round(lpt, rm)?
+        }
+        IsDeposit::No => {
+            let sub_st = tok.sub_round(lpt, rm)?.to_stamount(issue, rm)?;
+            Number::from_amount(&sub_st).add_round(lpt, rm)?
+        }
     };
-    Ok(diff)
+    diff.to_stamount(issue, rm)
 }
 
 /// Pre-`fixAMMv1_3` helper adjusting `(amount, amount2, lp_tokens)` (`adjustAmountsByLPTokens`, `AMMHelpers.cpp:197-225`).
@@ -1653,7 +1600,7 @@ where
     product_cb(rm)?.to_stamount(lpt_amm_balance.issue(), rm)
 }
 
-/// Adjusts `(tokens, amount_deposit)` when `fixAMMv1_3` detects rounding asymmetry (`adjustAssetInByTokens`, `AMMHelpers.cpp:330-353`).
+/// Adjusts `(tokens, amount_deposit)` when `fixAMMv1_3` detects rounding asymmetry (`adjustAssetInByTokens`, `AMMHelpers.cpp:326-350`).
 pub fn adjust_asset_in_by_tokens(
     rules: &Rules,
     balance: &STAmount,
@@ -1665,22 +1612,19 @@ pub fn adjust_asset_in_by_tokens(
     if !rules.enabled(&feature_ids::FIX_AM_MV1_3) {
         return Ok((*tokens, *amount));
     }
-    let asset_adj = amm_asset_in(balance, lpt_amm_balance, tokens, tfee, rules)?;
+    let mut asset_adj = amm_asset_in(balance, lpt_amm_balance, tokens, tfee, rules)?;
     let mut tokens_adj = *tokens;
     if asset_adj > *amount {
-        let mut t = lp_tokens_out(balance, amount, lpt_amm_balance, tfee, rules)?;
-        // Guarantee asset_adj <= amount
-        let adj2 = amm_asset_in(balance, lpt_amm_balance, &t, tfee, rules)?;
-        if adj2 > *amount {
-            t = STAmount::zero_for_issue(tokens.issue());
-        }
-        tokens_adj = t;
-        return Ok((tokens_adj, *amount));
+        let diff = asset_adj.sub(amount)?;
+        let adj_amount = amount.sub(&diff)?;
+        let t = lp_tokens_out(balance, &adj_amount, lpt_amm_balance, tfee, rules)?;
+        tokens_adj = adjust_lp_tokens(lpt_amm_balance, &t, IsDeposit::Yes)?;
+        asset_adj = amm_asset_in(balance, lpt_amm_balance, &tokens_adj, tfee, rules)?;
     }
-    Ok((tokens_adj, asset_adj))
+    Ok((tokens_adj, if *amount < asset_adj { *amount } else { asset_adj }))
 }
 
-/// Adjusts `(tokens, amount_withdraw)` under `fixAMMv1_3` (`adjustAssetOutByTokens`, `AMMHelpers.cpp:355-378`).
+/// Adjusts `(tokens, amount_withdraw)` under `fixAMMv1_3` (`adjustAssetOutByTokens`, `AMMHelpers.cpp:352-376`).
 pub fn adjust_asset_out_by_tokens(
     rules: &Rules,
     balance: &STAmount,
@@ -1692,12 +1636,16 @@ pub fn adjust_asset_out_by_tokens(
     if !rules.enabled(&feature_ids::FIX_AM_MV1_3) {
         return Ok((*tokens, *amount));
     }
-    let asset_adj = amm_asset_out(balance, lpt_amm_balance, tokens, tfee, rules)?;
-    if asset_adj < *amount {
-        let t = lp_tokens_in(balance, amount, lpt_amm_balance, tfee, rules)?;
-        return Ok((t, *amount));
+    let mut asset_adj = amm_asset_out(balance, lpt_amm_balance, tokens, tfee, rules)?;
+    let mut tokens_adj = *tokens;
+    if asset_adj > *amount {
+        let diff = asset_adj.sub(amount)?;
+        let adj_amount = amount.sub(&diff)?;
+        let t = lp_tokens_in(balance, &adj_amount, lpt_amm_balance, tfee, rules)?;
+        tokens_adj = adjust_lp_tokens(lpt_amm_balance, &t, IsDeposit::No)?;
+        asset_adj = amm_asset_out(balance, lpt_amm_balance, &tokens_adj, tfee, rules)?;
     }
-    Ok((*tokens, asset_adj))
+    Ok((tokens_adj, if *amount < asset_adj { *amount } else { asset_adj }))
 }
 
 /// Recomputes `tokens / lpt_amm_balance` under `fixAMMv1_3` (`adjustFracByTokens`, `AMMHelpers.cpp:380-388`).

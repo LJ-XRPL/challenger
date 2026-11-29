@@ -749,7 +749,7 @@ impl Transactor for EscrowCreate {
             None
         };
         let issuer_node = if let Some(issuer) = escrow_issuer {
-            if issuer != acct && issuer != dest {
+            if issuer != acct && issuer != dest && !matches!(amount, STAmount::Mpt { .. }) {
                 let Some(page) = owner_dir_add(ctx.view, &issuer, escrow_k.key)? else {
                     return Ok(TER::TecDirFull);
                 };
@@ -1040,6 +1040,9 @@ impl Transactor for EscrowFinish {
                     "invalid negative escrow amount".to_string(),
                 ));
             }
+        }
+        if let Some(latest_dest) = ctx.view.peek(&dest_k)? {
+            ctx.view.update(dest_k.key, latest_dest)?;
         }
 
         // Update destination Balance BEFORE adjusting owner count so self-escrows do not clobber Balance.
