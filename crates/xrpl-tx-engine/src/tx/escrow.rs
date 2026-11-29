@@ -461,6 +461,15 @@ const fn is_after(now: u32, mark: u32) -> bool {
     now > mark
 }
 
+/// Owner count an escrow costs. One increment per started 500 bytes of bytecode,
+/// and one if it carries none. Empty bytecode is refused at create.
+fn escrow_owner_count(bytecode: Option<&[u8]>) -> i32 {
+    let Some(code) = bytecode.filter(|c| !c.is_empty()) else {
+        return 1;
+    };
+    code.len().div_ceil(500).max(1) as i32
+}
+
 // ============================================================================
 // EscrowCreate (ttESCROW_CREATE = 1)
 // ============================================================================
@@ -499,13 +508,21 @@ impl Transactor for EscrowCreate {
             }
         }
 
-        if finish_after.is_none() && !tx.contains(&sf::CONDITION) {
+        if finish_after.is_none() && !tx.contains(&sf::CONDITION) && !tx.contains(&sf::BYTECODE) {
             return TER::TemMalformed;
         }
 
         if let Some(cond_bytes) = tx.get_vl(&sf::CONDITION) {
             if parse_condition(cond_bytes).is_err() {
                 return TER::TemMalformed;
+            }
+        }
+        if let Some(code) = tx.get_vl(&sf::BYTECODE) {
+            if code.is_empty() || code.len() > 200_000 {
+                return TER::TemMalformed;
+            }
+            if !ctx.rules.enabled(&feature_ids::SMART_ESCROW) {
+                return TER::TemDisabled;
             }
         }
 
@@ -557,7 +574,8 @@ impl Transactor for EscrowCreate {
             Some(STAmount::Xrp { drops, negative }) if !negative => drops,
             _ => 0,
         };
-        let reserve = crate::helpers::account_reserve_apply(ctx.view, &sle, 1);
+        let reserve_n = escrow_owner_count(ctx.tx.get_vl(&sf::BYTECODE));
+        let reserve = crate::helpers::account_reserve_apply(ctx.view, &sle, reserve_n);
         if balance < reserve {
             return Ok(TER::TecInsufficientReserve);
         }
@@ -606,6 +624,9 @@ impl Transactor for EscrowCreate {
         if let Some(dn) = dest_node {
             escrow_sle.set_u64(sf::DESTINATION_NODE, dn)?;
         }
+        if let Some(code) = ctx.tx.get_vl(&sf::BYTECODE) {
+            escrow_sle.set_vl(sf::BYTECODE, code.to_vec())?;
+        }
         if let Some(cond) = ctx.tx.get_vl(&sf::CONDITION) {
             escrow_sle.set_vl(sf::CONDITION, cond.to_vec())?;
         }
@@ -633,7 +654,7 @@ impl Transactor for EscrowCreate {
 
         sle.set_amount(sf::BALANCE, STAmount::xrp(balance - amount_drops)?)?;
         ctx.view.update(acct_k.key, sle)?;
-        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+        let _ = adjust_owner_count(ctx.view, &acct, reserve_n)?;
 
         Ok(TER::TesSuccess)
     }
@@ -781,7 +802,13 @@ impl Transactor for EscrowFinish {
         ctx.view.update(dest_k.key, dest_sle)?;
 
         // Update destination Balance BEFORE adjusting owner count so self-escrows do not clobber Balance.
-        let _ = adjust_owner_count(ctx.view, &escrow_owner, -1)?;
+        let reserve_n = escrow_owner_count(escrow.get_vl(&sf::BYTECODE));
+        crate::tx::sponsor::decrease_owner_count_for_object(
+            ctx.view,
+            &escrow_owner,
+            &escrow,
+            reserve_n,
+        )?;
         ctx.view.erase(escrow_k.key, escrow)?;
 
         Ok(TER::TesSuccess)
@@ -866,7 +893,13 @@ impl Transactor for EscrowCancel {
         )?;
         ctx.view.update(owner_k.key, owner_sle)?;
 
-        let _ = adjust_owner_count(ctx.view, &escrow_owner, -1)?;
+        let reserve_n = escrow_owner_count(escrow.get_vl(&sf::BYTECODE));
+        crate::tx::sponsor::decrease_owner_count_for_object(
+            ctx.view,
+            &escrow_owner,
+            &escrow,
+            reserve_n,
+        )?;
         ctx.view.erase(escrow_k.key, escrow)?;
 
         Ok(TER::TesSuccess)
@@ -990,5 +1023,14 @@ mod tests {
         let mut fb3_over = hex::decode("A00680046E696B62").unwrap();
         fb3_over.push(0x00);
         assert_eq!(parse_fulfillment(&fb3_over), Err(DerError::BufferOverfull));
+    }
+
+    #[test]
+    fn escrow_bytecode_reserve_matches_rippled() {
+        assert_eq!(escrow_owner_count(None), 1);
+        assert_eq!(escrow_owner_count(Some(&[])), 1);
+        assert_eq!(escrow_owner_count(Some(&[0; 500])), 1);
+        assert_eq!(escrow_owner_count(Some(&[0; 501])), 2);
+        assert_eq!(escrow_owner_count(Some(&[0; 1000])), 2);
     }
 }

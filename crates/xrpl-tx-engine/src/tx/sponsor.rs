@@ -289,6 +289,21 @@ pub(crate) fn decrease_owner_count_for_object(
     adjust_owner_count_sponsored(view, account, sponsor.as_ref(), -count)
 }
 
+/// Releases a trust-line side reserve. The sponsor lives on `LowSponsor` or
+/// `HighSponsor`, not `Sponsor`. No sponsor is the same owner-count change as before.
+pub(crate) fn release_side_sponsor(
+    view: &mut dyn ApplyView,
+    account: &AccountId,
+    object: &STObject,
+    sponsor_field: &xrpl_codec::SField,
+) -> Result<(), TxEngineError> {
+    let sponsor = match object.get_account(sponsor_field) {
+        Some(s) if view.exists(&Keylet::account(&s))? => Some(s),
+        _ => None,
+    };
+    adjust_owner_count_sponsored(view, account, sponsor.as_ref(), -1)
+}
+
 /// Resolves `(sponsor, sponsee)` from `CounterpartySponsor` / `Sponsee`, defaulting to `Account`.
 fn sponsor_and_sponsee(tx: &STObject) -> Option<(AccountId, AccountId, AccountId)> {
     let account = tx.get_account(&sf::ACCOUNT)?;
@@ -1991,5 +2006,225 @@ mod tests {
 
         let sle = sponsorship(&view, s, &alice).unwrap();
         assert_eq!(xrp_field(&sle, &sf::FEE_AMOUNT), Some(850 * XRP));
+    }
+
+    fn counts(view: &OpenView, owner: &Acct, sponsor: &Acct) -> (Option<u32>, Option<u32>) {
+        (
+            account(view, owner).get_u32(&sf::SPONSORED_OWNER_COUNT),
+            account(view, sponsor).get_u32(&sf::SPONSORING_OWNER_COUNT),
+        )
+    }
+
+    fn hold_reserve(view: &mut dyn crate::view::ApplyView, owner: &Acct, sponsor: &Acct, n: i32) {
+        adjust_owner_count_sponsored(view, &owner.id, Some(&sponsor.id), n).unwrap();
+    }
+
+    /// Each delete must clear the transferred reserve. A raw owner-count change leaves these Some(1).
+    #[test]
+    fn sponsored_deletes_release_the_transferred_reserve() {
+        use crate::directory::owner_dir_add;
+        use crate::flags::{LSF_LOW_RESERVE, LSF_ONE_OWNER_COUNT};
+        use crate::helpers::{
+            delegate_delete_sle, delete_amm_trust_line, delete_credential_sle, signer_list_delete,
+        };
+        use crate::view::Sandbox;
+        use xrpl_codec::LedgerEntryType;
+
+        let (owner, sponsor, other) = (acct(11), acct(12), acct(13));
+        let mut view = ledger(
+            rules(true),
+            &[
+                (&owner, 100 * XRP),
+                (&sponsor, 100 * XRP),
+                (&other, 100 * XRP),
+            ],
+        );
+        let usd = Currency::from_iso("USD").unwrap();
+        {
+            let mut sb = Sandbox::new(&view, ApplyFlags::NONE);
+
+            let signers = Keylet::signers(&owner.id);
+            let page = owner_dir_add(&mut sb, &owner.id, signers.key)
+                .unwrap()
+                .unwrap();
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::SignerList.as_u16())
+                .unwrap();
+            sle.set_account(sf::ACCOUNT, owner.id).unwrap();
+            sle.set_account(sf::SPONSOR, sponsor.id).unwrap();
+            sle.set_u32(sf::FLAGS, LSF_ONE_OWNER_COUNT).unwrap();
+            sle.set_u64(sf::OWNER_NODE, page).unwrap();
+            sb.insert(signers.key, sle).unwrap();
+            hold_reserve(&mut sb, &owner, &sponsor, 1);
+            assert_eq!(
+                signer_list_delete(&mut sb, &owner.id).unwrap(),
+                TER::TesSuccess
+            );
+            let pair = |sb: &mut Sandbox| {
+                let o = sb.peek(&Keylet::account(&owner.id)).unwrap().unwrap();
+                let s = sb.peek(&Keylet::account(&sponsor.id)).unwrap().unwrap();
+                (
+                    o.get_u32(&sf::SPONSORED_OWNER_COUNT),
+                    s.get_u32(&sf::SPONSORING_OWNER_COUNT),
+                )
+            };
+            assert_eq!(pair(&mut sb), (None, None), "signer list");
+
+            let cred = Keylet::credential(&owner.id, &owner.id, b"kyc");
+            let page = owner_dir_add(&mut sb, &owner.id, cred.key)
+                .unwrap()
+                .unwrap();
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Credential.as_u16())
+                .unwrap();
+            sle.set_account(sf::ISSUER, owner.id).unwrap();
+            sle.set_account(sf::SUBJECT, owner.id).unwrap();
+            sle.set_account(sf::SPONSOR, sponsor.id).unwrap();
+            sle.set_u64(sf::ISSUER_NODE, page).unwrap();
+            sle.set_vl(sf::CREDENTIAL_TYPE, b"kyc".to_vec()).unwrap();
+            sb.insert(cred.key, sle.clone()).unwrap();
+            hold_reserve(&mut sb, &owner, &sponsor, 1);
+            assert_eq!(
+                delete_credential_sle(&mut sb, cred.key, sle).unwrap(),
+                TER::TesSuccess
+            );
+            assert_eq!(pair(&mut sb), (None, None), "credential");
+
+            let del = Keylet::delegate(&owner.id, &other.id);
+            let page = owner_dir_add(&mut sb, &owner.id, del.key).unwrap().unwrap();
+            let dest = owner_dir_add(&mut sb, &other.id, del.key).unwrap().unwrap();
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Delegate.as_u16())
+                .unwrap();
+            sle.set_account(sf::ACCOUNT, owner.id).unwrap();
+            sle.set_account(sf::AUTHORIZE, other.id).unwrap();
+            sle.set_account(sf::SPONSOR, sponsor.id).unwrap();
+            sle.set_u64(sf::OWNER_NODE, page).unwrap();
+            sle.set_u64(sf::DESTINATION_NODE, dest).unwrap();
+            sb.insert(del.key, sle.clone()).unwrap();
+            hold_reserve(&mut sb, &owner, &sponsor, 1);
+            assert_eq!(
+                delegate_delete_sle(&mut sb, del.key, sle).unwrap(),
+                TER::TesSuccess
+            );
+            assert_eq!(pair(&mut sb), (None, None), "delegate");
+
+            let mut amm = sb.peek(&Keylet::account(&other.id)).unwrap().unwrap();
+            amm.set_h256(sf::AMMID, xrpl_crypto::Hash256::ZERO).unwrap();
+            sb.update(Keylet::account(&other.id).key, amm).unwrap();
+            let line = Keylet::ripple_state(&owner.id, &other.id, &usd);
+            let low_page = owner_dir_add(&mut sb, &owner.id, line.key)
+                .unwrap()
+                .unwrap();
+            let high_page = owner_dir_add(&mut sb, &other.id, line.key)
+                .unwrap()
+                .unwrap();
+            let (low, high) = if owner.id < other.id {
+                (&owner, &other)
+            } else {
+                (&other, &owner)
+            };
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            sle.set_amount(
+                sf::BALANCE,
+                xrpl_codec::STAmount::iou_from_u64(0, 0, false, usd, owner.id).unwrap(),
+            )
+            .unwrap();
+            sle.set_amount(
+                sf::LOW_LIMIT,
+                xrpl_codec::STAmount::iou_from_u64(0, 0, false, usd, low.id).unwrap(),
+            )
+            .unwrap();
+            sle.set_amount(
+                sf::HIGH_LIMIT,
+                xrpl_codec::STAmount::iou_from_u64(0, 0, false, usd, high.id).unwrap(),
+            )
+            .unwrap();
+            sle.set_u32(sf::FLAGS, LSF_LOW_RESERVE).unwrap();
+            sle.set_account(sf::LOW_SPONSOR, sponsor.id).unwrap();
+            sle.set_u64(
+                sf::LOW_NODE,
+                if low.id == owner.id {
+                    low_page
+                } else {
+                    high_page
+                },
+            )
+            .unwrap();
+            sle.set_u64(
+                sf::HIGH_NODE,
+                if high.id == owner.id {
+                    low_page
+                } else {
+                    high_page
+                },
+            )
+            .unwrap();
+            sb.insert(line.key, sle.clone()).unwrap();
+            hold_reserve(&mut sb, low, &sponsor, 1);
+            assert_eq!(
+                delete_amm_trust_line(&mut sb, sle, Some(&other.id)).unwrap(),
+                TER::TesSuccess
+            );
+            assert_eq!(pair(&mut sb), (None, None), "trust line");
+
+            let chan = xrpl_crypto::Hash256([9u8; 32]);
+            let page = owner_dir_add(&mut sb, &owner.id, chan).unwrap().unwrap();
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::PayChannel.as_u16())
+                .unwrap();
+            sle.set_account(sf::ACCOUNT, owner.id).unwrap();
+            sle.set_account(sf::SPONSOR, sponsor.id).unwrap();
+            sle.set_u64(sf::OWNER_NODE, page).unwrap();
+            sle.set_amount(sf::AMOUNT, xrp(XRP)).unwrap();
+            sle.set_amount(sf::BALANCE, xrp(0)).unwrap();
+            sb.insert(chan, sle.clone()).unwrap();
+            hold_reserve(&mut sb, &owner, &sponsor, 1);
+            assert_eq!(
+                crate::tx::paychan::close_channel(&mut sb, chan, sle).unwrap(),
+                TER::TesSuccess
+            );
+            assert_eq!(pair(&mut sb), (None, None), "paychan");
+
+            let seq = 7u32;
+            let escrow_k = Keylet::escrow(&owner.id, seq);
+            let page = owner_dir_add(&mut sb, &owner.id, escrow_k.key)
+                .unwrap()
+                .unwrap();
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Escrow.as_u16())
+                .unwrap();
+            sle.set_account(sf::ACCOUNT, owner.id).unwrap();
+            sle.set_account(sf::DESTINATION, other.id).unwrap();
+            sle.set_account(sf::SPONSOR, sponsor.id).unwrap();
+            sle.set_amount(sf::AMOUNT, xrp(XRP)).unwrap();
+            sle.set_u32(sf::CANCEL_AFTER, 1).unwrap();
+            sle.set_u64(sf::OWNER_NODE, page).unwrap();
+            sle.set_vl(sf::BYTECODE, vec![0; 501]).unwrap();
+            sb.insert(escrow_k.key, sle).unwrap();
+            hold_reserve(&mut sb, &owner, &sponsor, 2);
+            let dummy = reserve_tx(TransactionType::AccountSet);
+            sb.into_commit()
+                .apply_to_open_view(
+                    &mut view,
+                    &dummy,
+                    xrpl_crypto::Hash256::ZERO,
+                    TER::TesSuccess,
+                    None,
+                )
+                .unwrap();
+        }
+        let mut cancel = reserve_tx(TransactionType::EscrowCancel);
+        cancel.set_account(sf::OWNER, owner.id).unwrap();
+        cancel.set_u32(sf::OFFER_SEQUENCE, 7).unwrap();
+        assert_eq!(submit(&mut view, &owner, cancel, BASE_FEE), TER::TesSuccess);
+        assert_eq!(
+            counts(&view, &owner, &sponsor),
+            (None, None),
+            "escrow bytecode"
+        );
+        assert_eq!(owner_count(&view, &owner), 0);
     }
 }

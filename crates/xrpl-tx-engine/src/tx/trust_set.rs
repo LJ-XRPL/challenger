@@ -512,7 +512,13 @@ impl Transactor for TrustSet {
                 }
             }
             if b_low_reserve_clear && b_low_reserved {
-                let _ = adjust_owner_count(ctx.view, &low_acct, -1)?;
+                crate::tx::sponsor::release_side_sponsor(
+                    ctx.view,
+                    &low_acct,
+                    &rs,
+                    &sf::LOW_SPONSOR,
+                )?;
+                rs.remove(&sf::LOW_SPONSOR);
                 u_flags_out &= !LSF_LOW_RESERVE;
             }
 
@@ -524,7 +530,13 @@ impl Transactor for TrustSet {
                 }
             }
             if b_high_reserve_clear && b_high_reserved {
-                let _ = adjust_owner_count(ctx.view, &high_acct, -1)?;
+                crate::tx::sponsor::release_side_sponsor(
+                    ctx.view,
+                    &high_acct,
+                    &rs,
+                    &sf::HIGH_SPONSOR,
+                )?;
+                rs.remove(&sf::HIGH_SPONSOR);
                 u_flags_out &= !LSF_HIGH_RESERVE;
             }
 

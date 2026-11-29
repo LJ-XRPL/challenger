@@ -271,7 +271,7 @@ impl Transactor for CredentialAccept {
         }
 
         sle_cred.set_u32(sf::FLAGS, LSF_ACCEPTED)?;
-        let _ = adjust_owner_count(ctx.view, &issuer, -1)?;
+        crate::tx::sponsor::decrease_owner_count_for_object(ctx.view, &issuer, &sle_cred, 1)?;
         let _ = adjust_owner_count(ctx.view, &acct, 1)?;
         ctx.view.update(cred_k.key, sle_cred)?;
         Ok(TER::TesSuccess)

@@ -48,7 +48,7 @@ fn saturating_add_chan(rules: &Rules, lhs: u32, rhs: u32) -> u32 {
     }
 }
 
-fn close_channel(
+pub(crate) fn close_channel(
     view: &mut dyn ApplyView,
     chan_key: Hash256,
     slep: STObject,
@@ -91,7 +91,7 @@ fn close_channel(
     let cur_bal = xrp_drops(sle_src.get_amount(&sf::BALANCE)).unwrap_or(0);
     sle_src.set_amount(sf::BALANCE, STAmount::xrp(cur_bal.saturating_add(refund))?)?;
     view.update(src_k.key, sle_src)?;
-    let _ = adjust_owner_count(view, &src, -1)?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, &src, &slep, 1)?;
     view.erase(chan_key, slep)?;
 
     Ok(TER::TesSuccess)

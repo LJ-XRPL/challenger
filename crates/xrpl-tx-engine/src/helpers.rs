@@ -1355,7 +1355,8 @@ pub fn delete_credential_sle(
             return Ok(TER::TefBadLedger);
         }
         if is_owner {
-            let _ = adjust_owner_count(view, account, -1)?;
+            let _ =
+                crate::tx::sponsor::decrease_owner_count_for_object(view, account, &cred_sle, 1)?;
         }
         Ok(TER::TesSuccess)
     };
@@ -1425,7 +1426,12 @@ pub fn signer_list_delete(
         return Ok(TER::TefBadLedger);
     }
 
-    let _ = adjust_owner_count(view, acct, -remove_count)?;
+    let _ = crate::tx::sponsor::decrease_owner_count_for_object(
+        view,
+        acct,
+        &signers_sle,
+        remove_count,
+    )?;
     view.erase(signers_k.key, signers_sle)?;
     Ok(TER::TesSuccess)
 }
@@ -1552,7 +1558,7 @@ pub fn delegate_delete_sle(
             return Ok(TER::TefBadLedger);
         }
     }
-    let _ = adjust_owner_count(view, &delegator, -1)?;
+    let _ = crate::tx::sponsor::decrease_owner_count_for_object(view, &delegator, &sle, 1)?;
     view.erase(key, sle)?;
     Ok(TER::TesSuccess)
 }
@@ -1613,15 +1619,16 @@ pub fn delete_amm_trust_line(
     let has_low_reserve = sle_state.is_flag(LSF_LOW_RESERVE);
     let has_high_reserve = sle_state.is_flag(LSF_HIGH_RESERVE);
 
+    let kept = sle_state.clone();
     let ter = trust_delete(view, sle_state, &low, &high)?;
     if !ter.is_tes_success() {
         return Ok(ter);
     }
     if has_low_reserve {
-        let _ = adjust_owner_count(view, &low, -1)?;
+        crate::tx::sponsor::release_side_sponsor(view, &low, &kept, &sf::LOW_SPONSOR)?;
     }
     if has_high_reserve {
-        let _ = adjust_owner_count(view, &high, -1)?;
+        crate::tx::sponsor::release_side_sponsor(view, &high, &kept, &sf::HIGH_SPONSOR)?;
     }
     Ok(TER::TesSuccess)
 }
