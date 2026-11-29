@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tracing::error;
 use xrpl_codec::{
-    sf, Issue, LedgerEntryType, STAmount, STObject, STValue, TransactionType,
+    sf, Issue, LedgerEntryType, RoundingMode, STAmount, STObject, STValue, TransactionType,
     K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE_N,
 };
 use xrpl_crypto::{AccountId, Hash256};
@@ -18,12 +18,11 @@ use crate::flags::{
     LSF_MPT_AUTHORIZED, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED,
     LSF_MPT_REQUIRE_AUTH,
 };
-use crate::helpers::{
-    account_holds_mpt, is_mpt_frozen, is_pseudo_account, FreezeHandling,
-    SpendableHandling,
-};
+use crate::helpers::{is_mpt_frozen, is_pseudo_account};
 use crate::keylet::Keylet;
 use crate::ter::TER;
+use crate::tx::amm::amm_pool_holds;
+use crate::tx::amm_math::Number;
 use crate::view::{ReadView, Sandbox};
 
 /// Invariant checking scope for the 2-pass runner in `Transactor` (`Transactor.cpp:1675-1703`).
@@ -1885,41 +1884,6 @@ impl InvariantCheck for ValidBookDirectory {
 // 20. ValidAMM
 // ----------------------------------------------------------------------------
 
-fn stamount_to_f64(amt: &STAmount) -> f64 {
-    match *amt {
-        STAmount::Xrp { drops, negative } => {
-            let v = drops as f64;
-            if negative {
-                -v
-            } else {
-                v
-            }
-        }
-        STAmount::Mpt {
-            value, negative, ..
-        } => {
-            let v = value as f64;
-            if negative {
-                -v
-            } else {
-                v
-            }
-        }
-        STAmount::Iou { value, .. } => {
-            if value.is_zero() {
-                0.0
-            } else {
-                let v = (value.mantissa as f64) * 10f64.powi(i32::from(value.exponent));
-                if value.negative {
-                    -v
-                } else {
-                    v
-                }
-            }
-        }
-    }
-}
-
 /// Verifies AMM pool conservation, LP token precision bounds, and authorized AMM mutations
 /// (`AMMInvariant.cpp::ValidAMM`).
 #[derive(Default)]
@@ -1934,60 +1898,6 @@ pub struct ValidAMM {
 }
 
 impl ValidAMM {
-    fn amm_pool_holds(
-        view: &dyn ReadView,
-        amm_acct: &AccountId,
-        asset1: &Issue,
-        asset2: &Issue,
-    ) -> Option<(STAmount, STAmount)> {
-        let holds_one = |asset: &Issue| -> Option<STAmount> {
-            match asset {
-                Issue::Xrp => match view.read(&Keylet::account(amm_acct)).ok()? {
-                    Some(sle) => Some(
-                        sle.get_amount(&sf::BALANCE)
-                            .unwrap_or_else(STAmount::zero_xrp),
-                    ),
-                    None => Some(STAmount::zero_xrp()),
-                },
-                Issue::Iou { currency, issuer } => {
-                    if amm_acct == issuer {
-                        return STAmount::zero_iou(*currency, *issuer).ok();
-                    }
-                    let Some(sle) = view
-                        .read(&Keylet::ripple_state(amm_acct, issuer, currency))
-                        .ok()?
-                    else {
-                        return STAmount::zero_iou(*currency, *issuer).ok();
-                    };
-                    let mut bal = sle.get_amount(&sf::BALANCE)?;
-                    if amm_acct > issuer {
-                        bal = bal.neg();
-                    }
-                    match bal {
-                        STAmount::Iou {
-                            value, currency, ..
-                        } => Some(STAmount::Iou {
-                            value,
-                            currency,
-                            issuer: *issuer,
-                        }),
-                        _ => None,
-                    }
-                }
-                Issue::Mpt { mpt_id } => account_holds_mpt(
-                    view,
-                    amm_acct,
-                    mpt_id,
-                    FreezeHandling::IgnoreFreeze,
-                    false,
-                    SpendableHandling::OnlyBalance,
-                )
-                .ok(),
-            }
-        };
-        Some((holds_one(asset1)?, holds_one(asset2)?))
-    }
-
     fn check_pool_invariant(&self, tx: &STObject, view: &dyn ReadView, zero_allowed: bool) -> bool {
         let (Some(amm_acct), Some(lpt_after)) = (self.amm_account, self.lpt_after) else {
             return false;
@@ -2003,7 +1913,10 @@ impl ValidAMM {
                 None => return false,
             },
         };
-        let Some((a1, a2)) = Self::amm_pool_holds(view, &amm_acct, &asset1, &asset2) else {
+        let (Ok(a1), Ok(a2)) = (
+            amm_pool_holds(view, &amm_acct, &asset1),
+            amm_pool_holds(view, &amm_acct, &asset2),
+        ) else {
             return false;
         };
         let pos = !a1.is_zero()
@@ -2023,16 +1936,29 @@ impl ValidAMM {
         if lpt_after.is_zero() {
             return true;
         }
-        let v1 = stamount_to_f64(&a1);
-        let v2 = stamount_to_f64(&a2);
-        let pool_mean = (v1 * v2).sqrt();
-        let lpt_val = stamount_to_f64(&lpt_after);
-        if pool_mean <= 0.0 || !pool_mean.is_finite() {
+        let n1 = Number::from_amount(&a1);
+        let n2 = Number::from_amount(&a2);
+        let Ok(prod) = n1.mul_round(n2, RoundingMode::ToNearest) else {
+            return false;
+        };
+        let Ok(pool_mean) = prod.sqrt() else {
+            return false;
+        };
+        if pool_mean <= Number::ZERO {
             return false;
         }
+        let lpt_num = Number::from_amount(&lpt_after);
         // sqrt(a1 * a2) >= LPTokenBalance within 1e-11 relative tolerance.
-        let rel_diff = (lpt_val - pool_mean) / pool_mean;
-        rel_diff <= 1e-11
+        let Ok(diff) = lpt_num.sub_round(pool_mean, RoundingMode::ToNearest) else {
+            return false;
+        };
+        let Ok(rel_diff) = diff.div_round(pool_mean, RoundingMode::ToNearest) else {
+            return false;
+        };
+        let Ok(tol) = Number::new(1, -11) else {
+            return false;
+        };
+        rel_diff <= tol
     }
 }
 
@@ -2109,9 +2035,10 @@ impl InvariantCheck for ValidAMM {
                 else {
                     return !enforce;
                 };
-                let Some((h1, h2)) =
-                    Self::amm_pool_holds(view, &amm_acct, &amt1.issue(), &amt2.issue())
-                else {
+                let (Ok(h1), Ok(h2)) = (
+                    amm_pool_holds(view, &amm_acct, &amt1.issue()),
+                    amm_pool_holds(view, &amm_acct, &amt2.issue()),
+                ) else {
                     return !enforce;
                 };
                 if h1.is_zero()
@@ -2123,9 +2050,10 @@ impl InvariantCheck for ValidAMM {
                 {
                     return !enforce;
                 }
-                let mean = (stamount_to_f64(&h1) * stamount_to_f64(&h2)).sqrt();
-                let lpt_v = stamount_to_f64(&lpt_after);
-                let ok = mean > 0.0 && ((lpt_v - mean).abs() / mean) <= 1e-9;
+                let ok =
+                    crate::tx::amm_math::amm_lp_tokens(&h1, &h2, lpt_after.issue(), view.rules())
+                        .ok()
+                        == Some(lpt_after);
                 if !ok && enforce {
                     error!("Invariant failed: AMMCreate LP balance mismatch");
                     return false;
@@ -2806,37 +2734,21 @@ pub fn enforce_invariants<'a, 'b>(
     let mut c24 = NoModifiedUnmodifiableFields::default();
     let mut c25 = ValidAmounts::default();
 
+    let mut checks: [&mut dyn InvariantCheck; 25] = [
+        &mut c1, &mut c2, &mut c3, &mut c4, &mut c5, &mut c6, &mut c7, &mut c8, &mut c9, &mut c10,
+        &mut c11, &mut c12, &mut c13, &mut c14, &mut c15, &mut c16, &mut c17, &mut c18, &mut c19,
+        &mut c20, &mut c21, &mut c22, &mut c23, &mut c24, &mut c25,
+    ];
+
     sandbox.visit_changes(|key, is_delete, before, after| {
         if scope == InvariantScope::Full {
             if let Some(ref mut tc) = tx_check {
                 tc.visit_entry(is_delete, before, after);
             }
         }
-        c1.visit_entry_keyed(*key, is_delete, before, after);
-        c2.visit_entry_keyed(*key, is_delete, before, after);
-        c3.visit_entry_keyed(*key, is_delete, before, after);
-        c4.visit_entry_keyed(*key, is_delete, before, after);
-        c5.visit_entry_keyed(*key, is_delete, before, after);
-        c6.visit_entry_keyed(*key, is_delete, before, after);
-        c7.visit_entry_keyed(*key, is_delete, before, after);
-        c8.visit_entry_keyed(*key, is_delete, before, after);
-        c9.visit_entry_keyed(*key, is_delete, before, after);
-        c10.visit_entry_keyed(*key, is_delete, before, after);
-        c11.visit_entry_keyed(*key, is_delete, before, after);
-        c12.visit_entry_keyed(*key, is_delete, before, after);
-        c13.visit_entry_keyed(*key, is_delete, before, after);
-        c14.visit_entry_keyed(*key, is_delete, before, after);
-        c15.visit_entry_keyed(*key, is_delete, before, after);
-        c16.visit_entry_keyed(*key, is_delete, before, after);
-        c17.visit_entry_keyed(*key, is_delete, before, after);
-        c18.visit_entry_keyed(*key, is_delete, before, after);
-        c19.visit_entry_keyed(*key, is_delete, before, after);
-        c20.visit_entry_keyed(*key, is_delete, before, after);
-        c21.visit_entry_keyed(*key, is_delete, before, after);
-        c22.visit_entry_keyed(*key, is_delete, before, after);
-        c23.visit_entry_keyed(*key, is_delete, before, after);
-        c24.visit_entry_keyed(*key, is_delete, before, after);
-        c25.visit_entry_keyed(*key, is_delete, before, after);
+        for check in &mut checks {
+            check.visit_entry_keyed(*key, is_delete, before, after);
+        }
     });
 
     let mut all_ok = true;
@@ -2849,36 +2761,10 @@ pub fn enforce_invariants<'a, 'b>(
     }
 
     // Evaluate every check without short-circuiting so all violations are logged.
-    let results = [
-        c1.finalize(tx, ter, fee_drops, sandbox),
-        c2.finalize(tx, ter, fee_drops, sandbox),
-        c3.finalize(tx, ter, fee_drops, sandbox),
-        c4.finalize(tx, ter, fee_drops, sandbox),
-        c5.finalize(tx, ter, fee_drops, sandbox),
-        c6.finalize(tx, ter, fee_drops, sandbox),
-        c7.finalize(tx, ter, fee_drops, sandbox),
-        c8.finalize(tx, ter, fee_drops, sandbox),
-        c9.finalize(tx, ter, fee_drops, sandbox),
-        c10.finalize(tx, ter, fee_drops, sandbox),
-        c11.finalize(tx, ter, fee_drops, sandbox),
-        c12.finalize(tx, ter, fee_drops, sandbox),
-        c13.finalize(tx, ter, fee_drops, sandbox),
-        c14.finalize(tx, ter, fee_drops, sandbox),
-        c15.finalize(tx, ter, fee_drops, sandbox),
-        c16.finalize(tx, ter, fee_drops, sandbox),
-        c17.finalize(tx, ter, fee_drops, sandbox),
-        c18.finalize(tx, ter, fee_drops, sandbox),
-        c19.finalize(tx, ter, fee_drops, sandbox),
-        c20.finalize(tx, ter, fee_drops, sandbox),
-        c21.finalize(tx, ter, fee_drops, sandbox),
-        c22.finalize(tx, ter, fee_drops, sandbox),
-        c23.finalize(tx, ter, fee_drops, sandbox),
-        c24.finalize(tx, ter, fee_drops, sandbox),
-        c25.finalize(tx, ter, fee_drops, sandbox),
-    ];
-
-    if results.iter().any(|&ok| !ok) {
-        all_ok = false;
+    for check in &mut checks {
+        if !check.finalize(tx, ter, fee_drops, sandbox) {
+            all_ok = false;
+        }
     }
 
     if all_ok {

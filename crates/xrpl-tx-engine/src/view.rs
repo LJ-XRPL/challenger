@@ -730,6 +730,28 @@ impl ReadView for OpenView {
     }
 
     fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
+        if !self.key_index.contains(keylet.key.as_bytes()) {
+            return Ok(false);
+        }
+        if keylet.entry_type == LedgerEntryType::Any {
+            return Ok(true);
+        }
+        let Some(bytes) = self.state_map.try_get(keylet.key.as_bytes())? else {
+            return Ok(false);
+        };
+        // Canonical SLEs serialize `sfLedgerEntryType` (type=1, field=1 => header 0x11) first.
+        if bytes.len() >= 3 && bytes[0] == 0x11 {
+            let raw_type = u16::from_be_bytes([bytes[1], bytes[2]]);
+            let actual = LedgerEntryType::from_u16(raw_type).unwrap_or(LedgerEntryType::Any);
+            if actual != keylet.entry_type {
+                return Err(TxEngineError::LedgerEntryTypeMismatch {
+                    key: keylet.key,
+                    expected: keylet.entry_type,
+                    actual,
+                });
+            }
+            return Ok(true);
+        }
         Ok(self.read(keylet)?.is_some())
     }
 
@@ -828,6 +850,31 @@ impl ApplyTable {
         base.read(keylet)
     }
 
+    fn exists(&self, base: &dyn ReadView, keylet: &Keylet) -> Result<bool, TxEngineError> {
+        if let Some(action) = self.entries.get(&keylet.key) {
+            return match action {
+                OverlayAction::Cache(sle)
+                | OverlayAction::Insert(sle)
+                | OverlayAction::Modify { cur: sle, .. } => {
+                    if !keylet.check(sle) {
+                        let actual = sle
+                            .get_u16(&sf::LEDGER_ENTRY_TYPE)
+                            .and_then(LedgerEntryType::from_u16)
+                            .unwrap_or(LedgerEntryType::Any);
+                        return Err(TxEngineError::LedgerEntryTypeMismatch {
+                            key: keylet.key,
+                            expected: keylet.entry_type,
+                            actual,
+                        });
+                    }
+                    Ok(true)
+                }
+                OverlayAction::Erase { .. } => Ok(false),
+            };
+        }
+        base.exists(keylet)
+    }
+
     fn insert(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
         match self.entries.remove(&key) {
             None => {
@@ -857,33 +904,33 @@ impl ApplyTable {
         key: Hash256,
         sle: STObject,
     ) -> Result<(), TxEngineError> {
-        match self.entries.remove(&key) {
-            Some(OverlayAction::Cache(orig)) => {
-                self.entries
-                    .insert(key, OverlayAction::Modify { orig, cur: sle });
-            }
-            Some(OverlayAction::Insert(_)) => {
-                self.entries.insert(key, OverlayAction::Insert(sle));
-            }
-            Some(OverlayAction::Modify { orig, .. }) => {
-                self.entries
-                    .insert(key, OverlayAction::Modify { orig, cur: sle });
-            }
-            Some(OverlayAction::Erase { orig, final_sle }) => {
-                self.entries
-                    .insert(key, OverlayAction::Erase { orig, final_sle });
-                return Err(TxEngineError::InvalidViewOperation(
-                    "cannot update erased key",
-                ));
-            }
-            None => {
+        use std::collections::btree_map::Entry;
+        match self.entries.entry(key) {
+            Entry::Occupied(mut e) => match e.get_mut() {
+                OverlayAction::Insert(cur) | OverlayAction::Modify { cur, .. } => {
+                    *cur = sle;
+                }
+                OverlayAction::Cache(_) => {
+                    let prev =
+                        std::mem::replace(e.get_mut(), OverlayAction::Insert(STObject::new()));
+                    let OverlayAction::Cache(orig) = prev else {
+                        unreachable!()
+                    };
+                    *e.get_mut() = OverlayAction::Modify { orig, cur: sle };
+                }
+                OverlayAction::Erase { .. } => {
+                    return Err(TxEngineError::InvalidViewOperation(
+                        "cannot update erased key",
+                    ));
+                }
+            },
+            Entry::Vacant(e) => {
                 let Some(orig) = base.read(&Keylet::unchecked(key))? else {
                     return Err(TxEngineError::InvalidViewOperation(
                         "cannot update non-existent key",
                     ));
                 };
-                self.entries
-                    .insert(key, OverlayAction::Modify { orig, cur: sle });
+                e.insert(OverlayAction::Modify { orig, cur: sle });
             }
         }
         Ok(())
@@ -895,39 +942,41 @@ impl ApplyTable {
         key: Hash256,
         sle: STObject,
     ) -> Result<(), TxEngineError> {
-        match self.entries.remove(&key) {
-            Some(OverlayAction::Cache(orig)) | Some(OverlayAction::Modify { orig, .. }) => {
-                self.entries.insert(
-                    key,
-                    OverlayAction::Erase {
+        use std::collections::btree_map::Entry;
+        match self.entries.entry(key) {
+            Entry::Occupied(mut e) => match e.get() {
+                OverlayAction::Cache(_) | OverlayAction::Modify { .. } => {
+                    let prev =
+                        std::mem::replace(e.get_mut(), OverlayAction::Insert(STObject::new()));
+                    let orig = match prev {
+                        OverlayAction::Cache(orig) | OverlayAction::Modify { orig, .. } => orig,
+                        _ => unreachable!(),
+                    };
+                    *e.get_mut() = OverlayAction::Erase {
                         orig,
                         final_sle: sle,
-                    },
-                );
-            }
-            Some(OverlayAction::Insert(_)) => {
-                // Insert followed by Erase cancels completely.
-            }
-            Some(OverlayAction::Erase { orig, final_sle }) => {
-                self.entries
-                    .insert(key, OverlayAction::Erase { orig, final_sle });
-                return Err(TxEngineError::InvalidViewOperation(
-                    "cannot erase already erased key",
-                ));
-            }
-            None => {
+                    };
+                }
+                OverlayAction::Insert(_) => {
+                    // Insert followed by Erase cancels completely.
+                    e.remove();
+                }
+                OverlayAction::Erase { .. } => {
+                    return Err(TxEngineError::InvalidViewOperation(
+                        "cannot erase already erased key",
+                    ));
+                }
+            },
+            Entry::Vacant(e) => {
                 let Some(orig) = base.read(&Keylet::unchecked(key))? else {
                     return Err(TxEngineError::InvalidViewOperation(
                         "cannot erase non-existent key",
                     ));
                 };
-                self.entries.insert(
-                    key,
-                    OverlayAction::Erase {
-                        orig,
-                        final_sle: sle,
-                    },
-                );
+                e.insert(OverlayAction::Erase {
+                    orig,
+                    final_sle: sle,
+                });
             }
         }
         Ok(())
@@ -1170,7 +1219,7 @@ impl ReadView for Sandbox<'_> {
         self.table.read(self.base, keylet)
     }
     fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
-        Ok(self.read(keylet)?.is_some())
+        self.table.exists(self.base, keylet)
     }
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
         self.table.succ(self.base, key, limit)
@@ -1349,7 +1398,7 @@ impl ReadView for PaymentSandbox<'_> {
         self.table.read(self.base.as_read(), keylet)
     }
     fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
-        Ok(self.read(keylet)?.is_some())
+        self.table.exists(self.base.as_read(), keylet)
     }
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
         self.table.succ(self.base.as_read(), key, limit)

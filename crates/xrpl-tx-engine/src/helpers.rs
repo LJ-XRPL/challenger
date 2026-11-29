@@ -647,14 +647,28 @@ pub fn account_holds(
     }
 
     let zero = STAmount::zero_iou(*currency, *issuer)?;
-    let usable_sle = if freeze_handling == FreezeHandling::ZeroIfFrozen
-        && (is_frozen(view, account, currency, issuer)?
-            || is_deep_frozen(view, account, currency, issuer)?)
-    {
-        None
-    } else {
-        view.read(&Keylet::ripple_state(account, issuer, currency))?
-    };
+    let usable_sle =
+        if freeze_handling == FreezeHandling::ZeroIfFrozen && is_global_frozen(view, issuer)? {
+            None
+        } else if let Some(sle) = view.read(&Keylet::ripple_state(account, issuer, currency))? {
+            let frozen = freeze_handling == FreezeHandling::ZeroIfFrozen && account != issuer && {
+                let indiv_flag = if issuer > account {
+                    LSF_HIGH_FREEZE
+                } else {
+                    LSF_LOW_FREEZE
+                };
+                sle.is_flag(indiv_flag)
+                    || sle.is_flag(LSF_HIGH_DEEP_FREEZE)
+                    || sle.is_flag(LSF_LOW_DEEP_FREEZE)
+            };
+            if frozen {
+                None
+            } else {
+                Some(sle)
+            }
+        } else {
+            None
+        };
 
     let amount = if let Some(sle) = usable_sle {
         let mut bal = sle.get_amount(&sf::BALANCE).unwrap_or(zero);
@@ -887,11 +901,42 @@ pub fn account_holds_mpt(
     let Some(sle_mpt) = view.read(&Keylet::mptoken(&issuance_k.key, account))? else {
         return Ok(STAmount::mpt(0, false, *mpt_id)?);
     };
-    if freeze_handling == FreezeHandling::ZeroIfFrozen && is_mpt_frozen(view, account, mpt_id)? {
+    if freeze_handling == FreezeHandling::ZeroIfFrozen
+        && sle_mpt.is_flag(crate::flags::lsf_mptoken::LSF_MPT_LOCKED)
+    {
         return Ok(STAmount::mpt(0, false, *mpt_id)?);
     }
-    if zero_if_unauthorized && !is_mpt_authorized(view, account, mpt_id, false)?.is_tes_success() {
-        return Ok(STAmount::mpt(0, false, *mpt_id)?);
+    if freeze_handling == FreezeHandling::ZeroIfFrozen || zero_if_unauthorized {
+        let sle_issuance = view.read(&issuance_k)?;
+        if freeze_handling == FreezeHandling::ZeroIfFrozen
+            && sle_issuance
+                .as_ref()
+                .is_some_and(|sle| sle.is_flag(crate::flags::lsf_mptoken_issuance::LSF_MPT_LOCKED))
+        {
+            return Ok(STAmount::mpt(0, false, *mpt_id)?);
+        }
+        if zero_if_unauthorized {
+            let Some(sle_issuance) = sle_issuance else {
+                return Ok(STAmount::mpt(0, false, *mpt_id)?);
+            };
+            if sle_issuance.get_account(&sf::ISSUER) != Some(*account) {
+                let is_pseudo = (view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT)
+                    || view.rules().enabled(&feature_ids::MP_TOKENS_V2))
+                    && read_account(view, account)?.is_some_and(|sle| is_pseudo_account(&sle));
+                if !is_pseudo {
+                    let authorized_by_domain = match sle_issuance.get_h256(&sf::DOMAIN_ID) {
+                        Some(domain_id) => has_domain_credential(view, account, domain_id)?,
+                        None => false,
+                    };
+                    if !authorized_by_domain
+                        && sle_issuance.is_flag(LSF_MPT_REQUIRE_AUTH)
+                        && !sle_mpt.is_flag(LSF_MPT_AUTHORIZED)
+                    {
+                        return Ok(STAmount::mpt(0, false, *mpt_id)?);
+                    }
+                }
+            }
+        }
     }
     let bal = sle_mpt.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
     if view.rules().enabled(&feature_ids::MP_TOKENS_V2) {
@@ -970,7 +1015,9 @@ pub fn mpt_send(
         if new_bal > K_MAX_MP_TOKEN_AMOUNT && !view.rules().enabled(&feature_ids::MP_TOKENS_V2) {
             return Ok(TER::TecInternal);
         }
-        view.credit_hook_mpt(sender, receiver, &mpt_id, amt, bal, available);
+        if *sender == issuer {
+            view.credit_hook_mpt(sender, receiver, &mpt_id, amt, bal, available);
+        }
         sle_tok.set_u64(sf::MPT_AMOUNT, new_bal)?;
         view.update(tok_k.key, sle_tok)?;
     }

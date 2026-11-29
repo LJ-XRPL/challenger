@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use xrpl_codec::{
     batch_signing_bytes, sf, transaction_id, verify_batch_multisign, verify_batch_single_sign,
-    STAmount, STArray, STObject, TransactionType,
+    STAmount, STObject, TransactionType,
 };
 use xrpl_crypto::{AccountId, Hash256, PublicKey};
 
@@ -15,14 +15,11 @@ use crate::flags::{
     ApplyFlags, TF_ALL_OR_NOTHING, TF_BATCH_MASK, TF_BATCH_SUB_TX, TF_INNER_BATCH_TXN,
     TF_UNTIL_FAILURE,
 };
-use crate::helpers::{
-    is_master_disabled, is_pseudo_account, parse_signer_entries, read_account, K_MAX_MULTI_SIGNERS,
-};
-use crate::keylet::Keylet;
+use crate::helpers::{is_master_disabled, is_pseudo_account, read_account, K_MAX_MULTI_SIGNERS};
 use crate::ter::TER;
 use crate::transactor::{
-    default_base_fee, get_initiator, is_fee_sponsored, ApplyContext, PreclaimContext,
-    PreflightContext, Transactor,
+    check_multi_sign, default_base_fee, get_initiator, is_fee_sponsored, ApplyContext,
+    PreclaimContext, PreflightContext, Transactor,
 };
 use crate::tx::{calculate_base_fee_tx, preflight_tx};
 use crate::view::ReadView;
@@ -98,86 +95,6 @@ fn calculate_base_fee_impl(view: &dyn ReadView, tx: &STObject) -> Option<u64> {
     Some(inner_fees + batch_base)
 }
 
-fn check_batch_multisign_auth(
-    view: &dyn ReadView,
-    flags: ApplyFlags,
-    id_account: &AccountId,
-    tx_signers: &STArray,
-) -> Result<TER, TxEngineError> {
-    if tx_signers.is_empty() || tx_signers.len() > K_MAX_MULTI_SIGNERS {
-        return Ok(TER::TefBadSignature);
-    }
-    let Some(signer_list_sle) = view.read(&Keylet::signers(id_account))? else {
-        return Ok(TER::TefNotMultiSigning);
-    };
-    let quorum = signer_list_sle.get_u32(&sf::SIGNER_QUORUM).unwrap_or(0);
-    let Ok(mut entries) = parse_signer_entries(&signer_list_sle) else {
-        return Ok(TER::TefNotMultiSigning);
-    };
-    entries.sort_by_key(|e| e.account);
-
-    let mut weight_sum: u32 = 0;
-    let mut prev_acct: Option<AccountId> = None;
-    let mut entry_idx: usize = 0;
-    for (wrapper, signer) in tx_signers.iter() {
-        if *wrapper != sf::SIGNER {
-            return Ok(TER::TefBadSignature);
-        }
-        let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
-            return Ok(TER::TefBadSignature);
-        };
-        if signer_acct == *id_account {
-            return Ok(TER::TefBadSignature);
-        }
-        if let Some(prev) = prev_acct {
-            if signer_acct <= prev {
-                return Ok(TER::TefBadSignature);
-            }
-        }
-        prev_acct = Some(signer_acct);
-
-        while entry_idx < entries.len() && entries[entry_idx].account < signer_acct {
-            entry_idx += 1;
-        }
-        if entry_idx >= entries.len() || entries[entry_idx].account != signer_acct {
-            return Ok(TER::TefBadSignature);
-        }
-        let entry = &entries[entry_idx];
-
-        let pk_bytes = signer.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]);
-        let pk_acct = if pk_bytes.is_empty() && flags.contains(ApplyFlags::DRY_RUN) {
-            signer_acct
-        } else {
-            let Ok(pk) = PublicKey::from_slice(pk_bytes) else {
-                return Ok(TER::TefBadSignature);
-            };
-            pk.account_id()
-        };
-
-        let signer_sle = view.read(&Keylet::account(&signer_acct))?;
-        if pk_acct == signer_acct {
-            if signer_sle.as_ref().is_some_and(is_master_disabled) {
-                return Ok(TER::TefMasterDisabled);
-            }
-        } else {
-            let valid_reg = signer_sle
-                .as_ref()
-                .and_then(|s| s.get_account(&sf::REGULAR_KEY))
-                == Some(pk_acct);
-            if !valid_reg {
-                return Ok(TER::TefBadSignature);
-            }
-        }
-
-        weight_sum = weight_sum.saturating_add(u32::from(entry.weight));
-    }
-
-    if weight_sum < quorum {
-        return Ok(TER::TefBadQuorum);
-    }
-    Ok(TER::TesSuccess)
-}
-
 fn check_batch_sign(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {
     let Some(signers) = ctx.tx.get_array(&sf::BATCH_SIGNERS) else {
         return Ok(TER::TesSuccess);
@@ -201,7 +118,7 @@ fn check_batch_sign(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {
         }
 
         if let Some(nested_signers) = signer.get_array(&sf::SIGNERS) {
-            let ter = check_batch_multisign_auth(ctx.view, ctx.flags, &id_account, nested_signers)?;
+            let ter = check_multi_sign(ctx.view, ctx.flags, &id_account, nested_signers)?;
             if !ter.is_tes_success() {
                 return Ok(ter);
             }
@@ -257,7 +174,7 @@ impl Transactor for Batch {
     }
 
     fn calculate_base_fee(&self, ctx: &PreclaimContext<'_>) -> u64 {
-        calculate_base_fee_impl(ctx.view, ctx.tx).unwrap_or(ctx.view.fees().base_drops)
+        calculate_base_fee_impl(ctx.view, ctx.tx).unwrap_or(u64::MAX)
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
@@ -332,7 +249,8 @@ impl Transactor for Batch {
                 return TER::TemInvalidFlag;
             }
 
-            let inner_flags = ApplyFlags::BATCH | (ctx.flags & ApplyFlags::DRY_RUN);
+            let inner_flags =
+                ApplyFlags::BATCH | (ctx.flags & (ApplyFlags::DRY_RUN | ApplyFlags::PROPOSAL));
             let inner_ter = preflight_tx(
                 ctx.rules,
                 inner_tx,
@@ -507,7 +425,7 @@ impl Transactor for Batch {
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
         if calculate_base_fee_impl(ctx.view, ctx.tx).is_none() {
-            return TER::TecInsuffFee;
+            return TER::TelInsufFeeP;
         }
         match check_batch_sign(ctx) {
             Ok(ter) => ter,

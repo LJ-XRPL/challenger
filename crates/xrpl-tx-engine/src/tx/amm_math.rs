@@ -393,44 +393,113 @@ const K_MAX_REP: u128 = NUMBER_MAX_MANTISSA as u128;
 const K_MAX_REP_UP: u128 = (K_MAX_REP / 10 + 1) * 10;
 const TEN_POW_19: u128 = 10_000_000_000_000_000_000;
 
+/// Minimum normalized positive mantissa for `MantissaScale::Small` (`10^15`).
+pub const NUMBER_SMALL_MIN_MANTISSA: i64 = 1_000_000_000_000_000;
+/// Maximum normalized positive mantissa for `MantissaScale::Small` (`10^16 - 1`).
+pub const NUMBER_SMALL_MAX_MANTISSA: i64 = 9_999_999_999_999_999;
+
+/// Mantissa scale and cusp-rounding mode, matching `rippled::MantissaRange::MantissaScale`
+/// (`Rules.cpp:47-72`, `Number.cpp:71-130`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MantissaScale {
+    /// 16-digit mantissa `[10^15, 10^16 - 1]`, cusp fix disabled.
+    Small,
+    /// 19-digit mantissa `[10^18, i64::MAX]`, cusp fix disabled.
+    LargeLegacy,
+    /// 19-digit mantissa `[10^18, i64::MAX]`, `fixCleanup3_2_0` cusp fix enabled.
+    Large320,
+    /// 19-digit mantissa `[10^18, i64::MAX]`, `fixCleanup3_3_0` cusp fix enabled.
+    Large330,
+}
+
+impl MantissaScale {
+    /// Minimum normalized positive mantissa for this scale (`Number.cpp:95-130`).
+    #[must_use]
+    pub const fn min_mantissa(self) -> i64 {
+        match self {
+            Self::Small => NUMBER_SMALL_MIN_MANTISSA,
+            Self::LargeLegacy | Self::Large320 | Self::Large330 => NUMBER_MIN_MANTISSA,
+        }
+    }
+
+    /// Maximum normalized positive mantissa for this scale (`Number.cpp:95-130`).
+    #[must_use]
+    pub const fn max_mantissa(self) -> i64 {
+        match self {
+            Self::Small => NUMBER_SMALL_MAX_MANTISSA,
+            Self::LargeLegacy | Self::Large320 | Self::Large330 => NUMBER_MAX_MANTISSA,
+        }
+    }
+
+    /// Selects the active `MantissaScale` for `rules`, matching `Rules.cpp:46-70`.
+    #[must_use]
+    pub fn for_rules(rules: &Rules) -> Self {
+        let enable_large = rules.enabled(&feature_ids::SINGLE_ASSET_VAULT)
+            || rules.enabled(&feature_ids::LENDING_PROTOCOL)
+            || rules.enabled(&feature_ids::MP_TOKENS_V2);
+        if enable_large {
+            if rules.enabled(&feature_ids::FIX_CLEANUP3_3_0) {
+                Self::Large330
+            } else if rules.enabled(&feature_ids::FIX_CLEANUP3_2_0) {
+                Self::Large320
+            } else {
+                Self::LargeLegacy
+            }
+        } else {
+            Self::Small
+        }
+    }
+}
+
 thread_local! {
-    /// `MantissaRange::CuspRoundingFix::Enabled330`: set for the duration of a transaction whose
-    /// rules select `MantissaScale::Large330` (`Rules.cpp::setCurrentTransactionRules`).
-    static CUSP_330: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Current per-transaction `MantissaScale` (`Number::kRange` in `rippled`).
+    static MANTISSA_SCALE: std::cell::Cell<MantissaScale> =
+        const { std::cell::Cell::new(MantissaScale::LargeLegacy) };
+}
+
+/// Returns the thread-local active [`MantissaScale`].
+#[must_use]
+pub fn current_mantissa_scale() -> MantissaScale {
+    MANTISSA_SCALE.with(std::cell::Cell::get)
 }
 
 /// RAII scope for the per-transaction Number mantissa scale, mirroring rippled's
-/// `NumberMantissaScaleGuard` created by `createGuards`. Only the `Large330` cusp rule is
-/// modelled; the other scales keep this type's existing behaviour.
+/// `NumberMantissaScaleGuard` created by `createGuards` (`Rules.cpp:47-72`).
 #[derive(Debug)]
 pub struct NumberScaleGuard {
-    prev: bool,
+    prev: MantissaScale,
 }
 
 impl NumberScaleGuard {
-    /// `Large330` iff large numbers are enabled (`SingleAssetVault`, `LendingProtocol` or
-    /// `MPTokensV2`) and `fixCleanup3_3_0` is enabled.
+    /// Selects the [`MantissaScale`] for `rules` (`Rules.cpp:47-72`).
     #[must_use]
     pub fn for_rules(rules: &Rules) -> Self {
-        let large = rules.enabled(&feature_ids::SINGLE_ASSET_VAULT)
-            || rules.enabled(&feature_ids::LENDING_PROTOCOL)
-            || rules.enabled(&feature_ids::MP_TOKENS_V2);
-        Self::set(large && rules.enabled(&feature_ids::FIX_CLEANUP3_3_0))
+        Self::set_scale(MantissaScale::for_rules(rules))
     }
 
-    /// Sets the `Large330` cusp rule on or off until the guard drops.
+    /// Sets an explicit [`MantissaScale`] until this guard drops.
+    #[must_use]
+    pub fn set_scale(scale: MantissaScale) -> Self {
+        Self {
+            prev: MANTISSA_SCALE.with(|c| c.replace(scale)),
+        }
+    }
+
+    /// Sets `Large330` (`true`) or `LargeLegacy` (`false`) until the guard drops.
     #[must_use]
     pub fn set(large330: bool) -> Self {
-        Self {
-            prev: CUSP_330.with(|c| c.replace(large330)),
-        }
+        Self::set_scale(if large330 {
+            MantissaScale::Large330
+        } else {
+            MantissaScale::LargeLegacy
+        })
     }
 }
 
 impl Drop for NumberScaleGuard {
     fn drop(&mut self) {
         let prev = self.prev;
-        CUSP_330.with(|c| c.set(prev));
+        MANTISSA_SCALE.with(|c| c.set(prev));
     }
 }
 
@@ -575,14 +644,15 @@ impl Number {
         if mag == 0 && guard == GuardSign::Exact {
             return Ok(Self::ZERO);
         }
-        let min_m = NUMBER_MIN_MANTISSA as u128;
-        let max_m = NUMBER_MAX_MANTISSA as u128;
+        let scale = current_mantissa_scale();
+        let min_m = scale.min_mantissa() as u128;
+        let max_m = scale.max_mantissa() as u128;
 
-        // Shrink if magnitude exceeds i64::MAX
+        // Shrink if magnitude exceeds active max mantissa
         let mut sticky = guard != GuardSign::Exact;
         let mut last_digit = 0u128;
         let mut shifted = false;
-        if CUSP_330.with(std::cell::Cell::get) {
+        if scale == MantissaScale::Large330 {
             // First cut to 19 digits, where Large330 decides the [kMaxRep, kMaxRepUp) cusp.
             while mag >= TEN_POW_19 {
                 if shifted {
@@ -666,10 +736,23 @@ impl Number {
         }
 
         if should_round_away(negative, guard, (mag & 1) == 1, rounding) {
-            mag += 1;
-            if mag > max_m {
+            if mag < max_m {
+                mag += 1;
+            } else if matches!(scale, MantissaScale::Large320 | MantissaScale::Large330) {
+                // `Number.cpp:611-621`: drop one digit and re-round instead of truncating `mag + 1`.
+                let dropped = mag % 10;
                 mag /= 10;
                 exp = exp.saturating_add(1);
+                let new_guard = combine_guard(dropped, guard != GuardSign::Exact);
+                if should_round_away(negative, new_guard, (mag & 1) == 1, rounding) {
+                    mag += 1;
+                }
+            } else {
+                mag += 1;
+                if mag > max_m {
+                    mag /= 10;
+                    exp = exp.saturating_add(1);
+                }
             }
             while mag > 0 && mag < min_m && exp > NUMBER_MIN_EXP {
                 let next = mag * 10;
@@ -806,7 +889,8 @@ impl Number {
                 {
                     // Subtract 1 ULP at a.exponent
                     let m = a.mantissa.unsigned_abs() as u128;
-                    if m > NUMBER_MIN_MANTISSA as u128 {
+                    let min_m = current_mantissa_scale().min_mantissa() as u128;
+                    if m > min_m {
                         return Self::from_u128_parts(
                             m - 1,
                             a.exponent,
@@ -906,13 +990,18 @@ impl Number {
             .exponent
             .saturating_sub(rhs.exponent)
             .saturating_sub(19);
-        // Apply remainder when q already fits or during normalization
-        let max_m = NUMBER_MAX_MANTISSA as u128;
-        if q <= max_m {
+        // Apply remainder when q already fits (or lies in the Large330 cusp `[kMaxRep, kMaxRepUp)`).
+        let scale = current_mantissa_scale();
+        let fits_directly = if scale == MantissaScale::Large330 {
+            q < K_MAX_REP_UP
+        } else {
+            q <= scale.max_mantissa() as u128
+        };
+        if fits_directly {
             let guard = classify_rem(r, den);
             Self::from_u128_parts(q, exp, neg, guard, rounding)
         } else {
-            // q is in (max_m, 10^20): do one digit shift capturing exact combined remainder
+            // q exceeds direct limit: do one digit shift capturing exact combined remainder
             let last_d = q % 10;
             let q_shifted = q / 10;
             let rem_total = last_d * den + r;
@@ -1047,7 +1136,7 @@ impl Number {
             let m = res.mantissa.unsigned_abs() as u128;
             match (rounding, check.cmp(&self)) {
                 (RoundingMode::Downward, Ordering::Greater) => {
-                    if !res.is_negative() && m > NUMBER_MIN_MANTISSA as u128 {
+                    if !res.is_negative() && m > current_mantissa_scale().min_mantissa() as u128 {
                         Self::from_u128_parts(
                             m - 1,
                             res.exponent,

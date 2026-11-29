@@ -311,7 +311,7 @@ pub fn apply_batch_transactions(
 fn apply_batch_transactions_with_flags(
     view: &mut OpenView,
     batch_tx: &STObject,
-    outer_flags: ApplyFlags,
+    _outer_flags: ApplyFlags,
     load_fee_track: Option<&LoadFeeTrack>,
     network_id: Option<u32>,
 ) -> Result<bool, TxEngineError> {
@@ -349,7 +349,7 @@ fn apply_batch_transactions_with_flags(
         let result = apply_inner_batch_tx(
             &mut per_tx_view,
             inner_tx,
-            outer_flags | ApplyFlags::BATCH,
+            ApplyFlags::BATCH,
             load_fee_track,
             network_id,
             parent_batch_id,

@@ -4,7 +4,7 @@
 //! Matches `rippled`'s `SField.h`, `STLedgerEntry.cpp`, `ApplyStateTable.cpp`,
 //! `TxMeta.cpp`, and `Ledger.cpp:572-585`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use tracing::warn;
 use xrpl_codec::{
@@ -135,31 +135,48 @@ struct AffectedNodeEntry {
     inner: STObject,
 }
 
+#[derive(Debug, Default)]
+struct AffectedNodes {
+    entries: Vec<(Hash256, AffectedNodeEntry)>,
+    index: HashMap<Hash256, usize>,
+}
+
+impl AffectedNodes {
+    fn get_mut(&mut self, key: &Hash256) -> Option<&mut AffectedNodeEntry> {
+        let idx = *self.index.get(key)?;
+        Some(&mut self.entries[idx].1)
+    }
+}
+
 fn ensure_affected_node(
-    nodes: &mut BTreeMap<Hash256, AffectedNodeEntry>,
+    nodes: &mut AffectedNodes,
     key: Hash256,
     wrapper_field: SField,
     node_type: u16,
 ) -> Result<&mut STObject, TxEngineError> {
-    use std::collections::btree_map::Entry;
-    match nodes.entry(key) {
-        Entry::Occupied(e) => Ok(&mut e.into_mut().inner),
-        Entry::Vacant(e) => {
-            let mut inner = STObject::new();
-            inner.set_h256(sf::LEDGER_INDEX, key)?;
-            inner.set_u16(sf::LEDGER_ENTRY_TYPE, node_type)?;
-            Ok(&mut e
-                .insert(AffectedNodeEntry {
-                    wrapper_field,
-                    inner,
-                })
-                .inner)
-        }
+    if let Some(&idx) = nodes.index.get(&key) {
+        let entry = &mut nodes.entries[idx].1;
+        entry.wrapper_field = wrapper_field;
+        entry.inner.set_u16(sf::LEDGER_ENTRY_TYPE, node_type)?;
+        return Ok(&mut entry.inner);
     }
+    let mut inner = STObject::new();
+    inner.set_h256(sf::LEDGER_INDEX, key)?;
+    inner.set_u16(sf::LEDGER_ENTRY_TYPE, node_type)?;
+    let idx = nodes.entries.len();
+    nodes.entries.push((
+        key,
+        AffectedNodeEntry {
+            wrapper_field,
+            inner,
+        },
+    ));
+    nodes.index.insert(key, idx);
+    Ok(&mut nodes.entries[idx].1.inner)
 }
 
 fn thread_item(
-    nodes: &mut BTreeMap<Hash256, AffectedNodeEntry>,
+    nodes: &mut AffectedNodes,
     key: Hash256,
     sle: &mut STObject,
     tx_id: Hash256,
@@ -192,7 +209,7 @@ fn thread_tx(
     base: &OpenView,
     items: &mut BTreeMap<Hash256, OverlayAction>,
     new_mods: &mut BTreeMap<Hash256, STObject>,
-    nodes: &mut BTreeMap<Hash256, AffectedNodeEntry>,
+    nodes: &mut AffectedNodes,
     owner: &AccountId,
     tx_id: Hash256,
     ledger_seq: u32,
@@ -230,7 +247,7 @@ fn thread_owners(
     base: &OpenView,
     items: &mut BTreeMap<Hash256, OverlayAction>,
     new_mods: &mut BTreeMap<Hash256, STObject>,
-    nodes: &mut BTreeMap<Hash256, AffectedNodeEntry>,
+    nodes: &mut AffectedNodes,
     sle: &STObject,
     tx_id: Hash256,
     ledger_seq: u32,
@@ -275,7 +292,7 @@ pub(crate) fn build_metadata(
     let ledger_seq = base.seq();
     let rules = base.rules().clone();
     let tx_index = base.tx_count();
-    let mut nodes: BTreeMap<Hash256, AffectedNodeEntry> = BTreeMap::new();
+    let mut nodes = AffectedNodes::default();
     let mut new_mods: BTreeMap<Hash256, STObject> = BTreeMap::new();
 
     // Collect keys so we can mutably thread owners inside `items` safely.
@@ -432,10 +449,9 @@ pub(crate) fn build_metadata(
         }
     }
 
-    // `nodes` is a BTreeMap<Hash256, _>, so iterating emits `AffectedNodes` strictly sorted
-    // ascending by `sfLedgerIndex`.
+    // `nodes.entries` preserves `rippled`'s `TxMeta::nodes_` insertion order.
     let mut affected = STArray::new();
-    for entry in nodes.into_values() {
+    for (_, entry) in nodes.entries {
         affected.push(entry.wrapper_field, entry.inner)?;
     }
 

@@ -5,6 +5,7 @@
 //! `fixtures/mainnet-features.txt`, and `fixtures/xrpld.cfg`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use xrpl_codec::{sf, LedgerEntryType, STArray, STObject};
@@ -1461,21 +1462,37 @@ impl AmendmentRegistry {
     }
 }
 
-/// Active amendment set for a ledger view (`rippled::Rules`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Rules {
+struct RulesInner {
     presets: BTreeSet<Hash256>,
     ledger_amendments: BTreeSet<Hash256>,
+}
+
+/// Active amendment set for a ledger view (`rippled::Rules`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Rules {
+    inner: Arc<RulesInner>,
+}
+
+impl Serialize for Rules {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.inner.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Rules {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        RulesInner::deserialize(deserializer).map(|inner| Self {
+            inner: Arc::new(inner),
+        })
+    }
 }
 
 impl Rules {
     /// Creates an empty `Rules` with no enabled amendments.
     #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            presets: BTreeSet::new(),
-            ledger_amendments: BTreeSet::new(),
-        }
+    pub fn empty() -> Self {
+        Self::default()
     }
 
     /// Creates `Rules` with all 96 mainnet amendments enabled (matching `xrpld.cfg`).
@@ -1491,8 +1508,10 @@ impl Rules {
         I: IntoIterator<Item = Hash256>,
     {
         Self {
-            presets: ids.into_iter().collect(),
-            ledger_amendments: BTreeSet::new(),
+            inner: Arc::new(RulesInner {
+                presets: ids.into_iter().collect(),
+                ledger_amendments: BTreeSet::new(),
+            }),
         }
     }
 
@@ -1501,8 +1520,10 @@ impl Rules {
     pub fn from_amendments_sle(sle: &STObject, presets: BTreeSet<Hash256>) -> Self {
         let ledger_amendments = read_enabled_amendments(sle).into_iter().collect();
         Self {
-            presets,
-            ledger_amendments,
+            inner: Arc::new(RulesInner {
+                presets,
+                ledger_amendments,
+            }),
         }
     }
 
@@ -1515,8 +1536,10 @@ impl Rules {
             Ok(Self::from_amendments_sle(&sle, presets))
         } else {
             Ok(Self {
-                presets,
-                ledger_amendments: BTreeSet::new(),
+                inner: Arc::new(RulesInner {
+                    presets,
+                    ledger_amendments: BTreeSet::new(),
+                }),
             })
         }
     }
@@ -1524,30 +1547,32 @@ impl Rules {
     /// Returns `true` if `id` is enabled in either presets or ledger amendments.
     #[must_use]
     pub fn enabled(&self, id: &Hash256) -> bool {
-        self.presets.contains(id) || self.ledger_amendments.contains(id)
+        self.inner.presets.contains(id) || self.inner.ledger_amendments.contains(id)
     }
 
     /// Adds an amendment to the preset enabled set.
     pub fn enable(&mut self, id: Hash256) {
-        self.presets.insert(id);
+        Arc::make_mut(&mut self.inner).presets.insert(id);
     }
 
     /// Removes an amendment from both preset and ledger sets.
     pub fn disable(&mut self, id: &Hash256) {
-        self.presets.remove(id);
-        self.ledger_amendments.remove(id);
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.presets.remove(id);
+        inner.ledger_amendments.remove(id);
     }
 
     /// Replaces the ledger-enabled amendment set from an `Amendments` SLE.
     pub fn set_ledger_amendments(&mut self, ids: impl IntoIterator<Item = Hash256>) {
-        self.ledger_amendments = ids.into_iter().collect();
+        Arc::make_mut(&mut self.inner).ledger_amendments = ids.into_iter().collect();
     }
 
     /// Returns all currently enabled amendment IDs (deduplicated).
     #[must_use]
     pub fn all_enabled(&self) -> BTreeSet<Hash256> {
-        self.presets
-            .union(&self.ledger_amendments)
+        self.inner
+            .presets
+            .union(&self.inner.ledger_amendments)
             .copied()
             .collect()
     }
