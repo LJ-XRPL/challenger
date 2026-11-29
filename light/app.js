@@ -515,7 +515,7 @@ function renderProofSuccess(res, ms) {
 
   el("proof-out").innerHTML = `
     <div class="balance-card">
-      <span class="pill ok">Verified on your device · 0 bytes trusted</span>
+      <span class="pill ok">Verified on your device · Zero server trust</span>
       ${balanceLine}
       <div class="balance-addr">${res.address}</div>
       <div class="proof-summary">
@@ -527,7 +527,7 @@ function renderProofSuccess(res, ms) {
       <details class="tech-drawer">
         <summary>
           <span>Inspect Cryptographic Proof</span>
-          <span class="mono muted" style="font-size:0.68rem;">SHAMap · LWR\0</span>
+          <span class="mono muted" style="font-size:0.68rem;">SHAMap · LWR\\0</span>
         </summary>
         <dl class="kv">${detailsRows}</dl>
       </details>
