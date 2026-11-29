@@ -1727,7 +1727,10 @@ impl AmmLiquidity {
         }
         if view.rules().enabled(&feature_ids::FIX_AM_MV1_2) {
             if let Some(max_amm) = self.max_offer(&bal_in, &bal_out)? {
-                if max_amm.quality.is_better_than(cq) {
+                // Match `rippled` `AMMLiquidity::getOffer`: compare `Quality{maxAMMOffer->amount()}`
+                // (actual swap amounts including trading fee), NOT `max_amm.quality` (spot balances).
+                let max_amm_q = Quality::from_amounts(&max_amm.out_amt, &max_amm.in_amt);
+                if max_amm_q.is_better_than(cq) {
                     return Ok(Some(max_amm));
                 }
             }
