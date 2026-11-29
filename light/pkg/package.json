@@ -1,0 +1,24 @@
+{
+  "name": "xrpl-light-wasm",
+  "type": "module",
+  "collaborators": [
+    "Luke Judges"
+  ],
+  "description": "WebAssembly light-client verifier for Challenger Light (UNL, validations, ledger headers, SHAMap proofs).",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LJ-XRPL/xrpl-rs"
+  },
+  "files": [
+    "xrpl_light_wasm_bg.wasm",
+    "xrpl_light_wasm.js",
+    "xrpl_light_wasm.d.ts"
+  ],
+  "main": "xrpl_light_wasm.js",
+  "types": "xrpl_light_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

@@ -1,0 +1,1091 @@
+//! Stateless, untrusted XRPL peer-to-WebSocket relay for Challenger Light.
+//!
+//! Connects outbound to public XRPL hubs over `XRPL/2.3` TLS using [`xrpl_overlay::OverlayManager`],
+//! fans out raw `TMValidation`, `TMManifest`, and `LedgerHeader` bytes over `/ws`, proxies
+//! `TMProofPathRequest` / `TMProofPathResponse` Merkle proof lookups on demand, serves the
+//! raw signed UNL JSON at `/unl` (so mobile browsers avoid CORS while still verifying the
+//! publisher's signature locally in WASM), and optionally serves the static Challenger Light PWA.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use openssl::ssl::{SslConnector, SslMethod};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{lookup_host, TcpStream};
+use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
+use tokio_openssl::SslStream;
+use tracing::{debug, info, warn};
+use xrpl_codec::{deserialize_with_options, sf};
+use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
+use xrpl_overlay::{
+    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
+    TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathRequest, TMProofPathResponse,
+    TransportMode,
+};
+use xrpl_shamap::{LedgerHeader, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN};
+
+const MAINNET_UNL_URL: &str = "https://vl.ripple.com";
+const MAINNET_PUBLISHER_KEY: &str =
+    "ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734";
+const MAINNET_PEERS: &[&str] = &["r.ripple.com:51235", "s1.ripple.com:51235"];
+
+const TESTNET_UNL_URL: &str = "https://vl.altnet.rippletest.net";
+const TESTNET_PUBLISHER_KEY: &str =
+    "ED264807102805220DA0F312E71FC2C69E1552C9C5790F6C25E3729DEB573D5860";
+const TESTNET_PEERS: &[&str] = &["s.altnet.rippletest.net:51235"];
+
+const DEVNET_UNL_URL: &str = "https://vl.devnet.rippletest.net";
+const DEVNET_PUBLISHER_KEY: &str =
+    "EDBB54B0D9AEE071BB37784AF5A9E7CC49AC7A0EFCE868C54532BCB966B9CFC13B";
+const DEVNET_PEERS: &[&str] = &["s.devnet.rippletest.net:51235"];
+
+const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
+const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const DEDUP_CAPACITY: usize = 8192;
+const RECENT_HEADERS_CAPACITY: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Network {
+    Mainnet,
+    Testnet,
+    Devnet,
+}
+
+impl Network {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "mainnet" | "main" => Ok(Self::Mainnet),
+            "testnet" | "test" | "altnet" => Ok(Self::Testnet),
+            "devnet" | "dev" => Ok(Self::Devnet),
+            other => Err(format!(
+                "unknown --network '{other}' (expected mainnet, testnet, or devnet)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet => "testnet",
+            Self::Devnet => "devnet",
+        }
+    }
+
+    fn network_id(self) -> Option<u32> {
+        match self {
+            Self::Mainnet => None,
+            Self::Testnet => Some(1),
+            Self::Devnet => Some(2),
+        }
+    }
+
+    fn default_peers(self) -> &'static [&'static str] {
+        match self {
+            Self::Mainnet => MAINNET_PEERS,
+            Self::Testnet => TESTNET_PEERS,
+            Self::Devnet => DEVNET_PEERS,
+        }
+    }
+
+    fn default_unl_url(self) -> &'static str {
+        match self {
+            Self::Mainnet => MAINNET_UNL_URL,
+            Self::Testnet => TESTNET_UNL_URL,
+            Self::Devnet => DEVNET_UNL_URL,
+        }
+    }
+
+    fn publisher_key(self) -> &'static str {
+        match self {
+            Self::Mainnet => MAINNET_PUBLISHER_KEY,
+            Self::Testnet => TESTNET_PUBLISHER_KEY,
+            Self::Devnet => DEVNET_PUBLISHER_KEY,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CliConfig {
+    listen: SocketAddr,
+    network: Network,
+    peers: Vec<String>,
+    unl_url: String,
+    publisher_key: String,
+    static_dir: Option<PathBuf>,
+    max_clients: usize,
+    max_proofs_per_min: usize,
+    max_peers: usize,
+}
+
+fn parse_args() -> Result<CliConfig, String> {
+    let mut listen: SocketAddr = "0.0.0.0:8080".parse().expect("valid default socket addr");
+    let mut network = Network::Testnet;
+    let mut peers: Vec<String> = Vec::new();
+    let mut unl_url: Option<String> = None;
+    let mut publisher_key: Option<String> = None;
+    let mut static_dir: Option<PathBuf> = None;
+    let mut max_clients: usize = 256;
+    let mut max_proofs_per_min: usize = 60;
+    let mut max_peers: usize = 6;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                std::process::exit(0);
+            }
+            "--listen" => {
+                let v = args.next().ok_or("--listen requires host:port")?;
+                listen = v
+                    .parse()
+                    .map_err(|e| format!("invalid --listen '{v}': {e}"))?;
+            }
+            "--network" => {
+                let v = args.next().ok_or("--network requires a value")?;
+                network = Network::parse(&v)?;
+            }
+            "--peer" => {
+                let v = args.next().ok_or("--peer requires host:port")?;
+                peers.push(v);
+            }
+            "--unl-url" => {
+                unl_url = Some(args.next().ok_or("--unl-url requires a URL")?);
+            }
+            "--publisher-key" => {
+                publisher_key = Some(args.next().ok_or("--publisher-key requires a hex key")?);
+            }
+            "--static-dir" => {
+                let v = args.next().ok_or("--static-dir requires a directory")?;
+                static_dir = Some(PathBuf::from(v));
+            }
+            "--max-clients" => {
+                let v = args.next().ok_or("--max-clients requires a number")?;
+                max_clients = v
+                    .parse()
+                    .map_err(|e| format!("invalid --max-clients '{v}': {e}"))?;
+            }
+            "--max-proofs-per-min" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-proofs-per-min requires a number")?;
+                max_proofs_per_min = v
+                    .parse()
+                    .map_err(|e| format!("invalid --max-proofs-per-min '{v}': {e}"))?;
+            }
+            "--max-peers" => {
+                let v = args.next().ok_or("--max-peers requires a number")?;
+                max_peers = v
+                    .parse()
+                    .map_err(|e| format!("invalid --max-peers '{v}': {e}"))?;
+            }
+            other => return Err(format!("unknown flag: {other} (try --help)")),
+        }
+    }
+
+    if peers.is_empty() {
+        peers = network
+            .default_peers()
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+    }
+
+    Ok(CliConfig {
+        listen,
+        network,
+        peers,
+        unl_url: unl_url.unwrap_or_else(|| network.default_unl_url().to_owned()),
+        publisher_key: publisher_key.unwrap_or_else(|| network.publisher_key().to_owned()),
+        static_dir,
+        max_clients,
+        max_proofs_per_min,
+        max_peers,
+    })
+}
+
+fn print_help() {
+    println!(
+        "\
+xrpl-light-relay — stateless XRPL peer-to-WebSocket relay for Challenger Light
+
+USAGE:
+  xrpl-light-relay [OPTIONS]
+
+OPTIONS:
+  --listen <ADDR>              HTTP/WS listen address (default: 0.0.0.0:8080)
+  --network <NET>              mainnet | testnet | devnet (default: testnet)
+  --peer <HOST:PORT>           XRPL hub to dial (repeatable; overrides network default)
+  --unl-url <URL>              Signed UNL publisher URL (default: network publisher)
+  --publisher-key <HEX>        Pinned UNL publisher master key hex
+  --static-dir <DIR>           Optional directory of Challenger Light PWA files to serve on /
+  --max-clients <N>            Maximum concurrent WebSocket clients (default: 256)
+  --max-proofs-per-min <N>     Per-IP proof request rate limit (default: 60)
+  --max-peers <N>              Maximum outbound XRPL peer connections (default: 6)
+  -h, --help                   Show this help"
+    );
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ServerMsg {
+    Hello {
+        network: String,
+        publisher_key: String,
+        unl_url: String,
+        peers: usize,
+        latest_ledger_seq: Option<u32>,
+    },
+    Peers {
+        count: usize,
+        endpoints: Vec<String>,
+    },
+    Validation {
+        raw_hex: String,
+    },
+    Manifest {
+        raw_hex: String,
+    },
+    LedgerHeader {
+        ledger_hash: String,
+        ledger_seq: u32,
+        raw_hex: String,
+    },
+    ProofRes {
+        id: String,
+        ledger_hash: String,
+        key: String,
+        map_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ledger_header_hex: Option<String>,
+        path_hex: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClientMsg {
+    ProofReq {
+        id: String,
+        ledger_hash: String,
+        key: String,
+        #[serde(default = "default_map_type")]
+        map_type: String,
+    },
+    Ping,
+}
+
+fn default_map_type() -> String {
+    "state".to_owned()
+}
+
+type ProofKey = (Hash256, Hash256, TMLedgerMapType);
+
+struct AppState {
+    config: CliConfig,
+    overlay: OverlayHandle,
+    broadcast_tx: broadcast::Sender<String>,
+    pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
+    cached_unl: RwLock<Option<String>>,
+    recent_headers: RwLock<VecDeque<(Hash256, u32, String)>>,
+    latest_ledger_seq: AtomicU64,
+    active_clients: AtomicUsize,
+    validations_relayed: AtomicU64,
+    proofs_served: AtomicU64,
+    rate_limits: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    started_at: Instant,
+}
+
+impl AppState {
+    async fn check_proof_rate_limit(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let cutoff = now - Duration::from_secs(60);
+        let mut map = self.rate_limits.lock().await;
+        let bucket = map.entry(ip).or_default();
+        while bucket.front().is_some_and(|&t| t < cutoff) {
+            bucket.pop_front();
+        }
+        if bucket.len() >= self.config.max_proofs_per_min {
+            return false;
+        }
+        bucket.push_back(now);
+        true
+    }
+
+    async fn record_header(&self, hash: Hash256, seq: u32, raw_hex: String) {
+        self.latest_ledger_seq.fetch_max(u64::from(seq), Ordering::Relaxed);
+        let mut guard = self.recent_headers.write().await;
+        if guard.iter().any(|(h, _, _)| *h == hash) {
+            return;
+        }
+        if guard.len() >= RECENT_HEADERS_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back((hash, seq, raw_hex));
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let config = match parse_args() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    info!(
+        network = config.network.as_str(),
+        listen = %config.listen,
+        peers = ?config.peers,
+        static_dir = ?config.static_dir,
+        "starting xrpl-light-relay"
+    );
+
+    let priv_key = NodePrivateKey::from_secret_key(SecretKey::random());
+    let pub_key = priv_key
+        .derive_public_key(KeyType::Secp256k1)
+        .expect("derive secp256k1 node public key");
+    let mut overlay_cfg = OverlayConfig::new(
+        pub_key,
+        priv_key,
+        "127.0.0.1:0".parse().expect("loopback ephemeral addr"),
+    );
+    overlay_cfg.network_id = config.network.network_id();
+    overlay_cfg.transport_mode = TransportMode::Tls;
+    overlay_cfg.max_peers = config.max_peers;
+    overlay_cfg.user_agent = "challenger-light-relay/0.1.0".to_owned();
+
+    let (overlay, event_rx) = OverlayManager::start(overlay_cfg)
+        .await
+        .expect("failed to start XRPL overlay manager");
+
+    let (broadcast_tx, _) = broadcast::channel::<String>(2048);
+
+    let state = Arc::new(AppState {
+        config: config.clone(),
+        overlay: overlay.clone(),
+        broadcast_tx,
+        pending_proofs: Mutex::new(HashMap::new()),
+        cached_unl: RwLock::new(None),
+        recent_headers: RwLock::new(VecDeque::with_capacity(RECENT_HEADERS_CAPACITY)),
+        latest_ledger_seq: AtomicU64::new(0),
+        active_clients: AtomicUsize::new(0),
+        validations_relayed: AtomicU64::new(0),
+        proofs_served: AtomicU64::new(0),
+        rate_limits: Mutex::new(HashMap::new()),
+        started_at: Instant::now(),
+    });
+
+    // Background UNL fetcher (caches raw signed JSON so phones avoid CORS while verifying locally).
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                match fetch_https_body(&st.config.unl_url).await {
+                    Ok(body) => {
+                        info!(bytes = body.len(), url = %st.config.unl_url, "refreshed signed UNL");
+                        *st.cached_unl.write().await = Some(body);
+                    }
+                    Err(e) => warn!(error = %e, url = %st.config.unl_url, "failed to fetch UNL"),
+                }
+                tokio::time::sleep(UNL_REFRESH_INTERVAL).await;
+            }
+        });
+    }
+
+    // Background peer connector / reconnect loop.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(run_peer_connector(st));
+    }
+
+    // Overlay event loop: fan out validations, manifests, headers, and proof responses.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(run_overlay_loop(st, event_rx));
+    }
+
+    let app = Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/health", get(health_handler))
+        .route("/unl", get(unl_handler))
+        .fallback(get(static_handler))
+        .with_state(Arc::clone(&state));
+
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .expect("failed to bind HTTP/WS listener");
+    info!(addr = %config.listen, "relay listening");
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("HTTP server failed");
+}
+
+async fn run_peer_connector(state: Arc<AppState>) {
+    let mut attempt: u64 = 0;
+    loop {
+        let current = state.overlay.peers().await;
+        if current.len() < state.config.peers.len().min(state.config.max_peers) {
+            for target in &state.config.peers {
+                let connected_addrs: HashSet<SocketAddr> =
+                    state.overlay.peers().await.into_iter().map(|p| p.addr).collect();
+                match lookup_host(target).await {
+                    Ok(addrs) => {
+                        for addr in addrs {
+                            if connected_addrs.contains(&addr) {
+                                continue;
+                            }
+                            info!(target = %target, addr = %addr, "dialing XRPL hub");
+                            match state.overlay.connect_with_mode(addr, TransportMode::Tls).await {
+                                Ok(peer_id) => {
+                                    info!(peer_id = %peer_id, addr = %addr, "connected to XRPL hub");
+                                    break;
+                                }
+                                Err(e) => {
+                                    warn!(target = %target, addr = %addr, error = %e, "hub dial failed");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => warn!(target = %target, error = %e, "DNS lookup failed"),
+                }
+            }
+        }
+        attempt += 1;
+        let sleep_secs = if state.overlay.peers().await.is_empty() {
+            (attempt * 2).min(15)
+        } else {
+            attempt = 0;
+            20
+        };
+        tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+    }
+}
+
+async fn run_overlay_loop(
+    state: Arc<AppState>,
+    mut event_rx: tokio::sync::mpsc::Receiver<OverlayEvent>,
+) {
+    let mut seen_validations: VecDeque<Hash256> = VecDeque::with_capacity(DEDUP_CAPACITY);
+    let mut seen_set: HashSet<Hash256> = HashSet::with_capacity(DEDUP_CAPACITY);
+    let mut requested_headers: HashSet<Hash256> = HashSet::new();
+
+    while let Some(event) = event_rx.recv().await {
+        match event {
+            OverlayEvent::PeerConnected(info) => {
+                info!(peer_id = %info.id, addr = %info.addr, ua = ?info.user_agent, "peer active");
+                broadcast_peer_list(&state).await;
+                if let Some(hash) = info.closed_ledger {
+                    request_ledger_header(&state.overlay, info.id, hash).await;
+                }
+            }
+            OverlayEvent::PeerDisconnected {
+                peer_id, reason, ..
+            } => {
+                warn!(peer_id = %peer_id, reason = %reason, "peer disconnected");
+                broadcast_peer_list(&state).await;
+            }
+            OverlayEvent::Message {
+                peer_id, message, ..
+            } => match message {
+                PeerMessage::Validation(val) => {
+                    let key = val.key();
+                    if seen_set.insert(key) {
+                        if seen_validations.len() >= DEDUP_CAPACITY {
+                            if let Some(old) = seen_validations.pop_front() {
+                                seen_set.remove(&old);
+                            }
+                        }
+                        seen_validations.push_back(key);
+
+                        // Peek at the ledger hash in the validation so we can fetch its raw header.
+                        if let Ok(obj) = deserialize_with_options(&val.validation, false) {
+                            if let Some(lh) = obj.get_h256(&sf::LEDGER_HASH) {
+                                if requested_headers.len() > 512 {
+                                    requested_headers.clear();
+                                }
+                                if requested_headers.insert(lh) {
+                                    request_ledger_header(&state.overlay, peer_id, lh).await;
+                                }
+                            }
+                        }
+
+                        state.validations_relayed.fetch_add(1, Ordering::Relaxed);
+                        let msg = ServerMsg::Validation {
+                            raw_hex: hex::encode(&val.validation),
+                        };
+                        if let Ok(json) = serde_json::to_string(&msg) {
+                            let _ = state.broadcast_tx.send(json);
+                        }
+                    }
+                }
+                PeerMessage::Manifests(manifests) => {
+                    for m in manifests.list {
+                        let msg = ServerMsg::Manifest {
+                            raw_hex: hex::encode(&m.stobject),
+                        };
+                        if let Ok(json) = serde_json::to_string(&msg) {
+                            let _ = state.broadcast_tx.send(json);
+                        }
+                    }
+                }
+                PeerMessage::LedgerData(data) => {
+                    if data.info_type == TMLedgerInfoType::LiBase {
+                        if let Some(first) = data.nodes.first() {
+                            if let Some((header, raw_118)) = extract_header(&first.nodedata) {
+                                let hash = Hash256(header.hash);
+                                let raw_hex = hex::encode(raw_118);
+                                state
+                                    .record_header(hash, header.ledger_seq, raw_hex.clone())
+                                    .await;
+                                let msg = ServerMsg::LedgerHeader {
+                                    ledger_hash: hex::encode(header.hash),
+                                    ledger_seq: header.ledger_seq,
+                                    raw_hex,
+                                };
+                                if let Ok(json) = serde_json::to_string(&msg) {
+                                    let _ = state.broadcast_tx.send(json);
+                                }
+                            }
+                        }
+                    }
+                }
+                PeerMessage::StatusChange(st) => {
+                    if let Some(lh) = st.ledger_hash {
+                        if requested_headers.insert(lh) {
+                            request_ledger_header(&state.overlay, peer_id, lh).await;
+                        }
+                    }
+                }
+                PeerMessage::ProofPathResponse(resp) => {
+                    let key = (resp.ledger_hash, resp.key, resp.map_type);
+                    let waiters = {
+                        let mut pending = state.pending_proofs.lock().await;
+                        pending.remove(&key)
+                    };
+                    if let Some(waiters) = waiters {
+                        for tx in waiters {
+                            let _ = tx.send(resp.clone());
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn extract_header(raw: &[u8]) -> Option<(LedgerHeader, &[u8])> {
+    if raw.len() == LEDGER_HEADER_RAW_LEN {
+        let hdr = LedgerHeader::decode_raw(raw, false).ok()?;
+        Some((hdr, raw))
+    } else if raw.len() == LEDGER_HEADER_HASHED_LEN {
+        let hdr = LedgerHeader::decode_raw(raw, true).ok()?;
+        Some((hdr, &raw[..LEDGER_HEADER_RAW_LEN]))
+    } else {
+        None
+    }
+}
+
+async fn request_ledger_header(overlay: &OverlayHandle, peer_id: PeerId, ledger_hash: Hash256) {
+    let req = TMGetLedger {
+        itype: TMLedgerInfoType::LiBase,
+        ltype: Some(TMLedgerType::LtClosed),
+        ledger_hash: Some(ledger_hash),
+        ledger_seq: None,
+        node_ids: Vec::new(),
+        request_cookie: None,
+        query_type: None,
+        query_depth: None,
+    };
+    if let Err(e) = overlay.request_ledger(peer_id, req).await {
+        debug!(peer_id = %peer_id, error = %e, "failed to request ledger header");
+    }
+}
+
+async fn broadcast_peer_list(state: &Arc<AppState>) {
+    let peers = state.overlay.peers().await;
+    let endpoints = peers.iter().map(|p| p.addr.to_string()).collect();
+    let msg = ServerMsg::Peers {
+        count: peers.len(),
+        endpoints,
+    };
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let _ = state.broadcast_tx.send(json);
+    }
+}
+
+async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
+    let peers = state.overlay.peers().await;
+    let latest = state.latest_ledger_seq.load(Ordering::Relaxed);
+    let body = serde_json::json!({
+        "status": "ok",
+        "network": state.config.network.as_str(),
+        "peers": peers.len(),
+        "clients": state.active_clients.load(Ordering::Relaxed),
+        "validations_relayed": state.validations_relayed.load(Ordering::Relaxed),
+        "proofs_served": state.proofs_served.load(Ordering::Relaxed),
+        "latest_ledger_seq": if latest > 0 { Some(latest) } else { None },
+        "unl_cached": state.cached_unl.read().await.is_some(),
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    (StatusCode::OK, headers, body.to_string()).into_response()
+}
+
+async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+
+    if let Some(body) = state.cached_unl.read().await.clone() {
+        return (StatusCode::OK, headers, body).into_response();
+    }
+    match fetch_https_body(&state.config.unl_url).await {
+        Ok(body) => {
+            *state.cached_unl.write().await = Some(body.clone());
+            (StatusCode::OK, headers, body).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            headers,
+            serde_json::json!({ "error": format!("failed to fetch UNL: {e}") }).to_string(),
+        )
+            .into_response(),
+    }
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let current = state.active_clients.load(Ordering::Relaxed);
+    if current >= state.config.max_clients {
+        return (StatusCode::SERVICE_UNAVAILABLE, "relay at max client capacity").into_response();
+    }
+    ws.max_message_size(64 * 1024)
+        .on_upgrade(move |socket| handle_ws_client(socket, addr.ip(), state))
+}
+
+async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
+    state.active_clients.fetch_add(1, Ordering::Relaxed);
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut rx = state.broadcast_tx.subscribe();
+
+    // Send hello + recent cached headers so newly joined phones hydrate immediately.
+    let peers = state.overlay.peers().await;
+    let latest = state.latest_ledger_seq.load(Ordering::Relaxed);
+    let hello = ServerMsg::Hello {
+        network: state.config.network.as_str().to_owned(),
+        publisher_key: state.config.publisher_key.clone(),
+        unl_url: state.config.unl_url.clone(),
+        peers: peers.len(),
+        latest_ledger_seq: if latest > 0 { Some(latest as u32) } else { None },
+    };
+    if let Ok(json) = serde_json::to_string(&hello) {
+        if ws_tx.send(Message::Text(json)).await.is_err() {
+            state.active_clients.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+    }
+
+    let recent: Vec<(Hash256, u32, String)> =
+        state.recent_headers.read().await.iter().cloned().collect();
+    for (hash, seq, raw_hex) in recent.into_iter().rev().take(5).rev() {
+        let msg = ServerMsg::LedgerHeader {
+            ledger_hash: hex::encode(hash.as_bytes()),
+            ledger_seq: seq,
+            raw_hex,
+        };
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let _ = ws_tx.send(Message::Text(json)).await;
+        }
+    }
+
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(32);
+
+    loop {
+        tokio::select! {
+            bcast = rx.recv() => {
+                match bcast {
+                    Ok(text) => {
+                        if ws_tx.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            Some(text) = direct_rx.recv() => {
+                if ws_tx.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<ClientMsg>(&text) {
+                            Ok(ClientMsg::Ping) => {
+                                let _ = ws_tx.send(Message::Pong(Vec::new())).await;
+                            }
+                            Ok(ClientMsg::ProofReq { id, ledger_hash, key, map_type }) => {
+                                if !state.check_proof_rate_limit(ip).await {
+                                    let err = ServerMsg::ProofRes {
+                                        id,
+                                        ledger_hash,
+                                        key,
+                                        map_type,
+                                        ledger_header_hex: None,
+                                        path_hex: Vec::new(),
+                                        error: Some("rate limit exceeded".to_owned()),
+                                    };
+                                    if let Ok(j) = serde_json::to_string(&err) {
+                                        let _ = direct_tx.try_send(j);
+                                    }
+                                    continue;
+                                }
+                                let st = Arc::clone(&state);
+                                let reply_tx = direct_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = handle_proof_request(&st, id, ledger_hash, key, map_type).await;
+                                    if let Ok(j) = serde_json::to_string(&res) {
+                                        let _ = reply_tx.send(j).await;
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                let err = ServerMsg::Error { message: format!("invalid request: {e}") };
+                                if let Ok(j) = serde_json::to_string(&err) {
+                                    let _ = direct_tx.try_send(j);
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if ws_tx.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    state.active_clients.fetch_sub(1, Ordering::Relaxed);
+}
+
+async fn handle_proof_request(
+    state: &Arc<AppState>,
+    id: String,
+    ledger_hash_hex: String,
+    key_hex: String,
+    map_type_str: String,
+) -> ServerMsg {
+    let make_err = |msg: String| ServerMsg::ProofRes {
+        id: id.clone(),
+        ledger_hash: ledger_hash_hex.clone(),
+        key: key_hex.clone(),
+        map_type: map_type_str.clone(),
+        ledger_header_hex: None,
+        path_hex: Vec::new(),
+        error: Some(msg),
+    };
+
+    let Ok(lh_bytes) = hex::decode(&ledger_hash_hex) else {
+        return make_err("invalid ledger_hash hex".to_owned());
+    };
+    let Ok(lh_arr): Result<[u8; 32], _> = lh_bytes.try_into() else {
+        return make_err("ledger_hash must be 32 bytes".to_owned());
+    };
+    let Ok(key_bytes) = hex::decode(&key_hex) else {
+        return make_err("invalid key hex".to_owned());
+    };
+    let Ok(key_arr): Result<[u8; 32], _> = key_bytes.try_into() else {
+        return make_err("key must be 32 bytes".to_owned());
+    };
+    let map_type = match map_type_str.as_str() {
+        "state" => TMLedgerMapType::LmAccountState,
+        "tx" | "transaction" => TMLedgerMapType::LmTransaction,
+        other => return make_err(format!("invalid map_type '{other}' (expected state or tx)")),
+    };
+
+    let peers = state.overlay.peers().await;
+    if peers.is_empty() {
+        return make_err("relay has no connected XRPL peers yet".to_owned());
+    }
+
+    let ledger_hash = Hash256(lh_arr);
+    let key = Hash256(key_arr);
+    let proof_key = (ledger_hash, key, map_type);
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut pending = state.pending_proofs.lock().await;
+        pending.entry(proof_key).or_default().push(tx);
+    }
+
+    let req = TMProofPathRequest {
+        key,
+        ledger_hash,
+        map_type,
+    };
+    let sent = state
+        .overlay
+        .broadcast(&PeerMessage::ProofPathRequest(req))
+        .await;
+    if sent == 0 {
+        let mut pending = state.pending_proofs.lock().await;
+        pending.remove(&proof_key);
+        return make_err("failed to send proof request to peers".to_owned());
+    }
+
+    match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
+        Ok(Ok(resp)) => {
+            state.proofs_served.fetch_add(1, Ordering::Relaxed);
+            ServerMsg::ProofRes {
+                id,
+                ledger_hash: ledger_hash_hex,
+                key: key_hex,
+                map_type: map_type_str,
+                ledger_header_hex: resp.ledger_header.map(hex::encode),
+                path_hex: resp.path.into_iter().map(hex::encode).collect(),
+                error: resp.error.map(|e| format!("{e:?}")),
+            }
+        }
+        Ok(Err(_)) => make_err("proof request cancelled".to_owned()),
+        Err(_) => {
+            let mut pending = state.pending_proofs.lock().await;
+            pending.remove(&proof_key);
+            make_err("timed out waiting for peer proof response".to_owned())
+        }
+    }
+}
+
+async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Response {
+    let Some(root) = &state.config.static_dir else {
+        return (
+            StatusCode::NOT_FOUND,
+            "xrpl-light-relay: connect via WebSocket at /ws, health at /health, UNL at /unl",
+        )
+            .into_response();
+    };
+
+    let req_path = uri.path().trim_start_matches('/');
+    let rel = if req_path.is_empty() {
+        PathBuf::from("index.html")
+    } else {
+        PathBuf::from(req_path)
+    };
+
+    // Prevent path traversal.
+    for comp in rel.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+
+    let full = root.join(&rel);
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => {
+            let mime = mime_for_path(&full);
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+            headers.insert(
+                header::CACHE_CONTROL,
+                "no-cache, must-revalidate".parse().unwrap(),
+            );
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "wasm" => "application/wasm",
+        "json" => "application/json; charset=utf-8",
+        "webmanifest" => "application/manifest+json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Minimal HTTPS GET over OpenSSL (already vendored in workspace) to fetch the raw signed UNL JSON.
+async fn fetch_https_body(url: &str) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("only https:// URLs are supported: {url}"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|e| format!("bad port: {e}"))?),
+        None => (host_port, 443),
+    };
+
+    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| "HTTPS connect timeout".to_owned())?
+        .map_err(|e| format!("TCP connect failed: {e}"))?;
+
+    let mut builder = SslConnector::builder(SslMethod::tls())
+        .map_err(|e| format!("SSL builder error: {e}"))?;
+    let mut loaded_ca = false;
+    for ca_path in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ] {
+        if Path::new(ca_path).exists() && builder.set_ca_file(ca_path).is_ok() {
+            loaded_ca = true;
+            break;
+        }
+    }
+    if !loaded_ca {
+        let _ = builder.set_default_verify_paths();
+    }
+    let connector = builder.build();
+    let ssl = connector
+        .configure()
+        .map_err(|e| format!("SSL configure error: {e}"))?
+        .into_ssl(host)
+        .map_err(|e| format!("SSL SNI error: {e}"))?;
+
+    let mut stream = SslStream::new(ssl, tcp).map_err(|e| format!("SslStream init error: {e}"))?;
+    std::pin::Pin::new(&mut stream)
+        .connect()
+        .await
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: challenger-light-relay/0.1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("HTTPS write failed: {e}"))?;
+
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut raw))
+        .await
+        .map_err(|_| "HTTPS read timeout".to_owned())?
+        .map_err(|e| format!("HTTPS read failed: {e}"))?;
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response (no header terminator)".to_owned())?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|e| format!("bad headers: {e}"))?;
+    let first_line = head.lines().next().unwrap_or("");
+    if !first_line.contains(" 200 ") {
+        return Err(format!("non-200 status: {first_line}"));
+    }
+
+    let body_bytes = &raw[split + 4..];
+    let is_chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+
+    let decoded = if is_chunked {
+        decode_chunked(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+
+    String::from_utf8(decoded).map_err(|e| format!("non-UTF8 UNL body: {e}"))
+}
+
+fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked body".to_owned());
+        };
+        let size_str = std::str::from_utf8(&input[..pos])
+            .map_err(|_| "invalid chunk size".to_owned())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| format!("invalid hex chunk size '{size_str}'"))?;
+        input = &input[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        if input.len() < size + 2 {
+            return Err("chunk exceeds remaining bytes".to_owned());
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_defaults_are_valid() {
+        assert_eq!(Network::Mainnet.network_id(), None);
+        assert_eq!(Network::Testnet.network_id(), Some(1));
+        assert_eq!(Network::Devnet.network_id(), Some(2));
+        assert!(hex::decode(Network::Mainnet.publisher_key()).is_ok());
+        assert!(hex::decode(Network::Testnet.publisher_key()).is_ok());
+        assert!(hex::decode(Network::Devnet.publisher_key()).is_ok());
+    }
+
+    #[test]
+    fn decode_chunked_roundtrip() {
+        let raw = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(raw).unwrap(), b"Wikipedia");
+    }
+}

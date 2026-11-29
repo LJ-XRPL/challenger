@@ -1,0 +1,85 @@
+/* tslint:disable */
+/* eslint-disable */
+
+/**
+ * Stateful browser-side verifier for Challenger Light.
+ */
+export class LightVerifier {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Cryptographically verifies a live `TMManifest` (`MNF\0`) blob and updates key mappings.
+     */
+    ingest_manifest(raw_hex: string): boolean;
+    /**
+     * Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
+     * Returns a JSON string with the verified UNL summary.
+     */
+    ingest_unl(unl_json: string, now_ripple_epoch: number): string;
+    /**
+     * Creates a new `LightVerifier` pinned to `publisher_key_hex` (33-byte hex public key).
+     */
+    constructor(publisher_key_hex: string);
+    /**
+     * Verifies a 16-way SHAMap Merkle proof for an XRPL classic `r...` address against a
+     * `LedgerHeader` (either supplied in `ledger_header_hex` or previously verified by hash).
+     */
+    verify_account_proof(ledger_hash_hex: string, ledger_header_hex: string | null | undefined, address: string, path_hex_json: string): string;
+    /**
+     * Decodes a 118-byte (or 150-byte) raw `LedgerHeader`, recomputes its `LWR\0` hash in Rust,
+     * and checks whether it matches a quorum-validated ledger hash and links to its parent.
+     */
+    verify_ledger_header(raw_hex: string): string;
+    /**
+     * Decodes a raw `STValidation` binary blob, verifies its `VAL\0` signature locally in WASM,
+     * checks UNL membership, and updates quorum state.
+     */
+    verify_validation(raw_hex: string): string;
+}
+
+/**
+ * Converts a classic `r...` XRPL address into its 32-byte `AccountRoot` SHAMap keylet hex.
+ */
+export function account_to_keylet(address: string): string;
+
+export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
+
+export interface InitOutput {
+    readonly memory: WebAssembly.Memory;
+    readonly __wbg_lightverifier_free: (a: number, b: number) => void;
+    readonly account_to_keylet: (a: number, b: number) => [number, number, number, number];
+    readonly lightverifier_ingest_manifest: (a: number, b: number, c: number) => [number, number, number];
+    readonly lightverifier_ingest_unl: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly lightverifier_new: (a: number, b: number) => [number, number, number];
+    readonly lightverifier_verify_account_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly lightverifier_verify_ledger_header: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lightverifier_verify_validation: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_start: () => void;
+}
+
+export type SyncInitInput = BufferSource | WebAssembly.Module;
+
+/**
+ * Instantiates the given `module`, which can either be bytes or
+ * a precompiled `WebAssembly.Module`.
+ *
+ * @param {{ module: SyncInitInput }} module - Passing `SyncInitInput` directly is deprecated.
+ *
+ * @returns {InitOutput}
+ */
+export function initSync(module: { module: SyncInitInput } | SyncInitInput): InitOutput;
+
+/**
+ * If `module_or_path` is {RequestInfo} or {URL}, makes a request and
+ * for everything else, calls `WebAssembly.instantiate` directly.
+ *
+ * @param {{ module_or_path: InitInput | Promise<InitInput> }} module_or_path - Passing `InitInput` directly is deprecated.
+ *
+ * @returns {Promise<InitOutput>}
+ */
+export default function __wbg_init (module_or_path?: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>): Promise<InitOutput>;

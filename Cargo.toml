@@ -10,9 +10,10 @@ members = [
     "crates/xrpl-tx-engine",
     "crates/xrpl-validator",
     "crates/xrpl-bonneville",
+    "crates/xrpl-light-relay",
     "tools/xrpl-pitwall",
 ]
-exclude = ["bench"]
+exclude = ["bench", "crates/xrpl-light-wasm"]
 
 [workspace.package]
 version = "0.1.0"

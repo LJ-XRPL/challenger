@@ -1,0 +1,29 @@
+[package]
+name = "xrpl-light-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Stateless, untrusted XRPL peer-to-WebSocket relay for Challenger Light mobile clients."
+
+[[bin]]
+name = "xrpl-light-relay"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+futures-util = "0.3"
+hex.workspace = true
+openssl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-openssl.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+xrpl-codec.workspace = true
+xrpl-crypto.workspace = true
+xrpl-overlay.workspace = true
+xrpl-shamap.workspace = true

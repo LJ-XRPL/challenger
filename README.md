@@ -39,6 +39,8 @@ The HTTP port has no password. `submit`, `feature`, and `consensus_info` require
 | [`xrpl-validator`](crates/xrpl-validator) | The `challenger` node binary: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
 | [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
 | [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
+| [`xrpl-light-relay`](crates/xrpl-light-relay) | Stateless, untrusted `XRPL/2.3` peer-to-WebSocket relay for Challenger Light |
+| [`xrpl-light-wasm`](crates/xrpl-light-wasm) | 290 KB WebAssembly verifier for phones (UNL, `VAL\0` quorum, `LWR\0` headers, SHAMap proofs) |
 
 ```text
                     xrpl-validator
@@ -78,6 +80,7 @@ The end-to-end suite drives the compiled binary only through its config file, HT
 
 | | |
 |---|---|
+| [Challenger Light](docs/LIGHT.md) | Trustless phone PWA (Rust/WASM), open-source relay, Docker & wire protocol |
 | [Operating guide](docs/OPERATING.md) | Build, run, the dashboard, restarts, troubleshooting, security |
 | [Configuration](docs/CONFIGURATION.md) | Every config section, CLI flag and environment variable |
 | [Pitwall](tools/xrpl-pitwall/README.md) | Differential execution oracle, lazy state-slicing, and offline golden corpus |

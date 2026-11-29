@@ -1,0 +1,10 @@
+{
+  "name": "Challenger Light",
+  "short_name": "Challenger",
+  "description": "Trustless XRPL light client running Rust/WASM cryptographic verification on your phone.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#070707",
+  "theme_color": "#070707",
+  "icons": []
+}
