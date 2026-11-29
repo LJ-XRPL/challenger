@@ -636,6 +636,11 @@ impl NodeRuntime {
             self.refresh_validator_list();
         }
         if let Some(hash) = self.bootstrap {
+            // Wait for the off-loop writer to return the in-RAM snapshot instead of
+            // reloading the just-written ledger from disk on the main event loop.
+            if self.pending_store_hash.is_some_and(|(h, _)| h == hash) {
+                return;
+            }
             if let Some(header) = self.ledger_mgr.get_header(&hash) {
                 if let Err(e) = self.finish_bootstrap(header).await {
                     warn!(error = %e, "could not install bootstrap ledger");
