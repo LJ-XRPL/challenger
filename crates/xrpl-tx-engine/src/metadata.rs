@@ -422,12 +422,24 @@ pub(crate) fn build_metadata(
                 }
 
                 let mut prevs = STObject::new();
+                let mut has_prev_change = false;
                 for (field, val) in orig.iter() {
                     if (field_smd(field) & smd::CHANGE_ORIG) != 0 && cur.get(field) != Some(val) {
                         prevs.insert(*field, val.clone())?;
+                        has_prev_change = true;
                     }
                 }
-                if !prevs.is_empty() {
+                if !has_prev_change {
+                    for (field, val) in cur.iter() {
+                        if (field_smd(field) & smd::CHANGE_ORIG) != 0
+                            && orig.get(field) != Some(val)
+                        {
+                            has_prev_change = true;
+                            break;
+                        }
+                    }
+                }
+                if has_prev_change {
                     if let Some(entry) = nodes.get_mut(&key) {
                         entry.inner.set_object(sf::PREVIOUS_FIELDS, prevs)?;
                     }
@@ -449,7 +461,8 @@ pub(crate) fn build_metadata(
         }
     }
 
-    // `nodes.entries` preserves `rippled`'s `TxMeta::nodes_` insertion order.
+    // `rippled`'s `TxMeta::getAsObject()` sorts `sfAffectedNodes` ascending by `sfLedgerIndex`.
+    nodes.entries.sort_by_key(|(k, _)| *k);
     let mut affected = STArray::new();
     for (_, entry) in nodes.entries {
         affected.push(entry.wrapper_field, entry.inner)?;

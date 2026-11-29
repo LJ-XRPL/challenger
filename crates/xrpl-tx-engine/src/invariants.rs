@@ -1210,9 +1210,11 @@ impl InvariantCheck for ValidMPTIssuance {
                 tt,
                 Some(TransactionType::LoanBrokerSet)
                     | Some(TransactionType::LoanBrokerDelete)
+                    | Some(TransactionType::LoanBrokerCoverDeposit)
                     | Some(TransactionType::LoanBrokerCoverWithdraw)
                     | Some(TransactionType::LoanSet)
                     | Some(TransactionType::LoanPay)
+                    | Some(TransactionType::VaultDeposit)
                     | Some(TransactionType::VaultWithdraw)
             ) {
                 // `Privilege::MayAuthorizeMpt` (MPTInvariant.cpp:297-385), non-AMM branch.

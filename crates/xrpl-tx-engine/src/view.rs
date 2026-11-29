@@ -503,7 +503,9 @@ impl OpenView {
             tx_hash: [0u8; 32],
             account_hash: state_map.root_hash(),
             parent_close_time: parent_header.close_time,
-            close_time: 0,
+            close_time: parent_header
+                .close_time
+                .saturating_add(u32::from(parent_header.close_time_resolution)),
             close_time_resolution: parent_header.close_time_resolution,
             close_flags: 0,
             hash: [0u8; 32],

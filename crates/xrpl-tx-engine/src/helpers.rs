@@ -1081,7 +1081,20 @@ pub fn direct_send_no_fee(
             }
             Ok(TER::TesSuccess)
         }
-        STAmount::Iou { .. } => ripple_credit(view, sender, receiver, amount),
+        STAmount::Iou { issuer, .. } => {
+            if *sender == issuer || *receiver == issuer || issuer == AccountId::NO_ACCOUNT {
+                ripple_credit(view, sender, receiver, amount)
+            } else {
+                // Ripple through the IOU issuer (`directSendNoFee` / `rippleSend` in `View.cpp`):
+                // debit `sender <-> issuer` and credit `issuer <-> receiver` without creating
+                // a direct `sender <-> receiver` trustline.
+                let ter = ripple_credit(view, sender, &issuer, amount)?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
+                ripple_credit(view, &issuer, receiver, amount)
+            }
+        }
         STAmount::Mpt { .. } => mpt_send(view, sender, receiver, amount),
         _ => Ok(TER::TemBadAmount),
     }

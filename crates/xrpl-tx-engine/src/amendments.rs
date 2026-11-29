@@ -1578,6 +1578,19 @@ impl Rules {
     }
 }
 
+/// Returns all `XRPL_RETIRE` (`VoteBehavior::Retired`) amendment IDs.
+///
+/// In `rippled`, retired amendments are permanently active in code and are omitted from
+/// new networks' genesis `Amendments` SLE (e.g. Devnet/Testnet). Live ledgers must treat
+/// them as enabled even when absent from `sfAmendments`.
+pub fn retired_amendment_ids() -> impl Iterator<Item = Hash256> {
+    AMENDMENTS_96
+        .iter()
+        .chain(EXTRA_KNOWN_AMENDMENTS.iter())
+        .filter(|info| info.default_vote == VoteBehavior::Retired)
+        .map(|info| info.id)
+}
+
 /// Reads `sfAmendments` (`Vector256`) from an `Amendments` SLE (`Keylet::amendments()`).
 #[must_use]
 pub fn read_enabled_amendments(sle: &STObject) -> Vec<Hash256> {

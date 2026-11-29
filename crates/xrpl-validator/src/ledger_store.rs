@@ -855,7 +855,9 @@ impl LedgerManager {
             return Ok(self.amendment_table.rules());
         };
         let sle = xrpl_codec::deserialize(bytes)?;
-        Ok(Rules::from_ids(read_enabled_amendments(&sle)))
+        let mut ids = read_enabled_amendments(&sle);
+        ids.extend(xrpl_tx_engine::amendments::retired_amendment_ids());
+        Ok(Rules::from_ids(ids))
     }
 
     /// Reads active disabled validators; pending UNL changes are not effective yet.
