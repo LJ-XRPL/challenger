@@ -2,7 +2,7 @@
 //!
 //! Matches `rippled`'s `TrustSet.h/.cpp` and `RippleStateHelpers.cpp`.
 
-use xrpl_codec::{sf, Issue, LedgerEntryType, STAmount};
+use xrpl_codec::{sf, Issue, LedgerEntryType, SField, STAmount, STObject};
 use xrpl_crypto::AccountId;
 
 use crate::amendments::feature_ids;
@@ -27,6 +27,43 @@ use crate::view::ApplyView;
 /// `TrustSet` (`ttTRUST_SET = 20`) transactor.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TrustSet;
+
+fn update_trust_quality(
+    rs: &mut STObject,
+    b_high: bool,
+    present: bool,
+    quality: u32,
+    low_field: SField,
+    high_field: SField,
+) -> Result<(u32, u32), TxEngineError> {
+    let (mut low, mut high) = if !present {
+        (
+            rs.get_u32(&low_field).unwrap_or(0),
+            rs.get_u32(&high_field).unwrap_or(0),
+        )
+    } else if quality != 0 {
+        rs.set_u32(if b_high { high_field } else { low_field }, quality)?;
+        if b_high {
+            (rs.get_u32(&low_field).unwrap_or(0), quality)
+        } else {
+            (quality, rs.get_u32(&high_field).unwrap_or(0))
+        }
+    } else {
+        rs.remove(if b_high { &high_field } else { &low_field });
+        if b_high {
+            (rs.get_u32(&low_field).unwrap_or(0), 0)
+        } else {
+            (0, rs.get_u32(&high_field).unwrap_or(0))
+        }
+    };
+    if low == QUALITY_ONE {
+        low = 0;
+    }
+    if high == QUALITY_ONE {
+        high = 0;
+    }
+    Ok((low, high))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn compute_freeze_flags(
@@ -254,7 +291,8 @@ impl Transactor for TrustSet {
             .peek(&Keylet::account(&acct))?
             .ok_or(TxEngineError::MissingField("AccountRoot"))?;
         let u_owner_count = sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-        let reserve_create = if u_owner_count < 2 {
+        let has_sponsor = crate::tx::sponsor::effective_tx_reserve_sponsor(ctx.tx, &sle).is_some();
+        let reserve_create = if !has_sponsor && u_owner_count < 2 {
             0
         } else {
             account_reserve_apply(ctx.view, &sle, 1)
@@ -328,111 +366,22 @@ impl Transactor for TrustSet {
                     .unwrap_or(STAmount::zero_iou(currency, high_acct)?)
             };
 
-            // QualityIn
-            let (mut u_low_quality_in, mut u_high_quality_in) = if !b_quality_in {
-                (
-                    rs.get_u32(&sf::LOW_QUALITY_IN).unwrap_or(0),
-                    rs.get_u32(&sf::HIGH_QUALITY_IN).unwrap_or(0),
-                )
-            } else if u_quality_in != 0 {
-                rs.set_u32(
-                    if b_high {
-                        sf::HIGH_QUALITY_IN
-                    } else {
-                        sf::LOW_QUALITY_IN
-                    },
-                    u_quality_in,
-                )?;
-                (
-                    if b_high {
-                        rs.get_u32(&sf::LOW_QUALITY_IN).unwrap_or(0)
-                    } else {
-                        u_quality_in
-                    },
-                    if b_high {
-                        u_quality_in
-                    } else {
-                        rs.get_u32(&sf::HIGH_QUALITY_IN).unwrap_or(0)
-                    },
-                )
-            } else {
-                rs.remove(if b_high {
-                    &sf::HIGH_QUALITY_IN
-                } else {
-                    &sf::LOW_QUALITY_IN
-                });
-                (
-                    if b_high {
-                        rs.get_u32(&sf::LOW_QUALITY_IN).unwrap_or(0)
-                    } else {
-                        0
-                    },
-                    if b_high {
-                        0
-                    } else {
-                        rs.get_u32(&sf::HIGH_QUALITY_IN).unwrap_or(0)
-                    },
-                )
-            };
-            if u_low_quality_in == QUALITY_ONE {
-                u_low_quality_in = 0;
-            }
-            if u_high_quality_in == QUALITY_ONE {
-                u_high_quality_in = 0;
-            }
-
-            // QualityOut
-            let (mut u_low_quality_out, mut u_high_quality_out) = if !b_quality_out {
-                (
-                    rs.get_u32(&sf::LOW_QUALITY_OUT).unwrap_or(0),
-                    rs.get_u32(&sf::HIGH_QUALITY_OUT).unwrap_or(0),
-                )
-            } else if u_quality_out != 0 {
-                rs.set_u32(
-                    if b_high {
-                        sf::HIGH_QUALITY_OUT
-                    } else {
-                        sf::LOW_QUALITY_OUT
-                    },
-                    u_quality_out,
-                )?;
-                (
-                    if b_high {
-                        rs.get_u32(&sf::LOW_QUALITY_OUT).unwrap_or(0)
-                    } else {
-                        u_quality_out
-                    },
-                    if b_high {
-                        u_quality_out
-                    } else {
-                        rs.get_u32(&sf::HIGH_QUALITY_OUT).unwrap_or(0)
-                    },
-                )
-            } else {
-                rs.remove(if b_high {
-                    &sf::HIGH_QUALITY_OUT
-                } else {
-                    &sf::LOW_QUALITY_OUT
-                });
-                (
-                    if b_high {
-                        rs.get_u32(&sf::LOW_QUALITY_OUT).unwrap_or(0)
-                    } else {
-                        0
-                    },
-                    if b_high {
-                        0
-                    } else {
-                        rs.get_u32(&sf::HIGH_QUALITY_OUT).unwrap_or(0)
-                    },
-                )
-            };
-            if u_low_quality_out == QUALITY_ONE {
-                u_low_quality_out = 0;
-            }
-            if u_high_quality_out == QUALITY_ONE {
-                u_high_quality_out = 0;
-            }
+            let (u_low_quality_in, u_high_quality_in) = update_trust_quality(
+                &mut rs,
+                b_high,
+                b_quality_in,
+                u_quality_in,
+                sf::LOW_QUALITY_IN,
+                sf::HIGH_QUALITY_IN,
+            )?;
+            let (u_low_quality_out, u_high_quality_out) = update_trust_quality(
+                &mut rs,
+                b_high,
+                b_quality_out,
+                u_quality_out,
+                sf::LOW_QUALITY_OUT,
+                sf::HIGH_QUALITY_OUT,
+            )?;
 
             let u_flags_in = rs.flags();
             let mut u_flags_out = u_flags_in;

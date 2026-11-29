@@ -399,16 +399,27 @@ fn with_issue(amount: STAmount, issue: Issue) -> STAmount {
     }
 }
 
-fn sum_amounts(mut items: Vec<STAmount>, zero: STAmount) -> Result<STAmount, TxEngineError> {
-    if items.is_empty() {
-        return Ok(zero);
+fn sum_amounts(items: &[STAmount], zero: STAmount) -> Result<STAmount, TxEngineError> {
+    match items {
+        [] => Ok(zero),
+        [a] => Ok(*a),
+        [a, b] => {
+            if a <= b {
+                Ok(a.add(b)?)
+            } else {
+                Ok(b.add(a)?)
+            }
+        }
+        _ => {
+            let mut sorted = items.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut acc = sorted[0];
+            for item in &sorted[1..] {
+                acc = acc.add(item)?;
+            }
+            Ok(acc)
+        }
     }
-    items.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut acc = items[0];
-    for item in &items[1..] {
-        acc = acc.add(item)?;
-    }
-    Ok(acc)
 }
 
 // ============================================================================
@@ -1007,7 +1018,9 @@ fn flow_mpt_send(
         if new_bal > K_MAX_MP_TOKEN_AMOUNT && !sb.rules().enabled(&feature_ids::MP_TOKENS_V2) {
             return Ok(TER::TecInternal);
         }
-        sb.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
+        if *sender == issuer {
+            sb.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
+        }
         sle_tok.set_u64(sf::MPT_AMOUNT, new_bal)?;
         sb.update(tok_k.key, sle_tok)?;
     }
@@ -2900,8 +2913,8 @@ impl BookStep {
                 if stp_out <= remaining_out {
                     saved_ins.push(stp_in);
                     saved_outs.push(stp_out);
-                    total_in = sum_amounts(saved_ins.clone(), zero_in)?;
-                    total_out = sum_amounts(saved_outs.clone(), zero_out)?;
+                    total_in = sum_amounts(&saved_ins, zero_in)?;
+                    total_out = sum_amounts(&saved_outs, zero_out)?;
                     remaining_out = out.sub(&total_out)?;
                     let fully = step_copy.consume_offer(sb, offer, ofr_in, ofr_out, owner_gives)?;
                     Ok((true, fully))
@@ -2918,7 +2931,7 @@ impl BookStep {
                         )?;
                     saved_ins.push(adj_stp_in);
                     saved_outs.push(remaining_out);
-                    total_in = sum_amounts(saved_ins.clone(), zero_in)?;
+                    total_in = sum_amounts(&saved_ins, zero_in)?;
                     total_out = out;
                     remaining_out = zero_out;
                     let fully =
@@ -2993,8 +3006,6 @@ impl BookStep {
 
                 let mut process_more = true;
                 let (mut adj_in, mut adj_out, mut adj_owner_gives);
-                let mut saved_ins_adj = saved_ins.clone();
-                let mut saved_outs_adj = saved_outs.clone();
                 let mut res_adj_in;
                 let mut res_adj_out;
 
@@ -3002,10 +3013,10 @@ impl BookStep {
                     adj_in = ofr_in;
                     adj_out = ofr_out;
                     adj_owner_gives = owner_gives;
-                    saved_ins_adj.push(stp_in);
-                    saved_outs_adj.push(stp_out);
-                    res_adj_in = sum_amounts(saved_ins_adj.clone(), zero_in)?;
-                    res_adj_out = sum_amounts(saved_outs_adj.clone(), zero_out)?;
+                    saved_ins.push(stp_in);
+                    saved_outs.push(stp_out);
+                    res_adj_in = sum_amounts(&saved_ins, zero_in)?;
+                    res_adj_out = sum_amounts(&saved_outs, zero_out)?;
                 } else {
                     let limited = Self::limit_step_in(
                         offer,
@@ -3021,10 +3032,10 @@ impl BookStep {
                     adj_out = limited.1;
                     let adj_stp_out = limited.3;
                     adj_owner_gives = limited.4;
-                    saved_ins_adj.push(remaining_in);
-                    saved_outs_adj.push(adj_stp_out);
+                    saved_ins.push(remaining_in);
+                    saved_outs.push(adj_stp_out);
                     res_adj_in = in_amt;
-                    res_adj_out = sum_amounts(saved_outs_adj.clone(), zero_out)?;
+                    res_adj_out = sum_amounts(&saved_outs, zero_out)?;
                     process_more = false;
                 }
 
@@ -3032,7 +3043,7 @@ impl BookStep {
                     && res_adj_out > cached_out
                     && res_adj_in <= cached_in
                 {
-                    let prev_out_sum = sum_amounts(saved_outs.clone(), zero_out)?;
+                    let prev_out_sum = sum_amounts(&saved_outs[..saved_outs.len() - 1], zero_out)?;
                     let rem_out = cached_out.sub(&prev_out_sum)?;
                     if !rem_out.is_negative() {
                         let rev_lim = Self::limit_step_out(
@@ -3047,8 +3058,10 @@ impl BookStep {
                         if rev_lim.2 == remaining_in {
                             res_adj_in = in_amt;
                             res_adj_out = cached_out;
-                            saved_ins_adj = vec![res_adj_in];
-                            saved_outs_adj = vec![res_adj_out];
+                            saved_ins.clear();
+                            saved_ins.push(res_adj_in);
+                            saved_outs.clear();
+                            saved_outs.push(res_adj_out);
                             adj_in = rev_lim.0;
                             adj_out = rev_lim.1;
                             adj_owner_gives = rev_lim.4;
@@ -3056,8 +3069,6 @@ impl BookStep {
                     }
                 }
 
-                saved_ins = saved_ins_adj;
-                saved_outs = saved_outs_adj;
                 total_in = res_adj_in;
                 total_out = res_adj_out;
                 remaining_in = in_amt.sub(&total_in)?;
@@ -4624,7 +4635,7 @@ pub fn flow(
         if let Some((b_in, b_out, commit)) = best_commit {
             saved_ins.push(b_in);
             saved_outs.push(b_out);
-            let Ok(sum_out) = sum_amounts(saved_outs.clone(), zero_out) else {
+            let Ok(sum_out) = sum_amounts(&saved_outs, zero_out) else {
                 return Ok(FlowOutput {
                     ter: TER::TecPathDry,
                     actual_in: zero_in,
@@ -4634,7 +4645,7 @@ pub fn flow(
             };
             remaining_out = deliver.sub(&sum_out)?;
             if let Some(sm) = send_max {
-                let Ok(sum_in) = sum_amounts(saved_ins.clone(), zero_in) else {
+                let Ok(sum_in) = sum_amounts(&saved_ins, zero_in) else {
                     return Ok(FlowOutput {
                         ter: TER::TecPathDry,
                         actual_in: zero_in,
@@ -4671,7 +4682,7 @@ pub fn flow(
         });
     }
 
-    let Ok(actual_out) = sum_amounts(saved_outs, zero_out) else {
+    let Ok(actual_out) = sum_amounts(&saved_outs, zero_out) else {
         return Ok(FlowOutput {
             ter: TER::TecPathDry,
             actual_in: zero_in,
@@ -4679,7 +4690,7 @@ pub fn flow(
             removable_offers: ofrs_to_rm_on_fail,
         });
     };
-    let Ok(actual_in) = sum_amounts(saved_ins, zero_in) else {
+    let Ok(actual_in) = sum_amounts(&saved_ins, zero_in) else {
         return Ok(FlowOutput {
             ter: TER::TecPathDry,
             actual_in: zero_in,

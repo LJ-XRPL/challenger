@@ -909,7 +909,7 @@ fn check_signing_key(
     Ok(TER::TefBadAuth)
 }
 
-fn check_multi_sign(
+pub(crate) fn check_multi_sign(
     view: &dyn ReadView,
     flags: ApplyFlags,
     acct: &AccountId,
@@ -1186,24 +1186,39 @@ fn consume_seq_proxy_and_pay_fee(
         sle.set_h256(sf::ACCOUNT_TXN_ID, tx_id)?;
     }
 
-    view.update(acct_keylet.key, sle)?;
     if requested_fee == 0 {
+        view.update(acct_keylet.key, sle)?;
         return Ok((pre_fee_balance, 0));
     }
     let payer = get_fee_payer(view, tx, &get_initiator(tx).unwrap_or(*acct))?;
     let keylet = payer.keylet();
-    let mut payer_sle = view
-        .peek(&keylet)?
-        .ok_or(TxEngineError::MissingField("fee payer"))?;
-    let fee_paid = requested_fee.min(payer.spendable(view, &payer_sle));
-    let remaining = payer.balance(&payer_sle) - fee_paid;
-    let field = payer.balance_field();
-    if remaining == 0 && field == sf::FEE_AMOUNT {
-        payer_sle.remove(&field);
+    let fee_paid = if keylet.key == acct_keylet.key {
+        let fee_paid = requested_fee.min(payer.spendable(view, &sle));
+        let remaining = payer.balance(&sle) - fee_paid;
+        let field = payer.balance_field();
+        if remaining == 0 && field == sf::FEE_AMOUNT {
+            sle.remove(&field);
+        } else {
+            sle.set_amount(field, STAmount::xrp(remaining)?)?;
+        }
+        view.update(acct_keylet.key, sle)?;
+        fee_paid
     } else {
-        payer_sle.set_amount(field, STAmount::xrp(remaining)?)?;
-    }
-    view.update(keylet.key, payer_sle)?;
+        view.update(acct_keylet.key, sle)?;
+        let mut payer_sle = view
+            .peek(&keylet)?
+            .ok_or(TxEngineError::MissingField("fee payer"))?;
+        let fee_paid = requested_fee.min(payer.spendable(view, &payer_sle));
+        let remaining = payer.balance(&payer_sle) - fee_paid;
+        let field = payer.balance_field();
+        if remaining == 0 && field == sf::FEE_AMOUNT {
+            payer_sle.remove(&field);
+        } else {
+            payer_sle.set_amount(field, STAmount::xrp(remaining)?)?;
+        }
+        view.update(keylet.key, payer_sle)?;
+        fee_paid
+    };
 
     Ok((pre_fee_balance, fee_paid))
 }
@@ -1444,10 +1459,10 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
             ter = check_sponsor(open_view, tx)?;
         }
         if ter.is_tes_success() {
-            ter = check_sign(open_view, tx, flags)?;
+            ter = check_permission(open_view, tx)?;
         }
         if ter.is_tes_success() {
-            ter = check_permission(open_view, tx)?;
+            ter = check_sign(open_view, tx, flags)?;
         }
         ter
     };
