@@ -1,10 +1,11 @@
 //! DID transactors (`DIDSet` = 49, `DIDDelete` = 50), matching `rippled`'s `DIDSet.cpp` and `DIDDelete.cpp`.
 
-use xrpl_codec::{sf, LedgerEntryType, SField, STAmount, STObject};
+use xrpl_codec::{sf, LedgerEntryType, SField, STObject};
 
 use crate::amendments::feature_ids;
 use crate::directory::{adjust_owner_count, owner_dir_add};
 use crate::error::TxEngineError;
+use crate::flags::TF_UNIVERSAL_MASK;
 use crate::helpers::{account_reserve_apply, did_delete_sle};
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -23,6 +24,14 @@ pub const K_MAX_DID_DATA_LENGTH: usize = 256;
 pub struct DIDSet;
 
 impl Transactor for DIDSet {
+    fn flags_mask(&self, ctx: &PreflightContext<'_>) -> u32 {
+        if ctx.rules.enabled(&feature_ids::FIX_INVALID_TX_FLAGS) {
+            TF_UNIVERSAL_MASK
+        } else {
+            0
+        }
+    }
+
     fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
         if !ctx.rules.enabled(&feature_ids::DID) {
             return TER::TemDisabled;
@@ -121,15 +130,8 @@ impl Transactor for DIDSet {
         let Some(sle_acct) = ctx.view.peek(&acct_keylet)? else {
             return Ok(TER::TefInternal);
         };
-        let balance = match sle_acct.get_amount(&sf::BALANCE) {
-            Some(STAmount::Xrp {
-                drops,
-                negative: false,
-            }) => drops,
-            _ => 0,
-        };
         let reserve = account_reserve_apply(ctx.view, &sle_acct, 1);
-        if balance < reserve {
+        if ctx.pre_fee_balance < reserve {
             return Ok(TER::TecInsufficientReserve);
         }
 
@@ -148,6 +150,14 @@ impl Transactor for DIDSet {
 pub struct DIDDelete;
 
 impl Transactor for DIDDelete {
+    fn flags_mask(&self, ctx: &PreflightContext<'_>) -> u32 {
+        if ctx.rules.enabled(&feature_ids::FIX_INVALID_TX_FLAGS) {
+            TF_UNIVERSAL_MASK
+        } else {
+            0
+        }
+    }
+
     fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
         if !ctx.rules.enabled(&feature_ids::DID) {
             return TER::TemDisabled;

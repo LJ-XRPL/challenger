@@ -16,6 +16,8 @@ use crate::ledger_store::LedgerManager;
 
 const SYNC_RETRY_INTERVAL_MS: u64 = 1_200;
 const SYNC_MAX_MISSING_BATCH: usize = 64;
+const SYNC_MAX_ATTEMPTS: u32 = 32;
+const MAX_PENDING_SYNCS: usize = 64;
 /// Nodes asked in one `TMGetLedger` while acquiring a ledger.
 const SYNC_FETCH_BATCH: usize = 256;
 /// One outstanding node request per peer. Parallelism is across peers. A second
@@ -313,7 +315,10 @@ impl SyncEngine {
         now_ms: u64,
         overlay: &OverlayHandle,
     ) {
-        if self.pending_tx_sets.contains_key(&tx_set_hash) || tx_set_hash.is_zero() {
+        if self.pending_tx_sets.contains_key(&tx_set_hash)
+            || tx_set_hash.is_zero()
+            || self.pending_tx_sets.len() >= MAX_PENDING_SYNCS
+        {
             return;
         }
         let map = SHAMap::new_syncing(SHAMapKind::TransactionNoMeta, tx_set_hash.0);
@@ -341,6 +346,7 @@ impl SyncEngine {
         if ledger_hash.is_zero()
             || ledger_mgr.has_ledger(&ledger_hash)
             || self.pending_ledgers.contains_key(&ledger_hash)
+            || self.pending_ledgers.len() >= MAX_PENDING_SYNCS
         {
             return;
         }
@@ -577,6 +583,11 @@ impl SyncEngine {
 
     /// Re-sends requests for any stalled in-flight ledger or `TxSet` acquisitions.
     pub async fn poll_retries(&mut self, now_ms: u64, overlay: &OverlayHandle) {
+        self.pending_ledgers
+            .retain(|_, p| p.attempts < SYNC_MAX_ATTEMPTS);
+        self.pending_tx_sets
+            .retain(|_, p| p.attempts < SYNC_MAX_ATTEMPTS);
+
         let stalled_ledgers: Vec<Hash256> = self
             .pending_ledgers
             .iter()

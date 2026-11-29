@@ -135,15 +135,21 @@ impl ValidatorList {
             (2, None, None, Some(blobs)) if !blobs.is_empty() && blobs.len() <= 32 => blobs,
             _ => return Err("unsupported or malformed publisher envelope"),
         };
+        let multi = blobs.len() > 1;
         let mut best: Option<(List, Manifest)> = None;
         for entry in blobs {
             let manifest = match entry.manifest {
-                Some(raw) => {
-                    Manifest::from_base64(&raw).ok_or("invalid local publisher manifest")?
-                }
+                Some(raw) => match Manifest::from_base64(&raw) {
+                    Some(m) => m,
+                    None if multi => continue,
+                    None => return Err("invalid local publisher manifest"),
+                },
                 None => global,
             };
             if manifest.master != global.master {
+                if multi {
+                    continue;
+                }
                 return Err("local manifest has a different publisher master key");
             }
             if manifest.signing.is_none() {
@@ -156,13 +162,30 @@ impl ValidatorList {
             }) {
                 continue;
             }
-            let raw = decode_base64(&entry.blob).map_err(|_| "invalid list blob")?;
-            let sig =
-                hex::decode(entry.signature).map_err(|_| "invalid list signature encoding")?;
+            let Ok(raw) = decode_base64(&entry.blob) else {
+                if multi {
+                    continue;
+                }
+                return Err("invalid list blob");
+            };
+            let Ok(sig) = hex::decode(entry.signature) else {
+                if multi {
+                    continue;
+                }
+                return Err("invalid list signature encoding");
+            };
             if !manifest.signing.unwrap().verify(&raw, &sig) {
+                if multi {
+                    continue;
+                }
                 return Err("invalid list signature");
             }
-            let list: List = serde_json::from_slice(&raw).map_err(|_| "invalid list JSON")?;
+            let Ok(list) = serde_json::from_slice::<List>(&raw) else {
+                if multi {
+                    continue;
+                }
+                return Err("invalid list JSON");
+            };
             if list.effective <= now
                 && now < list.expiration
                 && self.sequence.is_none_or(|seq| list.sequence > seq)
@@ -182,6 +205,7 @@ impl ValidatorList {
             let master = hex::decode(&entry.validation_public_key)
                 .ok()
                 .and_then(|bytes| NodePublicKey::from_slice(&bytes).ok())
+                .or_else(|| NodePublicKey::from_base58(&entry.validation_public_key).ok())
                 .ok_or("invalid validator master key")?;
             if !listed.insert(master) {
                 return Err("duplicate validator master key");
@@ -251,8 +275,13 @@ impl ValidatorList {
             .collect()
     }
 
-    pub(crate) fn expiry(&self) -> u32 {
-        self.expires
+    pub(crate) fn clear_expired(&mut self, now: u32) -> bool {
+        if self.expires != 0 && now >= self.expires {
+            self.expires = 0;
+            true
+        } else {
+            false
+        }
     }
 }
 

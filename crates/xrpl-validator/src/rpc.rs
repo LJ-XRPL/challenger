@@ -20,6 +20,7 @@ const MAX_RPC_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RPC_CONNECTIONS: usize = 64;
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DASHBOARD_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';";
 
@@ -411,9 +412,13 @@ async fn write_http_response(
         "Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     ));
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await
+    tokio::time::timeout(RPC_WRITE_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "RPC write timeout"))?
 }
 
 #[cfg(test)]

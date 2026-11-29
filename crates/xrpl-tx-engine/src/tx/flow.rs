@@ -1217,7 +1217,7 @@ impl MptEndpointStep {
             let diff = fwd_in.mantissa().saturating_sub(c.in_amt.mantissa());
             if diff > 1 {
                 let ratio_over = c.in_amt.mantissa() == 0
-                    || (fwd_in.mantissa() as f64 / c.in_amt.mantissa() as f64) > 1.01;
+                    || u128::from(fwd_in.mantissa()) * 100 > u128::from(c.in_amt.mantissa()) * 101;
                 if ratio_over {
                     *c = MptEndpointCache {
                         in_amt: fwd_in,
@@ -1277,7 +1277,12 @@ impl MptEndpointStep {
             self.set_cache_limiting(actual_in, max_src_to_dst, max_src_to_dst, src_debt_dir);
         }
 
-        let c = self.cache.clone().expect("cache populated");
+        let c = self
+            .cache
+            .clone()
+            .ok_or(TxEngineError::InvalidViewOperation(
+                "flow step cache not populated",
+            ))?;
         let ter = flow_mpt_send(
             sb,
             &self.src,

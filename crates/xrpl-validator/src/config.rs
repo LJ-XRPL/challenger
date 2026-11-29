@@ -749,8 +749,15 @@ impl ValidatorConfig {
                 {
                     return Err(ValidatorError::Config("invalid validator-list HTTP(S) URL".into()));
                 }
-                let key = hex::decode(&keys[0]).ok().and_then(|raw| NodePublicKey::from_slice(&raw).ok())
-                    .ok_or_else(|| ValidatorError::Config("invalid hexadecimal validator-list master key".into()))?;
+                let key = hex::decode(&keys[0])
+                    .ok()
+                    .and_then(|raw| NodePublicKey::from_slice(&raw).ok())
+                    .or_else(|| NodePublicKey::from_base58(&keys[0]).ok())
+                    .ok_or_else(|| {
+                        ValidatorError::Config(
+                            "invalid hexadecimal or base58 validator-list master key".into(),
+                        )
+                    })?;
                 Some((url.clone(), key))
             }
             _ => return Err(ValidatorError::Config("configure one [validator_list_sites] URL with one [validator_list_keys] master key".into())),

@@ -483,18 +483,12 @@ fn create_mptoken_if_missing(
     sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())?;
     sle.set_account(sf::ACCOUNT, *holder)?;
     sle.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(*mpt_id))?;
-    sle.set_u64(sf::MPT_AMOUNT, 0)?;
     sle.set_u32(sf::FLAGS, flags)?;
     sle.set_u64(sf::OWNER_NODE, node)?;
     view.insert(tok_k.key, sle)?;
 
     // Increment OwnerCount on `holder`
-    let acct_k = Keylet::account(holder);
-    if let Some(mut acct_sle) = view.peek(&acct_k)? {
-        let oc = acct_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-        acct_sle.set_u32(sf::OWNER_COUNT, oc.saturating_add(1))?;
-        view.update(acct_k.key, acct_sle)?;
-    }
+    let _ = adjust_owner_count(view, holder, 1)?;
     Ok(TER::TesSuccess)
 }
 
@@ -845,19 +839,17 @@ fn delete_amm_account(
                     _ => None,
                 })
                 .ok_or(TxEngineError::MissingField("HighLimit"))?;
-            let amm_is_low = low == amm_acct;
-            let amm_res_flag = if amm_is_low {
-                LSF_LOW_RESERVE
-            } else {
-                LSF_HIGH_RESERVE
-            };
-            let has_amm_res = sle_rs.is_flag(amm_res_flag);
+            let has_low_res = sle_rs.is_flag(LSF_LOW_RESERVE);
+            let has_high_res = sle_rs.is_flag(LSF_HIGH_RESERVE);
             let ter = trust_delete(view, sle_rs, &low, &high)?;
             if ter != TER::TesSuccess {
                 return Ok(ter);
             }
-            if has_amm_res {
-                let _ = adjust_owner_count(view, &amm_acct, -1)?;
+            if has_low_res {
+                let _ = adjust_owner_count(view, &low, -1)?;
+            }
+            if has_high_res {
+                let _ = adjust_owner_count(view, &high, -1)?;
             }
         } else {
             let ter = delete_amm_trust_line(view, sle_rs, Some(&amm_acct))?;

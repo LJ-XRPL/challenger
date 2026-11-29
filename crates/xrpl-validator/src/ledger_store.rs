@@ -753,7 +753,12 @@ impl LedgerManager {
             self.snapshots_by_hash.contains_key(&hash) || self.store.contains(&hash.0)?;
         if !already_validated && !already_stored {
             save_ledger(self.store.as_ref(), &header, &state_map, &tx_map)?;
-            self.commit_flat(&header, None, &state_map)?;
+            let parent_map = self
+                .get_snapshot(&Hash256(header.parent_hash))
+                .ok()
+                .flatten()
+                .map(|s| s.state_map);
+            self.commit_flat(&header, parent_map.as_ref(), &state_map)?;
         }
 
         if !already_validated && !self.snapshots_by_hash.contains_key(&hash) {
@@ -814,6 +819,13 @@ impl LedgerManager {
 
     /// Caches a candidate `TxSet` for serving `TMGetLedger(LiTsCandidate)`.
     pub fn insert_tx_set(&mut self, tx_set: TxSet) {
+        if self.tx_sets_cache.len() >= MAX_IN_MEMORY_SNAPSHOTS
+            && !self.tx_sets_cache.contains_key(&tx_set.id())
+        {
+            if let Some(&evict_key) = self.tx_sets_cache.keys().next() {
+                self.tx_sets_cache.remove(&evict_key);
+            }
+        }
         self.tx_sets_cache.insert(tx_set.id(), tx_set);
     }
 
@@ -859,7 +871,8 @@ impl LedgerManager {
         ranges.join(",")
     }
 
-    /// Writes changed state objects into Bonneville. Skips a ledger that is not the next sequence.
+    /// Writes changed state objects into Bonneville. Skips a ledger that is not the next sequence
+    /// or whose parent state root does not match Bonneville's current tip.
     fn commit_flat(
         &mut self,
         header: &LedgerHeader,
@@ -870,8 +883,16 @@ impl LedgerManager {
             return Ok(());
         };
         let seq = header.ledger_seq;
-        if flat.latest_seq() != 0 && seq != flat.latest_seq().saturating_add(1) {
-            return Ok(());
+        if flat.latest_seq() != 0 {
+            if seq != flat.latest_seq().saturating_add(1) {
+                return Ok(());
+            }
+            let Some(p) = parent else {
+                return Ok(());
+            };
+            if p.root_hash() != flat.root_hash() {
+                return Ok(());
+            }
         }
         let empty;
         let base = if let Some(parent) = parent {
@@ -1086,7 +1107,7 @@ impl LedgerExecutor for LedgerManager {
             let mut next_remaining = Vec::with_capacity(remaining.len());
 
             for otx in remaining {
-                let Ok(tx_obj) = xrpl_codec::deserialize(&otx.raw_tx) else {
+                let Ok(tx_obj) = xrpl_codec::deserialize_with_options(&otx.raw_tx, false) else {
                     failed_txs.push(otx.tx_id);
                     continue;
                 };
@@ -1280,10 +1301,23 @@ fn reset_node_db_dir(db_dir: &Path) -> Result<(), ValidatorError> {
         "nodes.idx.tmp",
         "validated.dat",
         "validated.dat.tmp",
+        "journal.log",
+        "checkpoint.bin",
+        "checkpoint.bin.tmp",
+        "LOCK",
     ] {
         let path = db_dir.join(fname);
         if path.exists() {
             fs::remove_file(&path)?;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(db_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("objects-") && name.ends_with(".log") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
     }
     Ok(())
@@ -1302,6 +1336,11 @@ fn write_validated_tip(path: &Path, seq: u32, hash: Hash256) -> Result<(), Valid
         file.sync_all()?;
     }
     fs::rename(&tmp_path, path)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 

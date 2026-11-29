@@ -562,8 +562,7 @@ impl NodeRuntime {
             return;
         }
 
-        let expires = self.validator_list.expiry();
-        if expires != 0 && now_s >= expires {
+        if self.validator_list.clear_expired(now_s) {
             self.refresh_validator_list();
         }
         if let Some(hash) = self.bootstrap {
@@ -892,10 +891,28 @@ impl NodeRuntime {
             _ => return,
         }
 
+        let is_open = self.engine.phase() == ConsensusPhase::Open;
+        if !is_open {
+            if self.deferred_txs.len() >= 1024 {
+                return;
+            }
+            let (acct, seq_proxy, _, _) = tx_order_key(&tx_obj, tx_id, false);
+            let dup_slot = self.deferred_txs.values().any(|raw| {
+                xrpl_codec::deserialize_with_options(raw, false)
+                    .ok()
+                    .is_some_and(|existing| {
+                        let (e_acct, e_seq, _, _) = tx_order_key(&existing, Hash256::ZERO, false);
+                        e_acct == acct && e_seq == seq_proxy
+                    })
+            });
+            if dup_slot {
+                return;
+            }
+        }
         insert_bounded(&mut self.seen_txs, tx_id);
         self.deferred_txs
             .insert(tx_id, tx_msg.raw_transaction.clone());
-        if self.engine.phase() == ConsensusPhase::Open {
+        if is_open {
             let _ = self.engine.submit_open_tx(tx_msg.raw_transaction.clone());
         }
 

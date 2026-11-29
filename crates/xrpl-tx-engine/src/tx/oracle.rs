@@ -8,6 +8,7 @@ use xrpl_codec::{sf, Currency, LedgerEntryType, STAmount, STArray, STObject};
 use crate::amendments::feature_ids;
 use crate::directory::{adjust_owner_count, owner_dir_add};
 use crate::error::TxEngineError;
+use crate::flags::TF_UNIVERSAL_MASK;
 use crate::helpers::{
     account_reserve_read, calculate_oracle_reserve, oracle_delete_sle, read_account,
 };
@@ -73,6 +74,14 @@ fn populate_price_data(entry: &STObject) -> Result<STObject, TxEngineError> {
 pub struct OracleSet;
 
 impl Transactor for OracleSet {
+    fn flags_mask(&self, ctx: &PreflightContext<'_>) -> u32 {
+        if ctx.rules.enabled(&feature_ids::FIX_INVALID_TX_FLAGS) {
+            TF_UNIVERSAL_MASK
+        } else {
+            0
+        }
+    }
+
     fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
         if !ctx.rules.enabled(&feature_ids::PRICE_ORACLE) {
             return TER::TemDisabled;
@@ -396,6 +405,14 @@ impl Transactor for OracleSet {
 pub struct OracleDelete;
 
 impl Transactor for OracleDelete {
+    fn flags_mask(&self, ctx: &PreflightContext<'_>) -> u32 {
+        if ctx.rules.enabled(&feature_ids::FIX_INVALID_TX_FLAGS) {
+            TF_UNIVERSAL_MASK
+        } else {
+            0
+        }
+    }
+
     fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
         if !ctx.rules.enabled(&feature_ids::PRICE_ORACLE) {
             return TER::TemDisabled;
