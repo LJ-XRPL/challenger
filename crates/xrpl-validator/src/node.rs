@@ -13,8 +13,7 @@ use tracing::{debug, info, warn};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     AvalancheState, ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusMode,
-    ConsensusParms, ConsensusPhase, PeerProposal, Proposal, SeqProxy,
-    SignedValidation, TxSet,
+    ConsensusParms, ConsensusPhase, PeerProposal, Proposal, SeqProxy, SignedValidation, TxSet,
 };
 use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
 use xrpl_nodestore::LedgerSnapshot;
@@ -46,12 +45,11 @@ use crate::sync::{
 };
 use crate::telemetry::{
     message_type_wire_name, read_process_memory_bytes, render_prometheus_metrics,
-    AcquiringLedgerEntry, AmendmentItem,
-    AmendmentsSummary, AmendmentsTelemetry, AvalancheStageThreshold, AvalancheThresholds,
-    ConsensusTelemetry, DisputeEntry, FeeTelemetry, FlagLedgerCountdown, LedgerSummary,
-    LedgerTelemetry, NodeTelemetry, OpenLedgerTelemetry, OverlayMessageCounters, OverlayTelemetry,
-    PeerTelemetry, ProposalEntry, RuntimeTelemetry, TelemetrySnapshot, TrustedValidatorEntry,
-    ValidationEntry, CORE_OVERLAY_MESSAGE_TYPES,
+    AcquiringLedgerEntry, AmendmentItem, AmendmentsSummary, AmendmentsTelemetry,
+    AvalancheStageThreshold, AvalancheThresholds, ConsensusTelemetry, DisputeEntry, FeeTelemetry,
+    FlagLedgerCountdown, LedgerSummary, LedgerTelemetry, NodeTelemetry, OpenLedgerTelemetry,
+    OverlayMessageCounters, OverlayTelemetry, PeerTelemetry, ProposalEntry, RuntimeTelemetry,
+    TelemetrySnapshot, TrustedValidatorEntry, ValidationEntry, CORE_OVERLAY_MESSAGE_TYPES,
 };
 use crate::tx_queue::TxQueue;
 use crate::validator_list::{fetch_periodically, ValidatorList};
@@ -111,14 +109,26 @@ impl ValidatorHandle {
 
     /// Executes a JSON-RPC method against the running node.
     pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        if method == "ping" {
+            return Ok(json!({ "status": "success" }));
+        }
         let (tx, rx) = oneshot::channel();
         let cmd = match method {
             "server_info" => NodeCommand::ServerInfo(tx),
+            "server_state" => NodeCommand::ServerState(tx),
             "consensus_info" => NodeCommand::ConsensusInfo(tx),
+            "fee" => NodeCommand::Fee(tx),
             "ledger" => NodeCommand::Ledger { params, reply: tx },
+            "ledger_closed" => NodeCommand::LedgerClosed(tx),
+            "ledger_current" => NodeCommand::LedgerCurrent(tx),
             "ledger_data" => NodeCommand::LedgerData { params, reply: tx },
+            "ledger_entry" => NodeCommand::LedgerEntry { params, reply: tx },
+            "tx" => NodeCommand::Tx { params, reply: tx },
             "account_tx" => NodeCommand::AccountTx { params, reply: tx },
             "account_info" => NodeCommand::AccountInfo { params, reply: tx },
+            "account_objects" => NodeCommand::AccountObjects { params, reply: tx },
+            "account_lines" => NodeCommand::AccountLines { params, reply: tx },
+            "book_offers" => NodeCommand::BookOffers { params, reply: tx },
             "submit" => NodeCommand::Submit { params, reply: tx },
             "feature" => NodeCommand::Feature { params, reply: tx },
             _ => {
@@ -209,13 +219,25 @@ impl RunningValidator {
 
 enum NodeCommand {
     ServerInfo(oneshot::Sender<Result<Value, RpcError>>),
+    ServerState(oneshot::Sender<Result<Value, RpcError>>),
     ConsensusInfo(oneshot::Sender<Result<Value, RpcError>>),
+    Fee(oneshot::Sender<Result<Value, RpcError>>),
     Telemetry(oneshot::Sender<TelemetrySnapshot>),
     Ledger {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
+    LedgerClosed(oneshot::Sender<Result<Value, RpcError>>),
+    LedgerCurrent(oneshot::Sender<Result<Value, RpcError>>),
     LedgerData {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    LedgerEntry {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    Tx {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
@@ -224,6 +246,18 @@ enum NodeCommand {
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
     AccountInfo {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    AccountObjects {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    AccountLines {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    BookOffers {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
@@ -766,7 +800,8 @@ impl NodeRuntime {
             self.publish_telemetry_cache().await;
         }
         if !self.cfg.standalone
-            && self.last_endpoints_gossip.elapsed() >= Duration::from_secs(ENDPOINTS_GOSSIP_INTERVAL_S)
+            && self.last_endpoints_gossip.elapsed()
+                >= Duration::from_secs(ENDPOINTS_GOSSIP_INTERVAL_S)
         {
             self.last_endpoints_gossip = Instant::now();
             self.gossip_endpoints().await;
@@ -1140,8 +1175,7 @@ impl NodeRuntime {
                         seq,
                         use_v2_3,
                     } => {
-                        let Ok(permit) =
-                            Arc::clone(&self.get_ledger_semaphore).try_acquire_owned()
+                        let Ok(permit) = Arc::clone(&self.get_ledger_semaphore).try_acquire_owned()
                         else {
                             let busy_reply = xrpl_overlay::messages::TMLedgerData {
                                 ledger_hash: hash,
@@ -1180,13 +1214,7 @@ impl NodeRuntime {
             PeerMessage::LedgerData(ldata) => {
                 match self
                     .sync
-                    .handle_ledger_data(
-                        peer_id,
-                        ldata,
-                        now_ms,
-                        &mut self.ledger_mgr,
-                        &self.overlay,
-                    )
+                    .handle_ledger_data(peer_id, ldata, now_ms, &mut self.ledger_mgr, &self.overlay)
                     .await
                 {
                     Ok(Some(CompletedSync::Ledger(hdr))) => {
@@ -1920,8 +1948,14 @@ impl NodeRuntime {
             NodeCommand::ServerInfo(reply) => {
                 let _ = reply.send(Ok(self.build_server_info().await));
             }
+            NodeCommand::ServerState(reply) => {
+                let _ = reply.send(Ok(self.build_server_state().await));
+            }
             NodeCommand::ConsensusInfo(reply) => {
                 let _ = reply.send(Ok(self.build_consensus_info()));
+            }
+            NodeCommand::Fee(reply) => {
+                let _ = reply.send(Ok(self.build_fee_rpc()));
             }
             NodeCommand::Telemetry(reply) => {
                 let snap = self.build_telemetry().await;
@@ -1929,6 +1963,20 @@ impl NodeRuntime {
             }
             NodeCommand::Ledger { params, reply } => {
                 let _ = reply.send(self.handle_ledger_rpc(&params));
+            }
+            NodeCommand::LedgerClosed(reply) => {
+                let (seq, hash) = self.ledger_mgr.validated();
+                let _ = reply.send(Ok(json!({
+                    "status": "success",
+                    "ledger_hash": hash.to_string(),
+                    "ledger_index": seq,
+                })));
+            }
+            NodeCommand::LedgerCurrent(reply) => {
+                let _ = reply.send(Ok(json!({
+                    "status": "success",
+                    "ledger_current_index": self.open_view.seq(),
+                })));
             }
             NodeCommand::LedgerData { params, reply } => {
                 let result =
@@ -1943,6 +1991,15 @@ impl NodeRuntime {
                         });
                 let _ = reply.send(result);
             }
+            NodeCommand::LedgerEntry { params, reply } => {
+                let result = self
+                    .resolve_target_ledger(&params, "validated")
+                    .and_then(|(snap, _, _)| crate::history_rpc::ledger_entry(&snap, &params));
+                let _ = reply.send(result);
+            }
+            NodeCommand::Tx { params, reply } => {
+                let _ = reply.send(crate::history_rpc::tx_lookup(&mut self.ledger_mgr, &params));
+            }
             NodeCommand::AccountTx { params, reply } => {
                 let _ = reply.send(crate::history_rpc::account_tx(
                     &mut self.ledger_mgr,
@@ -1951,6 +2008,24 @@ impl NodeRuntime {
             }
             NodeCommand::AccountInfo { params, reply } => {
                 let _ = reply.send(self.handle_account_info_rpc(&params));
+            }
+            NodeCommand::AccountObjects { params, reply } => {
+                let result = self
+                    .resolve_target_ledger(&params, "validated")
+                    .and_then(|(snap, _, _)| crate::history_rpc::account_objects(&snap, &params));
+                let _ = reply.send(result);
+            }
+            NodeCommand::AccountLines { params, reply } => {
+                let result = self
+                    .resolve_target_ledger(&params, "validated")
+                    .and_then(|(snap, _, _)| crate::history_rpc::account_lines(&snap, &params));
+                let _ = reply.send(result);
+            }
+            NodeCommand::BookOffers { params, reply } => {
+                let result = self
+                    .resolve_target_ledger(&params, "validated")
+                    .and_then(|(snap, _, _)| crate::history_rpc::book_offers(&snap, &params));
+                let _ = reply.send(result);
             }
             NodeCommand::Submit { params, reply } => {
                 let res = if self.bootstrap.is_some() {
@@ -2033,6 +2108,74 @@ impl NodeRuntime {
         json!({
             "status": "success",
             "info": info,
+        })
+    }
+
+    async fn build_server_state(&mut self) -> Value {
+        let peers = self.overlay.peer_count().await;
+        let (val_seq, val_hash) = self.ledger_mgr.validated();
+        let val_header = self.ledger_mgr.get_header(&val_hash);
+        let close_time = val_header.as_ref().map_or(0, |h| h.close_time);
+        let fees = self.ledger_mgr.fees();
+        let cinfo = self.engine.consensus_info();
+        let server_state = self.server_state_str(peers, val_seq);
+
+        let mut state = json!({
+            "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
+            "complete_ledgers": self.ledger_mgr.complete_ledgers(),
+            "io_latency_ms": 0,
+            "last_close": {
+                "converge_time": cinfo.prev_round_ms,
+                "proposers": cinfo.peer_proposals,
+            },
+            "load_base": 256,
+            "load_factor": 256,
+            "peers": peers,
+            "pubkey_node": self.cfg.node_public_key.to_base58(),
+            "server_state": server_state,
+            "uptime": self.boot_instant.elapsed().as_secs(),
+            "validated_ledger": {
+                "base_fee": fees.base_drops,
+                "close_time": close_time,
+                "hash": val_hash.to_string(),
+                "reserve_base": fees.reserve_base_drops,
+                "reserve_inc": fees.reserve_increment_drops,
+                "seq": val_seq,
+            },
+            "validation_quorum": self.engine.validation_tracker().quorum(),
+        });
+        if let Some(nid) = self.cfg.network_id {
+            if let Some(obj) = state.as_object_mut() {
+                obj.insert("network_id".to_owned(), json!(nid));
+            }
+        }
+        json!({
+            "status": "success",
+            "state": state,
+        })
+    }
+
+    fn build_fee_rpc(&self) -> Value {
+        let m = self.tx_queue.metrics(&self.open_view);
+        json!({
+            "status": "success",
+            "current_ledger_size": m.current_ledger_size.to_string(),
+            "current_queue_size": m.current_queue_size.to_string(),
+            "expected_ledger_size": m.expected_ledger_size.to_string(),
+            "max_queue_size": m.max_queue_size.to_string(),
+            "ledger_current_index": self.open_view.seq(),
+            "drops": {
+                "base_fee": m.base_fee.to_string(),
+                "median_fee": m.median_fee.to_string(),
+                "minimum_fee": m.minimum_fee.to_string(),
+                "open_ledger_fee": m.open_ledger_fee.to_string(),
+            },
+            "levels": {
+                "median_level": m.median_level.to_string(),
+                "minimum_level": m.minimum_level.to_string(),
+                "open_ledger_level": m.open_ledger_level.to_string(),
+                "reference_level": m.reference_level.to_string(),
+            },
         })
     }
 
@@ -3286,8 +3429,8 @@ fn tx_order_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xrpl_consensus::LedgerExecutor;
     use xrpl_codec::{serialize, sign_transaction, STAmount, STObject, TransactionType};
+    use xrpl_consensus::LedgerExecutor;
     use xrpl_crypto::{KeyType, Seed};
 
     fn make_signed_payment(

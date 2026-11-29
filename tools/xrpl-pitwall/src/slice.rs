@@ -14,9 +14,7 @@ use xrpl_codec::{deserialize, deserialize_with_options, sf, STObject, Transactio
 use xrpl_crypto::Hash256;
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 use xrpl_tx_engine::amendments::{read_enabled_amendments, retired_amendment_ids, Rules};
-use xrpl_tx_engine::{
-    ApplyFlags, FeeSettings, Keylet, OpenView, ReadView, TransactionEngine, TER,
-};
+use xrpl_tx_engine::{ApplyFlags, FeeSettings, Keylet, OpenView, ReadView, TransactionEngine, TER};
 
 use crate::error::PitwallError;
 use crate::repro::{
@@ -111,7 +109,8 @@ impl PitwallReplayer {
         let (parent, cur, am_bytes, fee_bytes) = tokio::try_join!(
             self.rpc.ledger_header(parent_seq),
             self.rpc.ledger_expanded_binary(seq),
-            self.rpc.ledger_entry_binary(parent_seq, &amendments_key_hex),
+            self.rpc
+                .ledger_entry_binary(parent_seq, &amendments_key_hex),
             self.rpc.ledger_entry_binary(parent_seq, &fees_key_hex),
         )?;
 
@@ -168,7 +167,7 @@ impl PitwallReplayer {
         }
 
         // Batch-prefetch all parent pre-state keys + optional post-state keys concurrently!
-        const BATCH_CONCURRENCY: usize = 12;
+        const BATCH_CONCURRENCY: usize = 6;
         let pre_keys_vec: Vec<Hash256> = initial_pre_keys.into_iter().collect();
         let post_keys_vec: Vec<Hash256> = if self.opts.check_post_state {
             last_touch_tx_idx.keys().copied().collect()
@@ -188,6 +187,15 @@ impl PitwallReplayer {
         let post_state_map: HashMap<Hash256, Option<Vec<u8>>> =
             prefetched_post.into_iter().collect();
 
+        // Map each outer Batch tx hash -> indices of its committed inner transactions in `cur.txs`
+        // so we seed their pre-state keys and propagate their post-state mutations to `ledger_state`.
+        let mut batch_children: HashMap<Hash256, Vec<usize>> = HashMap::new();
+        for (j, (m_obj, _, _)) in parsed_metas.iter().enumerate() {
+            if let Some(parent_id) = m_obj.get_h256(&sf::PARENT_BATCH_ID) {
+                batch_children.entry(parent_id).or_default().push(j);
+            }
+        }
+
         let mut reports = Vec::new();
         let mut matched_txs = 0usize;
         let mut diverged_txs = 0usize;
@@ -206,25 +214,38 @@ impl PitwallReplayer {
                 .and_then(TransactionType::from_u16)
                 .map_or_else(|| "Unknown".to_string(), |t| format!("{t:?}"));
 
+            // Collect any committed inner Batch transactions belonging to this outer Batch.
+            let child_indices: Vec<usize> = crate::repro::decode_hash256(&rtx.tx_hash)
+                .ok()
+                .and_then(|h| batch_children.get(&h).cloned())
+                .unwrap_or_default();
+
             let expected_ter = meta_obj
                 .get_u8(&sf::TRANSACTION_RESULT)
                 .and_then(|b| TER::from_i32(i32::from(b)))
                 .map_or_else(|| "unknown".to_string(), |t| t.token().to_string());
 
-            // Seed pre-state with Modified/Deleted AffectedNodes keys (already prefetched!).
+            // Seed pre-state with Modified/Deleted AffectedNodes keys (already prefetched!),
+            // including keys touched by committed inner Batch transactions.
             let mut tx_pre_state: BTreeMap<Hash256, Vec<u8>> = BTreeMap::new();
             let mut probed: BTreeSet<Hash256> = BTreeSet::new();
             let mut uncached_seed: Vec<Hash256> = Vec::new();
+            let mut all_touched_keys: Vec<Hash256> = Vec::with_capacity(touched_keys.len());
+            let mut created_in_batch: BTreeSet<Hash256> = BTreeSet::new();
             for (key, existed_before) in touched_keys {
+                all_touched_keys.push(*key);
                 if *existed_before {
-                    probed.insert(*key);
-                    match ledger_state.get(key) {
-                        Some(Some(bytes)) => {
-                            tx_pre_state.insert(*key, bytes.clone());
+                    if probed.insert(*key) {
+                        match ledger_state.get(key) {
+                            Some(Some(bytes)) => {
+                                tx_pre_state.insert(*key, bytes.clone());
+                            }
+                            Some(None) => {}
+                            None => uncached_seed.push(*key),
                         }
-                        Some(None) => {}
-                        None => uncached_seed.push(*key),
                     }
+                } else {
+                    created_in_batch.insert(*key);
                 }
             }
             for key in extra_pre_seeds {
@@ -235,6 +256,34 @@ impl PitwallReplayer {
                         }
                         Some(None) => {}
                         None => uncached_seed.push(*key),
+                    }
+                }
+            }
+            for &child_idx in &child_indices {
+                let (_, child_touched, child_extra) = &parsed_metas[child_idx];
+                for (key, existed_before) in child_touched {
+                    all_touched_keys.push(*key);
+                    if *existed_before && !created_in_batch.contains(key) && probed.insert(*key) {
+                        match ledger_state.get(key) {
+                            Some(Some(bytes)) => {
+                                tx_pre_state.insert(*key, bytes.clone());
+                            }
+                            Some(None) => {}
+                            None => uncached_seed.push(*key),
+                        }
+                    } else if !*existed_before {
+                        created_in_batch.insert(*key);
+                    }
+                }
+                for key in child_extra {
+                    if !created_in_batch.contains(key) && probed.insert(*key) {
+                        match ledger_state.get(key) {
+                            Some(Some(bytes)) => {
+                                tx_pre_state.insert(*key, bytes.clone());
+                            }
+                            Some(None) => {}
+                            None => uncached_seed.push(*key),
+                        }
                     }
                 }
             }
@@ -293,6 +342,7 @@ impl PitwallReplayer {
                         None => to_fetch.push(key),
                     }
                 }
+                let mut next_prev_pages: Vec<Hash256> = Vec::new();
                 if !to_fetch.is_empty() {
                     let fetched = self
                         .rpc
@@ -302,7 +352,63 @@ impl PitwallReplayer {
                     for (k, v) in fetched {
                         ledger_state.insert(k, v.clone());
                         if let Some(bytes) = v {
+                            // If we fetched an NFTokenPage that links to an earlier page via
+                            // `PreviousPageMin`, walk the chain so range-lookup `succ()` finds
+                            // NFTs stored on non-tail pages.
+                            if let Ok(sle) = deserialize(&bytes) {
+                                if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
+                                    if !probed.contains(&prev) {
+                                        next_prev_pages.push(prev);
+                                    }
+                                }
+                            }
                             tx_pre_state.insert(k, bytes);
+                        }
+                    }
+                }
+                while !next_prev_pages.is_empty() {
+                    let batch: Vec<Hash256> = next_prev_pages
+                        .drain(..)
+                        .filter(|k| probed.insert(*k))
+                        .collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let mut rpc_batch = Vec::new();
+                    for k in batch {
+                        match ledger_state.get(&k) {
+                            Some(Some(bytes)) => {
+                                if let Ok(sle) = deserialize(bytes) {
+                                    if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
+                                        if !probed.contains(&prev) {
+                                            next_prev_pages.push(prev);
+                                        }
+                                    }
+                                }
+                                tx_pre_state.insert(k, bytes.clone());
+                            }
+                            Some(None) => {}
+                            None => rpc_batch.push(k),
+                        }
+                    }
+                    if !rpc_batch.is_empty() {
+                        let fetched = self
+                            .rpc
+                            .ledger_entries_binary_batch(parent_seq, &rpc_batch, BATCH_CONCURRENCY)
+                            .await?;
+                        rpc_entry_fetches += fetched.len();
+                        for (k, v) in fetched {
+                            ledger_state.insert(k, v.clone());
+                            if let Some(bytes) = v {
+                                if let Ok(sle) = deserialize(&bytes) {
+                                    if let Some(prev) = sle.get_h256(&sf::PREVIOUS_PAGE_MIN) {
+                                        if !probed.contains(&prev) {
+                                            next_prev_pages.push(prev);
+                                        }
+                                    }
+                                }
+                                tx_pre_state.insert(k, bytes);
+                            }
                         }
                     }
                 }
@@ -315,8 +421,7 @@ impl PitwallReplayer {
                     if last_touch_tx_idx.get(key) == Some(&idx) {
                         let k_hex = hex::encode_upper(key.as_bytes());
                         let post_opt = post_state_map.get(key).and_then(|o| o.as_ref());
-                        expected_post_state
-                            .insert(k_hex, post_opt.map(|b| hex::encode_upper(b)));
+                        expected_post_state.insert(k_hex, post_opt.map(|b| hex::encode_upper(b)));
                     }
                 }
             }
@@ -366,11 +471,10 @@ impl PitwallReplayer {
 
             let outcome = replay_reproducer(&repro)?;
 
-            // Advance `ledger_state` for subsequent transactions in `seq`.
-            // If this tx matched, use our exact post-state; if it diverged, only propagate
-            // if no later tx needs it or fall back to our post-state.
+            // Advance `ledger_state` for subsequent transactions in `seq`, including
+            // mutations made by any inner transactions of a `Batch`.
             if let Some(view) = final_view {
-                for (key, _) in touched_keys {
+                for key in &all_touched_keys {
                     let next_bytes = view
                         .state_map()
                         .try_get(key.as_bytes())

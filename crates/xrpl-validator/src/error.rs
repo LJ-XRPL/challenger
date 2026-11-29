@@ -111,6 +111,26 @@ impl RpcError {
         }
     }
 
+    /// `rpcENTRY_NOT_FOUND` (`29`).
+    #[must_use]
+    pub fn entry_not_found(message: impl Into<String>) -> Self {
+        Self {
+            error: "entryNotFound",
+            code: Some(29),
+            message: message.into(),
+        }
+    }
+
+    /// `rpcTXN_NOT_FOUND` (`29`).
+    #[must_use]
+    pub fn txn_not_found(message: impl Into<String>) -> Self {
+        Self {
+            error: "txnNotFound",
+            code: Some(29),
+            message: message.into(),
+        }
+    }
+
     /// `rpcINVALID_PARAMS` (`31`).
     #[must_use]
     pub fn invalid_params(message: impl Into<String>) -> Self {

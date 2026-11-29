@@ -82,16 +82,18 @@ impl RippledRpcClient {
         let default_port = if use_tls { 443 } else { 80 };
         let (host, port) = match authority.rsplit_once(':') {
             Some((h, p)) => {
-                let port: u16 = p.parse().map_err(|_| {
-                    PitwallError::InvalidArg(format!("invalid port in URL: {url}"))
-                })?;
+                let port: u16 = p
+                    .parse()
+                    .map_err(|_| PitwallError::InvalidArg(format!("invalid port in URL: {url}")))?;
                 (h.to_string(), port)
             }
             None => (authority.to_string(), default_port),
         };
 
         if host.is_empty() {
-            return Err(PitwallError::InvalidArg(format!("empty host in URL: {url}")));
+            return Err(PitwallError::InvalidArg(format!(
+                "empty host in URL: {url}"
+            )));
         }
 
         let tls = if use_tls {
@@ -122,19 +124,22 @@ impl RippledRpcClient {
         })
     }
 
-    /// Executes a raw `rippled` JSON-RPC call and returns the `"result"` object.
+    /// Executes a raw `rippled` JSON-RPC call and returns the `"result"` object,
+    /// retrying automatically on rate-limit (`tooBusy` / `slowDown` / HTTP 429/503) or transient
+    /// network/timeout errors with exponential backoff.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, PitwallError> {
         let body = serde_json::to_vec(&json!({
             "method": method,
             "params": [params],
         }))?;
 
-        let host_header =
-            if (self.tls.is_some() && self.port == 443) || (self.tls.is_none() && self.port == 80) {
-                self.host.clone()
-            } else {
-                format!("{}:{}", self.host, self.port)
-            };
+        let host_header = if (self.tls.is_some() && self.port == 443)
+            || (self.tls.is_none() && self.port == 80)
+        {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
 
         let req_bytes = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -143,36 +148,97 @@ impl RippledRpcClient {
             body.len()
         );
 
-        let raw_resp = timeout(self.request_timeout, async {
-            let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
-            if let Some(connector) = &self.tls {
-                let ssl = connector
-                    .configure()
-                    .map_err(|e| PitwallError::Tls(e.to_string()))?
-                    .into_ssl(&self.host)
-                    .map_err(|e| PitwallError::Tls(e.to_string()))?;
-                let mut stream =
-                    SslStream::new(ssl, tcp).map_err(|e| PitwallError::Tls(e.to_string()))?;
-                Pin::new(&mut stream)
-                    .connect()
-                    .await
-                    .map_err(|e| PitwallError::Tls(e.to_string()))?;
-                exchange_http(&mut stream, req_bytes.as_bytes(), &body).await
-            } else {
-                let mut stream = tcp;
-                exchange_http(&mut stream, req_bytes.as_bytes(), &body).await
-            }
-        })
-        .await
-        .map_err(|_| PitwallError::Rpc(format!("RPC timeout calling {method}")))??;
+        const MAX_ATTEMPTS: u32 = 7;
+        for attempt in 0..MAX_ATTEMPTS {
+            let io_res = timeout(self.request_timeout, async {
+                let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+                if let Some(connector) = &self.tls {
+                    let ssl = connector
+                        .configure()
+                        .map_err(|e| PitwallError::Tls(e.to_string()))?
+                        .into_ssl(&self.host)
+                        .map_err(|e| PitwallError::Tls(e.to_string()))?;
+                    let mut stream =
+                        SslStream::new(ssl, tcp).map_err(|e| PitwallError::Tls(e.to_string()))?;
+                    Pin::new(&mut stream)
+                        .connect()
+                        .await
+                        .map_err(|e| PitwallError::Tls(e.to_string()))?;
+                    exchange_http(&mut stream, req_bytes.as_bytes(), &body).await
+                } else {
+                    let mut stream = tcp;
+                    exchange_http(&mut stream, req_bytes.as_bytes(), &body).await
+                }
+            })
+            .await;
 
-        let json_body = parse_http_body(&raw_resp)?;
-        let parsed: Value = serde_json::from_slice(&json_body)?;
-        let result = parsed
-            .get("result")
-            .cloned()
-            .ok_or_else(|| PitwallError::Rpc(format!("missing `result` for {method}")))?;
-        Ok(result)
+            let raw_resp = match io_res {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        let backoff_ms = 500u64 * (1u64 << attempt.min(4));
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(_) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        let backoff_ms = 500u64 * (1u64 << attempt.min(4));
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    return Err(PitwallError::Rpc(format!("RPC timeout calling {method}")));
+                }
+            };
+
+            let status = parse_http_status(&raw_resp);
+            if matches!(status, Some(429 | 502 | 503 | 504)) && attempt + 1 < MAX_ATTEMPTS {
+                let backoff_ms = 1000u64 * (1u64 << attempt.min(4));
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                continue;
+            }
+
+            let json_body = match parse_http_body(&raw_resp) {
+                Ok(b) => b,
+                Err(e) if attempt + 1 < MAX_ATTEMPTS => {
+                    let backoff_ms = 500u64 * (1u64 << attempt.min(4));
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    let _ = e;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let parsed: Value = match serde_json::from_slice(&json_body) {
+                Ok(v) => v,
+                Err(e) if attempt + 1 < MAX_ATTEMPTS => {
+                    let backoff_ms = 500u64 * (1u64 << attempt.min(4));
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    let _ = e;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let result = parsed
+                .get("result")
+                .cloned()
+                .ok_or_else(|| PitwallError::Rpc(format!("missing `result` for {method}")))?;
+
+            let err_str = result.get("error").and_then(Value::as_str);
+            if matches!(
+                err_str,
+                Some("tooBusy" | "slowDown" | "noCurrent" | "noNetwork")
+            ) && attempt + 1 < MAX_ATTEMPTS
+            {
+                let backoff_ms = 1500u64 * (1u64 << attempt.min(3));
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                continue;
+            }
+            return Ok(result);
+        }
+        Err(PitwallError::Rpc(format!(
+            "RPC {method} exhausted {MAX_ATTEMPTS} retries"
+        )))
     }
 
     /// Returns the latest validated ledger sequence on the remote `rippled` node.
@@ -301,11 +367,20 @@ async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(buf)
 }
 
+fn parse_http_status(raw: &[u8]) -> Option<u16> {
+    let line_end = raw.windows(2).position(|w| w == b"\r\n")?;
+    let line = std::str::from_utf8(&raw[..line_end]).ok()?;
+    let code_str = line.split_whitespace().nth(1)?;
+    code_str.parse::<u16>().ok()
+}
+
 fn parse_http_body(raw: &[u8]) -> Result<Vec<u8>, PitwallError> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| PitwallError::Rpc("malformed HTTP response (no header terminator)".into()))?;
+        .ok_or_else(|| {
+            PitwallError::Rpc("malformed HTTP response (no header terminator)".into())
+        })?;
     let headers = std::str::from_utf8(&raw[..sep])
         .map_err(|_| PitwallError::Rpc("non-UTF8 HTTP headers".into()))?;
     let body = &raw[sep + 4..];
@@ -384,16 +459,21 @@ fn parse_rippled_ledger(
     if with_txs {
         if let Some(arr) = lgr.get("transactions").and_then(Value::as_array) {
             for item in arr {
-                let tx_hash = item
-                    .get("hash")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
                 let tx_blob = item
                     .get("tx_blob")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| PitwallError::Rpc(format!("missing tx_blob in {tx_hash}")))?
+                    .ok_or_else(|| PitwallError::Rpc("missing tx_blob in ledger tx".into()))?
                     .to_ascii_uppercase();
+                let tx_hash = match item.get("hash").and_then(Value::as_str) {
+                    Some(h) if !h.is_empty() => h.to_ascii_uppercase(),
+                    _ => {
+                        let raw_tx = hex::decode(&tx_blob)?;
+                        let mut prefixed = Vec::with_capacity(4 + raw_tx.len());
+                        prefixed.extend_from_slice(b"TXN\0");
+                        prefixed.extend_from_slice(&raw_tx);
+                        hex::encode_upper(xrpl_crypto::sha512_half(&prefixed))
+                    }
+                };
                 let meta_blob = item
                     .get("meta")
                     .or_else(|| item.get("metaData"))

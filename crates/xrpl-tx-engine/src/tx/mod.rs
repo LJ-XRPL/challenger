@@ -324,6 +324,7 @@ fn apply_batch_transactions_with_flags(
     let parent_batch_id = transaction_id(batch_tx)?;
     let mode = batch_tx.get_u32(&sf::FLAGS).unwrap_or(0);
 
+    let read_tracker = view.read_tracker();
     view.flush_state()?;
     let mut whole_batch_view = OpenView::from_maps(
         view.header().clone(),
@@ -333,6 +334,7 @@ fn apply_batch_transactions_with_flags(
         *view.fees(),
         view.is_open(),
     );
+    whole_batch_view.set_read_tracker(read_tracker.clone());
 
     let mut applied: usize = 0;
     for (wrapper, inner_tx) in raw_txs.iter() {
@@ -347,6 +349,7 @@ fn apply_batch_transactions_with_flags(
             *whole_batch_view.fees(),
             whole_batch_view.is_open(),
         );
+        per_tx_view.set_read_tracker(read_tracker.clone());
         let result = apply_inner_batch_tx(
             &mut per_tx_view,
             inner_tx,

@@ -135,6 +135,12 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
 
     if req.method.eq_ignore_ascii_case("GET") {
         let path = req.path.split('?').next().unwrap_or("/");
+        if let Some(ws_key) = req.ws_key.as_deref() {
+            if matches!(path, "/" | "/ws") {
+                serve_websocket_rpc(&mut stream, &handle, is_admin, ws_key).await;
+                return;
+            }
+        }
         match path {
             "/" | "/dashboard" => {
                 let _ = write_http_response(
@@ -346,6 +352,7 @@ struct HttpRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+    ws_key: Option<String>,
 }
 
 async fn read_http_request(
@@ -391,18 +398,28 @@ async fn read_http_request(
     let path = req_parts.next().unwrap_or("/").to_owned();
 
     let mut content_len: usize = 0;
+    let mut is_ws_upgrade = false;
+    let mut ws_key: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v
-                    .trim()
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = val
                     .parse::<usize>()
                     .map_err(|_| (400, "Bad Request", "invalid Content-Length".to_owned()))?;
+            } else if key.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
+                is_ws_upgrade = true;
+            } else if key.eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(val.to_owned());
             }
         }
+    }
+    if !is_ws_upgrade {
+        ws_key = None;
     }
 
     if content_len > MAX_RPC_BODY_BYTES {
@@ -423,7 +440,12 @@ async fn read_http_request(
     }
     body.truncate(content_len);
 
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        body,
+        ws_key,
+    })
 }
 
 async fn serve_telemetry_sse(stream: &mut TcpStream, handle: &ValidatorHandle) {
@@ -500,6 +522,415 @@ async fn write_sse_json(stream: &mut TcpStream, json_bytes: &[u8]) -> std::io::R
             "SSE write timeout",
         )),
     }
+}
+
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+async fn serve_websocket_rpc(
+    stream: &mut TcpStream,
+    handle: &ValidatorHandle,
+    is_admin: bool,
+    ws_key: &str,
+) {
+    let accept = ws_accept_key(ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if tokio::time::timeout(RPC_WRITE_TIMEOUT, stream.write_all(handshake.as_bytes()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut telemetry_rx = handle.subscribe_telemetry();
+    let mut subscribed_ledger = false;
+    let mut last_pushed_seq: u32 = 0;
+
+    loop {
+        tokio::select! {
+            frame = read_ws_frame(stream) => {
+                let Ok((opcode, payload)) = frame else {
+                    break;
+                };
+                match opcode {
+                    0x01 => {
+                        let resp = process_ws_rpc_frame(
+                            &payload,
+                            handle,
+                            is_admin,
+                            &mut subscribed_ledger,
+                        )
+                        .await;
+                        let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                        if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    0x09 => {
+                        // Ping -> Pong
+                        if write_ws_frame(stream, 0x0A, &payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    0x0A => {} // Pong
+                    0x08 => {
+                        // Close
+                        let _ = write_ws_frame(stream, 0x08, &[]).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            changed = telemetry_rx.changed(), if subscribed_ledger => {
+                if changed.is_err() {
+                    break;
+                }
+                let next = telemetry_rx.borrow_and_update().clone();
+                if let Some(cached) = next {
+                    if let Ok(snap) = serde_json::from_slice::<Value>(&cached.json_bytes) {
+                        let seq = snap
+                            .get("ledger")
+                            .and_then(|l| l.get("validated_seq"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        if seq > last_pushed_seq {
+                            last_pushed_seq = seq;
+                            if let Ok(info_res) = handle.call_rpc("server_state", json!({})).await {
+                                if let Some(vl) = info_res
+                                    .get("state")
+                                    .and_then(|s| s.get("validated_ledger"))
+                                {
+                                    let event = json!({
+                                        "type": "ledgerClosed",
+                                        "ledger_index": vl.get("seq").cloned().unwrap_or(json!(seq)),
+                                        "ledger_hash": vl.get("hash").cloned().unwrap_or(json!("")),
+                                        "ledger_time": vl.get("close_time").cloned().unwrap_or(json!(0)),
+                                        "fee_base": vl.get("base_fee").cloned().unwrap_or(json!(10)),
+                                        "reserve_base": vl.get("reserve_base").cloned().unwrap_or(json!(1_000_000)),
+                                        "reserve_inc": vl.get("reserve_inc").cloned().unwrap_or(json!(200_000)),
+                                        "validated_ledgers": info_res
+                                            .get("state")
+                                            .and_then(|s| s.get("complete_ledgers"))
+                                            .cloned()
+                                            .unwrap_or(json!("empty")),
+                                    });
+                                    let bytes = serde_json::to_vec(&event).unwrap_or_default();
+                                    if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn process_ws_rpc_frame(
+    payload: &[u8],
+    handle: &ValidatorHandle,
+    is_admin: bool,
+    subscribed_ledger: &mut bool,
+) -> Value {
+    let parsed: Value = match serde_json::from_slice(payload) {
+        Ok(v) => v,
+        Err(e) => {
+            return json!({
+                "status": "error",
+                "type": "response",
+                "error": "badSyntax",
+                "error_code": 1,
+                "error_message": format!("Invalid JSON: {e}"),
+            });
+        }
+    };
+    let Some(obj) = parsed.as_object() else {
+        return json!({
+            "status": "error",
+            "type": "response",
+            "error": "badSyntax",
+            "error_code": 1,
+            "error_message": "Request must be a JSON object.",
+        });
+    };
+    let id = obj.get("id").cloned();
+    let Some(cmd) = obj.get("command").and_then(Value::as_str) else {
+        let mut err = json!({
+            "status": "error",
+            "type": "response",
+            "error": "missingCommand",
+            "error_message": "Missing command entry.",
+        });
+        if let Some(id_val) = id {
+            err["id"] = id_val;
+        }
+        return err;
+    };
+
+    if cmd == "subscribe" {
+        if let Some(streams) = obj.get("streams").and_then(Value::as_array) {
+            if streams.iter().any(|s| s.as_str() == Some("ledger")) {
+                *subscribed_ledger = true;
+            }
+        }
+        let mut resp = json!({
+            "status": "success",
+            "type": "response",
+            "result": {},
+        });
+        if let Some(id_val) = id {
+            resp["id"] = id_val;
+        }
+        return resp;
+    }
+    if cmd == "unsubscribe" {
+        if let Some(streams) = obj.get("streams").and_then(Value::as_array) {
+            if streams.iter().any(|s| s.as_str() == Some("ledger")) {
+                *subscribed_ledger = false;
+            }
+        }
+        let mut resp = json!({
+            "status": "success",
+            "type": "response",
+            "result": {},
+        });
+        if let Some(id_val) = id {
+            resp["id"] = id_val;
+        }
+        return resp;
+    }
+
+    if !is_admin && matches!(cmd, "submit" | "feature" | "consensus_info") {
+        let mut err = json!({
+            "status": "error",
+            "type": "response",
+            "error": "noPermission",
+            "error_code": 6,
+            "error_message": "RPC admin access required.",
+        });
+        if let Some(id_val) = id {
+            err["id"] = id_val;
+        }
+        return err;
+    }
+
+    let mut params = obj.clone();
+    params.remove("command");
+    params.remove("id");
+    match handle.call_rpc(cmd, Value::Object(params)).await {
+        Ok(mut result) => {
+            if let Some(res_obj) = result.as_object_mut() {
+                res_obj.remove("status");
+            }
+            let mut resp = json!({
+                "status": "success",
+                "type": "response",
+                "result": result,
+            });
+            if let Some(id_val) = id {
+                resp["id"] = id_val;
+            }
+            resp
+        }
+        Err(err) => {
+            let mut resp = json!({
+                "status": "error",
+                "type": "response",
+                "error": err.error,
+                "error_message": err.message,
+            });
+            if let Some(code) = err.code {
+                resp["error_code"] = json!(code);
+            }
+            if let Some(id_val) = id {
+                resp["id"] = id_val;
+            }
+            resp
+        }
+    }
+}
+
+async fn read_ws_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await?;
+    let opcode = head[0] & 0x0F;
+    let masked = (head[1] & 0x80) != 0;
+    let len_byte = head[1] & 0x7F;
+    let payload_len: usize = match len_byte {
+        0..=125 => usize::from(len_byte),
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        _ => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await?;
+            usize::try_from(u64::from_be_bytes(ext)).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too big")
+            })?
+        }
+    };
+    if payload_len > MAX_WS_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "WebSocket frame exceeds limit",
+        ));
+    }
+    let mask_key = if masked {
+        let mut m = [0u8; 4];
+        stream.read_exact(&mut m).await?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len];
+    stream.read_exact(&mut payload).await?;
+    if let Some(m) = mask_key {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Ok((opcode, payload))
+}
+
+async fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(10 + payload.len());
+    out.push(0x80 | (opcode & 0x0F));
+    if payload.len() <= 125 {
+        out.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        out.push(126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    match tokio::time::timeout(RPC_WRITE_TIMEOUT, async {
+        stream.write_all(&out).await?;
+        stream.flush().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "WS write timeout",
+        )),
+    }
+}
+
+/// Computes RFC 6455 `Sec-WebSocket-Accept = Base64(SHA1(key + GUID))`.
+fn ws_accept_key(key: &str) -> String {
+    const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut input = Vec::with_capacity(key.len() + GUID.len());
+    input.extend_from_slice(key.trim().as_bytes());
+    input.extend_from_slice(GUID.as_bytes());
+    let digest = sha1_digest(&input);
+    base64_encode(&digest)
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 async fn write_http_response(
@@ -906,6 +1337,116 @@ mod tests {
         assert!(post_head.starts_with("HTTP/1.1 200 OK"));
         let post_val: Value = serde_json::from_str(&post_body).unwrap();
         assert_eq!(post_val["result"]["status"], "success");
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn expanded_rpc_methods_and_websocket_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl_val_ws_rpc_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let running = crate::ValidatorNode::start(cfg).await.unwrap();
+        let rpc_addr = running.handle().rpc_addr().expect("RPC bound");
+        let handle = running.handle();
+
+        // 1. Verify newly added JSON-RPC methods
+        let ping = handle.call_rpc("ping", json!({})).await.unwrap();
+        assert_eq!(ping["status"], "success");
+
+        let state = handle.call_rpc("server_state", json!({})).await.unwrap();
+        assert_eq!(state["status"], "success");
+        assert_eq!(state["state"]["load_base"], 256);
+
+        let fee = handle.call_rpc("fee", json!({})).await.unwrap();
+        assert_eq!(fee["status"], "success");
+        assert_eq!(fee["levels"]["reference_level"], "256");
+        assert_eq!(fee["drops"]["base_fee"], "10");
+
+        let closed = handle.call_rpc("ledger_closed", json!({})).await.unwrap();
+        assert_eq!(closed["ledger_index"], 1);
+
+        let current = handle.call_rpc("ledger_current", json!({})).await.unwrap();
+        assert_eq!(current["ledger_current_index"], 2);
+
+        let genesis_addr =
+            xrpl_crypto::AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh")
+                .unwrap()
+                .to_base58();
+        let entry = handle
+            .call_rpc("ledger_entry", json!({ "account_root": genesis_addr }))
+            .await
+            .unwrap();
+        assert_eq!(entry["status"], "success");
+        assert_eq!(entry["node"]["Account"], genesis_addr);
+
+        let objs = handle
+            .call_rpc("account_objects", json!({ "account": genesis_addr }))
+            .await
+            .unwrap();
+        assert_eq!(objs["status"], "success");
+        assert!(objs["account_objects"].is_array());
+
+        let lines = handle
+            .call_rpc("account_lines", json!({ "account": genesis_addr }))
+            .await
+            .unwrap();
+        assert_eq!(lines["status"], "success");
+        assert!(lines["lines"].is_array());
+
+        let book = handle
+            .call_rpc(
+                "book_offers",
+                json!({
+                    "taker_gets": { "currency": "XRP" },
+                    "taker_pays": { "currency": "USD", "issuer": genesis_addr }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(book["status"], "success");
+        assert!(book["offers"].is_array());
+
+        // 2. Verify RFC 6455 WebSocket upgrade + `ping` + `subscribe` on /ws
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        let mut ws = TcpStream::connect(rpc_addr).await.unwrap();
+        let req = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        ws.write_all(req.as_bytes()).await.unwrap();
+        let mut hdr = vec![0u8; 512];
+        let n = ws.read(&mut hdr).await.unwrap();
+        let hdr_str = std::str::from_utf8(&hdr[..n]).unwrap();
+        assert!(hdr_str.starts_with("HTTP/1.1 101 Switching Protocols"));
+        assert!(hdr_str.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        // Send masked text frame: {"id": 7, "command": "ping"}
+        let payload = br#"{"id":7,"command":"ping"}"#;
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = vec![0x81u8, 0x80 | (payload.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        ws.write_all(&frame).await.unwrap();
+        let (op, resp_bytes) = read_ws_frame(&mut ws).await.unwrap();
+        assert_eq!(op, 0x01);
+        let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["id"], 7);
+        assert_eq!(resp["status"], "success");
+        assert_eq!(resp["type"], "response");
 
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);

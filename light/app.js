@@ -7,6 +7,7 @@ const state = {
   reconnectTimer: 0,
   network: "—",
   peers: 0,
+  activeClients: 1,
   unl: null,
   headersByHash: new Map(),
   latestQuorumHash: null,
@@ -21,7 +22,56 @@ const state = {
   feed: [],
   feedPaused: false,
   deferredPrompt: null,
+  bootDone: false,
+  bootSteps: { wasm: false, unl: false, net: false },
 };
+
+/* ---------- Interactive Cryptographic Boot Stage ---------- */
+function finishBootStage() {
+  if (state.bootDone) return;
+  state.bootDone = true;
+  const stage = el("boot-stage");
+  if (stage) stage.classList.add("done");
+  document.body.classList.add("app-ready");
+}
+
+function markBootStep(step, detail) {
+  state.bootSteps[step] = true;
+  const row = el(`boot-step-${step}`);
+  if (row) {
+    row.classList.add("ok");
+    const mark = row.querySelector(".b-mark");
+    if (mark) mark.textContent = detail || "✓";
+  }
+  if (state.bootSteps.wasm && state.bootSteps.unl && state.bootSteps.net) {
+    setTimeout(finishBootStage, 340);
+  }
+}
+
+if (el("boot-skip-btn")) el("boot-skip-btn").addEventListener("click", finishBootStage);
+if (el("boot-orb")) el("boot-orb").addEventListener("click", finishBootStage);
+// Safety auto-dismiss so offline/slow connections never block the app.
+setTimeout(finishBootStage, 2400);
+
+function updateActiveClients(count) {
+  const n = Math.max(1, Number(count) || 1);
+  const changed = n !== state.activeClients;
+  state.activeClients = n;
+  document.querySelectorAll("[data-active-clients]").forEach((elNum) => {
+    elNum.textContent = n.toLocaleString();
+  });
+  document.querySelectorAll("[data-active-clients-label]").forEach((elLbl) => {
+    elLbl.textContent = n === 1 ? "light node live" : "light nodes live";
+  });
+  if (changed) {
+    document.querySelectorAll("[data-live-nodes-pill]").forEach((pill) => {
+      pill.classList.remove("pop");
+      void pill.offsetWidth;
+      pill.classList.add("pop");
+      setTimeout(() => pill.classList.remove("pop"), 320);
+    });
+  }
+}
 
 const worker = new Worker("./worker.js", { type: "module" });
 
@@ -225,6 +275,13 @@ function renderDotMatrix(total, lit) {
     for (let i = 0; i < total; i++) {
       const d = document.createElement("div");
       d.className = "vdot";
+      d.title = `UNL Validator #${i + 1} — click to inspect`;
+      d.addEventListener("click", () => {
+        const verified = d.classList.contains("on");
+        el("unl-status").textContent = verified
+          ? `Validator #${i + 1} of ${total} · VAL\\0 signature verified locally in WASM (${state.lastSigUs || 25} µs)`
+          : `Validator #${i + 1} of ${total} · waiting for next ledger VAL\\0 broadcast…`;
+      });
       box.appendChild(d);
     }
   }
@@ -271,9 +328,17 @@ function updateQuorumUI(res) {
   el("sig-speed").textContent = `${state.lastSigUs} µs`;
 
   if (res.ledger_seq >= state.latestSeenSeq) {
+    const isNewLedger = res.ledger_seq > state.latestSeenSeq;
     state.latestSeenSeq = res.ledger_seq;
     state.latestLedgerHash = res.ledger_hash;
-    el("ledger-seq").textContent = `#${res.ledger_seq.toLocaleString()}`;
+    const seqEl = el("ledger-seq");
+    seqEl.textContent = `#${res.ledger_seq.toLocaleString()}`;
+    if (isNewLedger) {
+      seqEl.classList.remove("flash");
+      void seqEl.offsetWidth;
+      seqEl.classList.add("flash");
+      setTimeout(() => seqEl.classList.remove("flash"), 500);
+    }
     el("ledger-hash").textContent = `Hash ${shortHex(res.ledger_hash)}`;
 
     const req = res.quorum_required || 1;
@@ -309,12 +374,14 @@ worker.onmessage = (event) => {
   const msg = event.data;
   switch (msg.type) {
     case "verifier_ready":
+      markBootStep("wasm", `${msg.ms} ms ✓`);
       pushFeed(`WASM verifier initialized (${msg.ms} ms)`);
       fetchAndVerifyUnl();
       break;
 
     case "unl_verified":
       state.unl = msg.summary;
+      markBootStep("unl", `${msg.summary.validator_count} UNL ✓`);
       renderDotMatrix(msg.summary.validator_count, 0);
       el("unl-status").textContent =
         `UNL #${msg.summary.sequence} · ${msg.summary.validator_count} validators (80% quorum = ${msg.summary.quorum_required}) · verified in ${msg.ms} ms`;
@@ -443,9 +510,14 @@ function connectRelay(cfg) {
       case "hello":
         state.network = msg.network;
         state.peers = msg.peers;
+        if (typeof msg.active_clients === "number") updateActiveClients(msg.active_clients);
+        markBootStep("net", `${msg.peers} hubs ✓`);
         document.querySelectorAll("[data-network-badge]").forEach((n) => (n.textContent = msg.network.toUpperCase()));
         document.querySelectorAll("[data-peer-count]").forEach((n) => (n.textContent = `${msg.peers} hub${msg.peers === 1 ? "" : "s"}`));
         worker.postMessage({ type: "init_verifier", publisherKey: msg.publisher_key });
+        break;
+      case "clients":
+        if (typeof msg.active === "number") updateActiveClients(msg.active);
         break;
       case "peers":
         state.peers = msg.count;

@@ -26,7 +26,7 @@ use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::tx::flow::{account_in_domain, flow, OfferCrossing, Quality, K_MAX_TICK_SIZE};
-use crate::view::{ApplyView, PaymentSandbox, ReadView};
+use crate::view::{ApplyView, PaymentSandbox, ReadView, Sandbox};
 
 /// `OfferCancel` (`ttOFFER_CANCEL = 8`) transactor.
 #[derive(Debug, Clone, Copy, Default)]
@@ -386,17 +386,19 @@ impl Transactor for OfferCreate {
             .unwrap_or_else(|| ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0));
 
         let mut u_rate = STAmount::get_rate(&sa_taker_gets, &sa_taker_pays);
-        let mut psb = PaymentSandbox::new(ctx.view);
+        let mut sb = Sandbox::new(ctx.view, ctx.flags);
 
         if let Some(cseq) = cancel_seq {
             let cancel_k = Keylet::offer(&acct, cseq);
-            if let Some(sle_cancel) = psb.peek(&cancel_k)? {
-                let del_ter = offer_delete(&mut psb, cancel_k.key, sle_cancel)?;
+            if let Some(sle_cancel) = sb.peek(&cancel_k)? {
+                let del_ter = offer_delete(&mut sb, cancel_k.key, sle_cancel)?;
                 if !del_ter.is_tes_success() {
                     return Ok(del_ter);
                 }
             }
         }
+
+        let mut psb = PaymentSandbox::new(&sb);
 
         if let Some(exp) = expiration {
             if psb.parent_close_time() >= exp {
@@ -425,7 +427,8 @@ impl Transactor for OfferCreate {
                             sa_taker_pays.div(&rate_amt, Some(sa_taker_gets.issue()))?;
                     }
                     if sa_taker_gets.is_zero() || sa_taker_pays.is_zero() {
-                        psb.into_commit().apply_to_parent(ctx.view)?;
+                        psb.into_commit().apply_to_parent(&mut sb)?;
+                        sb.into_commit().apply_to_parent(ctx.view)?;
                         return Ok(TER::TesSuccess);
                     }
                     u_rate = STAmount::get_rate(&sa_taker_gets, &sa_taker_pays);
@@ -559,7 +562,8 @@ impl Transactor for OfferCreate {
             return Ok(TER::TefInternal);
         }
         if after_in.is_zero() || after_out.is_zero() {
-            psb.into_commit().apply_to_parent(ctx.view)?;
+            psb.into_commit().apply_to_parent(&mut sb)?;
+            sb.into_commit().apply_to_parent(ctx.view)?;
             return Ok(TER::TesSuccess);
         }
 
@@ -572,7 +576,8 @@ impl Transactor for OfferCreate {
             return Ok(TER::TecKilled);
         }
         if b_ioc {
-            psb.into_commit().apply_to_parent(ctx.view)?;
+            psb.into_commit().apply_to_parent(&mut sb)?;
+            sb.into_commit().apply_to_parent(ctx.view)?;
             return Ok(TER::TesSuccess);
         }
         if u_rate == 0 {
@@ -581,7 +586,8 @@ impl Transactor for OfferCreate {
                 replay_unfunded_deletes(ctx.view, &unfunded_deletes)?;
                 return Ok(TER::TecKilled);
             }
-            psb.into_commit().apply_to_parent(ctx.view)?;
+            psb.into_commit().apply_to_parent(&mut sb)?;
+            sb.into_commit().apply_to_parent(ctx.view)?;
             return Ok(TER::TesSuccess);
         }
 
@@ -593,7 +599,8 @@ impl Transactor for OfferCreate {
             if !crossed {
                 return Ok(TER::TecInsufReserveOffer);
             }
-            psb.into_commit().apply_to_parent(ctx.view)?;
+            psb.into_commit().apply_to_parent(&mut sb)?;
+            sb.into_commit().apply_to_parent(ctx.view)?;
             return Ok(TER::TesSuccess);
         }
 
@@ -675,7 +682,8 @@ impl Transactor for OfferCreate {
         }
 
         psb.insert(offer_keylet.key, sle_offer)?;
-        psb.into_commit().apply_to_parent(ctx.view)?;
+        psb.into_commit().apply_to_parent(&mut sb)?;
+        sb.into_commit().apply_to_parent(ctx.view)?;
         Ok(TER::TesSuccess)
     }
 }

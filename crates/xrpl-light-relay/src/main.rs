@@ -256,7 +256,11 @@ enum ServerMsg {
         publisher_key: String,
         unl_url: String,
         peers: usize,
+        active_clients: usize,
         latest_ledger_seq: Option<u32>,
+    },
+    Clients {
+        active: usize,
     },
     Peers {
         count: usize,
@@ -350,7 +354,8 @@ impl AppState {
     }
 
     async fn record_header(&self, hash: Hash256, seq: u32, frame: Arc<Vec<u8>>) {
-        self.latest_ledger_seq.fetch_max(u64::from(seq), Ordering::Relaxed);
+        self.latest_ledger_seq
+            .fetch_max(u64::from(seq), Ordering::Relaxed);
         let mut guard = self.recent_headers.write().await;
         if guard.iter().any(|(h, _, _)| *h == hash) {
             return;
@@ -547,8 +552,13 @@ async fn run_peer_connector(state: Arc<AppState>) {
             // 1. Dial configured seed hubs if needed.
             if current.len() < state.config.peers.len().min(state.config.max_peers) {
                 for target in &state.config.peers {
-                    let connected_addrs: HashSet<SocketAddr> =
-                        state.overlay.peers().await.into_iter().map(|p| p.addr).collect();
+                    let connected_addrs: HashSet<SocketAddr> = state
+                        .overlay
+                        .peers()
+                        .await
+                        .into_iter()
+                        .map(|p| p.addr)
+                        .collect();
                     match lookup_host(target).await {
                         Ok(addrs) => {
                             for addr in addrs {
@@ -556,7 +566,11 @@ async fn run_peer_connector(state: Arc<AppState>) {
                                     continue;
                                 }
                                 info!(target = %target, addr = %addr, "dialing XRPL hub");
-                                match state.overlay.connect_with_mode(addr, TransportMode::Tls).await {
+                                match state
+                                    .overlay
+                                    .connect_with_mode(addr, TransportMode::Tls)
+                                    .await
+                                {
                                     Ok(peer_id) => {
                                         info!(peer_id = %peer_id, addr = %addr, "connected to XRPL hub");
                                         break;
@@ -579,13 +593,22 @@ async fn run_peer_connector(state: Arc<AppState>) {
                 let Some(addr) = next_addr else {
                     break;
                 };
-                let connected_addrs: HashSet<SocketAddr> =
-                    state.overlay.peers().await.into_iter().map(|p| p.addr).collect();
+                let connected_addrs: HashSet<SocketAddr> = state
+                    .overlay
+                    .peers()
+                    .await
+                    .into_iter()
+                    .map(|p| p.addr)
+                    .collect();
                 if connected_addrs.contains(&addr) {
                     continue;
                 }
                 debug!(addr = %addr, "dialing discovered XRPL peer");
-                match state.overlay.connect_with_mode(addr, TransportMode::Tls).await {
+                match state
+                    .overlay
+                    .connect_with_mode(addr, TransportMode::Tls)
+                    .await
+                {
                     Ok(peer_id) => {
                         info!(peer_id = %peer_id, addr = %addr, "connected to discovered peer");
                     }
@@ -837,7 +860,11 @@ async fn ws_handler(
 ) -> Response {
     let current = state.active_clients.load(Ordering::Relaxed);
     if current >= state.config.max_clients {
-        return (StatusCode::SERVICE_UNAVAILABLE, "relay at max client capacity").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "relay at max client capacity",
+        )
+            .into_response();
     }
     let client_ip = extract_client_ip(&headers, addr.ip());
     ws.max_message_size(64 * 1024)
@@ -869,7 +896,10 @@ fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
 }
 
 async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
-    state.active_clients.fetch_add(1, Ordering::Relaxed);
+    let active = state.active_clients.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(json) = serde_json::to_string(&ServerMsg::Clients { active }) {
+        let _ = state.broadcast_tx.send(BroadcastItem::Text(Arc::new(json)));
+    }
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = state.broadcast_tx.subscribe();
 
@@ -881,11 +911,24 @@ async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
         publisher_key: state.config.publisher_key.clone(),
         unl_url: state.config.unl_url.clone(),
         peers: peers.len(),
-        latest_ledger_seq: if latest > 0 { Some(latest as u32) } else { None },
+        active_clients: active,
+        latest_ledger_seq: if latest > 0 {
+            Some(latest as u32)
+        } else {
+            None
+        },
     };
     if let Ok(json) = serde_json::to_string(&hello) {
         if ws_tx.send(Message::Text(json)).await.is_err() {
-            state.active_clients.fetch_sub(1, Ordering::Relaxed);
+            let remaining = state
+                .active_clients
+                .fetch_sub(1, Ordering::Relaxed)
+                .saturating_sub(1);
+            if let Ok(cjson) = serde_json::to_string(&ServerMsg::Clients { active: remaining }) {
+                let _ = state
+                    .broadcast_tx
+                    .send(BroadcastItem::Text(Arc::new(cjson)));
+            }
             return;
         }
     }
@@ -981,7 +1024,13 @@ async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
         }
     }
 
-    state.active_clients.fetch_sub(1, Ordering::Relaxed);
+    let remaining = state
+        .active_clients
+        .fetch_sub(1, Ordering::Relaxed)
+        .saturating_sub(1);
+    if let Ok(json) = serde_json::to_string(&ServerMsg::Clients { active: remaining }) {
+        let _ = state.broadcast_tx.send(BroadcastItem::Text(Arc::new(json)));
+    }
 }
 
 async fn handle_proof_request(
@@ -1300,8 +1349,8 @@ async fn fetch_https_body(url: &str) -> Result<String, String> {
         .map_err(|_| "HTTPS connect timeout".to_owned())?
         .map_err(|e| format!("TCP connect failed: {e}"))?;
 
-    let mut builder = SslConnector::builder(SslMethod::tls())
-        .map_err(|e| format!("SSL builder error: {e}"))?;
+    let mut builder =
+        SslConnector::builder(SslMethod::tls()).map_err(|e| format!("SSL builder error: {e}"))?;
     let mut loaded_ca = false;
     for ca_path in [
         "/etc/ssl/certs/ca-certificates.crt",
@@ -1354,9 +1403,10 @@ async fn fetch_https_body(url: &str) -> Result<String, String> {
     }
 
     let body_bytes = &raw[split + 4..];
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
 
     let decoded = if is_chunked {
         decode_chunked(body_bytes)?

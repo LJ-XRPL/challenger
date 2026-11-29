@@ -614,6 +614,12 @@ impl OpenView {
         self.read_tracker = tracker;
     }
 
+    /// Returns a clone of the installed read-key tracker, if any.
+    #[must_use]
+    pub fn read_tracker(&self) -> Option<Arc<Mutex<BTreeSet<Hash256>>>> {
+        self.read_tracker.clone()
+    }
+
     /// Enables or disables deferred `SHAMap` write-back flushing.
     ///
     /// When enabled, `raw_insert`, `raw_replace`, and `raw_erase` update the in-memory decoded
@@ -1321,7 +1327,7 @@ impl SandboxCommit {
                 Some(m) => Some(m.to_bytes()?),
                 None => None,
             };
-            to.raw_tx_insert(tx_id, &tx_bytes, meta_bytes.as_deref())?;
+            to.raw_tx_insert(tx_id, tx_bytes, meta_bytes.as_deref())?;
             for (k, sle) in new_mods {
                 to.raw_replace(k, &sle)?;
             }

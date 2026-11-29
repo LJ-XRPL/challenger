@@ -670,7 +670,7 @@ impl Transactor for EscrowCreate {
                 }
                 let rate = transfer_rate(ctx.view, &issuer)?;
                 if rate != QUALITY_ONE && acct != issuer && dest != issuer {
-                    escrow_transfer_rate = Some(rate as u32);
+                    escrow_transfer_rate = Some(rate);
                 }
                 escrow_issuer = Some(issuer);
             }
@@ -977,13 +977,15 @@ impl Transactor for EscrowFinish {
             }
             STAmount::Iou { issuer, .. } => {
                 let rate = escrow.get_u32(&sf::TRANSFER_RATE).unwrap_or(QUALITY_ONE);
-                let delivered =
-                    if rate != 0 && rate != QUALITY_ONE && escrow_owner != issuer && dest_id != issuer
-                    {
-                        divide_rate(&amount, rate, false)?
-                    } else {
-                        amount
-                    };
+                let delivered = if rate != 0
+                    && rate != QUALITY_ONE
+                    && escrow_owner != issuer
+                    && dest_id != issuer
+                {
+                    divide_rate(&amount, rate, false)?
+                } else {
+                    amount
+                };
                 let ter = ripple_credit(ctx.view, &issuer, &dest_id, &delivered)?;
                 if !ter.is_tes_success() {
                     return Ok(ter);

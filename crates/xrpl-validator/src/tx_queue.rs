@@ -20,10 +20,27 @@ pub(crate) struct QueuedTx {
     level: u128,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FeeQueueMetrics {
+    pub(crate) current_ledger_size: usize,
+    pub(crate) current_queue_size: usize,
+    pub(crate) expected_ledger_size: usize,
+    pub(crate) max_queue_size: usize,
+    pub(crate) base_fee: u64,
+    pub(crate) minimum_fee: u64,
+    pub(crate) median_fee: u64,
+    pub(crate) open_ledger_fee: u64,
+    pub(crate) reference_level: u128,
+    pub(crate) minimum_level: u128,
+    pub(crate) median_level: u128,
+    pub(crate) open_ledger_level: u128,
+}
+
 pub(crate) struct TxQueue {
     txs: BTreeMap<Hash256, QueuedTx>,
     target: usize,
     floor: usize,
+    median_level: u128,
 }
 
 impl TxQueue {
@@ -33,11 +50,50 @@ impl TxQueue {
             txs: BTreeMap::new(),
             target: floor,
             floor,
+            median_level: MIN_ESCALATION,
         }
     }
 
     pub(crate) fn set_last_closed_count(&mut self, count: usize) {
         self.target = count.max(self.floor);
+    }
+
+    /// Computes live `rippled`-compatible `fee` RPC metrics for the current open ledger.
+    pub(crate) fn metrics(&self, view: &OpenView) -> FeeQueueMetrics {
+        let current = view.tx_count() as usize;
+        let base_fee = view.fees().base_drops.max(1);
+        let open_ledger_level = self.open_ledger_level(view);
+        let level_to_drops = |lvl: u128| -> u64 {
+            let scaled = lvl
+                .saturating_mul(u128::from(base_fee))
+                .saturating_add(BASE_LEVEL - 1)
+                / BASE_LEVEL;
+            u64::try_from(scaled).unwrap_or(u64::MAX).max(base_fee)
+        };
+        FeeQueueMetrics {
+            current_ledger_size: current,
+            current_queue_size: self.txs.len(),
+            expected_ledger_size: self.target,
+            max_queue_size: CAPACITY,
+            base_fee,
+            minimum_fee: base_fee,
+            median_fee: level_to_drops(self.median_level),
+            open_ledger_fee: level_to_drops(open_ledger_level),
+            reference_level: BASE_LEVEL,
+            minimum_level: BASE_LEVEL,
+            median_level: self.median_level,
+            open_ledger_level,
+        }
+    }
+
+    pub(crate) fn open_ledger_level(&self, view: &OpenView) -> u128 {
+        let current = view.tx_count() as usize;
+        if current <= self.target || !view.rules().enabled(&feature_ids::FEE_ESCALATION) {
+            return BASE_LEVEL;
+        }
+        let n = current as u128;
+        let target = self.target as u128;
+        self.median_level.saturating_mul(n).saturating_mul(n) / (target * target)
     }
 
     pub(crate) fn fee_level(view: &OpenView, tx: &STObject) -> Option<u128> {
@@ -61,13 +117,10 @@ impl TxQueue {
     }
 
     pub(crate) fn escalated(&self, view: &OpenView, tx: &STObject) -> bool {
-        let current = view.tx_count() as usize;
-        if current <= self.target || !view.rules().enabled(&feature_ids::FEE_ESCALATION) {
+        let required = self.open_ledger_level(view);
+        if required <= BASE_LEVEL {
             return false;
         }
-        let n = current as u128;
-        let target = self.target as u128;
-        let required = MIN_ESCALATION.saturating_mul(n).saturating_mul(n) / (target * target);
         Self::fee_level(view, tx).is_some_and(|level| level < required)
     }
 

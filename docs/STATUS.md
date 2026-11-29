@@ -1,6 +1,6 @@
 # Status
 
-Verified against this repository's workspace tests, `rippled` test vectors, local multi-node TLS clusters, **and live XRPL Devnet (`xrpld-3.5.0-rc6`)**. On Devnet (2026-11-29), `challenger` has synced and validated 6,500+ contiguous ledgers over mutual TLS with 5/5 UNL agreement, closed ledgers independently in `1–13 ms`, and achieved byte-for-byte execution, `TxMeta`, and post-state SLE parity against `rippled` via `xrpl-pitwall`. Nothing has been run on XRPL Mainnet yet, and there has been no external security audit. Not for use with real funds, Mainnet keys, or as a production Mainnet validator.
+Verified against this repository's workspace tests, `rippled` test vectors, local multi-node TLS clusters, **live XRPL Devnet (`xrpld-3.5.0-rc6`)**, and **live XRPL Mainnet differential execution (`xrpl-pitwall`)**. On Devnet (2026-11-29), `challenger` synced and validated 6,500+ contiguous ledgers over mutual TLS with 5/5 UNL agreement and closed ledgers independently in `1–13 ms`. On Mainnet (2026-11-29), `xrpl-pitwall` differential-replayed 50 consecutive live Mainnet ledgers (`#108,656,336`–`#108,656,385`, **2,185 transactions** including `Batch` + multi-hop DEX/AMM arbitrage, `OfferCreate` with `OfferSequence`, `NFToken*`, `OracleSet`, `CheckCreate`, `TrustSet`, `TicketCreate`) with **2,185/2,185 (100.00%)** exact byte-for-byte `TER`, `TxMeta`, and post-state SLE parity against `rippled` (after catching and fixing an `OfferCreate` + `OfferSequence` reserve-hook edge case on `#108,656,359`). There has been no external security audit; not yet recommended for production Mainnet validator keys or real funds.
 
 **Measured local benchmark (release, 8 vCPU AMD EPYC Genoa, 1,000 Ed25519 Payment txs):** `29.48 ms` hot-path `close_only` (**33,921 TPS**) / `32.05 ms` including NodeStore persist (**31,202 TPS**), bit-for-bit identical ledger, state, and transaction hashes against serial execution.
 
@@ -53,7 +53,7 @@ The node process (`crates/xrpl-validator/src/main.rs`, `src/node.rs`):
 - CLI (`--conf`, `--standalone`, `--start`, `--quorum`, `--peer-tls`, `init`, `peer-probe`, and the other flags in `CliArgs::help_text`) and an `xrpld.cfg` INI parser (`src/config.rs`).
 - Genesis ledger 1 with the standard genesis account, or reload of an existing store (`src/ledger_store.rs`, `open_or_init`). `type=` must be `bonneville`. Any other type is refused. State-object diffs for each validated close go to `xrpl-bonneville`. The transaction tree stays in the file log (`nodes.log`). A rippled NuDB or RocksDB directory is not opened.
 - Overlay plus consensus loop, signed validations, flag-ledger amendment voting, and a sync engine that can fetch a ledger or tx-set by hash from already-connected peers and backfill missing ancestors (`src/sync.rs`).
-- JSON-RPC on `[port_rpc_admin_local]` only: `server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature` (`ValidatorHandle::call_rpc` in `src/node.rs`). `ledger_data` refuses an open ledger. There is no `sign` method.
+- JSON-RPC (HTTP `POST /`) and RFC 6455 WebSocket RPC (`GET /ws` & `GET /` with `Upgrade: websocket`, including `subscribe`/`unsubscribe` for `streams: ["ledger"]` `ledgerClosed` events) on `[port_rpc_admin_local]`: 18 methods (`ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `ledger`, `ledger_closed`, `ledger_current`, `ledger_data`, `ledger_entry`, `tx`, `account_info`, `account_tx`, `account_objects`, `account_lines`, `book_offers`, `submit`, `feature`; `ValidatorHandle::call_rpc` in `src/node.rs`). `ledger_data` refuses an open ledger. There is no `sign` or path-finding RPC method.
 - On that same HTTP port: `GET /` and `GET /dashboard` (HTML), `GET /api/telemetry`, `GET /api/events` (real-time SSE stream), `GET /metrics` (`src/rpc.rs`).
 - `xrpl-validator init` writes a config and key material for one node or a local mesh (`src/init.rs`).
 - `xrpl-validator peer-probe <host:port>` dials one peer over TLS with a throwaway node key, listens, and reports the handshake, message counts, decode errors, and signature checks (`src/probe.rs`). It is a diagnostic. It does not sync, relay, or submit.
@@ -77,11 +77,11 @@ All of the following are local except the last row, which is the only public-net
 
 ## What has not been verified
 
-- Anything on XRPL Mainnet.
+- Multi-day/multi-month Mainnet validator operation and Mainnet network partitions/disputes (50 consecutive live Mainnet ledgers / 2,185 txs have been differential-verified byte-for-byte via `xrpl-pitwall`, and `challenger-light` runs live against Mainnet hubs).
 - TLS 1.2 against `rippled` (live outbound & inbound sessions negotiated TLS 1.3) and LZ4-compressed overlay frames from `rippled`.
-- WebSocket server, path-finding RPC, and the rest of the `rippled` RPC surface beyond the 8 implemented JSON-RPC methods (`server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature`).
+- Path-finding RPC (`ripple_path_find` / `path_find`) and admin/signing RPCs beyond the 18 implemented JSON-RPC + WebSocket methods.
 - Opening a `rippled` NuDB or RocksDB directory (Challenger uses `xrpl-bonneville` for state objects and `FileNodeStore` for the transaction tree).
-- Live fee-queue comparison against `rippled` under Mainnet congestion.
+- Live fee-queue escalation under extreme Mainnet congestion spikes (`fee` RPC metrics and quadratic escalation parameters `reference_level=256`, `median_level=128000` match live Mainnet `fee` snapshots).
 - HTTP Basic/Bearer authentication (read/write timeouts, 64-connection cap, and IP/CIDR admin allowlist are implemented and unit-tested; loopback-only by default).
 - An external security audit. There has not been one. See [SECURITY.md](../SECURITY.md).
 
