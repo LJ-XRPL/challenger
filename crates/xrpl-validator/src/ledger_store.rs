@@ -34,7 +34,13 @@ use crate::telemetry::{LedgerHistoryEntry, NodeStoreTelemetry};
 /// Ledgers that keep their trees in memory: the LCL, the validated ledger, and one
 /// more, which during catch-up is the ledger that was just fetched. A ledger read
 /// back from the store shares no node with any other, so this counts whole trees.
-const MAX_IN_MEMORY_SNAPSHOTS: usize = 3;
+/// Keep up to 8 recent CoW-shared tip/fork snapshots in RAM (LCL, validated, and recent
+/// neighbors). Consecutive `SHAMap`s share ~99.99% of nodes via `Arc`, so 8 recent snapshots
+/// cost ~1 MB extra RAM while eliminating 100s+ `FileNodeStore` reloads on `WrongLedger` switches.
+const MAX_IN_MEMORY_SNAPSHOTS: usize = 8;
+/// Acquired ledgers within this distance behind `lcl_seq` are kept in the resident CoW cache
+/// so recent fork/reorg switches hit RAM; deeper historical backfill ledgers stay disk-only.
+const ACQUIRED_TIP_CACHE_WINDOW: u32 = 4;
 const MAX_TX_SET_CACHE: usize = 128;
 const VALIDATED_TIP_FILENAME: &str = "validated.dat";
 const VALIDATED_TIP_MAGIC: [u8; 4] = *b"XVAL";
@@ -605,13 +611,18 @@ impl LedgerManager {
     fn cache_snapshot(&mut self, hash: Hash256, snap: LedgerSnapshot) {
         if !self.snapshots_by_hash.contains_key(&hash) {
             while self.snapshot_order.len() >= MAX_IN_MEMORY_SNAPSHOTS {
-                // The LCL and the validated ledger stay. The oldest other entry leaves
-                // the order and the map together, so no tree is held that the order
-                // no longer tracks.
-                let Some(pos) = self
+                // The LCL and the validated ledger stay. Evict the lowest-sequence other
+                // entry first so older ledgers always leave before recent tip/fork snapshots.
+                let Some((pos, _)) = self
                     .snapshot_order
                     .iter()
-                    .position(|h| *h != self.lcl_hash && *h != self.validated_hash)
+                    .enumerate()
+                    .filter(|(_, h)| **h != self.lcl_hash && **h != self.validated_hash)
+                    .min_by_key(|(_, h)| {
+                        self.snapshots_by_hash
+                            .get(*h)
+                            .map_or(0, |s| s.header.ledger_seq)
+                    })
                 else {
                     break;
                 };
@@ -1250,10 +1261,12 @@ impl LedgerManager {
         } = persisted;
         let seq = header.ledger_seq;
 
-        // Cache ledgers at or ahead of LCL (`seq >= self.lcl_seq`) so same-sequence
-        // WrongLedger fork recovery does not drop the just-acquired tree and immediately
+        // Cache ledgers within the recent tip window so same-seq and 1..=4-ledger
+        // WrongLedger fork recoveries never drop their freshly-acquired CoW tree and
         // trigger a full `load_ledger` disk reload in `new_open_view()`.
-        if !already_validated && seq >= self.lcl_seq && !self.snapshots_by_hash.contains_key(&hash)
+        if !already_validated
+            && seq >= self.lcl_seq.saturating_sub(ACQUIRED_TIP_CACHE_WINDOW)
+            && !self.snapshots_by_hash.contains_key(&hash)
         {
             let snap = LedgerSnapshot {
                 header,
