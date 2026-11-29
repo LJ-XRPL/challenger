@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::cache::{CacheStats, LruCache};
 use crate::crc32::{crc32, crc32_chunks};
-use crate::error::NodeStoreError;
+use crate::error::{lock, NodeStoreError};
 use crate::object::{NodeObject, NODE_OBJECT_PREFIX_LEN};
-use crate::store::{extract_ledger_seq, NodeStore};
+use crate::store::{extract_ledger_seq, extract_ledger_seq_parts, NodeStore};
 
 const LOG_FILENAME: &str = "nodes.log";
 const IDX_FILENAME: &str = "nodes.idx";
@@ -92,7 +92,7 @@ pub struct FileNodeStore {
     config: FileNodeStoreConfig,
     state: RwLock<FileIndex>,
     writer: Mutex<LogWriter>,
-    cache: Mutex<LruCache<[u8; 32], NodeObject>>,
+    cache: Mutex<LruCache<[u8; 32], Arc<NodeObject>>>,
 }
 
 impl FileNodeStore {
@@ -121,69 +121,27 @@ impl FileNodeStore {
             .open(&log_path)?;
 
         let mut log_len = log_file.metadata()?.len();
-        if !existed || log_len == 0 {
+        let (entries, seq_index, log_len) = if !existed || log_len == 0 {
             log_file.seek(SeekFrom::Start(0))?;
             write_log_header(&mut log_file)?;
             log_file.sync_data()?;
 
-            let entries = HashMap::new();
-            let seq_index = HashMap::new();
+            let (entries, seq_index) = (HashMap::new(), HashMap::new());
             write_index_atomic(&idx_path, LOG_HEADER_LEN, &entries, &seq_index)?;
+            (entries, seq_index, LOG_HEADER_LEN)
+        } else {
+            validate_log_header(&mut log_file, log_len)?;
 
-            let read_file = Arc::new(File::open(&log_path)?);
-            log_file.seek(SeekFrom::End(0))?;
-            return Ok(Self {
-                dir,
-                config,
-                state: RwLock::new(FileIndex {
-                    entries,
-                    seq_index,
-                    indexed_log_end: LOG_HEADER_LEN,
-                    dirty_index: false,
-                    read_file,
-                }),
-                writer: Mutex::new(LogWriter {
-                    file: log_file,
-                    log_end: LOG_HEADER_LEN,
-                }),
-                cache: Mutex::new(LruCache::new(config.cache_capacity)),
-            });
-        }
+            let (mut indexed_log_end, mut entries, mut seq_index, mut need_index_write) =
+                match try_load_index(&idx_path, log_len) {
+                    Some((end, e, s)) => (end, e, s, false),
+                    None => (LOG_HEADER_LEN, HashMap::new(), HashMap::new(), true),
+                };
 
-        validate_log_header(&mut log_file, log_len)?;
-
-        let mut entries: HashMap<[u8; 32], IndexEntry> = HashMap::new();
-        let mut seq_index: HashMap<u32, [u8; 32]> = HashMap::new();
-        let mut indexed_log_end: u64;
-        let mut need_index_write = false;
-
-        match try_load_index(&idx_path, log_len) {
-            Some((loaded_end, loaded_entries, loaded_seqs)) => {
-                entries = loaded_entries;
-                seq_index = loaded_seqs;
-                indexed_log_end = loaded_end;
-
-                if indexed_log_end < log_len {
-                    let (valid_end, truncated) = replay_log_range(
-                        &mut log_file,
-                        indexed_log_end,
-                        log_len,
-                        &mut entries,
-                        &mut seq_index,
-                    )?;
-                    if truncated {
-                        log_file.set_len(valid_end)?;
-                        log_file.sync_data()?;
-                    }
-                    log_len = valid_end;
-                    indexed_log_end = valid_end;
-                    need_index_write = true;
-                }
-            }
-            None => {
+            if need_index_write || indexed_log_end < log_len {
                 let (valid_end, truncated) = replay_log_range(
                     &mut log_file,
-                    LOG_HEADER_LEN,
+                    indexed_log_end,
                     log_len,
                     &mut entries,
                     &mut seq_index,
@@ -196,11 +154,12 @@ impl FileNodeStore {
                 indexed_log_end = valid_end;
                 need_index_write = true;
             }
-        }
 
-        if need_index_write {
-            write_index_atomic(&idx_path, indexed_log_end, &entries, &seq_index)?;
-        }
+            if need_index_write {
+                write_index_atomic(&idx_path, indexed_log_end, &entries, &seq_index)?;
+            }
+            (entries, seq_index, log_len)
+        };
 
         log_file.seek(SeekFrom::Start(log_len))?;
         let read_file = Arc::new(File::open(&log_path)?);
@@ -211,7 +170,7 @@ impl FileNodeStore {
             state: RwLock::new(FileIndex {
                 entries,
                 seq_index,
-                indexed_log_end,
+                indexed_log_end: log_len,
                 dirty_index: false,
                 read_file,
             }),
@@ -231,11 +190,7 @@ impl FileNodeStore {
 
     /// Returns the number of unique [`NodeObject`]s indexed in this store.
     pub fn len(&self) -> Result<usize, NodeStoreError> {
-        let guard = self
-            .state
-            .read()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Ok(guard.entries.len())
+        Ok(lock(self.state.read())?.entries.len())
     }
 
     /// Returns `true` if the store contains no objects.
@@ -245,29 +200,18 @@ impl FileNodeStore {
 
     /// Returns a snapshot of bounded LRU cache statistics.
     pub fn cache_stats(&self) -> Result<CacheStats, NodeStoreError> {
-        let guard = self
-            .cache
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Ok(guard.stats())
+        Ok(lock(self.cache.lock())?.stats())
     }
 
     /// Clears the in-memory LRU read cache (useful in tests to force disk reads).
     pub fn clear_cache(&self) -> Result<(), NodeStoreError> {
-        let mut guard = self
-            .cache
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        guard.clear();
+        lock(self.cache.lock())?.clear();
         Ok(())
     }
 
     /// Scans the entire data log and validates every record's length, CRC-32, and 9-byte header.
     pub fn verify(&self) -> Result<VerifyStats, NodeStoreError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
+        let mut writer = lock(self.writer.lock())?;
         writer.file.flush()?;
         let log_end = writer.log_end;
         let log_path = self.dir.join(LOG_FILENAME);
@@ -284,9 +228,10 @@ impl FileNodeStore {
 
         let mut offset = LOG_HEADER_LEN;
         let mut record_count = 0u64;
+        let mut scratch = Vec::new();
         while offset < log_end {
-            let obj = read_and_verify_sequential_record(&mut reader, offset, log_end)?;
-            offset += (RECORD_OVERHEAD + obj.encoded_blob_len) as u64;
+            let rec = read_sequential_record(&mut reader, offset, log_end, &mut scratch)?;
+            offset += RECORD_OVERHEAD as u64 + u64::from(rec.blob_len);
             record_count += 1;
         }
 
@@ -302,10 +247,7 @@ impl FileNodeStore {
         mut visitor: impl FnMut(NodeObject) -> bool,
     ) -> Result<(), NodeStoreError> {
         let (ordered, read_file) = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
+            let guard = lock(self.state.read())?;
             let mut items: Vec<([u8; 32], IndexEntry)> =
                 guard.entries.iter().map(|(k, v)| (*k, *v)).collect();
             items.sort_by_key(|(_, entry)| entry.offset);
@@ -326,19 +268,13 @@ impl FileNodeStore {
     /// Removes `nodes.idx` *before* replacing `nodes.log` so any crash between
     /// log swap and index write triggers a clean full index rebuild on next `open()`.
     pub fn compact(&self) -> Result<CompactStats, NodeStoreError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
+        let mut writer = lock(self.writer.lock())?;
         writer.file.flush()?;
         writer.file.sync_data()?;
         let old_log_bytes = writer.log_end;
 
         let (ordered, seq_snapshot, old_read_file) = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
+            let guard = lock(self.state.read())?;
             let mut items: Vec<([u8; 32], IndexEntry)> =
                 guard.entries.iter().map(|(k, v)| (*k, *v)).collect();
             items.sort_by_key(|(_, entry)| entry.offset);
@@ -346,7 +282,6 @@ impl FileNodeStore {
         };
 
         let compact_log_path = self.dir.join("nodes.log.compact.tmp");
-        let compact_idx_path = self.dir.join("nodes.idx.compact.tmp");
         let log_path = self.dir.join(LOG_FILENAME);
         let idx_path = self.dir.join(IDX_FILENAME);
 
@@ -390,24 +325,22 @@ impl FileNodeStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(NodeStoreError::Io(e)),
         }
+        sync_dir(&self.dir)?;
 
         fs::rename(&compact_log_path, &log_path)?;
+        sync_dir(&self.dir)?;
 
         let mut new_writer_file = OpenOptions::new().read(true).write(true).open(&log_path)?;
         new_writer_file.seek(SeekFrom::Start(new_offset))?;
         let new_read_file = Arc::new(File::open(&log_path)?);
 
-        write_index_file(&compact_idx_path, new_offset, &new_entries, &seq_snapshot)?;
-        fs::rename(&compact_idx_path, &idx_path)?;
+        write_index_atomic(&idx_path, new_offset, &new_entries, &seq_snapshot)?;
 
         writer.file = new_writer_file;
         writer.log_end = new_offset;
 
         {
-            let mut state = self
-                .state
-                .write()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
+            let mut state = lock(self.state.write())?;
             state.entries = new_entries;
             state.seq_index = seq_snapshot;
             state.indexed_log_end = new_offset;
@@ -425,38 +358,25 @@ impl FileNodeStore {
 
 impl NodeStore for FileNodeStore {
     fn fetch(&self, hash: &[u8; 32]) -> Result<Option<NodeObject>, NodeStoreError> {
-        {
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
-            if let Some(obj) = cache.get(hash) {
-                return Ok(Some(obj.clone()));
-            }
+        let cached = lock(self.cache.lock())?.get(hash).map(Arc::clone);
+        if let Some(obj) = cached {
+            return Ok(Some((*obj).clone()));
         }
 
         let (entry, read_file) = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
+            let guard = lock(self.state.read())?;
             let Some(entry) = guard.entries.get(hash).copied() else {
                 return Ok(None);
             };
             (entry, Arc::clone(&guard.read_file))
         };
 
-        let obj = read_record_from_file(&read_file, hash, entry)?;
+        let shared = Arc::new(read_record_from_file(&read_file, hash, entry)?);
+        lock(self.cache.lock())?.insert(*hash, Arc::clone(&shared));
 
-        {
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
-            cache.insert(*hash, obj.clone());
-        }
-
-        Ok(Some(obj))
+        Ok(Some(
+            Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()),
+        ))
     }
 
     fn store(&self, obj: NodeObject) -> Result<(), NodeStoreError> {
@@ -468,17 +388,11 @@ impl NodeStore for FileNodeStore {
             return Ok(());
         }
 
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
+        let mut writer = lock(self.writer.lock())?;
 
         let mut to_append: Vec<(&NodeObject, u32, usize)> = Vec::new();
         {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
+            let state = lock(self.state.read())?;
             let mut batch_seen: HashSet<[u8; 32]> = HashSet::with_capacity(objs.len());
             for obj in objs {
                 if obj.data.is_empty() {
@@ -534,18 +448,22 @@ impl NodeStore for FileNodeStore {
 
         let start_offset = writer.log_end;
         writer.file.seek(SeekFrom::Start(start_offset))?;
-        writer.file.write_all(&buf)?;
-        writer.file.flush()?;
-        if self.config.sync_on_write {
-            writer.file.sync_data()?;
+        if let Err(e) = (|| -> io::Result<()> {
+            writer.file.write_all(&buf)?;
+            writer.file.flush()?;
+            if self.config.sync_on_write {
+                writer.file.sync_data()?;
+            }
+            Ok(())
+        })() {
+            let _ = writer.file.set_len(start_offset);
+            let _ = writer.file.seek(SeekFrom::Start(start_offset));
+            return Err(NodeStoreError::Io(e));
         }
         writer.log_end = cursor;
 
         {
-            let mut state = self
-                .state
-                .write()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
+            let mut state = lock(self.state.write())?;
             for (obj, entry) in &pending_entries {
                 state.entries.insert(obj.hash, *entry);
                 if let Some(seq) = extract_ledger_seq(obj) {
@@ -555,13 +473,10 @@ impl NodeStore for FileNodeStore {
             state.dirty_index = true;
         }
 
-        {
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
+        if self.config.cache_capacity > 0 {
+            let mut cache = lock(self.cache.lock())?;
             for (obj, _) in pending_entries {
-                cache.insert(obj.hash, obj.clone());
+                cache.insert(obj.hash, Arc::new(obj.clone()));
             }
         }
 
@@ -569,73 +484,49 @@ impl NodeStore for FileNodeStore {
     }
 
     fn contains(&self, hash: &[u8; 32]) -> Result<bool, NodeStoreError> {
-        let guard = self
-            .state
-            .read()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Ok(guard.entries.contains_key(hash))
+        Ok(lock(self.state.read())?.entries.contains_key(hash))
     }
 
     fn sync(&self) -> Result<(), NodeStoreError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
+        let mut writer = lock(self.writer.lock())?;
         writer.file.flush()?;
         writer.file.sync_data()?;
         let log_end = writer.log_end;
 
         let idx_path = self.dir.join(IDX_FILENAME);
-        let (entries_snapshot, seq_snapshot, should_write) = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
-            let needs = state.dirty_index || state.indexed_log_end != log_end;
-            if !needs {
+        let (entries_snapshot, seq_snapshot) = {
+            let state = lock(self.state.read())?;
+            if !state.dirty_index && state.indexed_log_end == log_end {
                 return Ok(());
             }
-            (state.entries.clone(), state.seq_index.clone(), needs)
+            (state.entries.clone(), state.seq_index.clone())
         };
 
-        if should_write {
-            write_index_atomic(&idx_path, log_end, &entries_snapshot, &seq_snapshot)?;
-            let mut state = self
-                .state
-                .write()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
-            state.indexed_log_end = log_end;
-            state.dirty_index = false;
-        }
+        write_index_atomic(&idx_path, log_end, &entries_snapshot, &seq_snapshot)?;
+        let mut state = lock(self.state.write())?;
+        state.indexed_log_end = log_end;
+        state.dirty_index = false;
 
         Ok(())
     }
 
     fn fetch_ledger_hash_by_seq(&self, seq: u32) -> Result<Option<[u8; 32]>, NodeStoreError> {
-        let guard = self
-            .state
-            .read()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Ok(guard.seq_index.get(&seq).copied())
+        Ok(lock(self.state.read())?.seq_index.get(&seq).copied())
     }
 
     fn record_ledger_seq(&self, seq: u32, hash: [u8; 32]) -> Result<(), NodeStoreError> {
-        let _writer = self
-            .writer
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
+        let _writer = lock(self.writer.lock())?;
+        let mut guard = lock(self.state.write())?;
         guard.seq_index.insert(seq, hash);
         guard.dirty_index = true;
         Ok(())
     }
 }
 
-struct VerifiedRecordMeta {
-    encoded_blob_len: usize,
+struct SequentialRecord {
+    key: [u8; 32],
+    blob_len: u32,
+    ledger_seq: Option<u32>,
 }
 
 fn write_log_header(w: &mut impl Write) -> io::Result<()> {
@@ -668,6 +559,16 @@ fn validate_log_header(file: &mut File, file_len: u64) -> Result<(), NodeStoreEr
     Ok(())
 }
 
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn write_index_atomic(
     idx_path: &Path,
     indexed_log_end: u64,
@@ -678,9 +579,7 @@ fn write_index_atomic(
     write_index_file(&tmp_path, indexed_log_end, entries, seq_index)?;
     fs::rename(&tmp_path, idx_path)?;
     if let Some(parent) = idx_path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        sync_dir(parent)?;
     }
     Ok(())
 }
@@ -805,73 +704,32 @@ fn replay_log_range(
     let mut reader = BufReader::new(log_file);
     let mut offset = start_offset;
     let mut truncated = false;
+    let mut scratch = Vec::new();
 
     while offset < log_len {
-        let remaining = log_len - offset;
-        if remaining < (RECORD_OVERHEAD as u64 + u64::from(MIN_BLOB_LEN)) {
-            truncated = true;
-            break;
-        }
-
-        let mut hdr = [0u8; 36];
-        if reader.read_exact(&mut hdr).is_err() {
-            truncated = true;
-            break;
-        }
-
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&hdr[0..32]);
-        let blob_len = u32::from_be_bytes(hdr[32..36].try_into().expect("4 bytes"));
-        let blob_len_usize = blob_len as usize;
-
-        if blob_len < MIN_BLOB_LEN || blob_len_usize > MAX_RECORD_BLOB_LEN {
-            truncated = true;
-            break;
-        }
-
-        let total_record_len = RECORD_OVERHEAD as u64 + u64::from(blob_len);
-        if total_record_len > remaining {
-            truncated = true;
-            break;
-        }
-
-        let mut blob_and_crc = vec![0u8; blob_len_usize + 4];
-        if reader.read_exact(&mut blob_and_crc).is_err() {
-            truncated = true;
-            break;
-        }
-
-        let expected_crc =
-            u32::from_be_bytes(blob_and_crc[blob_len_usize..].try_into().expect("4 bytes"));
-        let computed_crc = crc32_chunks(&[&hdr, &blob_and_crc[..blob_len_usize]]);
-        if computed_crc != expected_crc {
-            truncated = true;
-            break;
-        }
-
-        let Ok(obj) = NodeObject::decode_blob(key, &blob_and_crc[..blob_len_usize]) else {
+        let Ok(rec) = read_sequential_record(&mut reader, offset, log_len, &mut scratch) else {
             truncated = true;
             break;
         };
-
-        entries
-            .entry(key)
-            .or_insert(IndexEntry { offset, blob_len });
-        if let Some(seq) = extract_ledger_seq(&obj) {
-            seq_index.insert(seq, key);
+        entries.entry(rec.key).or_insert(IndexEntry {
+            offset,
+            blob_len: rec.blob_len,
+        });
+        if let Some(seq) = rec.ledger_seq {
+            seq_index.insert(seq, rec.key);
         }
-
-        offset += total_record_len;
+        offset += RECORD_OVERHEAD as u64 + u64::from(rec.blob_len);
     }
 
     Ok((offset, truncated))
 }
 
-fn read_and_verify_sequential_record(
+fn read_sequential_record(
     reader: &mut impl Read,
     offset: u64,
     log_end: u64,
-) -> Result<VerifiedRecordMeta, NodeStoreError> {
+    scratch: &mut Vec<u8>,
+) -> Result<SequentialRecord, NodeStoreError> {
     let remaining = log_end - offset;
     if remaining < (RECORD_OVERHEAD as u64 + u64::from(MIN_BLOB_LEN)) {
         return Err(NodeStoreError::DataCorrupt(format!(
@@ -884,8 +742,7 @@ fn read_and_verify_sequential_record(
         NodeStoreError::DataCorrupt(format!("failed reading record header at {offset}: {e}"))
     })?;
 
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&hdr[0..32]);
+    let key: [u8; 32] = hdr[0..32].try_into().expect("32 bytes");
     let blob_len = u32::from_be_bytes(hdr[32..36].try_into().expect("4 bytes"));
     let blob_len_usize = blob_len as usize;
 
@@ -901,26 +758,28 @@ fn read_and_verify_sequential_record(
         )));
     }
 
-    let mut blob_and_crc = vec![0u8; blob_len_usize + 4];
-    reader.read_exact(&mut blob_and_crc).map_err(|e| {
+    scratch.resize(blob_len_usize + 4, 0);
+    reader.read_exact(scratch).map_err(|e| {
         NodeStoreError::DataCorrupt(format!("truncated record body at {offset}: {e}"))
     })?;
 
-    let expected_crc =
-        u32::from_be_bytes(blob_and_crc[blob_len_usize..].try_into().expect("4 bytes"));
-    let computed_crc = crc32_chunks(&[&hdr, &blob_and_crc[..blob_len_usize]]);
+    let expected_crc = u32::from_be_bytes(scratch[blob_len_usize..].try_into().expect("4 bytes"));
+    let computed_crc = crc32_chunks(&[&hdr, &scratch[..blob_len_usize]]);
     if computed_crc != expected_crc {
         return Err(NodeStoreError::DataCorrupt(format!(
             "CRC-32 mismatch at offset {offset}: expected {expected_crc:#010X}, got {computed_crc:#010X}"
         )));
     }
 
-    NodeObject::decode_blob(key, &blob_and_crc[..blob_len_usize]).map_err(|e| {
-        NodeStoreError::DataCorrupt(format!("invalid NodeObject blob at offset {offset}: {e}"))
-    })?;
+    let (object_type, payload) =
+        NodeObject::parse_blob_ref(&scratch[..blob_len_usize]).map_err(|e| {
+            NodeStoreError::DataCorrupt(format!("invalid NodeObject blob at offset {offset}: {e}"))
+        })?;
 
-    Ok(VerifiedRecordMeta {
-        encoded_blob_len: blob_len_usize,
+    Ok(SequentialRecord {
+        key,
+        blob_len,
+        ledger_seq: extract_ledger_seq_parts(object_type, payload),
     })
 }
 

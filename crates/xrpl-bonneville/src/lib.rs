@@ -158,9 +158,3 @@ pub struct NodeId {
     /// Key prefix leading to the node, zero-padded.
     pub path: [u8; 32],
 }
-
-// Compile-time check: the store can be shared between reader threads.
-const _: fn() = || {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<FlatState>();
-};

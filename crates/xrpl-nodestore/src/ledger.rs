@@ -113,16 +113,12 @@ pub fn save_ledger_with_base(
     let mut tree_objs = Vec::new();
     collect_shamap_objects(state_map, prev_state_map, &mut tree_objs)?;
     collect_shamap_objects(tx_map, None, &mut tree_objs)?;
+    tree_objs.push(NodeObject::from_ledger_header(header));
 
-    if !tree_objs.is_empty() {
-        store.store_batch(&tree_objs)?;
-    }
-
-    let ledger_obj = NodeObject::from_ledger_header(header);
-    store.store(ledger_obj)?;
+    store.store_batch(&tree_objs)?;
     store.record_ledger_seq(header.ledger_seq, header.hash)?;
 
-    Ok(tree_objs.len() + 1)
+    Ok(tree_objs.len())
 }
 
 /// Loads a closed [`LedgerSnapshot`] by `ledger_hash`, returning `Ok(None)` if

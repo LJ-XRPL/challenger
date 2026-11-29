@@ -23,8 +23,8 @@ use crate::log::{
     MAX_BLOB_LEN, REC_HEADER_LEN, SEG_HEADER_LEN,
 };
 use crate::store::{lock_dir, parse_header, store_exists, FlatState, Version};
-use crate::tree::{BulkBuilder, LeafOp, UpdateOut};
-use crate::util::le_u32;
+use crate::tree::{BulkBuilder, LeafOp};
+use crate::util::{le_u32, remove_if_exists};
 use crate::{FlatStateConfig, Hash, HashIndexMode, Key};
 
 type SegFiles = [(u32, PathBuf, u64)];
@@ -443,9 +443,7 @@ impl FlatState {
                 actual: root_hash,
             });
         }
-        let objects = prev_objects + out.created_leaf.len() as u64 - out.garbage_leaf.len() as u64;
-        let inner_nodes =
-            prev_inner + out.created_inner.len() as u64 - out.garbage_inner.len() as u64;
+        let (objects, inner_nodes) = out.counts(prev_objects, prev_inner);
         if objects != e.objects || inner_nodes != e.inner_nodes {
             self.arena.rollback(&out);
             return Err(FlatStateError::corrupt(format!(
@@ -459,29 +457,13 @@ impl FlatState {
             seg.tomb_bytes += tomb_added;
             self.log.active = seg_id;
         }
-        let UpdateOut {
-            root: new_root,
-            created_inner,
-            created_leaf,
-            garbage_inner,
-            garbage_leaf,
-            ..
-        } = out;
-        self.publish(
-            Version {
-                seq: e.seq,
-                root: new_root,
-                root_hash,
-                objects: e.objects,
-                inner_nodes: e.inner_nodes,
-                header: e.header.clone(),
-                garbage_inner,
-                garbage_leaf,
-                created_inner: Vec::new(),
-                created_leaf: Vec::new(),
-            },
-            created_inner,
-            created_leaf,
+        self.publish_update(
+            e.seq,
+            out,
+            root_hash,
+            e.objects,
+            e.inner_nodes,
+            e.header.clone(),
         );
         Ok(true)
     }
@@ -619,28 +601,7 @@ impl FlatState {
         }
         self.log.active = 0;
 
-        let version = Version {
-            seq: tgt.seq,
-            root: built.root,
-            root_hash,
-            objects: built.leaves,
-            inner_nodes: built.inner,
-            header: tgt.header.clone(),
-            garbage_inner: Vec::new(),
-            garbage_leaf: Vec::new(),
-            created_inner: Vec::new(),
-            created_leaf: Vec::new(),
-        };
-        match self.cfg.hash_index {
-            HashIndexMode::Full => {
-                self.index_everything();
-                self.publish(version, Vec::new(), Vec::new());
-            }
-            HashIndexMode::Recent if built.root != NIL => {
-                self.publish(version, vec![built.root], Vec::new());
-            }
-            _ => self.publish(version, Vec::new(), Vec::new()),
-        }
+        self.publish_base(tgt.seq, built, root_hash, tgt.header.clone());
         self.restore_history(&entries)?;
         self.journal.rewrite(&entries, self.durable())?;
         Ok(())
@@ -762,13 +723,13 @@ impl FlatState {
             .find(|p| p.seq == e.prev_seq)
             .map(|p| p.header.clone())
             .unwrap_or_default();
+        let (prev_objects, prev_inner) = out.counts(objects, inner_nodes);
         self.versions.push_front(Version {
             seq: e.prev_seq,
             root: out.root,
             root_hash: e.prev_root,
-            objects: objects + out.created_leaf.len() as u64 - out.garbage_leaf.len() as u64,
-            inner_nodes: inner_nodes + out.created_inner.len() as u64
-                - out.garbage_inner.len() as u64,
+            objects: prev_objects,
+            inner_nodes: prev_inner,
             header,
             garbage_inner: Vec::new(),
             garbage_leaf: Vec::new(),
@@ -796,10 +757,7 @@ impl FlatState {
                         seg.file.set_len(seg.len)?;
                     }
                 }
-                None => match std::fs::remove_file(path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                    _ => {}
-                },
+                None => remove_if_exists(path)?,
             }
         }
         if self.durable() {

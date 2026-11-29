@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use crate::error::NodeStoreError;
+use crate::error::{lock, NodeStoreError};
 use crate::object::NodeObject;
 use crate::store::{extract_ledger_seq, NodeStore};
 
@@ -29,11 +29,7 @@ impl MemoryNodeStore {
 
     /// Returns the number of unique [`NodeObject`]s stored.
     pub fn len(&self) -> Result<usize, NodeStoreError> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Ok(guard.objects.len())
+        Ok(lock(self.inner.read())?.objects.len())
     }
 
     /// Returns `true` if the store contains no objects.
@@ -50,13 +46,8 @@ impl MemoryNodeStore {
         &self,
         mut visitor: impl FnMut(&NodeObject) -> bool,
     ) -> Result<(), NodeStoreError> {
-        let snapshot: Vec<NodeObject> = {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| NodeStoreError::LockPoisoned)?;
-            guard.objects.values().cloned().collect()
-        };
+        let snapshot: Vec<NodeObject> =
+            lock(self.inner.read())?.objects.values().cloned().collect();
         for obj in &snapshot {
             if !visitor(obj) {
                 break;
@@ -78,11 +69,7 @@ impl MemoryNodeStore {
 
 impl NodeStore for MemoryNodeStore {
     fn fetch(&self, hash: &[u8; 32]) -> Result<Option<NodeObject>, NodeStoreError> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Ok(guard.objects.get(hash).cloned())
+        Ok(lock(self.inner.read())?.objects.get(hash).cloned())
     }
 
     fn store(&self, obj: NodeObject) -> Result<(), NodeStoreError> {
@@ -91,11 +78,7 @@ impl NodeStore for MemoryNodeStore {
                 "NodeObject payload cannot be empty".to_owned(),
             ));
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Self::insert_if_absent(&mut guard, obj);
+        Self::insert_if_absent(&mut *lock(self.inner.write())?, obj);
         Ok(())
     }
 
@@ -110,10 +93,7 @@ impl NodeStore for MemoryNodeStore {
         if objs.is_empty() {
             return Ok(());
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
+        let mut guard = lock(self.inner.write())?;
         for obj in objs {
             Self::insert_if_absent(&mut guard, obj.clone());
         }
@@ -121,27 +101,15 @@ impl NodeStore for MemoryNodeStore {
     }
 
     fn contains(&self, hash: &[u8; 32]) -> Result<bool, NodeStoreError> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Ok(guard.objects.contains_key(hash))
+        Ok(lock(self.inner.read())?.objects.contains_key(hash))
     }
 
     fn fetch_ledger_hash_by_seq(&self, seq: u32) -> Result<Option<[u8; 32]>, NodeStoreError> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Ok(guard.seq_index.get(&seq).copied())
+        Ok(lock(self.inner.read())?.seq_index.get(&seq).copied())
     }
 
     fn record_ledger_seq(&self, seq: u32, hash: [u8; 32]) -> Result<(), NodeStoreError> {
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        guard.seq_index.insert(seq, hash);
+        lock(self.inner.write())?.seq_index.insert(seq, hash);
         Ok(())
     }
 }

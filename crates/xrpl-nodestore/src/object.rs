@@ -153,13 +153,8 @@ impl NodeObject {
         out.extend_from_slice(&self.data);
     }
 
-    /// Decodes a 9-byte prefixed blob into a [`NodeObject`] keyed by `hash`.
-    ///
-    /// Matches `rippled::NodeStore::DecodedBlob`:
-    /// - Bytes `0..8` are ignored (legacy unused ledger sequence slot).
-    /// - Byte `8` must be a valid [`NodeObjectType`] (`0..=4`).
-    /// - Payload `bytes[9..]` must be non-empty (`bytes.len() > 9`).
-    pub fn decode_blob(hash: [u8; 32], bytes: &[u8]) -> Result<Self, NodeStoreError> {
+    /// Validates a 9-byte prefixed blob and returns `(object_type, payload)` without copying.
+    pub(crate) fn parse_blob_ref(bytes: &[u8]) -> Result<(NodeObjectType, &[u8]), NodeStoreError> {
         if bytes.len() < NODE_OBJECT_PREFIX_LEN {
             return Err(NodeStoreError::InvalidBlob(format!(
                 "blob shorter than 9-byte NodeObject header: {} bytes",
@@ -172,10 +167,21 @@ impl NodeObject {
             ));
         }
         let object_type = NodeObjectType::from_u8(bytes[8])?;
+        Ok((object_type, &bytes[NODE_OBJECT_PREFIX_LEN..]))
+    }
+
+    /// Decodes a 9-byte prefixed blob into a [`NodeObject`] keyed by `hash`.
+    ///
+    /// Matches `rippled::NodeStore::DecodedBlob`:
+    /// - Bytes `0..8` are ignored (legacy unused ledger sequence slot).
+    /// - Byte `8` must be a valid [`NodeObjectType`] (`0..=4`).
+    /// - Payload `bytes[9..]` must be non-empty (`bytes.len() > 9`).
+    pub fn decode_blob(hash: [u8; 32], bytes: &[u8]) -> Result<Self, NodeStoreError> {
+        let (object_type, payload) = Self::parse_blob_ref(bytes)?;
         Ok(Self {
             object_type,
             hash,
-            data: bytes[NODE_OBJECT_PREFIX_LEN..].to_vec(),
+            data: payload.to_vec(),
         })
     }
 }

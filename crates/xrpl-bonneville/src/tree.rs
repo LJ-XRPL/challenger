@@ -55,6 +55,13 @@ impl UpdateOut {
             ..Self::default()
         }
     }
+
+    pub(crate) fn counts(&self, prev_objects: u64, prev_inner: u64) -> (u64, u64) {
+        (
+            prev_objects + self.created_leaf.len() as u64 - self.garbage_leaf.len() as u64,
+            prev_inner + self.created_inner.len() as u64 - self.garbage_inner.len() as u64,
+        )
+    }
 }
 
 impl Arena {
@@ -180,20 +187,32 @@ impl Arena {
     /// compressed (`hash || branch` per child, type 3) below 12 children,
     /// otherwise full (16 hashes, type 2).
     pub(crate) fn inner_wire(&self, n: u32) -> Vec<u8> {
-        let hashes = self.child_hashes(n);
-        let mask = self.inner(n).mask();
+        let view = self.inner(n);
+        let mask = view.mask();
         let count = mask.count_ones() as usize;
         if count < xrpl_shamap::FULL_INNER_WIRE_THRESHOLD {
+            let leaf_mask = view.leaf_mask();
             let mut out = Vec::with_capacity(count * 33 + 1);
-            for (b, h) in hashes.iter().enumerate() {
-                if mask & (1 << b) != 0 {
-                    out.extend_from_slice(h);
-                    out.push(b as u8);
-                }
+            let mut bits = mask;
+            let mut i = 0;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as u8;
+                let bit = 1u16 << b;
+                let c = view.child(i);
+                i += 1;
+                let h = if leaf_mask & bit != 0 {
+                    self.leaf_hash(c)
+                } else {
+                    self.inner(c).hash()
+                };
+                out.extend_from_slice(&h);
+                out.push(b);
+                bits &= bits - 1;
             }
             out.push(xrpl_shamap::WIRE_TYPE_COMPRESSED_INNER);
             out
         } else {
+            let hashes = self.child_hashes(n);
             let mut out = Vec::with_capacity(16 * 32 + 1);
             for h in &hashes {
                 out.extend_from_slice(h);

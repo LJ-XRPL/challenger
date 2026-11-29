@@ -542,10 +542,7 @@ impl Log {
     /// Forgets segment `id` and deletes its file.
     pub(crate) fn remove_segment(&mut self, id: u32) -> io::Result<()> {
         self.forget_segment(id);
-        match std::fs::remove_file(segment_path(&self.dir, id)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        crate::util::remove_if_exists(&segment_path(&self.dir, id))
     }
 
     /// Sum of committed segment lengths.

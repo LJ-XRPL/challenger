@@ -42,15 +42,17 @@ pub trait NodeStore: Send + Sync {
 /// canonical 122-byte `LWR\0 || 118B` header.
 #[must_use]
 pub(crate) fn extract_ledger_seq(obj: &NodeObject) -> Option<u32> {
-    if obj.object_type != NodeObjectType::HotLedger {
+    extract_ledger_seq_parts(obj.object_type, &obj.data)
+}
+
+#[must_use]
+pub(crate) fn extract_ledger_seq_parts(object_type: NodeObjectType, data: &[u8]) -> Option<u32> {
+    if object_type != NodeObjectType::HotLedger
+        || data.len() != LEDGER_HEADER_PREFIXED_LEN
+        || data[..4] != HashPrefix::LedgerMaster.as_bytes()
+    {
         return None;
     }
-    if obj.data.len() != LEDGER_HEADER_PREFIXED_LEN {
-        return None;
-    }
-    if obj.data[..4] != HashPrefix::LedgerMaster.as_bytes() {
-        return None;
-    }
-    let bytes: [u8; 4] = obj.data[4..8].try_into().ok()?;
+    let bytes: [u8; 4] = data[4..8].try_into().ok()?;
     Some(u32::from_be_bytes(bytes))
 }
