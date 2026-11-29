@@ -12,8 +12,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use xrpl_codec::{
-    deserialize_with_options, serialize_for_signing, sf, verify_validation_signature, STAmount,
-    STObject,
+    deserialize_with_options, read_vl, serialize_for_signing, sf, verify_validation_signature,
+    STAmount, STObject,
 };
 use xrpl_crypto::{sha512_half_chunks, AccountId, HashPrefix, NodePublicKey};
 use xrpl_shamap::{
@@ -253,6 +253,25 @@ pub struct StateEntryProof {
     pub quorum_validated: bool,
     /// Decoded `STObject` if included, or `None` if proven excluded.
     pub entry: Option<STObject>,
+    /// Number of SHAMap nodes hashed along the proof path.
+    pub path_depth: usize,
+}
+
+/// Verified transaction + metadata SHAMap proof against `header.tx_hash`.
+#[derive(Debug, Clone)]
+pub struct TxEntryProof {
+    /// Verified ledger header.
+    pub header: LedgerHeader,
+    /// Whether the header has reached >= 80% UNL quorum.
+    pub quorum_validated: bool,
+    /// Decoded transaction `STObject` if included, or `None` if proven excluded.
+    pub tx: Option<STObject>,
+    /// Decoded `TransactionMetaData` `STObject` if included.
+    pub meta: Option<STObject>,
+    /// Raw canonical transaction bytes if included.
+    pub raw_tx: Option<Vec<u8>>,
+    /// Raw canonical metadata bytes if included.
+    pub raw_meta: Option<Vec<u8>>,
     /// Number of SHAMap nodes hashed along the proof path.
     pub path_depth: usize,
 }
@@ -583,6 +602,140 @@ impl LightVerifier {
             quorum_validated: self.quorum_ledgers.contains(&header.hash),
             header,
             entry,
+            path_depth: path.len(),
+        })
+    }
+
+    /// Returns up to `limit` most-recent quorum-validated headers (descending by `ledger_seq`).
+    #[must_use]
+    pub fn recent_quorum_headers(&self, limit: usize) -> Vec<LedgerHeader> {
+        let mut out: Vec<LedgerHeader> = self
+            .headers
+            .values()
+            .filter(|h| self.quorum_ledgers.contains(&h.hash))
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.ledger_seq));
+        out.truncate(limit);
+        out
+    }
+
+    /// Verifies a 16-way SHAMap Merkle proof for a transaction `tx_hash` against `header.tx_hash`.
+    pub fn verify_tx_proof_bytes(
+        &self,
+        ledger_hash: &[u8; 32],
+        ledger_header_bytes: Option<&[u8]>,
+        tx_hash: &[u8; 32],
+        path: &[Vec<u8>],
+    ) -> Result<TxEntryProof, LightError> {
+        let header = if let Some(raw) = ledger_header_bytes {
+            let h = decode_header_bytes(raw)?;
+            if h.hash != *ledger_hash {
+                return Err(LightError::Verification(
+                    "ledger header hash does not match requested ledger_hash".to_owned(),
+                ));
+            }
+            h
+        } else {
+            self.headers.get(ledger_hash).cloned().ok_or_else(|| {
+                LightError::NotReady("ledger header not yet verified".to_owned())
+            })?
+        };
+
+        // Empty transaction tree (zero tx_hash): proven absent with empty path.
+        if header.tx_hash == [0u8; 32] {
+            return Ok(TxEntryProof {
+                quorum_validated: self.quorum_ledgers.contains(&header.hash),
+                header,
+                tx: None,
+                meta: None,
+                raw_tx: None,
+                raw_meta: None,
+                path_depth: path.len(),
+            });
+        }
+
+        let inclusion_proof = SHAMapProof {
+            kind: SHAMapKind::TransactionWithMeta,
+            key: *tx_hash,
+            path: path.to_vec(),
+            outcome: SHAMapProofOutcome::Included,
+        };
+
+        let leaf_data = match inclusion_proof.verify(&header.tx_hash) {
+            Ok(Some(data)) => Some(data),
+            _ => {
+                let empty_proof = SHAMapProof {
+                    kind: SHAMapKind::TransactionWithMeta,
+                    key: *tx_hash,
+                    path: path.to_vec(),
+                    outcome: SHAMapProofOutcome::ExcludedEmptyBranch,
+                };
+                if empty_proof.verify(&header.tx_hash).is_ok() {
+                    None
+                } else {
+                    let divergent_ok = path.first().and_then(|blob| {
+                        match xrpl_shamap::DecodedNode::from_wire_bytes(blob).ok()? {
+                            xrpl_shamap::DecodedNode::Leaf { key: found_key, .. }
+                                if found_key != *tx_hash =>
+                            {
+                                let div = SHAMapProof {
+                                    kind: SHAMapKind::TransactionWithMeta,
+                                    key: *tx_hash,
+                                    path: path.to_vec(),
+                                    outcome: SHAMapProofOutcome::ExcludedDivergentLeaf {
+                                        found_key,
+                                    },
+                                };
+                                div.verify(&header.tx_hash).ok()
+                            }
+                            _ => None,
+                        }
+                    });
+                    if divergent_ok.is_some() {
+                        None
+                    } else {
+                        return Err(LightError::Verification(
+                            "SHAMap Merkle proof verification failed against transaction_hash"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        let (tx, meta, raw_tx, raw_meta) = match leaf_data {
+            Some(blob) => {
+                let mut cur = blob.as_slice();
+                let tx_bytes = read_vl(&mut cur).map_err(|e| {
+                    LightError::Verification(format!("failed to read tx VL prefix: {e}"))
+                })?;
+                let meta_bytes = read_vl(&mut cur).map_err(|e| {
+                    LightError::Verification(format!("failed to read meta VL prefix: {e}"))
+                })?;
+                let tx_obj = deserialize_with_options(tx_bytes, false).map_err(|e| {
+                    LightError::Verification(format!("failed to decode verified tx: {e}"))
+                })?;
+                let meta_obj = deserialize_with_options(meta_bytes, false).map_err(|e| {
+                    LightError::Verification(format!("failed to decode verified meta: {e}"))
+                })?;
+                (
+                    Some(tx_obj),
+                    Some(meta_obj),
+                    Some(tx_bytes.to_vec()),
+                    Some(meta_bytes.to_vec()),
+                )
+            }
+            None => (None, None, None, None),
+        };
+
+        Ok(TxEntryProof {
+            quorum_validated: self.quorum_ledgers.contains(&header.hash),
+            header,
+            tx,
+            meta,
+            raw_tx,
+            raw_meta,
             path_depth: path.len(),
         })
     }

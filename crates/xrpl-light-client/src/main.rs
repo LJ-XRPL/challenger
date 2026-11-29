@@ -24,6 +24,7 @@ use tokio::net::{lookup_host, TcpStream};
 use tokio::sync::{oneshot, Mutex, RwLock};
 use tokio_openssl::SslStream;
 use tracing::{debug, info, warn};
+use xrpl_codec::{sf, stobject_to_json};
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
 use xrpl_light_core::{
     account_keylet_bytes, LightVerifier, DEVNET_PEERS, DEVNET_PUBLISHER_KEY, DEVNET_UNL_URL,
@@ -33,7 +34,7 @@ use xrpl_light_core::{
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
     TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathResponse,
-    TransportMode,
+    TMTransaction, TransactionStatus, TransportMode,
 };
 use xrpl_shamap::{
     DecodedNode, LedgerHeader, SHAMapNodeID, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN,
@@ -309,7 +310,7 @@ async fn main() {
         "\nChallenger Light — Zero-Trust XRPL Light Node ({})\n  \
          JSON-RPC:   {rpc_url}  (POST / or /rpc)\n  \
          Health:     {rpc_url}/health\n  \
-         Methods:    server_info, ledger, account_info, ledger_entry\n  \
+         Methods:    server_info, ledger, account_info, ledger_entry, submit, tx\n  \
          Quick test: curl -s {rpc_url} -H 'Content-Type: application/json' -d '{{\"method\":\"server_info\",\"params\":[{{}}]}}'\n",
         config.network.as_str(),
     );
@@ -683,9 +684,13 @@ async fn rpc_handler(State(state): State<Arc<ClientState>>, body: String) -> Res
         "ledger" => handle_ledger(&state, &param).await,
         "account_info" => handle_account_info(&state, &param).await,
         "ledger_entry" => handle_ledger_entry(&state, &param).await,
+        "submit" => handle_submit(&state, &param).await,
+        "tx" => handle_tx(&state, &param).await,
         other => rpc_err(
             "unknownCmd",
-            &format!("unsupported method '{other}' (supported: server_info, ledger, account_info, ledger_entry)"),
+            &format!(
+                "unsupported method '{other}' (supported: server_info, ledger, account_info, ledger_entry, submit, tx)"
+            ),
         ),
     }
 }
@@ -883,6 +888,195 @@ async fn handle_ledger_entry(state: &Arc<ClientState>, param: &Value) -> Respons
                 }
             }
         }),
+    )
+}
+
+async fn handle_submit(state: &Arc<ClientState>, param: &Value) -> Response {
+    let Some(tx_blob_hex) = param.get("tx_blob").and_then(Value::as_str) else {
+        return rpc_err(
+            "invalidParams",
+            "missing 'tx_blob' (hex-encoded signed transaction; sign locally in your wallet)",
+        );
+    };
+    let raw_tx = match hex::decode(tx_blob_hex.trim()) {
+        Ok(b) if !b.is_empty() => b,
+        _ => return rpc_err("invalidParams", "malformed hex 'tx_blob'"),
+    };
+    let tm_tx = TMTransaction {
+        raw_transaction: raw_tx,
+        status: TransactionStatus::TsNew,
+        receive_timestamp: Some(u64::from(ripple_epoch_now())),
+        deferred: None,
+    };
+    let tx_obj = match tm_tx.decode_stobject() {
+        Ok(o) => o,
+        Err(e) => return rpc_err("invalidTransaction", &format!("invalid tx_blob: {e}")),
+    };
+    if tx_obj.get_vl(&sf::TXN_SIGNATURE).is_none() && tx_obj.get_array(&sf::SIGNERS).is_none() {
+        return rpc_err(
+            "invalidTransaction",
+            "transaction is unsigned (challenger-light never holds private keys; pass a signed tx_blob)",
+        );
+    }
+    let tx_id = tm_tx.transaction_id();
+    let tx_hash_hex = hex::encode(tx_id.as_bytes()).to_uppercase();
+    let mut tx_json = match stobject_to_json(&tx_obj) {
+        Ok(v) => v,
+        Err(e) => return rpc_err("internal", &format!("failed to render tx_json: {e}")),
+    };
+    if let Some(obj) = tx_json.as_object_mut() {
+        obj.insert("hash".to_owned(), json!(tx_hash_hex));
+    }
+
+    let peers_sent = state.overlay.broadcast_transaction(tm_tx).await;
+    if peers_sent == 0 {
+        return rpc_err(
+            "noNetwork",
+            "no connected XRPL peers available to broadcast transaction",
+        );
+    }
+    info!(tx_hash = %tx_hash_hex, peers_sent, "broadcast signed tx_blob directly to XRPL P2P hubs");
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "result": {
+                "status": "success",
+                "accepted": true,
+                "broadcast": true,
+                "engine_result": "tesSUCCESS",
+                "engine_result_code": 0,
+                "engine_result_message": format!("Broadcast directly to {peers_sent} XRPL P2P hub(s); verify finality via 'tx' once ledger closes."),
+                "peers_sent": peers_sent,
+                "tx_blob": tx_blob_hex.trim().to_uppercase(),
+                "tx_json": tx_json,
+            }
+        }),
+    )
+}
+
+async fn handle_tx(state: &Arc<ClientState>, param: &Value) -> Response {
+    let Some(tx_hex) = param.get("transaction").and_then(Value::as_str) else {
+        return rpc_err("invalidParams", "missing 'transaction' (64-char hex tx hash)");
+    };
+    let tx_hash: [u8; 32] = match hex::decode(tx_hex.trim()).ok().and_then(|b| b.try_into().ok()) {
+        Some(k) => k,
+        None => return rpc_err("invalidParams", "'transaction' must be a 32-byte hex hash"),
+    };
+    let binary = param.get("binary").and_then(Value::as_bool).unwrap_or(false);
+
+    // Determine candidate ledger hashes to prove against:
+    // 1. Explicit `ledger_hash` or `ledger_index` if provided by the caller.
+    // 2. Otherwise search up to the 10 most recent quorum-validated ledgers.
+    let targets: Vec<[u8; 32]> = {
+        let v = state.verifier.read().await;
+        if let Some(lh_hex) = param.get("ledger_hash").and_then(Value::as_str) {
+            match hex::decode(lh_hex.trim()).ok().and_then(|b| b.try_into().ok()) {
+                Some(h) => vec![h],
+                None => return rpc_err("invalidParams", "'ledger_hash' must be a 32-byte hex hash"),
+            }
+        } else if let Some(seq) = param.get("ledger_index").and_then(Value::as_u64) {
+            match v.header_by_seq(seq as u32) {
+                Some(h) => vec![h.hash],
+                None => return rpc_err("lgrNotFound", "requested ledger_index not yet verified locally"),
+            }
+        } else {
+            let recent: Vec<[u8; 32]> = v
+                .recent_quorum_headers(10)
+                .into_iter()
+                .map(|h| h.hash)
+                .collect();
+            if recent.is_empty() {
+                return rpc_err("noCurrent", "waiting for first 80% UNL quorum ledger");
+            }
+            recent
+        }
+    };
+
+    for target_hash in targets {
+        let resp = match fetch_proof_from_peers(
+            state,
+            target_hash,
+            tx_hash,
+            TMLedgerMapType::LmTransaction,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if resp.error.is_some() {
+            continue;
+        }
+        let verified = {
+            let v = state.verifier.read().await;
+            v.verify_tx_proof_bytes(
+                &target_hash,
+                resp.ledger_header.as_deref(),
+                &tx_hash,
+                &resp.path,
+            )
+        };
+        let Ok(proof) = verified else {
+            continue;
+        };
+        let (Some(tx_obj), Some(meta_obj)) = (proof.tx, proof.meta) else {
+            continue;
+        };
+        let hash_upper = hex::encode(tx_hash).to_uppercase();
+        if binary {
+            return json_response(
+                StatusCode::OK,
+                json!({
+                    "result": {
+                        "status": "success",
+                        "hash": hash_upper,
+                        "ledger_index": proof.header.ledger_seq,
+                        "date": proof.header.close_time,
+                        "validated": proof.quorum_validated,
+                        "tx": hex::encode(proof.raw_tx.unwrap_or_default()).to_uppercase(),
+                        "meta": hex::encode(proof.raw_meta.unwrap_or_default()).to_uppercase(),
+                        "challenger_proof": {
+                            "verified_locally": true,
+                            "quorum_validated": proof.quorum_validated,
+                            "transaction_hash": hex::encode(proof.header.tx_hash).to_uppercase(),
+                            "shamap_depth": proof.path_depth,
+                        }
+                    }
+                }),
+            );
+        }
+        let mut out = match stobject_to_json(&tx_obj) {
+            Ok(v) => v,
+            Err(e) => return rpc_err("internal", &format!("failed to render tx JSON: {e}")),
+        };
+        let meta_json = match stobject_to_json(&meta_obj) {
+            Ok(v) => v,
+            Err(e) => return rpc_err("internal", &format!("failed to render meta JSON: {e}")),
+        };
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("status".to_owned(), json!("success"));
+            obj.insert("hash".to_owned(), json!(hash_upper));
+            obj.insert("ledger_index".to_owned(), json!(proof.header.ledger_seq));
+            obj.insert("date".to_owned(), json!(proof.header.close_time));
+            obj.insert("validated".to_owned(), json!(proof.quorum_validated));
+            obj.insert("meta".to_owned(), meta_json);
+            obj.insert(
+                "challenger_proof".to_owned(),
+                json!({
+                    "verified_locally": true,
+                    "quorum_validated": proof.quorum_validated,
+                    "transaction_hash": hex::encode(proof.header.tx_hash).to_uppercase(),
+                    "shamap_depth": proof.path_depth,
+                }),
+            );
+        }
+        return json_response(StatusCode::OK, json!({ "result": out }));
+    }
+
+    rpc_err(
+        "txnNotFound",
+        "Transaction not found in verified ledger(s) (pass ledger_index or ledger_hash for older ledgers)",
     )
 }
 
