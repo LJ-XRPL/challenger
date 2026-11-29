@@ -163,7 +163,7 @@ fn adjust_owner_count_sponsored(
 
 /// `decreaseOwnerCountForObject`: the object's `sfSponsor` (when that account exists) is the
 /// reserve sponsor whose counters are released alongside `account`'s owner count.
-fn decrease_owner_count_for_object(
+pub(crate) fn decrease_owner_count_for_object(
     view: &mut dyn ApplyView,
     account: &AccountId,
     object: &STObject,

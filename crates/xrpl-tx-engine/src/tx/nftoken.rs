@@ -414,6 +414,130 @@ pub fn insert_token(
     Ok(TER::TesSuccess)
 }
 
+/// Peeks an `NFTokenPage`, treating a key that holds another entry type as absent, the way
+/// `rippled`'s `ApplyView::peek` returns `nullptr` when the keylet check fails.
+fn peek_nft_page(
+    view: &mut dyn ApplyView,
+    key: Hash256,
+) -> Result<Option<STObject>, TxEngineError> {
+    match view.peek(&Keylet::new(key, LedgerEntryType::NFTokenPage)) {
+        Err(TxEngineError::LedgerEntryTypeMismatch { .. }) => Ok(None),
+        other => other,
+    }
+}
+
+/// Rebuilds the `NextPageMin` / `PreviousPageMin` links of `owner`'s `NFTokenPage` directory
+/// and moves a misplaced last page to the final page key
+/// (`NFTokenHelpers.cpp::nft::repairNFTokenDirectoryLinks`).
+///
+/// Returns `true` if any page was changed.
+pub fn repair_nftoken_directory_links(
+    view: &mut dyn ApplyView,
+    owner: &AccountId,
+) -> Result<bool, TxEngineError> {
+    let mut did_repair = false;
+
+    let last = Keylet::nftoken_page_max(owner);
+    let limit = u256_next(&last.key);
+
+    let mut page_key = view
+        .succ(&Keylet::nftoken_page_min(owner).key, limit.as_ref())
+        .unwrap_or(last.key);
+    let Some(mut page) = peek_nft_page(view, page_key)? else {
+        return Ok(did_repair);
+    };
+
+    if page_key == last.key {
+        // There's only one page in this entire directory. There should be no links on it.
+        let next_present = page.contains(&sf::NEXT_PAGE_MIN);
+        let prev_present = page.contains(&sf::PREVIOUS_PAGE_MIN);
+        if next_present || prev_present {
+            did_repair = true;
+            page.remove(&sf::PREVIOUS_PAGE_MIN);
+            page.remove(&sf::NEXT_PAGE_MIN);
+            view.update(page_key, page)?;
+        }
+        return Ok(did_repair);
+    }
+
+    // First page is not the same as last page. The first page should not have a previous link.
+    if page.contains(&sf::PREVIOUS_PAGE_MIN) {
+        did_repair = true;
+        page.remove(&sf::PREVIOUS_PAGE_MIN);
+        view.update(page_key, page.clone())?;
+    }
+
+    let mut final_page: Option<STObject> = None;
+    loop {
+        let after_page = u256_next(&page_key).ok_or_else(|| {
+            TxEngineError::CorruptLedgerState("NFTokenPage key overflow".to_string())
+        })?;
+        let next_key = view.succ(&after_page, limit.as_ref()).unwrap_or(last.key);
+        let Some(mut next_page) = peek_nft_page(view, next_key)? else {
+            break;
+        };
+
+        if page.get_h256(&sf::NEXT_PAGE_MIN) != Some(next_key) {
+            did_repair = true;
+            page.set_h256(sf::NEXT_PAGE_MIN, next_key)?;
+            view.update(page_key, page.clone())?;
+        }
+
+        if next_page.get_h256(&sf::PREVIOUS_PAGE_MIN) != Some(page_key) {
+            did_repair = true;
+            next_page.set_h256(sf::PREVIOUS_PAGE_MIN, page_key)?;
+            view.update(next_key, next_page.clone())?;
+        }
+
+        if next_key == last.key {
+            final_page = Some(next_page);
+            break;
+        }
+
+        page = next_page;
+        page_key = next_key;
+    }
+
+    let Some(mut final_page) = final_page else {
+        // `page` is the owner's last page but it does not sit at the final page key. Move its
+        // contents into a page at the final key. The owner count does not change: one page is
+        // added and the misplaced one is removed.
+        did_repair = true;
+        let mut moved = STObject::new();
+        moved.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage.as_u16())?;
+        moved.set_u32(sf::FLAGS, 0)?;
+        moved.set_array(
+            sf::NFTOKENS,
+            page.get_array(&sf::NFTOKENS)
+                .cloned()
+                .unwrap_or_else(STArray::new),
+        )?;
+
+        if let Some(prev_link) = page.get_h256(&sf::PREVIOUS_PAGE_MIN) {
+            moved.set_h256(sf::PREVIOUS_PAGE_MIN, prev_link)?;
+
+            // Also fix up the NextPageMin link in the new previous page.
+            let Some(mut new_prev) = peek_nft_page(view, prev_link)? else {
+                return Err(TxEngineError::CorruptLedgerState(format!(
+                    "NFTokenPage directory for {owner:?} cannot be repaired. Unexpected link problem."
+                )));
+            };
+            new_prev.set_h256(sf::NEXT_PAGE_MIN, last.key)?;
+            view.update(prev_link, new_prev)?;
+        }
+        view.erase(page_key, page)?;
+        view.insert(last.key, moved)?;
+        return Ok(did_repair);
+    };
+
+    if final_page.contains(&sf::NEXT_PAGE_MIN) {
+        did_repair = true;
+        final_page.remove(&sf::NEXT_PAGE_MIN);
+        view.update(last.key, final_page)?;
+    }
+    Ok(did_repair)
+}
+
 fn merge_pages(
     view: &mut dyn ApplyView,
     p1_key: Hash256,
