@@ -1238,22 +1238,39 @@ impl Transactor for VaultDeposit {
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
         let owner = vault.get_account(&sf::OWNER);
+        let tok_k = Keylet::mptoken(&Keylet::mptoken_issuance(&share_id).key, &account);
         if vault.is_flag(LSF_VAULT_PRIVATE) && Some(account) != owner {
-            let ter = mptoken_issuer_authorize(ctx.view, &share_id, &pseudo, &account)?;
-            if !ter.is_tes_success() {
-                return Ok(ter);
+            if issuance.contains(&sf::DOMAIN_ID) {
+                // Authorized by PermissionedDomain (`enforceMPTokenAuthorization`):
+                // create the MPToken if absent, without setting `lsfMPTAuthorized`.
+                if ctx.view.read(&tok_k)?.is_none() {
+                    let ter =
+                        mptoken_holder_create(ctx.view, ctx.pre_fee_balance, &share_id, &account)?;
+                    if !ter.is_tes_success() {
+                        return Ok(ter);
+                    }
+                }
+            } else {
+                let Some(tok) = ctx.view.read(&tok_k)? else {
+                    return Ok(TER::TecNoAuth);
+                };
+                if !tok.is_flag(LSF_MPT_AUTHORIZED) {
+                    return Ok(TER::TecNoAuth);
+                }
             }
-        } else if ctx
-            .view
-            .read(&Keylet::mptoken(
-                &Keylet::mptoken_issuance(&share_id).key,
-                &account,
-            ))?
-            .is_none()
-        {
-            let ter = mptoken_holder_create(ctx.view, ctx.pre_fee_balance, &share_id, &account)?;
-            if !ter.is_tes_success() {
-                return Ok(ter);
+        } else {
+            if ctx.view.read(&tok_k)?.is_none() {
+                let ter =
+                    mptoken_holder_create(ctx.view, ctx.pre_fee_balance, &share_id, &account)?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
+            }
+            if vault.is_flag(LSF_VAULT_PRIVATE) {
+                let ter = mptoken_issuer_authorize(ctx.view, &share_id, &pseudo, &account)?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
             }
         }
 
