@@ -2040,3 +2040,112 @@ async fn five_validator_subsecond_consensus_benchmark() {
         node.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn five_validator_subsecond_consensus_isolated_under_rpc_flood() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let dir = TempClusterDir::new("subsecond_rpc_flood");
+    let fast_parms = xrpl_consensus::ConsensusParms {
+        ledger_idle_interval_ms: 250,
+        enforce_resolution_idle_floor: false,
+        ledger_min_close_ms: 150,
+        ledger_min_consensus_ms: 150,
+        av_min_rounds: 1,
+        ..xrpl_consensus::ConsensusParms::rippled_modern()
+    };
+
+    let mut configs = Vec::with_capacity(5);
+    for i in 0..5 {
+        let mut cfg = make_node_config(
+            dir.0.join(format!("node{i}")),
+            &format!("flood-val-{i}"),
+            false,
+            true,
+        );
+        cfg.quorum_override = Some(4);
+        cfg.consensus_parms_override = Some(fast_parms.clone());
+        configs.push(cfg);
+    }
+    let unl: Vec<_> = configs.iter().map(|c| c.node_public_key).collect();
+    for cfg in &mut configs {
+        cfg.validators = unl.clone();
+    }
+
+    let mut running = Vec::with_capacity(5);
+    for cfg in &configs {
+        running.push(ValidatorNode::start(cfg.clone()).await.unwrap());
+    }
+    for i in 0..running.len() {
+        for j in (i + 1)..running.len() {
+            let addr = running[j].handle().peer_addr();
+            let _ = running[i].handle().connect_peer(addr).await;
+        }
+    }
+    let handles: Vec<_> = running.iter().map(RunningValidator::handle).collect();
+
+    let _ = wait_cluster_converged(&handles, 2, 10).await;
+
+    // Continuously flood node0 with concurrent RPC & telemetry calls while consensus runs.
+    let stop = Arc::new(AtomicBool::new(false));
+    let rpc_completed = Arc::new(AtomicU64::new(0));
+    let mut flood_tasks = Vec::new();
+    for worker in 0..4usize {
+        let h = handles[0].clone();
+        let stop_flag = Arc::clone(&stop);
+        let counter = Arc::clone(&rpc_completed);
+        flood_tasks.push(tokio::spawn(async move {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let ok = match worker % 3 {
+                    0 => h.call_rpc("server_info", json!({})).await.is_ok(),
+                    1 => h.telemetry().await.is_ok(),
+                    _ => h.call_rpc("consensus_info", json!({})).await.is_ok(),
+                };
+                if ok {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    let bench_ledgers = 10u32;
+    let target_seq = 2 + bench_ledgers;
+    let started = Instant::now();
+    let _ = wait_cluster_converged(&handles, target_seq, 15).await;
+    let elapsed = started.elapsed();
+
+    stop.store(true, Ordering::Relaxed);
+    for task in flood_tasks {
+        let _ = task.await;
+    }
+
+    let ms_per_ledger = elapsed.as_secs_f64() * 1_000.0 / f64::from(bench_ledgers);
+    let total_rpcs = rpc_completed.load(Ordering::Relaxed);
+    let tele = handles[0].telemetry().await.unwrap();
+    eprintln!(
+        "[isolation-bench] 5-validator TLS under RPC flood ({total_rpcs} RPCs): {bench_ledgers} ledgers in {:.2}s ({:.1} ms/ledger), last_close={}ms, max_stall={}ms, disk_reloads={}",
+        elapsed.as_secs_f64(),
+        ms_per_ledger,
+        tele.runtime.last_close_ledger_ms,
+        tele.runtime.event_loop_max_stall_ms,
+        tele.nodestore.load_ledger_from_disk_total,
+    );
+
+    assert!(
+        total_rpcs >= 50,
+        "expected heavy concurrent RPC traffic during isolation test, got {total_rpcs}"
+    );
+    assert!(
+        ms_per_ledger < 1_000.0,
+        "consensus slowed past 1s/ledger under RPC flood: {ms_per_ledger:.1} ms/ledger"
+    );
+    assert_eq!(
+        tele.nodestore.load_ledger_from_disk_total, 0,
+        "RPC/telemetry flood must not trigger full-ledger disk reloads on main loop"
+    );
+
+    for node in running {
+        node.shutdown().await.unwrap();
+    }
+}

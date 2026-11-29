@@ -1,12 +1,13 @@
 //! `ValidatorNode` async Tokio coordinator wiring overlay, RCPA consensus,
 //! transaction pool/relay, `LedgerManager`, `SyncEngine`, and RPC commands.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id, K_MAX_NATIVE_N};
@@ -40,7 +41,9 @@ use crate::config::ValidatorConfig;
 use crate::error::{RpcError, ValidatorError};
 use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore};
 use crate::rpc::spawn_rpc_server;
-use crate::sync::{CompletedSync, FetchEvent, SyncEngine};
+use crate::sync::{
+    serve_get_ledger_from_store, CompletedSync, FetchEvent, GetLedgerReply, SyncEngine,
+};
 use crate::telemetry::{
     message_type_wire_name, read_process_memory_bytes, AcquiringLedgerEntry, AmendmentItem,
     AmendmentsSummary, AmendmentsTelemetry, AvalancheStageThreshold, AvalancheThresholds,
@@ -391,6 +394,9 @@ impl ValidatorNode {
             pending_store_hash: None,
             overlay,
             overlay_rx,
+            consensus_overlay_queue: VecDeque::new(),
+            bulk_overlay_queue: VecDeque::new(),
+            get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
             shutdown_rx,
             open_started: Instant::now(),
@@ -444,6 +450,9 @@ struct NodeRuntime {
     pending_store_hash: Option<(Hash256, u32)>,
     overlay: OverlayHandle,
     overlay_rx: mpsc::Receiver<OverlayEvent>,
+    consensus_overlay_queue: VecDeque<OverlayEvent>,
+    bulk_overlay_queue: VecDeque<OverlayEvent>,
+    get_ledger_semaphore: Arc<Semaphore>,
     cmd_rx: mpsc::Receiver<NodeCommand>,
     shutdown_rx: watch::Receiver<bool>,
     open_started: Instant,
@@ -463,7 +472,46 @@ struct NodeRuntime {
     wrong_ledger_switches_total: u64,
 }
 
+/// Max concurrent off-loop `TMGetLedger` historical disk reads so peer floods cannot
+/// exhaust blocking threads or stall consensus.
+const MAX_CONCURRENT_GET_LEDGER_READS: usize = 4;
+/// Max inbound overlay events drained and classified per event-loop turn.
+const OVERLAY_CLASSIFY_DRAIN_CAP: usize = 256;
+/// Max transactions processed from a single `TMTransactions` batch before yielding back
+/// to the event loop so consensus proposals/validations can preempt bulk tx floods.
+const TX_BATCH_SLICE_CAP: usize = 16;
+
+fn is_consensus_priority_event(ev: &OverlayEvent) -> bool {
+    match ev {
+        OverlayEvent::PeerConnected(_) | OverlayEvent::PeerDisconnected { .. } => true,
+        OverlayEvent::Message { message, .. } => matches!(
+            message,
+            PeerMessage::ProposeSet(_)
+                | PeerMessage::Validation(_)
+                | PeerMessage::HaveTransactionSet(_)
+                | PeerMessage::StatusChange(_)
+                | PeerMessage::Manifests(_)
+        ),
+    }
+}
+
 impl NodeRuntime {
+    fn classify_overlay_event(&mut self, ev: OverlayEvent) {
+        if is_consensus_priority_event(&ev) {
+            self.consensus_overlay_queue.push_back(ev);
+        } else {
+            self.bulk_overlay_queue.push_back(ev);
+        }
+    }
+
+    fn drain_ready_overlay_events(&mut self) {
+        for _ in 0..OVERLAY_CLASSIFY_DRAIN_CAP {
+            match self.overlay_rx.try_recv() {
+                Ok(ev) => self.classify_overlay_event(ev),
+                Err(_) => break,
+            }
+        }
+    }
     fn build_flag_pseudo_txs_for(&mut self, prev_header: &LedgerHeader) -> Vec<Vec<u8>> {
         if prev_header.ledger_seq == 0 || !xrpl_tx_engine::is_flag_ledger(prev_header.ledger_seq) {
             return Vec::new();
@@ -559,24 +607,50 @@ impl NodeRuntime {
                 break;
             }
             let now = tokio::time::Instant::now();
-            // Check the deadline before polling either queue. Skip missed ticks.
+            // 1. Consensus timer tick always runs first. Skip missed ticks.
             if now >= next_tick {
                 next_tick = now + tick_period;
                 let started = Instant::now();
                 self.on_tick().await;
                 self.record_handler_elapsed("tick", started);
             }
+            // 2. Classify ready inbound overlay events so consensus messages preempt
+            //    bulk traffic (transactions, GetLedger, LedgerData) and RPC commands.
+            self.drain_ready_overlay_events();
+            if let Some(ev) = self.consensus_overlay_queue.pop_front() {
+                let started = Instant::now();
+                self.handle_overlay_event(ev).await;
+                self.record_handler_elapsed("overlay_consensus", started);
+                continue;
+            }
+            if let Some(ev) = self.bulk_overlay_queue.pop_front() {
+                let started = Instant::now();
+                self.handle_overlay_event(ev).await;
+                self.record_handler_elapsed("overlay_bulk", started);
+                continue;
+            }
+            // 3. Wait for the next event in strict priority order (consensus/timer >
+            //    overlay > off-loop store/fetch > validator list > RPC).
             tokio::select! {
+                biased;
                 changed = self.shutdown_rx.changed() => {
                     if changed.is_err() || *self.shutdown_rx.borrow() {
                         break;
                     }
                 }
                 _ = tokio::time::sleep_until(next_tick) => {}
-                Some(cmd) = self.cmd_rx.recv() => {
+                Some(ev) = self.overlay_rx.recv() => {
+                    self.classify_overlay_event(ev);
+                }
+                Some(done) = self.store_rx.recv() => {
                     let started = Instant::now();
-                    self.handle_command(cmd).await;
-                    self.record_handler_elapsed("rpc", started);
+                    self.handle_stored_ledger(done).await;
+                    self.record_handler_elapsed("store", started);
+                }
+                Some(ev) = self.sync.next_fetch_event() => {
+                    let started = Instant::now();
+                    self.handle_fetch_event(ev).await;
+                    self.record_handler_elapsed("fetch", started);
                 }
                 Some(body) = list_rx.recv() => {
                     if let Err(error) = self.validator_list.ingest(&body, self.now_s()) {
@@ -584,20 +658,10 @@ impl NodeRuntime {
                     }
                     self.refresh_validator_list();
                 }
-                Some(ev) = self.overlay_rx.recv() => {
+                Some(cmd) = self.cmd_rx.recv() => {
                     let started = Instant::now();
-                    self.handle_overlay_event(ev).await;
-                    self.record_handler_elapsed("overlay", started);
-                }
-                Some(ev) = self.sync.next_fetch_event() => {
-                    let started = Instant::now();
-                    self.handle_fetch_event(ev).await;
-                    self.record_handler_elapsed("fetch", started);
-                }
-                Some(done) = self.store_rx.recv() => {
-                    let started = Instant::now();
-                    self.handle_stored_ledger(done).await;
-                    self.record_handler_elapsed("store", started);
+                    self.handle_command(cmd).await;
+                    self.record_handler_elapsed("rpc", started);
                 }
             }
         }
@@ -758,14 +822,21 @@ impl NodeRuntime {
                 self.sync.on_peer_disconnected(peer_id);
             }
             OverlayEvent::Message {
-                peer_id, message, ..
+                peer_id,
+                public_key,
+                message,
             } => {
-                self.handle_peer_message(peer_id, message).await;
+                self.handle_peer_message(peer_id, public_key, message).await;
             }
         }
     }
 
-    async fn handle_peer_message(&mut self, peer_id: PeerId, msg: PeerMessage) {
+    async fn handle_peer_message(
+        &mut self,
+        peer_id: PeerId,
+        public_key: NodePublicKey,
+        msg: PeerMessage,
+    ) {
         let now_s = self.now_s();
         let now_ms = self.now_mono_ms();
         let rx_name = message_type_wire_name(msg.message_type());
@@ -807,8 +878,17 @@ impl NodeRuntime {
             PeerMessage::Transaction(tx_msg) if self.bootstrap.is_none() => {
                 self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
             }
-            PeerMessage::Transactions(batch) if self.bootstrap.is_none() => {
-                for tx_msg in batch.transactions {
+            PeerMessage::Transactions(mut batch) if self.bootstrap.is_none() => {
+                let take = batch.transactions.len().min(TX_BATCH_SLICE_CAP);
+                let slice: Vec<_> = batch.transactions.drain(..take).collect();
+                if !batch.transactions.is_empty() {
+                    self.bulk_overlay_queue.push_front(OverlayEvent::Message {
+                        peer_id,
+                        public_key,
+                        message: PeerMessage::Transactions(batch),
+                    });
+                }
+                for tx_msg in slice {
                     self.handle_inbound_transaction(Some(peer_id), tx_msg).await;
                 }
             }
@@ -892,11 +972,55 @@ impl NodeRuntime {
                 }
             }
             PeerMessage::GetLedger(req) => {
-                let reply = self
+                match self
                     .sync
-                    .build_get_ledger_reply(peer_id, &req, &mut self.ledger_mgr);
-                if self.overlay.send_ledger_data(peer_id, reply).await.is_ok() {
-                    self.inc_tx("mtLEDGER_DATA", 1);
+                    .prepare_get_ledger_reply(peer_id, &req, &self.ledger_mgr)
+                {
+                    GetLedgerReply::Ready(reply) => {
+                        if self.overlay.send_ledger_data(peer_id, reply).await.is_ok() {
+                            self.inc_tx("mtLEDGER_DATA", 1);
+                        }
+                    }
+                    GetLedgerReply::Offload {
+                        hash,
+                        seq,
+                        use_v2_3,
+                    } => {
+                        let Ok(permit) =
+                            Arc::clone(&self.get_ledger_semaphore).try_acquire_owned()
+                        else {
+                            let busy_reply = xrpl_overlay::messages::TMLedgerData {
+                                ledger_hash: hash,
+                                ledger_seq: seq,
+                                info_type: req.itype,
+                                nodes: Vec::new(),
+                                request_cookie: req.request_cookie.map(|c| c as u32),
+                                error: Some(xrpl_overlay::messages::TMReplyError::ReNoLedger),
+                            };
+                            if self
+                                .overlay
+                                .send_ledger_data(peer_id, busy_reply)
+                                .await
+                                .is_ok()
+                            {
+                                self.inc_tx("mtLEDGER_DATA", 1);
+                            }
+                            return;
+                        };
+                        let store = self.ledger_mgr.node_store();
+                        let overlay = self.overlay.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let reply = tokio::task::spawn_blocking(move || {
+                                serve_get_ledger_from_store(store.as_ref(), hash, &req, use_v2_3)
+                            })
+                            .await;
+                            if let Ok(reply) = reply {
+                                let _ = overlay.send_ledger_data(peer_id, reply).await;
+                            }
+                        });
+                        self.inc_tx("mtLEDGER_DATA", 1);
+                    }
                 }
             }
             PeerMessage::LedgerData(ldata) => {
@@ -3003,6 +3127,9 @@ mod tests {
             pending_store_hash: None,
             overlay,
             overlay_rx,
+            consensus_overlay_queue: VecDeque::new(),
+            bulk_overlay_queue: VecDeque::new(),
+            get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
             shutdown_rx,
             open_started: Instant::now(),
@@ -3682,6 +3809,7 @@ mod tests {
             let signed_val = SignedValidation::build_and_sign(&payload, pk, sk).unwrap();
             rt.handle_peer_message(
                 PeerId(100 + idx as u64),
+                *pk,
                 PeerMessage::Validation(TMValidation {
                     validation: signed_val.raw_bytes,
                     checked_signature: Some(true),
@@ -3701,6 +3829,7 @@ mod tests {
             let signed_prop_256 = PeerProposal::sign_new(prop_256, pk, sk).unwrap();
             rt.handle_peer_message(
                 PeerId(100 + idx as u64),
+                *pk,
                 PeerMessage::ProposeSet(TMProposeSet {
                     propose_seq: 0,
                     current_tx_hash: expected_tx_set_id,

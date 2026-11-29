@@ -776,6 +776,18 @@ impl LedgerManager {
             .map(|(hash, snap)| (*hash, snap.state_map.clone()))
     }
 
+    /// Returns a cloned handle to the underlying `NodeStore` for off-loop read tasks.
+    #[must_use]
+    pub fn node_store(&self) -> Arc<dyn NodeStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// Returns the canonical hash for `seq` without loading its trees.
+    #[must_use]
+    pub fn hash_for_seq(&self, seq: u32) -> Option<Hash256> {
+        self.seq_to_hash.get(&seq).copied()
+    }
+
     /// Returns the `LedgerSnapshot` for `seq`.
     pub fn get_snapshot_by_seq(
         &mut self,
