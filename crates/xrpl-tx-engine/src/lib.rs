@@ -58,9 +58,10 @@ pub use metadata::{
 pub use ter::TER;
 pub use transactor::{
     apply_with_transactor, apply_with_transactor_with_batch, check_fee, check_granular_sandbox,
-    check_permission, check_prior_tx_and_last_ledger, check_seq_proxy, check_sign,
-    default_base_fee, get_initiator, has_granular_permissions, is_delegable_tx, is_master_key_used,
-    permission_for_tx, run_preflight, ApplyContext, PreclaimContext, PreflightContext, Transactor,
+    check_permission, check_preflight_signatures, check_prior_tx_and_last_ledger, check_seq_proxy,
+    check_sign, default_base_fee, get_initiator, has_granular_permissions, is_delegable_tx,
+    is_master_key_used, permission_for_tx, run_preflight, ApplyContext, PreclaimContext,
+    PreflightContext, Transactor,
 };
 pub use tx::{
     apply_batch_transactions, apply_inner_batch_tx, apply_transaction,

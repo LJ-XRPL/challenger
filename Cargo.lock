@@ -1109,6 +1109,7 @@ name = "xrpl-shamap"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "rayon",
  "serde",
  "thiserror",
  "xrpl-crypto",
@@ -1133,6 +1134,7 @@ name = "xrpl-validator"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror",

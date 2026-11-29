@@ -616,6 +616,28 @@ impl InnerNode {
         })
     }
 
+    /// Computes the root hash in parallel across dirty 16-way child subtrees when at least
+    /// 4 branches require hashing, falling back to [`Self::hash`] for small updates.
+    pub(crate) fn hash_parallel(&self) -> [u8; 32] {
+        *self.cached_hash.get_or_init(|| {
+            let dirty_inners = self
+                .branches
+                .iter()
+                .filter(|b| matches!(b, BranchSlot::Inner(n) if n.cached_hash.get().is_none()))
+                .count();
+            if dirty_inners < 4 {
+                let hashes = self.child_hashes();
+                return compute_inner_hash(&hashes);
+            }
+            use rayon::prelude::*;
+            let mut hashes = [[0u8; 32]; BRANCH_FACTOR];
+            hashes.par_iter_mut().enumerate().for_each(|(idx, slot)| {
+                *slot = self.branches[idx].hash();
+            });
+            compute_inner_hash(&hashes)
+        })
+    }
+
     pub(crate) fn make_mut(arc: &mut Arc<Self>) -> &mut Self {
         let inner = Arc::make_mut(arc);
         let _ = inner.cached_hash.take();

@@ -430,7 +430,11 @@ pub(crate) fn check_simulate_keys(tx: &STObject) -> TER {
     TER::TesSuccess
 }
 
-fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -> TER {
+/// Verifies stateless preflight cryptographic signatures (`TxnSignature` / `Signers`).
+///
+/// Safe to invoke concurrently across independent transactions before serial ledger close;
+/// transactions returning [`TER::TesSuccess`] may be applied with [`ApplyFlags::PREVERIFIED_SIG`].
+pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -> TER {
     if (tx.flags() & TF_INNER_BATCH_TXN) != 0 {
         if !rules.enabled(&feature_ids::BATCH_V1_1) {
             return TER::TemInvalidFlag;
@@ -750,9 +754,11 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
 
     // preflight2
     if !pseudo {
-        let sig_ter = check_preflight_signatures(ctx.tx, ctx.flags, ctx.rules);
-        if !sig_ter.is_tes_success() {
-            return sig_ter;
+        if !ctx.flags.contains(ApplyFlags::PREVERIFIED_SIG) {
+            let sig_ter = check_preflight_signatures(ctx.tx, ctx.flags, ctx.rules);
+            if !sig_ter.is_tes_success() {
+                return sig_ter;
+            }
         }
         if !ctx.flags.contains(ApplyFlags::BATCH)
             && !ctx.flags.contains(ApplyFlags::DRY_RUN)

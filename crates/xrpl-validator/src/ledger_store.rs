@@ -1655,15 +1655,61 @@ impl LedgerManager {
             engine = engine.with_network_id(nid);
         }
 
-        // Align with rippled BuildLedger.cpp::applyTransactions: retry passes with
-        // ApplyFlags::RETRY followed by a final non-retry pass.
-        let mut remaining: Vec<OrderedTx> = req.ordered_txs.clone();
+        // Pre-decode and pre-verify stateless cryptographic signatures in parallel for
+        // non-trivial ledgers (>= 16 txs). Any tx that fails pre-verification keeps
+        // `sig_preverified = false` so `engine.apply` preserves exact `preflight0/1/2`
+        // error precedence bit-for-bit.
+        struct PreparedTx {
+            tx_id: Hash256,
+            tx_obj: STObject,
+            sig_preverified: bool,
+        }
+
         let mut applied_txs = Vec::new();
         let mut failed_txs = Vec::new();
+
+        const PARALLEL_PREVERIFY_THRESHOLD: usize = 16;
+        let prep_rules = view.rules().clone();
+        let prepare_one = |otx: &OrderedTx| -> Result<PreparedTx, Hash256> {
+            let Ok(tx_obj) = xrpl_codec::deserialize_with_options(&otx.raw_tx, false) else {
+                return Err(otx.tx_id);
+            };
+            let sig_preverified = !xrpl_tx_engine::is_pseudo_tx(&tx_obj)
+                && xrpl_tx_engine::check_preflight_signatures(
+                    &tx_obj,
+                    ApplyFlags::NONE,
+                    &prep_rules,
+                )
+                .is_tes_success();
+            Ok(PreparedTx {
+                tx_id: otx.tx_id,
+                tx_obj,
+                sig_preverified,
+            })
+        };
+
+        let prepared_results: Vec<Result<PreparedTx, Hash256>> =
+            if req.ordered_txs.len() >= PARALLEL_PREVERIFY_THRESHOLD {
+                use rayon::prelude::*;
+                req.ordered_txs.par_iter().map(prepare_one).collect()
+            } else {
+                req.ordered_txs.iter().map(prepare_one).collect()
+            };
+
+        let mut remaining: Vec<PreparedTx> = Vec::with_capacity(prepared_results.len());
+        for res in prepared_results {
+            match res {
+                Ok(p) => remaining.push(p),
+                Err(id) => failed_txs.push(id),
+            }
+        }
+
+        // Align with rippled BuildLedger.cpp::applyTransactions: retry passes with
+        // ApplyFlags::RETRY followed by a final non-retry pass.
         let mut certain_retry = true;
 
         for pass in 0..LEDGER_TOTAL_PASSES {
-            let flags = if certain_retry {
+            let base_flags = if certain_retry {
                 ApplyFlags::RETRY
             } else {
                 ApplyFlags::NONE
@@ -1671,24 +1717,25 @@ impl LedgerManager {
             let mut changes = 0usize;
             let mut next_remaining = Vec::with_capacity(remaining.len());
 
-            for otx in remaining {
-                let Ok(tx_obj) = xrpl_codec::deserialize_with_options(&otx.raw_tx, false) else {
-                    failed_txs.push(otx.tx_id);
-                    continue;
+            for ptx in remaining {
+                let flags = if ptx.sig_preverified {
+                    base_flags | ApplyFlags::PREVERIFIED_SIG
+                } else {
+                    base_flags
                 };
                 let res = engine
-                    .apply(&mut view, &tx_obj, flags)
+                    .apply(&mut view, &ptx.tx_obj, flags)
                     .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
                 if res.applied {
-                    applied_txs.push(otx.tx_id);
+                    applied_txs.push(ptx.tx_id);
                     changes += 1;
                 } else if res.ter.is_tef_failure()
                     || res.ter.is_tem_malformed()
                     || res.ter.is_tel_local()
                 {
-                    failed_txs.push(otx.tx_id);
+                    failed_txs.push(ptx.tx_id);
                 } else {
-                    next_remaining.push(otx);
+                    next_remaining.push(ptx);
                 }
             }
 
@@ -2784,5 +2831,123 @@ mod tests {
         mgr.switch_lcl(preferred_hash, 2);
         let _ = mgr.new_open_view().unwrap();
         assert_eq!(mgr.nodestore_stats().load_ledger_from_disk_total, 0);
+    }
+
+    #[test]
+    fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
+        use std::time::Instant;
+        use xrpl_codec::{serialize, sf, STAmount};
+        use xrpl_crypto::{KeyType, Seed};
+
+        const N: usize = 1_000;
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let base_snap = mgr.lcl_snapshot().unwrap();
+        let mut state_map = base_snap.state_map.snapshot();
+
+        // Fund N distinct sender accounts + 1 receiver account in parent state.
+        let (dst_pk, _) = Seed::from_passphrase("pitwall-bench-dst")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let dst_acct = dst_pk.account_id();
+        let mut dst_sle = STObject::new();
+        dst_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        dst_sle.set_account(sf::ACCOUNT, dst_acct).unwrap();
+        dst_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        dst_sle.set_u32(sf::FLAGS, 0).unwrap();
+        dst_sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        dst_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        state_map
+            .upsert(Keylet::account(&dst_acct).key.0, serialize(&dst_sle).unwrap())
+            .unwrap();
+
+        let mut ordered_txs: Vec<OrderedTx> = Vec::with_capacity(N);
+        for i in 0..N {
+            let (pk, sk) = Seed::from_passphrase(&format!("bench-sender-{i}"))
+                .derive_account_keypair(KeyType::Ed25519)
+                .unwrap();
+            let acct = pk.account_id();
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+                .unwrap();
+            sle.set_account(sf::ACCOUNT, acct).unwrap();
+            sle.set_amount(sf::BALANCE, STAmount::xrp(50_000_000).unwrap())
+                .unwrap();
+            sle.set_u32(sf::FLAGS, 0).unwrap();
+            sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+            sle.set_u32(sf::SEQUENCE, 1).unwrap();
+            state_map
+                .upsert(Keylet::account(&acct).key.0, serialize(&sle).unwrap())
+                .unwrap();
+
+            let (tx_id, raw_tx) = sign_payment(&pk, &sk, dst_acct, 1_000, 1);
+            ordered_txs.push(OrderedTx {
+                tx_id,
+                account_key: Keylet::account(&acct).key.0,
+                seq_proxy: xrpl_consensus::SeqProxy::seq(1),
+                raw_tx,
+            });
+        }
+
+        let mut parent_hdr = base_snap.header.clone();
+        parent_hdr.ledger_seq = 2;
+        parent_hdr.account_hash = state_map.root_hash();
+        parent_hdr.update_hash();
+        let parent_hash = parent_hdr.hash256();
+        mgr.store_acquired_ledger(parent_hdr.clone(), state_map.clone(), SHAMap::new(SHAMapKind::TransactionWithMeta))
+            .unwrap();
+        mgr.switch_lcl(parent_hash, 2);
+
+        // 1. Serial baseline (single-threaded decode + sig verify + apply + close)
+        let t_serial = Instant::now();
+        let lcl_snap = mgr.lcl_snapshot().unwrap();
+        let rules = mgr.rules_for_snapshot(&lcl_snap).unwrap();
+        let mut serial_view = OpenView::new_closing(&parent_hdr, &state_map, rules, FeeSettings::default());
+        update_skip_list(&mut serial_view, &parent_hdr).unwrap();
+        let engine = TransactionEngine::new();
+        let mut serial_applied = 0usize;
+        for otx in &ordered_txs {
+            let tx_obj = xrpl_codec::deserialize_with_options(&otx.raw_tx, false).unwrap();
+            let res = engine.apply(&mut serial_view, &tx_obj, ApplyFlags::RETRY).unwrap();
+            if res.applied {
+                serial_applied += 1;
+            }
+        }
+        let serial_hdr = serial_view.close(100, 10, 0);
+        let serial_ms = t_serial.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(serial_applied, N);
+
+        // 2. Parallel close_ledger_inner (rayon decode + sig pre-verify + 16-branch SHAMap)
+        let req = CloseLedgerRequest {
+            parent_header: parent_hdr,
+            tx_set: TxSet::new(),
+            ordered_txs,
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let t_par = Instant::now();
+        let outcome = mgr.close_ledger_with_outcome(&req).unwrap();
+        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(outcome.applied_txs.len(), N);
+        assert_eq!(
+            outcome.header.hash, serial_hdr.hash,
+            "parallel close must produce bit-for-bit identical ledger hash"
+        );
+        assert_eq!(outcome.header.account_hash, serial_hdr.account_hash);
+        assert_eq!(outcome.header.tx_hash, serial_hdr.tx_hash);
+
+        let serial_tps = (N as f64) / (serial_ms / 1000.0);
+        let par_tps = (N as f64) / (par_ms / 1000.0);
+        eprintln!(
+            "1000-TX BENCH: serial={serial_ms:.2}ms ({serial_tps:.0} TPS) | parallel={par_ms:.2}ms ({par_tps:.0} TPS) | speedup={:.2}x",
+            serial_ms / par_ms
+        );
     }
 }

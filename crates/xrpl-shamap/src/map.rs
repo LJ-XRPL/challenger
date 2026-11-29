@@ -132,7 +132,7 @@ impl SHAMap {
     /// Returns the canonical 32-byte Merkle root hash (`[0u8; 32]` when empty).
     #[must_use]
     pub fn root_hash(&self) -> [u8; 32] {
-        self.root.hash()
+        self.root.hash_parallel()
     }
 
     /// Returns the canonical root hash wrapped as a [`Hash256`].
