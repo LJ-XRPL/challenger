@@ -1302,11 +1302,19 @@ impl ConsensusEngine {
             }
         }
 
-        let peer_sets: Vec<TxSet> = self
-            .curr_peer_positions
-            .values()
-            .filter_map(|pp| self.acquired.get(&pp.proposal.position).cloned())
-            .collect();
+        let mut missing_sets = BTreeSet::new();
+        let mut peer_sets = Vec::new();
+        for pp in self.curr_peer_positions.values() {
+            let pos = pp.proposal.position;
+            if let Some(set) = self.acquired.get(&pos).cloned() {
+                peer_sets.push(set);
+            } else if !pos.is_zero() && self.requested_tx_sets.insert(pos) {
+                missing_sets.insert(pos);
+            }
+        }
+        for pos in missing_sets {
+            actions.push(ConsensusAction::AcquireTxSet(pos));
+        }
         for set in peer_sets {
             self.create_disputes(&set, actions);
         }
