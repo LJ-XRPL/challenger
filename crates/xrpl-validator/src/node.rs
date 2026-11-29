@@ -70,7 +70,6 @@ const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
 pub(crate) struct CachedTelemetry {
     pub json_bytes: Arc<Vec<u8>>,
     pub prometheus_bytes: Arc<Vec<u8>>,
-    pub updated_at: Instant,
 }
 
 /// Cloneable handle for querying and controlling a running [`ValidatorNode`].
@@ -737,7 +736,6 @@ impl NodeRuntime {
         let _ = self.telemetry_tx.send(Some(Arc::new(CachedTelemetry {
             json_bytes,
             prometheus_bytes,
-            updated_at: Instant::now(),
         })));
         self.last_telemetry_publish = Instant::now();
     }
@@ -1477,6 +1475,17 @@ impl NodeRuntime {
                             }
                             let closed_hash = closed.hash256();
                             let closed_seq = closed.ledger_seq;
+                            info!(
+                                seq = closed_seq,
+                                hash = %closed_hash,
+                                tx_set_len = req.ordered_txs.len(),
+                                applied = outcome.applied_txs.len(),
+                                failed = outcome.failed_txs.len(),
+                                retried = outcome.retried_txs.len(),
+                                close_time = closed.close_time,
+                                close_ms = self.last_close_ledger_ms,
+                                "closed ledger"
+                            );
                             let (first_seq, last_seq) = self.ledger_mgr.validated_seq_bounds();
                             self.overlay
                                 .update_local_ledger(

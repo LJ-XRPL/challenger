@@ -151,18 +151,16 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
                 let force_live = req.path.contains("live=1") || req.path.contains("verbose=1");
                 if !force_live {
                     if let Some(cached) = handle.cached_telemetry() {
-                        if cached.updated_at.elapsed() < Duration::from_secs(3) {
-                            let _ = write_http_response(
-                                &mut stream,
-                                200,
-                                "OK",
-                                "application/json; charset=utf-8",
-                                None,
-                                &cached.json_bytes,
-                            )
-                            .await;
-                            return;
-                        }
+                        let _ = write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json; charset=utf-8",
+                            None,
+                            &cached.json_bytes,
+                        )
+                        .await;
+                        return;
                     }
                 }
                 match handle.telemetry().await {
@@ -196,18 +194,16 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
             }
             "/metrics" => {
                 if let Some(cached) = handle.cached_telemetry() {
-                    if cached.updated_at.elapsed() < Duration::from_secs(3) {
-                        let _ = write_http_response(
-                            &mut stream,
-                            200,
-                            "OK",
-                            "text/plain; version=0.0.4; charset=utf-8",
-                            None,
-                            &cached.prometheus_bytes,
-                        )
-                        .await;
-                        return;
-                    }
+                    let _ = write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        None,
+                        &cached.prometheus_bytes,
+                    )
+                    .await;
+                    return;
                 }
                 match handle.telemetry().await {
                     Ok(snap) => {
