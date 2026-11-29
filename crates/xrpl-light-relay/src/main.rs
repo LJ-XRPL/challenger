@@ -361,6 +361,14 @@ impl AppState {
         guard.push_back((hash, seq, frame));
     }
 
+    async fn get_cached_header_raw(&self, hash: &Hash256) -> Option<Vec<u8>> {
+        let guard = self.recent_headers.read().await;
+        guard
+            .iter()
+            .find(|(h, _, _)| h == hash)
+            .map(|(_, _, frame)| frame[1..].to_vec())
+    }
+
     async fn get_cached_proof(&self, key: &ProofKey) -> Option<TMProofPathResponse> {
         let guard = self.proof_cache.read().await;
         let (ts, resp) = guard.get(key)?;
@@ -683,7 +691,11 @@ async fn run_overlay_loop(
                         if let Some(cookie) = data.request_cookie {
                             let maybe_key = state.cookie_to_proof.lock().await.remove(&cookie);
                             if let Some(proof_key) = maybe_key {
-                                let resp = ledger_data_to_proof_response(proof_key, data);
+                                let mut resp = ledger_data_to_proof_response(proof_key, data);
+                                if resp.ledger_header.is_none() {
+                                    resp.ledger_header =
+                                        state.get_cached_header_raw(&proof_key.0).await;
+                                }
                                 if resp.error.is_none() && !resp.path.is_empty() {
                                     state.put_cached_proof(proof_key, resp.clone()).await;
                                 }

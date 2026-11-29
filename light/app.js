@@ -344,7 +344,20 @@ worker.onmessage = (event) => {
     case "keylet_result": {
       const pending = state.pendingLookups.get(msg.id);
       if (!pending || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-      const targetHash = state.latestQuorumHash || state.latestLedgerHash;
+      // Pick the newest ledger hash that has BOTH reached quorum and already has its verified header.
+      let targetHash =
+        state.latestQuorumHash && state.headersByHash.has(state.latestQuorumHash)
+          ? state.latestQuorumHash
+          : null;
+      if (!targetHash && state.headersByHash.size > 0) {
+        let best = null;
+        for (const h of state.headersByHash.values()) {
+          if (!best || (h.quorum_validated && !best.quorum_validated) || h.ledger_seq > best.ledger_seq) {
+            best = h;
+          }
+        }
+        if (best) targetHash = best.hash;
+      }
       if (!targetHash) {
         renderProofError("Waiting for first verified ledger header…");
         state.pendingLookups.delete(msg.id);
