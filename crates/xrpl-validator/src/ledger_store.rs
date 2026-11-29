@@ -189,7 +189,7 @@ fn commit_flat_locked(
         .map_err(|_| ValidatorError::Database("bonneville flat state lock poisoned".into()))?;
     let seq = header.ledger_seq;
     if flat.latest_seq() != 0 {
-        if seq != flat.latest_seq().saturating_add(1) {
+        if seq <= flat.latest_seq() {
             return Ok(());
         }
         let Some(p) = parent else {
@@ -1284,19 +1284,29 @@ impl LedgerManager {
             let flat = self.flat.as_ref()?.lock().ok()?;
             (flat.latest_seq(), flat.root_hash())
         };
-        if latest != 0 && header.ledger_seq != latest.saturating_add(1) {
+        if latest != 0 && header.ledger_seq <= latest {
+            return None;
+        }
+        if latest == 0 {
             return None;
         }
         let parent_hash = Hash256(header.parent_hash);
-        if let Some(snap) = self.snapshots_by_hash.get(&parent_hash) {
+        if let Some(snap) = self
+            .snapshots_by_hash
+            .get(&parent_hash)
+            .or_else(|| self.pending_persist.get(&parent_hash))
+            .filter(|s| s.state_map.root_hash() == flat_root)
+        {
             return Some(snap.state_map.clone());
         }
-        if latest != 0 {
-            if let Some(base) = base.filter(|b| b.root_hash() == flat_root) {
-                return Some(base.clone());
-            }
+        if let Some(base) = base.filter(|b| b.root_hash() == flat_root) {
+            return Some(base.clone());
         }
-        None
+        self.snapshots_by_hash
+            .values()
+            .chain(self.pending_persist.values())
+            .find(|s| s.state_map.root_hash() == flat_root)
+            .map(|s| s.state_map.clone())
     }
 
     /// Switches LCL to an already-acquired preferred ledger (`SwitchedLedger`).
@@ -2665,5 +2675,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(tip_after, (2, h2));
+    }
+
+    #[test]
+    fn bonneville_fast_forwards_across_sequence_gap() {
+        // Build ledgers 1..=5 on a source manager, then store ledger 5 directly on a
+        // destination manager anchored at ledger 1 (skipping 2..=4) using ledger 1 as base.
+        let mut src = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("src genesis");
+        let mut hdr = src.lcl_snapshot().unwrap().header;
+        for seq in 2..=5u32 {
+            let req = CloseLedgerRequest {
+                parent_header: hdr,
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 100 + seq * 10,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            hdr = src.close_ledger(&req).unwrap();
+        }
+        let snap5 = src.get_snapshot(&hdr.hash256()).unwrap().unwrap();
+
+        let dir = temp_dir("bonneville_gap_ff");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        cfg.resolved_node_db_path = dir;
+        let mut dst = LedgerManager::open_or_init(&cfg).unwrap();
+        assert_eq!(dst.nodestore_stats().bonneville_latest_seq, 1);
+
+        let base1 = dst.lcl_snapshot().unwrap().state_map;
+        dst.store_acquired_ledger_with_base(
+            snap5.header.clone(),
+            snap5.state_map.clone(),
+            snap5.tx_map.clone(),
+            Some(&base1),
+        )
+        .unwrap();
+
+        let stats = dst.nodestore_stats();
+        assert_eq!(
+            stats.bonneville_latest_seq, 5,
+            "Bonneville should fast-forward from seq 1 to seq 5 across a sequence gap"
+        );
+        assert_eq!(
+            stats.load_ledger_from_disk_total, 0,
+            "fast-forward from resident base should require zero disk reloads"
+        );
     }
 }

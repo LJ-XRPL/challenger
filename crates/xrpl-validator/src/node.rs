@@ -490,6 +490,9 @@ const OVERLAY_CLASSIFY_DRAIN_CAP: usize = 256;
 /// Max transactions processed from a single `TMTransactions` batch before yielding back
 /// to the event loop so consensus proposals/validations can preempt bulk tx floods.
 const TX_BATCH_SLICE_CAP: usize = 16;
+/// Max wall-clock time spent replaying `deferred_txs` / `held_txs` / `tx_queue` inside
+/// `sync_open_view_to_engine` so a burst of pending transactions never stalls consensus.
+const OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 20;
 
 fn is_consensus_priority_event(ev: &OverlayEvent) -> bool {
     match ev {
@@ -1611,16 +1614,21 @@ impl NodeRuntime {
         let prev = self.engine.prev_ledger().clone();
         let prev_hash = prev.hash256();
         self.ledger_mgr.switch_lcl(prev_hash, prev.ledger_seq);
-        if let Ok(snap) = self.ledger_mgr.lcl_snapshot() {
+        if let Some(snap) = self.ledger_mgr.get_resident_snapshot(&prev_hash) {
             self.tx_queue
                 .set_last_closed_count(snap.tx_map.iter().count());
             self.update_negative_unl(&snap);
+        } else {
+            self.update_negative_unl_for(&prev);
         }
         if let Ok(view) = self.ledger_mgr.new_open_view() {
             self.open_view = view;
             self.open_started = Instant::now();
         }
         self.refresh_flag_pseudo_txs();
+
+        let replay_started = Instant::now();
+        let replay_budget = Duration::from_millis(OPEN_VIEW_REPLAY_BUDGET_MS);
 
         if !self.deferred_txs.is_empty() || !self.held_txs.is_empty() {
             let pending = std::mem::take(&mut self.deferred_txs);
@@ -1665,7 +1673,33 @@ impl NodeRuntime {
             if let Some(nid) = self.cfg.network_id {
                 engine = engine.with_network_id(nid);
             }
-            for cand in candidates {
+            let mut iter = candidates.into_iter();
+            while let Some(cand) = iter.next() {
+                if replay_started.elapsed() >= replay_budget {
+                    // Time-budget exceeded: preserve remaining candidates for the next open
+                    // ledger instead of stalling the validator event loop.
+                    match cand.held_ttl {
+                        None => {
+                            self.deferred_txs.insert(cand.tx_id, cand.raw_tx);
+                        }
+                        Some(ttl) if self.held_txs.len() < 1024 => {
+                            self.held_txs.insert(cand.tx_id, (cand.raw_tx, ttl));
+                        }
+                        Some(_) => {}
+                    }
+                    for rest in iter {
+                        match rest.held_ttl {
+                            None => {
+                                self.deferred_txs.insert(rest.tx_id, rest.raw_tx);
+                            }
+                            Some(ttl) if self.held_txs.len() < 1024 => {
+                                self.held_txs.insert(rest.tx_id, (rest.raw_tx, ttl));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    return promoted;
+                }
                 if self.tx_queue.escalated(&self.open_view, &cand.tx_obj) {
                     let _ = self.tx_queue.enqueue(
                         &self.open_view,
@@ -1701,7 +1735,15 @@ impl NodeRuntime {
         if let Some(nid) = self.cfg.network_id {
             engine = engine.with_network_id(nid);
         }
-        for (id, item, tx) in self.tx_queue.drain(&self.open_view) {
+        let mut drained = self.tx_queue.drain(&self.open_view).into_iter();
+        while let Some((id, item, tx)) = drained.next() {
+            if replay_started.elapsed() >= replay_budget {
+                self.tx_queue.retry(id, item);
+                for (rid, ritem, _) in drained {
+                    self.tx_queue.retry(rid, ritem);
+                }
+                break;
+            }
             if self.tx_queue.escalated(&self.open_view, &tx) {
                 self.tx_queue.retry(id, item);
                 continue;
@@ -3092,6 +3134,7 @@ fn tx_order_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xrpl_consensus::LedgerExecutor;
     use xrpl_codec::{serialize, sign_transaction, STAmount, STObject, TransactionType};
     use xrpl_crypto::{KeyType, Seed};
 
