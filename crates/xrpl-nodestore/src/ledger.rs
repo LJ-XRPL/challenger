@@ -31,13 +31,14 @@ pub fn save_shamap(
     map: &SHAMap,
     base: Option<&SHAMap>,
 ) -> Result<usize, NodeStoreError> {
-    let mut objs = Vec::new();
-    collect_shamap_objects(map, base, &mut objs)?;
-    let count = objs.len();
-    if !objs.is_empty() {
-        store.store_batch(&objs)?;
+    let mut batch = Vec::with_capacity(SAVE_BATCH_SIZE);
+    let mut written = 0usize;
+    store_shamap_objects_chunked(store, map, base, &mut batch, &mut written)?;
+    if !batch.is_empty() {
+        store.store_batch(&batch)?;
+        written += batch.len();
     }
-    Ok(count)
+    Ok(written)
 }
 
 /// Hydrates an immutable [`SHAMap`] of `kind` rooted at `root_hash` from `store`.
@@ -93,6 +94,11 @@ pub fn save_ledger(
 /// Incrementally persists a closed ledger into `store`, writing only `state_map`
 /// nodes that differ from `prev_state_map` (via `SHAMap::visit_new_nodes`), plus
 /// `tx_map` nodes and the `HotLedger` header.
+/// Number of `NodeObject`s buffered per `store_batch` call during ledger persistence.
+/// Streaming in bounded chunks keeps peak RAM overhead at a few MiB even on a
+/// 10M-node initial Mainnet ledger instead of materializing the full tree in RAM.
+const SAVE_BATCH_SIZE: usize = 4_096;
+
 pub fn save_ledger_with_base(
     store: &dyn NodeStore,
     header: &LedgerHeader,
@@ -102,15 +108,18 @@ pub fn save_ledger_with_base(
 ) -> Result<usize, NodeStoreError> {
     validate_ledger_header_and_maps(header, state_map, prev_state_map, tx_map)?;
 
-    let mut tree_objs = Vec::new();
-    collect_shamap_objects(state_map, prev_state_map, &mut tree_objs)?;
-    collect_shamap_objects(tx_map, None, &mut tree_objs)?;
-    tree_objs.push(NodeObject::from_ledger_header(header));
+    let mut batch = Vec::with_capacity(SAVE_BATCH_SIZE);
+    let mut written = 0usize;
+    store_shamap_objects_chunked(store, state_map, prev_state_map, &mut batch, &mut written)?;
+    store_shamap_objects_chunked(store, tx_map, None, &mut batch, &mut written)?;
+    batch.push(NodeObject::from_ledger_header(header));
+    store.store_batch(&batch)?;
+    written += batch.len();
+    batch.clear();
 
-    store.store_batch(&tree_objs)?;
     store.record_ledger_seq(header.ledger_seq, header.hash)?;
 
-    Ok(tree_objs.len())
+    Ok(written)
 }
 
 /// Loads a closed [`LedgerSnapshot`] by `ledger_hash`, returning `Ok(None)` if
@@ -274,18 +283,36 @@ fn validate_ledger_header_and_maps(
     Ok(())
 }
 
-fn collect_shamap_objects(
+fn store_shamap_objects_chunked(
+    store: &dyn NodeStore,
     map: &SHAMap,
     base: Option<&SHAMap>,
-    out: &mut Vec<NodeObject>,
+    batch: &mut Vec<NodeObject>,
+    written: &mut usize,
 ) -> Result<(), NodeStoreError> {
     let kind = map.kind();
+    let mut store_err: Option<NodeStoreError> = None;
     map.visit_new_nodes(base, |info| {
         if info.hash != [0u8; 32] {
-            out.push(NodeObject::from_shamap_node(kind, info));
+            batch.push(NodeObject::from_shamap_node(kind, info));
+            if batch.len() >= SAVE_BATCH_SIZE {
+                match store.store_batch(batch) {
+                    Ok(()) => {
+                        *written += batch.len();
+                        batch.clear();
+                    }
+                    Err(e) => {
+                        store_err = Some(e);
+                        return false;
+                    }
+                }
+            }
         }
         true
     })?;
+    if let Some(e) = store_err {
+        return Err(e);
+    }
     Ok(())
 }
 
