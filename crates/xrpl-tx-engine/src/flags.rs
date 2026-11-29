@@ -22,6 +22,8 @@ impl ApplyFlags {
     pub const DRY_RUN: Self = Self(0x08);
     /// Inner batch transaction (`tapBATCH`).
     pub const BATCH: Self = Self(0x10);
+    /// Preflight a stored transaction proposal before collecting signatures (`TapProposal`).
+    pub(crate) const PROPOSAL: Self = Self(0x2000);
 
     /// Returns `true` if all bits in `other` are set.
     #[must_use]

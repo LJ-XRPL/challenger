@@ -386,7 +386,12 @@ impl Transactor for Payment {
             }) => drops,
             _ => 0,
         };
-        let min_required_funds = reserve.max(fee_drops);
+        let min_required_funds = if crate::transactor::is_fee_sponsored(ctx.tx) {
+            // pre_fee_balance belongs to Account; the sponsor paid the fee.
+            reserve
+        } else {
+            reserve.max(fee_drops)
+        };
         if ctx.pre_fee_balance < dst_drops.saturating_add(min_required_funds) {
             return Ok(TER::TecUnfundedPayment);
         }

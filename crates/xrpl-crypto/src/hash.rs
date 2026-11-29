@@ -29,6 +29,10 @@ pub enum HashPrefix {
     TxSign = 0x5354_5800,
     /// `SMT\0` — Multi-signature transaction signing prefix.
     TxMultiSign = 0x534D_5400,
+    /// `SPN\0` — Single-signature sponsor signing prefix (fixCleanup3_4_0).
+    SponsorTxSign = 0x5350_4E00,
+    /// `SPM\0` — Multi-signature sponsor signing prefix (fixCleanup3_4_0).
+    SponsorTxMultiSign = 0x5350_4D00,
     /// `VAL\0` — Validation message signing prefix.
     Validation = 0x5641_4C00,
     /// `PRP\0` — Consensus proposal signing prefix.

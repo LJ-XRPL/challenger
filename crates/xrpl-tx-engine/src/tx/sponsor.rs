@@ -1,5 +1,5 @@
-//! Sponsor transactors (`SponsorshipSet` = 91), matching `rippled`'s
-//! `src/libxrpl/tx/transactors/sponsor/SponsorshipSet.cpp`.
+//! Sponsor transactors. `SponsorshipSet` is wired; `SponsorshipTransfer` is
+//! available for isolated tests pending reserve-sponsorship integration.
 //!
 //! `SponsorshipSet` is not on rippled's reserve-sponsorship allow-list
 //! (`isReserveSponsorAllowed`), so `getTxReserveSponsor` is always null by the
@@ -18,6 +18,9 @@ use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::view::{ApplyView, ReadView};
+
+mod transfer;
+pub use transfer::SponsorshipTransfer;
 
 /// `tfSponsorshipSetRequireSignForFee`.
 pub const TF_SPONSORSHIP_SET_REQUIRE_SIGN_FOR_FEE: u32 = 0x0001_0000;
@@ -92,7 +95,20 @@ fn has_sponsorship_budget(
 /// `accountReserve` with `featureSponsor` enabled (`AccountRootHelpers.cpp`): the owner count
 /// is `OwnerCount + delta - SponsoredOwnerCount + SponsoringOwnerCount` and the account count
 /// is `(sponsored ? 0 : 1) + SponsoringAccountCount`.
-fn sponsor_account_reserve(view: &dyn ReadView, sle: &STObject, owner_delta: i32) -> u64 {
+pub(crate) fn sponsor_account_reserve(
+    view: &dyn ReadView,
+    sle: &STObject,
+    owner_delta: i32,
+) -> u64 {
+    sponsor_account_reserve_with_adjustment(view, sle, owner_delta, 0)
+}
+
+fn sponsor_account_reserve_with_adjustment(
+    view: &dyn ReadView,
+    sle: &STObject,
+    owner_delta: i32,
+    account_delta: i32,
+) -> u64 {
     let owner = i64::from(sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0));
     let sponsored = i64::from(sle.get_u32(&sf::SPONSORED_OWNER_COUNT).unwrap_or(0));
     let sponsoring = i64::from(sle.get_u32(&sf::SPONSORING_OWNER_COUNT).unwrap_or(0));
@@ -102,7 +118,8 @@ fn sponsor_account_reserve(view: &dyn ReadView, sle: &STObject, owner_delta: i32
 
     let self_count = i64::from(!sle.contains(&sf::SPONSOR));
     let sponsoring_accounts = i64::from(sle.get_u32(&sf::SPONSORING_ACCOUNT_COUNT).unwrap_or(0));
-    let account_count = (self_count + sponsoring_accounts).clamp(0, i64::from(u32::MAX)) as u32;
+    let account_count = (self_count + sponsoring_accounts + i64::from(account_delta))
+        .clamp(0, i64::from(u32::MAX)) as u32;
 
     view.fees().account_reserve(owner_count, account_count)
 }
@@ -688,6 +705,469 @@ mod tests {
             .unwrap()
             .and_then(|d| d.get_vector256(&sf::INDEXES).map(<[Hash256]>::to_vec))
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn sponsor_preflight_presence_and_flags() {
+        let (sender, sponsor) = (acct(1), acct(2));
+        let cases = [
+            (None, None, false, TER::TesSuccess),
+            (Some(sponsor.id), None, false, TER::TemInvalidFlag),
+            (None, Some(1), false, TER::TemInvalidFlag),
+            (None, None, true, TER::TemMalformed),
+            (Some(sponsor.id), None, true, TER::TemInvalidFlag),
+            (None, Some(1), true, TER::TemInvalidFlag),
+            (Some(sponsor.id), Some(0), false, TER::TemInvalidFlag),
+            (Some(sponsor.id), Some(5), false, TER::TemInvalidFlag),
+            (Some(sender.id), Some(1), false, TER::TemMalformed),
+            (Some(sponsor.id), Some(1), false, TER::TesSuccess),
+            (Some(sponsor.id), Some(2), false, TER::TesSuccess),
+            (Some(sponsor.id), Some(3), true, TER::TesSuccess),
+        ];
+        let (enabled, disabled) = (rules(true), rules(false));
+        for (sponsor, flags, sig, expected) in cases {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, sender.id).unwrap();
+            tx.set_amount(sf::FEE, xrp(BASE_FEE)).unwrap();
+            if let Some(sponsor) = sponsor {
+                tx.set_account(sf::SPONSOR, sponsor).unwrap();
+            }
+            if let Some(flags) = flags {
+                tx.set_u32(sf::SPONSOR_FLAGS, flags).unwrap();
+            }
+            if sig {
+                tx.set_object(sf::SPONSOR_SIGNATURE, STObject::new())
+                    .unwrap();
+            }
+            let preflight =
+                |rules| crate::tx::preflight_tx(rules, &tx, ApplyFlags::DRY_RUN, None, None);
+            assert_eq!(preflight(&enabled), expected, "{sponsor:?} {flags:?} {sig}");
+            assert_eq!(
+                preflight(&disabled),
+                if sponsor.is_some() || flags.is_some() || sig {
+                    TER::TemDisabled
+                } else {
+                    TER::TesSuccess
+                },
+            );
+        }
+
+        // DIDDelete is wired but not on the reserve-sponsorship allow-list.
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::DIDDelete.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, sender.id).unwrap();
+        tx.set_amount(sf::FEE, xrp(BASE_FEE)).unwrap();
+        tx.set_account(sf::SPONSOR, sponsor.id).unwrap();
+        tx.set_u32(sf::SPONSOR_FLAGS, 2).unwrap();
+        assert_eq!(
+            crate::tx::preflight_tx(&enabled, &tx, ApplyFlags::DRY_RUN, None, None),
+            TER::TemInvalidFlag,
+        );
+    }
+
+    fn fee_sponsored_account_set(sponsor: &Acct) -> STObject {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        tx.set_account(sf::SPONSOR, sponsor.id).unwrap();
+        tx.set_u32(sf::SPONSOR_FLAGS, 1).unwrap();
+        tx
+    }
+
+    #[test]
+    fn sponsored_fee_prefunded_payer_and_cap() {
+        let (sender, sponsor) = (acct(1), acct(2));
+        let start = 100 * XRP;
+        let mut view = ledger(rules(true), &[(&sender, start), (&sponsor, start)]);
+        let tx = fee_sponsored_account_set(&sponsor);
+        assert_eq!(
+            submit(&mut view, &sender, tx.clone(), BASE_FEE),
+            TER::TerNoPermission
+        );
+        assert_eq!(
+            submit(
+                &mut view,
+                &sponsor,
+                sponsee(
+                    set(0, Some(1), Some(xrp(2 * BASE_FEE)), Some(xrp(BASE_FEE))),
+                    &sender
+                ),
+                BASE_FEE
+            ),
+            TER::TesSuccess,
+        );
+        let payer_balance = balance(&view, &sponsor);
+        assert_eq!(
+            submit(&mut view, &sender, tx.clone(), BASE_FEE + 1),
+            TER::TerInsufFeeB
+        );
+        assert_eq!(
+            submit(&mut view, &sender, tx.clone(), BASE_FEE),
+            TER::TesSuccess
+        );
+        let agreement = sponsorship(&view, &sponsor, &sender).unwrap();
+        assert_eq!(agreement.get_amount(&sf::FEE_AMOUNT), Some(xrp(BASE_FEE)));
+
+        // On the closed ledger, a fee above MaxFee claims only the capped amount.
+        let mut closed = OpenView::from_maps(
+            view.header().clone(),
+            view.state_map().snapshot(),
+            xrpl_shamap::SHAMap::new(xrpl_shamap::SHAMapKind::TransactionWithMeta),
+            view.rules().clone(),
+            *view.fees(),
+            false,
+        );
+        assert_eq!(
+            submit(&mut closed, &sender, tx, BASE_FEE + 1),
+            TER::TecInsuffFee
+        );
+        assert_eq!(
+            balance(&closed, &sender),
+            start,
+            "the initiator did not pay"
+        );
+        assert_eq!(
+            balance(&closed, &sponsor),
+            payer_balance,
+            "the fee came from escrowed FeeAmount"
+        );
+        assert_eq!(account(&closed, &sender).get_u32(&sf::SEQUENCE), Some(3));
+        let agreement = sponsorship(&closed, &sponsor, &sender).unwrap();
+        assert!(!agreement.contains(&sf::FEE_AMOUNT));
+        assert_eq!(agreement.get_u32(&sf::REMAINING_OWNER_COUNT), Some(1));
+    }
+
+    #[test]
+    fn sponsored_fee_payment_does_not_require_fee_from_source() {
+        let (sender, sponsor, recipient) = (acct(1), acct(2), acct(3));
+        let mut view = ledger(
+            rules(true),
+            &[(&sponsor, 100 * XRP), (&recipient, 100 * XRP)],
+        );
+        let reserve = view.fees().reserve_base_drops as i64;
+        let fee = reserve + BASE_FEE;
+        let sender_sle = create_account_root(sender.id, (reserve + XRP) as u64, 1).unwrap();
+        view.raw_insert(Keylet::account(&sender.id).key, &sender_sle)
+            .unwrap();
+        view.header_mut().drops += (reserve + XRP) as u64;
+        assert_eq!(
+            submit(
+                &mut view,
+                &sponsor,
+                sponsee(set(0, None, Some(xrp(fee)), None), &sender),
+                BASE_FEE
+            ),
+            TER::TesSuccess,
+        );
+        let mut tx = fee_sponsored_account_set(&sponsor);
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        tx.set_account(sf::DESTINATION, recipient.id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrp(XRP)).unwrap();
+        assert_eq!(submit(&mut view, &sender, tx, fee), TER::TesSuccess);
+        assert_eq!(balance(&view, &sender), reserve);
+        assert_eq!(balance(&view, &recipient), 101 * XRP);
+    }
+
+    fn sign_sponsor(tx: &mut STObject, signer: &Acct, prefix: xrpl_crypto::HashPrefix) {
+        let body = xrpl_codec::serialize_for_signing(tx).unwrap();
+        let signature = signer
+            .sk
+            .sign_prefixed(signer.pk.key_type(), prefix, &[&body])
+            .unwrap();
+        let mut sig = STObject::new();
+        sig.set_vl(sf::SIGNING_PUB_KEY, signer.pk.as_bytes().to_vec())
+            .unwrap();
+        sig.set_vl(sf::TXN_SIGNATURE, signature.into_bytes())
+            .unwrap();
+        tx.set_object(sf::SPONSOR_SIGNATURE, sig).unwrap();
+    }
+
+    #[test]
+    fn sponsored_fee_cosigned_payer_reserve_and_authority() {
+        use xrpl_crypto::HashPrefix;
+
+        let (sender, sponsor, other) = (acct(1), acct(2), acct(3));
+        let mut rules = rules(true);
+        rules.enable(feature_ids::FIX_CLEANUP3_4_0);
+        let mut view = ledger(rules, &[(&sender, 100 * XRP), (&sponsor, 100 * XRP)]);
+        let reserve = view.fees().account_reserve(0, 1) as i64;
+        force_balance(&mut view, &sponsor, reserve + BASE_FEE);
+        let mut tx = fee_sponsored_account_set(&sponsor);
+        tx.set_account(sf::ACCOUNT, sender.id).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, xrp(BASE_FEE)).unwrap();
+        sign_transaction(&mut tx, &sender.pk, &sender.sk).unwrap();
+
+        sign_sponsor(&mut tx, &sponsor, HashPrefix::TxSign);
+        assert_eq!(
+            apply_transaction(&mut view, tx.clone(), ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TemInvalid
+        );
+        sign_sponsor(&mut tx, &other, HashPrefix::SponsorTxSign);
+        assert_eq!(
+            apply_transaction(&mut view, tx.clone(), ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TefBadAuth
+        );
+        sign_sponsor(&mut tx, &sponsor, HashPrefix::SponsorTxSign);
+        assert_eq!(
+            apply_transaction(&mut view, tx.clone(), ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TesSuccess
+        );
+        assert_eq!(balance(&view, &sender), 100 * XRP);
+        assert_eq!(balance(&view, &sponsor), reserve);
+
+        tx.set_u32(sf::SEQUENCE, 2).unwrap();
+        sign_transaction(&mut tx, &sender.pk, &sender.sk).unwrap();
+        sign_sponsor(&mut tx, &sponsor, HashPrefix::SponsorTxSign);
+        assert_eq!(
+            apply_transaction(&mut view, tx, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TerInsufFeeB
+        );
+        assert_eq!(balance(&view, &sponsor), reserve);
+    }
+
+    fn isolated_transfer(
+        view: &mut OpenView,
+        sender: &Acct,
+        mode: u32,
+        object: Option<Hash256>,
+        sponsor: Option<&Acct>,
+        sponsee: Option<&Acct>,
+    ) -> STObject {
+        let mut tx = STObject::new();
+        tx.set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::SponsorshipTransfer.as_u16(),
+        )
+        .unwrap();
+        tx.set_u32(sf::FLAGS, mode).unwrap();
+        tx.set_account(sf::ACCOUNT, sender.id).unwrap();
+        tx.set_u32(
+            sf::SEQUENCE,
+            account(view, sender).get_u32(&sf::SEQUENCE).unwrap(),
+        )
+        .unwrap();
+        tx.set_amount(sf::FEE, xrp(BASE_FEE)).unwrap();
+        if let Some(object) = object {
+            tx.set_h256(sf::OBJECT_ID, object).unwrap();
+        }
+        if let Some(sponsor) = sponsor {
+            tx.set_account(sf::SPONSOR, sponsor.id).unwrap();
+            tx.set_u32(sf::SPONSOR_FLAGS, crate::transactor::SPF_SPONSOR_RESERVE)
+                .unwrap();
+        }
+        if let Some(sponsee) = sponsee {
+            tx.set_account(sf::SPONSEE, sponsee.id).unwrap();
+        }
+        sign_transaction(&mut tx, &sender.pk, &sender.sk).unwrap();
+        tx
+    }
+
+    fn apply_transfer(view: &mut OpenView, tx: &STObject) -> TER {
+        crate::transactor::apply_with_transactor(
+            &SponsorshipTransfer,
+            view,
+            tx,
+            ApplyFlags::NONE,
+            None,
+            None,
+        )
+        .unwrap()
+        .ter
+    }
+
+    #[test]
+    fn sponsorship_transfer_object_lifecycle_isolated() {
+        use super::transfer::{TF_CREATE, TF_END, TF_REASSIGN};
+
+        let (sender, first, second) = (acct(1), acct(2), acct(3));
+        let mut rules = rules(true);
+        rules.enable(feature_ids::FIX_CLEANUP3_4_0);
+        let start = 100 * XRP;
+        let mut view = ledger(
+            rules,
+            &[(&sender, start), (&first, start), (&second, start)],
+        );
+        let mut obj = STObject::new();
+        obj.set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::DepositPreauth.as_u16(),
+        )
+        .unwrap();
+        obj.set_account(sf::AUTHORIZE, first.id).unwrap();
+        assert_eq!(submit(&mut view, &sender, obj, BASE_FEE), TER::TesSuccess);
+        let key = Keylet::deposit_preauth(&sender.id, &first.id);
+        for sponsor in [&first, &second] {
+            let grant = sponsee(set(0, Some(1), None, None), &sender);
+            assert_eq!(submit(&mut view, sponsor, grant, BASE_FEE), TER::TesSuccess);
+        }
+        let create = isolated_transfer(
+            &mut view,
+            &sender,
+            TF_CREATE,
+            Some(key.key),
+            Some(&first),
+            None,
+        );
+        // Guard the deliberate lack of dispatch, even with Sponsor enabled.
+        assert_eq!(
+            apply_transaction(&mut view, create.clone(), ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TemDisabled
+        );
+        assert_eq!(apply_transfer(&mut view, &create), TER::TesSuccess);
+        assert_eq!(
+            view.read(&key).unwrap().unwrap().get_account(&sf::SPONSOR),
+            Some(first.id)
+        );
+        assert_eq!(owner_count(&view, &sender), 1);
+        assert_eq!(
+            account(&view, &sender).get_u32(&sf::SPONSORED_OWNER_COUNT),
+            Some(1)
+        );
+        assert_eq!(
+            account(&view, &first).get_u32(&sf::SPONSORING_OWNER_COUNT),
+            Some(1)
+        );
+        assert!(!sponsorship(&view, &first, &sender)
+            .unwrap()
+            .contains(&sf::REMAINING_OWNER_COUNT));
+
+        let same = isolated_transfer(
+            &mut view,
+            &sender,
+            TF_REASSIGN,
+            Some(key.key),
+            Some(&first),
+            None,
+        );
+        assert_eq!(apply_transfer(&mut view, &same), TER::TecNoPermission);
+        let reassign = isolated_transfer(
+            &mut view,
+            &sender,
+            TF_REASSIGN,
+            Some(key.key),
+            Some(&second),
+            None,
+        );
+        assert_eq!(apply_transfer(&mut view, &reassign), TER::TesSuccess);
+        assert_eq!(
+            view.read(&key).unwrap().unwrap().get_account(&sf::SPONSOR),
+            Some(second.id)
+        );
+        assert!(!account(&view, &first).contains(&sf::SPONSORING_OWNER_COUNT));
+        assert_eq!(
+            account(&view, &second).get_u32(&sf::SPONSORING_OWNER_COUNT),
+            Some(1)
+        );
+        assert!(!sponsorship(&view, &second, &sender)
+            .unwrap()
+            .contains(&sf::REMAINING_OWNER_COUNT));
+
+        let unauthorized_end = isolated_transfer(
+            &mut view,
+            &first,
+            TF_END,
+            Some(key.key),
+            None,
+            Some(&sender),
+        );
+        assert_eq!(
+            apply_transfer(&mut view, &unauthorized_end),
+            TER::TecNoPermission
+        );
+        let base = view.fees().reserve_base_drops as i64;
+        force_balance(&mut view, &sender, base);
+        let end = isolated_transfer(
+            &mut view,
+            &second,
+            TF_END,
+            Some(key.key),
+            None,
+            Some(&sender),
+        );
+        assert_eq!(apply_transfer(&mut view, &end), TER::TecInsufficientReserve);
+        force_balance(&mut view, &sender, start);
+        let end = isolated_transfer(
+            &mut view,
+            &second,
+            TF_END,
+            Some(key.key),
+            None,
+            Some(&sender),
+        );
+        assert_eq!(apply_transfer(&mut view, &end), TER::TesSuccess);
+        assert!(!view.read(&key).unwrap().unwrap().contains(&sf::SPONSOR));
+        assert!(!account(&view, &sender).contains(&sf::SPONSORED_OWNER_COUNT));
+        assert!(!account(&view, &second).contains(&sf::SPONSORING_OWNER_COUNT));
+        assert_eq!(owner_count(&view, &sender), 1);
+    }
+
+    #[test]
+    fn sponsorship_transfer_account_lifecycle_isolated() {
+        use super::transfer::{TF_CREATE, TF_END, TF_REASSIGN};
+        use xrpl_crypto::HashPrefix;
+
+        let (sender, first, second) = (acct(1), acct(2), acct(3));
+        let mut rules = rules(true);
+        rules.enable(feature_ids::FIX_CLEANUP3_4_0);
+        let start = 100 * XRP;
+        let mut view = ledger(
+            rules,
+            &[(&sender, start), (&first, start), (&second, start)],
+        );
+        let mut create = isolated_transfer(&mut view, &sender, TF_CREATE, None, Some(&first), None);
+        assert_eq!(apply_transfer(&mut view, &create), TER::TemMalformed);
+        sign_sponsor(&mut create, &first, HashPrefix::SponsorTxSign);
+        assert_eq!(apply_transfer(&mut view, &create), TER::TesSuccess);
+        assert_eq!(
+            account(&view, &sender).get_account(&sf::SPONSOR),
+            Some(first.id)
+        );
+        assert_eq!(
+            account(&view, &first).get_u32(&sf::SPONSORING_ACCOUNT_COUNT),
+            Some(1)
+        );
+        assert_eq!(owner_count(&view, &sender), 0);
+
+        let mut reassign =
+            isolated_transfer(&mut view, &sender, TF_REASSIGN, None, Some(&second), None);
+        sign_sponsor(&mut reassign, &second, HashPrefix::SponsorTxSign);
+        assert_eq!(apply_transfer(&mut view, &reassign), TER::TesSuccess);
+        assert_eq!(
+            account(&view, &sender).get_account(&sf::SPONSOR),
+            Some(second.id)
+        );
+        assert!(!account(&view, &first).contains(&sf::SPONSORING_ACCOUNT_COUNT));
+        assert_eq!(
+            account(&view, &second).get_u32(&sf::SPONSORING_ACCOUNT_COUNT),
+            Some(1)
+        );
+
+        let base = view.fees().reserve_base_drops as i64;
+        force_balance(&mut view, &sender, base);
+        let end = isolated_transfer(&mut view, &sender, TF_END, None, None, None);
+        assert_eq!(apply_transfer(&mut view, &end), TER::TesSuccess);
+        assert_eq!(
+            balance(&view, &sender),
+            base - BASE_FEE,
+            "End checks the sponsee's pre-fee balance"
+        );
+        assert!(!account(&view, &sender).contains(&sf::SPONSOR));
+        assert!(!account(&view, &second).contains(&sf::SPONSORING_ACCOUNT_COUNT));
     }
 
     /// rippled `Sponsor_test::testDisabled`: `SponsorshipSet` is `temDISABLED` without `Sponsor`.
