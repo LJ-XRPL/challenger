@@ -145,21 +145,26 @@ impl PitwallReplayer {
         let rules = Rules::from_ids(rule_ids);
 
         // Pre-parse each tx's metadata so we know which keys are touched and can prefetch in one wave.
-        let mut parsed_metas: Vec<(STObject, Vec<(Hash256, bool)>)> =
+        let mut parsed_metas: Vec<(STObject, Vec<(Hash256, bool)>, Vec<Hash256>)> =
             Vec::with_capacity(cur.txs.len());
         let mut last_touch_tx_idx: HashMap<Hash256, usize> = HashMap::new();
         let mut initial_pre_keys: BTreeSet<Hash256> = BTreeSet::new();
         for (idx, rtx) in cur.txs.iter().enumerate() {
             let meta_bytes = hex::decode(&rtx.meta_blob)?;
             let meta_obj = deserialize(&meta_bytes)?;
-            let touched = extract_affected_keys(&meta_obj);
+            let (touched, extra_pre_seeds) = extract_affected_keys(&meta_obj);
             for (k, existed_before) in &touched {
                 if *existed_before && !last_touch_tx_idx.contains_key(k) {
                     initial_pre_keys.insert(*k);
                 }
                 last_touch_tx_idx.insert(*k, idx);
             }
-            parsed_metas.push((meta_obj, touched));
+            for k in &extra_pre_seeds {
+                if !last_touch_tx_idx.contains_key(k) {
+                    initial_pre_keys.insert(*k);
+                }
+            }
+            parsed_metas.push((meta_obj, touched, extra_pre_seeds));
         }
 
         // Batch-prefetch all parent pre-state keys + optional post-state keys concurrently!
@@ -188,7 +193,7 @@ impl PitwallReplayer {
         let mut diverged_txs = 0usize;
 
         for (idx, rtx) in cur.txs.iter().enumerate() {
-            let (meta_obj, touched_keys) = &parsed_metas[idx];
+            let (meta_obj, touched_keys, extra_pre_seeds) = &parsed_metas[idx];
             // Batch inner transactions are executed atomically when their parent Batch runs.
             if meta_obj.contains(&sf::PARENT_BATCH_ID) {
                 continue;
@@ -213,6 +218,17 @@ impl PitwallReplayer {
             for (key, existed_before) in touched_keys {
                 if *existed_before {
                     probed.insert(*key);
+                    match ledger_state.get(key) {
+                        Some(Some(bytes)) => {
+                            tx_pre_state.insert(*key, bytes.clone());
+                        }
+                        Some(None) => {}
+                        None => uncached_seed.push(*key),
+                    }
+                }
+            }
+            for key in extra_pre_seeds {
+                if probed.insert(*key) {
                     match ledger_state.get(key) {
                         Some(Some(bytes)) => {
                             tx_pre_state.insert(*key, bytes.clone());
@@ -251,7 +267,7 @@ impl PitwallReplayer {
                 if let Some(nid) = self.opts.network_id {
                     engine = engine.with_network_id(nid);
                 }
-                let _ = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE)?;
+                let apply_res = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE);
 
                 let read_keys: Vec<Hash256> = tracker
                     .lock()
@@ -262,6 +278,7 @@ impl PitwallReplayer {
                     .filter(|k| !probed.contains(k))
                     .collect();
                 if missing.is_empty() {
+                    let _ = apply_res?;
                     final_view = Some(view);
                     break;
                 }
@@ -480,19 +497,34 @@ fn build_tx_view(
     Ok((view, tracker))
 }
 
-/// Extracts `(LedgerIndex, existed_before_tx)` from `sfAffectedNodes`.
-fn extract_affected_keys(meta: &STObject) -> Vec<(Hash256, bool)> {
+/// Extracts `(LedgerIndex, existed_before_tx)` from `sfAffectedNodes`, plus auxiliary
+/// read-only pre-state keys (such as unmodified `BookDirectory` pages referenced by
+/// partially-filled `Offer`s so `OpenView::succ()` discovers the order book).
+fn extract_affected_keys(meta: &STObject) -> (Vec<(Hash256, bool)>, Vec<Hash256>) {
     let Some(arr) = meta.get_array(&sf::AFFECTED_NODES) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut out = Vec::with_capacity(arr.len());
+    let mut extra_pre = Vec::new();
     for (wrapper, inner) in arr.iter() {
         if let Some(key) = inner.get_h256(&sf::LEDGER_INDEX) {
             let existed_before = *wrapper != sf::CREATED_NODE;
             out.push((key, existed_before));
+            if existed_before {
+                if let Some(fields) = inner.get_object(&sf::FINAL_FIELDS) {
+                    if let Some(book_dir) = fields.get_h256(&sf::BOOK_DIRECTORY) {
+                        extra_pre.push(book_dir);
+                        if let Some(page) = fields.get_u64(&sf::BOOK_NODE) {
+                            if page > 0 {
+                                extra_pre.push(Keylet::page(book_dir, page).key);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    out
+    (out, extra_pre)
 }
 
 #[allow(dead_code)]
