@@ -6,9 +6,9 @@ use xrpl_codec::{
 };
 use xrpl_crypto::{AccountId, Hash256, KeyType, PublicKey, SecretKey, Seed};
 use xrpl_tx_engine::flags::{
-    ApplyFlags, LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE,
-    LSF_MPT_CAN_ESCROW, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, LSF_MPT_REQUIRE_AUTH,
-    TF_FULLY_CANONICAL_SIG,
+    ApplyFlags, LSF_ALLOW_TRUST_LINE_CLAWBACK, LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH,
+    LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE, LSF_MPT_CAN_ESCROW, LSF_MPT_CAN_TRADE,
+    LSF_MPT_CAN_TRANSFER, LSF_MPT_REQUIRE_AUTH, TF_FULLY_CANONICAL_SIG,
 };
 use xrpl_tx_engine::tx::vault::{LSF_VAULT_PRIVATE, TF_VAULT_PRIVATE};
 use xrpl_tx_engine::{
@@ -285,6 +285,590 @@ fn vault_deposit_xrp_mints_shares() {
         pseudo_bal.get_amount(&sf::BALANCE),
         Some(STAmount::xrp(deposit).unwrap())
     );
+}
+
+fn vault_amount_tx(
+    tt: TransactionType,
+    a: &Acct,
+    seq: u32,
+    id: Hash256,
+    amount: STAmount,
+) -> STObject {
+    let mut tx = vault_id_tx(tt, a, seq, id);
+    tx.set_amount(sf::AMOUNT, amount).unwrap();
+    tx
+}
+
+fn vault_outstanding(view: &dyn ReadView, vault: &STObject) -> u64 {
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap();
+    view.read(&Keylet::mptoken_issuance(&share_id.0))
+        .unwrap()
+        .unwrap()
+        .get_u64(&sf::OUTSTANDING_AMOUNT)
+        .unwrap()
+}
+
+#[test]
+fn vault_withdraw_xrp_redeems_shares_and_pays_owner() {
+    let owner = acct(3);
+    let mut view = ledger(vault_rules(true), &[(owner.id, 1000 * XRP, 0)]);
+    let key = Keylet::vault(&owner.id, 1);
+    assert_eq!(
+        run(&mut view, create_tx(&owner, 1, Issue::Xrp), &owner),
+        TER::TesSuccess
+    );
+    let deposit = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &owner,
+        2,
+        key.key,
+        STAmount::xrp(10 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, deposit, &owner), TER::TesSuccess);
+    let withdraw = vault_amount_tx(
+        TransactionType::VaultWithdraw,
+        &owner,
+        3,
+        key.key,
+        STAmount::xrp(3 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, withdraw, &owner), TER::TesSuccess);
+    let vault = view.read(&key).unwrap().unwrap();
+    assert_eq!(vault_outstanding(&view, &vault), 7 * XRP);
+    let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+    assert_eq!(
+        read_account(&view, &pseudo)
+            .unwrap()
+            .unwrap()
+            .get_amount(&sf::BALANCE),
+        Some(STAmount::xrp(7 * XRP).unwrap())
+    );
+    assert_eq!(
+        read_account(&view, &owner.id)
+            .unwrap()
+            .unwrap()
+            .get_amount(&sf::BALANCE),
+        Some(STAmount::xrp(993 * XRP - 30).unwrap())
+    );
+}
+
+#[test]
+fn vault_withdraw_releases_sponsored_share_reserve() {
+    let (owner, holder, sponsor) = (acct(3), acct(4), acct(5));
+    let mut rules = vault_rules(true);
+    rules.enable(feature_ids::SPONSOR);
+    rules.enable(feature_ids::FIX_CLEANUP3_2_0);
+    rules.enable(feature_ids::FIX_CLEANUP3_5_0);
+    let mut view = ledger(
+        rules,
+        &[
+            (owner.id, 1000 * XRP, 0),
+            (holder.id, 1000 * XRP, 0),
+            (sponsor.id, 1000 * XRP, 0),
+        ],
+    );
+    let key = Keylet::vault(&owner.id, 1);
+    assert_eq!(
+        run(&mut view, create_tx(&owner, 1, Issue::Xrp), &owner),
+        TER::TesSuccess
+    );
+    let vault = view.read(&key).unwrap().unwrap();
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap();
+    let mut auth = base_tx(TransactionType::MPTokenAuthorize, &holder, 1, 0);
+    auth.set_h192(sf::MPTOKEN_ISSUANCE_ID, share_id).unwrap();
+    assert_eq!(run(&mut view, auth, &holder), TER::TesSuccess);
+    let amount = STAmount::xrp(10 * XRP).unwrap();
+    let deposit = vault_amount_tx(TransactionType::VaultDeposit, &holder, 2, key.key, amount);
+    assert_eq!(run(&mut view, deposit, &holder), TER::TesSuccess);
+
+    // Ledger state after a reserve transfer to the share's sponsor.
+    let share = Keylet::mptoken(&Keylet::mptoken_issuance(&share_id.0).key, &holder.id);
+    set_share_sponsor(&mut view, &share, holder.id, sponsor.id);
+    assert_eq!(owner_count(&view, &holder.id), 1);
+
+    let withdraw = vault_amount_tx(TransactionType::VaultWithdraw, &holder, 3, key.key, amount);
+    assert_eq!(run(&mut view, withdraw, &holder), TER::TesSuccess);
+    assert_eq!(
+        read_account(&view, &holder.id)
+            .unwrap()
+            .unwrap()
+            .get_amount(&sf::BALANCE),
+        Some(STAmount::xrp(1000 * XRP - 30).unwrap())
+    );
+    assert_share_sponsor_released(&view, &share, holder.id, sponsor.id);
+}
+
+fn set_share_sponsor(view: &mut OpenView, share: &Keylet, holder: AccountId, sponsor: AccountId) {
+    let mut holding = view.read(share).unwrap().unwrap();
+    holding.set_account(sf::SPONSOR, sponsor).unwrap();
+    view.raw_replace(share.key, &holding).unwrap();
+    for (id, field) in [
+        (holder, sf::SPONSORED_OWNER_COUNT),
+        (sponsor, sf::SPONSORING_OWNER_COUNT),
+    ] {
+        let mut root = read_account(view, &id).unwrap().unwrap();
+        root.set_u32(field, 1).unwrap();
+        view.raw_replace(Keylet::account(&id).key, &root).unwrap();
+    }
+}
+
+fn assert_share_sponsor_released(
+    view: &OpenView,
+    share: &Keylet,
+    holder: AccountId,
+    sponsor: AccountId,
+) {
+    assert!(view.read(share).unwrap().is_none());
+    assert_eq!(owner_count(view, &holder), 0);
+    assert_eq!(owner_count(view, &sponsor), 0);
+    for (id, field) in [
+        (holder, sf::SPONSORED_OWNER_COUNT),
+        (sponsor, sf::SPONSORING_OWNER_COUNT),
+    ] {
+        assert_eq!(
+            read_account(view, &id).unwrap().unwrap().get_u32(&field),
+            None
+        );
+    }
+}
+
+fn usd_amount(issuer: AccountId, mantissa: i64, exponent: i32) -> STAmount {
+    STAmount::iou_from_u64(
+        mantissa.unsigned_abs(),
+        exponent,
+        mantissa < 0,
+        Currency::from_iso("USD").unwrap(),
+        issuer,
+    )
+    .unwrap()
+}
+
+fn funded_usd_vault() -> (OpenView, Acct, Acct, Keylet) {
+    funded_usd_vault_for(false)
+}
+
+fn funded_usd_vault_for(sponsored: bool) -> (OpenView, Acct, Acct, Keylet) {
+    let owner = acct(3);
+    let issuer = acct(2);
+    let mut rules = vault_rules(true);
+    if sponsored {
+        rules.enable(feature_ids::SPONSOR);
+    }
+    rules.enable(feature_ids::FIX_CLEANUP3_4_0);
+    rules.enable(feature_ids::FIX_CLEANUP3_5_0);
+    let mut view = ledger(
+        rules,
+        &[
+            (
+                issuer.id,
+                1000 * XRP,
+                LSF_DEFAULT_RIPPLE | LSF_ALLOW_TRUST_LINE_CLAWBACK,
+            ),
+            (owner.id, 1000 * XRP, 0),
+        ],
+    );
+    let key = Keylet::vault(&owner.id, 1);
+    let mut create = create_tx(&owner, 1, usd(issuer.id));
+    create.set_u8(sf::SCALE, 1).unwrap();
+    assert_eq!(run(&mut view, create, &owner), TER::TesSuccess);
+    // Seed the rippled vector directly. The existing IOU VaultDeposit path can fail
+    // its invariant with this fixture; keep that transactor outside this test's scope.
+    let mut vault = view.read(&key).unwrap().unwrap();
+    let backing = STNumber::new(8_010_000_000_000_000_000, -17);
+    vault.set_number(sf::ASSETS_AVAILABLE, backing).unwrap();
+    vault.set_number(sf::ASSETS_TOTAL, backing).unwrap();
+    view.raw_replace(key.key, &vault).unwrap();
+    let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+    let line_key = Keylet::ripple_state(&pseudo, &issuer.id, &Currency::from_iso("USD").unwrap());
+    let mut line = view.read(&line_key).unwrap().unwrap();
+    let balance = usd_amount(AccountId::NO_ACCOUNT, 801, -1);
+    line.set_amount(
+        sf::BALANCE,
+        if pseudo > issuer.id {
+            balance.neg()
+        } else {
+            balance
+        },
+    )
+    .unwrap();
+    view.raw_replace(line_key.key, &line).unwrap();
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap();
+    let issuance_key = Keylet::mptoken_issuance(&share_id.0);
+    let mut issuance = view.read(&issuance_key).unwrap().unwrap();
+    issuance.set_u64(sf::OUTSTANDING_AMOUNT, 801).unwrap();
+    view.raw_replace(issuance_key.key, &issuance).unwrap();
+    let holder_key = Keylet::mptoken(&issuance_key.key, &owner.id);
+    let mut holding = view.read(&holder_key).unwrap().unwrap();
+    holding.set_u64(sf::MPT_AMOUNT, 801).unwrap();
+    view.raw_replace(holder_key.key, &holding).unwrap();
+    (view, owner, issuer, key)
+}
+
+#[test]
+fn vault_coarsened_fixed_precision_outflows_keep_available_grid_digit() {
+    let (mut view, holder, issuer, key) = funded_usd_vault();
+    // Post-LoanPay snapshot from VaultCoarsenedFixedPrecision_test.cpp. Seed the
+    // accounting rails rather than relying on the lending transaction pipeline.
+    let mut vault = view.read(&key).unwrap().unwrap();
+    vault.set_u8(sf::LE_VERSION, 2).unwrap();
+    vault.set_u8(sf::SCALE, 10).unwrap();
+    let available = 7_235_621_976_154_236_i64;
+    vault
+        .set_number(sf::ASSETS_AVAILABLE, STNumber::new(available, -10))
+        .unwrap();
+    vault
+        .set_number(sf::ASSETS_DEPLOYED, STNumber::new(560_000, 0))
+        .unwrap();
+    vault
+        .set_number(sf::ASSETS_TOTAL, STNumber::new(1_283_562_197_615_423, -9))
+        .unwrap();
+    view.raw_replace(key.key, &vault).unwrap();
+    let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+    let line_key = Keylet::ripple_state(&pseudo, &issuer.id, &Currency::from_iso("USD").unwrap());
+    let mut line = view.read(&line_key).unwrap().unwrap();
+    let cash = usd_amount(AccountId::NO_ACCOUNT, available, -10);
+    line.set_amount(
+        sf::BALANCE,
+        if pseudo > issuer.id { cash.neg() } else { cash },
+    )
+    .unwrap();
+    view.raw_replace(line_key.key, &line).unwrap();
+    let issuance_key = Keylet::mptoken_issuance(&vault.get_h192(&sf::SHARE_MPT_ID).unwrap().0);
+    let holder_key = Keylet::mptoken(&issuance_key.key, &holder.id);
+    for (k, f) in [
+        (issuance_key, sf::OUTSTANDING_AMOUNT),
+        (holder_key, sf::MPT_AMOUNT),
+    ] {
+        let mut entry = view.read(&k).unwrap().unwrap();
+        entry.set_u64(f, 8_999_990_000_000_000).unwrap();
+        view.raw_replace(k.key, &entry).unwrap();
+    }
+
+    // Convert stored numbers to integer 1e-10 ticks without rounding either rail.
+    let ticks = |n: STNumber| {
+        let m = i128::from(n.mantissa);
+        let e = n.exponent + 10;
+        if e >= 0 {
+            m * 10_i128.pow(e as u32)
+        } else {
+            let d = 10_i128.pow(e.unsigned_abs());
+            assert_eq!(m % d, 0);
+            m / d
+        }
+    };
+    for (tt, signer, seq, requested, expected_delta) in [
+        (
+            TransactionType::VaultWithdraw,
+            &holder,
+            2,
+            1_230_000_000_007,
+            1_230_000_000_005,
+        ),
+        (
+            TransactionType::VaultClawback,
+            &issuer,
+            1,
+            1_110_000_000_003,
+            1_110_000_000_002,
+        ),
+    ] {
+        let before = ticks(vault.get_number(&sf::ASSETS_AVAILABLE).unwrap());
+        let mut tx = vault_amount_tx(
+            tt,
+            signer,
+            seq,
+            key.key,
+            usd_amount(issuer.id, requested, -10),
+        );
+        if tt == TransactionType::VaultClawback {
+            tx.set_account(sf::HOLDER, holder.id).unwrap();
+        }
+        assert_eq!(run(&mut view, tx, signer), TER::TesSuccess, "{tt:?}");
+        vault = view.read(&key).unwrap().unwrap();
+        let after = ticks(vault.get_number(&sf::ASSETS_AVAILABLE).unwrap());
+        let delta = before - after;
+        assert_eq!(delta, expected_delta, "{tt:?}");
+        assert!(delta > 0 && delta <= i128::from(requested));
+        assert_ne!(
+            delta,
+            (delta / 10) * 10,
+            "must not floor to AssetsTotal's -9 grid"
+        );
+        let total = ticks(vault.get_number(&sf::ASSETS_TOTAL).unwrap());
+        assert!(after <= total);
+        assert_eq!(total, ((after + 5_600_000_000_000_000) / 10) * 10);
+        let posted = view
+            .read(&line_key)
+            .unwrap()
+            .unwrap()
+            .get_amount(&sf::BALANCE)
+            .unwrap();
+        assert_eq!(
+            ticks(STNumber::new(
+                posted.mantissa() as i64,
+                i32::from(posted.exponent())
+            )),
+            after
+        );
+    }
+}
+
+#[test]
+fn vault_withdraw_sole_shareholder_uses_full_price_despite_loss() {
+    for (waive, payout) in [(false, 40 * XRP), (true, 50 * XRP)] {
+        let owner = acct(3);
+        let mut rules = vault_rules(true);
+        if waive {
+            rules.enable(feature_ids::FIX_CLEANUP3_2_0);
+        } else {
+            rules.disable(&feature_ids::FIX_CLEANUP3_2_0);
+        }
+        let mut view = ledger(rules, &[(owner.id, 1000 * XRP, 0)]);
+        let key = Keylet::vault(&owner.id, 1);
+        assert_eq!(
+            run(&mut view, create_tx(&owner, 1, Issue::Xrp), &owner),
+            TER::TesSuccess
+        );
+        let deposit = vault_amount_tx(
+            TransactionType::VaultDeposit,
+            &owner,
+            2,
+            key.key,
+            STAmount::xrp(100 * XRP).unwrap(),
+        );
+        assert_eq!(run(&mut view, deposit, &owner), TER::TesSuccess);
+
+        // Impaired loan: 100 XRP total, 80 XRP available, 20 XRP unrealized loss.
+        let mut vault = view.read(&key).unwrap().unwrap();
+        let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+        for (f, n) in [
+            (sf::ASSETS_AVAILABLE, STNumber::new(80_000_000, 0)),
+            (
+                sf::LOSS_UNREALIZED,
+                STNumber::new(2_000_000_000_000_000_000, -11),
+            ),
+        ] {
+            vault.set_number(f, n).unwrap();
+        }
+        view.raw_replace(key.key, &vault).unwrap();
+        for (id, balance) in [(pseudo, 80 * XRP), (owner.id, 920 * XRP - 20)] {
+            let mut root = read_account(&view, &id).unwrap().unwrap();
+            root.set_amount(sf::BALANCE, STAmount::xrp(balance).unwrap())
+                .unwrap();
+            view.raw_replace(Keylet::account(&id).key, &root).unwrap();
+        }
+        let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap().0;
+        let shares = STAmount::mpt(50 * XRP, false, share_id).unwrap();
+        let withdraw = vault_amount_tx(TransactionType::VaultWithdraw, &owner, 3, key.key, shares);
+        assert_eq!(run(&mut view, withdraw, &owner), TER::TesSuccess);
+        assert_eq!(
+            read_account(&view, &owner.id)
+                .unwrap()
+                .unwrap()
+                .get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(920 * XRP - 30 + payout).unwrap()),
+            "waive={waive}"
+        );
+        let after = view.read(&key).unwrap().unwrap();
+        assert_eq!(vault_outstanding(&view, &after), 50 * XRP);
+        assert_eq!(
+            after.get_number(&sf::LOSS_UNREALIZED),
+            vault.get_number(&sf::LOSS_UNREALIZED)
+        );
+    }
+}
+
+#[test]
+fn vault_clawback_releases_sponsored_share_reserve() {
+    let (mut view, owner, issuer, key) = funded_usd_vault_for(true);
+    let holder = acct(4);
+    let root = create_account_root(holder.id, 100 * XRP, 1).unwrap();
+    view.raw_insert(Keylet::account(&holder.id).key, &root)
+        .unwrap();
+    view.header_mut().drops += 100 * XRP;
+
+    let vault = view.read(&key).unwrap().unwrap();
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap();
+    let issuance = Keylet::mptoken_issuance(&share_id.0);
+    let mut auth = base_tx(TransactionType::MPTokenAuthorize, &holder, 1, 0);
+    auth.set_h192(sf::MPTOKEN_ISSUANCE_ID, share_id).unwrap();
+    assert_eq!(run(&mut view, auth, &holder), TER::TesSuccess);
+    let share = Keylet::mptoken(&issuance.key, &holder.id);
+    for (acct, value) in [(owner.id, 0), (holder.id, 801)] {
+        let k = Keylet::mptoken(&issuance.key, &acct);
+        let mut holding = view.read(&k).unwrap().unwrap();
+        holding.set_u64(sf::MPT_AMOUNT, value).unwrap();
+        view.raw_replace(k.key, &holding).unwrap();
+    }
+    set_share_sponsor(&mut view, &share, holder.id, issuer.id);
+    assert_eq!(owner_count(&view, &holder.id), 1);
+
+    let mut clawback = vault_amount_tx(
+        TransactionType::VaultClawback,
+        &issuer,
+        1,
+        key.key,
+        usd_amount(issuer.id, 801, -1),
+    );
+    clawback.set_account(sf::HOLDER, holder.id).unwrap();
+    assert_eq!(run(&mut view, clawback, &issuer), TER::TesSuccess);
+    assert_share_sponsor_released(&view, &share, holder.id, issuer.id);
+    let vault = view.read(&key).unwrap().unwrap();
+    assert_eq!(vault_outstanding(&view, &vault), 0);
+    let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+    let line = Keylet::ripple_state(&pseudo, &issuer.id, &Currency::from_iso("USD").unwrap());
+    // The entire 80.1 USD previously owed by the backing trust line was redeemed.
+    assert!(view
+        .read(&line)
+        .unwrap()
+        .is_none_or(|sle| sle.get_amount(&sf::BALANCE).unwrap().is_zero()));
+}
+
+#[test]
+fn vault_clawback_issuer_recovers_iou_and_burns_holder_shares() {
+    let (mut view, owner, issuer, key) = funded_usd_vault();
+    let mut clawback = vault_amount_tx(
+        TransactionType::VaultClawback,
+        &issuer,
+        1,
+        key.key,
+        usd_amount(issuer.id, 10, 0),
+    );
+    clawback.set_account(sf::HOLDER, owner.id).unwrap();
+    assert_eq!(run(&mut view, clawback, &issuer), TER::TesSuccess);
+    let vault = view.read(&key).unwrap().unwrap();
+    assert_eq!(vault_outstanding(&view, &vault), 701);
+    let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+    let line = view
+        .read(&Keylet::ripple_state(
+            &pseudo,
+            &issuer.id,
+            &Currency::from_iso("USD").unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+    let raw = line.get_amount(&sf::BALANCE).unwrap();
+    let expected = usd_amount(issuer.id, 701, -1);
+    assert_eq!(raw.mantissa(), expected.mantissa());
+    assert_eq!(raw.exponent(), expected.exponent());
+    assert_eq!(raw.is_negative(), pseudo > issuer.id);
+}
+
+/// rippled VaultScale_test: 801 shares backed by 80.1 USD; 0.09 USD truncates to zero shares.
+#[test]
+fn vault_withdraw_truncates_tiny_redeem_to_precision_loss() {
+    let (mut view, owner, issuer, key) = funded_usd_vault();
+    let prior = view.read(&key).unwrap().unwrap();
+    assert_eq!(vault_outstanding(&view, &prior), 801);
+    let withdraw = vault_amount_tx(
+        TransactionType::VaultWithdraw,
+        &owner,
+        2,
+        key.key,
+        usd_amount(issuer.id, 9, -2),
+    );
+    assert_eq!(run(&mut view, withdraw, &owner), TER::TecPrecisionLoss);
+    let after = view.read(&key).unwrap().unwrap();
+    assert_eq!(vault_outstanding(&view, &after), 801);
+    assert_eq!(
+        after.get_number(&sf::ASSETS_AVAILABLE),
+        prior.get_number(&sf::ASSETS_AVAILABLE)
+    );
+}
+
+#[test]
+fn vault_withdraw_mpt_fee_uses_direct_issuer_credit() {
+    use xrpl_tx_engine::flags::TF_MPT_CAN_TRANSFER;
+    use xrpl_tx_engine::transactor::ApplyContext;
+    use xrpl_tx_engine::view::Sandbox;
+
+    let (issuer, owner, dst) = (acct(2), acct(3), acct(4));
+    let mut rules = vault_rules(true);
+    rules.enable(feature_ids::FIX_CLEANUP3_5_0);
+    rules.enable(feature_ids::MP_TOKENS_V1);
+    rules.enable(feature_ids::MP_TOKENS_V2);
+    let mut view = ledger(
+        rules,
+        &[&issuer, &owner, &dst].map(|a| (a.id, 1000 * XRP, 0)),
+    );
+    let mut create = base_tx(
+        TransactionType::MPTokenIssuanceCreate,
+        &issuer,
+        1,
+        TF_MPT_CAN_TRANSFER,
+    );
+    create.set_u64(sf::MAXIMUM_AMOUNT, 100).unwrap();
+    create.set_u16(sf::TRANSFER_FEE, 10_000).unwrap();
+    assert_eq!(run(&mut view, create, &issuer), TER::TesSuccess);
+    let mpt_id = Keylet::make_mpt_id(1, &issuer.id);
+    let issue = Keylet::mptoken_issuance(&mpt_id);
+    let key = Keylet::vault(&owner.id, 1);
+    assert_eq!(
+        run(
+            &mut view,
+            create_tx(&owner, 1, Issue::Mpt { mpt_id }),
+            &owner
+        ),
+        TER::TesSuccess
+    );
+    let mut auth = base_tx(TransactionType::MPTokenAuthorize, &dst, 1, 0);
+    auth.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(mpt_id))
+        .unwrap();
+    assert_eq!(run(&mut view, auth, &dst), TER::TesSuccess);
+
+    let mut vault = view.read(&key).unwrap().unwrap();
+    let backing = STNumber::new(50, 0);
+    vault.set_number(sf::ASSETS_AVAILABLE, backing).unwrap();
+    vault.set_number(sf::ASSETS_TOTAL, backing).unwrap();
+    view.raw_replace(key.key, &vault).unwrap();
+    let source = Keylet::mptoken(&issue.key, &vault.get_account(&sf::ACCOUNT).unwrap());
+    let target = Keylet::mptoken(&issue.key, &dst.id);
+    let shares = Keylet::mptoken_issuance(&vault.get_h192(&sf::SHARE_MPT_ID).unwrap().0);
+    for (entry, field, amount) in [
+        (&issue, sf::OUTSTANDING_AMOUNT, 102),
+        (&source, sf::MPT_AMOUNT, 50),
+        (&target, sf::MPT_AMOUNT, 52),
+        (&shares, sf::OUTSTANDING_AMOUNT, 50),
+        (&Keylet::mptoken(&shares.key, &owner.id), sf::MPT_AMOUNT, 50),
+    ] {
+        let mut sle = view.read(entry).unwrap().unwrap();
+        sle.set_u64(field, amount).unwrap();
+        view.raw_replace(entry.key, &sle).unwrap();
+    }
+    let mut tx = vault_amount_tx(
+        TransactionType::VaultWithdraw,
+        &owner,
+        2,
+        key.key,
+        STAmount::mpt(9, false, mpt_id).unwrap(),
+    );
+    tx.set_account(sf::DESTINATION, dst.id).unwrap();
+    // Isolate the payout TER before invariant checking: the seeded issuance exceeds its cap.
+    let mut sandbox = Sandbox::new(&view, ApplyFlags::NONE);
+    let ter = transactor_for(TransactionType::VaultWithdraw)
+        .unwrap()
+        .do_apply(&mut ApplyContext {
+            view: &mut sandbox,
+            tx: &tx,
+            tx_id: Hash256([0; 32]),
+            preclaim_result: TER::TesSuccess,
+            base_fee: 10,
+            pre_fee_balance: 1000 * XRP,
+            flags: ApplyFlags::NONE,
+        })
+        .unwrap();
+    assert_eq!(ter, TER::TesSuccess);
+    for (entry, field, expected) in [
+        (&issue, sf::OUTSTANDING_AMOUNT, 101),
+        (&source, sf::MPT_AMOUNT, 40),
+        (&target, sf::MPT_AMOUNT, 61),
+        (&shares, sf::OUTSTANDING_AMOUNT, 40),
+    ] {
+        assert_eq!(
+            sandbox.read(entry).unwrap().unwrap().get_u64(&field),
+            Some(expected)
+        );
+    }
 }
 
 /// rippled: testCreateFailXRP "explicitly select withdrawal policy".

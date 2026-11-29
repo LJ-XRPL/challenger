@@ -1,8 +1,7 @@
 //! Remaining rippled transactors outside the vault, lending and sponsor families:
 //! `LedgerStateFix` (53), ported from `rippled`'s `FixNFTokenPageLinks_test.cpp` and the
 //! `BookExchangeRate` cases in `PermissionedDEX_test.cpp`; `TransactionProposalCancel` (94),
-//! ported from `TransactionProposalCancel_test.cpp`. `TransactionProposalCreate` (95) stays
-//! unwired, which the last test pins.
+//! ported from `TransactionProposalCancel_test.cpp`; and `TransactionProposalCreate` (95).
 
 use xrpl_codec::{
     sf, sign_transaction, Currency, LedgerEntryType, STAmount, STArray, STObject, TransactionType,
@@ -10,8 +9,8 @@ use xrpl_codec::{
 use xrpl_crypto::{AccountId, Hash256, KeyType, PublicKey, SecretKey, Seed};
 use xrpl_tx_engine::flags::{ApplyFlags, TF_FULLY_CANONICAL_SIG};
 use xrpl_tx_engine::{
-    apply_transaction, create_account_root, feature_ids, read_account, transactor_for, ApplyResult,
-    FeeSettings, Keylet, OpenView, ReadView, Rules, TER,
+    apply_transaction, create_account_root, feature_ids, read_account, ApplyResult, FeeSettings,
+    Keylet, OpenView, ReadView, Rules, TER,
 };
 
 const XRP: u64 = 1_000_000;
@@ -883,15 +882,158 @@ fn transaction_proposal_cancel_terminal_and_sponsored() {
 }
 
 // --------------------------------------------------------------------------
-// TransactionProposalCreate (95): deliberately unwired
+// TransactionProposalCreate (95)
 // --------------------------------------------------------------------------
 
-/// Create is wired as a first cut. It stores the proposal under the ticket keylet.
-/// Template checks are still missing.
+#[test]
+fn transaction_proposal_create_requires_cosign() {
+    let owner = acct(0x6C);
+    let recipient = acct(0x6D);
+    let mut view = ledger(
+        rules_with(&[], &[]),
+        false,
+        &[(owner.id, 10_000 * XRP), (recipient.id, 10_000 * XRP)],
+    );
+    let ticket = create_ticket(&mut view, &owner);
+    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &owner, 3, 10);
+    tx.set_object(
+        sf::PROPOSED_TRANSACTION,
+        unsigned_payment(&owner.id, &recipient.id, ticket),
+    )
+    .unwrap();
+    tx.set_u32(sf::EXPIRATION, view.parent_close_time() + 1000)
+        .unwrap();
+    assert_eq!(run(&mut view, tx, &owner).ter, TER::TemDisabled);
+}
+
+#[test]
+fn transaction_proposal_create_rejects_missing_proposed_transaction() {
+    let owner = acct(0x6C);
+    let mut view = ledger(cosign_rules(), false, &[(owner.id, 10_000 * XRP)]);
+    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &owner, 1, 10);
+    tx.set_u32(sf::EXPIRATION, view.parent_close_time() + 1000)
+        .unwrap();
+    assert_eq!(run(&mut view, tx, &owner).ter, TER::TemMalformed);
+}
+
+#[test]
+fn transaction_proposal_create_rejects_zero_expiration() {
+    let owner = acct(0x6C);
+    let target = acct(0x6D);
+    let mut view = ledger(
+        cosign_rules(),
+        false,
+        &[(owner.id, 10_000 * XRP), (target.id, 10_000 * XRP)],
+    );
+    let ticket = create_ticket(&mut view, &target);
+    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &owner, 1, 10);
+    tx.set_object(
+        sf::PROPOSED_TRANSACTION,
+        unsigned_payment(&target.id, &owner.id, ticket),
+    )
+    .unwrap();
+    tx.set_u32(sf::EXPIRATION, 0).unwrap();
+    assert_eq!(run(&mut view, tx, &owner).ter, TER::TemBadExpiration);
+}
+
+#[test]
+fn transaction_proposal_create_rejects_unwired_proposed_type() {
+    let owner = acct(0x6C);
+    let target = acct(0x6D);
+    let mut view = ledger(
+        cosign_rules(),
+        false,
+        &[(owner.id, 10_000 * XRP), (target.id, 10_000 * XRP)],
+    );
+    let ticket = create_ticket(&mut view, &target);
+    let mut proposed = unsigned_payment(&target.id, &owner.id, ticket);
+    proposed
+        .set_u16(
+            sf::TRANSACTION_TYPE,
+            TransactionType::XChainCreateBridge.as_u16(),
+        )
+        .unwrap();
+    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &owner, 1, 10);
+    tx.set_object(sf::PROPOSED_TRANSACTION, proposed).unwrap();
+    tx.set_u32(sf::EXPIRATION, view.parent_close_time() + 1000)
+        .unwrap();
+    assert_eq!(run(&mut view, tx, &owner).ter, TER::TemMalformed);
+}
+
+#[test]
+fn transaction_proposal_create_rejects_duplicate_ticket() {
+    let owner = acct(0x6C);
+    let target = acct(0x6D);
+    let mut view = ledger(
+        cosign_rules(),
+        false,
+        &[(owner.id, 10_000 * XRP), (target.id, 10_000 * XRP)],
+    );
+    let ticket = create_ticket(&mut view, &target);
+    let expires = view.parent_close_time() + 1000;
+    let proposed = unsigned_payment(&target.id, &owner.id, ticket);
+    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &target, 3, 10);
+    tx.set_object(sf::PROPOSED_TRANSACTION, proposed.clone())
+        .unwrap();
+    tx.set_u32(sf::EXPIRATION, expires).unwrap();
+    assert_eq!(run(&mut view, tx, &target).ter, TER::TesSuccess);
+
+    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &target, 4, 10);
+    tx.set_object(sf::PROPOSED_TRANSACTION, proposed).unwrap();
+    tx.set_u32(sf::EXPIRATION, expires + 10).unwrap();
+    assert_eq!(run(&mut view, tx, &target).ter, TER::TecDuplicate);
+}
+
+#[test]
+fn transaction_proposal_create_reserves_ten_for_batch() {
+    let target = acct(0x6C);
+    let recipient = acct(0x6D);
+    let rules = rules_with(&[feature_ids::COSIGN, feature_ids::BATCH_V1_1], &[]);
+    let mut view = ledger(
+        rules,
+        false,
+        &[(target.id, 10_000 * XRP), (recipient.id, 10_000 * XRP)],
+    );
+    let ticket = create_ticket(&mut view, &target);
+    let owner_count = u32_field(&view, &target.id, &sf::OWNER_COUNT);
+    let mut raw = STArray::new();
+    for seq in [4, 5] {
+        let mut payment = base_tx(TransactionType::Payment, &target, seq, 0);
+        payment
+            .set_u32(sf::FLAGS, xrpl_tx_engine::flags::TF_INNER_BATCH_TXN)
+            .unwrap();
+        payment.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        payment.set_account(sf::DESTINATION, recipient.id).unwrap();
+        payment
+            .set_amount(sf::AMOUNT, STAmount::xrp(XRP).unwrap())
+            .unwrap();
+        raw.push(sf::RAW_TRANSACTION, payment).unwrap();
+    }
+    let mut batch = base_tx(TransactionType::Batch, &target, 0, 100);
+    batch
+        .set_u32(sf::FLAGS, xrpl_tx_engine::flags::TF_ALL_OR_NOTHING)
+        .unwrap();
+    batch.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+    batch.set_u32(sf::TICKET_SEQUENCE, ticket).unwrap();
+    batch.set_array(sf::RAW_TRANSACTIONS, raw).unwrap();
+
+    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &target, 3, 10);
+    tx.set_object(sf::PROPOSED_TRANSACTION, batch).unwrap();
+    tx.set_u32(sf::EXPIRATION, view.parent_close_time() + 1000)
+        .unwrap();
+    assert_eq!(run(&mut view, tx, &target).ter, TER::TesSuccess);
+    assert_eq!(
+        u32_field(&view, &target.id, &sf::OWNER_COUNT),
+        owner_count + 10
+    );
+
+    let cancel = cancel_tx(&target, 4, Keylet::tx_proposal(&target.id, ticket).key);
+    assert_eq!(run(&mut view, cancel, &target).ter, TER::TesSuccess);
+    assert_eq!(u32_field(&view, &target.id, &sf::OWNER_COUNT), owner_count);
+}
+
 #[test]
 fn transaction_proposal_create_stores_the_proposal() {
-    assert!(transactor_for(TransactionType::TransactionProposalCreate).is_some());
-
     let alice = acct(0x6C);
     let target = acct(0x6D);
     let mut view = ledger(
@@ -899,19 +1041,40 @@ fn transaction_proposal_create_stores_the_proposal() {
         false,
         &[(alice.id, 10_000 * XRP), (target.id, 10_000 * XRP)],
     );
+    let mut signer = STObject::new();
+    signer.set_account(sf::ACCOUNT, alice.id).unwrap();
+    signer.set_u16(sf::SIGNER_WEIGHT, 1).unwrap();
+    let mut entries = STArray::new();
+    entries.push(sf::SIGNER_ENTRY, signer).unwrap();
+    let mut setup = base_tx(TransactionType::SignerListSet, &target, 1, 10);
+    setup.set_u32(sf::SIGNER_QUORUM, 1).unwrap();
+    setup.set_array(sf::SIGNER_ENTRIES, entries).unwrap();
+    assert_eq!(run(&mut view, setup, &target).ter, TER::TesSuccess);
+
     let ticket = create_ticket(&mut view, &target);
-    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &target, 3, 10);
-    tx.set_object(
-        sf::PROPOSED_TRANSACTION,
-        unsigned_payment(&target.id, &alice.id, ticket),
-    )
-    .unwrap();
-    tx.set_u32(sf::EXPIRATION, view.parent_close_time() + 1000)
+    let expires = view.parent_close_time() + 1000;
+    let proposed = unsigned_payment(&target.id, &alice.id, ticket);
+    let mut tx = base_tx(TransactionType::TransactionProposalCreate, &alice, 1, 10);
+    tx.set_object(sf::PROPOSED_TRANSACTION, proposed.clone())
         .unwrap();
-    let r = run(&mut view, tx, &target);
+    tx.set_u32(sf::EXPIRATION, expires).unwrap();
+    let r = run(&mut view, tx, &alice);
     assert_eq!(r.ter, TER::TesSuccess);
-    assert!(proposal_exists(
-        &view,
-        Keylet::tx_proposal(&target.id, ticket).key
-    ));
+
+    let keylet = Keylet::tx_proposal(&target.id, ticket);
+    let sle = view.read(&keylet).unwrap().unwrap();
+    assert_eq!(sle.get_account(&sf::OWNER), Some(alice.id));
+    assert_eq!(sle.get_object(&sf::PROPOSED_TRANSACTION), Some(&proposed));
+    assert_eq!(sle.get_u32(&sf::EXPIRATION), Some(expires));
+    assert_eq!(sle.get_u32(&sf::FLAGS), Some(0));
+    assert_eq!(sle.get_u64(&sf::OWNER_NODE), Some(0));
+    assert!(!sle.contains(&sf::SEQUENCE));
+    let dir = view.read(&Keylet::owner_dir(&alice.id)).unwrap().unwrap();
+    assert_eq!(dir.get_vector256(&sf::INDEXES), Some(&[keylet.key][..]));
+    assert_eq!(u32_field(&view, &alice.id, &sf::OWNER_COUNT), 5);
+
+    let cancel = cancel_tx(&alice, 2, keylet.key);
+    assert_eq!(run(&mut view, cancel, &alice).ter, TER::TesSuccess);
+    assert!(!proposal_exists(&view, keylet.key));
+    assert_eq!(u32_field(&view, &alice.id, &sf::OWNER_COUNT), 0);
 }

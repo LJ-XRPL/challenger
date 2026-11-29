@@ -400,6 +400,36 @@ pub fn is_master_key_used(tx: &STObject) -> bool {
     PublicKey::from_slice(spk).is_ok_and(|pk| pk.account_id() == acct)
 }
 
+pub(crate) fn check_simulate_keys(tx: &STObject) -> TER {
+    if tx
+        .get_vl(&sf::TXN_SIGNATURE)
+        .is_some_and(|sig| !sig.is_empty())
+    {
+        return TER::TemInvalid;
+    }
+    if !tx.contains(&sf::SIGNERS) {
+        return TER::TesSuccess;
+    }
+    if !tx.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]).is_empty() {
+        return TER::TemInvalid;
+    }
+    let Some(signers) = tx.get_array(&sf::SIGNERS) else {
+        return TER::TemInvalid;
+    };
+    for (wrapper, signer) in signers.iter() {
+        if *wrapper != sf::SIGNER {
+            return TER::TemInvalid;
+        }
+        if signer
+            .get_vl(&sf::TXN_SIGNATURE)
+            .is_some_and(|sig| !sig.is_empty())
+        {
+            return TER::TemInvalid;
+        }
+    }
+    TER::TesSuccess
+}
+
 fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -> TER {
     if (tx.flags() & TF_INNER_BATCH_TXN) != 0 {
         if !rules.enabled(&feature_ids::BATCH_V1_1) {
@@ -418,33 +448,7 @@ fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -
     }
 
     if flags.contains(ApplyFlags::DRY_RUN) {
-        if tx
-            .get_vl(&sf::TXN_SIGNATURE)
-            .is_some_and(|sig| !sig.is_empty())
-        {
-            return TER::TemInvalid;
-        }
-        if !tx.contains(&sf::SIGNERS) {
-            return TER::TesSuccess;
-        }
-        if !tx.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]).is_empty() {
-            return TER::TemInvalid;
-        }
-        let Some(signers) = tx.get_array(&sf::SIGNERS) else {
-            return TER::TemInvalid;
-        };
-        for (wrapper, signer) in signers.iter() {
-            if *wrapper != sf::SIGNER {
-                return TER::TemInvalid;
-            }
-            if signer
-                .get_vl(&sf::TXN_SIGNATURE)
-                .is_some_and(|sig| !sig.is_empty())
-            {
-                return TER::TemInvalid;
-            }
-        }
-        return TER::TesSuccess;
+        return check_simulate_keys(tx);
     }
 
     let spk = tx.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]);
@@ -513,10 +517,21 @@ fn check_sponsor_crypto(tx: &STObject, rules: &Rules) -> bool {
     let Some(sig) = tx.get_object(&sf::SPONSOR_SIGNATURE) else {
         return !tx.contains(&sf::SPONSOR_SIGNATURE);
     };
-    let Ok(body) = serialize_for_signing(tx) else {
-        return false;
+    let prefixes = if rules.enabled(&feature_ids::FIX_CLEANUP3_4_0) {
+        (HashPrefix::SponsorTxSign, HashPrefix::SponsorTxMultiSign)
+    } else {
+        (HashPrefix::TxSign, HashPrefix::TxMultiSign)
     };
-    let role_prefix = rules.enabled(&feature_ids::FIX_CLEANUP3_4_0);
+    verify_cosigner(tx, sig, prefixes).unwrap_or(false)
+}
+
+/// Verifies a detached signature over the transaction, not the signature object.
+pub(crate) fn verify_cosigner(
+    tx: &STObject,
+    sig: &STObject,
+    (single, multi): (HashPrefix, HashPrefix),
+) -> Result<bool, CodecError> {
+    let body = serialize_for_signing(tx)?;
     let verify = |obj: &STObject, prefix, chunks: &[&[u8]]| {
         let key = obj
             .get_vl(&sf::SIGNING_PUB_KEY)
@@ -525,41 +540,31 @@ fn check_sponsor_crypto(tx: &STObject, rules: &Rules) -> bool {
             .is_some_and(|(pk, bytes)| pk.verify_prefixed(prefix, chunks, bytes))
     };
     if !sig.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]).is_empty() {
-        let prefix = if role_prefix {
-            HashPrefix::SponsorTxSign
-        } else {
-            HashPrefix::TxSign
-        };
-        return !sig.contains(&sf::SIGNERS) && verify(sig, prefix, &[body.as_slice()][..]);
+        return Ok(!sig.contains(&sf::SIGNERS) && verify(sig, single, &[&body]));
     }
     if sig.contains(&sf::TXN_SIGNATURE) {
-        return false;
+        return Ok(false);
     }
     let Some(signers) = sig.get_array(&sf::SIGNERS) else {
-        return false;
+        return Ok(false);
     };
     if signers.is_empty() || signers.len() > K_MAX_MULTI_SIGNERS {
-        return false;
+        return Ok(false);
     }
-    let prefix = if role_prefix {
-        HashPrefix::SponsorTxMultiSign
-    } else {
-        HashPrefix::TxMultiSign
-    };
     let mut prev = AccountId::ZERO;
     for (wrapper, signer) in signers.iter() {
         let Some(acct) = signer.get_account(&sf::ACCOUNT) else {
-            return false;
+            return Ok(false);
         };
         if *wrapper != sf::SIGNER
             || acct <= prev
-            || !verify(signer, prefix, &[body.as_slice(), acct.as_bytes()][..])
+            || !verify(signer, multi, &[&body, acct.as_bytes()])
         {
-            return false;
+            return Ok(false);
         }
         prev = acct;
     }
-    true
+    Ok(true)
 }
 
 pub(crate) fn is_fee_sponsored(tx: &STObject) -> bool {

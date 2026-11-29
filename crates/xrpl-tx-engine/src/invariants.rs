@@ -1214,6 +1214,7 @@ impl InvariantCheck for ValidMPTIssuance {
                     | Some(TransactionType::LoanBrokerCoverWithdraw)
                     | Some(TransactionType::LoanSet)
                     | Some(TransactionType::LoanPay)
+                    | Some(TransactionType::VaultWithdraw)
             ) {
                 // `Privilege::MayAuthorizeMpt` (MPTInvariant.cpp:297-385), non-AMM branch.
                 if self.issuances_created > 0 || self.issuances_deleted > 0 {
@@ -1226,8 +1227,10 @@ impl InvariantCheck for ValidMPTIssuance {
                     && tt == Some(TransactionType::LoanSet)
                 {
                     deleted != 0 || created > 2
-                } else if rules.enabled(&feature_ids::FIX_CLEANUP3_5_0)
-                    && tt == Some(TransactionType::LoanBrokerDelete)
+                } else if (rules.enabled(&feature_ids::FIX_CLEANUP3_4_0)
+                    && tt == Some(TransactionType::VaultWithdraw))
+                    || (rules.enabled(&feature_ids::FIX_CLEANUP3_5_0)
+                        && tt == Some(TransactionType::LoanBrokerDelete))
                 {
                     created > 1 || deleted > 1
                 } else {
@@ -1300,8 +1303,17 @@ impl InvariantCheck for ValidMPTIssuance {
                 }
                 return true;
             }
-            if tt == Some(TransactionType::AMMDelete) {
-                return self.mptokens_deleted <= 2
+            if matches!(
+                tt,
+                Some(TransactionType::AMMDelete | TransactionType::VaultClawback)
+            ) {
+                // `Privilege::MayDeleteMpt`.
+                let max_deleted = if tt == Some(TransactionType::AMMDelete) {
+                    2
+                } else {
+                    1
+                };
+                return self.mptokens_deleted <= max_deleted
                     && self.mptokens_created == 0
                     && self.issuances_created == 0
                     && self.issuances_deleted == 0;

@@ -52,7 +52,7 @@ const VAULT_KIND_CLOSED_ENDED: u8 = 1;
 // ---------------------------------------------------------------------------
 
 /// `checkLendingProtocolDependencies` (`LendingHelpers.cpp`).
-fn check_lending_protocol_dependencies(rules: &Rules, tx: &STObject) -> bool {
+pub(crate) fn check_lending_protocol_dependencies(rules: &Rules, tx: &STObject) -> bool {
     if !rules.enabled(&feature_ids::SINGLE_ASSET_VAULT) {
         return false;
     }

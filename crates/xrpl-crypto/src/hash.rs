@@ -29,6 +29,10 @@ pub enum HashPrefix {
     TxSign = 0x5354_5800,
     /// `SMT\0` — Multi-signature transaction signing prefix.
     TxMultiSign = 0x534D_5400,
+    /// `CPT\0` — Single-signature counterparty signing prefix (fixCleanup3_4_0).
+    CounterpartyTxSign = 0x4350_5400,
+    /// `CPM\0` — Multi-signature counterparty signing prefix (fixCleanup3_4_0).
+    CounterpartyTxMultiSign = 0x4350_4D00,
     /// `SPN\0` — Single-signature sponsor signing prefix (fixCleanup3_4_0).
     SponsorTxSign = 0x5350_4E00,
     /// `SPM\0` — Multi-signature sponsor signing prefix (fixCleanup3_4_0).

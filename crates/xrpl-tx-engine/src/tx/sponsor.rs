@@ -136,13 +136,20 @@ pub(crate) fn reserve_account_count(sle: &STObject, delta: i32) -> u32 {
     (self_count + sponsoring + i64::from(delta)).clamp(0, i64::from(u32::MAX)) as u32
 }
 
+/// The transaction sponsor pays reserve only when `spfSponsorReserve` is set.
+pub(super) fn tx_reserve_sponsor(tx: &STObject) -> Option<AccountId> {
+    if tx.get_u32(&sf::SPONSOR_FLAGS).unwrap_or(0) & SPF_SPONSOR_RESERVE != 0 {
+        tx.get_account(&sf::SPONSOR)
+    } else {
+        None
+    }
+}
+
 /// The transaction's reserve sponsor covers only the submitting account's own objects.
 pub(crate) fn effective_tx_reserve_sponsor(tx: &STObject, owner: &STObject) -> Option<AccountId> {
-    if tx.get_u32(&sf::SPONSOR_FLAGS).unwrap_or(0) & SPF_SPONSOR_RESERVE != 0
-        && tx.get_account(&sf::ACCOUNT) == owner.get_account(&sf::ACCOUNT)
-        && !is_pseudo_account(owner)
+    if tx.get_account(&sf::ACCOUNT) == owner.get_account(&sf::ACCOUNT) && !is_pseudo_account(owner)
     {
-        tx.get_account(&sf::SPONSOR)
+        tx_reserve_sponsor(tx)
     } else {
         None
     }
@@ -155,6 +162,16 @@ pub(crate) fn check_new_object_reserve(
     owner: &STObject,
     sponsor: Option<&AccountId>,
 ) -> Result<TER, TxEngineError> {
+    check_new_object_reserve_with_delta(ctx, owner, sponsor, 1)
+}
+
+/// `checkReserve` for an object that takes multiple reserve increments.
+pub(crate) fn check_new_object_reserve_with_delta(
+    ctx: &ApplyContext<'_, '_>,
+    owner: &STObject,
+    sponsor: Option<&AccountId>,
+    owner_delta: i32,
+) -> Result<TER, TxEngineError> {
     use crate::helpers::account_reserve_read;
 
     let enough = if let Some(sponsor) = sponsor {
@@ -165,16 +182,19 @@ pub(crate) fn check_new_object_reserve(
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
         match ctx.view.read(&Keylet::sponsorship(sponsor, &account))? {
-            Some(agreement) if agreement.get_u32(&sf::REMAINING_OWNER_COUNT).unwrap_or(0) == 0 => {
+            Some(agreement)
+                if i64::from(agreement.get_u32(&sf::REMAINING_OWNER_COUNT).unwrap_or(0))
+                    < i64::from(owner_delta) =>
+            {
                 return Ok(TER::TecInsufficientReserve);
             }
             None if !ctx.tx.contains(&sf::SPONSOR_SIGNATURE) => return Ok(TER::TecInternal),
             _ => {}
         }
         i128::from(xrp_field(&sponsor_sle, &sf::BALANCE).unwrap_or(0))
-            >= i128::from(sponsor_account_reserve(ctx.view, &sponsor_sle, 1))
+            >= i128::from(sponsor_account_reserve(ctx.view, &sponsor_sle, owner_delta))
     } else {
-        ctx.pre_fee_balance >= account_reserve_read(ctx.view, owner, 1)
+        ctx.pre_fee_balance >= account_reserve_read(ctx.view, owner, owner_delta)
     };
     Ok(if enough {
         TER::TesSuccess
@@ -643,7 +663,7 @@ mod tests {
     use crate::flags::{ApplyFlags, TF_INNER_BATCH_TXN};
     use crate::helpers::{create_account_root, read_account};
     use crate::tx::apply_transaction;
-    use crate::view::OpenView;
+    use crate::view::{ApplyResult, OpenView};
 
     const XRP: i64 = 1_000_000;
     const BASE_FEE: i64 = 10;
@@ -677,7 +697,11 @@ mod tests {
     }
 
     fn ledger(rules: Rules, accounts: &[(&Acct, i64)]) -> OpenView {
-        let mut view = OpenView::genesis(rules, FeeSettings::default(), true);
+        ledger_with_mode(rules, accounts, true)
+    }
+
+    fn ledger_with_mode(rules: Rules, accounts: &[(&Acct, i64)], open: bool) -> OpenView {
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), open);
         let mut total = 0u64;
         for (a, bal) in accounts {
             let bal = u64::try_from(*bal).unwrap();
@@ -739,7 +763,11 @@ mod tests {
     }
 
     /// Signs `tx` as `from` at its current sequence with `fee` drops and applies it.
-    fn submit(view: &mut OpenView, from: &Acct, mut tx: STObject, fee: i64) -> TER {
+    fn submit(view: &mut OpenView, from: &Acct, tx: STObject, fee: i64) -> TER {
+        submit_result(view, from, tx, fee).ter
+    }
+
+    fn submit_result(view: &mut OpenView, from: &Acct, mut tx: STObject, fee: i64) -> ApplyResult {
         let seq = read_account(&*view, &from.id)
             .unwrap()
             .unwrap()
@@ -749,7 +777,7 @@ mod tests {
         tx.set_u32(sf::SEQUENCE, seq).unwrap();
         tx.set_amount(sf::FEE, xrp(fee)).unwrap();
         sign_transaction(&mut tx, &from.pk, &from.sk).unwrap();
-        apply_transaction(view, tx, ApplyFlags::NONE).unwrap().ter
+        apply_transaction(view, tx, ApplyFlags::NONE).unwrap()
     }
 
     fn account(view: &OpenView, a: &Acct) -> STObject {
@@ -1280,6 +1308,122 @@ mod tests {
             None,
             "spending reserve budget is irreversible even when the object is deleted"
         );
+    }
+
+    #[test]
+    fn sponsored_vault_delete_releases_transferred_share() {
+        let (owner, sponsor) = (acct(1), acct(2));
+        let mut rules = rules(true);
+        rules.enable(feature_ids::SINGLE_ASSET_VAULT);
+        rules.enable(feature_ids::FIX_CLEANUP3_4_0);
+        rules.enable(feature_ids::FIX_CLEANUP3_5_0);
+        let start = 100 * XRP;
+        let mut view = ledger_with_mode(rules, &[(&owner, start), (&sponsor, start)], false);
+
+        let vault_key = Keylet::vault(&owner.id, 1);
+        let mut create = reserve_tx(TransactionType::VaultCreate);
+        create.set_issue(sf::ASSET, xrpl_codec::Issue::Xrp).unwrap();
+        assert_eq!(submit(&mut view, &owner, create, BASE_FEE), TER::TesSuccess);
+        let share_id = view
+            .read(&vault_key)
+            .unwrap()
+            .unwrap()
+            .get_h192(&sf::SHARE_MPT_ID)
+            .unwrap();
+        let share = Keylet::mptoken(&Keylet::mptoken_issuance(&share_id.0).key, &owner.id);
+        grant_reserve(&mut view, &sponsor, &owner);
+
+        let mut transfer = reserve_tx(TransactionType::SponsorshipTransfer);
+        transfer.set_u32(sf::FLAGS, transfer::TF_CREATE).unwrap();
+        transfer.set_h256(sf::OBJECT_ID, share.key).unwrap();
+        let transfer = with_reserve_sponsor(transfer, &sponsor);
+        assert_eq!(
+            submit(&mut view, &owner, transfer, BASE_FEE),
+            TER::TesSuccess,
+            "the transfer must succeed through public dispatch"
+        );
+        assert_eq!(
+            view.read(&share)
+                .unwrap()
+                .unwrap()
+                .get_account(&sf::SPONSOR),
+            Some(sponsor.id)
+        );
+        let counts = |view: &OpenView| {
+            let owner_root = account(view, &owner);
+            let sponsor_root = account(view, &sponsor);
+            (
+                owner_root.get_u32(&sf::SPONSORED_OWNER_COUNT),
+                sponsor_root.get_u32(&sf::SPONSORING_OWNER_COUNT),
+                sponsor_root.get_u32(&sf::SPONSORING_ACCOUNT_COUNT),
+            )
+        };
+        assert_eq!(counts(&view), (Some(1), Some(1), None));
+
+        let mut delete = reserve_tx(TransactionType::VaultDelete);
+        delete.set_h256(sf::VAULT_ID, vault_key.key).unwrap();
+        let result = submit_result(&mut view, &owner, delete, BASE_FEE);
+        assert_eq!(result.ter, TER::TesSuccess);
+        assert!(!view.exists(&share).unwrap());
+        assert_eq!(
+            counts(&view),
+            (None, None, None),
+            "release the share reserve"
+        );
+        assert_eq!(owner_count(&view, &owner), 0);
+        assert_eq!(owner_count(&view, &sponsor), 1); // The agreement remains.
+        let meta = result.meta.unwrap();
+        let (wrapper, node) = meta
+            .object
+            .get_array(&sf::AFFECTED_NODES)
+            .unwrap()
+            .iter()
+            .find(|(_, node)| node.get_h256(&sf::LEDGER_INDEX) == Some(share.key))
+            .unwrap();
+        assert_eq!(*wrapper, sf::DELETED_NODE);
+        assert_eq!(
+            node.get_object(&sf::FINAL_FIELDS)
+                .unwrap()
+                .get_account(&sf::SPONSOR),
+            Some(sponsor.id)
+        );
+        assert_eq!(
+            sponsorship(&view, &sponsor, &owner)
+                .unwrap()
+                .get_u32(&sf::REMAINING_OWNER_COUNT),
+            None,
+            "deletion must not refund the spent prefunded reserve slot"
+        );
+    }
+
+    #[test]
+    fn sponsored_fee_only_cannot_cover_check_reserve() {
+        let (owner, sponsor, dst) = (acct(1), acct(2), acct(3));
+        let start = 100 * XRP;
+        let mut view = ledger(
+            rules(true),
+            &[(&owner, start), (&sponsor, start), (&dst, start)],
+        );
+        let grant = sponsee(set(0, Some(1), Some(xrp(BASE_FEE * 2)), None), &owner);
+        assert_eq!(
+            submit(&mut view, &sponsor, grant, BASE_FEE),
+            TER::TesSuccess
+        );
+        let short = view.fees().account_reserve(1, 1) as i64 - 1;
+        force_balance(&mut view, &owner, short);
+
+        let mut tx = check_create(&dst);
+        tx.set_account(sf::SPONSOR, sponsor.id).unwrap();
+        tx.set_u32(sf::SPONSOR_FLAGS, 1).unwrap(); // spfSponsorFee
+        assert_eq!(
+            submit(&mut view, &owner, tx, BASE_FEE),
+            TER::TecInsufficientReserve
+        );
+        assert_eq!(balance(&view, &owner), short);
+        assert_eq!(owner_count(&view, &owner), 0);
+        let grant = sponsorship(&view, &sponsor, &owner).unwrap();
+        assert_eq!(grant.get_u32(&sf::REMAINING_OWNER_COUNT), Some(1));
+        assert_eq!(xrp_field(&grant, &sf::FEE_AMOUNT), Some(BASE_FEE));
     }
 
     #[test]

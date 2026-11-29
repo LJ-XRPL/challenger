@@ -1705,7 +1705,7 @@ pub fn credentials_valid(
     Ok(TER::TesSuccess)
 }
 
-fn remove_expired_credentials_list(
+pub(crate) fn remove_expired_credentials_list(
     view: &mut dyn ApplyView,
     cred_ids: &[Hash256],
 ) -> Result<Result<bool, TER>, TxEngineError> {

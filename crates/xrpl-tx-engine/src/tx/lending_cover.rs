@@ -11,17 +11,17 @@ use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::tx::amm_math::Number;
 use crate::tx::lending::{can_add_holding, lending_features};
+use crate::tx::lending_assets::add_empty_holding_unsponsored;
 use crate::tx::lending_assets::{
     account_holds, account_send, amount_lt, asset_issuer, associate_broker_asset, can_transfer,
-    can_transfer_waive, can_withdraw, check_deep_frozen, check_deposit_freeze,
-    check_frozen_asset, check_optional_broker_cover_inflow, check_withdraw_freeze,
-    credit_to_posterior_broker_cover_scale, debit_to_posterior_broker_cover_scale,
-    decrease_owner_count_for_object, do_withdraw, holding_exists, is_pseudo_account_id,
-    minimum_broker_cover, number_field, remove_empty_holding, require_auth,
-    round_to_asset_scale, scale_of, set_number_field, tenth_bips_of_value, vault_asset,
-    vault_scale, vault_version, AuthType,
+    can_transfer_waive, can_withdraw, check_deep_frozen, check_deposit_freeze, check_frozen_asset,
+    check_optional_broker_cover_inflow, check_withdraw_freeze,
+    credit_to_posterior_broker_cover_scale, debit_to_posterior_broker_cover_scale, do_withdraw,
+    holding_exists, is_pseudo_account_id, minimum_broker_cover, number_field, remove_empty_holding,
+    require_auth, round_to_asset_scale, scale_of, set_number_field, tenth_bips_of_value,
+    vault_asset, vault_scale, vault_version, AuthType,
 };
-use crate::tx::lending_assets::add_empty_holding_unsponsored;
+use crate::tx::sponsor::decrease_owner_count_for_object;
 use crate::tx::vault::VaultVersion;
 use crate::view::{ApplyView, ReadView};
 
@@ -350,15 +350,7 @@ impl Transactor for LoanBrokerCoverWithdraw {
         }
         ctx.view.update(broker_k.key, broker)?;
 
-        do_withdraw(
-            ctx.view,
-            tx,
-            &account,
-            &dst,
-            &pseudo,
-            ctx.pre_fee_balance,
-            &amount,
-        )
+        do_withdraw(ctx, &account, &dst, &pseudo, &amount, &amount)
     }
 }
 

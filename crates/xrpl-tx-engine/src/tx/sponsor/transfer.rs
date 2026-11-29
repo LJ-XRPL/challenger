@@ -3,7 +3,7 @@
 use xrpl_codec::{sf, Issue, LedgerEntryType, SField, STObject, TransactionType};
 use xrpl_crypto::AccountId;
 
-use super::{sponsor_account_reserve_with_adjustment, xrp_field};
+use super::{sponsor_account_reserve_with_adjustment, tx_reserve_sponsor, xrp_field};
 use crate::amendments::feature_ids;
 use crate::error::TxEngineError;
 use crate::flags::{
@@ -11,9 +11,7 @@ use crate::flags::{
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
-use crate::transactor::{
-    ApplyContext, PreclaimContext, PreflightContext, Transactor, SPF_SPONSOR_RESERVE,
-};
+use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::view::{ApplyView, ReadView};
 
 pub(super) const TF_END: u32 = 0x0001_0000;
@@ -21,17 +19,9 @@ pub(super) const TF_CREATE: u32 = 0x0002_0000;
 pub(super) const TF_REASSIGN: u32 = 0x0004_0000;
 const TRANSFER_FLAGS: u32 = TF_END | TF_CREATE | TF_REASSIGN;
 
-/// Type 90. Not dispatched until the rest of the reserve-sponsorship lifecycle is integrated.
+/// Type 90. Starts, reassigns, or ends reserve sponsorship for an account or ledger object.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SponsorshipTransfer;
-
-fn reserve_sponsor(tx: &STObject) -> Option<AccountId> {
-    if tx.get_u32(&sf::SPONSOR_FLAGS).unwrap_or(0) & SPF_SPONSOR_RESERVE != 0 {
-        tx.get_account(&sf::SPONSOR)
-    } else {
-        None
-    }
-}
 
 /// Owner and sponsor-field selection from `SponsorHelpers.cpp`. A trust-line side must
 /// actually be responsible for reserve, not just be a party to the line.
@@ -167,20 +157,22 @@ impl Transactor for SponsorshipTransfer {
             return TER::TemInvalidFlag;
         }
         if mode == TF_END {
-            if tx.contains(&sf::SPONSOR)
-                || (tx.contains(&sf::SPONSEE)
-                    && tx.get_account(&sf::SPONSEE) == tx.get_account(&sf::ACCOUNT))
-            {
+            if tx.contains(&sf::SPONSOR) {
                 return TER::TemMalformed;
             }
             if tx.contains(&sf::SPONSOR_FLAGS) {
                 return TER::TemInvalidFlag;
             }
+            if tx.contains(&sf::SPONSEE)
+                && tx.get_account(&sf::SPONSEE) == tx.get_account(&sf::ACCOUNT)
+            {
+                return TER::TemMalformed;
+            }
         } else {
             if !tx.contains(&sf::SPONSOR) {
                 return TER::TemMalformed;
             }
-            if reserve_sponsor(tx).is_none() {
+            if tx_reserve_sponsor(tx).is_none() {
                 return TER::TemInvalidFlag;
             }
             if tx.contains(&sf::SPONSEE)
@@ -209,7 +201,7 @@ impl Transactor for SponsorshipTransfer {
             Err(_) => return TER::TefInternal,
         };
         let old = target.sle.get_account(&target.sponsor_field);
-        let new = reserve_sponsor(ctx.tx);
+        let new = tx_reserve_sponsor(ctx.tx);
         let allowed = match ctx.tx.flags() & TRANSFER_FLAGS {
             TF_CREATE => new.is_some() && old.is_none(),
             TF_REASSIGN => new.is_some() && old.is_some() && new != old,
@@ -247,7 +239,7 @@ impl Transactor for SponsorshipTransfer {
         };
         let delta = owner_delta + account_delta;
         let old = sle.get_account(&sponsor_field);
-        let new = reserve_sponsor(ctx.tx);
+        let new = tx_reserve_sponsor(ctx.tx);
         if let Some(new) = new {
             let new_key = Keylet::account(&new);
             let Some(mut sponsor) = ctx.view.peek(&new_key)? else {

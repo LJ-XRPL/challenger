@@ -48,7 +48,11 @@ fn account_of(obj: &STObject) -> Result<xrpl_crypto::AccountId, TxEngineError> {
         .ok_or(TxEngineError::MissingField("Account"))
 }
 
-fn set_u32_default(obj: &mut STObject, field: xrpl_codec::SField, v: u32) -> Result<(), TxEngineError> {
+pub(super) fn set_u32_default(
+    obj: &mut STObject,
+    field: xrpl_codec::SField,
+    v: u32,
+) -> Result<(), TxEngineError> {
     if v == 0 {
         obj.remove(&field);
     } else {
@@ -243,7 +247,7 @@ fn impair_loan(
 }
 
 /// `LoanManage::unimpairLoan`.
-fn unimpair_loan(
+pub(super) fn unimpair_loan(
     view: &dyn ReadView,
     loan: &mut STObject,
     vault: &mut STObject,

@@ -31,6 +31,7 @@ use crate::flags::{LSF_ACCEPTED, LSF_DEFAULT_RIPPLE, LSF_GLOBAL_FREEZE, LSF_REQU
 use crate::helpers::{is_pseudo_account, read_account, ripple_credit};
 use crate::keylet::Keylet;
 use crate::ter::TER;
+use crate::transactor::ApplyContext;
 use crate::tx::amm_math::Number;
 use crate::tx::vault::VaultVersion;
 use crate::view::{ApplyView, ReadView};
@@ -41,10 +42,6 @@ const K_MAX_ASSET_CHECK_DEPTH: u8 = 5;
 const K_MAX_MP_TOKEN_AMOUNT: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 /// `kTenthBipsPerUnity`.
 const K_TENTH_BIPS_PER_UNITY: u64 = 100_000;
-
-fn overflow() -> TxEngineError {
-    TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow)
-}
 
 fn share_asset_unsupported() -> TxEngineError {
     TxEngineError::CorruptLedgerState(
@@ -84,7 +81,7 @@ pub(crate) fn is_pseudo_account_id(
 }
 
 /// `maxMPTAmount(issuance)`.
-fn max_mpt_amount(issuance: &STObject) -> u64 {
+pub(crate) fn max_mpt_amount(issuance: &STObject) -> u64 {
     issuance
         .get_u64(&sf::MAXIMUM_AMOUNT)
         .unwrap_or(K_MAX_MP_TOKEN_AMOUNT)
@@ -689,7 +686,7 @@ pub(crate) fn account_holds(
 // ---------------------------------------------------------------------------
 
 /// `directSendNoFeeMPT`.
-fn direct_send_no_fee_mpt(
+pub(crate) fn direct_send_no_fee_mpt(
     view: &mut dyn ApplyView,
     from: &AccountId,
     to: &AccountId,
@@ -739,10 +736,10 @@ fn direct_send_no_fee_mpt(
             return Ok(TER::TecNoAuth);
         };
         let bal = tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
-        let Some(next) = bal.checked_add(amt) else {
+        if mpt_v2 && bal.checked_add(amt).is_none() {
             return Ok(TER::TecInternal);
-        };
-        set_mpt_amount(&mut tok, next)?;
+        }
+        set_mpt_amount(&mut tok, bal.wrapping_add(amt))?;
         view.update(tok_k.key, tok)?;
     }
     Ok(TER::TesSuccess)
@@ -758,7 +755,7 @@ fn set_mpt_amount(tok: &mut STObject, v: u64) -> Result<(), TxEngineError> {
     Ok(())
 }
 
-fn xrp_drops(amt: &STAmount) -> Option<u64> {
+pub(crate) fn xrp_drops(amt: &STAmount) -> Option<u64> {
     match amt {
         STAmount::Xrp {
             drops,
@@ -786,40 +783,35 @@ pub(crate) fn account_send(
         return Ok(TER::TesSuccess);
     }
     match *amount {
-        STAmount::Xrp { drops, .. } => {
-            // accountSendIOU's native leg: no reserve check, pure adjustment.
-            let failed = if view.is_open() {
-                TER::TelFailedProcessing
-            } else {
-                TER::TecFailedProcessing
-            };
-            if !from.is_zero() {
-                if let Some(mut s) = view.peek(&Keylet::account(from))? {
-                    let bal = s
-                        .get_amount(&sf::BALANCE)
-                        .as_ref()
-                        .and_then(xrp_drops)
-                        .ok_or(TxEngineError::MissingField("Balance"))?;
-                    if bal < drops {
-                        return Ok(failed);
+        STAmount::Xrp { .. } => {
+            // accountSendIOU's native leg: the zero account permits a pure adjustment.
+            for (id, debit) in [(from, true), (to, false)] {
+                if id.is_zero() {
+                    continue;
+                }
+                let key = Keylet::account(id);
+                let Some(mut account) = view.peek(&key)? else {
+                    continue;
+                };
+                let balance = account
+                    .get_amount(&sf::BALANCE)
+                    .ok_or(TxEngineError::MissingField("Balance"))?;
+                let next = if debit {
+                    if balance < *amount {
+                        return Ok(if view.is_open() {
+                            TER::TelFailedProcessing
+                        } else {
+                            TER::TecFailedProcessing
+                        });
                     }
-                    s.set_amount(sf::BALANCE, STAmount::xrp(bal - drops)?)?;
-                    view.update(Keylet::account(from).key, s)?;
-                }
-            }
-            if !to.is_zero() {
-                if let Some(mut r) = view.peek(&Keylet::account(to))? {
-                    let bal = r
-                        .get_amount(&sf::BALANCE)
-                        .as_ref()
-                        .and_then(xrp_drops)
-                        .ok_or(TxEngineError::MissingField("Balance"))?;
-                    r.set_amount(
-                        sf::BALANCE,
-                        STAmount::xrp(bal.checked_add(drops).ok_or_else(overflow)?)?,
-                    )?;
-                    view.update(Keylet::account(to).key, r)?;
-                }
+                    view.credit_hook_iou(from, &AccountId::ZERO, amount, &balance);
+                    balance.sub(amount)?
+                } else {
+                    view.credit_hook_iou(&AccountId::ZERO, to, amount, &balance.neg());
+                    balance.add(amount)?
+                };
+                account.set_amount(sf::BALANCE, next)?;
+                view.update(key.key, account)?;
             }
             Ok(TER::TesSuccess)
         }
@@ -955,7 +947,11 @@ pub(crate) fn vault_base_scale(vault: &STObject) -> Result<i32, TxEngineError> {
 }
 
 /// `detail::liveScale(reference, asset, baseScale)`.
-fn live_scale(reference: Number, asset: Issue, base_scale: i32) -> Result<i32, TxEngineError> {
+pub(crate) fn live_scale(
+    reference: Number,
+    asset: Issue,
+    base_scale: i32,
+) -> Result<i32, TxEngineError> {
     if reference.is_zero() {
         return Ok(base_scale);
     }
@@ -1045,7 +1041,7 @@ pub(crate) fn debit_to_posterior_broker_cover_scale(
 }
 
 /// `getVaultOpenLimit(vault)` = `Number{9, 15 + baseScale}`.
-fn vault_open_limit(vault: &STObject) -> Result<Number, TxEngineError> {
+pub(crate) fn vault_open_limit(vault: &STObject) -> Result<Number, TxEngineError> {
     Number::new(9, 15 + vault_base_scale(vault)?)
 }
 
@@ -1105,21 +1101,8 @@ const BROKER_NUMBER_FIELDS: [xrpl_codec::SField; 3] =
 /// `associateAsset(broker, asset)`: rounds each present `NeedsAsset` number to the asset
 /// under the ambient `ToNearest` mode and drops it when it becomes zero. Out-of-range
 /// values throw in `rippled` (`tefEXCEPTION`).
-pub(crate) fn associate_broker_asset(
-    broker: &mut STObject,
-    asset: Issue,
-) -> Result<TER, TxEngineError> {
-    for field in BROKER_NUMBER_FIELDS {
-        if !broker.contains(&field) {
-            continue;
-        }
-        let v = number_field(broker, &field)?;
-        let Ok(amt) = v.to_stamount(asset, RoundingMode::ToNearest) else {
-            return Ok(TER::TefException);
-        };
-        set_number_field(broker, field, Number::from_amount(&amt))?;
-    }
-    Ok(TER::TesSuccess)
+pub(crate) fn associate_broker_asset(broker: &mut STObject, asset: Issue) -> Result<TER, TxEngineError> {
+    associate_asset_fields(broker, asset, &BROKER_NUMBER_FIELDS)
 }
 
 /// `STAmount` comparison by value (`operator<`).
@@ -1407,22 +1390,21 @@ pub(crate) fn add_empty_holding_unsponsored(
     }
 }
 
-/// `doWithdraw(ctx, sender, dst, source, priorBalance, amount, amount)` (`View.cpp`) for the
-/// no-transfer-fee form used by `LoanBrokerCoverWithdraw` (and `LoanBrokerDelete`).
+/// Unsponsored `doWithdraw` (`View.cpp`): the gross and delivered amounts differ only for fees.
 pub(crate) fn do_withdraw(
-    view: &mut dyn ApplyView,
-    tx: &STObject,
+    ctx: &mut ApplyContext<'_, '_>,
     sender: &AccountId,
     dst: &AccountId,
     source: &AccountId,
-    prior_balance: u64,
-    amount: &STAmount,
+    gross: &STAmount,
+    delivered: &STAmount,
 ) -> Result<TER, TxEngineError> {
-    let asset = amount.issue();
+    let (view, tx) = (&mut *ctx.view, ctx.tx);
+    let asset = delivered.issue();
     if sender == dst {
-        let positive = !amount.is_zero() && !amount.is_negative();
+        let positive = !delivered.is_zero() && !delivered.is_negative();
         if positive || !view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0) {
-            let ter = add_empty_holding_unsponsored(view, sender, prior_balance, &asset)?;
+            let ter = add_empty_holding_unsponsored(view, sender, ctx.pre_fee_balance, &asset)?;
             if !ter.is_tes_success() && ter != TER::TecDuplicate {
                 return Ok(ter);
             }
@@ -1440,10 +1422,31 @@ pub(crate) fn do_withdraw(
     }
 
     let held = account_holds(view, source, &asset, false, false, false)?;
-    if amount_lt(&held, amount) {
+    if amount_lt(&held, gross) {
         return Ok(TER::TefInternal);
     }
-    account_send(view, source, dst, amount, true)
+    if gross == delivered {
+        return account_send(view, source, dst, delivered, true);
+    }
+    let issuer = asset_issuer(&asset)?;
+    match asset {
+        Issue::Mpt { mpt_id } => {
+            let ter = direct_send_no_fee_mpt(view, source, &issuer, &mpt_id, gross.mantissa())?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+            // Direct issuance checks the leg, not the resulting outstanding cap.
+            direct_send_no_fee_mpt(view, &issuer, dst, &mpt_id, delivered.mantissa())
+        }
+        Issue::Iou { .. } => {
+            let ter = ripple_credit(view, source, &issuer, gross)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+            ripple_credit(view, &issuer, dst, delivered)
+        }
+        Issue::Xrp => Ok(TER::TefInternal),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1472,17 +1475,6 @@ fn entry_reserve_sponsor(
         Some(s) if view.exists(&Keylet::account(&s))? => Ok(Some(s)),
         _ => Ok(None),
     }
-}
-
-/// `decreaseOwnerCountForObject(view, account, object, count)` (`AccountRootHelpers.cpp`).
-pub(crate) fn decrease_owner_count_for_object(
-    view: &mut dyn ApplyView,
-    account: &AccountId,
-    object: &STObject,
-    count: i32,
-) -> Result<(), TxEngineError> {
-    let sponsor = entry_reserve_sponsor(view, object, &sf::SPONSOR)?;
-    crate::tx::sponsor::adjust_owner_count_sponsored(view, account, sponsor.as_ref(), -count)
 }
 
 /// `removeEmptyHolding(ctx, accountID, asset)` (`RippleStateHelpers.cpp`,
@@ -1574,7 +1566,7 @@ pub(crate) fn remove_empty_holding(
             if !crate::directory::owner_dir_remove(view, account, page, &tok_k.key, false)? {
                 return Ok(TER::TecInternal);
             }
-            decrease_owner_count_for_object(view, account, &tok, 1)?;
+            crate::tx::sponsor::decrease_owner_count_for_object(view, account, &tok, 1)?;
             view.erase(tok_k.key, tok)?;
             Ok(TER::TesSuccess)
         }

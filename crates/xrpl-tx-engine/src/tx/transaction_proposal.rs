@@ -4,21 +4,29 @@
 //! `src/libxrpl/tx/transactors/proposal/TransactionProposalCancel.cpp` and the
 //! `isTerminal` / `deleteProposal` helpers in `src/libxrpl/ledger/helpers/ProposalHelpers.cpp`.
 //!
-//! `TransactionProposalCancel` matches rippled. `TransactionProposalCreate` is a
-//! first cut: it stores the proposed transaction. Template checks are not here yet.
+//! `TransactionProposalCreate` uses the engine's stateless preflight for the unsigned payload;
+//! it does not reproduce rippled's transaction-format template checks.
 
 use xrpl_codec::{sf, LedgerEntryType, STObject, TransactionType};
 use xrpl_crypto::Hash256;
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_remove};
+use crate::directory::{owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
-use crate::helpers::has_expired;
+use crate::flags::{ApplyFlags, TF_INNER_BATCH_TXN};
+use crate::helpers::{has_expired, is_pseudo_account, parse_signer_entries};
 use crate::keylet::Keylet;
 use crate::ter::TER;
-use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
-use crate::tx::sponsor::decrease_owner_count_for_object;
+use crate::transactor::{
+    check_permission, ApplyContext, PreclaimContext, PreflightContext, Transactor,
+};
 use crate::view::{ApplyView, ReadView};
+
+use super::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve_with_delta,
+    decrease_owner_count_for_object, effective_tx_reserve_sponsor,
+};
+use super::{preflight_tx, transactor_for};
 
 /// Owner-reserve increments held by a proposal of an ordinary transaction (`kProposalOwnerCount`).
 pub const K_PROPOSAL_OWNER_COUNT: u32 = 5;
@@ -175,35 +183,191 @@ impl Transactor for TransactionProposalCancel {
     }
 }
 
-/// `TransactionProposalCreate` (`ttTRANSACTION_PROPOSAL_CREATE = 95`). First cut:
-/// stores the proposed transaction under a key derived from the owner and sequence.
+/// `TransactionProposalCreate` (`ttTRANSACTION_PROPOSAL_CREATE = 95`) transactor.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TransactionProposalCreate;
 
 impl Transactor for TransactionProposalCreate {
     fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
-        if ctx.rules.enabled(&feature_ids::COSIGN) {
-            TER::TesSuccess
-        } else {
-            TER::TemDisabled
-        }
+        TransactionProposalCancel.check_extra_features(ctx)
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
-        if ctx.tx.get_object(&sf::PROPOSED_TRANSACTION).is_none() {
-            TER::TemMalformed
-        } else {
-            TER::TesSuccess
+        match ctx.tx.get_u32(&sf::EXPIRATION) {
+            None => return TER::TemMalformed,
+            Some(0) => return TER::TemBadExpiration,
+            Some(_) => {}
         }
+        let Some(proposed) = ctx.tx.get_object(&sf::PROPOSED_TRANSACTION) else {
+            return TER::TemMalformed;
+        };
+        let Some(tx_type) = proposed
+            .get_u16(&sf::TRANSACTION_TYPE)
+            .and_then(TransactionType::from_u16)
+        else {
+            return TER::TemMalformed;
+        };
+        let disallowed = |ty| {
+            matches!(
+                ty,
+                TransactionType::TransactionProposalCreate
+                    | TransactionType::TransactionProposalCancel
+                    | TransactionType::EnableAmendment
+                    | TransactionType::SetFee
+                    | TransactionType::UNLModify
+            )
+        };
+        // Reject nested proposal types before dispatching the payload's preflight.
+        if disallowed(tx_type) || proposed.flags() & TF_INNER_BATCH_TXN != 0 {
+            return TER::TemInvalid;
+        }
+        if transactor_for(tx_type).is_none() {
+            return TER::TemMalformed;
+        }
+        if tx_type == TransactionType::Batch {
+            if let Some(raw) = proposed.get_array(&sf::RAW_TRANSACTIONS) {
+                for (_, inner) in raw.iter() {
+                    let Some(ty) = inner
+                        .get_u16(&sf::TRANSACTION_TYPE)
+                        .and_then(TransactionType::from_u16)
+                    else {
+                        return TER::TemMalformed;
+                    };
+                    if disallowed(ty) || ty == TransactionType::Batch {
+                        return TER::TemInvalid;
+                    }
+                    if transactor_for(ty).is_none() {
+                        return TER::TemMalformed;
+                    }
+                }
+            }
+        }
+
+        if [
+            sf::TXN_SIGNATURE,
+            sf::SIGNERS,
+            sf::BATCH_SIGNERS,
+            sf::COUNTERPARTY_SIGNATURE,
+            sf::SPONSOR_SIGNATURE,
+        ]
+        .iter()
+        .any(|field| proposed.contains(field))
+            || !proposed
+                .get_vl(&sf::SIGNING_PUB_KEY)
+                .is_some_and(<[u8]>::is_empty)
+        {
+            return TER::TemBadSigner;
+        }
+        // Reuse stateless validation without asking for the signatures that have yet to arrive.
+        let inner_ter = preflight_tx(
+            ctx.rules,
+            proposed,
+            ApplyFlags::DRY_RUN,
+            ctx.network_id,
+            None,
+        );
+        if !inner_ter.is_tes_success() {
+            return inner_ter;
+        }
+        let Some(ticket) = proposed.get_u32(&sf::TICKET_SEQUENCE) else {
+            return TER::TemSeqAndTicket;
+        };
+        match proposed.get_u32(&sf::SEQUENCE) {
+            None => return TER::TemMalformed,
+            Some(0) => {}
+            Some(_) => return TER::TemSeqAndTicket,
+        }
+        if ctx.tx.get_u32(&sf::SEQUENCE) == Some(0)
+            && ctx.tx.get_u32(&sf::TICKET_SEQUENCE) == Some(ticket)
+            && proposed.get_account(&sf::ACCOUNT) == ctx.tx.get_account(&sf::ACCOUNT)
+        {
+            return TER::TemMalformed;
+        }
+        TER::TesSuccess
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
-        let Some(owner) = ctx.tx.get_account(&sf::ACCOUNT) else {
-            return TER::TemMalformed;
+        if has_expired(ctx.view, ctx.tx.get_u32(&sf::EXPIRATION)) {
+            return TER::TecExpired;
+        }
+        let Some(proposed) = ctx.tx.get_object(&sf::PROPOSED_TRANSACTION) else {
+            return TER::TefInternal;
         };
-        match ctx.view.exists(&Keylet::account(&owner)) {
-            Ok(true) => TER::TesSuccess,
-            Ok(false) => TER::TerNoAccount,
+        if proposed
+            .get_u32(&sf::LAST_LEDGER_SEQUENCE)
+            .is_some_and(|lls| lls <= ctx.view.seq())
+        {
+            return TER::TecExpired;
+        }
+        let Some(target) = proposed.get_account(&sf::ACCOUNT) else {
+            return TER::TefInternal;
+        };
+        let target_sle = match ctx.view.read(&Keylet::account(&target)) {
+            Ok(Some(sle)) => sle,
+            Ok(None) => return TER::TecNoTarget,
+            Err(_) => return TER::TefException,
+        };
+        if is_pseudo_account(&target_sle) {
+            return TER::TecNoPermission;
+        }
+
+        let Some(owner) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TefInternal;
+        };
+        if owner != target {
+            let is_authorized_for = |account| -> Result<bool, TER> {
+                if owner == account {
+                    return Ok(true);
+                }
+                let Some(sle) = ctx
+                    .view
+                    .read(&Keylet::signers(&account))
+                    .map_err(|_| TER::TefBadLedger)?
+                else {
+                    return Ok(false);
+                };
+                let signers = parse_signer_entries(&sle).map_err(|_| TER::TefBadLedger)?;
+                Ok(signers.iter().any(|signer| signer.account == owner))
+            };
+            let mut authorized = match is_authorized_for(target) {
+                Ok(value) => value,
+                Err(ter) => return ter,
+            };
+            if !authorized {
+                if let Some(delegate) = proposed.get_account(&sf::DELEGATE) {
+                    match check_permission(ctx.view, proposed) {
+                        Ok(TER::TesSuccess) => {
+                            match ctx.view.exists(&Keylet::account(&delegate)) {
+                                Ok(true) => {}
+                                Ok(false) => return TER::TefInternal,
+                                Err(_) => return TER::TefException,
+                            }
+                            authorized = match is_authorized_for(delegate) {
+                                Ok(value) => value,
+                                Err(ter) => return ter,
+                            };
+                        }
+                        Ok(_) => {}
+                        Err(_) => return TER::TefException,
+                    }
+                }
+            }
+            if !authorized {
+                return TER::TecNoPermission;
+            }
+        }
+
+        let Some(ticket) = proposed.get_u32(&sf::TICKET_SEQUENCE) else {
+            return TER::TefInternal;
+        };
+        match ctx.view.exists(&Keylet::ticket(&target, ticket)) {
+            Ok(true) => {}
+            Ok(false) => return TER::TefNoTicket,
+            Err(_) => return TER::TefException,
+        }
+        match ctx.view.exists(&Keylet::tx_proposal(&target, ticket)) {
+            Ok(true) => TER::TecDuplicate,
+            Ok(false) => TER::TesSuccess,
             Err(_) => TER::TefException,
         }
     }
@@ -213,25 +377,52 @@ impl Transactor for TransactionProposalCreate {
             .tx
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
-        let seq = ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0);
+        let Some(owner_sle) = ctx.view.peek(&Keylet::account(&owner))? else {
+            return Ok(TER::TefInternal);
+        };
         let proposed = ctx
             .tx
             .get_object(&sf::PROPOSED_TRANSACTION)
             .ok_or(TxEngineError::MissingField("ProposedTransaction"))?;
+        let owner_delta = proposal_owner_count(proposed) as i32;
+        let sponsor = effective_tx_reserve_sponsor(ctx.tx, &owner_sle);
+        let reserve =
+            check_new_object_reserve_with_delta(ctx, &owner_sle, sponsor.as_ref(), owner_delta)?;
+        if !reserve.is_tes_success() {
+            return Ok(reserve);
+        }
+
+        let target = proposed
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("ProposedTransaction.Account"))?;
         let ticket = proposed
             .get_u32(&sf::TICKET_SEQUENCE)
-            .or_else(|| ctx.tx.get_u32(&sf::TICKET_SEQUENCE))
-            .unwrap_or(seq);
-        let key = Keylet::tx_proposal(&owner, ticket).key;
+            .ok_or(TxEngineError::MissingField(
+                "ProposedTransaction.TicketSequence",
+            ))?;
+        let expires = ctx
+            .tx
+            .get_u32(&sf::EXPIRATION)
+            .ok_or(TxEngineError::MissingField("Expiration"))?;
+        let key = Keylet::tx_proposal(&target, ticket).key;
+        let Some(page) = owner_dir_add(ctx.view, &owner, key)? else {
+            return Ok(TER::TecDirFull);
+        };
+
         let mut sle = STObject::new();
         sle.set_u16(
             sf::LEDGER_ENTRY_TYPE,
             LedgerEntryType::TransactionProposal.as_u16(),
         )?;
+        sle.set_u32(sf::FLAGS, 0)?;
         sle.set_account(sf::OWNER, owner)?;
         sle.set_object(sf::PROPOSED_TRANSACTION, proposed.clone())?;
-        sle.set_u32(sf::SEQUENCE, seq)?;
-        adjust_owner_count(ctx.view, &owner, 5)?;
+        sle.set_u32(sf::EXPIRATION, expires)?;
+        sle.set_u64(sf::OWNER_NODE, page)?;
+        if let Some(sponsor) = sponsor {
+            sle.set_account(sf::SPONSOR, sponsor)?;
+        }
+        adjust_owner_count_sponsored(ctx.view, &owner, sponsor.as_ref(), owner_delta)?;
         ctx.view.insert(key, sle)?;
         Ok(TER::TesSuccess)
     }
