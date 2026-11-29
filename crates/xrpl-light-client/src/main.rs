@@ -304,8 +304,17 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(config.rpc_listen)
         .await
         .expect("failed to bind local JSON-RPC listener");
+    let rpc_url = format!("http://{}", config.rpc_listen);
+    println!(
+        "\nChallenger Light — Zero-Trust XRPL Light Node ({})\n  \
+         JSON-RPC:   {rpc_url}  (POST / or /rpc)\n  \
+         Health:     {rpc_url}/health\n  \
+         Methods:    server_info, ledger, account_info, ledger_entry\n  \
+         Quick test: curl -s {rpc_url} -H 'Content-Type: application/json' -d '{{\"method\":\"server_info\",\"params\":[{{}}]}}'\n",
+        config.network.as_str(),
+    );
     info!(
-        rpc = %config.rpc_listen,
+        rpc_url = %rpc_url,
         network = config.network.as_str(),
         "challenger-light zero-trust local JSON-RPC ready"
     );
@@ -378,6 +387,7 @@ async fn run_overlay_loop(
     mut event_rx: tokio::sync::mpsc::Receiver<OverlayEvent>,
 ) {
     let mut requested_headers: HashSet<Hash256> = HashSet::new();
+    let mut first_quorum_logged = false;
     while let Some(event) = event_rx.recv().await {
         match event {
             OverlayEvent::PeerConnected(info) => {
@@ -395,6 +405,15 @@ async fn run_overlay_loop(
                         .await
                         .verify_validation_bytes(&val.validation);
                     if let Ok(vr) = res {
+                        if vr.quorum_met && !first_quorum_logged {
+                            first_quorum_logged = true;
+                            info!(
+                                ledger_seq = vr.ledger_seq,
+                                quorum = format!("{}/{}", vr.quorum_count, vr.quorum_required),
+                                rpc_url = %format!("http://{}", state.config.rpc_listen),
+                                "80% UNL quorum reached — ready for zero-trust JSON-RPC queries"
+                            );
+                        }
                         if let Ok(lh_bytes) = hex::decode(&vr.ledger_hash) {
                             if let Ok(arr) = <[u8; 32]>::try_from(lh_bytes) {
                                 let lh = Hash256(arr);
