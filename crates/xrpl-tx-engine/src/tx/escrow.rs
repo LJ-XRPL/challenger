@@ -11,7 +11,7 @@ use crate::amendments::feature_ids;
 use crate::directory::{owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
 use crate::flags::{
-    LSF_ALLOW_TRUST_LINE_LOCKING, LSF_DEPOSIT_AUTH, LSF_MPT_CAN_ESCROW, LSF_MPT_LOCKED,
+    LSF_ALLOW_TRUST_LINE_LOCKING, LSF_MPT_CAN_ESCROW, LSF_MPT_LOCKED,
 };
 use crate::helpers::{
     account_holds, check_destination_and_tag, divide_rate, is_frozen, is_mpt_frozen,
@@ -967,13 +967,10 @@ impl Transactor for EscrowFinish {
             .tx
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
-        if dest_sle.is_flag(LSF_DEPOSIT_AUTH)
-            && tx_acct != dest_id
-            && !ctx
-                .view
-                .exists(&Keylet::deposit_preauth(&dest_id, &tx_acct))?
-        {
-            return Ok(TER::TecNoPermission);
+        let auth_ter =
+            crate::helpers::verify_deposit_preauth(ctx.tx, ctx.view, &tx_acct, &dest_id, &dest_sle)?;
+        if !auth_ter.is_tes_success() {
+            return Ok(auth_ter);
         }
 
         let escrow_owner = escrow

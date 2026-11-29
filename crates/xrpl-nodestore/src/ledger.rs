@@ -99,6 +99,8 @@ pub fn save_ledger(
 /// 10M-node initial Mainnet ledger instead of materializing the full tree in RAM.
 const SAVE_BATCH_SIZE: usize = 4_096;
 
+/// Persists a closed ledger and any SHAMap nodes differing from `prev_state_map`
+/// into `store` in bounded chunks, returning the number of `NodeObject`s written.
 pub fn save_ledger_with_base(
     store: &dyn NodeStore,
     header: &LedgerHeader,
