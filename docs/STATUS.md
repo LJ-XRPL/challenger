@@ -40,7 +40,7 @@ Ledger views (`ReadView`, `OpenView`, `ApplyView`, `Sandbox`, `PaymentSandbox`),
 
 `AMENDMENTS_96` in `crates/xrpl-tx-engine/src/amendments.rs` lists 96 amendments, all with `supported: true`, aligned with `fixtures/mainnet-features.txt`. `EXTRA_KNOWN_AMENDMENTS` lists 18 further names from `rippled`'s feature table. Five of those are `supported: false` (listed under gap (h)).
 
-`transactor_for` in `crates/xrpl-tx-engine/src/tx/mod.rs` wires 59 transaction types. That includes the previous 51, plus `VaultCreate`, `VaultSet`, `VaultDelete`, `LoanBrokerSet`, `SponsorshipSet`, `ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, and `ConfidentialMPTHolderKeyUpdate`. Any other `TransactionType` returns `None` and preflight yields `TemDisabled`.
+`transactor_for` in `crates/xrpl-tx-engine/src/tx/mod.rs` wires 63 transaction types, including all seven confidential MPT types. Any other `TransactionType` returns `None` and preflight yields `TemDisabled`.
 
 Payment path execution for a transaction that already carries paths is in `src/tx/flow.rs`. That is not a path-finding RPC.
 
@@ -215,12 +215,13 @@ All 96 entries in `AMENDMENTS_96` (`crates/xrpl-tx-engine/src/amendments.rs`) ha
 
 - `VaultDeposit`, `VaultWithdraw`, `VaultClawback` (`VaultCreate`, `VaultSet`, and `VaultDelete` are wired)
 - `LoanBrokerDelete`, `LoanBrokerCoverDeposit`, `LoanBrokerCoverWithdraw`, `LoanBrokerCoverClawback`, `LoanSet`, `LoanDelete`, `LoanManage`, `LoanPay` (`LoanBrokerSet` is wired)
-- `ConfidentialMPTConvert`, `ConfidentialMPTConvertBack`, `ConfidentialMPTSend`, `ConfidentialMPTClawback` (`ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, and `ConfidentialMPTHolderKeyUpdate` are wired)
 - `SponsorshipTransfer` (`SponsorshipSet` is wired)
 - `XChainCreateClaimID`, `XChainCommit`, `XChainClaim`, `XChainAccountCreateCommit`, `XChainAddClaimAttestation`, `XChainAddAccountCreateAttestation`, `XChainModifyBridge`, `XChainCreateBridge` (`XChainBridge` is `supported: true`, vote behaviour `Obsolete`)
 - `LedgerStateFix`
 - `TransactionProposalCreate`, `TransactionProposalCancel` (aligned with `Cosign`, which is `supported: false`)
 - deprecated `NicknameSet`, `Contract`, `SpinalTap`, `HookSet`
+
+The four proof-bearing confidential MPT transactors are locally verified using mpt-crypto 1.0.2 vectors. This is not a devnet follow result. Adjacent MPT lifecycle paths still need parity work: `MPTokenIssuanceSet` does not persist issuer/auditor encryption keys, and `MPTokenAuthorize` lacks the confidential-balance deletion guard. The global `ValidConfidentialMPToken` invariant is also not ported.
 
 Escrow cryptoconditions in `crates/xrpl-tx-engine/src/tx/escrow.rs` implement preimage-SHA-256. Condition types `1..=4` return `DerError::UnsupportedType`. `CryptoConditionsSuite` is still `supported: true` in `EXTRA_KNOWN_AMENDMENTS`.
 
