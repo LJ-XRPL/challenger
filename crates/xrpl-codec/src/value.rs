@@ -1,11 +1,5 @@
 //! Typed XRPL `STValue`, `STObject`, and `STArray` data model.
 
-use alloc_or_std::BTreeMap;
-
-mod alloc_or_std {
-    pub use std::collections::BTreeMap;
-}
-
 use serde::{Deserialize, Serialize};
 use xrpl_crypto::{AccountId, Hash256};
 
@@ -189,22 +183,67 @@ macro_rules! impl_st_ref_accessors {
     };
 }
 
-/// Canonical XRPL `STObject` storing fields sorted by `SField::sort_key()`.
+/// Iterator over `(&SField, &STValue)` pairs in canonical `SField::sort_key()` order.
+#[derive(Debug, Clone)]
+pub struct STObjectIter<'a> {
+    inner: std::slice::Iter<'a, (SField, STValue)>,
+}
+
+impl<'a> Iterator for STObjectIter<'a> {
+    type Item = (&'a SField, &'a STValue);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(f, v)| (f, v))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl ExactSizeIterator for STObjectIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl DoubleEndedIterator for STObjectIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back().map(|(f, v)| (f, v))
+    }
+}
+
+/// Canonical XRPL `STObject` storing fields in a contiguous `Vec` sorted by `SField::sort_key()`.
+///
+/// XRPL transactions and ledger entries typically hold 8–20 fields; a contiguous sorted `Vec`
+/// avoids per-node `BTreeMap` heap allocations, keeps binary search inside a single cache line,
+/// and enables O(1) append when deserializing canonical wire bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct STObject {
-    fields: BTreeMap<SField, STValue>,
+    fields: Vec<(SField, STValue)>,
 }
 
 impl STObject {
     /// Creates an empty `STObject`.
     #[must_use]
     pub const fn new() -> Self {
+        Self { fields: Vec::new() }
+    }
+
+    /// Creates an empty `STObject` with pre-allocated capacity for `cap` fields.
+    #[must_use]
+    pub fn with_capacity(cap: usize) -> Self {
         Self {
-            fields: BTreeMap::new(),
+            fields: Vec::with_capacity(cap),
         }
     }
 
     /// Inserts or replaces `field` with `value`, verifying `value.st_type() == field.st_type`.
+    #[inline]
     pub fn insert(&mut self, field: SField, value: STValue) -> Result<(), CodecError> {
         if value.st_type() != field.st_type {
             return Err(CodecError::TypeMismatch {
@@ -212,11 +251,20 @@ impl STObject {
                 expected: field.st_type,
             });
         }
-        self.fields.insert(field, value);
+        let key = field.sort_key();
+        if self.fields.last().is_none_or(|(f, _)| f.sort_key() < key) {
+            self.fields.push((field, value));
+        } else {
+            match self.fields.binary_search_by_key(&key, |(f, _)| f.sort_key()) {
+                Ok(idx) => self.fields[idx].1 = value,
+                Err(idx) => self.fields.insert(idx, (field, value)),
+            }
+        }
         Ok(())
     }
 
     /// Inserts `field` only if not already present; returns `Err(CodecError::DuplicateField)` otherwise.
+    #[inline]
     pub(crate) fn insert_unique(
         &mut self,
         field: SField,
@@ -228,39 +276,68 @@ impl STObject {
                 expected: field.st_type,
             });
         }
-        if self.fields.contains_key(&field) {
-            return Err(CodecError::DuplicateField(field.name));
+        let key = field.sort_key();
+        if self.fields.last().is_none_or(|(f, _)| f.sort_key() < key) {
+            self.fields.push((field, value));
+            return Ok(());
         }
-        self.fields.insert(field, value);
-        Ok(())
+        match self.fields.binary_search_by_key(&key, |(f, _)| f.sort_key()) {
+            Ok(_) => Err(CodecError::DuplicateField(field.name)),
+            Err(idx) => {
+                self.fields.insert(idx, (field, value));
+                Ok(())
+            }
+        }
     }
 
     /// Removes `field` and returns its previous value, if present.
+    #[inline]
     pub fn remove(&mut self, field: &SField) -> Option<STValue> {
-        self.fields.remove(field)
+        let key = field.sort_key();
+        self.fields
+            .binary_search_by_key(&key, |(f, _)| f.sort_key())
+            .ok()
+            .map(|idx| self.fields.remove(idx).1)
     }
 
     /// Returns `true` if `field` is present in this `STObject`.
+    #[inline]
     #[must_use]
     pub fn contains(&self, field: &SField) -> bool {
-        self.fields.contains_key(field)
+        let key = field.sort_key();
+        self.fields
+            .binary_search_by_key(&key, |(f, _)| f.sort_key())
+            .is_ok()
     }
 
     /// Returns a reference to the `STValue` for `field`, if present.
+    #[inline]
     #[must_use]
     pub fn get(&self, field: &SField) -> Option<&STValue> {
-        self.fields.get(field)
+        let key = field.sort_key();
+        self.fields
+            .binary_search_by_key(&key, |(f, _)| f.sort_key())
+            .ok()
+            .map(|idx| &self.fields[idx].1)
     }
 
     /// Returns a mutable reference to the `STValue` for `field`, if present.
+    #[inline]
     #[must_use]
     pub fn get_mut(&mut self, field: &SField) -> Option<&mut STValue> {
-        self.fields.get_mut(field)
+        let key = field.sort_key();
+        self.fields
+            .binary_search_by_key(&key, |(f, _)| f.sort_key())
+            .ok()
+            .map(|idx| &mut self.fields[idx].1)
     }
 
     /// Iterates over `(&SField, &STValue)` pairs in canonical `SField::sort_key()` order.
-    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, SField, STValue> {
-        self.fields.iter()
+    #[inline]
+    pub fn iter(&self) -> STObjectIter<'_> {
+        STObjectIter {
+            inner: self.fields.iter(),
+        }
     }
 
     /// Returns the number of fields in this `STObject`.

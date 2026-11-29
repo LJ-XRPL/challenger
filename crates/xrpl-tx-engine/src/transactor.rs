@@ -1383,11 +1383,39 @@ pub fn apply_with_transactor_with_batch<T: Transactor + ?Sized>(
     parent_batch_id: Option<Hash256>,
 ) -> Result<ApplyResult, TxEngineError> {
     let tx_id = transaction_id(tx)?;
+    apply_with_transactor_precomputed(
+        transactor,
+        open_view,
+        tx,
+        tx_id,
+        None,
+        flags,
+        load_fee_track,
+        network_id,
+        parent_batch_id,
+    )
+}
+
+/// Like [`apply_with_transactor_with_batch`], accepting a precomputed `tx_id` and optional
+/// canonical wire bytes `raw_tx` to avoid redundant serialization and SHA-512Half hashing.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_with_transactor_precomputed<T: Transactor + ?Sized>(
+    transactor: &T,
+    open_view: &mut OpenView,
+    tx: &STObject,
+    tx_id: Hash256,
+    raw_tx: Option<&[u8]>,
+    flags: ApplyFlags,
+    load_fee_track: Option<&LoadFeeTrack>,
+    network_id: Option<u32>,
+    parent_batch_id: Option<Hash256>,
+) -> Result<ApplyResult, TxEngineError> {
     match apply_with_transactor_inner(
         transactor,
         open_view,
         tx,
         tx_id,
+        raw_tx,
         flags,
         load_fee_track,
         network_id,
@@ -1412,6 +1440,7 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     open_view: &mut OpenView,
     tx: &STObject,
     tx_id: Hash256,
+    raw_tx: Option<&[u8]>,
     flags: ApplyFlags,
     load_fee_track: Option<&LoadFeeTrack>,
     network_id: Option<u32>,
@@ -1667,7 +1696,7 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     }
 
     let commit = sandbox.into_commit();
-    commit.apply_to_open_view(open_view, tx, tx_id, result, parent_batch_id)
+    commit.apply_to_open_view_with_bytes(open_view, tx, tx_id, raw_tx, result, parent_batch_id)
 }
 
 #[cfg(test)]

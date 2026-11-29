@@ -324,6 +324,7 @@ fn apply_batch_transactions_with_flags(
     let parent_batch_id = transaction_id(batch_tx)?;
     let mode = batch_tx.get_u32(&sf::FLAGS).unwrap_or(0);
 
+    view.flush_state()?;
     let mut whole_batch_view = OpenView::from_maps(
         view.header().clone(),
         view.state_map().snapshot(),
@@ -418,6 +419,19 @@ impl TransactionEngine {
         flags: ApplyFlags,
     ) -> Result<ApplyResult, TxEngineError> {
         let tx_id = transaction_id(tx)?;
+        self.apply_precomputed(view, tx, tx_id, None, flags)
+    }
+
+    /// Applies `tx` using a precomputed `tx_id` and optional canonical wire bytes `raw_tx`,
+    /// avoiding redundant serialization and SHA-512Half hashing during ledger close.
+    pub fn apply_precomputed(
+        &self,
+        view: &mut OpenView,
+        tx: &STObject,
+        tx_id: Hash256,
+        raw_tx: Option<&[u8]>,
+        flags: ApplyFlags,
+    ) -> Result<ApplyResult, TxEngineError> {
         let Some(raw_tt) = tx.get_u16(&sf::TRANSACTION_TYPE) else {
             return Ok(ApplyResult {
                 ter: TER::TemMalformed,
@@ -447,10 +461,12 @@ impl TransactionEngine {
             });
         };
 
-        let res = apply_with_transactor_with_batch(
+        let res = crate::transactor::apply_with_transactor_precomputed(
             transactor,
             view,
             tx,
+            tx_id,
+            raw_tx,
             flags,
             track,
             self.network_id,

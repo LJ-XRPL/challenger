@@ -36,5 +36,5 @@ pub use types::{
     ter_code_to_name, ter_name_to_code, Hash128, Hash160, Hash192, LedgerEntryType, STNumber,
     STType, TransactionType,
 };
-pub use value::{STArray, STObject, STValue, MAX_DEPTH};
+pub use value::{STArray, STObject, STObjectIter, STValue, MAX_DEPTH};
 pub use vl::{decode_vl_len, encode_vl_len, read_vl, write_vl, MAX_VL_LEN};

@@ -147,7 +147,7 @@ fn deserialize_object_body(
     depth: usize,
     require_canonical_order: bool,
 ) -> Result<(STObject, bool), CodecError> {
-    let mut obj = STObject::new();
+    let mut obj = STObject::with_capacity(if depth == 0 { 16 } else { 8 });
     let mut prev_sort_key: Option<u32> = None;
 
     while !input.is_empty() {

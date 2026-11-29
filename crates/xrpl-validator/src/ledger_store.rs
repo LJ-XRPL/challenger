@@ -1639,6 +1639,7 @@ impl LedgerManager {
             .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
         let mut view =
             OpenView::new_closing(&req.parent_header, &parent_snap.state_map, rules, self.fees);
+        let _ = view.set_deferred_flush(true);
 
         update_skip_list(&mut view, &req.parent_header)
             .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
@@ -1659,8 +1660,9 @@ impl LedgerManager {
         // non-trivial ledgers (>= 16 txs). Any tx that fails pre-verification keeps
         // `sig_preverified = false` so `engine.apply` preserves exact `preflight0/1/2`
         // error precedence bit-for-bit.
-        struct PreparedTx {
+        struct PreparedTx<'a> {
             tx_id: Hash256,
+            raw_tx: &'a [u8],
             tx_obj: STObject,
             sig_preverified: bool,
         }
@@ -1670,7 +1672,10 @@ impl LedgerManager {
 
         const PARALLEL_PREVERIFY_THRESHOLD: usize = 16;
         let prep_rules = view.rules().clone();
-        let prepare_one = |otx: &OrderedTx| -> Result<PreparedTx, Hash256> {
+        fn prepare_one<'a>(
+            otx: &'a OrderedTx,
+            prep_rules: &xrpl_tx_engine::Rules,
+        ) -> Result<PreparedTx<'a>, Hash256> {
             let Ok(tx_obj) = xrpl_codec::deserialize_with_options(&otx.raw_tx, false) else {
                 return Err(otx.tx_id);
             };
@@ -1678,22 +1683,29 @@ impl LedgerManager {
                 && xrpl_tx_engine::check_preflight_signatures(
                     &tx_obj,
                     ApplyFlags::NONE,
-                    &prep_rules,
+                    prep_rules,
                 )
                 .is_tes_success();
             Ok(PreparedTx {
                 tx_id: otx.tx_id,
+                raw_tx: &otx.raw_tx,
                 tx_obj,
                 sig_preverified,
             })
-        };
+        }
 
-        let prepared_results: Vec<Result<PreparedTx, Hash256>> =
+        let prepared_results: Vec<Result<PreparedTx<'_>, Hash256>> =
             if req.ordered_txs.len() >= PARALLEL_PREVERIFY_THRESHOLD {
                 use rayon::prelude::*;
-                req.ordered_txs.par_iter().map(prepare_one).collect()
+                req.ordered_txs
+                    .par_iter()
+                    .map(|otx| prepare_one(otx, &prep_rules))
+                    .collect()
             } else {
-                req.ordered_txs.iter().map(prepare_one).collect()
+                req.ordered_txs
+                    .iter()
+                    .map(|otx| prepare_one(otx, &prep_rules))
+                    .collect()
             };
 
         let mut remaining: Vec<PreparedTx> = Vec::with_capacity(prepared_results.len());
@@ -1724,7 +1736,7 @@ impl LedgerManager {
                     base_flags
                 };
                 let res = engine
-                    .apply(&mut view, &ptx.tx_obj, flags)
+                    .apply_precomputed(&mut view, &ptx.tx_obj, ptx.tx_id, Some(ptx.raw_tx), flags)
                     .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
                 if res.applied {
                     applied_txs.push(ptx.tx_id);
@@ -2932,7 +2944,12 @@ mod tests {
             consensus_fail: false,
         };
         let t_par = Instant::now();
-        let outcome = mgr.close_ledger_with_outcome(&req).unwrap();
+        let (outcome, prepared) = mgr.close_ledger_deferred(&req).unwrap();
+        let close_only_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+        if let Some(job) = prepared {
+            let persisted = job.persist().unwrap();
+            mgr.mark_closed_persisted(persisted.hash).unwrap();
+        }
         let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
 
         assert_eq!(outcome.applied_txs.len(), N);
@@ -2945,9 +2962,10 @@ mod tests {
 
         let serial_tps = (N as f64) / (serial_ms / 1000.0);
         let par_tps = (N as f64) / (par_ms / 1000.0);
+        let close_only_tps = (N as f64) / (close_only_ms / 1000.0);
         eprintln!(
-            "1000-TX BENCH: serial={serial_ms:.2}ms ({serial_tps:.0} TPS) | parallel={par_ms:.2}ms ({par_tps:.0} TPS) | speedup={:.2}x",
-            serial_ms / par_ms
+            "1000-TX BENCH: serial={serial_ms:.2}ms ({serial_tps:.0} TPS) | close_only={close_only_ms:.2}ms ({close_only_tps:.0} TPS) | with_persist={par_ms:.2}ms ({par_tps:.0} TPS) | speedup={:.2}x",
+            serial_ms / close_only_ms
         );
     }
 }
