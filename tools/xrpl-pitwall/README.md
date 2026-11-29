@@ -1,3 +1,5 @@
+![XRPL Pitwall — Challenger Parity Engine](assets/pitwall-banner.jpg)
+
 # `xrpl-pitwall`
 
 **Pitwall** is Challenger's differential execution oracle and auto-minimized reproducer harness against [`rippled`](https://github.com/XRPLF/rippled).
