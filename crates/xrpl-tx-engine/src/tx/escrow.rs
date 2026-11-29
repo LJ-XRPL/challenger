@@ -14,9 +14,9 @@ use crate::flags::{
     LSF_ALLOW_TRUST_LINE_LOCKING, LSF_MPT_CAN_ESCROW, LSF_MPT_LOCKED,
 };
 use crate::helpers::{
-    account_holds, check_destination_and_tag, divide_rate, is_frozen, is_mpt_frozen,
-    is_pseudo_account, mpt_transfer_rate, read_account, ripple_credit, transfer_rate,
-    FreezeHandling, SpendableHandling, QUALITY_ONE,
+    account_holds, check_destination_and_tag, divide_rate, is_deep_frozen, is_frozen,
+    is_mpt_frozen, is_pseudo_account, mpt_transfer_rate, read_account, ripple_credit,
+    transfer_rate, FreezeHandling, SpendableHandling, QUALITY_ONE,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -1019,7 +1019,14 @@ impl Transactor for EscrowFinish {
                 )?;
                 ctx.view.update(dest_k.key, dest_sle)?;
             }
-            STAmount::Iou { issuer, .. } => {
+            STAmount::Iou {
+                currency, issuer, ..
+            } => {
+                if issuer != dest_id
+                    && is_deep_frozen(ctx.view, &dest_id, &currency, &issuer)?
+                {
+                    return Ok(TER::TecFrozen);
+                }
                 let rate = escrow.get_u32(&sf::TRANSFER_RATE).unwrap_or(QUALITY_ONE);
                 let delivered = if rate != 0
                     && rate != QUALITY_ONE

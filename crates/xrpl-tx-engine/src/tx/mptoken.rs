@@ -509,6 +509,80 @@ impl Transactor for MPTokenIssuanceSet {
             }
         }
 
+        // Confidential transfer encryption key & capability checks (`MPTokenIssuanceSet.cpp`).
+        let can_rotate_key = ctx
+            .view
+            .rules()
+            .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION);
+        let tx_has_issuer_key = ctx.tx.contains(&sf::ISSUER_ENCRYPTION_KEY);
+        let tx_has_auditor_key = ctx.tx.contains(&sf::AUDITOR_ENCRYPTION_KEY);
+        let sle_has_issuer_key = sle_iss.contains(&sf::ISSUER_ENCRYPTION_KEY);
+        let sle_has_auditor_key = sle_iss.contains(&sf::AUDITOR_ENCRYPTION_KEY);
+
+        if can_rotate_key {
+            let registers_auditor_key = tx_has_auditor_key && !sle_has_auditor_key;
+            let issuer_key_exists = sle_has_issuer_key || tx_has_issuer_key;
+            if registers_auditor_key && !issuer_key_exists {
+                return TER::TecNoPermission;
+            }
+            if tx_has_issuer_key
+                && sle_has_issuer_key
+                && ctx.tx.get_vl(&sf::ISSUER_ENCRYPTION_KEY)
+                    == sle_iss.get_vl(&sf::ISSUER_ENCRYPTION_KEY)
+            {
+                return TER::TecDuplicate;
+            }
+            if tx_has_auditor_key
+                && sle_has_auditor_key
+                && ctx.tx.get_vl(&sf::AUDITOR_ENCRYPTION_KEY)
+                    == sle_iss.get_vl(&sf::AUDITOR_ENCRYPTION_KEY)
+            {
+                return TER::TecDuplicate;
+            }
+            if tx_has_issuer_key
+                && sle_has_issuer_key
+                && sle_iss.get_u32(&sf::ISSUER_KEY_EPOCH).unwrap_or(0) == u32::MAX
+            {
+                return TER::TecNoPermission;
+            }
+            if tx_has_auditor_key
+                && sle_has_auditor_key
+                && sle_iss.get_u32(&sf::AUDITOR_KEY_EPOCH).unwrap_or(0) == u32::MAX
+            {
+                return TER::TecNoPermission;
+            }
+        } else {
+            if tx_has_issuer_key && sle_has_issuer_key {
+                return TER::TecNoPermission;
+            }
+            if tx_has_auditor_key && sle_has_auditor_key {
+                return TER::TecNoPermission;
+            }
+        }
+
+        let enables_confidential_balance =
+            (enable_flags & TF_MPT_SET_CAN_HOLD_CONFIDENTIAL_BALANCE) != 0;
+        if enables_confidential_balance && sle_iss.get_u16(&sf::TRANSFER_FEE).unwrap_or(0) > 0 {
+            return TER::TecNoPermission;
+        }
+        if (tx_has_issuer_key || tx_has_auditor_key)
+            && !sle_iss.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE)
+            && !enables_confidential_balance
+        {
+            return TER::TecNoPermission;
+        }
+
+        let has_confidential_oa = sle_iss
+            .get_u64(&sf::CONFIDENTIAL_OUTSTANDING_AMOUNT)
+            .unwrap_or(0)
+            > 0;
+        if !can_rotate_key && (tx_has_issuer_key || tx_has_auditor_key) && has_confidential_oa {
+            return TER::TecNoPermission;
+        }
+        if enables_confidential_balance && has_confidential_oa {
+            return TER::TecNoPermission;
+        }
+
         TER::TesSuccess
     }
 

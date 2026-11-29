@@ -130,8 +130,12 @@ impl Transactor for DIDSet {
         let Some(sle_acct) = ctx.view.peek(&acct_keylet)? else {
             return Ok(TER::TefInternal);
         };
+        let balance = match sle_acct.get_amount(&sf::BALANCE) {
+            Some(xrpl_codec::STAmount::Xrp { drops, negative }) if !negative => drops,
+            _ => 0,
+        };
         let reserve = account_reserve_apply(ctx.view, &sle_acct, 1);
-        if ctx.pre_fee_balance < reserve {
+        if balance < reserve {
             return Ok(TER::TecInsufficientReserve);
         }
 

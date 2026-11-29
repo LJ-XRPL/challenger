@@ -622,6 +622,66 @@ pub fn trust_delete(
 
 /// Returns how much `account` holds of `(currency, issuer)`, respecting `FreezeHandling`,
 /// `SpendableHandling`, and `ApplyView::balance_hook_iou` (`TokenHelpers.cpp:331-397`).
+/// Returns `true` if `issuer` is an AMM account whose LP tokens are unusable
+/// by `account` because either underlying pool asset is frozen (under
+/// `fixFrozenLPTokenTransfer`) or is a non-transferable MPT (`TokenHelpers.cpp`).
+fn is_lp_token_unusable(
+    view: &dyn ReadView,
+    account: &AccountId,
+    issuer: &AccountId,
+) -> Result<bool, TxEngineError> {
+    let Some(sle_issuer) = view.read(&Keylet::account(issuer))? else {
+        return Ok(false);
+    };
+    let Some(amm_id) = sle_issuer.get_h256(&sf::AMMID) else {
+        return Ok(false);
+    };
+    let sle_amm = view.read(&Keylet::new(amm_id, LedgerEntryType::Amm))?;
+
+    if view.rules().enabled(&feature_ids::FIX_FROZEN_LP_TOKEN_TRANSFER) {
+        let Some(ref amm) = sle_amm else {
+            return Ok(true);
+        };
+        for field in [&sf::ASSET, &sf::ASSET2] {
+            if let Some(asset) = amm.get_issue(field) {
+                match asset {
+                    Issue::Xrp => {}
+                    Issue::Iou { currency, issuer } => {
+                        if is_frozen(view, account, &currency, &issuer)? {
+                            return Ok(true);
+                        }
+                    }
+                    Issue::Mpt { mpt_id } => {
+                        if is_mpt_global_frozen(view, &mpt_id)?
+                            || is_mpt_frozen(view, account, &mpt_id)?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref amm) = sle_amm {
+        for field in [&sf::ASSET, &sf::ASSET2] {
+            if let Some(Issue::Mpt { mpt_id }) = amm.get_issue(field) {
+                if let Some(iss_sle) = view.read(&Keylet::mptoken_issuance(&mpt_id))? {
+                    if iss_sle.get_account(&sf::ISSUER) != Some(*account)
+                        && !iss_sle.is_flag(LSF_MPT_CAN_TRANSFER)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+/// Computes an account's spendable or held balance for `currency`/`issuer`,
+/// matching `rippled`'s `accountHolds`.
 pub fn account_holds(
     view: &dyn ApplyView,
     account: &AccountId,
@@ -661,7 +721,12 @@ pub fn account_holds(
                     || sle.is_flag(LSF_HIGH_DEEP_FREEZE)
                     || sle.is_flag(LSF_LOW_DEEP_FREEZE)
             };
-            if frozen {
+            let lp_unusable = if !frozen && freeze_handling == FreezeHandling::ZeroIfFrozen {
+                is_lp_token_unusable(view, account, issuer)?
+            } else {
+                false
+            };
+            if frozen || lp_unusable {
                 None
             } else {
                 Some(sle)
