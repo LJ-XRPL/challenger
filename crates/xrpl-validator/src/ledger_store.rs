@@ -1250,7 +1250,10 @@ impl LedgerManager {
         } = persisted;
         let seq = header.ledger_seq;
 
-        if !already_validated && seq > self.lcl_seq && !self.snapshots_by_hash.contains_key(&hash)
+        // Cache ledgers at or ahead of LCL (`seq >= self.lcl_seq`) so same-sequence
+        // WrongLedger fork recovery does not drop the just-acquired tree and immediately
+        // trigger a full `load_ledger` disk reload in `new_open_view()`.
+        if !already_validated && seq >= self.lcl_seq && !self.snapshots_by_hash.contains_key(&hash)
         {
             let snap = LedgerSnapshot {
                 header,
@@ -2724,5 +2727,47 @@ mod tests {
             stats.load_ledger_from_disk_total, 0,
             "fast-forward from resident base should require zero disk reloads"
         );
+    }
+
+    #[test]
+    fn finalize_acquired_store_caches_same_seq_fork_recovery_snapshot() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+        let req2 = CloseLedgerRequest {
+            parent_header: l1_hdr.clone(),
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let local_h2 = mgr.close_ledger(&req2).unwrap().hash256();
+        let snap2 = mgr.get_snapshot(&local_h2).unwrap().unwrap();
+        assert_eq!(mgr.lcl(), (2, local_h2));
+
+        // Acquire a competing preferred ledger at the exact same sequence (seq == lcl_seq == 2).
+        let mut preferred_hdr = l1_hdr;
+        preferred_hdr.ledger_seq = 2;
+        preferred_hdr.close_time = 110;
+        preferred_hdr.parent_hash = snap2.header.parent_hash;
+        preferred_hdr.account_hash = snap2.header.account_hash;
+        preferred_hdr.tx_hash = snap2.header.tx_hash;
+        preferred_hdr.update_hash();
+        let preferred_hash = preferred_hdr.hash256();
+        assert_ne!(preferred_hash, local_h2);
+
+        mgr.store_acquired_ledger(preferred_hdr, snap2.state_map, snap2.tx_map)
+            .unwrap();
+        assert!(
+            mgr.get_resident_snapshot(&preferred_hash).is_some(),
+            "same-seq fork recovery ledger must remain cached in RAM"
+        );
+
+        // Switching LCL and opening a new view must hit RAM with zero full-ledger disk reloads.
+        mgr.switch_lcl(preferred_hash, 2);
+        let _ = mgr.new_open_view().unwrap();
+        assert_eq!(mgr.nodestore_stats().load_ledger_from_disk_total, 0);
     }
 }
