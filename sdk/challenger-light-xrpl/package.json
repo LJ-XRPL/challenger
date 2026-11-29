@@ -1,0 +1,37 @@
+{
+  "name": "challenger-light-xrpl",
+  "version": "0.1.0",
+  "description": "Drop-in zero-trust XRPL light-client adapter for xrpl.js (verifies UNL quorum and 16-way SHAMap proofs locally).",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node ./test.mjs"
+  },
+  "keywords": [
+    "xrpl",
+    "xrp",
+    "light-client",
+    "shamap",
+    "merkle-proof",
+    "zero-trust",
+    "challenger"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LJ-XRPL/challenger.git",
+    "directory": "sdk/challenger-light-xrpl"
+  }
+}

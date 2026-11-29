@@ -4,6 +4,8 @@ const state = {
   relayHttp: "",
   relayWs: "",
   ws: null,
+  extraSockets: [],
+  relayConfigs: [],
   reconnectTimer: 0,
   network: "—",
   peers: 0,
@@ -845,19 +847,60 @@ if (el("tx-proof-form")) {
   });
 }
 
+function connectRelays(rawList) {
+  for (const s of state.extraSockets) {
+    s.onclose = null;
+    s.close();
+  }
+  state.extraSockets = [];
+  const cfgs = rawList.map((u) => (typeof u === "string" ? normalizeRelayBase(u) : u));
+  state.relayConfigs = cfgs;
+  connectRelay(cfgs[0]);
+  if (cfgs.length > 1) {
+    el("relay-host").textContent = `${cfgs[0].display} (+${cfgs.length - 1} backup)`;
+    el("relay-input").value = cfgs.map((c) => c.httpBase).join(", ");
+    for (const extra of cfgs.slice(1)) {
+      const ws = new WebSocket(extra.wsBase);
+      ws.binaryType = "arraybuffer";
+      ws.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          worker.postMessage({ type: "bin", buf: event.data }, [event.data]);
+          return;
+        }
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "submit_res" && state.pendingSubmits.has(msg.id)) {
+            state.pendingSubmits.delete(msg.id);
+            if (!msg.error) {
+              renderSubmitSuccess(msg.tx_hash, msg.peers_sent);
+              pushFeed(`SUBMITTED (backup relay) ${shortHex(msg.tx_hash)} to ${msg.peers_sent} hub(s)`);
+            }
+          }
+        } catch {}
+      };
+      state.extraSockets.push(ws);
+    }
+  }
+}
+
 if (el("submit-tx-form")) {
   el("submit-tx-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const blob = el("tx-blob-input").value.trim();
     if (!blob) return;
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      renderSubmitError("Not connected to relay.");
+    const allOpen = [state.ws, ...state.extraSockets].filter(
+      (s) => s && s.readyState === WebSocket.OPEN
+    );
+    if (!allOpen.length) {
+      renderSubmitError("Not connected to any relay.");
       return;
     }
     const id = `sub-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
     state.pendingSubmits.set(id, true);
-    el("submit-tx-out").innerHTML = `<div class="mono muted" style="font-size:0.74rem;">Validating &amp; broadcasting signed tx_blob to XRPL hubs…</div>`;
-    state.ws.send(JSON.stringify({ type: "submit_tx", id, tx_blob: blob }));
+    el("submit-tx-out").innerHTML = `<div class="mono muted" style="font-size:0.74rem;">Validating &amp; fanning out signed tx_blob across ${allOpen.length} relay(s)…</div>`;
+    for (const sock of allOpen) {
+      sock.send(JSON.stringify({ type: "submit_tx", id, tx_blob: blob }));
+    }
   });
 }
 
@@ -876,13 +919,17 @@ el("relay-form").addEventListener("submit", (e) => {
   const val = el("relay-input").value.trim();
   if (!val) {
     localStorage.removeItem("challenger_relay_url");
-    connectRelay(defaultRelayBase());
+    connectRelays([defaultRelayBase()]);
     return;
   }
   try {
-    const cfg = normalizeRelayBase(val);
-    localStorage.setItem("challenger_relay_url", cfg.httpBase);
-    connectRelay(cfg);
+    const urls = val
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const cfgs = urls.map((u) => normalizeRelayBase(u));
+    localStorage.setItem("challenger_relay_url", cfgs.map((c) => c.httpBase).join(","));
+    connectRelays(cfgs);
   } catch (err) {
     pushFeed(`Invalid relay URL: ${err.message}`);
   }

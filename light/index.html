@@ -1374,15 +1374,15 @@
 
           <div class="card">
             <div class="section-head">
-              <h2 class="section-title">Transport Relay (Untrusted)</h2>
+              <h2 class="section-title">Transport Relays (Untrusted · Multi-Relay Failover)</h2>
               <span class="mono muted" style="font-size:0.68rem;" id="relay-host">—</span>
             </div>
             <p style="margin:0 0 0.7rem;font-size:0.82rem;color:var(--mute);line-height:1.48;">
-              Relays only forward raw binary XRPL peer frames. Your device verifies every signature and Merkle proof locally.
+              Relays only forward raw binary XRPL peer frames. Enter one or more comma-separated relay URLs for automatic failover and anti-censorship broadcast fan-out.
             </p>
             <form id="relay-form" class="input-row">
-              <input id="relay-input" type="url" placeholder="https://your-relay.example.com">
-              <button type="submit" class="btn-primary">Switch</button>
+              <input id="relay-input" type="text" placeholder="https://relay1.example.com, https://relay2.example.com">
+              <button type="submit" class="btn-primary">Apply</button>
             </form>
           </div>
 
