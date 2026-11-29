@@ -79,6 +79,7 @@ The end-to-end suite drives the compiled binary only through its config file, HT
 |---|---|
 | [Operating guide](docs/OPERATING.md) | Build, run, the dashboard, restarts, troubleshooting, security |
 | [Configuration](docs/CONFIGURATION.md) | Every config section, CLI flag and environment variable |
+| [Pitwall](tools/xrpl-pitwall/README.md) | Differential execution oracle, lazy state-slicing, and offline golden corpus |
 | [HTTP and JSON-RPC](docs/API.md) | Methods, telemetry schema, Prometheus metrics |
 | [Architecture](docs/ARCHITECTURE.md) | Crates, data flow, state machines |
 | [Transactions](docs/TRANSACTIONS.md) | Every supported transaction type and ledger invariant |
