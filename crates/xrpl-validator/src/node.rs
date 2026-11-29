@@ -1175,8 +1175,17 @@ impl NodeRuntime {
                         seq,
                         use_v2_3,
                     } => {
-                        let Ok(permit) = Arc::clone(&self.get_ledger_semaphore).try_acquire_owned()
-                        else {
+                        const MAX_DISK_SERVE_OBJECTS: usize = 100_000;
+                        let store_too_large =
+                            self.ledger_mgr.nodestore_stats().object_count > MAX_DISK_SERVE_OBJECTS;
+                        let permit = if store_too_large {
+                            Err(())
+                        } else {
+                            Arc::clone(&self.get_ledger_semaphore)
+                                .try_acquire_owned()
+                                .map_err(|_| ())
+                        };
+                        let Ok(permit) = permit else {
                             let busy_reply = xrpl_overlay::messages::TMLedgerData {
                                 ledger_hash: hash,
                                 ledger_seq: seq,
