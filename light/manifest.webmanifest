@@ -1,10 +1,26 @@
 {
   "name": "Challenger Light",
   "short_name": "Challenger",
-  "description": "Trustless XRPL light client running Rust/WASM cryptographic verification on your phone.",
+  "description": "Zero-trust XRP Ledger light client running Rust/WASM verification locally on your phone.",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
-  "background_color": "#070707",
-  "theme_color": "#070707",
-  "icons": []
+  "orientation": "portrait",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "categories": ["finance", "utilities", "developer"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
 }

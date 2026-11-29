@@ -2,291 +2,480 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#070707">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#09090b">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Challenger">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="description" content="Challenger Light — trustless XRP Ledger verification running Rust/WASM directly on your phone.">
-<meta property="og:title" content="Challenger Light — XRPL WASM Verifier">
-<meta property="og:description" content="Verify live XRPL validator quorum and 16-way SHAMap Merkle proofs locally on your phone in 290 KB of Rust/WASM.">
+<meta name="description" content="Challenger Light — installable zero-trust XRP Ledger PWA running Rust/WASM verification locally on your phone.">
+<meta property="og:title" content="Challenger Light — XRPL WASM Light Client">
+<meta property="og:description" content="Installable zero-trust XRPL PWA. Verifies live validator quorum and 16-way SHAMap Merkle proofs locally in 295 KB of Rust/WASM.">
 <meta property="og:image" content="./hero.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="./hero.jpg">
-<title>Challenger Light — XRPL WASM Verifier</title>
+<title>Challenger Light</title>
 <link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600&family=IBM+Plex+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;1,6..72,400&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600&family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
-    --tire: #070707;
-    --salt: #e4dece;
-    --flare: #f4f1ea;
-    --ink: #14130f;
-    --mute: #a9a296;
-    --mute-ink: #5c574e;
-    --ok: #79d99b;
-    --warn: #e5b769;
-    --err: #e67c73;
-    --line: rgba(244, 241, 234, 0.2);
-    --line-dark: rgba(20, 19, 15, 0.22);
+    --bg: #09090b;
+    --surface: #121216;
+    --surface-2: #18181d;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #f4f4f6;
+    --mute: #9494a0;
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --err: #f87171;
+    --accent: #f43f5e;
+    --accent-grad: linear-gradient(135deg, #f43f5e, #f59e0b);
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --cond: "Barlow Condensed", "Arial Narrow", sans-serif;
     --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
-    --serif: "Newsreader", Georgia, serif;
+    --radius: 14px;
   }
-  * { box-sizing: border-box; }
-  body {
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
     margin: 0;
-    background: var(--tire);
-    color: var(--flare);
-    font-family: var(--serif);
-    line-height: 1.45;
-    padding-bottom: env(safe-area-inset-bottom);
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
   }
   .mono { font-family: var(--mono); }
   .muted { color: var(--mute); }
 
-  header {
-    padding: calc(1rem + env(safe-area-inset-top)) 1.25rem 1.25rem;
-    border-bottom: 1px solid var(--line);
-    max-width: 44rem;
-    margin: 0 auto;
-  }
-  .topbar {
+  /* Native App Shell */
+  .app-shell {
     display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 0.75rem;
-    font-family: var(--mono);
-    font-size: 0.68rem;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
+    flex-direction: column;
+    height: 100dvh;
+    max-width: 30rem;
+    margin: 0 auto;
+    background: var(--bg);
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
   }
-  .pill {
+  @media (max-width: 30rem) {
+    .app-shell { border-left: 0; border-right: 0; }
+  }
+
+  /* Top App Bar */
+  .app-bar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: calc(0.65rem + env(safe-area-inset-top)) 1rem 0.65rem;
+    background: rgba(9, 9, 11, 0.88);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+    z-index: 10;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-width: 0;
+  }
+  .brand img {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+  }
+  .brand-title {
+    font-family: var(--cond);
+    font-weight: 600;
+    font-size: 1.25rem;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    line-height: 1;
+  }
+  .status-chip {
     display: inline-flex;
     align-items: center;
-    gap: 0.45rem;
+    gap: 0.35rem;
+    margin-top: 0.18rem;
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--mute);
   }
   .dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--warn);
+    flex: 0 0 auto;
   }
-  .dot[data-state="ok"] { background: var(--ok); }
-  h1 {
-    margin: 0.9rem 0 0;
-    font-family: var(--cond);
-    font-weight: 500;
-    font-size: clamp(2.6rem, 11vw, 4.2rem);
-    line-height: 0.86;
-    letter-spacing: -0.02em;
-    text-transform: uppercase;
+  .dot[data-state="ok"] {
+    background: var(--ok);
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
   }
-  .sub {
-    margin: 0.65rem 0 0;
-    font-size: 1.05rem;
-    color: var(--mute);
-    max-width: 34em;
+
+  .install-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-height: 34px;
+    padding: 0 0.8rem;
+    border: 0;
+    border-radius: 999px;
+    background: var(--accent-grad);
+    color: #fff;
+    font-family: var(--sans);
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
   }
-  .hero-art {
-    margin: 1rem 0 0;
-    border: 1px solid var(--line);
-    overflow: hidden;
-    background: #000;
+  .install-pill.installed {
+    background: var(--ok-soft);
+    color: var(--ok);
+    border: 1px solid rgba(52, 211, 153, 0.3);
+    cursor: default;
   }
-  .hero-art img {
+
+  /* Scrollable Screen Container */
+  .views {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 0.9rem 1rem 1.4rem;
+  }
+  .view { display: none; flex-direction: column; gap: 0.85rem; }
+  .view.active { display: flex; }
+
+  /* Install Banner */
+  .pwa-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.75rem 0.9rem;
+    border-radius: var(--radius);
+    background: linear-gradient(135deg, rgba(244, 63, 94, 0.14), rgba(245, 158, 11, 0.10));
+    border: 1px solid rgba(244, 63, 94, 0.28);
+  }
+  .pwa-banner.hidden { display: none; }
+  .pwa-banner-text strong {
     display: block;
-    width: 100%;
-    height: auto;
-    aspect-ratio: 16 / 9;
-    object-fit: cover;
+    font-size: 0.82rem;
+    font-weight: 600;
+  }
+  .pwa-banner-text span {
+    display: block;
+    font-size: 0.72rem;
+    color: var(--mute);
+    margin-top: 0.12rem;
+  }
+  .pwa-banner-actions { display: flex; align-items: center; gap: 0.4rem; }
+  .btn-sm {
+    min-height: 32px;
+    padding: 0 0.7rem;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--text);
+    color: var(--bg);
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    border: 0;
+    background: transparent;
+    color: var(--mute);
+    font-size: 1rem;
+    cursor: pointer;
   }
 
-  main {
-    max-width: 44rem;
-    margin: 0 auto;
+  /* Cards */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 0.95rem;
   }
-  section {
-    padding: 1.5rem 1.25rem;
-    border-bottom: 1px solid var(--line);
-  }
-  .salt {
-    background: var(--salt);
-    color: var(--ink);
-    border-bottom-color: var(--line-dark);
-  }
-  .kicker {
-    margin: 0 0 0.6rem;
+  .card-label {
     font-family: var(--mono);
-    font-size: 0.66rem;
-    letter-spacing: 0.16em;
+    font-size: 0.64rem;
+    letter-spacing: 0.12em;
     text-transform: uppercase;
     color: var(--mute);
+    margin: 0 0 0.5rem;
   }
-  .salt .kicker { color: var(--mute-ink); }
 
-  .ledger-row {
+  /* Hero Ledger Card */
+  .ledger-hero {
+    position: relative;
+    overflow: hidden;
+    padding: 0;
+  }
+  .ledger-hero-bg {
+    position: absolute;
+    inset: 0;
+    background: url("./hero.jpg") center / cover no-repeat;
+    opacity: 0.32;
+    pointer-events: none;
+  }
+  .ledger-hero-shade {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(9,9,11,0.35) 0%, rgba(18,18,22,0.96) 82%);
+    pointer-events: none;
+  }
+  .ledger-hero-inner {
+    position: relative;
+    padding: 1rem;
+  }
+  .hero-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.22rem 0.55rem;
+    border-radius: 999px;
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    background: rgba(255,255,255,0.08);
+    color: var(--text);
+  }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .ledger-num {
+    margin: 0.65rem 0 0;
+    font-family: var(--cond);
+    font-weight: 600;
+    font-size: 3.1rem;
+    line-height: 0.9;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+  .ledger-hash-row {
+    margin-top: 0.35rem;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--mute);
+    display: flex;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  /* Quorum Matrix & Progress */
+  .quorum-header {
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    gap: 1rem;
-    flex-wrap: wrap;
+    margin-bottom: 0.5rem;
   }
-  .big-num {
-    margin: 0;
-    font-family: var(--cond);
-    font-weight: 600;
-    font-size: clamp(3rem, 13vw, 4.8rem);
-    line-height: 0.88;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: -0.02em;
-  }
-  .quorum-wrap {
-    margin-top: 1rem;
-  }
-  .quorum-meta {
-    display: flex;
-    justify-content: space-between;
+  .quorum-ratio {
     font-family: var(--mono);
-    font-size: 0.7rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    margin-bottom: 0.45rem;
+    font-size: 0.82rem;
+    font-weight: 500;
   }
   .bar-track {
-    height: 6px;
-    background: rgba(244, 241, 234, 0.14);
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.08);
     overflow: hidden;
   }
   .bar-fill {
     height: 100%;
     width: 0%;
-    background: var(--flare);
-    transition: width 180ms ease;
+    border-radius: 999px;
+    background: var(--warn);
+    transition: width 160ms ease, background 180ms ease;
   }
   .bar-fill[data-met="1"] { background: var(--ok); }
 
-  .stats {
+  .dot-matrix {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(12px, 1fr));
+    gap: 6px;
+    margin-top: 0.75rem;
+  }
+  .vdot {
+    height: 12px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.08);
+    transition: background 140ms ease, transform 140ms ease;
+  }
+  .vdot.on {
+    background: var(--ok);
+    box-shadow: 0 0 6px rgba(52, 211, 153, 0.45);
+  }
+  .unl-sub {
+    margin: 0.7rem 0 0;
+    font-family: var(--mono);
+    font-size: 0.66rem;
+    color: var(--mute);
+    line-height: 1.45;
+  }
+
+  /* Telemetry 2x2 Grid */
+  .metric-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.9rem 1.25rem;
-    margin-top: 1.25rem;
-    padding-top: 1rem;
-    border-top: 1px solid var(--line);
-    font-family: var(--mono);
-    font-size: 0.74rem;
+    gap: 0.65rem;
   }
-  .stats dt {
-    font-size: 0.62rem;
-    letter-spacing: 0.14em;
+  .metric {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 0.8rem 0.85rem;
+  }
+  .metric-k {
+    font-family: var(--mono);
+    font-size: 0.6rem;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
     color: var(--mute);
   }
-  .stats dd {
-    margin: 0.25rem 0 0;
+  .metric-v {
+    margin-top: 0.3rem;
+    font-family: var(--mono);
+    font-size: 0.95rem;
+    font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  .unl-line {
-    margin: 1rem 0 0;
+  /* Recent Ledgers List */
+  .list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+  .list-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.6rem 0.75rem;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
     font-family: var(--mono);
-    font-size: 0.68rem;
-    color: var(--mute);
-    line-height: 1.5;
+    font-size: 0.72rem;
   }
 
-  .form-row {
+  /* Verify Screen */
+  .input-group {
     display: flex;
     gap: 0.5rem;
-    margin-top: 0.8rem;
   }
   input[type="text"], input[type="url"] {
     flex: 1;
     min-width: 0;
     min-height: 44px;
-    padding: 0.65rem 0.75rem;
+    padding: 0.65rem 0.8rem;
+    border-radius: 10px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text);
     font-family: var(--mono);
-    font-size: 0.82rem;
-    border: 1px solid var(--ink);
-    background: var(--flare);
-    color: var(--ink);
-    border-radius: 0;
+    font-size: 0.8rem;
   }
-  .dark-input {
-    border-color: var(--line);
-    background: #121210;
-    color: var(--flare);
-  }
-  button {
+  input:focus { outline: 2px solid rgba(52, 211, 153, 0.5); border-color: var(--ok); }
+  .btn-primary {
     min-height: 44px;
     padding: 0 1.05rem;
-    font-family: var(--mono);
-    font-size: 0.72rem;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    border: 1px solid var(--ink);
-    background: var(--ink);
-    color: var(--flare);
-    border-radius: 0;
-    cursor: pointer;
-    touch-action: manipulation;
-  }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  button.ghost {
-    background: transparent;
-    color: inherit;
-    border-color: currentColor;
-  }
-  .actions {
-    margin-top: 0.65rem;
-    display: flex;
-    gap: 0.6rem;
-    align-items: center;
-    flex-wrap: wrap;
-  }
-  .link-btn {
-    background: transparent;
+    border-radius: 10px;
     border: 0;
-    border-bottom: 1px solid currentColor;
-    color: var(--ink);
-    padding: 0.25rem 0;
+    background: var(--ok);
+    color: #052014;
+    font-family: var(--sans);
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-ghost {
     min-height: 36px;
-    font-size: 0.68rem;
+    padding: 0 0.75rem;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 0.74rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .chips {
+    display: flex;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    margin-top: 0.65rem;
+  }
+  .chip {
+    padding: 0.35rem 0.65rem;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 0.72rem;
+    cursor: pointer;
   }
 
-  .proof-card {
-    margin-top: 1.1rem;
+  .proof-result {
+    border-radius: var(--radius);
     padding: 1rem;
-    border: 1px solid var(--ink);
-    background: var(--flare);
-    color: var(--ink);
+    background: var(--surface);
+    border: 1px solid rgba(52, 211, 153, 0.38);
   }
-  .proof-card.err { border-color: #9e2a2b; }
-  .proof-badge {
-    font-family: var(--mono);
-    font-size: 0.64rem;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    font-weight: 500;
-  }
+  .proof-result.err { border-color: rgba(248, 113, 113, 0.45); }
   .proof-balance {
-    margin: 0.55rem 0 0.8rem;
+    margin: 0.6rem 0 0.8rem;
     font-family: var(--cond);
     font-weight: 600;
-    font-size: clamp(2.2rem, 10vw, 3.4rem);
-    line-height: 0.9;
+    font-size: 2.8rem;
+    line-height: 0.92;
   }
   .proof-balance span {
     font-size: 0.45em;
-    letter-spacing: 0.08em;
-    color: var(--mute-ink);
+    color: var(--mute);
+    letter-spacing: 0.06em;
+  }
+  .checks {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.4rem;
+    margin-bottom: 0.8rem;
+  }
+  .check-pill {
+    padding: 0.38rem 0.55rem;
+    border-radius: 8px;
+    background: var(--ok-soft);
+    color: var(--ok);
+    font-family: var(--mono);
+    font-size: 0.64rem;
   }
   .kv {
     margin: 0;
-    display: grid;
-    grid-template-columns: 1fr;
+    display: flex;
+    flex-direction: column;
     gap: 0.45rem;
     font-family: var(--mono);
     font-size: 0.72rem;
@@ -295,144 +484,355 @@
     display: flex;
     justify-content: space-between;
     gap: 0.75rem;
-    border-top: 1px solid var(--line-dark);
-    padding-top: 0.4rem;
+    border-top: 1px solid var(--border);
+    padding-top: 0.45rem;
   }
-  .kv dt { color: var(--mute-ink); text-transform: uppercase; font-size: 0.64rem; }
+  .kv dt { color: var(--mute); font-size: 0.65rem; text-transform: uppercase; }
   .kv dd { margin: 0; text-align: right; word-break: break-all; }
 
-  pre.feed {
-    margin: 0.7rem 0 0;
-    padding: 0.8rem;
-    background: #0e0e0c;
-    border: 1px solid var(--line);
+  /* Feed Screen */
+  .feed-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  pre.feed-log {
+    margin: 0;
+    padding: 0.85rem;
+    border-radius: var(--radius);
+    background: #0d0d10;
+    border: 1px solid var(--border);
     font-family: var(--mono);
     font-size: 0.68rem;
     line-height: 1.55;
-    max-height: 13rem;
-    overflow: auto;
-    color: var(--mute);
+    color: #c8c8d2;
+    min-height: 55vh;
     white-space: pre-wrap;
     word-break: break-word;
   }
-  details summary {
-    cursor: pointer;
+
+  /* Code Blocks */
+  .code-box {
+    position: relative;
+    margin-top: 0.55rem;
+    padding: 0.75rem;
+    border-radius: 10px;
+    background: #0c0c0f;
+    border: 1px solid var(--border);
     font-family: var(--mono);
-    font-size: 0.72rem;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    min-height: 44px;
+    font-size: 0.68rem;
+    line-height: 1.5;
+    overflow-x: auto;
+    color: #d4d4dc;
+  }
+  .copy-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.55rem;
+  }
+
+  /* Bottom Tab Bar */
+  .tab-bar {
+    flex: 0 0 auto;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding: 0.45rem 0.5rem calc(0.45rem + env(safe-area-inset-bottom));
+    background: rgba(12, 12, 16, 0.94);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-top: 1px solid var(--border);
+  }
+  .tab-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.22rem;
+    min-height: 46px;
+    border: 0;
+    background: transparent;
+    color: var(--mute);
+    font-family: var(--sans);
+    font-size: 0.66rem;
+    font-weight: 500;
+    cursor: pointer;
+    border-radius: 10px;
+  }
+  .tab-btn svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+  .tab-btn.active { color: var(--text); }
+  .tab-btn.active svg { stroke: var(--ok); }
+
+  /* Install Modal Sheet */
+  .sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.72);
+    display: none;
+    align-items: flex-end;
+    justify-content: center;
+    z-index: 50;
+  }
+  .sheet-backdrop.open { display: flex; }
+  .sheet {
+    width: 100%;
+    max-width: 30rem;
+    background: var(--surface);
+    border-top-left-radius: 20px;
+    border-top-right-radius: 20px;
+    border-top: 1px solid var(--border-strong);
+    padding: 1.2rem 1.2rem calc(1.3rem + env(safe-area-inset-bottom));
+  }
+  .sheet-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 0.75rem;
+  }
+  .sheet-head h2 { margin: 0; font-size: 1.05rem; }
+  .step-list {
+    margin: 0.75rem 0 1rem;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    font-size: 0.85rem;
+  }
+  .step-list li {
     display: flex;
     align-items: center;
+    gap: 0.7rem;
+    padding: 0.65rem 0.75rem;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
   }
-  code.cmd {
-    display: block;
-    margin-top: 0.65rem;
-    padding: 0.75rem;
-    background: #0e0e0c;
-    border: 1px solid var(--line);
+  .step-num {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--ok-soft);
+    color: var(--ok);
     font-family: var(--mono);
-    font-size: 0.7rem;
-    overflow-x: auto;
+    font-size: 0.72rem;
+    display: grid;
+    place-items: center;
+    flex: 0 0 auto;
   }
-  footer {
-    max-width: 44rem;
-    margin: 0 auto;
-    padding: 1.25rem;
-    font-family: var(--mono);
-    font-size: 0.66rem;
-    color: var(--mute);
-    line-height: 1.6;
-  }
-  footer a { color: var(--flare); }
 </style>
 </head>
 <body>
-<header>
-  <div class="topbar">
-    <span class="pill"><i class="dot" id="conn-dot"></i><span id="conn-status">CONNECTING</span> · <span id="network-badge">—</span></span>
-    <span id="peer-count">0 hubs</span>
-  </div>
-  <h1>Challenger Light</h1>
-  <p class="sub">Real Rust cryptography &amp; SHAMap Merkle verification running in WebAssembly on your phone. Zero trust in the relay.</p>
-  <figure class="hero-art">
-    <img src="./hero.jpg" alt="Challenger Light pitwall at dusk overlooking the Bonneville Salt Flats" loading="eager">
-  </figure>
-</header>
-
-<main>
-  <section aria-label="Live consensus quorum">
-    <p class="kicker">Live Return Pass · On-Device Signature Quorum</p>
-    <div class="ledger-row">
-      <p class="big-num" id="ledger-seq">#—</p>
-      <span class="mono muted" id="ledger-hash">—</span>
-    </div>
-    <div class="quorum-wrap">
-      <div class="quorum-meta">
-        <span id="quorum-state">WAITING FOR UNL</span>
-        <span id="quorum-ratio">0 / 0</span>
+<div class="app-shell">
+  <!-- Top App Bar -->
+  <header class="app-bar">
+    <div class="brand">
+      <img src="./icon-192.png" alt="Challenger Light icon">
+      <div>
+        <div class="brand-title">Challenger Light</div>
+        <div class="status-chip">
+          <i class="dot" id="conn-dot"></i>
+          <span id="conn-status">CONNECTING</span> · <span id="network-badge">—</span>
+        </div>
       </div>
-      <div class="bar-track"><div class="bar-fill" id="quorum-bar"></div></div>
     </div>
+    <button type="button" class="install-pill" id="install-top-btn">Install App</button>
+  </header>
 
-    <dl class="stats">
-      <div><dt>Verified Sigs (WASM)</dt><dd id="sig-count">0</dd></div>
-      <div><dt>Local Verify Speed</dt><dd id="sig-speed">—</dd></div>
-      <div><dt>Verified Account Root</dt><dd id="account-root">—</dd></div>
-      <div><dt>Untrusted Relay</dt><dd id="relay-host">—</dd></div>
-    </dl>
-    <p class="unl-line" id="unl-status">Fetching signed UNL publisher manifest…</p>
-  </section>
+  <!-- Tab Views -->
+  <main class="views">
+    <!-- TAB 1: LIVE -->
+    <section class="view active" id="view-live">
+      <div class="pwa-banner" id="pwa-banner">
+        <div class="pwa-banner-text">
+          <strong>Install Challenger Light on your phone</strong>
+          <span id="pwa-banner-sub">Runs full-screen as a zero-trust Rust/WASM PWA</span>
+        </div>
+        <div class="pwa-banner-actions">
+          <button type="button" class="btn-sm" id="install-banner-btn">Install</button>
+          <button type="button" class="btn-icon" id="dismiss-banner-btn" aria-label="Dismiss">×</button>
+        </div>
+      </div>
 
-  <section class="salt" aria-label="Trustless account verification">
-    <p class="kicker">Verify Any XRP Account · 16-Way SHAMap Merkle Proof</p>
-    <p style="margin:0;font-size:1.05rem;">Paste any classic XRPL address. Your phone requests the raw Merkle path from the relay and hashes every branch node locally against the quorum-signed <code>account_hash</code>.</p>
-    <form id="proof-form" class="form-row">
-      <input id="addr-input" type="text" placeholder="rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" autocomplete="off" spellcheck="false">
-      <button id="verify-btn" type="submit" disabled>Verify</button>
-    </form>
-    <div class="actions">
-      <button type="button" class="link-btn" id="sample-btn">Try genesis account</button>
-    </div>
-    <div id="proof-out"></div>
-  </section>
+      <div class="card ledger-hero">
+        <div class="ledger-hero-bg"></div>
+        <div class="ledger-hero-shade"></div>
+        <div class="ledger-hero-inner">
+          <div class="hero-top">
+            <span class="badge ok" id="quorum-state">WAITING FOR UNL</span>
+            <span class="badge" id="peer-count">0 hubs</span>
+          </div>
+          <p class="ledger-num" id="ledger-seq">#—</p>
+          <div class="ledger-hash-row">
+            <span id="ledger-hash">—</span>
+            <span>0 BYTES TRUSTED</span>
+          </div>
+        </div>
+      </div>
 
-  <section aria-label="Verification log">
-    <p class="kicker">Local WASM Verification Feed</p>
-    <pre class="feed" id="feed">Booting Rust/WASM verifier worker…</pre>
-  </section>
+      <div class="card">
+        <div class="quorum-header">
+          <p class="card-label" style="margin:0;">On-Device Validator Quorum (80%)</p>
+          <span class="quorum-ratio" id="quorum-ratio">0 / 0</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" id="quorum-bar"></div></div>
+        <div class="dot-matrix" id="dot-matrix" aria-label="UNL validator signature matrix"></div>
+        <p class="unl-sub" id="unl-status">Fetching signed UNL publisher manifest…</p>
+      </div>
 
-  <section aria-label="Zero-trust local RPC">
-    <details>
-      <summary>Zero-Trust Local RPC (Laptop · JS SDK · Mobile)</summary>
-      <p style="margin:0.5rem 0 0;color:var(--mute);font-size:0.95rem;"><strong>Laptop / Desktop</strong> — run a real <code>http://127.0.0.1:5005</code> JSON-RPC proxy that peers directly with XRPL hubs and verifies every proof locally (zero relay):</p>
-      <code class="cmd">cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005
-curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'</code>
-      <p style="margin:0.85rem 0 0;color:var(--mute);font-size:0.95rem;"><strong>Web Apps / Mobile PWAs</strong> — drop-in zero-trust JS/WASM provider (<code>./challenger-light.js</code>):</p>
-      <code class="cmd">import { ChallengerLightClient } from "./challenger-light.js";
+      <div class="metric-grid">
+        <div class="metric">
+          <div class="metric-k">Verified Sigs (WASM)</div>
+          <div class="metric-v" id="sig-count">0</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">Local Verify Speed</div>
+          <div class="metric-v" id="sig-speed">—</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">Account Root</div>
+          <div class="metric-v" id="account-root">—</div>
+        </div>
+        <div class="metric">
+          <div class="metric-k">Relay Host</div>
+          <div class="metric-v" id="relay-host">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <p class="card-label">Recent Quorum-Closed Ledgers</p>
+        <div class="list" id="recent-ledgers">
+          <div class="list-row"><span class="muted">Waiting for first 80% UNL quorum…</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: VERIFY -->
+    <section class="view" id="view-verify">
+      <div class="card">
+        <p class="card-label">Verify Any XRP Account (16-Way SHAMap Proof)</p>
+        <p style="margin:0 0 0.75rem;font-size:0.84rem;color:var(--mute);">
+          Your phone hashes every SHAMap branch node locally in Rust/WASM against the quorum-signed <code>account_hash</code>. A lying relay cannot forge a single drop.
+        </p>
+        <form id="proof-form" class="input-group">
+          <input id="addr-input" type="text" placeholder="rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" autocomplete="off" spellcheck="false">
+          <button id="verify-btn" class="btn-primary" type="submit" disabled>Verify</button>
+        </form>
+        <div class="chips">
+          <button type="button" class="chip" data-addr="rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh">Genesis Account</button>
+          <button type="button" class="chip" data-addr="rN7n3473SaZBCG4dFL83w7a1RXtXtbk2D9">Ripple Labs</button>
+          <button type="button" class="chip" data-addr="rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe">Testnet Faucet</button>
+        </div>
+      </div>
+
+      <div id="proof-out"></div>
+
+      <div class="card" id="history-card" style="display:none;">
+        <p class="card-label">Locally Verified Accounts</p>
+        <div class="list" id="verified-history"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: FEED -->
+    <section class="view" id="view-feed">
+      <div class="feed-toolbar">
+        <p class="card-label" style="margin:0;">Local WASM Verification Stream</p>
+        <div style="display:flex;gap:0.4rem;">
+          <button type="button" class="btn-ghost" id="pause-feed-btn">Pause</button>
+          <button type="button" class="btn-ghost" id="clear-feed-btn">Clear</button>
+        </div>
+      </div>
+      <pre class="feed-log" id="feed">Booting Rust/WASM verifier worker…</pre>
+    </section>
+
+    <!-- TAB 4: NODE / SETTINGS -->
+    <section class="view" id="view-node">
+      <div class="card">
+        <p class="card-label">App Installation (PWA)</p>
+        <p style="margin:0 0 0.7rem;font-size:0.84rem;color:var(--mute);" id="pwa-state-desc">
+          Install Challenger Light to your Home Screen to run it full-screen like a native app with offline WASM caching.
+        </p>
+        <button type="button" class="btn-primary" id="install-node-btn" style="width:100%;">Install Challenger Light PWA</button>
+      </div>
+
+      <div class="card">
+        <p class="card-label">Bring Your Own Relay (Untrusted Transport)</p>
+        <p style="margin:0 0 0.7rem;font-size:0.82rem;color:var(--mute);">
+          Relays only forward raw binary XRPL peer frames. Point this app at your own open-source relay anytime:
+        </p>
+        <form id="relay-form" class="input-group">
+          <input id="relay-input" type="url" placeholder="https://your-relay.example.com">
+          <button type="submit" class="btn-primary">Switch</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <p class="card-label">Zero-Trust Local RPC (Laptop / Desktop)</p>
+        <p style="margin:0;font-size:0.82rem;color:var(--mute);">
+          Run a real <code>127.0.0.1:5005</code> JSON-RPC server that peers directly with XRPL hubs (no relay) and verifies every SHAMap proof locally:
+        </p>
+        <pre class="code-box" id="cli-cmd">cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005</pre>
+        <div class="copy-row">
+          <span class="mono muted" style="font-size:0.66rem;">Direct XRPL/2.3 TLS · Zero DB</span>
+          <button type="button" class="btn-ghost" data-copy="cli-cmd">Copy</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <p class="card-label">Drop-In Browser SDK (Web Apps / PWAs)</p>
+        <pre class="code-box" id="sdk-cmd">import { ChallengerLightClient } from "./challenger-light.js";
 const client = new ChallengerLightClient({ relays: [location.origin] });
 await client.connect();
-const info = await client.request({ command: "account_info", account: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" });</code>
-    </details>
-  </section>
+const info = await client.request({ command: "account_info", account: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" });</pre>
+        <div class="copy-row">
+          <span class="mono muted" style="font-size:0.66rem;">295 KB WASM · Web Worker</span>
+          <button type="button" class="btn-ghost" data-copy="sdk-cmd">Copy</button>
+        </div>
+      </div>
 
-  <section aria-label="Bring your own relay">
-    <details>
-      <summary>Bring Your Own Relay (Open Source)</summary>
-      <p style="margin:0.5rem 0 0;color:var(--mute);font-size:0.95rem;">The relay only forwards raw peer bytes—it cannot forge a signature or Merkle proof. Point this app at your own relay below, or run one with Docker:</p>
-      <form id="relay-form" class="form-row">
-        <input id="relay-input" class="dark-input" type="url" placeholder="https://your-relay.example.com">
-        <button type="submit" class="ghost">Switch</button>
-      </form>
-      <code class="cmd">docker build -f crates/xrpl-light-relay/Dockerfile -t challenger-relay .
-docker run --rm -p 8080:8080 challenger-relay --network testnet --static-dir /srv/light</code>
-    </details>
-  </section>
-</main>
+      <p class="mono muted" style="font-size:0.66rem;text-align:center;margin:0.2rem 0 0;">
+        Challenger Light · MIT · <a href="https://github.com/LJ-XRPL/challenger" style="color:var(--text);">github.com/LJ-XRPL/challenger</a>
+      </p>
+    </section>
+  </main>
 
-<footer>
-  Challenger Light · MIT · <a href="https://github.com/LJ-XRPL/challenger">github.com/LJ-XRPL/challenger</a> · Experimental. Do not use with real funds or mainnet keys.
-</footer>
+  <!-- Bottom Tab Bar -->
+  <nav class="tab-bar" aria-label="App navigation">
+    <button type="button" class="tab-btn active" data-tab="live">
+      <svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+      <span>Live</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="verify">
+      <svg viewBox="0 0 24 24"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/><path d="M9 12l2 2 4-4"/></svg>
+      <span>Verify</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="feed">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      <span>Feed</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="node">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Node</span>
+    </button>
+  </nav>
+</div>
+
+<!-- Native Install Bottom Sheet (for iOS Safari & desktop guidance) -->
+<div class="sheet-backdrop" id="install-sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h2 id="sheet-title">Install Challenger Light</h2>
+      <button type="button" class="btn-icon" id="close-sheet-btn" aria-label="Close">×</button>
+    </div>
+    <p style="margin:0;font-size:0.84rem;color:var(--mute);" id="sheet-desc">
+      Add Challenger Light to your Home Screen to launch full-screen like a native app with offline Rust/WASM verification.
+    </p>
+    <ol class="step-list" id="sheet-steps"></ol>
+    <button type="button" class="btn-primary" id="sheet-action-btn" style="width:100%;">Got it</button>
+  </div>
+</div>
 
 <script type="module" src="./app.js"></script>
 </body>
