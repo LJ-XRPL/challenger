@@ -25,13 +25,21 @@ const state = {
 
 const worker = new Worker("./worker.js", { type: "module" });
 
-/* ---------- Tab Navigation ---------- */
+/* ---------- Tab Navigation (syncs mobile tabs + tablet/desktop sidebar) ---------- */
+const TAB_TITLES = {
+  overview: "Overview",
+  verify: "Verify Account",
+  ledger: "Ledger & Audit",
+  settings: "Settings & RPC",
+};
+
 function switchTab(tabName) {
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tabName}`));
+  if (el("workspace-title")) el("workspace-title").textContent = TAB_TITLES[tabName] || "Overview";
 }
 
-document.querySelectorAll(".tab-btn").forEach((btn) => {
+document.querySelectorAll("[data-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
@@ -41,17 +49,22 @@ const isStandalone =
   window.navigator.standalone === true;
 const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
 
+function setInstallButtonsInstalled() {
+  document.querySelectorAll("[data-install-btn]").forEach((b) => {
+    b.textContent = "Installed";
+    b.classList.add("installed");
+    b.disabled = true;
+  });
+}
+
 function updateInstallUI() {
-  const topBtn = el("install-top-btn");
   const banner = el("pwa-banner");
   const nodeBtn = el("install-node-btn");
   const statusPill = el("pwa-status-pill");
   const stateDesc = el("pwa-state-desc");
 
   if (isStandalone) {
-    topBtn.textContent = "Installed";
-    topBtn.classList.add("installed");
-    topBtn.disabled = true;
+    setInstallButtonsInstalled();
     banner.classList.add("hidden");
     statusPill.textContent = "Installed";
     statusPill.classList.add("ok");
@@ -77,12 +90,11 @@ window.addEventListener("beforeinstallprompt", (e) => {
 
 window.addEventListener("appinstalled", () => {
   state.deferredPrompt = null;
-  el("install-top-btn").textContent = "Installed";
-  el("install-top-btn").classList.add("installed");
+  setInstallButtonsInstalled();
   el("pwa-banner").classList.add("hidden");
   el("pwa-status-pill").textContent = "Installed";
   el("pwa-status-pill").classList.add("ok");
-  pushFeed("PWA installed to device home screen");
+  pushFeed("PWA installed to device");
 });
 
 async function triggerInstall() {
@@ -106,14 +118,14 @@ async function triggerInstall() {
     `;
   } else {
     steps.innerHTML = `
-      <li><span class="step-num">1</span><span>Open your browser menu (<strong>⋮</strong> or <strong>Share</strong>).</span></li>
-      <li><span class="step-num">2</span><span>Choose <strong>Install App</strong> or <strong>Add to Home Screen</strong>.</span></li>
+      <li><span class="step-num">1</span><span>In Chrome/Edge, click the <strong>Install</strong> icon in the address bar (or menu <strong>⋮ → Install App</strong>).</span></li>
+      <li><span class="step-num">2</span><span>In macOS Safari, choose <strong>File → Add to Dock…</strong>.</span></li>
     `;
   }
   el("install-sheet").classList.add("open");
 }
 
-el("install-top-btn").addEventListener("click", triggerInstall);
+document.querySelectorAll("[data-install-btn]").forEach((b) => b.addEventListener("click", triggerInstall));
 el("install-banner-btn").addEventListener("click", triggerInstall);
 el("install-node-btn").addEventListener("click", triggerInstall);
 el("dismiss-banner-btn").addEventListener("click", () => {
@@ -160,8 +172,8 @@ function normalizeRelayBase(input) {
 }
 
 function setStatus(label, ok) {
-  el("conn-status").textContent = label;
-  el("conn-dot").dataset.state = ok ? "ok" : "wait";
+  document.querySelectorAll("[data-conn-status]").forEach((n) => (n.textContent = label));
+  document.querySelectorAll("[data-conn-dot]").forEach((d) => (d.dataset.state = ok ? "ok" : "wait"));
 }
 
 function pushFeed(line) {
@@ -203,9 +215,8 @@ function renderDotMatrix(total, lit) {
 }
 
 function renderRecentLedgers() {
-  const box = el("recent-ledgers");
   if (!state.recentLedgers.length) return;
-  box.innerHTML = state.recentLedgers
+  const html = state.recentLedgers
     .map(
       (l) => `
       <div class="list-row mono" style="font-size:0.71rem;">
@@ -214,6 +225,19 @@ function renderRecentLedgers() {
       </div>`
     )
     .join("");
+  if (el("recent-ledgers")) el("recent-ledgers").innerHTML = html;
+  if (el("overview-ledgers")) {
+    el("overview-ledgers").innerHTML = state.recentLedgers
+      .slice(0, 4)
+      .map(
+        (l) => `
+        <div class="list-row mono" style="font-size:0.71rem;">
+          <span><strong>#${l.seq.toLocaleString()}</strong> · ${shortHex(l.hash)}</span>
+          <span style="color:var(--ok-bright);">${l.quorum}</span>
+        </div>`
+      )
+      .join("");
+  }
 }
 
 function enableVerifyButtons() {
@@ -386,13 +410,13 @@ function connectRelay(cfg) {
       case "hello":
         state.network = msg.network;
         state.peers = msg.peers;
-        el("network-badge").textContent = msg.network.toUpperCase();
-        el("peer-count").textContent = `${msg.peers} hub${msg.peers === 1 ? "" : "s"}`;
+        document.querySelectorAll("[data-network-badge]").forEach((n) => (n.textContent = msg.network.toUpperCase()));
+        document.querySelectorAll("[data-peer-count]").forEach((n) => (n.textContent = `${msg.peers} hub${msg.peers === 1 ? "" : "s"}`));
         worker.postMessage({ type: "init_verifier", publisherKey: msg.publisher_key });
         break;
       case "peers":
         state.peers = msg.count;
-        el("peer-count").textContent = `${msg.count} hub${msg.count === 1 ? "" : "s"}`;
+        document.querySelectorAll("[data-peer-count]").forEach((n) => (n.textContent = `${msg.count} hub${msg.count === 1 ? "" : "s"}`));
         break;
       case "proof_res": {
         const pending = state.pendingLookups.get(msg.id);
@@ -577,5 +601,14 @@ document.querySelectorAll("[data-copy]").forEach((btn) => {
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (
+    document.visibilityState === "visible" &&
+    (!state.ws || state.ws.readyState === WebSocket.CLOSED || state.ws.readyState === WebSocket.CLOSING)
+  ) {
+    connectRelay(defaultRelayBase());
+  }
+});
 
 connectRelay(defaultRelayBase());
