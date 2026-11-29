@@ -19,7 +19,7 @@ use crate::flags::{
     LSF_MPT_REQUIRE_AUTH,
 };
 use crate::helpers::{
-    account_holds_mpt, is_mpt_authorized, is_mpt_frozen, is_pseudo_account, FreezeHandling,
+    account_holds_mpt, is_mpt_frozen, is_pseudo_account, FreezeHandling,
     SpendableHandling,
 };
 use crate::keylet::Keylet;
@@ -502,6 +502,7 @@ impl InvariantCheck for AccountRootsNotDeleted {
             Some(TransactionType::AccountDelete)
                 | Some(TransactionType::AMMDelete)
                 | Some(TransactionType::VaultDelete)
+                | Some(TransactionType::LoanBrokerDelete)
         );
         let may_delete = matches!(
             tt,
@@ -1206,14 +1207,33 @@ impl InvariantCheck for ValidMPTIssuance {
             ) {
                 return self.issuances_created == 0 && self.issuances_deleted == 1;
             }
-            if tt == Some(TransactionType::LoanBrokerSet) {
+            if matches!(
+                tt,
+                Some(TransactionType::LoanBrokerSet)
+                    | Some(TransactionType::LoanBrokerDelete)
+                    | Some(TransactionType::LoanBrokerCoverWithdraw)
+                    | Some(TransactionType::LoanSet)
+                    | Some(TransactionType::LoanPay)
+            ) {
                 // `Privilege::MayAuthorizeMpt` (MPTInvariant.cpp:297-385), non-AMM branch.
                 if self.issuances_created > 0 || self.issuances_deleted > 0 {
                     return false;
                 }
-                if rules.enabled(&feature_ids::LENDING_PROTOCOL)
-                    && self.mptokens_created + self.mptokens_deleted > 1
+                let (created, deleted) = (self.mptokens_created, self.mptokens_deleted);
+                let exceeds_cap = if !rules.enabled(&feature_ids::LENDING_PROTOCOL) {
+                    false
+                } else if rules.enabled(&feature_ids::FIX_CLEANUP3_4_0)
+                    && tt == Some(TransactionType::LoanSet)
                 {
+                    deleted != 0 || created > 2
+                } else if rules.enabled(&feature_ids::FIX_CLEANUP3_5_0)
+                    && tt == Some(TransactionType::LoanBrokerDelete)
+                {
+                    created > 1 || deleted > 1
+                } else {
+                    created + deleted > 1
+                };
+                if exceeds_cap {
                     return false;
                 }
                 if tx.contains(&sf::HOLDER)
@@ -1559,8 +1579,23 @@ impl InvariantCheck for ValidMPTTransfer {
                 continue;
             };
 
-            let can_transfer =
-                sle_iss.is_flag(LSF_MPT_CAN_TRANSFER) || tt == Some(TransactionType::AMMWithdraw);
+            // `waivesCanTransfer`: these settle an existing MPT position out of a protocol
+            // account, including the LoanManage default's own vault asset.
+            let rules = view.rules();
+            let loan_default =
+                crate::tx::lending_assets::loan_default_freeze_exempt_accounts(view, tx)
+                    .filter(|ex| ex.asset == Issue::Mpt { mpt_id: *mpt_id });
+            let waives_can_transfer = tt == Some(TransactionType::AMMWithdraw)
+                || (rules.enabled(&feature_ids::FIX_CLEANUP3_2_0)
+                    && matches!(
+                        tt,
+                        Some(TransactionType::VaultWithdraw)
+                            | Some(TransactionType::LoanBrokerCoverWithdraw)
+                            | Some(TransactionType::LoanPay)
+                    ))
+                || (rules.enabled(&feature_ids::FIX_CLEANUP3_5_0)
+                    && (loan_default.is_some() || tt == Some(TransactionType::LoanBrokerDelete)));
+            let can_transfer = sle_iss.is_flag(LSF_MPT_CAN_TRANSFER) || waives_can_transfer;
             let can_trade = sle_iss.is_flag(LSF_MPT_CAN_TRADE);
             let req_auth = sle_iss.is_flag(LSF_MPT_REQUIRE_AUTH);
 
@@ -1578,7 +1613,11 @@ impl InvariantCheck for ValidMPTTransfer {
                             senders += 1;
                         }
                         if !invalid_transfer {
-                            let frozen = is_mpt_frozen(view, acct, mpt_id).unwrap_or(true);
+                            let exempt_from_freeze = loan_default
+                                .as_ref()
+                                .is_some_and(|ex| *acct == ex.broker || *acct == ex.vault);
+                            let frozen = !exempt_from_freeze
+                                && is_mpt_frozen(view, acct, mpt_id).unwrap_or(true);
                             let is_pseudo =
                                 self.pseudo_before.get(acct).copied().unwrap_or_else(|| {
                                     view.read(&Keylet::account(acct))
@@ -1593,8 +1632,15 @@ impl InvariantCheck for ValidMPTTransfer {
                                 if let Some(&was_auth) = self.deleted_auth.get(&tok_k) {
                                     !req_auth || was_auth
                                 } else {
-                                    is_mpt_authorized(view, acct, mpt_id, false)
-                                        .is_ok_and(|t| t.is_tes_success())
+                                    // `requireAuth(view, MPTIssue{mptid}, holder)`, including
+                                    // the permissioned-domain credential path.
+                                    crate::tx::lending_assets::require_auth(
+                                        view,
+                                        &Issue::Mpt { mpt_id: *mpt_id },
+                                        acct,
+                                        crate::tx::lending_assets::AuthType::StrongAuth,
+                                    )
+                                    .is_ok_and(|t| t.is_tes_success())
                                 }
                             };
                             if frozen || !auth_ok {
@@ -2212,6 +2258,50 @@ impl ValidPseudoAccounts {
             }
             return false;
         }
+        // `isHolding(entry, asset, pseudo)`: the pseudo-account's trust line or MPToken.
+        let is_holding = |asset: Issue| -> bool {
+            match asset {
+                Issue::Xrp => false,
+                Issue::Iou { currency, issuer } => {
+                    sle_type(entry) == Some(LedgerEntryType::RippleState)
+                        && Keylet::ripple_state(&pseudo_acct, &issuer, &currency).key == entry_key
+                }
+                Issue::Mpt { mpt_id } => {
+                    let ik = Keylet::mptoken_issuance(&mpt_id).key;
+                    sle_type(entry) == Some(LedgerEntryType::MPToken)
+                        && Keylet::mptoken(&ik, &pseudo_acct).key == entry_key
+                }
+            }
+        };
+        if let Some(vault_id) = pseudo.get_h256(&sf::VAULT_ID) {
+            if sle_type(entry) == Some(LedgerEntryType::LoanBroker) {
+                return entry.get_h256(&sf::VAULT_ID) == Some(vault_id);
+            }
+            let Ok(Some(vault)) = view.read(&Keylet::new(vault_id, LedgerEntryType::Vault)) else {
+                return false;
+            };
+            let is_share = vault.get_h192(&sf::SHARE_MPT_ID).is_some_and(|share| {
+                sle_type(entry) == Some(LedgerEntryType::MPTokenIssuance)
+                    && Keylet::mptoken_issuance(&share.0).key == entry_key
+            });
+            return is_share || vault.get_issue(&sf::ASSET).is_some_and(is_holding);
+        }
+        if let Some(broker_id) = pseudo.get_h256(&sf::LOAN_BROKER_ID) {
+            if sle_type(entry) == Some(LedgerEntryType::Loan) {
+                return entry.get_h256(&sf::LOAN_BROKER_ID) == Some(broker_id);
+            }
+            let Ok(Some(broker)) = view.read(&Keylet::new(broker_id, LedgerEntryType::LoanBroker))
+            else {
+                return false;
+            };
+            let Some(vault_id) = broker.get_h256(&sf::VAULT_ID) else {
+                return false;
+            };
+            let Ok(Some(vault)) = view.read(&Keylet::new(vault_id, LedgerEntryType::Vault)) else {
+                return false;
+            };
+            return vault.get_issue(&sf::ASSET).is_some_and(is_holding);
+        }
         false
     }
 }
@@ -2470,6 +2560,7 @@ impl InvariantCheck for TransfersNotFrozen {
                 | Some(TransactionType::VaultClawback)
                 | Some(TransactionType::LoanBrokerCoverClawback)
         );
+        let loan_default = crate::tx::lending_assets::loan_default_freeze_exempt_accounts(view, tx);
 
         for ((_cur, issuer_id), ic) in &self.changes {
             if ic.senders.is_empty() || ic.receivers.is_empty() {
@@ -2515,6 +2606,33 @@ impl InvariantCheck for TransfersNotFrozen {
                 let is_amm_line = ch.line.is_flag(LSF_AMM_NODE);
                 if (fix_override || !is_amm_line || global_freeze) && override_freeze {
                     continue;
+                }
+                // XLS-66 LoanManage default: the broker -> issuer -> vault cover hops of the
+                // vault's own currency are exempt (FreezeInvariant.cpp::validateFrozenState).
+                if let Some(ex) = &loan_default {
+                    let limit_acct = |f: &xrpl_codec::SField| {
+                        ch.line.get_amount(f).and_then(|x| match x.issue() {
+                            Issue::Iou { issuer, .. } => Some(issuer),
+                            _ => None,
+                        })
+                    };
+                    let same_currency = matches!(
+                        (&ex.asset, ch.line.get_amount(&sf::BALANCE).map(|b| b.issue())),
+                        (Issue::Iou { currency: c1, .. }, Some(Issue::Iou { currency: c2, .. }))
+                            if *c1 == c2
+                    );
+                    if let (true, Some(lo), Some(hi)) = (
+                        same_currency,
+                        limit_acct(&sf::LOW_LIMIT),
+                        limit_acct(&sf::HIGH_LIMIT),
+                    ) {
+                        let is_pair = |a: &AccountId, b: &AccountId| {
+                            (lo == *a && hi == *b) || (lo == *b && hi == *a)
+                        };
+                        if is_pair(&ex.issuer, &ex.broker) || is_pair(&ex.issuer, &ex.vault) {
+                            continue;
+                        }
+                    }
                 }
                 error!("Invariant failed: Attempting to move frozen IOU funds");
                 if enforce {

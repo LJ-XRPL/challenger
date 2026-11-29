@@ -219,7 +219,7 @@ fn check_value_representable(rules: &Rules, vault: &STObject, asset: &Issue, val
 }
 
 /// `canAddHolding(view, asset)` (`TokenHelpers.cpp` / `MPTokenHelpers.cpp`).
-fn can_add_holding(view: &dyn ReadView, asset: &Issue) -> Result<TER, TxEngineError> {
+pub(crate) fn can_add_holding(view: &dyn ReadView, asset: &Issue) -> Result<TER, TxEngineError> {
     match asset {
         Issue::Xrp => Ok(TER::TesSuccess),
         Issue::Iou { issuer, .. } => {
@@ -756,7 +756,7 @@ fn loan_broker_set_preclaim(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineEr
     Ok(TER::TesSuccess)
 }
 
-fn lending_features(ctx: &PreflightContext<'_>) -> TER {
+pub(crate) fn lending_features(ctx: &PreflightContext<'_>) -> TER {
     if ctx.rules.enabled(&feature_ids::LENDING_PROTOCOL)
         && check_lending_protocol_dependencies(ctx.rules, ctx.tx)
     {

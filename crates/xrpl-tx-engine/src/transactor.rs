@@ -1118,6 +1118,9 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     parent_batch_id: Option<Hash256>,
 ) -> Result<ApplyResult, TxEngineError> {
     let pseudo = is_pseudo_tx(tx);
+    // `createGuards` (Rules.cpp): the Number mantissa scale follows the ledger rules for the
+    // whole pipeline.
+    let _number_scale = crate::tx::amm_math::NumberScaleGuard::for_rules(open_view.rules());
 
     // ---- Stage 1: Preflight ----
     let pf_ctx = PreflightContext {
