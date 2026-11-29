@@ -1404,6 +1404,21 @@
 
           <div class="card">
             <div class="section-head">
+              <h2 class="section-title">Run Your Own Self-Relay</h2>
+              <span class="pill ok">1-Command Docker</span>
+            </div>
+            <p style="margin:0 0 0.7rem;font-size:0.82rem;color:var(--mute);line-height:1.48;">
+              Spin up a stateless, non-root <code>xrpl-light-relay</code> container on any VPS or alongside your XRPL validator for private, censorship-resistant mobile access:
+            </p>
+            <pre class="code-box" id="relay-install-cmd">curl -fsSL https://raw.githubusercontent.com/LJ-XRPL/challenger/main/deploy/relay/install-relay.sh | sh</pre>
+            <div class="copy-row">
+              <span class="mono muted" style="font-size:0.66rem;">Hardened Docker · Pair with Caddy or Tailscale</span>
+              <button type="button" class="btn-secondary" data-copy="relay-install-cmd">Copy</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="section-head">
               <h2 class="section-title">Browser SDK &amp; Mobile UniFFI</h2>
               <span class="pill">MIT</span>
             </div>
