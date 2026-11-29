@@ -1254,6 +1254,7 @@ impl Transactor for AMMCreate {
         // Insert ltAMM SLE
         let mut amm_sle = STObject::new();
         amm_sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Amm.as_u16())?;
+        amm_sle.set_u32(sf::FLAGS, 0)?;
         amm_sle.set_account(sf::ACCOUNT, amm_acct)?;
         let (ord1, ord2) =
             if crate::tx::amm_math::asset_cmp(&a1, &a2) != std::cmp::Ordering::Greater {
