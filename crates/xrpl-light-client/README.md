@@ -6,13 +6,14 @@ A standalone, **truly trustless local XRPL JSON-RPC server** (`http://127.0.0.1:
 
 If any remote peer lies about a single drop of XRP, `challenger-light` rejects the SHAMap proof and refuses to return forged data.
 
-## Run locally
+## Install & Run (1 command, any folder)
 
 ```bash
-cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005
+cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
+challenger-light
 ```
 
-Then point `curl`, `xrpl.js`, or any wallet at `http://127.0.0.1:5005`:
+Defaults to `--network mainnet --rpc 127.0.0.1:5005`. Then point `curl`, `xrpl.js`, or any wallet at `http://127.0.0.1:5005`:
 
 ```bash
 curl -s http://127.0.0.1:5005/ \

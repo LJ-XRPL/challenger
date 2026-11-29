@@ -1095,7 +1095,8 @@
             <p style="margin:0;font-size:0.82rem;color:var(--mute);line-height:1.48;">
               Run a real <code>127.0.0.1:5005</code> JSON-RPC server that peers directly with XRPL hubs (no relay) and verifies every proof locally:
             </p>
-            <pre class="code-box" id="cli-cmd">cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005</pre>
+            <pre class="code-box" id="cli-cmd">cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
+challenger-light</pre>
             <div class="copy-row">
               <span class="mono muted" style="font-size:0.66rem;">XRPL/2.3 TLS · Zero DB</span>
               <button type="button" class="btn-secondary" data-copy="cli-cmd">Copy</button>

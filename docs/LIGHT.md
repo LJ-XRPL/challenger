@@ -21,10 +21,11 @@ No full node. No database. No trusting a JSON-RPC server for balances.
 
 ## Real XRPL Mainnet Receipt (Verify It Yourself in 30 Seconds)
 
-Run the standalone zero-trust local RPC binary against **live XRPL Mainnet**:
+Run the standalone zero-trust local RPC binary against **live XRPL Mainnet** (works from any folder, no `git clone` needed):
 
 ```bash
-cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005
+cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
+challenger-light
 ```
 
 Wait ~5 seconds for 28/35 (80%) mainnet UNL quorum, then query any mainnet account:
@@ -162,7 +163,8 @@ docker run --rm -p 8080:8080 challenger-light-relay \
 ### 3. Laptop / Desktop Zero-Trust Local RPC (Zero Relay)
 
 ```bash
-cargo run --release -p xrpl-light-client -- --network mainnet --rpc 127.0.0.1:5005
+cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
+challenger-light   # defaults to --network mainnet --rpc 127.0.0.1:5005
 ```
 
 ### 4. Rebuild WASM from source
