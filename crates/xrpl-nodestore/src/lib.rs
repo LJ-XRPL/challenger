@@ -15,8 +15,8 @@ pub use cache::{CacheStats, LruCache};
 pub use error::NodeStoreError;
 pub use file::{CompactStats, FileNodeStore, FileNodeStoreConfig, VerifyStats};
 pub use ledger::{
-    load_ledger, load_ledger_by_seq, load_shamap, load_shamap_leaf, save_ledger,
-    save_ledger_with_base, save_shamap, LedgerSnapshot,
+    load_ledger, load_ledger_by_seq, load_ledger_with_base, load_shamap, load_shamap_leaf,
+    load_shamap_with_base, save_ledger, save_ledger_with_base, save_shamap, LedgerSnapshot,
 };
 pub use memory::MemoryNodeStore;
 pub use object::{NodeObject, NodeObjectType, NODE_OBJECT_PREFIX_LEN};

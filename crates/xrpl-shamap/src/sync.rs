@@ -2,12 +2,12 @@
 //! and `xrpl-overlay`.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::SHAMapError;
 use crate::map::{SHAMap, SHAMapState};
 use crate::node::{BranchSlot, DecodedNode, InnerNode, LeafNode, SHAMapKind};
-use crate::node_id::{select_branch, SHAMapNodeID, MAX_DEPTH};
+use crate::node_id::{select_branch, SHAMapNodeID, BRANCH_FACTOR, MAX_DEPTH};
 
 pub mod shard;
 
@@ -77,6 +77,96 @@ impl SHAMap {
         }
 
         missing
+    }
+
+    /// Hydrates a complete immutable [`SHAMap`] directly from a synchronous node loader
+    /// `fetch`, optionally CoW-sharing any unchanged subtrees from `base` whose hash matches.
+    ///
+    /// Builds the tree in a single `O(N)` pass with 16-way parallel branch hydration via `rayon`,
+    /// avoiding repeated `missing_nodes` walks and `Arc::make_mut` path copying.
+    pub fn load_with_base<E, F>(
+        kind: SHAMapKind,
+        root_hash: [u8; 32],
+        base: Option<&SHAMap>,
+        fetch: F,
+    ) -> Result<Self, E>
+    where
+        E: From<SHAMapError> + Send,
+        F: Fn(&[u8; 32]) -> Result<DecodedNode, E> + Sync,
+    {
+        if root_hash == [0u8; 32] {
+            return Ok(Self {
+                kind,
+                root: Arc::new(InnerNode::new()),
+                state: SHAMapState::Immutable,
+                expected_root_hash: None,
+            });
+        }
+
+        let valid_base = base.filter(|b| b.kind == kind && b.is_complete());
+        if let Some(b) = valid_base {
+            if b.root.hash() == root_hash {
+                return Ok(Self {
+                    kind,
+                    root: Arc::clone(&b.root),
+                    state: SHAMapState::Immutable,
+                    expected_root_hash: None,
+                });
+            }
+        }
+
+        let root_decoded = fetch(&root_hash)?;
+        let DecodedNode::Inner { child_hashes, hash } = root_decoded else {
+            return Err(SHAMapError::InvalidWireNode(
+                "SHAMap root must be an inner node".to_owned(),
+            )
+            .into());
+        };
+        if hash != root_hash {
+            return Err(SHAMapError::HashMismatch {
+                expected: root_hash,
+                actual: hash,
+            }
+            .into());
+        }
+
+        let base_root = valid_base.map(|b| b.root.as_ref());
+
+        use rayon::prelude::*;
+        let branch_results: Vec<Result<BranchSlot, E>> = (0..BRANCH_FACTOR)
+            .into_par_iter()
+            .map(|branch| {
+                let expected = child_hashes[branch];
+                if expected == [0u8; 32] {
+                    return Ok(BranchSlot::Empty);
+                }
+                let child_id = SHAMapNodeID::root()
+                    .child(branch as u8)
+                    .map_err(E::from)?;
+                let base_slot = base_root.map(|br| &br.branches[branch]);
+                load_branch_slot(kind, expected, child_id, base_slot, &fetch)
+            })
+            .collect();
+
+        let mut branches: [BranchSlot; BRANCH_FACTOR] = std::array::from_fn(|_| BranchSlot::Empty);
+        for (idx, res) in branch_results.into_iter().enumerate() {
+            branches[idx] = res?;
+        }
+
+        let cached_hash = OnceLock::new();
+        let _ = cached_hash.set(root_hash);
+        let root = Arc::new(InnerNode {
+            branches,
+            cached_hash,
+            has_unloaded: false,
+        });
+
+        Ok(Self {
+            kind,
+            root,
+            state: SHAMapState::Immutable,
+            expected_root_hash: None,
+        })
     }
 
     /// Hydrates the root inner node of a syncing [`SHAMap`] from wire bytes (`kWireTypeInner`
@@ -336,6 +426,88 @@ pub(crate) fn synced_slot(
                 key,
                 data,
                 hash,
+            })))
+        }
+    }
+}
+
+fn load_branch_slot<E, F>(
+    kind: SHAMapKind,
+    expected_hash: [u8; 32],
+    node_id: SHAMapNodeID,
+    base_slot: Option<&BranchSlot>,
+    fetch: &F,
+) -> Result<BranchSlot, E>
+where
+    E: From<SHAMapError>,
+    F: Fn(&[u8; 32]) -> Result<DecodedNode, E>,
+{
+    if let Some(bs) = base_slot {
+        if !matches!(bs, BranchSlot::Unloaded(_)) && bs.hash() == expected_hash {
+            return Ok(bs.clone());
+        }
+    }
+
+    let decoded = fetch(&expected_hash)?;
+    let actual_hash = decoded.hash();
+    if actual_hash != expected_hash {
+        return Err(SHAMapError::HashMismatch {
+            expected: expected_hash,
+            actual: actual_hash,
+        }
+        .into());
+    }
+
+    match decoded {
+        DecodedNode::Leaf {
+            kind: leaf_kind,
+            key,
+            data,
+            hash,
+        } => {
+            if leaf_kind != kind {
+                return Err(SHAMapError::InvalidState(
+                    "synced leaf kind does not match SHAMap kind",
+                )
+                .into());
+            }
+            if !node_id.is_prefix_of(&key) {
+                return Err(SHAMapError::InvalidState(
+                    "synced leaf key does not match target SHAMapNodeID prefix",
+                )
+                .into());
+            }
+            Ok(BranchSlot::Leaf(Arc::new(LeafNode {
+                kind: leaf_kind,
+                key,
+                data,
+                hash,
+            })))
+        }
+        DecodedNode::Inner { child_hashes, hash } => {
+            if node_id.depth() >= MAX_DEPTH {
+                return Err(SHAMapError::InvalidState("SHAMap depth exceeds MAX_DEPTH").into());
+            }
+            let base_inner = match base_slot {
+                Some(BranchSlot::Inner(bi)) => Some(bi.as_ref()),
+                _ => None,
+            };
+            let mut branches: [BranchSlot; BRANCH_FACTOR] =
+                std::array::from_fn(|_| BranchSlot::Empty);
+            for (idx, &ch) in child_hashes.iter().enumerate() {
+                if ch == [0u8; 32] {
+                    continue;
+                }
+                let child_id = node_id.child(idx as u8).map_err(E::from)?;
+                let child_base = base_inner.map(|bi| &bi.branches[idx]);
+                branches[idx] = load_branch_slot(kind, ch, child_id, child_base, fetch)?;
+            }
+            let cached_hash = OnceLock::new();
+            let _ = cached_hash.set(hash);
+            Ok(BranchSlot::Inner(Arc::new(InnerNode {
+                branches,
+                cached_hash,
+                has_unloaded: false,
             })))
         }
     }

@@ -54,37 +54,26 @@ pub fn load_shamap(
     kind: SHAMapKind,
     root_hash: [u8; 32],
 ) -> Result<SHAMap, NodeStoreError> {
-    let mut map = SHAMap::new_syncing(kind, root_hash);
-    if root_hash == [0u8; 32] {
-        map.set_immutable();
-        return Ok(map);
-    }
+    load_shamap_with_base(store, kind, root_hash, None)
+}
 
+/// Hydrates an immutable [`SHAMap`] of `kind` rooted at `root_hash` from `store`,
+/// CoW-sharing any unchanged subtrees already resident in `base` with zero disk reads
+/// and loading missing top-level branches in parallel.
+pub fn load_shamap_with_base(
+    store: &dyn NodeStore,
+    kind: SHAMapKind,
+    root_hash: [u8; 32],
+    base: Option<&SHAMap>,
+) -> Result<SHAMap, NodeStoreError> {
     let expected_type = expected_node_object_type(kind);
-    let root_obj = store
-        .fetch(&root_hash)?
-        .ok_or(NodeStoreError::MissingNode { hash: root_hash })?;
-    validate_shamap_object_type(root_obj.object_type, expected_type)?;
-    map.add_root_node_prefixed(&root_obj.data)?;
-
-    while !map.is_complete() {
-        let missing = map.missing_nodes(256);
-        if missing.is_empty() {
-            return Err(NodeStoreError::InvalidObject(
-                "incomplete SHAMap reported no missing nodes".to_owned(),
-            ));
-        }
-        for (id, hash) in missing {
-            let obj = store
-                .fetch(&hash)?
-                .ok_or(NodeStoreError::MissingNode { hash })?;
-            validate_shamap_object_type(obj.object_type, expected_type)?;
-            map.add_known_node_prefixed(&id, &obj.data)?;
-        }
-    }
-
-    map.set_immutable();
-    Ok(map)
+    SHAMap::load_with_base(kind, root_hash, base, |hash| {
+        let obj = store
+            .fetch(hash)?
+            .ok_or(NodeStoreError::MissingNode { hash: *hash })?;
+        validate_shamap_object_type(obj.object_type, expected_type)?;
+        Ok(DecodedNode::from_prefixed_bytes(&obj.data)?)
+    })
 }
 
 /// Persists a full closed ledger (`state_map`, `tx_map`, and `HotLedger` header)
@@ -133,6 +122,16 @@ pub fn load_ledger(
     store: &dyn NodeStore,
     ledger_hash: &[u8; 32],
 ) -> Result<Option<LedgerSnapshot>, NodeStoreError> {
+    load_ledger_with_base(store, ledger_hash, None)
+}
+
+/// Like [`load_ledger`], CoW-sharing unchanged `state_map` subtrees from `base_state`
+/// so reloading a nearby ledger only fetches the few changed nodes from disk.
+pub fn load_ledger_with_base(
+    store: &dyn NodeStore,
+    ledger_hash: &[u8; 32],
+    base_state: Option<&SHAMap>,
+) -> Result<Option<LedgerSnapshot>, NodeStoreError> {
     let Some(obj) = store.fetch(ledger_hash)? else {
         return Ok(None);
     };
@@ -151,7 +150,7 @@ pub fn load_ledger(
         }));
     }
 
-    let state_map = load_shamap(store, SHAMapKind::State, header.account_hash)?;
+    let state_map = load_shamap_with_base(store, SHAMapKind::State, header.account_hash, base_state)?;
     let tx_map = load_shamap(store, SHAMapKind::TransactionWithMeta, header.tx_hash)?;
 
     Ok(Some(LedgerSnapshot {

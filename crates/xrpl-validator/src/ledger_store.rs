@@ -37,7 +37,7 @@ use crate::telemetry::{LedgerHistoryEntry, NodeStoreTelemetry};
 /// Keep up to 8 recent CoW-shared tip/fork snapshots in RAM (LCL, validated, and recent
 /// neighbors). Consecutive `SHAMap`s share ~99.99% of nodes via `Arc`, so 8 recent snapshots
 /// cost ~1 MB extra RAM while eliminating 100s+ `FileNodeStore` reloads on `WrongLedger` switches.
-const MAX_IN_MEMORY_SNAPSHOTS: usize = 8;
+const MAX_IN_MEMORY_SNAPSHOTS: usize = 16;
 /// Acquired ledgers within this distance behind `lcl_seq` are kept in the resident CoW cache
 /// so recent fork/reorg switches hit RAM; deeper historical backfill ledgers stay disk-only.
 const ACQUIRED_TIP_CACHE_WINDOW: u32 = 4;
@@ -723,7 +723,14 @@ impl LedgerManager {
             snap.header.validated = self.is_hash_validated(snap.header.ledger_seq, hash);
             return Ok(Some(snap));
         }
-        let Some(mut snap) = load_ledger(self.store.as_ref(), &hash.0)? else {
+        let base_state = self
+            .snapshots_by_hash
+            .get(&self.lcl_hash)
+            .or_else(|| self.snapshots_by_hash.get(&self.validated_hash))
+            .map(|s| &s.state_map);
+        let Some(mut snap) =
+            xrpl_nodestore::load_ledger_with_base(self.store.as_ref(), &hash.0, base_state)?
+        else {
             return Ok(None);
         };
         self.store_metrics
