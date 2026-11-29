@@ -98,6 +98,21 @@ self.onmessage = async (event) => {
         self.postMessage({ type: "proof_verified", id: msg.id, res, ms });
         break;
       }
+      case "verify_tx_proof": {
+        if (!verifier) throw new Error("verifier not initialized");
+        const t0 = performance.now();
+        const res = JSON.parse(
+          verifier.verify_tx_proof(
+            msg.ledgerHash,
+            msg.ledgerHeaderHex || null,
+            msg.txHash,
+            JSON.stringify(msg.pathHex)
+          )
+        );
+        const ms = +(performance.now() - t0).toFixed(2);
+        self.postMessage({ type: "tx_proof_verified", id: msg.id, res, ms });
+        break;
+      }
     }
   } catch (err) {
     self.postMessage({

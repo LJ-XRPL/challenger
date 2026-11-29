@@ -9,3 +9,5 @@ __pycache__/
 bench/storebench/target
 bench/storebench/vendor
 bench/storebench/runs
+
+**/target/

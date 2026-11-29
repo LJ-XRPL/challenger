@@ -32,7 +32,7 @@ use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
     TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathResponse,
-    TransportMode,
+    TMTransaction, TransactionStatus, TransportMode,
 };
 use xrpl_shamap::{
     DecodedNode, LedgerHeader, SHAMapNodeID, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN,
@@ -277,6 +277,14 @@ enum ServerMsg {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    SubmitRes {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tx_hash: Option<String>,
+        peers_sent: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     Error {
         message: String,
     },
@@ -291,6 +299,10 @@ enum ClientMsg {
         key: String,
         #[serde(default = "default_map_type")]
         map_type: String,
+    },
+    SubmitTx {
+        id: String,
+        tx_blob: String,
     },
     Ping,
 }
@@ -334,6 +346,7 @@ struct AppState {
     proof_cache_hits: AtomicU64,
     proof_coalesced: AtomicU64,
     rate_limits: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    submit_rate_limits: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
     started_at: Instant,
 }
 
@@ -347,6 +360,22 @@ impl AppState {
             bucket.pop_front();
         }
         if bucket.len() >= self.config.max_proofs_per_min {
+            return false;
+        }
+        bucket.push_back(now);
+        true
+    }
+
+    async fn check_submit_rate_limit(&self, ip: IpAddr) -> bool {
+        const MAX_SUBMITS_PER_MIN: usize = 10;
+        let now = Instant::now();
+        let cutoff = now - Duration::from_secs(60);
+        let mut map = self.submit_rate_limits.lock().await;
+        let bucket = map.entry(ip).or_default();
+        while bucket.front().is_some_and(|&t| t < cutoff) {
+            bucket.pop_front();
+        }
+        if bucket.len() >= MAX_SUBMITS_PER_MIN {
             return false;
         }
         bucket.push_back(now);
@@ -492,6 +521,7 @@ async fn main() {
         proof_cache_hits: AtomicU64::new(0),
         proof_coalesced: AtomicU64::new(0),
         rate_limits: Mutex::new(HashMap::new()),
+        submit_rate_limits: Mutex::new(HashMap::new()),
         started_at: Instant::now(),
     });
 
@@ -1003,6 +1033,28 @@ async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
                                     }
                                 });
                             }
+                            Ok(ClientMsg::SubmitTx { id, tx_blob }) => {
+                                if !state.check_submit_rate_limit(ip).await {
+                                    let err = ServerMsg::SubmitRes {
+                                        id,
+                                        tx_hash: None,
+                                        peers_sent: 0,
+                                        error: Some("submit rate limit exceeded (max 10/min per IP)".to_owned()),
+                                    };
+                                    if let Ok(j) = serde_json::to_string(&err) {
+                                        let _ = direct_tx.try_send(j);
+                                    }
+                                    continue;
+                                }
+                                let st = Arc::clone(&state);
+                                let reply_tx = direct_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = handle_submit_tx(&st, id, tx_blob).await;
+                                    if let Ok(j) = serde_json::to_string(&res) {
+                                        let _ = reply_tx.send(j).await;
+                                    }
+                                });
+                            }
                             Err(e) => {
                                 let err = ServerMsg::Error { message: format!("invalid request: {e}") };
                                 if let Ok(j) = serde_json::to_string(&err) {
@@ -1030,6 +1082,48 @@ async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
         .saturating_sub(1);
     if let Ok(json) = serde_json::to_string(&ServerMsg::Clients { active: remaining }) {
         let _ = state.broadcast_tx.send(BroadcastItem::Text(Arc::new(json)));
+    }
+}
+
+async fn handle_submit_tx(state: &Arc<AppState>, id: String, tx_blob_hex: String) -> ServerMsg {
+    const MAX_TX_BLOB_BYTES: usize = 64 * 1024;
+    let make_err = |msg: String| ServerMsg::SubmitRes {
+        id: id.clone(),
+        tx_hash: None,
+        peers_sent: 0,
+        error: Some(msg),
+    };
+    let trimmed = tx_blob_hex.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TX_BLOB_BYTES * 2 {
+        return make_err("tx_blob is empty or exceeds 64 KiB limit".to_owned());
+    }
+    let Ok(raw_tx) = hex::decode(trimmed) else {
+        return make_err("malformed hex tx_blob".to_owned());
+    };
+    let tm_tx = TMTransaction {
+        raw_transaction: raw_tx,
+        status: TransactionStatus::TsNew,
+        receive_timestamp: None,
+        deferred: None,
+    };
+    let tx_obj = match tm_tx.decode_stobject() {
+        Ok(o) => o,
+        Err(e) => return make_err(format!("invalid canonical XRPL transaction: {e}")),
+    };
+    if tx_obj.get_vl(&sf::TXN_SIGNATURE).is_none() && tx_obj.get_array(&sf::SIGNERS).is_none() {
+        return make_err("unsigned transaction rejected (sign locally in your wallet)".to_owned());
+    }
+    let tx_hash = hex::encode(tm_tx.transaction_id().as_bytes()).to_uppercase();
+    let peers_sent = state.overlay.broadcast_transaction(tm_tx).await;
+    if peers_sent == 0 {
+        return make_err("no connected XRPL peers available to broadcast".to_owned());
+    }
+    info!(tx_hash = %tx_hash, peers_sent, "relayed signed tx_blob to XRPL P2P hubs");
+    ServerMsg::SubmitRes {
+        id,
+        tx_hash: Some(tx_hash),
+        peers_sent,
+        error: None,
     }
 }
 

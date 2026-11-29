@@ -12,8 +12,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use xrpl_codec::{
-    deserialize_with_options, read_vl, serialize_for_signing, sf, verify_validation_signature,
-    STAmount, STObject,
+    deserialize_with_options, read_vl, serialize_for_signing, sf, stobject_to_json,
+    verify_validation_signature, STAmount, STObject,
 };
 use xrpl_crypto::{sha512_half_chunks, AccountId, HashPrefix, NodePublicKey};
 use xrpl_shamap::{
@@ -274,6 +274,24 @@ pub struct TxEntryProof {
     pub raw_meta: Option<Vec<u8>>,
     /// Number of SHAMap nodes hashed along the proof path.
     pub path_depth: usize,
+}
+
+/// JSON-serializable summary of a verified SHAMap transaction proof.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TxProofSummary {
+    pub tx_hash: String,
+    pub ledger_seq: u32,
+    pub ledger_hash: String,
+    pub transaction_hash: String,
+    pub close_time: u32,
+    pub quorum_validated: bool,
+    pub included: bool,
+    pub path_depth: usize,
+    pub tx_type: Option<String>,
+    pub account: Option<String>,
+    pub tx_result: Option<String>,
+    pub tx_json: Option<serde_json::Value>,
+    pub meta_json: Option<serde_json::Value>,
 }
 
 /// Stateful, zero-trust XRPL light-client verifier.
@@ -737,6 +755,56 @@ impl LightVerifier {
             raw_tx,
             raw_meta,
             path_depth: path.len(),
+        })
+    }
+
+    /// Verifies a 16-way SHAMap transaction proof and returns a JSON-serializable summary.
+    pub fn verify_tx_proof_summary(
+        &self,
+        ledger_hash: &[u8; 32],
+        ledger_header_bytes: Option<&[u8]>,
+        tx_hash: &[u8; 32],
+        path: &[Vec<u8>],
+    ) -> Result<TxProofSummary, LightError> {
+        let proof = self.verify_tx_proof_bytes(ledger_hash, ledger_header_bytes, tx_hash, path)?;
+        let included = proof.tx.is_some();
+        let tx_json = proof
+            .tx
+            .as_ref()
+            .and_then(|o| stobject_to_json(o).ok());
+        let meta_json = proof
+            .meta
+            .as_ref()
+            .and_then(|o| stobject_to_json(o).ok());
+        let tx_type = tx_json
+            .as_ref()
+            .and_then(|v| v.get("TransactionType"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let account = tx_json
+            .as_ref()
+            .and_then(|v| v.get("Account"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let tx_result = meta_json
+            .as_ref()
+            .and_then(|v| v.get("TransactionResult"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        Ok(TxProofSummary {
+            tx_hash: hex::encode(tx_hash).to_uppercase(),
+            ledger_seq: proof.header.ledger_seq,
+            ledger_hash: hex::encode(proof.header.hash).to_uppercase(),
+            transaction_hash: hex::encode(proof.header.tx_hash).to_uppercase(),
+            close_time: proof.header.close_time,
+            quorum_validated: proof.quorum_validated,
+            included,
+            path_depth: proof.path_depth,
+            tx_type,
+            account,
+            tx_result,
+            tx_json,
+            meta_json,
         })
     }
 

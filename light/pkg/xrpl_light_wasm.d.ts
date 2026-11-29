@@ -37,6 +37,10 @@ export class LightVerifier {
      */
     verify_ledger_header_bytes(bytes: Uint8Array | number[]): string;
     /**
+     * Verifies a 16-way SHAMap Merkle proof for a transaction hash against `header.tx_hash`.
+     */
+    verify_tx_proof(ledger_hash_hex: string, ledger_header_hex: string | null | undefined, tx_hash_hex: string, path_hex_json: string): string;
+    /**
      * Hex wrapper around [`Self::verify_validation_bytes`].
      */
     verify_validation(raw_hex: string): string;
@@ -65,6 +69,7 @@ export interface InitOutput {
     readonly lightverifier_verify_account_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly lightverifier_verify_ledger_header: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lightverifier_verify_ledger_header_bytes: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lightverifier_verify_tx_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly lightverifier_verify_validation: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lightverifier_verify_validation_bytes: (a: number, b: number, c: number) => [number, number, number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;

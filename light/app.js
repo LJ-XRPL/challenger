@@ -17,6 +17,9 @@ const state = {
   lastSigUs: 0,
   totalVerifiedSigs: 0,
   pendingLookups: new Map(),
+  pendingTxLookups: new Map(),
+  pendingSubmits: new Map(),
+  watchingTxHash: null,
   recentLedgers: [],
   verifiedHistory: [],
   feed: [],
@@ -320,6 +323,8 @@ function renderRecentLedgers() {
 function enableVerifyButtons() {
   el("verify-btn").disabled = false;
   el("quick-verify-btn").disabled = false;
+  if (el("tx-verify-btn")) el("tx-verify-btn").disabled = false;
+  if (el("submit-tx-btn")) el("submit-tx-btn").disabled = false;
 }
 
 function updateQuorumUI(res) {
@@ -405,6 +410,29 @@ worker.onmessage = (event) => {
         }
       }
       pushFeed(`HEADER #${h.ledger_seq} LWR\\0 ok (${msg.us} µs)${h.parent_linked ? " · parent_hash linked" : ""}`);
+      if (state.watchingTxHash && h.quorum_validated) {
+        requestTxProof(state.watchingTxHash, h.hash, true);
+      }
+      break;
+    }
+
+    case "tx_proof_verified": {
+      const pending = state.pendingTxLookups.get(msg.id);
+      state.pendingTxLookups.delete(msg.id);
+      if (!pending) return;
+      const res = msg.res;
+      if (res.included) {
+        state.watchingTxHash = null;
+        renderTxProofSuccess(res, msg.ms);
+        pushFeed(`TX PROVEN ${shortHex(res.tx_hash)} -> ${res.tx_result || "ok"} in #${res.ledger_seq} (${msg.ms} ms WASM)`);
+      } else if (pending.remaining && pending.remaining.length > 0) {
+        const nextHash = pending.remaining.shift();
+        sendTxProofReq(pending.txHash, nextHash, pending.remaining, pending.silent);
+      } else if (!pending.silent) {
+        renderTxProofError(
+          `Transaction ${shortHex(pending.txHash)} not found in checked ledger(s) (cryptographically proven absent in each checked tx tree).`
+        );
+      }
       break;
     }
 
@@ -524,6 +552,28 @@ function connectRelay(cfg) {
         document.querySelectorAll("[data-peer-count]").forEach((n) => (n.textContent = `${msg.count} hub${msg.count === 1 ? "" : "s"}`));
         break;
       case "proof_res": {
+        const txPending = state.pendingTxLookups.get(msg.id);
+        if (txPending) {
+          if (msg.error) {
+            state.pendingTxLookups.delete(msg.id);
+            if (txPending.remaining && txPending.remaining.length > 0) {
+              const nextHash = txPending.remaining.shift();
+              sendTxProofReq(txPending.txHash, nextHash, txPending.remaining, txPending.silent);
+            } else if (!txPending.silent) {
+              renderTxProofError(`Peer returned error: ${msg.error}`);
+            }
+            return;
+          }
+          worker.postMessage({
+            type: "verify_tx_proof",
+            id: msg.id,
+            ledgerHash: msg.ledger_hash,
+            ledgerHeaderHex: msg.ledger_header_hex || null,
+            txHash: txPending.txHash,
+            pathHex: msg.path_hex || [],
+          });
+          return;
+        }
         const pending = state.pendingLookups.get(msg.id);
         if (!pending) return;
         if (msg.error) {
@@ -539,6 +589,17 @@ function connectRelay(cfg) {
           address: pending.address,
           pathHex: msg.path_hex || [],
         });
+        break;
+      }
+      case "submit_res": {
+        state.pendingSubmits.delete(msg.id);
+        if (msg.error) {
+          renderSubmitError(msg.error);
+          pushFeed(`SUBMIT ERR: ${msg.error}`);
+        } else {
+          renderSubmitSuccess(msg.tx_hash, msg.peers_sent);
+          pushFeed(`SUBMITTED ${shortHex(msg.tx_hash)} to ${msg.peers_sent} XRPL hub(s)`);
+        }
         break;
       }
       case "error":
@@ -663,6 +724,142 @@ el("proof-form").addEventListener("submit", (e) => {
 document.querySelectorAll(".chip[data-addr]").forEach((chip) => {
   chip.addEventListener("click", () => requestAccountProof(chip.dataset.addr));
 });
+
+/* ---------- Verify Transaction Finality & Broadcast Signed tx_blob ---------- */
+function sendTxProofReq(txHash, ledgerHash, remaining, silent) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  const id = `tx-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+  state.pendingTxLookups.set(id, { txHash, remaining, silent });
+  state.ws.send(
+    JSON.stringify({
+      type: "proof_req",
+      id,
+      ledger_hash: ledgerHash,
+      key: txHash,
+      map_type: "tx",
+    })
+  );
+}
+
+function requestTxProof(rawTxHash, rawLedgerHash = "", silent = false) {
+  const txHash = rawTxHash.trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(txHash)) {
+    if (!silent) renderTxProofError("Transaction hash must be 64 hexadecimal characters.");
+    return;
+  }
+  let targets = [];
+  const lh = (rawLedgerHash || "").trim().toUpperCase();
+  if (lh) {
+    if (!/^[0-9A-F]{64}$/.test(lh)) {
+      if (!silent) renderTxProofError("Optional ledger_hash must be 64 hexadecimal characters.");
+      return;
+    }
+    targets = [lh];
+  } else {
+    targets = Array.from(state.headersByHash.values())
+      .sort((a, b) => b.ledger_seq - a.ledger_seq)
+      .slice(0, 6)
+      .map((h) => h.hash);
+    if (!targets.length) {
+      if (!silent) renderTxProofError("Waiting for first verified ledger header…");
+      return;
+    }
+  }
+  if (!silent) {
+    el("tx-proof-out").innerHTML = `<div class="mono muted" style="font-size:0.74rem;">Fetching 16-way SHAMap tx proof across ${targets.length} ledger(s)…</div>`;
+  }
+  const first = targets.shift();
+  sendTxProofReq(txHash, first, targets, silent);
+}
+
+function renderTxProofSuccess(res, ms) {
+  el("tx-proof-out").innerHTML = `
+    <div class="balance-card">
+      <span class="pill ok">Proven Included · ${res.tx_result || "tesSUCCESS"}</span>
+      <div style="margin-top:0.55rem;font-size:1.05rem;font-weight:600;">
+        ${res.tx_type || "Transaction"} <span class="mono muted" style="font-size:0.76rem;">in #${res.ledger_seq.toLocaleString()}</span>
+      </div>
+      <div class="balance-addr">${res.tx_hash}</div>
+      <div class="proof-summary">
+        <div class="proof-tag">${res.quorum_validated ? "80% Quorum ✓" : "Header LWR\\0 ✓"}</div>
+        <div class="proof-tag">SHAMap tx_hash ✓</div>
+        <div class="proof-tag">${res.path_depth} nodes · ${ms} ms WASM</div>
+      </div>
+      <details class="tech-drawer">
+        <summary>
+          <span>Inspect Verified TX &amp; Metadata</span>
+          <span class="mono muted" style="font-size:0.68rem;">${shortHex(res.transaction_hash)}</span>
+        </summary>
+        <pre class="code-box" style="max-height:16rem;overflow:auto;">${JSON.stringify({ tx: res.tx_json, meta: res.meta_json }, null, 2)}</pre>
+      </details>
+    </div>
+  `;
+}
+
+function renderTxProofError(msg) {
+  el("tx-proof-out").innerHTML = `
+    <div class="balance-card err">
+      <span class="pill" style="color:var(--err);border-color:rgba(239,68,68,0.4);">Not Proven</span>
+      <p class="mono" style="margin:0.5rem 0 0;font-size:0.74rem;color:var(--text-2);">${msg}</p>
+    </div>
+  `;
+}
+
+function renderSubmitSuccess(txHash, peersSent) {
+  el("submit-tx-out").innerHTML = `
+    <div class="balance-card">
+      <span class="pill ok">Broadcast to ${peersSent} XRPL P2P Hub${peersSent === 1 ? "" : "s"}</span>
+      <div class="balance-addr" style="margin-top:0.5rem;">${txHash}</div>
+      <p style="margin:0.45rem 0 0.65rem;font-size:0.76rem;color:var(--mute);">
+        Broadcast does not guarantee finality until validators close a ledger. Click below to cryptographically verify inclusion as new ledgers arrive.
+      </p>
+      <button type="button" class="btn-secondary" id="watch-tx-btn">Watch &amp; Prove Finality</button>
+    </div>
+  `;
+  const btn = el("watch-tx-btn");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      state.watchingTxHash = txHash;
+      el("tx-hash-input").value = txHash;
+      el("tx-ledger-input").value = "";
+      el("tx-proof-out").innerHTML = `<div class="mono" style="font-size:0.74rem;color:var(--ok-bright);">Watching incoming quorum ledgers for ${shortHex(txHash)}…</div>`;
+      requestTxProof(txHash, "", true);
+    });
+  }
+}
+
+function renderSubmitError(msg) {
+  el("submit-tx-out").innerHTML = `
+    <div class="balance-card err">
+      <span class="pill" style="color:var(--err);border-color:rgba(239,68,68,0.4);">Broadcast Rejected</span>
+      <p class="mono" style="margin:0.5rem 0 0;font-size:0.74rem;color:var(--text-2);">${msg}</p>
+    </div>
+  `;
+}
+
+if (el("tx-proof-form")) {
+  el("tx-proof-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    state.watchingTxHash = null;
+    requestTxProof(el("tx-hash-input").value, el("tx-ledger-input").value, false);
+  });
+}
+
+if (el("submit-tx-form")) {
+  el("submit-tx-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const blob = el("tx-blob-input").value.trim();
+    if (!blob) return;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      renderSubmitError("Not connected to relay.");
+      return;
+    }
+    const id = `sub-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    state.pendingSubmits.set(id, true);
+    el("submit-tx-out").innerHTML = `<div class="mono muted" style="font-size:0.74rem;">Validating &amp; broadcasting signed tx_blob to XRPL hubs…</div>`;
+    state.ws.send(JSON.stringify({ type: "submit_tx", id, tx_blob: blob }));
+  });
+}
 
 el("pause-feed-btn").addEventListener("click", () => {
   state.feedPaused = !state.feedPaused;

@@ -1284,6 +1284,52 @@
             </div>
           </div>
         </div>
+
+        <div class="grid-2" style="margin-top:0.15rem;">
+          <!-- Verify Transaction Finality -->
+          <div class="card">
+            <div class="section-head">
+              <h2 class="section-title">Verify Transaction Finality</h2>
+              <span class="pill ok">SHAMap tx_hash</span>
+            </div>
+            <p style="margin:0 0 0.7rem;font-size:0.8rem;color:var(--mute);line-height:1.48;">
+              Paste a 64-character transaction hash to cryptographically prove inclusion and <code>TransactionResult</code> locally in WASM against the quorum-signed <code>transaction_hash</code> root.
+            </p>
+            <form id="tx-proof-form" style="display:flex;flex-direction:column;gap:0.5rem;">
+              <input id="tx-hash-input" type="text" placeholder="64-char hex tx hash…" autocomplete="off" spellcheck="false" class="mono">
+              <div class="input-row">
+                <input id="tx-ledger-input" type="text" placeholder="Optional 64-char ledger_hash (defaults to recent ledgers)" autocomplete="off" spellcheck="false" class="mono">
+                <button id="tx-verify-btn" class="btn-primary" type="submit" disabled>Prove TX</button>
+              </div>
+            </form>
+            <p class="sub-note" style="margin-top:0.55rem;">
+              <strong>Scope note:</strong> Without a specific <code>ledger_hash</code>, checks the latest quorum-verified ledgers held by connected XRPL hubs (not a full-history archive).
+            </p>
+            <div id="tx-proof-out" style="margin-top:0.75rem;"></div>
+          </div>
+
+          <!-- Broadcast Pre-Signed Transaction -->
+          <div class="card">
+            <div class="section-head">
+              <h2 class="section-title">Broadcast Signed Transaction</h2>
+              <span class="pill">Zero-Custody · tx_blob</span>
+            </div>
+            <div style="padding:0.65rem 0.75rem;border-radius:8px;background:var(--yellow-100);border:1px solid rgba(225,219,38,0.28);font-size:0.74rem;line-height:1.48;color:var(--text-2);margin-bottom:0.75rem;">
+              <strong style="color:var(--warn);">Security &amp; Relay Disclosure:</strong>
+              Never enter a seed or private key here — sign offline or in your wallet and paste only the hex <code>tx_blob</code>.
+              A relay cannot alter a signed transaction or fake a finality proof, <strong>but it can see your IP and could drop/censor broadcasts</strong> (rate-limited to 10/min/IP).
+              For direct P2P submission without a relay, use desktop <code>challenger-light</code>.
+            </div>
+            <form id="submit-tx-form" style="display:flex;flex-direction:column;gap:0.55rem;">
+              <textarea id="tx-blob-input" rows="3" placeholder="Paste hex-encoded signed tx_blob (1200002280000000…)…" spellcheck="false" class="mono" style="width:100%;padding:0.65rem 0.75rem;border-radius:8px;background:var(--surface-2);border:1px solid var(--border-strong);color:var(--text);font-size:0.73rem;resize:vertical;"></textarea>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;">
+                <span class="mono muted" style="font-size:0.68rem;">Relayed as native TMTransaction to XRPL P2P hubs</span>
+                <button id="submit-tx-btn" class="btn-primary" type="submit" disabled>Broadcast tx_blob</button>
+              </div>
+            </form>
+            <div id="submit-tx-out" style="margin-top:0.75rem;"></div>
+          </div>
+        </div>
       </section>
 
       <!-- TAB 3: LEDGER & AUDIT -->

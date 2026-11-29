@@ -117,6 +117,48 @@ impl LightVerifier {
         serde_json::to_string(&res)
             .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
     }
+
+    /// Verifies a 16-way SHAMap Merkle proof for a transaction hash against `header.tx_hash`.
+    pub fn verify_tx_proof(
+        &self,
+        ledger_hash_hex: &str,
+        ledger_header_hex: Option<String>,
+        tx_hash_hex: &str,
+        path_hex_json: &str,
+    ) -> Result<String, JsValue> {
+        let lh_bytes = hex::decode(ledger_hash_hex.trim())
+            .map_err(|e| JsValue::from_str(&format!("invalid ledger_hash hex: {e}")))?;
+        let lh: [u8; 32] = lh_bytes
+            .try_into()
+            .map_err(|_| JsValue::from_str("ledger_hash must be 32 bytes"))?;
+        let tx_bytes = hex::decode(tx_hash_hex.trim())
+            .map_err(|e| JsValue::from_str(&format!("invalid tx_hash hex: {e}")))?;
+        let tx_hash: [u8; 32] = tx_bytes
+            .try_into()
+            .map_err(|_| JsValue::from_str("tx_hash must be 32 bytes"))?;
+        let hdr_bytes = match ledger_header_hex {
+            Some(h) => Some(
+                hex::decode(h.trim())
+                    .map_err(|e| JsValue::from_str(&format!("invalid header hex: {e}")))?,
+            ),
+            None => None,
+        };
+        let path_hex: Vec<String> = serde_json::from_str(path_hex_json)
+            .map_err(|e| JsValue::from_str(&format!("invalid path_hex_json: {e}")))?;
+        let mut path = Vec::with_capacity(path_hex.len());
+        for node_hex in &path_hex {
+            let blob = hex::decode(node_hex.trim())
+                .map_err(|e| JsValue::from_str(&format!("invalid proof node hex: {e}")))?;
+            path.push(blob);
+        }
+
+        let res = self
+            .inner
+            .verify_tx_proof_summary(&lh, hdr_bytes.as_deref(), &tx_hash, &path)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&res)
+            .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
+    }
 }
 
 /// Converts a classic `r...` XRPL address into its 32-byte `AccountRoot` SHAMap keylet hex.
