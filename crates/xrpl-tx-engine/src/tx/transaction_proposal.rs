@@ -4,16 +4,14 @@
 //! `src/libxrpl/tx/transactors/proposal/TransactionProposalCancel.cpp` and the
 //! `isTerminal` / `deleteProposal` helpers in `src/libxrpl/ledger/helpers/ProposalHelpers.cpp`.
 //!
-//! `TransactionProposalCreate` (95) is NOT implemented or dispatched here: its preflight
-//! re-parses the proposed transaction as an `STTx` (tx-format template check) and runs
-//! `passesLocalChecks`, neither of which this tree has, and storing a proposal also needs the
-//! engine-wide Ticket reservation (`terTICKET_RESERVED`) and Ticket-consumption cleanup.
+//! `TransactionProposalCancel` matches rippled. `TransactionProposalCreate` is a
+//! first cut: it stores the proposed transaction. Template checks are not here yet.
 
 use xrpl_codec::{sf, LedgerEntryType, STObject, TransactionType};
 use xrpl_crypto::Hash256;
 
 use crate::amendments::feature_ids;
-use crate::directory::owner_dir_remove;
+use crate::directory::{adjust_owner_count, owner_dir_remove};
 use crate::error::TxEngineError;
 use crate::helpers::has_expired;
 use crate::keylet::Keylet;
@@ -174,5 +172,67 @@ impl Transactor for TransactionProposalCancel {
         };
 
         delete_proposal(ctx.view, id, sle)
+    }
+}
+
+/// `TransactionProposalCreate` (`ttTRANSACTION_PROPOSAL_CREATE = 95`). First cut:
+/// stores the proposed transaction under a key derived from the owner and sequence.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TransactionProposalCreate;
+
+impl Transactor for TransactionProposalCreate {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.rules.enabled(&feature_ids::COSIGN) {
+            TER::TesSuccess
+        } else {
+            TER::TemDisabled
+        }
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.get_object(&sf::PROPOSED_TRANSACTION).is_none() {
+            TER::TemMalformed
+        } else {
+            TER::TesSuccess
+        }
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(owner) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemMalformed;
+        };
+        match ctx.view.exists(&Keylet::account(&owner)) {
+            Ok(true) => TER::TesSuccess,
+            Ok(false) => TER::TerNoAccount,
+            Err(_) => TER::TefException,
+        }
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let owner = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let seq = ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0);
+        let proposed = ctx
+            .tx
+            .get_object(&sf::PROPOSED_TRANSACTION)
+            .ok_or(TxEngineError::MissingField("ProposedTransaction"))?;
+        let ticket = proposed
+            .get_u32(&sf::TICKET_SEQUENCE)
+            .or_else(|| ctx.tx.get_u32(&sf::TICKET_SEQUENCE))
+            .unwrap_or(seq);
+        let key = Keylet::tx_proposal(&owner, ticket).key;
+        let mut sle = STObject::new();
+        sle.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::TransactionProposal.as_u16(),
+        )?;
+        sle.set_account(sf::OWNER, owner)?;
+        sle.set_object(sf::PROPOSED_TRANSACTION, proposed.clone())?;
+        sle.set_u32(sf::SEQUENCE, seq)?;
+        adjust_owner_count(ctx.view, &owner, 5)?;
+        ctx.view.insert(key, sle)?;
+        Ok(TER::TesSuccess)
     }
 }

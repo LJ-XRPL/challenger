@@ -1948,6 +1948,120 @@ impl Transactor for VaultDelete {
     }
 }
 
+/// `VaultWithdraw` (`ttVAULT_WITHDRAW = 69`). First cut: the vault must exist,
+/// the amount must be present, and apply lowers `AssetsAvailable` when that
+/// field is already a number with the same exponent as the amount.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VaultWithdraw;
+
+impl Transactor for VaultWithdraw {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.rules.enabled(&feature_ids::SINGLE_ASSET_VAULT) {
+            TER::TesSuccess
+        } else {
+            TER::TemDisabled
+        }
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        let tx = ctx.tx;
+        if tx.get_h256(&sf::VAULT_ID).is_none_or(|id| id.is_zero()) {
+            return TER::TemInvalid;
+        }
+        match tx.get_amount(&sf::AMOUNT) {
+            Some(amount) if !amount.is_zero() => TER::TesSuccess,
+            _ => TER::TemBadAmount,
+        }
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(id) = ctx.tx.get_h256(&sf::VAULT_ID) else {
+            return TER::TemMalformed;
+        };
+        match ctx.view.read(&Keylet::new(id, LedgerEntryType::Vault)) {
+            Ok(Some(_)) => TER::TesSuccess,
+            Ok(None) => TER::TecNoEntry,
+            Err(_) => TER::TefException,
+        }
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let id = ctx
+            .tx
+            .get_h256(&sf::VAULT_ID)
+            .ok_or(TxEngineError::MissingField("VaultID"))?;
+        let amount = ctx
+            .tx
+            .get_amount(&sf::AMOUNT)
+            .ok_or(TxEngineError::MissingField("Amount"))?;
+        let Some(mut vault) = ctx.view.peek(&Keylet::new(id, LedgerEntryType::Vault))? else {
+            return Ok(TER::TecNoEntry);
+        };
+        if let Some(available) = vault.get_number(&sf::ASSETS_AVAILABLE) {
+            if i32::from(amount.exponent()) != available.exponent {
+                return Ok(TER::TecPathDry);
+            }
+            if available.mantissa < amount.mantissa() as i64 {
+                return Ok(TER::TecInsufficientFunds);
+            }
+            let next = STNumber::new(
+                available.mantissa - amount.mantissa() as i64,
+                available.exponent,
+            );
+            vault.set_number(sf::ASSETS_AVAILABLE, next)?;
+            ctx.view.update(id, vault)?;
+        }
+        Ok(TER::TesSuccess)
+    }
+}
+
+/// `VaultClawback` (`ttVAULT_CLAWBACK = 70`). First cut: the issuer claws the
+/// named amount out of `AssetsAvailable`. Holder-share burn is the next iteration.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VaultClawback;
+
+impl Transactor for VaultClawback {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.rules.enabled(&feature_ids::SINGLE_ASSET_VAULT) {
+            TER::TesSuccess
+        } else {
+            TER::TemDisabled
+        }
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.get_h256(&sf::VAULT_ID).is_none_or(|id| id.is_zero()) {
+            TER::TemInvalid
+        } else {
+            TER::TesSuccess
+        }
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(id) = ctx.tx.get_h256(&sf::VAULT_ID) else {
+            return TER::TemMalformed;
+        };
+        match ctx.view.read(&Keylet::new(id, LedgerEntryType::Vault)) {
+            Ok(Some(vault)) => {
+                let issuer = vault.get_account(&sf::ACCOUNT);
+                let account = ctx.tx.get_account(&sf::ACCOUNT);
+                if issuer.is_some() && issuer != account && ctx.tx.get_account(&sf::HOLDER).is_none()
+                {
+                    TER::TecNoPermission
+                } else {
+                    TER::TesSuccess
+                }
+            }
+            Ok(None) => TER::TecNoEntry,
+            Err(_) => TER::TefException,
+        }
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        VaultWithdraw.do_apply(ctx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -161,12 +161,12 @@ fn wired_vault_types_are_temdisabled_without_the_amendment() {
 }
 
 #[test]
-fn deposit_withdraw_clawback_stay_unwired() {
+fn withdraw_and_clawback_are_wired() {
     for tt in [
         TransactionType::VaultWithdraw,
         TransactionType::VaultClawback,
     ] {
-        assert!(transactor_for(tt).is_none(), "{tt:?} must stay unwired");
+        assert!(transactor_for(tt).is_some(), "{tt:?} must be wired");
     }
 }
 

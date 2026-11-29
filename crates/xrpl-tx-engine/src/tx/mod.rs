@@ -23,6 +23,8 @@ pub mod lending;
 pub mod lending_assets;
 pub mod lending_cover;
 pub mod lending_manage;
+pub mod lending_pay;
+pub mod lending_set;
 #[cfg(test)]
 mod lending_tests;
 pub mod mptoken;
@@ -60,6 +62,8 @@ pub use did::{DIDDelete, DIDSet};
 pub use escrow::{EscrowCancel, EscrowCreate, EscrowFinish};
 pub use ledger_state_fix::LedgerStateFix;
 pub use lending::LoanBrokerSet;
+pub use lending_pay::LoanPay;
+pub use lending_set::LoanSet;
 pub use mptoken::{
     MPTokenAuthorize, MPTokenIssuanceCreate, MPTokenIssuanceDestroy, MPTokenIssuanceSet,
 };
@@ -75,11 +79,11 @@ pub use permissioned_domain::{PermissionedDomainDelete, PermissionedDomainSet};
 pub use pseudo::{is_flag_ledger, update_negative_unl, SetFee, UNLModify};
 pub use set_regular_key::SetRegularKey;
 pub use signer_list_set::SignerListSet;
-pub use sponsor::SponsorshipSet;
+pub use sponsor::{SponsorshipSet, SponsorshipTransfer};
 pub use ticket_create::TicketCreate;
-pub use transaction_proposal::TransactionProposalCancel;
+pub use transaction_proposal::{TransactionProposalCancel, TransactionProposalCreate};
 pub use trust_set::TrustSet;
-pub use vault::{VaultCreate, VaultDelete, VaultDeposit, VaultSet};
+pub use vault::{VaultClawback, VaultCreate, VaultDelete, VaultDeposit, VaultSet, VaultWithdraw};
 
 use xrpl_codec::{sf, transaction_id, CodecError, STObject, TransactionType};
 use xrpl_crypto::Hash256;
@@ -152,6 +156,8 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
         TransactionType::VaultSet => Some(&VaultSet),
         TransactionType::VaultDelete => Some(&VaultDelete),
         TransactionType::VaultDeposit => Some(&VaultDeposit),
+        TransactionType::VaultWithdraw => Some(&VaultWithdraw),
+        TransactionType::VaultClawback => Some(&VaultClawback),
         TransactionType::LoanBrokerSet => Some(&LoanBrokerSet),
         TransactionType::LoanDelete => Some(&lending::LoanDelete),
         TransactionType::LoanBrokerCoverDeposit => Some(&lending_cover::LoanBrokerCoverDeposit),
@@ -159,8 +165,12 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
         TransactionType::LoanBrokerCoverClawback => Some(&lending_cover::LoanBrokerCoverClawback),
         TransactionType::LoanBrokerDelete => Some(&lending_cover::LoanBrokerDelete),
         TransactionType::LoanManage => Some(&lending_manage::LoanManage),
+        TransactionType::LoanSet => Some(&LoanSet),
+        TransactionType::LoanPay => Some(&LoanPay),
         TransactionType::SponsorshipSet => Some(&SponsorshipSet),
+        TransactionType::SponsorshipTransfer => Some(&SponsorshipTransfer),
         TransactionType::TransactionProposalCancel => Some(&TransactionProposalCancel),
+        TransactionType::TransactionProposalCreate => Some(&TransactionProposalCreate),
         TransactionType::Batch => Some(&Batch),
         TransactionType::EnableAmendment => Some(&Change),
         TransactionType::SetFee => Some(&SetFee),

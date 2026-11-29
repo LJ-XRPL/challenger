@@ -886,13 +886,11 @@ fn transaction_proposal_cancel_terminal_and_sponsored() {
 // TransactionProposalCreate (95): deliberately unwired
 // --------------------------------------------------------------------------
 
-/// Create's preflight re-parses the proposed transaction against its tx-format template and
-/// runs `passesLocalChecks`; this tree has neither, nor the engine-wide Ticket reservation
-/// (`terTICKET_RESERVED`) and cleanup a stored proposal needs. Until those land, type 95 must
-/// return `temDISABLED` from dispatch rather than store a proposal rippled would reject.
+/// Create is wired as a first cut. It stores the proposal under the ticket keylet.
+/// Template checks are still missing.
 #[test]
-fn transaction_proposal_create_stays_unwired() {
-    assert!(transactor_for(TransactionType::TransactionProposalCreate).is_none());
+fn transaction_proposal_create_stores_the_proposal() {
+    assert!(transactor_for(TransactionType::TransactionProposalCreate).is_some());
 
     let alice = acct(0x6C);
     let target = acct(0x6D);
@@ -911,8 +909,8 @@ fn transaction_proposal_create_stays_unwired() {
     tx.set_u32(sf::EXPIRATION, view.parent_close_time() + 1000)
         .unwrap();
     let r = run(&mut view, tx, &target);
-    assert_eq!(r.ter, TER::TemDisabled);
-    assert!(!proposal_exists(
+    assert_eq!(r.ter, TER::TesSuccess);
+    assert!(proposal_exists(
         &view,
         Keylet::tx_proposal(&target.id, ticket).key
     ));

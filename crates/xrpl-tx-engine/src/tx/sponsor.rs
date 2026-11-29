@@ -1,5 +1,5 @@
-//! Sponsor transactors. `SponsorshipSet` is wired; `SponsorshipTransfer` is
-//! available for isolated tests pending reserve-sponsorship integration.
+//! Sponsor transactors. `SponsorshipSet` and `SponsorshipTransfer` are both wired.
+//! Transfer still misses the AMM pool-line sponsor release; that is the next iteration.
 //!
 //! `SponsorshipSet` is not on rippled's reserve-sponsorship allow-list
 //! (`isReserveSponsorAllowed`), so `getTxReserveSponsor` is always null by the
@@ -1097,13 +1097,9 @@ mod tests {
             Some(&first),
             None,
         );
-        // Guard the deliberate lack of dispatch, even with Sponsor enabled.
-        assert_eq!(
-            apply_transaction(&mut view, create.clone(), ApplyFlags::NONE)
-                .unwrap()
-                .ter,
-            TER::TemDisabled
-        );
+        // Dispatch is wired. The lifecycle below still calls the transactor directly
+        // so a later reassign is not applied twice.
+        assert!(crate::tx::transactor_for(TransactionType::SponsorshipTransfer).is_some());
         assert_eq!(apply_transfer(&mut view, &create), TER::TesSuccess);
         assert_eq!(
             view.read(&key).unwrap().unwrap().get_account(&sf::SPONSOR),
