@@ -6,7 +6,7 @@
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_MP_TOKEN_AMOUNT};
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add, owner_dir_remove};
+use crate::directory::{owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
 use crate::flags::{
     lsf_mptoken, lsf_mptoken_issuance, LSF_MPT_AUTHORIZED, LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE,
@@ -19,10 +19,14 @@ use crate::flags::{
     TF_MPT_SET_CAN_TRADE, TF_MPT_SET_CAN_TRANSFER, TF_MPT_SET_REQUIRE_AUTH, TF_MPT_UNAUTHORIZE,
     TF_MPT_UNLOCK, TF_UNIVERSAL,
 };
-use crate::helpers::{account_reserve_apply, is_pseudo_account, read_account};
+use crate::helpers::{is_pseudo_account, read_account};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve, decrease_owner_count_for_object,
+    effective_tx_reserve_sponsor,
+};
 use crate::view::{ApplyView, ReadView};
 
 /// Maximum `TransferFee` in 1/10 bps (`50.000%`, `Protocol.h::kMaxTransferFee`).
@@ -190,8 +194,10 @@ impl Transactor for MPTokenIssuanceCreate {
             return Ok(TER::TecInternal);
         };
 
-        if ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_acct, 1) {
-            return Ok(TER::TecInsufficientReserve);
+        let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_acct);
+        let ter = check_new_object_reserve(ctx, &sle_acct, sponsor.as_ref())?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
 
         let seq = ctx
@@ -235,8 +241,12 @@ impl Transactor for MPTokenIssuanceCreate {
             sle.set_u32(sf::IMMUTABLE_FLAGS, imm)?;
         }
 
+        if let Some(s) = sponsor {
+            sle.set_account(sf::SPONSOR, s)?;
+        }
+
         ctx.view.insert(iss_k.key, sle)?;
-        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+        adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), 1)?;
         Ok(TER::TesSuccess)
     }
 }
@@ -718,17 +728,20 @@ impl Transactor for MPTokenAuthorize {
                 if !owner_dir_remove(ctx.view, &acct, page, &tok_k.key, false)? {
                     return Ok(TER::TecInternal);
                 }
-                crate::tx::sponsor::decrease_owner_count_for_object(ctx.view, &acct, &sle_mpt, 1)?;
+                decrease_owner_count_for_object(ctx.view, &acct, &sle_mpt, 1)?;
                 ctx.view.erase(tok_k.key, sle_mpt)?;
                 return Ok(TER::TesSuccess);
             }
 
-            // Free-tier shortcut for first two owned objects (`MPTokenHelpers.cpp:258`).
+            let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_acct);
+            // Free-tier shortcut for first two owned objects (`MPTokenHelpers.cpp:258`);
+            // bypassed when a reserve sponsor is present on the transaction.
             let owner_count = sle_acct.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-            if owner_count >= 2
-                && ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_acct, 1)
-            {
-                return Ok(TER::TecInsufficientReserve);
+            if sponsor.is_some() || owner_count >= 2 {
+                let ter = check_new_object_reserve(ctx, &sle_acct, sponsor.as_ref())?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
             }
 
             let Some(page) = owner_dir_add(ctx.view, &acct, tok_k.key)? else {
@@ -741,9 +754,12 @@ impl Transactor for MPTokenAuthorize {
             sle_tok.set_account(sf::ACCOUNT, acct)?;
             sle_tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, mpt_id)?;
             sle_tok.set_u64(sf::OWNER_NODE, page)?;
+            if let Some(s) = sponsor {
+                sle_tok.set_account(sf::SPONSOR, s)?;
+            }
 
             ctx.view.insert(tok_k.key, sle_tok)?;
-            let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+            adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), 1)?;
             return Ok(TER::TesSuccess);
         };
 

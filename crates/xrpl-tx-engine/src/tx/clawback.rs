@@ -21,6 +21,13 @@ use crate::view::PaymentSandbox;
 pub struct Clawback;
 
 impl Transactor for Clawback {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        if !ctx.rules.enabled(&feature_ids::CLAWBACK) {
+            return TER::TemDisabled;
+        }
+        TER::TesSuccess
+    }
+
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
         let Some(issuer) = ctx.tx.get_account(&sf::ACCOUNT) else {
             return TER::TemBadSrcAccount;

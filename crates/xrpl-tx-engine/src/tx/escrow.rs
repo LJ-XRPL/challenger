@@ -7,7 +7,7 @@
 use xrpl_codec::{sf, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N};
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add, owner_dir_remove};
+use crate::directory::{owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
 use crate::flags::LSF_DEPOSIT_AUTH;
 use crate::helpers::{check_destination_and_tag, is_pseudo_account, read_account};
@@ -15,6 +15,9 @@ use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{
     default_base_fee, ApplyContext, PreclaimContext, PreflightContext, Transactor,
+};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve_with_delta, effective_tx_reserve_sponsor,
 };
 use crate::view::{ApplyView, ReadView};
 
@@ -575,11 +578,24 @@ impl Transactor for EscrowCreate {
             _ => 0,
         };
         let reserve_n = escrow_owner_count(ctx.tx.get_vl(&sf::BYTECODE));
-        let reserve = crate::helpers::account_reserve_apply(ctx.view, &sle, reserve_n);
-        if balance < reserve {
-            return Ok(TER::TecInsufficientReserve);
+        let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle);
+        if sponsor.is_some() {
+            let ter = check_new_object_reserve_with_delta(ctx, &sle, sponsor.as_ref(), reserve_n)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
+        } else {
+            let reserve = crate::helpers::account_reserve_apply(ctx.view, &sle, reserve_n);
+            if balance < reserve {
+                return Ok(TER::TecInsufficientReserve);
+            }
         }
-        if balance < amount_drops || balance - amount_drops < reserve {
+        let source_reserve = crate::helpers::account_reserve_apply(
+            ctx.view,
+            &sle,
+            if sponsor.is_some() { 0 } else { reserve_n },
+        );
+        if balance < amount_drops || balance - amount_drops < source_reserve {
             return Ok(TER::TecUnfunded);
         }
 
@@ -650,11 +666,15 @@ impl Transactor for EscrowCreate {
             escrow_sle.set_u32(sf::SEQUENCE, escrow_seq)?;
         }
 
+        if let Some(s) = sponsor {
+            escrow_sle.set_account(sf::SPONSOR, s)?;
+        }
+
         ctx.view.insert(escrow_k.key, escrow_sle)?;
 
         sle.set_amount(sf::BALANCE, STAmount::xrp(balance - amount_drops)?)?;
         ctx.view.update(acct_k.key, sle)?;
-        let _ = adjust_owner_count(ctx.view, &acct, reserve_n)?;
+        adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), reserve_n)?;
 
         Ok(TER::TesSuccess)
     }

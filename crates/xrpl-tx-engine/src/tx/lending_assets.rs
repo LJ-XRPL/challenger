@@ -1276,28 +1276,45 @@ pub(crate) fn can_withdraw(
     withdraw_to_dest_exceeds_limit(view, from, to, amount)
 }
 
-/// `accountReserve(view, sle, adj)` (`AccountRootHelpers.cpp`): sponsor-aware counts with
-/// `featureSponsor`, the raw `OwnerCount` otherwise. Pseudo-accounts are not exempt.
-fn account_reserve_adj(view: &dyn ReadView, sle: &STObject, owner_delta: i64) -> u64 {
-    let owner = i64::from(sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0));
-    if !view.rules().enabled(&feature_ids::SPONSOR) {
-        let oc = (owner + owner_delta).clamp(0, i64::from(u32::MAX)) as u32;
-        return view.fees().account_reserve(oc, 1);
+/// `authorizeMPToken` holder path without `tfMPTUnauthorize`: creates `account`'s `MPToken`.
+pub(crate) fn mptoken_holder_create(
+    view: &mut dyn ApplyView,
+    prior_balance: u64,
+    mpt_id: &[u8; 24],
+    account: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let Some(acct) = read_account(view, account)? else {
+        return Ok(TER::TecInternal);
+    };
+    if crate::tx::sponsor::effective_owner_count(&acct) >= 2
+        && prior_balance < crate::helpers::account_reserve_apply(view, &acct, 1)
+    {
+        return Ok(TER::TecInsufficientReserve);
     }
-    let sponsored = i64::from(sle.get_u32(&sf::SPONSORED_OWNER_COUNT).unwrap_or(0));
-    let sponsoring = i64::from(sle.get_u32(&sf::SPONSORING_OWNER_COUNT).unwrap_or(0));
-    let oc = (owner + owner_delta - sponsored + sponsoring).clamp(0, i64::from(u32::MAX)) as u32;
-    let accounts = (i64::from(!sle.contains(&sf::SPONSOR))
-        + i64::from(sle.get_u32(&sf::SPONSORING_ACCOUNT_COUNT).unwrap_or(0)))
-    .clamp(0, i64::from(u32::MAX)) as u32;
-    view.fees().account_reserve(oc, accounts)
-}
-
-/// `ownerCount(sle)` (`AccountRootHelpers.cpp`): `OwnerCount - Sponsored + Sponsoring`.
-fn effective_owner_count(sle: &STObject) -> i64 {
-    i64::from(sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0))
-        - i64::from(sle.get_u32(&sf::SPONSORED_OWNER_COUNT).unwrap_or(0))
-        + i64::from(sle.get_u32(&sf::SPONSORING_OWNER_COUNT).unwrap_or(0))
+    let iss_k = Keylet::mptoken_issuance(mpt_id);
+    let issuer_is_account = match view.read(&iss_k)? {
+        Some(iss) => iss.get_account(&sf::ISSUER) == Some(*account),
+        None => true,
+    };
+    if issuer_is_account && view.rules().enabled(&feature_ids::LENDING_PROTOCOL) {
+        return Ok(TER::TecInternal);
+    }
+    let tok_k = Keylet::mptoken(&iss_k.key, account);
+    let Some(page) = crate::directory::owner_dir_add(view, account, tok_k.key)? else {
+        return Ok(TER::TecDirFull);
+    };
+    let mut tok = STObject::new();
+    tok.set_u16(
+        sf::LEDGER_ENTRY_TYPE,
+        xrpl_codec::LedgerEntryType::MPToken.as_u16(),
+    )?;
+    tok.set_u32(sf::FLAGS, 0)?;
+    tok.set_account(sf::ACCOUNT, *account)?;
+    tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(*mpt_id))?;
+    tok.set_u64(sf::OWNER_NODE, page)?;
+    view.insert(tok_k.key, tok)?;
+    crate::directory::adjust_owner_count(view, account, 1)?;
+    Ok(TER::TesSuccess)
 }
 
 /// `addEmptyHolding(ctx, account, priorBalance, asset)` for a transaction whose reserve is
@@ -1338,7 +1355,7 @@ pub(crate) fn add_empty_holding_unsponsored(
             if !fix340 && view.exists(&line_k)? {
                 return Ok(TER::TecDuplicate);
             }
-            if prior_balance < account_reserve_adj(view, &dst, 1) {
+            if prior_balance < crate::helpers::account_reserve_apply(view, &dst, 1) {
                 return Ok(TER::TecNoLineInsufReserve);
             }
             crate::helpers::trust_create(
@@ -1373,30 +1390,7 @@ pub(crate) fn add_empty_holding_unsponsored(
             if iss.get_account(&sf::ISSUER) == Some(*account) {
                 return Ok(TER::TesSuccess);
             }
-            // authorizeMPToken, holder path, no sponsor.
-            let Some(acct) = read_account(view, account)? else {
-                return Ok(TER::TecInternal);
-            };
-            if effective_owner_count(&acct) >= 2
-                && prior_balance < account_reserve_adj(view, &acct, 1)
-            {
-                return Ok(TER::TecInsufficientReserve);
-            }
-            let Some(page) = crate::directory::owner_dir_add(view, account, tok_k.key)? else {
-                return Ok(TER::TecDirFull);
-            };
-            let mut tok = STObject::new();
-            tok.set_u16(
-                sf::LEDGER_ENTRY_TYPE,
-                xrpl_codec::LedgerEntryType::MPToken.as_u16(),
-            )?;
-            tok.set_u32(sf::FLAGS, 0)?;
-            tok.set_account(sf::ACCOUNT, *account)?;
-            tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(*mpt_id))?;
-            tok.set_u64(sf::OWNER_NODE, page)?;
-            view.insert(tok_k.key, tok)?;
-            crate::directory::adjust_owner_count(view, account, 1)?;
-            Ok(TER::TesSuccess)
+            mptoken_holder_create(view, prior_balance, mpt_id, account)
         }
     }
 }
@@ -1606,6 +1600,48 @@ pub(crate) const TF_LOAN_UNIMPAIR: u32 = 0x0004_0000;
 /// `keylet::loan(id)`.
 pub(crate) fn loan_keylet(id: xrpl_crypto::Hash256) -> Keylet {
     Keylet::new(id, xrpl_codec::LedgerEntryType::Loan)
+}
+
+/// `keylet::loanBroker(id)`.
+pub(crate) fn broker_keylet(id: xrpl_crypto::Hash256) -> Keylet {
+    Keylet::new(id, xrpl_codec::LedgerEntryType::LoanBroker)
+}
+
+/// `keylet::vault(id)`.
+pub(crate) fn vault_keylet(id: xrpl_crypto::Hash256) -> Keylet {
+    Keylet::new(id, xrpl_codec::LedgerEntryType::Vault)
+}
+
+/// Required `AccountID` field lookup.
+pub(crate) fn required_account(
+    obj: &STObject,
+    field: &xrpl_codec::SField,
+) -> Result<AccountId, TxEngineError> {
+    obj.get_account(field)
+        .ok_or(TxEngineError::MissingField(field.name))
+}
+
+/// Required `Hash256` field lookup.
+pub(crate) fn required_h256(
+    obj: &STObject,
+    field: &xrpl_codec::SField,
+) -> Result<xrpl_crypto::Hash256, TxEngineError> {
+    obj.get_h256(field)
+        .ok_or(TxEngineError::MissingField(field.name))
+}
+
+/// Match `Number::power`'s multiplication order: decimal rounding is not associative.
+pub(crate) fn number_power(base: Number, exp: u32) -> Result<Number, TxEngineError> {
+    if exp < 2 {
+        return Ok(if exp == 0 { Number::ONE } else { base });
+    }
+    let half = number_power(base, exp / 2)?;
+    let square = half.mul_round(half, RoundingMode::ToNearest)?;
+    if exp.is_multiple_of(2) {
+        Ok(square)
+    } else {
+        square.mul_round(base, RoundingMode::ToNearest)
+    }
 }
 
 /// `hasExpired(view, exp, comparison)`: `Inclusive` is `parentCloseTime >= exp`,

@@ -95,27 +95,21 @@ impl Transactor for ConfidentialMPTSend {
             return Ok(cleanup);
         }
 
-        for (balance, delta) in [
-            (
-                sf::CONFIDENTIAL_BALANCE_SPENDING,
-                sf::SENDER_ENCRYPTED_AMOUNT,
-            ),
-            (sf::ISSUER_ENCRYPTED_BALANCE, sf::ISSUER_ENCRYPTED_AMOUNT),
-            (sf::AUDITOR_ENCRYPTED_BALANCE, sf::AUDITOR_ENCRYPTED_AMOUNT),
-        ] {
-            let Some(ct) = tx.get_vl(&delta) else {
-                if delta == sf::AUDITOR_ENCRYPTED_AMOUNT {
-                    continue;
-                }
-                return Ok(TER::TecInternal);
-            };
-            let Some(next) = sender
-                .get_vl(&balance)
-                .and_then(|old| homomorphic_subtract(old, ct))
-            else {
-                return Ok(TER::TecInternal);
-            };
-            sender.set_vl(balance, next.to_vec())?;
+        let ter = homomorphic_update_fields(
+            &mut sender,
+            tx,
+            [
+                (
+                    sf::CONFIDENTIAL_BALANCE_SPENDING,
+                    sf::SENDER_ENCRYPTED_AMOUNT,
+                ),
+                (sf::ISSUER_ENCRYPTED_BALANCE, sf::ISSUER_ENCRYPTED_AMOUNT),
+                (sf::AUDITOR_ENCRYPTED_BALANCE, sf::AUDITOR_ENCRYPTED_AMOUNT),
+            ],
+            homomorphic_subtract,
+        )?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
         for (balance, delta, key_field) in [
             (
@@ -222,12 +216,9 @@ fn check_send(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {
     ) else {
         return Ok(TER::TecNoPermission);
     };
-    if view
-        .rules()
-        .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
-        && [&sender, &dest].into_iter().any(|tok| {
-            !is_issuer_mirror_current(&iss, tok) || !is_auditor_mirror_current(&iss, tok)
-        })
+    if [&sender, &dest]
+        .into_iter()
+        .any(|tok| !mirrors_current_if_enabled(view, &iss, tok))
     {
         return Ok(TER::TecNoPermission);
     }

@@ -262,7 +262,7 @@ impl Transactor for TransactionProposalCreate {
         let inner_ter = preflight_tx(
             ctx.rules,
             proposed,
-            ApplyFlags::DRY_RUN,
+            ApplyFlags::DRY_RUN | ApplyFlags::PROPOSAL,
             ctx.network_id,
             None,
         );

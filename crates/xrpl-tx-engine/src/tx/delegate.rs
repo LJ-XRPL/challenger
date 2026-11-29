@@ -5,13 +5,16 @@ use std::collections::BTreeSet;
 use xrpl_codec::{sf, LedgerEntryType, STObject};
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add};
+use crate::directory::owner_dir_add;
 use crate::error::TxEngineError;
-use crate::helpers::{account_reserve_apply, delegate_delete_sle, is_pseudo_account, read_account};
+use crate::helpers::{delegate_delete_sle, is_pseudo_account, read_account};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{
     is_delegable_tx, ApplyContext, PreclaimContext, PreflightContext, Transactor,
+};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve, effective_tx_reserve_sponsor,
 };
 use crate::view::ApplyView;
 
@@ -129,8 +132,10 @@ impl Transactor for DelegateSet {
             return Ok(TER::TecInternal);
         }
 
-        if ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_owner, 1) {
-            return Ok(TER::TecInsufficientReserve);
+        let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_owner);
+        let ter = check_new_object_reserve(ctx, &sle_owner, sponsor.as_ref())?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
 
         let Some(owner_page) = owner_dir_add(ctx.view, &acct, delegate_k.key)? else {
@@ -148,9 +153,12 @@ impl Transactor for DelegateSet {
         sle.set_array(sf::PERMISSIONS, perms.clone())?;
         sle.set_u64(sf::OWNER_NODE, owner_page)?;
         sle.set_u64(sf::DESTINATION_NODE, dest_page)?;
+        if let Some(s) = sponsor {
+            sle.set_account(sf::SPONSOR, s)?;
+        }
 
         ctx.view.insert(delegate_k.key, sle)?;
-        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+        adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), 1)?;
         Ok(TER::TesSuccess)
     }
 }

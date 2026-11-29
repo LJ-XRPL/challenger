@@ -7,7 +7,7 @@ use xrpl_codec::{sf, LedgerEntryType, STAmount, STObject};
 use xrpl_crypto::{Hash256, HashPrefix, PublicKey};
 
 use crate::amendments::{feature_ids, Rules};
-use crate::directory::{adjust_owner_count, owner_dir_add, owner_dir_remove};
+use crate::directory::{owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
 use crate::flags::{
     LSF_DISALLOW_INCOMING_PAY_CHAN, TF_CLOSE, TF_PAYMENT_CHANNEL_CLAIM_MASK, TF_RENEW,
@@ -20,6 +20,9 @@ use crate::helpers::{
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve, effective_tx_reserve_sponsor,
+};
 use crate::view::{ApplyView, ReadView};
 
 fn xrp_drops(amt: Option<STAmount>) -> Option<u64> {
@@ -214,12 +217,13 @@ impl Transactor for PaymentChannelCreate {
             }
         }
 
+        let reserve_sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle);
         if ctx.view.rules().enabled(&feature_ids::SPONSOR) {
-            let req_reserve = account_reserve_apply(ctx.view, &sle, 1);
-            if ctx.pre_fee_balance < req_reserve {
-                return Ok(TER::TecInsufficientReserve);
+            let ter = check_new_object_reserve(ctx, &sle, reserve_sponsor.as_ref())?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
             }
-            let delta = if ctx.tx.contains(&sf::SPONSOR) { 0 } else { 1 };
+            let delta = if reserve_sponsor.is_some() { 0 } else { 1 };
             let source_reserve = account_reserve_apply(ctx.view, &sle, delta);
             if ctx.pre_fee_balance < amt_drops || ctx.pre_fee_balance - amt_drops < source_reserve {
                 return Ok(TER::TecUnfunded);
@@ -270,6 +274,10 @@ impl Transactor for PaymentChannelCreate {
         };
         slep.set_u64(sf::DESTINATION_NODE, dst_node)?;
 
+        if let Some(sponsor) = reserve_sponsor {
+            slep.set_account(sf::SPONSOR, sponsor)?;
+        }
+
         ctx.view.insert(paychan_k.key, slep)?;
 
         let cur_bal = xrp_drops(sle.get_amount(&sf::BALANCE)).unwrap_or(0);
@@ -278,7 +286,7 @@ impl Transactor for PaymentChannelCreate {
         }
         sle.set_amount(sf::BALANCE, STAmount::xrp(cur_bal - amt_drops)?)?;
         ctx.view.update(acct_k.key, sle)?;
-        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+        adjust_owner_count_sponsored(ctx.view, &acct, reserve_sponsor.as_ref(), 1)?;
 
         Ok(TER::TesSuccess)
     }

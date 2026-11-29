@@ -3,7 +3,9 @@
 use xrpl_codec::{sf, Issue, LedgerEntryType, SField, STObject, TransactionType};
 use xrpl_crypto::AccountId;
 
-use super::{sponsor_account_reserve_with_adjustment, tx_reserve_sponsor, xrp_field};
+use super::{
+    effective_owner_count, sponsor_account_reserve_with_adjustment, tx_reserve_sponsor, xrp_field,
+};
 use crate::amendments::feature_ids;
 use crate::error::TxEngineError;
 use crate::flags::{
@@ -263,10 +265,15 @@ impl Transactor for SponsorshipTransfer {
             {
                 return Ok(TER::TecInsufficientReserve);
             }
+            let before = effective_owner_count(&sponsor);
             if !change_count(&mut sponsor, sponsoring_field, delta)? {
                 return Ok(TER::TecInternal);
             }
+            let after = effective_owner_count(&sponsor);
             ctx.view.update(new_key.key, sponsor)?;
+            if is_object {
+                ctx.view.adjust_owner_count_hook(&new, before, after);
+            }
             if let Some(mut budget) = budget.filter(|_| is_object) {
                 if !change_count(&mut budget, sf::REMAINING_OWNER_COUNT, -owner_delta)? {
                     return Ok(TER::TefInternal);
@@ -302,10 +309,15 @@ impl Transactor for SponsorshipTransfer {
             let Some(mut sponsor) = ctx.view.peek(&old_key)? else {
                 return Ok(TER::TefInternal);
             };
+            let before = effective_owner_count(&sponsor);
             if !change_count(&mut sponsor, sponsoring_field, -delta)? {
                 return Ok(TER::TecInternal);
             }
+            let after = effective_owner_count(&sponsor);
             ctx.view.update(old_key.key, sponsor)?;
+            if is_object {
+                ctx.view.adjust_owner_count_hook(&old, before, after);
+            }
         }
         if is_object && (old.is_none() || new.is_none()) {
             let Some(mut owner_sle) = ctx.view.peek(&owner_key)? else {
@@ -316,10 +328,13 @@ impl Transactor for SponsorshipTransfer {
             } else {
                 -owner_delta
             };
+            let before = effective_owner_count(&owner_sle);
             if !change_count(&mut owner_sle, sf::SPONSORED_OWNER_COUNT, owner_change)? {
                 return Ok(TER::TecInternal);
             }
+            let after = effective_owner_count(&owner_sle);
             ctx.view.update(owner_key.key, owner_sle)?;
+            ctx.view.adjust_owner_count_hook(&owner, before, after);
         }
         ctx.view.update(key.key, sle)?;
         Ok(TER::TesSuccess)

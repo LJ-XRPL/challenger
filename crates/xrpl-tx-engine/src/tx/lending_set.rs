@@ -7,10 +7,10 @@ use super::lending_assets::{
     account_send, add_empty_holding_unsponsored, adjust_imprecise_number, adjust_vault_balances,
     asset_issuer, associate_asset_fields, associate_broker_asset, check_deep_frozen,
     check_frozen_asset, direct_send_no_fee_mpt, has_expired, holding_exists, max_mpt_amount,
-    minimum_broker_cover, number_field, require_auth, round_to_asset_scale, set_number_field,
-    tenth_bips_of_value, vault_asset, vault_base_scale, vault_open_limit, vault_scale,
-    vault_version, xrp_drops, AuthType, VaultBalanceChange, LOAN_NUMBER_FIELDS,
-    VAULT_NUMBER_FIELDS,
+    minimum_broker_cover, number_field, number_power as power, require_auth, required_account,
+    required_h256, round_to_asset_scale, set_number_field, tenth_bips_of_value, vault_asset,
+    vault_base_scale, vault_open_limit, vault_scale, vault_version, xrp_drops, AuthType,
+    VaultBalanceChange, LOAN_NUMBER_FIELDS, VAULT_NUMBER_FIELDS,
 };
 use super::vault::VaultVersion;
 use crate::amendments::feature_ids;
@@ -95,13 +95,11 @@ fn schedule(tx: &STObject) -> (u32, u32, u32) {
 }
 
 fn account_id(obj: &STObject, field: SField) -> Result<AccountId, TxEngineError> {
-    obj.get_account(&field)
-        .ok_or(TxEngineError::MissingField(field.name))
+    required_account(obj, &field)
 }
 
 fn hash_id(obj: &STObject, field: SField) -> Result<Hash256, TxEngineError> {
-    obj.get_h256(&field)
-        .ok_or(TxEngineError::MissingField(field.name))
+    required_h256(obj, &field)
 }
 
 fn borrower(tx: &STObject, account: AccountId, owner: AccountId) -> AccountId {
@@ -302,7 +300,7 @@ impl Transactor for LoanSet {
         {
             return TER::TemMalformed;
         }
-        if !inner && counter_sig.is_none() {
+        if !inner && !ctx.flags.contains(ApplyFlags::PROPOSAL) && counter_sig.is_none() {
             return TER::TemBadSigner;
         }
         if !key.is_empty() && !(key.len() == 33 && matches!(key[0], 2 | 3 | 0xed)) {
@@ -374,20 +372,6 @@ impl Transactor for LoanSet {
 
     fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
         originate(ctx.view, ctx.tx, ctx.pre_fee_balance)
-    }
-}
-
-// Match Number::power's multiplication order: decimal rounding is not associative.
-fn power(base: Number, exponent: u32) -> Result<Number, TxEngineError> {
-    if exponent <= 1 {
-        return Ok(if exponent == 0 { Number::ONE } else { base });
-    }
-    let half = power(base, exponent / 2)?;
-    let square = half.mul_round(half, NEAR)?;
-    if exponent.is_multiple_of(2) {
-        Ok(square)
-    } else {
-        square.mul_round(base, NEAR)
     }
 }
 
