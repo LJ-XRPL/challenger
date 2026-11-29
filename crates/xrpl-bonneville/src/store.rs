@@ -20,8 +20,8 @@ use crate::log::{
     encode_record, list_segment_files, padded_len, Loc, Log, FLAG_TOMBSTONE, MAX_BLOB_LEN,
     MAX_SEGMENT_BYTES, SEG_HEADER_LEN,
 };
-use crate::tree::{BulkBuilder, LeafOp, UpdateOut};
-use crate::util::mask_key;
+use crate::tree::{Built, BulkBuilder, LeafOp, UpdateOut};
+use crate::util::{mask_key, remove_if_exists};
 use crate::{
     FlatStateConfig, FlatStats, Hash, HashIndexMode, Key, NodeId, RecoveryReport, SyncMode,
 };
@@ -103,17 +103,23 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<File, FlatStateError> {
     }
 }
 
-/// `account_hash` and sequence carried by a raw `rippled` ledger header
-/// (118 bytes, or 150 with the trailing ledger hash). Other lengths are stored
-/// opaquely and not checked.
+/// `account_hash` and sequence carried by a `rippled` ledger header:
+/// raw 118-byte, 122-byte `LWR\0`-prefixed, or 150-byte hashed form.
+/// Other lengths are stored opaquely and not checked.
 pub(crate) fn parse_header(header_raw: &[u8]) -> Option<(u32, Hash)> {
-    if header_raw.len() != xrpl_shamap::LEDGER_HEADER_RAW_LEN
-        && header_raw.len() != xrpl_shamap::LEDGER_HEADER_HASHED_LEN
+    let body = if header_raw.len() == xrpl_shamap::LEDGER_HEADER_PREFIXED_LEN
+        && header_raw.starts_with(b"LWR\0")
     {
+        &header_raw[4..]
+    } else if header_raw.len() == xrpl_shamap::LEDGER_HEADER_RAW_LEN
+        || header_raw.len() == xrpl_shamap::LEDGER_HEADER_HASHED_LEN
+    {
+        header_raw
+    } else {
         return None;
-    }
-    let seq = u32::from_be_bytes(header_raw[0..4].try_into().expect("4 bytes"));
-    let account_hash: Hash = header_raw[76..108].try_into().expect("32 bytes");
+    };
+    let seq = u32::from_be_bytes(body[0..4].try_into().expect("4 bytes"));
+    let account_hash: Hash = body[76..108].try_into().expect("32 bytes");
     Some((seq, account_hash))
 }
 
@@ -452,30 +458,91 @@ impl FlatState {
         created_inner: Vec<u32>,
         created_leaf: Vec<u32>,
     ) {
-        match self.cfg.hash_index {
-            HashIndexMode::Off => {}
-            HashIndexMode::Recent => {
-                for &n in &created_inner {
-                    self.index.insert_inner(&self.arena, n);
-                }
-                for &l in &created_leaf {
-                    self.index.insert_leaf(&self.arena, l);
-                }
+        if self.cfg.hash_index != HashIndexMode::Off {
+            for &n in &created_inner {
+                self.index.insert_inner(&self.arena, n);
+            }
+            for &l in &created_leaf {
+                self.index.insert_leaf(&self.arena, l);
+            }
+            if self.cfg.hash_index == HashIndexMode::Recent {
                 version.created_inner = created_inner;
                 version.created_leaf = created_leaf;
-            }
-            HashIndexMode::Full => {
-                for &n in &created_inner {
-                    self.index.insert_inner(&self.arena, n);
-                }
-                for &l in &created_leaf {
-                    self.index.insert_leaf(&self.arena, l);
-                }
             }
         }
         self.versions.push_back(version);
         while self.versions.len() > self.cfg.retention as usize {
             self.drop_oldest();
+        }
+    }
+
+    /// Publishes an incremental tree update produced by [`Arena::apply`].
+    pub(crate) fn publish_update(
+        &mut self,
+        seq: u32,
+        out: UpdateOut,
+        root_hash: Hash,
+        objects: u64,
+        inner_nodes: u64,
+        header: Vec<u8>,
+    ) {
+        self.publish(
+            Version {
+                seq,
+                root: out.root,
+                root_hash,
+                objects,
+                inner_nodes,
+                header,
+                garbage_inner: out.garbage_inner,
+                garbage_leaf: out.garbage_leaf,
+                created_inner: Vec::new(),
+                created_leaf: Vec::new(),
+            },
+            out.created_inner,
+            out.created_leaf,
+        );
+    }
+
+    /// Publishes a full base ledger produced by [`BulkBuilder::finish`].
+    pub(crate) fn publish_base(
+        &mut self,
+        seq: u32,
+        built: Built,
+        root_hash: Hash,
+        header: Vec<u8>,
+    ) {
+        let version = Version {
+            seq,
+            root: built.root,
+            root_hash,
+            objects: built.leaves,
+            inner_nodes: built.inner,
+            header,
+            garbage_inner: Vec::new(),
+            garbage_leaf: Vec::new(),
+            created_inner: Vec::new(),
+            created_leaf: Vec::new(),
+        };
+        let created_inner = match self.cfg.hash_index {
+            HashIndexMode::Full => {
+                self.index_everything();
+                Vec::new()
+            }
+            // The base ledger's nodes are not "recent"; only its root is reachable by hash.
+            HashIndexMode::Recent if built.root != NIL => vec![built.root],
+            _ => Vec::new(),
+        };
+        self.publish(version, created_inner, Vec::new());
+    }
+
+    fn rollback_apply(&mut self, out: &UpdateOut, rolled_seg: Option<(u32, u32)>) {
+        self.arena.rollback(out);
+        if let Some((seg, prev_active)) = rolled_seg {
+            if self.log.seg(seg).is_some_and(|s| s.len == SEG_HEADER_LEN) {
+                let _ = self.log.remove_segment(seg);
+                self.log.active = prev_active;
+            }
         }
     }
 
@@ -628,7 +695,9 @@ impl FlatState {
                 None => {}
             }
         }
+        let prev_active = self.log.active;
         let (seg, start) = self.log.reserve(batch_len, seq)?;
+        let rolled_seg = (seg != 0 && seg != prev_active).then_some((seg, prev_active));
         let mut buf: Vec<u8> = Vec::with_capacity(batch_len as usize);
         let mut ops: Vec<LeafOp> = Vec::with_capacity(order.len());
         let mut undo: Vec<(Key, Loc)> = Vec::with_capacity(order.len());
@@ -673,7 +742,7 @@ impl FlatState {
         let root_hash = self.hash_of_root(out.root);
         if let Some(expected) = expected_root {
             if expected != root_hash {
-                self.arena.rollback(&out);
+                self.rollback_apply(&out, rolled_seg);
                 return Err(FlatStateError::RootMismatch {
                     seq,
                     expected,
@@ -685,9 +754,7 @@ impl FlatState {
             self.latest().map_or((0, 0, ZERO_HASH), |v| {
                 (v.objects, v.inner_nodes, v.root_hash)
             });
-        let objects = prev_objects + out.created_leaf.len() as u64 - out.garbage_leaf.len() as u64;
-        let inner_nodes =
-            prev_inner + out.created_inner.len() as u64 - out.garbage_inner.len() as u64;
+        let (objects, inner_nodes) = out.counts(prev_objects, prev_inner);
 
         // Records, then journal entry, then fsync.
         let entry = Entry {
@@ -722,7 +789,7 @@ impl FlatState {
             Ok(())
         })();
         if let Err(e) = written {
-            self.arena.rollback(&out);
+            self.rollback_apply(&out, rolled_seg);
             // Cut the entry off again so a later restart cannot adopt a ledger
             // whose commit was reported as failed.
             self.journal.len = journal_mark;
@@ -738,29 +805,13 @@ impl FlatState {
             s.live_bytes += live_added;
             s.tomb_bytes += tomb_added;
         }
-        let UpdateOut {
-            root: new_root,
-            created_inner,
-            created_leaf,
-            garbage_inner,
-            garbage_leaf,
-            ..
-        } = out;
-        self.publish(
-            Version {
-                seq,
-                root: new_root,
-                root_hash,
-                objects,
-                inner_nodes,
-                header: header_raw.to_vec(),
-                garbage_inner,
-                garbage_leaf,
-                created_inner: Vec::new(),
-                created_leaf: Vec::new(),
-            },
-            created_inner,
-            created_leaf,
+        self.publish_update(
+            seq,
+            out,
+            root_hash,
+            objects,
+            inner_nodes,
+            header_raw.to_vec(),
         );
 
         self.since_checkpoint += 1;
@@ -945,29 +996,7 @@ impl FlatState {
             sync_dir(&self.cfg.dir)?;
         }
 
-        let version = Version {
-            seq,
-            root: built.root,
-            root_hash,
-            objects: built.leaves,
-            inner_nodes: built.inner,
-            header: header_raw.to_vec(),
-            garbage_inner: Vec::new(),
-            garbage_leaf: Vec::new(),
-            created_inner: Vec::new(),
-            created_leaf: Vec::new(),
-        };
-        match self.cfg.hash_index {
-            HashIndexMode::Full => {
-                self.index_everything();
-                self.publish(version, Vec::new(), Vec::new());
-            }
-            // The base ledger's nodes are not "recent"; only its root is reachable by hash.
-            HashIndexMode::Recent if built.root != NIL => {
-                self.publish(version, vec![built.root], Vec::new());
-            }
-            _ => self.publish(version, Vec::new(), Vec::new()),
-        }
+        self.publish_base(seq, built, root_hash, header_raw.to_vec());
         self.checkpoint()?;
         Ok(root_hash)
     }
@@ -995,10 +1024,7 @@ impl FlatState {
             self.log.remove_segment(id)?;
         }
         self.log.forget_all();
-        match std::fs::remove_file(self.cfg.dir.join(CHECKPOINT_FILE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+        remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
         self.checkpoint_seq = None;
         self.checkpoint_bytes = 0;
         self.journal.len = journal_len;
@@ -1080,3 +1106,64 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<FlatState>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_header_supports_raw_prefixed_and_hashed() {
+        let mut raw = vec![0u8; xrpl_shamap::LEDGER_HEADER_RAW_LEN];
+        raw[0..4].copy_from_slice(&42u32.to_be_bytes());
+        raw[76..108].copy_from_slice(&[0xAB; 32]);
+        assert_eq!(parse_header(&raw), Some((42, [0xAB; 32])));
+
+        let mut prefixed = Vec::with_capacity(xrpl_shamap::LEDGER_HEADER_PREFIXED_LEN);
+        prefixed.extend_from_slice(b"LWR\0");
+        prefixed.extend_from_slice(&raw);
+        assert_eq!(parse_header(&prefixed), Some((42, [0xAB; 32])));
+
+        let mut bad_prefix = prefixed.clone();
+        bad_prefix[0] = b'X';
+        assert_eq!(parse_header(&bad_prefix), None);
+
+        let mut hashed = raw.clone();
+        hashed.extend_from_slice(&[0x11; 32]);
+        assert_eq!(parse_header(&hashed), Some((42, [0xAB; 32])));
+    }
+
+    #[test]
+    fn apply_ledger_rollback_removes_rolled_empty_segment_on_root_mismatch() {
+        let dir =
+            std::env::temp_dir().join(format!("bonneville-rollback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::Never;
+        cfg.segment_bytes = 4096;
+        let mut st = FlatState::create(cfg).unwrap();
+
+        let blob = vec![0x55u8; 3000];
+        st.apply_ledger(1, &[], &[([1u8; 32], Some(blob.clone()))])
+            .unwrap();
+        let active_before = st.log.active;
+        assert_ne!(active_before, 0);
+        assert_eq!(st.log.ids().len(), 1);
+
+        // Build a 122-byte LWR\0-prefixed header with a wrong account_hash and a batch
+        // large enough to roll to a new segment.
+        let mut bad_hdr = vec![0u8; xrpl_shamap::LEDGER_HEADER_PREFIXED_LEN];
+        bad_hdr[0..4].copy_from_slice(b"LWR\0");
+        bad_hdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        bad_hdr[80..112].copy_from_slice(&[0xFF; 32]);
+
+        let err = st
+            .apply_ledger(2, &bad_hdr, &[([2u8; 32], Some(blob))])
+            .unwrap_err();
+        assert!(matches!(err, FlatStateError::RootMismatch { seq: 2, .. }));
+        assert_eq!(st.log.active, active_before);
+        assert_eq!(st.log.ids().len(), 1);
+        assert_eq!(list_segment_files(&dir).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

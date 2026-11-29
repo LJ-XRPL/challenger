@@ -456,18 +456,19 @@ impl Arena {
         }
     }
 
-    /// Returns `true` if `l` is within the leaf slab high-water mark.
+    /// Returns `true` if `l` is within the leaf slab high-water mark and not on the free list.
     #[inline]
     pub(crate) fn is_valid_leaf_ref(&self, l: u32) -> bool {
-        l < self.leaves.len()
+        l < self.leaves.len() && !self.leaves.is_free(l)
     }
 
-    /// Returns `true` if `n` encodes a valid inner slab class (`0..16`) and index within that slab's high-water mark.
+    /// Returns `true` if `n` encodes a valid inner slab class (`0..16`), an index within that
+    /// slab's high-water mark, and is not on the free list.
     #[inline]
     pub(crate) fn is_valid_inner_ref(&self, n: u32) -> bool {
         let class = (n >> CLASS_SHIFT) as usize;
         let idx = n & INDEX_MASK;
-        class < 16 && idx < self.inner[class].len()
+        class < 16 && idx < self.inner[class].len() && !self.inner[class].is_free(idx)
     }
 
     /// Validates all live inner node masks and child references after restoring from a checkpoint.
@@ -491,18 +492,9 @@ impl Arena {
                 for slot in view.expand() {
                     match slot {
                         Slot::Empty => {}
-                        Slot::Leaf(c) => {
-                            if !self.is_valid_leaf_ref(c) || self.leaves.is_free(c) {
-                                return false;
-                            }
-                        }
-                        Slot::Inner(c) => {
-                            let c_class = (c >> CLASS_SHIFT) as usize;
-                            let c_idx = c & INDEX_MASK;
-                            if !self.is_valid_inner_ref(c) || self.inner[c_class].is_free(c_idx) {
-                                return false;
-                            }
-                        }
+                        Slot::Leaf(c) if !self.is_valid_leaf_ref(c) => return false,
+                        Slot::Inner(c) if !self.is_valid_inner_ref(c) => return false,
+                        Slot::Leaf(_) | Slot::Inner(_) => {}
                     }
                 }
             }
@@ -526,7 +518,9 @@ mod tests {
         assert_eq!(a.leaves.live(), 2);
         a.free_leaf(l1);
         assert!(a.leaves.is_free(l1));
+        assert!(!a.is_valid_leaf_ref(l1));
         assert!(!a.leaves.is_free(l2));
+        assert!(a.is_valid_leaf_ref(l2));
         assert_eq!(a.leaves.live(), 1);
         let l3 = a.alloc_leaf(&[3u8; 32], Loc::new(2, 32, 48));
         assert_eq!(l3, l1, "freed entry is reused");
@@ -561,6 +555,8 @@ mod tests {
         assert_eq!(hashes[15], [9u8; 32]);
         assert_eq!(hashes[1], [0u8; 32]);
         a.free_inner(child);
+        assert!(!a.is_valid_inner_ref(child));
+        assert!(a.is_valid_inner_ref(n));
         let mut count = 0;
         a.for_each_inner(|_| count += 1);
         assert_eq!(count, 1);

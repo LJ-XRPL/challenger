@@ -53,3 +53,7 @@ pub enum NodeStoreError {
     #[error("internal lock poisoned")]
     LockPoisoned,
 }
+
+pub(crate) fn lock<T>(res: std::sync::LockResult<T>) -> Result<T, NodeStoreError> {
+    res.map_err(|_| NodeStoreError::LockPoisoned)
+}

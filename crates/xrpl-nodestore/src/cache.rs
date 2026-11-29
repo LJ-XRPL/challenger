@@ -117,40 +117,28 @@ where
             return;
         }
 
-        if self.map.len() >= self.capacity {
-            if let Some(lru_idx) = self.tail {
-                self.unlink(lru_idx);
-                if let Some(old) = self.entries[lru_idx].take() {
-                    self.map.remove(&old.key);
-                }
-                self.entries[lru_idx] = Some(Entry {
-                    key: key.clone(),
-                    value,
-                    prev: None,
-                    next: None,
-                });
-                self.map.insert(key, lru_idx);
-                self.push_front(lru_idx);
-                return;
+        let entry = Some(Entry {
+            key: key.clone(),
+            value,
+            prev: None,
+            next: None,
+        });
+        let idx = if let Some(lru_idx) = (self.map.len() >= self.capacity)
+            .then_some(self.tail)
+            .flatten()
+        {
+            self.unlink(lru_idx);
+            if let Some(old) = self.entries[lru_idx].take() {
+                self.map.remove(&old.key);
             }
-        }
-
-        let idx = if let Some(free_idx) = self.free.pop() {
-            self.entries[free_idx] = Some(Entry {
-                key: key.clone(),
-                value,
-                prev: None,
-                next: None,
-            });
+            self.entries[lru_idx] = entry;
+            lru_idx
+        } else if let Some(free_idx) = self.free.pop() {
+            self.entries[free_idx] = entry;
             free_idx
         } else {
             let new_idx = self.entries.len();
-            self.entries.push(Some(Entry {
-                key: key.clone(),
-                value,
-                prev: None,
-                next: None,
-            }));
+            self.entries.push(entry);
             new_idx
         };
         self.map.insert(key, idx);

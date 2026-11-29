@@ -1,6 +1,17 @@
 //! Small shared helpers: nibble math, hex, little-endian encode/decode.
 
+use std::io;
+use std::path::Path;
+
 use crate::Key;
+
+/// Removes `path` if it exists; ignores `NotFound`.
+pub(crate) fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
 
 /// Upper-case hex of a byte slice (used in error messages only).
 pub(crate) fn hex(bytes: &[u8]) -> String {

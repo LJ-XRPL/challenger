@@ -294,10 +294,7 @@ impl FlatState {
         }
         self.checkpoint_with(Some(&remap), true)?;
         for &id in &sources {
-            match std::fs::remove_file(segment_path(&dir, id)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
+            crate::util::remove_if_exists(&segment_path(&dir, id))?;
         }
         if self.durable() {
             crate::journal::sync_dir(&dir)?;
