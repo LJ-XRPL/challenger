@@ -1089,16 +1089,16 @@
 
           <div class="card">
             <div class="section-head">
-              <h2 class="section-title">Zero-Trust Local RPC (Laptop / Desktop)</h2>
+              <h2 class="section-title">Desktop Local RPC (No Terminal Needed)</h2>
               <span class="pill">Direct P2P</span>
             </div>
-            <p style="margin:0;font-size:0.82rem;color:var(--mute);line-height:1.48;">
-              Run a real <code>127.0.0.1:5005</code> JSON-RPC server that peers directly with XRPL hubs (no relay) and verifies every proof locally:
+            <p style="margin:0 0 0.75rem;font-size:0.82rem;color:var(--mute);line-height:1.48;">
+              Want a local <code>127.0.0.1:5005</code> XRPL JSON-RPC for wallets or dev tools with zero relay? Download the prebuilt app for Mac, Windows, or Linux—no Rust required:
             </p>
-            <pre class="code-box" id="cli-cmd">cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
-challenger-light</pre>
+            <a class="btn-primary" href="https://github.com/LJ-XRPL/challenger/releases/latest" target="_blank" rel="noopener" style="display:flex;align-items:center;justify-content:center;text-decoration:none;width:100%;">Download for Mac / Windows / Linux</a>
+            <pre class="code-box" id="cli-cmd">curl -fsSL https://raw.githubusercontent.com/LJ-XRPL/challenger/main/scripts/install-light.sh | sh</pre>
             <div class="copy-row">
-              <span class="mono muted" style="font-size:0.66rem;">XRPL/2.3 TLS · Zero DB</span>
+              <span class="mono muted" style="font-size:0.66rem;">No Rust needed · Direct XRPL/2.3 TLS</span>
               <button type="button" class="btn-secondary" data-copy="cli-cmd">Copy</button>
             </div>
           </div>
