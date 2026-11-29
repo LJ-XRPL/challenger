@@ -1,9 +1,10 @@
 //! `LoanPay` (`ttLOAN_PAY = 84`).
 //!
 //! Repay a loan using the post-cleanup devnet rules.
-use xrpl_codec::{sf, Issue, LedgerEntryType, RoundingMode, STAmount, STObject};
+use xrpl_codec::{sf, Issue, RoundingMode, STAmount, STObject};
 use xrpl_crypto::{AccountId, Hash256};
 
+use crate::amendments::feature_ids;
 use crate::error::TxEngineError;
 use crate::flags::TF_UNIVERSAL_MASK;
 use crate::helpers::ripple_credit;
@@ -19,11 +20,12 @@ use super::lending::lending_features;
 use super::lending_assets::{
     account_holds, account_send, add_empty_holding_unsponsored, adjust_imprecise_number,
     adjust_vault_balances, asset_issuer, associate_asset_fields, associate_broker_asset,
-    check_deep_frozen, check_frozen_asset, credit_to_posterior_available_scale,
-    credit_to_posterior_broker_cover_scale, direct_send_no_fee_mpt, is_payment_late,
-    max_mpt_amount, minimum_broker_cover, number_field, require_auth, round_to_asset_scale,
-    scale_of, set_number_field, tenth_bips_of_value, vault_asset, vault_scale, vault_version,
-    AuthType, VaultBalanceChange, LOAN_NUMBER_FIELDS, LSF_LOAN_IMPAIRED, VAULT_NUMBER_FIELDS,
+    broker_keylet, check_deep_frozen, check_frozen_asset, credit_to_posterior_available_scale,
+    credit_to_posterior_broker_cover_scale, direct_send_no_fee_mpt, is_payment_late, loan_keylet,
+    max_mpt_amount, minimum_broker_cover, number_field, number_power as power, require_auth,
+    round_to_asset_scale, scale_of, set_number_field, tenth_bips_of_value, vault_asset,
+    vault_keylet, vault_scale, vault_version, AuthType, VaultBalanceChange, LOAN_NUMBER_FIELDS,
+    LSF_LOAN_IMPAIRED, VAULT_NUMBER_FIELDS,
 };
 use super::lending_manage::{set_u32_default, unimpair_loan};
 use super::vault::VaultVersion;
@@ -57,13 +59,12 @@ fn payment_scale(loan: &STObject) -> i32 {
 }
 
 fn broker_vault(view: &dyn ReadView, loan: &STObject) -> Option<[(Hash256, STObject); 2]> {
-    let read = |id, ty| view.read(&Keylet::new(id, ty)).ok().flatten();
     let broker_id = loan.get_h256(&sf::LOAN_BROKER_ID)?;
-    let broker = read(broker_id, LedgerEntryType::LoanBroker)?;
+    let broker = view.read(&broker_keylet(broker_id)).ok()??;
     let vault_id = broker.get_h256(&sf::VAULT_ID)?;
     Some([
         (broker_id, broker),
-        (vault_id, read(vault_id, LedgerEntryType::Vault)?),
+        (vault_id, view.read(&vault_keylet(vault_id)).ok()??),
     ])
 }
 
@@ -116,10 +117,7 @@ impl Transactor for LoanPay {
         }
         let estimate = || -> Option<u64> {
             let (id, _, amount) = payment_input(ctx.tx).ok()?;
-            let loan = ctx
-                .view
-                .read(&Keylet::new(id, LedgerEntryType::Loan))
-                .ok()??;
+            let loan = ctx.view.read(&loan_keylet(id)).ok()??;
             if payments_remaining(&loan) <= PAYMENTS_PER_FEE as u32
                 || is_payment_late(ctx.view, &loan)
             {
@@ -160,13 +158,20 @@ impl Transactor for LoanPay {
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
         let check = || -> Result<TER, TxEngineError> {
             let (id, borrower, amount) = payment_input(ctx.tx)?;
-            let Some(loan) = ctx.view.read(&Keylet::new(id, LedgerEntryType::Loan))? else {
+            let Some(loan) = ctx.view.read(&loan_keylet(id))? else {
                 return Ok(TER::TecNoEntry);
             };
-            if loan.get_account(&sf::BORROWER) != Some(borrower)
-                || (ctx.tx.is_flag(OVERPAYMENT) && !loan.is_flag(ALLOW_OVERPAYMENT))
-            {
+            if loan.get_account(&sf::BORROWER) != Some(borrower) {
                 return Ok(TER::TecNoPermission);
+            }
+            if ctx.tx.is_flag(OVERPAYMENT) && !loan.is_flag(ALLOW_OVERPAYMENT) {
+                return Ok(
+                    if ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_1_3) {
+                        TER::TecNoPermission
+                    } else {
+                        TER::TemInvalidFlag
+                    },
+                );
             }
             if payments_remaining(&loan) == 0
                 || number_field(&loan, &sf::PRINCIPAL_OUTSTANDING)?.is_zero()
@@ -202,7 +207,7 @@ impl Transactor for LoanPay {
 
     fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
         let (id, borrower, amount) = payment_input(ctx.tx)?;
-        let Some(mut loan) = ctx.view.peek(&Keylet::new(id, LedgerEntryType::Loan))? else {
+        let Some(mut loan) = ctx.view.peek(&loan_keylet(id))? else {
             return Ok(TER::TefBadLedger);
         };
         let Some([(broker_id, mut broker), (vault_id, mut vault)]) = broker_vault(ctx.view, &loan)
@@ -224,7 +229,16 @@ impl Transactor for LoanPay {
         let debt = number_field(&broker, &sf::DEBT_TOTAL)?;
         let cover = number_field(&broker, &sf::COVER_AVAILABLE)?;
         let cover_rate = broker.get_u32(&sf::COVER_RATE_MINIMUM).unwrap_or_default();
-        let min_cover = minimum_broker_cover(debt, cover_rate, &vault)?;
+        let min_cover = if view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0) {
+            minimum_broker_cover(debt, cover_rate, &vault)?
+        } else {
+            round_to_asset_scale(
+                asset,
+                tenth_bips_of_value(debt, cover_rate, UP)?,
+                payment_scale(&loan),
+                UP,
+            )?
+        };
         let pay_owner = cover >= min_cover
             && check_deep_frozen(view, &owner, &asset)?.is_tes_success()
             && require_auth(view, &asset, &owner, AuthType::StrongAuth)?.is_tes_success();
@@ -344,16 +358,30 @@ impl Transactor for LoanPay {
         {
             return Ok(TER::TesSuccess);
         }
-        if !broker_payment.is_zero() && payee == borrower {
-            let Some(balance) = view
-                .read(&Keylet::account(&payee))?
-                .and_then(|sle| sle.get_amount(&sf::BALANCE))
-            else {
-                return Ok(TER::TefBadLedger);
-            };
-            let ter = add_empty_holding_unsponsored(view, &payee, balance.mantissa(), &asset)?;
-            if !ter.is_tes_success() && ter != TER::TecDuplicate {
-                return Ok(ter);
+        let skip_payee_auth = view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0);
+        if !skip_payee_auth && !vault_payment.is_zero() {
+            require_success!(require_auth(
+                view,
+                &asset,
+                &vault_account,
+                AuthType::StrongAuth
+            )?);
+        }
+        if !broker_payment.is_zero() {
+            if payee == borrower {
+                let Some(balance) = view
+                    .read(&Keylet::account(&payee))?
+                    .and_then(|sle| sle.get_amount(&sf::BALANCE))
+                else {
+                    return Ok(TER::TefBadLedger);
+                };
+                let ter = add_empty_holding_unsponsored(view, &payee, balance.mantissa(), &asset)?;
+                if !ter.is_tes_success() && ter != TER::TecDuplicate {
+                    return Ok(ter);
+                }
+            }
+            if !skip_payee_auth {
+                require_success!(require_auth(view, &asset, &payee, AuthType::StrongAuth)?);
             }
         }
         let receivers = [(vault_account, vault_payment), (payee, broker_payment)];
@@ -538,20 +566,6 @@ impl Installment {
 
 fn payments_remaining(loan: &STObject) -> u32 {
     loan.get_u32(&sf::PAYMENT_REMAINING).unwrap_or_default()
-}
-
-/// Match Number.cpp's multiplication order; each product rounds independently.
-fn power(base: Number, exp: u32) -> Result<Number, TxEngineError> {
-    if exp < 2 {
-        return Ok(if exp == 0 { Number::ONE } else { base });
-    }
-    let half = power(base, exp / 2)?;
-    let square = half.mul_round(half, NEAR)?;
-    if exp.is_multiple_of(2) {
-        Ok(square)
-    } else {
-        square.mul_round(base, NEAR)
-    }
 }
 
 fn last_due(loan: &STObject) -> u32 {
@@ -914,7 +928,7 @@ mod tests {
     use crate::tx::lending_tests::{
         apply, create_broker, devnet_rules, env_with, seed, tx, xrp_balance, Env,
     };
-    use xrpl_codec::TransactionType;
+    use xrpl_codec::{LedgerEntryType, TransactionType};
 
     const LOAN: Hash256 = Hash256([0x84; 32]);
 

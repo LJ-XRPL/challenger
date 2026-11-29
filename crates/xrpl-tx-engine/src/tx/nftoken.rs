@@ -369,17 +369,18 @@ fn get_page_for_token(
         }
     }
 
-    view.insert(np_keylet.key, np.clone())?;
-
     cp.set_array(sf::NFTOKENS, STArray(carr))?;
     cp.set_h256(sf::PREVIOUS_PAGE_MIN, np_keylet.key)?;
-    view.update(target_key, cp.clone())?;
-
-    let _ = adjust_owner_count(view, owner, 1)?;
 
     if first.key < np_keylet.key {
+        view.insert(np_keylet.key, np.clone())?;
+        view.update(target_key, cp)?;
+        let _ = adjust_owner_count(view, owner, 1)?;
         Ok(Some((np_keylet.key, np)))
     } else {
+        view.insert(np_keylet.key, np)?;
+        view.update(target_key, cp.clone())?;
+        let _ = adjust_owner_count(view, owner, 1)?;
         Ok(Some((target_key, cp)))
     }
 }
@@ -654,18 +655,21 @@ fn remove_token_from_page(
 
     if !arr.is_empty() {
         curr_sle.set_array(sf::NFTOKENS, STArray(arr))?;
-        view.update(curr_key, curr_sle.clone())?;
-
         let mut cnt: i32 = 0;
-        if let Some((prev_key, prev_sle)) = prev {
-            if merge_pages(view, prev_key, prev_sle, curr_key, &mut curr_sle)? {
-                cnt += 1;
+        if prev.is_some() || next.is_some() {
+            view.update(curr_key, curr_sle.clone())?;
+            if let Some((prev_key, prev_sle)) = prev {
+                if merge_pages(view, prev_key, prev_sle, curr_key, &mut curr_sle)? {
+                    cnt += 1;
+                }
             }
-        }
-        if let Some((next_key, mut next_sle)) = next {
-            if merge_pages(view, curr_key, curr_sle, next_key, &mut next_sle)? {
-                cnt += 1;
+            if let Some((next_key, mut next_sle)) = next {
+                if merge_pages(view, curr_key, curr_sle, next_key, &mut next_sle)? {
+                    cnt += 1;
+                }
             }
+        } else {
+            view.update(curr_key, curr_sle)?;
         }
         if cnt != 0 {
             let _ = adjust_owner_count(view, owner, -cnt)?;
@@ -1793,26 +1797,19 @@ impl NFTokenAcceptOffer {
         Ok(insert_ter)
     }
 
-    fn accept_offer(
+    fn accept_offer_fields(
         view: &mut dyn ApplyView,
         acct: &AccountId,
-        offer: &STObject,
+        is_sell: bool,
+        owner: AccountId,
+        nftoken_id: Hash256,
+        mut amount: STAmount,
     ) -> Result<TER, TxEngineError> {
-        let is_sell = offer.is_flag(LSF_SELL_NFTOKEN);
-        let owner = offer
-            .get_account(&sf::OWNER)
-            .ok_or(TxEngineError::MissingField("Owner"))?;
         let (seller, buyer) = if is_sell {
             (owner, *acct)
         } else {
             (*acct, owner)
         };
-        let nftoken_id = offer
-            .get_h256(&sf::NFTOKEN_ID)
-            .ok_or(TxEngineError::MissingField("NFTokenID"))?;
-        let mut amount = offer
-            .get_amount(&sf::AMOUNT)
-            .ok_or(TxEngineError::MissingField("Amount"))?;
 
         if !amount.is_zero() {
             let fee = nft_get_transfer_fee(&nftoken_id);
@@ -2163,14 +2160,14 @@ impl Transactor for NFTokenAcceptOffer {
         let bo_id = ctx.tx.get_h256(&sf::NFTOKEN_BUY_OFFER);
         let so_id = ctx.tx.get_h256(&sf::NFTOKEN_SELL_OFFER);
 
-        let bo = match bo_id {
+        let mut bo = match bo_id {
             Some(id) => ctx
                 .view
                 .peek(&Keylet::new(id, LedgerEntryType::NFTokenOffer))?
                 .map(|sle| (id, sle)),
             None => None,
         };
-        let so = match so_id {
+        let mut so = match so_id {
             Some(id) => ctx
                 .view
                 .peek(&Keylet::new(id, LedgerEntryType::NFTokenOffer))?
@@ -2180,17 +2177,23 @@ impl Transactor for NFTokenAcceptOffer {
 
         if ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_1_3) {
             let mut found_expired = false;
-            if let Some((id, ref sle)) = bo {
-                if has_expired(ctx.view, sle.get_u32(&sf::EXPIRATION)) {
-                    if !nftoken_offer_delete(ctx.view, id, sle.clone())?.is_tes_success() {
+            if bo
+                .as_ref()
+                .is_some_and(|(_, sle)| has_expired(ctx.view, sle.get_u32(&sf::EXPIRATION)))
+            {
+                if let Some((id, sle)) = bo.take() {
+                    if !nftoken_offer_delete(ctx.view, id, sle)?.is_tes_success() {
                         return Ok(TER::TecInternal);
                     }
                     found_expired = true;
                 }
             }
-            if let Some((id, ref sle)) = so {
-                if has_expired(ctx.view, sle.get_u32(&sf::EXPIRATION)) {
-                    if !nftoken_offer_delete(ctx.view, id, sle.clone())?.is_tes_success() {
+            if so
+                .as_ref()
+                .is_some_and(|(_, sle)| has_expired(ctx.view, sle.get_u32(&sf::EXPIRATION)))
+            {
+                if let Some((id, sle)) = so.take() {
+                    if !nftoken_offer_delete(ctx.view, id, sle)?.is_tes_success() {
                         return Ok(TER::TecInternal);
                     }
                     found_expired = true;
@@ -2201,31 +2204,40 @@ impl Transactor for NFTokenAcceptOffer {
             }
         }
 
-        if let Some((id, sle)) = bo.clone() {
+        let extract_offer = |sle: &STObject| -> Result<_, TxEngineError> {
+            Ok((
+                sle.is_flag(LSF_SELL_NFTOKEN),
+                sle.get_account(&sf::OWNER)
+                    .ok_or(TxEngineError::MissingField("Owner"))?,
+                sle.get_h256(&sf::NFTOKEN_ID)
+                    .ok_or(TxEngineError::MissingField("NFTokenID"))?,
+                sle.get_amount(&sf::AMOUNT)
+                    .ok_or(TxEngineError::MissingField("Amount"))?,
+            ))
+        };
+        let bo_fields = match &bo {
+            Some((_, sle)) => Some(extract_offer(sle)?),
+            None => None,
+        };
+        let so_fields = match &so {
+            Some((_, sle)) => Some(extract_offer(sle)?),
+            None => None,
+        };
+
+        if let Some((id, sle)) = bo.take() {
             if !nftoken_offer_delete(ctx.view, id, sle)?.is_tes_success() {
                 return Ok(TER::TecInternal);
             }
         }
-        if let Some((id, sle)) = so.clone() {
+        if let Some((id, sle)) = so.take() {
             if !nftoken_offer_delete(ctx.view, id, sle)?.is_tes_success() {
                 return Ok(TER::TecInternal);
             }
         }
 
-        if let (Some((_bid, bo_sle)), Some((_sid, so_sle))) = (&bo, &so) {
-            let buyer = bo_sle
-                .get_account(&sf::OWNER)
-                .ok_or(TxEngineError::MissingField("Owner"))?;
-            let seller = so_sle
-                .get_account(&sf::OWNER)
-                .ok_or(TxEngineError::MissingField("Owner"))?;
-            let nftoken_id = so_sle
-                .get_h256(&sf::NFTOKEN_ID)
-                .ok_or(TxEngineError::MissingField("NFTokenID"))?;
-            let mut amount = bo_sle
-                .get_amount(&sf::AMOUNT)
-                .ok_or(TxEngineError::MissingField("Amount"))?;
-
+        if let (Some((_, buyer, _, mut amount)), Some((_, seller, nftoken_id, _))) =
+            (bo_fields, so_fields)
+        {
             if let Some(cut) = ctx.tx.get_amount(&sf::NFTOKEN_BROKER_FEE) {
                 if !cut.is_zero() {
                     let r = Self::pay(ctx.view, &buyer, &acct, &cut)?;
@@ -2260,11 +2272,8 @@ impl Transactor for NFTokenAcceptOffer {
             return Self::transfer_nftoken(ctx.view, &buyer, &seller, &nftoken_id);
         }
 
-        if let Some((_bid, bo_sle)) = bo {
-            return Self::accept_offer(ctx.view, &acct, &bo_sle);
-        }
-        if let Some((_sid, so_sle)) = so {
-            return Self::accept_offer(ctx.view, &acct, &so_sle);
+        if let Some((is_sell, owner, nftoken_id, amount)) = bo_fields.or(so_fields) {
+            return Self::accept_offer_fields(ctx.view, &acct, is_sell, owner, nftoken_id, amount);
         }
 
         Ok(TER::TecInternal)

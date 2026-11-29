@@ -51,17 +51,14 @@ impl Transactor for ConfidentialMPTClawback {
             return TER::TemMalformed;
         };
         for (acct, no_account) in [(account, TER::TerNoAccount), (holder, TER::TecNoTarget)] {
-            match ctx.view.exists(&Keylet::account(&acct)) {
-                Ok(true) => {}
-                Ok(false) => return no_account,
-                Err(_) => return TER::TefInternal,
+            if let Err(ter) = check_account_exists(ctx.view, &acct, no_account) {
+                return ter;
             }
         }
         let iss_k = Keylet::mptoken_issuance(&id.0);
-        let iss = match ctx.view.read(&iss_k) {
-            Ok(Some(iss)) => iss,
-            Ok(None) => return TER::TecObjectNotFound,
-            Err(_) => return TER::TefInternal,
+        let iss = match read_entry_or(ctx.view, &iss_k, TER::TecObjectNotFound) {
+            Ok(iss) => iss,
+            Err(ter) => return ter,
         };
         if iss.get_account(&sf::ISSUER) != Some(account) {
             return TER::TefInternal;
@@ -73,10 +70,13 @@ impl Transactor for ConfidentialMPTClawback {
         {
             return TER::TecNoPermission;
         }
-        let tok = match ctx.view.read(&Keylet::mptoken(&iss_k.key, &holder)) {
-            Ok(Some(tok)) => tok,
-            Ok(None) => return TER::TecObjectNotFound,
-            Err(_) => return TER::TefInternal,
+        let tok = match read_entry_or(
+            ctx.view,
+            &Keylet::mptoken(&iss_k.key, &holder),
+            TER::TecObjectNotFound,
+        ) {
+            Ok(tok) => tok,
+            Err(ter) => return ter,
         };
         let (Some(issuer_balance), true) = (
             tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE),
@@ -137,14 +137,7 @@ impl Transactor for ConfidentialMPTClawback {
             };
             tok.set_vl(sf::AUDITOR_ENCRYPTED_BALANCE, auditor_zero.to_vec())?;
         }
-        if ctx
-            .view
-            .rules()
-            .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
-        {
-            set_issuer_mirror_current(&iss, &mut tok)?;
-            set_auditor_mirror_epoch(&iss, &mut tok)?;
-        }
+        stamp_mirror_epochs_if_enabled(ctx.view, &iss, &mut tok)?;
         let (Some(confidential), Some(total)) = (
             iss.get_u64(&sf::CONFIDENTIAL_OUTSTANDING_AMOUNT)
                 .unwrap_or(0)

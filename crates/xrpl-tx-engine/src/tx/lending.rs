@@ -3,19 +3,15 @@
 //!
 //! Wired so far: `LoanBrokerSet` (74) and `LoanDelete` (81).
 
-use xrpl_codec::{sf, Hash192, Issue, LedgerEntryType, RoundingMode, STAmount, STNumber, STObject};
+use xrpl_codec::{sf, Issue, LedgerEntryType, RoundingMode, STAmount, STNumber, STObject};
 use xrpl_crypto::{AccountId, Hash256};
 
 use crate::amendments::{feature_ids, Rules};
 use crate::directory::{adjust_owner_count, owner_dir_add};
 use crate::error::TxEngineError;
-use crate::flags::lsf_mptoken_issuance::{LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED};
-use crate::flags::{
-    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE, TF_UNIVERSAL,
-};
-use crate::helpers::{
-    account_reserve_apply, is_frozen, is_mpt_frozen, trust_create, TrustCreateParams,
-};
+use crate::flags::lsf_mptoken_issuance::LSF_MPT_CAN_TRANSFER;
+use crate::flags::{LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, TF_UNIVERSAL};
+use crate::helpers::account_reserve_apply;
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
@@ -243,54 +239,8 @@ pub(crate) fn can_add_holding(view: &dyn ReadView, asset: &Issue) -> Result<TER,
     }
 }
 
-/// `checkFrozen(view, account, asset)` (`TokenHelpers.cpp`): `tecFROZEN` for IOUs,
-/// `tecLOCKED` for MPTs.
-///
-/// The MPT branch of `isFrozen` also recurses through vault-share issuances
-/// (`isVaultPseudoAccountFrozen`). A vault's asset can never be issued by a pseudo-account
-/// (`VaultCreate` returns `tecWRONG_ASSET`), so for vault assets that recursion is always
-/// `false`. If the issuance does look like a vault share, this returns an error instead of
-/// silently diverging.
-fn check_frozen(
-    view: &dyn ReadView,
-    account: &AccountId,
-    asset: &Issue,
-) -> Result<TER, TxEngineError> {
-    match asset {
-        Issue::Xrp => Ok(TER::TesSuccess),
-        Issue::Iou { currency, issuer } => Ok(if is_frozen(view, account, currency, issuer)? {
-            TER::TecFrozen
-        } else {
-            TER::TesSuccess
-        }),
-        Issue::Mpt { mpt_id } => {
-            if is_mpt_frozen(view, account, mpt_id)? {
-                return Ok(TER::TecLocked);
-            }
-            if view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT) {
-                if let Some(iss) = view.read(&Keylet::mptoken_issuance(mpt_id))? {
-                    let share_like = iss.contains(&sf::REFERENCE_HOLDING)
-                        || match iss.get_account(&sf::ISSUER) {
-                            Some(issuer) => view
-                                .read(&Keylet::account(&issuer))?
-                                .is_some_and(|a| a.contains(&sf::VAULT_ID)),
-                            None => false,
-                        };
-                    if share_like {
-                        return Err(TxEngineError::CorruptLedgerState(
-                            "vault asset is a vault-share MPT; checkFrozen recursion not ported"
-                                .to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok(TER::TesSuccess)
-        }
-    }
-}
-
 /// `createPseudoAccount(view, pseudoOwnerKey, ownerField)` (`AccountRootHelpers.cpp`).
-fn create_pseudo_account(
+pub(crate) fn create_pseudo_account(
     view: &mut dyn ApplyView,
     pseudo_owner_key: &Hash256,
     owner_field: xrpl_codec::SField,
@@ -318,113 +268,6 @@ fn create_pseudo_account(
     sle.set_h256(owner_field, *pseudo_owner_key)?;
     view.insert(Keylet::account(&account_id).key, sle)?;
     Ok(Ok(account_id))
-}
-
-/// `addEmptyHolding(ctx, accountID, priorBalance, asset)` (`RippleStateHelpers.cpp` /
-/// `MPTokenHelpers.cpp`), for a holder that is a freshly created pseudo-account. A
-/// pseudo-account is never the transaction's `Account`, so there is no reserve sponsor
-/// (`getEffectiveTxReserveSponsor`).
-fn add_empty_holding(
-    view: &mut dyn ApplyView,
-    account: &AccountId,
-    prior_balance: u64,
-    asset: &Issue,
-) -> Result<TER, TxEngineError> {
-    match asset {
-        Issue::Xrp => Ok(TER::TesSuccess),
-        Issue::Iou { currency, issuer } => {
-            if account == issuer {
-                return Ok(TER::TesSuccess);
-            }
-            let line_k = Keylet::ripple_state(issuer, account, currency);
-            let fix340 = view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0);
-            if fix340 && view.exists(&line_k)? {
-                return Ok(TER::TecDuplicate);
-            }
-            let Some(sle_src) = view.read(&Keylet::account(issuer))? else {
-                return Ok(TER::TefInternal);
-            };
-            if sle_src.is_flag(LSF_GLOBAL_FREEZE) {
-                return Ok(TER::TecFrozen);
-            }
-            let Some(sle_dst) = view.read(&Keylet::account(account))? else {
-                return Ok(TER::TefInternal);
-            };
-            if !sle_src.is_flag(LSF_DEFAULT_RIPPLE) {
-                return Ok(if fix340 {
-                    TER::TerNoRipple
-                } else {
-                    TER::TecInternal
-                });
-            }
-            if !fix340 && view.exists(&line_k)? {
-                return Ok(TER::TecDuplicate);
-            }
-            // checkReserve(..., {.ownerCountDelta = 1}, tecNO_LINE_INSUF_RESERVE): rippled's
-            // accountReserve does not exempt pseudo-accounts.
-            let oc = sle_dst.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-            let reserve = view.fees().account_reserve(oc.saturating_add(1), 1);
-            if prior_balance < reserve {
-                return Ok(TER::TecNoLineInsufReserve);
-            }
-            trust_create(
-                view,
-                &TrustCreateParams {
-                    src: *issuer,
-                    dst: *account,
-                    currency: *currency,
-                    balance: STAmount::zero_iou(*currency, AccountId::NO_ACCOUNT)?,
-                    limit: STAmount::zero_iou(*currency, *account)?,
-                    auth: false,
-                    no_ripple: true,
-                    freeze: false,
-                    deep_freeze: false,
-                    quality_in: 0,
-                    quality_out: 0,
-                },
-            )
-        }
-        Issue::Mpt { mpt_id } => {
-            let iss_k = Keylet::mptoken_issuance(mpt_id);
-            let Some(iss) = view.read(&iss_k)? else {
-                return Ok(TER::TefInternal);
-            };
-            if iss.is_flag(LSF_MPT_LOCKED) {
-                return Ok(TER::TefInternal);
-            }
-            let tok_k = Keylet::mptoken(&iss_k.key, account);
-            if view.exists(&tok_k)? {
-                return Ok(TER::TecDuplicate);
-            }
-            let issuer = iss.get_account(&sf::ISSUER);
-            if issuer == Some(*account) {
-                return Ok(TER::TesSuccess);
-            }
-            // authorizeMPToken, holder path.
-            let Some(sle_acct) = view.read(&Keylet::account(account))? else {
-                return Ok(TER::TecInternal);
-            };
-            let oc = sle_acct.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-            if oc >= 2 {
-                let reserve = view.fees().account_reserve(oc.saturating_add(1), 1);
-                if prior_balance < reserve {
-                    return Ok(TER::TecInsufficientReserve);
-                }
-            }
-            let Some(page) = owner_dir_add(view, account, tok_k.key)? else {
-                return Ok(TER::TecDirFull);
-            };
-            let mut sle_tok = STObject::new();
-            sle_tok.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())?;
-            sle_tok.set_u32(sf::FLAGS, 0)?;
-            sle_tok.set_account(sf::ACCOUNT, *account)?;
-            sle_tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(*mpt_id))?;
-            sle_tok.set_u64(sf::OWNER_NODE, page)?;
-            view.insert(tok_k.key, sle_tok)?;
-            let _ = adjust_owner_count(view, account, 1)?;
-            Ok(TER::TesSuccess)
-        }
-    }
 }
 
 /// `validNumericRange(value, max, min)`.
@@ -630,7 +473,12 @@ impl Transactor for LoanBrokerSet {
             Err(ter) => return Ok(ter),
         };
 
-        let ter = add_empty_holding(ctx.view, &pseudo_id, ctx.pre_fee_balance, &vault_asset)?;
+        let ter = super::lending_assets::add_empty_holding_unsponsored(
+            ctx.view,
+            &pseudo_id,
+            ctx.pre_fee_balance,
+            &vault_asset,
+        )?;
         if !ter.is_tes_success() {
             return Ok(ter);
         }
@@ -729,7 +577,7 @@ fn loan_broker_set_preclaim(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineEr
         let vault_pseudo = sle_vault
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
-        let ter = check_frozen(ctx.view, &vault_pseudo, &asset)?;
+        let ter = super::lending_assets::check_frozen_asset(ctx.view, &vault_pseudo, &asset)?;
         if !ter.is_tes_success() {
             return Ok(ter);
         }

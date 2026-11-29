@@ -58,17 +58,10 @@ impl Transactor for ConfidentialMPTConvertBack {
         ) else {
             return TER::TemMalformed;
         };
-        let iss_k = Keylet::mptoken_issuance(&id.0);
-        let iss = match ctx.view.read(&iss_k) {
-            Ok(Some(iss)) => iss,
-            Ok(None) => return TER::TecObjectNotFound,
-            Err(_) => return TER::TefInternal,
+        let (iss_k, iss) = match read_confidential_issuance(ctx.view, &id.0, true) {
+            Ok(v) => v,
+            Err(ter) => return ter,
         };
-        if !iss.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE)
-            || !iss.contains(&sf::ISSUER_ENCRYPTION_KEY)
-        {
-            return TER::TecNoPermission;
-        }
         let requires_auditor = iss.contains(&sf::AUDITOR_ENCRYPTION_KEY);
         if requires_auditor != tx.contains(&sf::AUDITOR_ENCRYPTED_AMOUNT) {
             return TER::TecNoPermission;
@@ -76,10 +69,13 @@ impl Transactor for ConfidentialMPTConvertBack {
         if iss.get_account(&sf::ISSUER) == Some(holder) {
             return TER::TefInternal;
         }
-        let tok = match ctx.view.read(&Keylet::mptoken(&iss_k.key, &holder)) {
-            Ok(Some(tok)) => tok,
-            Ok(None) => return TER::TecObjectNotFound,
-            Err(_) => return TER::TefInternal,
+        let tok = match read_entry_or(
+            ctx.view,
+            &Keylet::mptoken(&iss_k.key, &holder),
+            TER::TecObjectNotFound,
+        ) {
+            Ok(tok) => tok,
+            Err(ter) => return ter,
         };
         let (Some(holder_key), Some(spending), true) = (
             tok.get_vl(&sf::HOLDER_ENCRYPTION_KEY),
@@ -88,12 +84,7 @@ impl Transactor for ConfidentialMPTConvertBack {
         ) else {
             return TER::TecNoPermission;
         };
-        if ctx
-            .view
-            .rules()
-            .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
-            && !(is_issuer_mirror_current(&iss, &tok) && is_auditor_mirror_current(&iss, &tok))
-        {
+        if !mirrors_current_if_enabled(ctx.view, &iss, &tok) {
             return TER::TecNoPermission;
         }
         if requires_auditor && !tok.contains(&sf::AUDITOR_ENCRYPTED_BALANCE) {
@@ -116,10 +107,9 @@ impl Transactor for ConfidentialMPTConvertBack {
             sequence_proxy(tx),
             tok.get_u32(&sf::CONFIDENTIAL_BALANCE_VERSION).unwrap_or(0),
         );
-        let valid_amount = check_revealed_amount(tx, amount, holder_key, &iss);
-        let valid_proof =
-            verify_convert_back_proof(proof, holder_key, spending, commitment, amount, &context);
-        if valid_amount && valid_proof {
+        if check_revealed_amount(tx, amount, holder_key, &iss)
+            && verify_convert_back_proof(proof, holder_key, spending, commitment, amount, &context)
+        {
             TER::TesSuccess
         } else {
             TER::TecBadProof
@@ -158,27 +148,21 @@ impl Transactor for ConfidentialMPTConvertBack {
         };
         set_default_u64(&mut tok, sf::MPT_AMOUNT, public)?;
         set_default_u64(&mut iss, sf::CONFIDENTIAL_OUTSTANDING_AMOUNT, confidential)?;
-        for (balance, encrypted) in [
-            (
-                sf::CONFIDENTIAL_BALANCE_SPENDING,
-                sf::HOLDER_ENCRYPTED_AMOUNT,
-            ),
-            (sf::ISSUER_ENCRYPTED_BALANCE, sf::ISSUER_ENCRYPTED_AMOUNT),
-            (sf::AUDITOR_ENCRYPTED_BALANCE, sf::AUDITOR_ENCRYPTED_AMOUNT),
-        ] {
-            let Some(delta) = tx.get_vl(&encrypted) else {
-                if encrypted == sf::AUDITOR_ENCRYPTED_AMOUNT {
-                    continue;
-                }
-                return Ok(TER::TecInternal);
-            };
-            let Some(diff) = tok
-                .get_vl(&balance)
-                .and_then(|old| homomorphic_subtract(old, delta))
-            else {
-                return Ok(TER::TecInternal);
-            };
-            tok.set_vl(balance, diff.to_vec())?;
+        let ter = homomorphic_update_fields(
+            &mut tok,
+            tx,
+            [
+                (
+                    sf::CONFIDENTIAL_BALANCE_SPENDING,
+                    sf::HOLDER_ENCRYPTED_AMOUNT,
+                ),
+                (sf::ISSUER_ENCRYPTED_BALANCE, sf::ISSUER_ENCRYPTED_AMOUNT),
+                (sf::AUDITOR_ENCRYPTED_BALANCE, sf::AUDITOR_ENCRYPTED_AMOUNT),
+            ],
+            homomorphic_subtract,
+        )?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
         increment_confidential_version(&mut tok)?;
         ctx.view.update(iss_k.key, iss)?;

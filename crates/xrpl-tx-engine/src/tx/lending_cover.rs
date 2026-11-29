@@ -1,7 +1,7 @@
 //! LoanBroker first-loss-capital transactors, ported from `rippled`'s
 //! `src/libxrpl/tx/transactors/lending/LoanBrokerCover*.cpp`.
 
-use xrpl_codec::{sf, LedgerEntryType, RoundingMode, STAmount, STObject};
+use xrpl_codec::{sf, RoundingMode, STAmount, STObject};
 use xrpl_crypto::AccountId;
 
 use crate::amendments::feature_ids;
@@ -11,35 +11,19 @@ use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::tx::amm_math::Number;
 use crate::tx::lending::{can_add_holding, lending_features};
-use crate::tx::lending_assets::add_empty_holding_unsponsored;
 use crate::tx::lending_assets::{
-    account_holds, account_send, amount_lt, asset_issuer, associate_broker_asset, can_transfer,
-    can_transfer_waive, can_withdraw, check_deep_frozen, check_deposit_freeze, check_frozen_asset,
+    account_holds, account_send, add_empty_holding_unsponsored, amount_lt, asset_issuer,
+    associate_broker_asset, broker_keylet, can_transfer, can_transfer_waive, can_withdraw,
+    check_deep_frozen, check_deposit_freeze, check_frozen_asset,
     check_optional_broker_cover_inflow, check_withdraw_freeze,
     credit_to_posterior_broker_cover_scale, debit_to_posterior_broker_cover_scale, do_withdraw,
     holding_exists, is_pseudo_account_id, minimum_broker_cover, number_field, remove_empty_holding,
-    require_auth, round_to_asset_scale, scale_of, set_number_field, tenth_bips_of_value,
-    vault_asset, vault_scale, vault_version, AuthType,
+    require_auth, required_account, round_to_asset_scale, scale_of, set_number_field,
+    tenth_bips_of_value, vault_asset, vault_keylet, vault_scale, vault_version, AuthType,
 };
 use crate::tx::sponsor::decrease_owner_count_for_object;
 use crate::tx::vault::VaultVersion;
 use crate::view::{ApplyView, ReadView};
-
-fn broker_keylet(id: xrpl_crypto::Hash256) -> Keylet {
-    Keylet::new(id, LedgerEntryType::LoanBroker)
-}
-
-fn vault_keylet(id: xrpl_crypto::Hash256) -> Keylet {
-    Keylet::new(id, LedgerEntryType::Vault)
-}
-
-fn required_account(
-    obj: &STObject,
-    field: &xrpl_codec::SField,
-) -> Result<AccountId, TxEngineError> {
-    obj.get_account(field)
-        .ok_or(TxEngineError::MissingField("AccountID field"))
-}
 
 fn tx_amount(tx: &STObject) -> Result<STAmount, TxEngineError> {
     tx.get_amount(&sf::AMOUNT)

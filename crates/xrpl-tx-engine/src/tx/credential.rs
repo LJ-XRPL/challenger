@@ -5,15 +5,17 @@
 use xrpl_codec::{sf, LedgerEntryType, STObject};
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add};
+use crate::directory::owner_dir_add;
 use crate::error::TxEngineError;
 use crate::flags::{LSF_ACCEPTED, TF_UNIVERSAL_MASK};
-use crate::helpers::{
-    account_reserve_apply, after_time, delete_credential_sle, is_pseudo_account, read_account,
-};
+use crate::helpers::{after_time, delete_credential_sle, is_pseudo_account, read_account};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve, decrease_owner_count_for_object,
+    effective_tx_reserve_sponsor,
+};
 use crate::view::{ApplyView, ReadView};
 
 /// Maximum byte length of `sfURI` on a credential (`Protocol.h::kMaxCredentialUriLength`).
@@ -131,8 +133,10 @@ impl Transactor for CredentialCreate {
         let Some(sle_issuer) = ctx.view.peek(&Keylet::account(&acct))? else {
             return Ok(TER::TefInternal);
         };
-        if ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_issuer, 1) {
-            return Ok(TER::TecInsufficientReserve);
+        let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_issuer);
+        let ter = check_new_object_reserve(ctx, &sle_issuer, sponsor.as_ref())?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
 
         sle_cred.set_account(sf::SUBJECT, subject)?;
@@ -141,12 +145,15 @@ impl Transactor for CredentialCreate {
         if let Some(uri) = ctx.tx.get_vl(&sf::URI) {
             sle_cred.set_vl(sf::URI, uri.to_vec())?;
         }
+        if let Some(s) = sponsor {
+            sle_cred.set_account(sf::SPONSOR, s)?;
+        }
 
         let Some(issuer_page) = owner_dir_add(ctx.view, &acct, cred_k.key)? else {
             return Ok(TER::TecDirFull);
         };
         sle_cred.set_u64(sf::ISSUER_NODE, issuer_page)?;
-        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+        adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), 1)?;
 
         if subject == acct {
             sle_cred.set_u32(sf::FLAGS, LSF_ACCEPTED)?;
@@ -250,8 +257,10 @@ impl Transactor for CredentialAccept {
             return Ok(TER::TefInternal);
         }
 
-        if ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_subject, 1) {
-            return Ok(TER::TecInsufficientReserve);
+        let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_subject);
+        let ter = check_new_object_reserve(ctx, &sle_subject, sponsor.as_ref())?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
         }
 
         let cred_k = Keylet::credential(&acct, &issuer, cred_type);
@@ -271,8 +280,12 @@ impl Transactor for CredentialAccept {
         }
 
         sle_cred.set_u32(sf::FLAGS, LSF_ACCEPTED)?;
-        crate::tx::sponsor::decrease_owner_count_for_object(ctx.view, &issuer, &sle_cred, 1)?;
-        let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+        decrease_owner_count_for_object(ctx.view, &issuer, &sle_cred, 1)?;
+        sle_cred.remove(&sf::SPONSOR);
+        if let Some(s) = sponsor {
+            sle_cred.set_account(sf::SPONSOR, s)?;
+        }
+        adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), 1)?;
         ctx.view.update(cred_k.key, sle_cred)?;
         Ok(TER::TesSuccess)
     }

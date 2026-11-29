@@ -6,18 +6,18 @@ use xrpl_codec::{sf, Issue, RoundingMode, STAmount, STObject};
 
 use crate::amendments::feature_ids;
 use crate::error::TxEngineError;
-use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::tx::amm_math::Number;
 use crate::tx::lending::lending_features;
 use crate::tx::lending_assets::{
     account_send, adjust_imprecise_number, adjust_vault_balances, asset_integral,
-    associate_asset_fields, associate_broker_asset, credit_to_posterior_available_scale,
-    has_expired, is_payment_late, loan_keylet, loan_vault_exposure, number_field,
-    round_to_asset_scale, set_number_field, tenth_bips_of_value, vault_asset, vault_scale,
-    vault_version, VaultBalanceChange, LOAN_NUMBER_FIELDS, LSF_LOAN_DEFAULT, LSF_LOAN_IMPAIRED,
-    TF_LOAN_DEFAULT, TF_LOAN_IMPAIR, TF_LOAN_UNIMPAIR, VAULT_NUMBER_FIELDS,
+    associate_asset_fields, associate_broker_asset, broker_keylet,
+    credit_to_posterior_available_scale, has_expired, is_payment_late, loan_keylet,
+    loan_vault_exposure, number_field, required_account, round_to_asset_scale, set_number_field,
+    tenth_bips_of_value, vault_asset, vault_keylet, vault_scale, vault_version, VaultBalanceChange,
+    LOAN_NUMBER_FIELDS, LSF_LOAN_DEFAULT, LSF_LOAN_IMPAIRED, TF_LOAN_DEFAULT, TF_LOAN_IMPAIR,
+    TF_LOAN_UNIMPAIR, VAULT_NUMBER_FIELDS,
 };
 use crate::tx::vault::VaultVersion;
 use crate::view::{ApplyView, ReadView};
@@ -26,14 +26,6 @@ const TF_UNIVERSAL: u32 = crate::flags::TF_UNIVERSAL;
 /// `tfLoanManageMask`.
 const TF_LOAN_MANAGE_MASK: u32 =
     !(TF_UNIVERSAL | TF_LOAN_DEFAULT | TF_LOAN_IMPAIR | TF_LOAN_UNIMPAIR);
-
-fn broker_keylet(id: xrpl_crypto::Hash256) -> Keylet {
-    Keylet::new(id, xrpl_codec::LedgerEntryType::LoanBroker)
-}
-
-fn vault_keylet(id: xrpl_crypto::Hash256) -> Keylet {
-    Keylet::new(id, xrpl_codec::LedgerEntryType::Vault)
-}
 
 fn min_number(a: Number, b: Number) -> Number {
     if b < a {
@@ -44,8 +36,7 @@ fn min_number(a: Number, b: Number) -> Number {
 }
 
 fn account_of(obj: &STObject) -> Result<xrpl_crypto::AccountId, TxEngineError> {
-    obj.get_account(&sf::ACCOUNT)
-        .ok_or(TxEngineError::MissingField("Account"))
+    required_account(obj, &sf::ACCOUNT)
 }
 
 pub(super) fn set_u32_default(

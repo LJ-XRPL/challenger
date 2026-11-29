@@ -51,6 +51,90 @@ fn confidential_transfer_enabled(ctx: &PreflightContext<'_>) -> TER {
     }
 }
 
+fn key_rotation_enabled(ctx: &PreflightContext<'_>) -> TER {
+    if !ctx
+        .rules
+        .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
+    {
+        return TER::TemDisabled;
+    }
+    confidential_transfer_enabled(ctx)
+}
+
+fn read_entry_or(view: &dyn ReadView, k: &Keylet, missing: TER) -> Result<STObject, TER> {
+    match view.read(k) {
+        Ok(Some(sle)) => Ok(sle),
+        Ok(None) => Err(missing),
+        Err(_) => Err(TER::TefInternal),
+    }
+}
+
+fn check_account_exists(view: &dyn ReadView, acct: &AccountId, missing: TER) -> Result<(), TER> {
+    match view.exists(&Keylet::account(acct)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(missing),
+        Err(_) => Err(TER::TefInternal),
+    }
+}
+
+fn read_confidential_issuance(
+    view: &dyn ReadView,
+    id: &[u8; 24],
+    require_issuer_key: bool,
+) -> Result<(Keylet, STObject), TER> {
+    let iss_k = Keylet::mptoken_issuance(id);
+    let iss = read_entry_or(view, &iss_k, TER::TecObjectNotFound)?;
+    if !iss.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE)
+        || (require_issuer_key && !iss.contains(&sf::ISSUER_ENCRYPTION_KEY))
+    {
+        return Err(TER::TecNoPermission);
+    }
+    Ok((iss_k, iss))
+}
+
+fn mirrors_current_if_enabled(view: &dyn ReadView, iss: &STObject, tok: &STObject) -> bool {
+    !view
+        .rules()
+        .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
+        || (is_issuer_mirror_current(iss, tok) && is_auditor_mirror_current(iss, tok))
+}
+
+fn stamp_mirror_epochs_if_enabled(
+    view: &dyn ReadView,
+    iss: &STObject,
+    tok: &mut STObject,
+) -> Result<(), TxEngineError> {
+    if view
+        .rules()
+        .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
+    {
+        set_issuer_mirror_current(iss, tok)?;
+        set_auditor_mirror_epoch(iss, tok)?;
+    }
+    Ok(())
+}
+
+fn homomorphic_update_fields(
+    sle: &mut STObject,
+    tx: &STObject,
+    pairs: [(SField, SField); 3],
+    op: fn(&[u8], &[u8]) -> Option<[u8; CIPHERTEXT_LEN]>,
+) -> Result<TER, TxEngineError> {
+    for (balance, encrypted) in pairs {
+        let Some(delta) = tx.get_vl(&encrypted) else {
+            if encrypted == sf::AUDITOR_ENCRYPTED_AMOUNT {
+                continue;
+            }
+            return Ok(TER::TecInternal);
+        };
+        let Some(next) = sle.get_vl(&balance).and_then(|old| op(old, delta)) else {
+            return Ok(TER::TecInternal);
+        };
+        sle.set_vl(balance, next.to_vec())?;
+    }
+    Ok(TER::TesSuccess)
+}
+
 /// Issuer encoded in an `MPTokenIssuanceID` (`MPTIssue::getIssuer`): bytes 4..24.
 fn mpt_id_issuer(mpt_id: &[u8; 24]) -> Option<AccountId> {
     AccountId::from_slice(&mpt_id[4..24]).ok()
@@ -265,34 +349,26 @@ impl Transactor for ConfidentialMPTConvert {
         ) else {
             return TER::TemMalformed;
         };
-        let iss_k = Keylet::mptoken_issuance(&id.0);
-        let iss = match ctx.view.read(&iss_k) {
-            Ok(Some(iss)) => iss,
-            Ok(None) => return TER::TecObjectNotFound,
-            Err(_) => return TER::TefInternal,
+        let (iss_k, iss) = match read_confidential_issuance(ctx.view, &id.0, true) {
+            Ok(v) => v,
+            Err(ter) => return ter,
         };
-        if !iss.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE)
-            || !iss.contains(&sf::ISSUER_ENCRYPTION_KEY)
-        {
-            return TER::TecNoPermission;
-        }
         if iss.get_account(&sf::ISSUER) == Some(account) {
             return TER::TefInternal;
         }
         if iss.contains(&sf::AUDITOR_ENCRYPTION_KEY) != tx.contains(&sf::AUDITOR_ENCRYPTED_AMOUNT) {
             return TER::TecNoPermission;
         }
-        let tok = match ctx.view.read(&Keylet::mptoken(&iss_k.key, &account)) {
-            Ok(Some(tok)) => tok,
-            Ok(None) => return TER::TecObjectNotFound,
-            Err(_) => return TER::TefInternal,
+        let tok = match read_entry_or(
+            ctx.view,
+            &Keylet::mptoken(&iss_k.key, &account),
+            TER::TecObjectNotFound,
+        ) {
+            Ok(tok) => tok,
+            Err(ter) => return ter,
         };
-        if ctx
-            .view
-            .rules()
-            .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
-            && tok.contains(&sf::ISSUER_ENCRYPTED_BALANCE)
-            && !(is_issuer_mirror_current(&iss, &tok) && is_auditor_mirror_current(&iss, &tok))
+        if tok.contains(&sf::ISSUER_ENCRYPTED_BALANCE)
+            && !mirrors_current_if_enabled(ctx.view, &iss, &tok)
         {
             return TER::TecNoPermission;
         }
@@ -362,33 +438,27 @@ impl Transactor for ConfidentialMPTConvert {
         set_default_u64(&mut tok, sf::MPT_AMOUNT, public)?;
         set_default_u64(&mut iss, sf::CONFIDENTIAL_OUTSTANDING_AMOUNT, confidential)?;
 
-        let auditor_ct = tx.get_vl(&sf::AUDITOR_ENCRYPTED_AMOUNT);
-        let has_spending = tok.contains(&sf::CONFIDENTIAL_BALANCE_SPENDING);
         match (
-            tok.get_vl(&sf::CONFIDENTIAL_BALANCE_INBOX),
-            tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE),
-            has_spending,
+            tok.contains(&sf::CONFIDENTIAL_BALANCE_INBOX),
+            tok.contains(&sf::ISSUER_ENCRYPTED_BALANCE),
+            tok.contains(&sf::CONFIDENTIAL_BALANCE_SPENDING),
         ) {
-            (Some(inbox), Some(issuer), true) => {
-                let (Some(inbox), Some(issuer)) = (
-                    homomorphic_add(holder_ct, inbox),
-                    homomorphic_add(issuer_ct, issuer),
-                ) else {
-                    return Ok(TER::TecInternal);
-                };
-                tok.set_vl(sf::CONFIDENTIAL_BALANCE_INBOX, inbox.to_vec())?;
-                tok.set_vl(sf::ISSUER_ENCRYPTED_BALANCE, issuer.to_vec())?;
-                if let Some(ct) = auditor_ct {
-                    let Some(sum) = tok
-                        .get_vl(&sf::AUDITOR_ENCRYPTED_BALANCE)
-                        .and_then(|mirror| homomorphic_add(ct, mirror))
-                    else {
-                        return Ok(TER::TecInternal);
-                    };
-                    tok.set_vl(sf::AUDITOR_ENCRYPTED_BALANCE, sum.to_vec())?;
+            (true, true, true) => {
+                let ter = homomorphic_update_fields(
+                    &mut tok,
+                    tx,
+                    [
+                        (sf::CONFIDENTIAL_BALANCE_INBOX, sf::HOLDER_ENCRYPTED_AMOUNT),
+                        (sf::ISSUER_ENCRYPTED_BALANCE, sf::ISSUER_ENCRYPTED_AMOUNT),
+                        (sf::AUDITOR_ENCRYPTED_BALANCE, sf::AUDITOR_ENCRYPTED_AMOUNT),
+                    ],
+                    homomorphic_add,
+                )?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
                 }
             }
-            (None, None, false) if !tok.contains(&sf::AUDITOR_ENCRYPTED_BALANCE) => {
+            (false, false, false) if !tok.contains(&sf::AUDITOR_ENCRYPTED_BALANCE) => {
                 let Some(zero) = tok
                     .get_vl(&sf::HOLDER_ENCRYPTION_KEY)
                     .and_then(|key| encrypt_canonical_zero(key, &account.0, &id.0))
@@ -399,17 +469,10 @@ impl Transactor for ConfidentialMPTConvert {
                 tok.set_vl(sf::ISSUER_ENCRYPTED_BALANCE, issuer_ct.to_vec())?;
                 tok.set_vl(sf::CONFIDENTIAL_BALANCE_SPENDING, zero.to_vec())?;
                 tok.remove(&sf::CONFIDENTIAL_BALANCE_VERSION);
-                if let Some(ct) = auditor_ct {
+                if let Some(ct) = tx.get_vl(&sf::AUDITOR_ENCRYPTED_AMOUNT) {
                     tok.set_vl(sf::AUDITOR_ENCRYPTED_BALANCE, ct.to_vec())?;
                 }
-                if ctx
-                    .view
-                    .rules()
-                    .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
-                {
-                    set_issuer_mirror_current(&iss, &mut tok)?;
-                    set_auditor_mirror_epoch(&iss, &mut tok)?;
-                }
+                stamp_mirror_epochs_if_enabled(ctx.view, &iss, &mut tok)?;
             }
             _ => return Ok(TER::TecInternal),
         }
@@ -450,26 +513,21 @@ impl Transactor for ConfidentialMPTMergeInbox {
         let Some(mpt_id) = ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID) else {
             return TER::TemMalformed;
         };
-        let iss_k = Keylet::mptoken_issuance(&mpt_id.0);
-        let Ok(sle_issuance) = ctx.view.read(&iss_k) else {
-            return TER::TefInternal;
+        let (iss_k, sle_issuance) = match read_confidential_issuance(ctx.view, &mpt_id.0, false) {
+            Ok(v) => v,
+            Err(ter) => return ter,
         };
-        let Some(sle_issuance) = sle_issuance else {
-            return TER::TecObjectNotFound;
-        };
-        if !sle_issuance.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE) {
-            return TER::TecNoPermission;
-        }
         // Preflight already rejected the ID-derived issuer; the stored issuer must agree.
         if sle_issuance.get_account(&sf::ISSUER) == Some(account) {
             return TER::TefInternal;
         }
-
-        let Ok(sle_mptoken) = ctx.view.read(&Keylet::mptoken(&iss_k.key, &account)) else {
-            return TER::TefInternal;
-        };
-        let Some(sle_mptoken) = sle_mptoken else {
-            return TER::TecObjectNotFound;
+        let sle_mptoken = match read_entry_or(
+            ctx.view,
+            &Keylet::mptoken(&iss_k.key, &account),
+            TER::TecObjectNotFound,
+        ) {
+            Ok(tok) => tok,
+            Err(ter) => return ter,
         };
         if !sle_mptoken.contains(&sf::CONFIDENTIAL_BALANCE_INBOX)
             || !sle_mptoken.contains(&sf::CONFIDENTIAL_BALANCE_SPENDING)
@@ -538,14 +596,7 @@ pub struct ConfidentialMPTMirrorUpdate;
 
 impl Transactor for ConfidentialMPTMirrorUpdate {
     fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
-        // Tx-level amendment (`transactions.macro`) plus `checkExtraFeatures`.
-        if !ctx
-            .rules
-            .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
-        {
-            return TER::TemDisabled;
-        }
-        confidential_transfer_enabled(ctx)
+        key_rotation_enabled(ctx)
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
@@ -599,26 +650,16 @@ impl Transactor for ConfidentialMPTMirrorUpdate {
         let Some(account) = ctx.tx.get_account(&sf::ACCOUNT) else {
             return TER::TemBadSrcAccount;
         };
-        match ctx.view.exists(&Keylet::account(&account)) {
-            Ok(true) => {}
-            Ok(false) => return TER::TerNoAccount,
-            Err(_) => return TER::TefInternal,
+        if let Err(ter) = check_account_exists(ctx.view, &account, TER::TerNoAccount) {
+            return ter;
         }
         let Some(mpt_id) = ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID) else {
             return TER::TemMalformed;
         };
-        let iss_k = Keylet::mptoken_issuance(&mpt_id.0);
-        let Ok(sle_issuance) = ctx.view.read(&iss_k) else {
-            return TER::TefInternal;
+        let (iss_k, sle_issuance) = match read_confidential_issuance(ctx.view, &mpt_id.0, true) {
+            Ok(v) => v,
+            Err(ter) => return ter,
         };
-        let Some(sle_issuance) = sle_issuance else {
-            return TER::TecObjectNotFound;
-        };
-        if !sle_issuance.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE)
-            || !sle_issuance.contains(&sf::ISSUER_ENCRYPTION_KEY)
-        {
-            return TER::TecNoPermission;
-        }
 
         let holder = ctx.tx.get_account(&sf::HOLDER);
         let is_issuer = sle_issuance.get_account(&sf::ISSUER) == Some(account);
@@ -628,18 +669,18 @@ impl Transactor for ConfidentialMPTMirrorUpdate {
         }
         let holder_id = holder.unwrap_or(account);
         if holder.is_some() {
-            match ctx.view.exists(&Keylet::account(&holder_id)) {
-                Ok(true) => {}
-                Ok(false) => return TER::TecNoTarget,
-                Err(_) => return TER::TefInternal,
+            if let Err(ter) = check_account_exists(ctx.view, &holder_id, TER::TecNoTarget) {
+                return ter;
             }
         }
 
-        let Ok(sle_mptoken) = ctx.view.read(&Keylet::mptoken(&iss_k.key, &holder_id)) else {
-            return TER::TefInternal;
-        };
-        let Some(sle_mptoken) = sle_mptoken else {
-            return TER::TecObjectNotFound;
+        let sle_mptoken = match read_entry_or(
+            ctx.view,
+            &Keylet::mptoken(&iss_k.key, &holder_id),
+            TER::TecObjectNotFound,
+        ) {
+            Ok(tok) => tok,
+            Err(ter) => return ter,
         };
         if !sle_mptoken.contains(&sf::ISSUER_ENCRYPTED_BALANCE) {
             return TER::TecNoPermission;
@@ -728,14 +769,7 @@ pub struct ConfidentialMPTHolderKeyUpdate;
 
 impl Transactor for ConfidentialMPTHolderKeyUpdate {
     fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
-        // Tx-level amendment (`transactions.macro`) plus `checkExtraFeatures`.
-        if !ctx
-            .rules
-            .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
-        {
-            return TER::TemDisabled;
-        }
-        confidential_transfer_enabled(ctx)
+        key_rotation_enabled(ctx)
     }
 
     fn flags_mask(&self, _ctx: &PreflightContext<'_>) -> u32 {
@@ -810,22 +844,17 @@ impl Transactor for ConfidentialMPTHolderKeyUpdate {
         let Some(mpt_id) = ctx.tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID) else {
             return TER::TemMalformed;
         };
-        let iss_k = Keylet::mptoken_issuance(&mpt_id.0);
-        let Ok(sle_issuance) = ctx.view.read(&iss_k) else {
-            return TER::TefInternal;
+        let (iss_k, _sle_issuance) = match read_confidential_issuance(ctx.view, &mpt_id.0, false) {
+            Ok(v) => v,
+            Err(ter) => return ter,
         };
-        let Some(sle_issuance) = sle_issuance else {
-            return TER::TecObjectNotFound;
-        };
-        if !sle_issuance.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE) {
-            return TER::TecNoPermission;
-        }
-
-        let Ok(sle_mptoken) = ctx.view.read(&Keylet::mptoken(&iss_k.key, &account)) else {
-            return TER::TefInternal;
-        };
-        let Some(sle_mptoken) = sle_mptoken else {
-            return TER::TecObjectNotFound;
+        let sle_mptoken = match read_entry_or(
+            ctx.view,
+            &Keylet::mptoken(&iss_k.key, &account),
+            TER::TecObjectNotFound,
+        ) {
+            Ok(tok) => tok,
+            Err(ter) => return ter,
         };
         let Some(current_key) = sle_mptoken.get_vl(&sf::HOLDER_ENCRYPTION_KEY) else {
             return TER::TecNoPermission;
