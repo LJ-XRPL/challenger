@@ -219,8 +219,19 @@ fn commit_flat_locked(
         .map(|item| (item.key, item.new_data))
         .collect();
     let diff_count = changes.len();
-    flat.apply_ledger(seq, &header.encode_raw(false), &changes)
-        .map_err(flat_err)?;
+    match flat.apply_ledger(seq, &header.encode_raw(false), &changes) {
+        Ok(_) => {}
+        Err(xrpl_bonneville::FlatStateError::Limit(msg)) => {
+            tracing::warn!(
+                seq,
+                diff_count,
+                error = %msg,
+                "skipping bonneville flat-state commit for oversized initial ledger batch"
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(flat_err(e)),
+    }
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     metrics
         .bonneville_latest_seq
