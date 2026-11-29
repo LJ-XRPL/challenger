@@ -548,6 +548,9 @@ impl Transactor for EscrowCreate {
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemMalformed;
+        };
         let Some(dest) = ctx.tx.get_account(&sf::DESTINATION) else {
             return TER::TemDstNeeded;
         };
@@ -556,6 +559,38 @@ impl Transactor for EscrowCreate {
         };
         if is_pseudo_account(&dest_sle) {
             return TER::TecNoPermission;
+        }
+        if let Some(amount) = ctx.tx.get_amount(&sf::AMOUNT) {
+            match amount {
+                STAmount::Iou {
+                    currency, issuer, ..
+                } => {
+                    if acct == issuer {
+                        return TER::TecNoPermission;
+                    }
+                    let Ok(Some(issuer_sle)) = read_account(ctx.view, &issuer) else {
+                        return TER::TecNoIssuer;
+                    };
+                    if !issuer_sle.is_flag(LSF_ALLOW_TRUST_LINE_LOCKING) {
+                        return TER::TecNoPermission;
+                    }
+                    if !ctx
+                        .view
+                        .exists(&Keylet::ripple_state(&acct, &issuer, &currency))
+                        .unwrap_or(false)
+                    {
+                        return TER::TecNoLine;
+                    }
+                }
+                STAmount::Mpt { mpt_id, .. } => {
+                    if let Ok(issuer) = AccountId::from_slice(&mpt_id[4..24]) {
+                        if acct == issuer {
+                            return TER::TecNoPermission;
+                        }
+                    }
+                }
+                STAmount::Xrp { .. } => {}
+            }
         }
         TER::TesSuccess
     }
@@ -642,11 +677,20 @@ impl Transactor for EscrowCreate {
             STAmount::Iou {
                 currency, issuer, ..
             } => {
+                if acct == issuer {
+                    return Ok(TER::TecNoPermission);
+                }
                 let Some(issuer_sle) = ctx.view.read(&Keylet::account(&issuer))? else {
                     return Ok(TER::TecNoIssuer);
                 };
-                if acct != issuer && !issuer_sle.is_flag(LSF_ALLOW_TRUST_LINE_LOCKING) {
+                if !issuer_sle.is_flag(LSF_ALLOW_TRUST_LINE_LOCKING) {
                     return Ok(TER::TecNoPermission);
+                }
+                if !ctx
+                    .view
+                    .exists(&Keylet::ripple_state(&acct, &issuer, &currency))?
+                {
+                    return Ok(TER::TecNoLine);
                 }
                 if acct != issuer {
                     if is_frozen(ctx.view, &acct, &currency, &issuer)? {
@@ -675,11 +719,14 @@ impl Transactor for EscrowCreate {
                 escrow_issuer = Some(issuer);
             }
             STAmount::Mpt { value, mpt_id, .. } => {
+                let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                if acct == issuer {
+                    return Ok(TER::TecNoPermission);
+                }
                 let iss_k = Keylet::mptoken_issuance(&mpt_id);
                 let Some(mut iss_sle) = ctx.view.peek(&iss_k)? else {
                     return Ok(TER::TecObjectNotFound);
                 };
-                let issuer = AccountId::from_slice(&mpt_id[4..24])?;
                 if !iss_sle.is_flag(LSF_MPT_CAN_ESCROW) {
                     return Ok(TER::TecNoPermission);
                 }
@@ -1001,6 +1048,11 @@ impl Transactor for EscrowFinish {
                     return Ok(TER::TecObjectNotFound);
                 };
                 let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+                if is_mpt_frozen(ctx.view, &escrow_owner, &mpt_id)?
+                    || is_mpt_frozen(ctx.view, &dest_id, &mpt_id)?
+                {
+                    return Ok(TER::TecLocked);
+                }
                 let iss_locked = iss_sle.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
                 let next_iss_locked = iss_locked.saturating_sub(value);
                 if next_iss_locked == 0 {
@@ -1026,8 +1078,23 @@ impl Transactor for EscrowFinish {
                     iss_sle.set_u64(sf::OUTSTANDING_AMOUNT, out.saturating_sub(value))?;
                 } else {
                     let dst_tok_k = Keylet::mptoken(&iss_k.key, &dest_id);
+                    if !ctx.view.exists(&dst_tok_k)? {
+                        if tx_acct == dest_id {
+                            let ter = crate::tx::lending_assets::mptoken_holder_create(
+                                ctx.view,
+                                ctx.pre_fee_balance,
+                                &mpt_id,
+                                &dest_id,
+                            )?;
+                            if !ter.is_tes_success() {
+                                return Ok(ter);
+                            }
+                        } else {
+                            return Ok(TER::TecNoPermission);
+                        }
+                    }
                     let Some(mut dst_tok) = ctx.view.peek(&dst_tok_k)? else {
-                        return Ok(TER::TecNoAuth);
+                        return Ok(TER::TecNoPermission);
                     };
                     let bal = dst_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
                     dst_tok.set_u64(sf::MPT_AMOUNT, bal.saturating_add(value))?;

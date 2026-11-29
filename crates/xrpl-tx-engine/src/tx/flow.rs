@@ -4690,13 +4690,21 @@ pub fn flow(
         });
     }
 
-    let Ok(actual_out) = sum_amounts(&saved_outs, zero_out) else {
+    let Ok(raw_actual_out) = sum_amounts(&saved_outs, zero_out) else {
         return Ok(FlowOutput {
             ter: TER::TecPathDry,
             actual_in: zero_in,
             actual_out: zero_out,
             removable_offers: ofrs_to_rm_on_fail,
         });
+    };
+    let actual_out = match (raw_actual_out, deliver) {
+        (STAmount::Iou { value, currency, .. }, STAmount::Iou { issuer, .. }) => STAmount::Iou {
+            value,
+            currency,
+            issuer,
+        },
+        (other, _) => other,
     };
     let Ok(actual_in) = sum_amounts(&saved_ins, zero_in) else {
         return Ok(FlowOutput {
