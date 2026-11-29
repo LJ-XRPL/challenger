@@ -1,7 +1,7 @@
 //! LendingProtocol transactors (XLS-66), ported from `rippled`'s
 //! `src/libxrpl/tx/transactors/lending/`.
 //!
-//! Wired so far: `LoanBrokerSet` (74).
+//! Wired so far: `LoanBrokerSet` (74) and `LoanDelete` (81).
 
 use xrpl_codec::{sf, Hash192, Issue, LedgerEntryType, RoundingMode, STAmount, STNumber, STObject};
 use xrpl_crypto::{AccountId, Hash256};
@@ -756,6 +756,167 @@ fn loan_broker_set_preclaim(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineEr
     Ok(TER::TesSuccess)
 }
 
+fn lending_features(ctx: &PreflightContext<'_>) -> TER {
+    if ctx.rules.enabled(&feature_ids::LENDING_PROTOCOL)
+        && check_lending_protocol_dependencies(ctx.rules, ctx.tx)
+    {
+        TER::TesSuccess
+    } else {
+        TER::TemDisabled
+    }
+}
+
+/// `decreaseOwnerCountForObject` releases the object's reserve sponsorship, if
+/// any, without crediting the sponsorship's remaining budget.
+fn release_owner_count(
+    view: &mut dyn ApplyView,
+    owner: &AccountId,
+    object: &STObject,
+    count: u32,
+) -> Result<(), TxEngineError> {
+    if view.rules().enabled(&feature_ids::SPONSOR) {
+        if let Some(sponsor) = object.get_account(&sf::SPONSOR) {
+            let sponsor_k = Keylet::account(&sponsor);
+            if let Some(mut sponsor_sle) = view.peek(&sponsor_k)? {
+                let next = sponsor_sle
+                    .get_u32(&sf::SPONSORING_OWNER_COUNT)
+                    .unwrap_or(0)
+                    .saturating_sub(count);
+                assign_u32_default(&mut sponsor_sle, sf::SPONSORING_OWNER_COUNT, next)?;
+                view.update(sponsor_k.key, sponsor_sle)?;
+
+                let owner_k = Keylet::account(owner);
+                let mut owner_sle = view
+                    .peek(&owner_k)?
+                    .ok_or(TxEngineError::MissingField("AccountRoot"))?;
+                let next = owner_sle
+                    .get_u32(&sf::SPONSORED_OWNER_COUNT)
+                    .unwrap_or(0)
+                    .saturating_sub(count);
+                assign_u32_default(&mut owner_sle, sf::SPONSORED_OWNER_COUNT, next)?;
+                view.update(owner_k.key, owner_sle)?;
+            }
+        }
+    }
+    adjust_owner_count(view, owner, -(count as i32))?;
+    Ok(())
+}
+
+/// `LoanDelete` (`ttLOAN_DELETE = 81`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoanDelete;
+
+impl Transactor for LoanDelete {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        lending_features(ctx)
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.get_h256(&sf::LOAN_ID).is_none_or(|id| id.is_zero()) {
+            TER::TemInvalid
+        } else {
+            TER::TesSuccess
+        }
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        loan_delete_preclaim(ctx).unwrap_or(TER::TefException)
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let id = ctx
+            .tx
+            .get_h256(&sf::LOAN_ID)
+            .ok_or(TxEngineError::MissingField("LoanID"))?;
+        let Some(loan) = ctx.view.peek(&Keylet::new(id, LedgerEntryType::Loan))? else {
+            return Ok(TER::TefBadLedger);
+        };
+        let borrower = loan
+            .get_account(&sf::BORROWER)
+            .ok_or(TxEngineError::MissingField("Borrower"))?;
+        if !ctx.view.exists(&Keylet::account(&borrower))? {
+            return Ok(TER::TefBadLedger);
+        }
+        let broker_id = loan
+            .get_h256(&sf::LOAN_BROKER_ID)
+            .ok_or(TxEngineError::MissingField("LoanBrokerID"))?;
+        let broker_k = Keylet::new(broker_id, LedgerEntryType::LoanBroker);
+        let Some(mut broker) = ctx.view.peek(&broker_k)? else {
+            return Ok(TER::TefBadLedger);
+        };
+        let pseudo = broker
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let vault_id = broker
+            .get_h256(&sf::VAULT_ID)
+            .ok_or(TxEngineError::MissingField("VaultID"))?;
+        let Some(vault) = ctx
+            .view
+            .peek(&Keylet::new(vault_id, LedgerEntryType::Vault))?
+        else {
+            return Ok(TER::TefBadLedger);
+        };
+        // associateAsset only affects in-memory number rounding. The vault is not
+        // updated, and its stored numbers are already associated with its asset.
+        vault
+            .get_issue(&sf::ASSET)
+            .ok_or(TxEngineError::MissingField("Asset"))?;
+
+        for (owner, field) in [(pseudo, sf::LOAN_BROKER_NODE), (borrower, sf::OWNER_NODE)] {
+            let page = loan
+                .get_u64(&field)
+                .ok_or(TxEngineError::MissingField("Loan directory node"))?;
+            if !crate::directory::owner_dir_remove(ctx.view, &owner, page, &id, false)? {
+                return Ok(TER::TefBadLedger);
+            }
+        }
+        ctx.view.erase(id, loan.clone())?;
+        let count = broker
+            .get_u32(&sf::OWNER_COUNT)
+            .unwrap_or(0)
+            .saturating_sub(1);
+        assign_u32_default(&mut broker, sf::OWNER_COUNT, count)?;
+        if count == 0 {
+            broker.remove(&sf::DEBT_TOTAL);
+        }
+        ctx.view.update(broker_id, broker)?;
+        release_owner_count(ctx.view, &borrower, &loan, 1)?;
+        Ok(TER::TesSuccess)
+    }
+}
+
+fn loan_delete_preclaim(ctx: &PreclaimContext<'_>) -> Result<TER, TxEngineError> {
+    let id = ctx
+        .tx
+        .get_h256(&sf::LOAN_ID)
+        .ok_or(TxEngineError::MissingField("LoanID"))?;
+    let account = ctx
+        .tx
+        .get_account(&sf::ACCOUNT)
+        .ok_or(TxEngineError::MissingField("Account"))?;
+    let Some(loan) = ctx.view.read(&Keylet::new(id, LedgerEntryType::Loan))? else {
+        return Ok(TER::TecNoEntry);
+    };
+    if loan.get_u32(&sf::PAYMENT_REMAINING).unwrap_or(0) > 0 {
+        return Ok(TER::TecHasObligations);
+    }
+    let broker_id = loan
+        .get_h256(&sf::LOAN_BROKER_ID)
+        .ok_or(TxEngineError::MissingField("LoanBrokerID"))?;
+    let Some(broker) = ctx
+        .view
+        .read(&Keylet::new(broker_id, LedgerEntryType::LoanBroker))?
+    else {
+        return Ok(TER::TecInternal);
+    };
+    if broker.get_account(&sf::OWNER) != Some(account)
+        && loan.get_account(&sf::BORROWER) != Some(account)
+    {
+        return Ok(TER::TecNoPermission);
+    }
+    Ok(TER::TesSuccess)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +1043,128 @@ mod tests {
 
     fn apply(view: &mut OpenView, tx: STObject) -> TER {
         apply_transaction(view, tx, ApplyFlags::NONE).unwrap().ter
+    }
+
+    fn lending_tx(
+        who: &(PublicKey, SecretKey, AccountId),
+        seq: u32,
+        tt: TransactionType,
+        edit: impl FnOnce(&mut STObject),
+    ) -> STObject {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, tt.as_u16()).unwrap();
+        tx.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG).unwrap();
+        tx.set_account(sf::ACCOUNT, who.2).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        edit(&mut tx);
+        sign_transaction(&mut tx, &who.0, &who.1).unwrap();
+        tx
+    }
+
+    fn create_broker(f: &mut Fixture) -> (Keylet, AccountId) {
+        let tx = broker_set_tx(&f.alice, 1, f.vault_id, 0, |_| {});
+        assert_eq!(apply(&mut f.view, tx), TER::TesSuccess);
+        let key = Keylet::loan_broker(&f.alice.2, 1);
+        let pseudo = f
+            .view
+            .read(&key)
+            .unwrap()
+            .unwrap()
+            .get_account(&sf::ACCOUNT)
+            .unwrap();
+        (key, pseudo)
+    }
+
+    #[test]
+    fn loan_delete_dispatch() {
+        let mut f = fixture(lending_rules(&[]), Issue::Xrp);
+        let tx = lending_tx(&f.alice, 1, TransactionType::LoanDelete, |tx| {
+            tx.set_h256(sf::LOAN_ID, Hash256([1; 32])).unwrap();
+        });
+        assert_eq!(apply(&mut f.view, tx), TER::TecNoEntry);
+    }
+
+    #[test]
+    fn loan_delete_rippled_broker_owner_deletes_repaid_loan() {
+        // LoanBroker_test.cpp:1078–1081: the broker owner deletes a repaid 50 IOU loan.
+        // Seed the post-payment state; this test does not depend on LoanSet or LoanPay.
+        let currency = Currency::from_iso("IOU").unwrap();
+        let issuer = keypair(3).2;
+        let mut f = fixture(
+            lending_rules(&[
+                feature_ids::LENDING_PROTOCOL_V1_1,
+                feature_ids::CREDENTIALS,
+                feature_ids::SPONSOR,
+                feature_ids::FIX_CLEANUP3_1_3,
+                feature_ids::FIX_CLEANUP3_2_0,
+                feature_ids::FIX_CLEANUP3_3_0,
+                feature_ids::FIX_CLEANUP3_4_0,
+                feature_ids::FIX_CLEANUP3_5_0,
+            ]),
+            Issue::Iou { currency, issuer },
+        );
+        let (broker_k, pseudo) = create_broker(&mut f);
+        let borrower = f.evan.2;
+        let loan_k = Keylet::loan(&broker_k.key, 1);
+        let mut seed = crate::view::Sandbox::new(&f.view, ApplyFlags::NONE);
+        let broker_page = owner_dir_add(&mut seed, &pseudo, loan_k.key)
+            .unwrap()
+            .unwrap();
+        let borrower_page = owner_dir_add(&mut seed, &borrower, loan_k.key)
+            .unwrap()
+            .unwrap();
+        adjust_owner_count(&mut seed, &borrower, 1).unwrap();
+        let mut broker = seed.peek(&broker_k).unwrap().unwrap();
+        broker.set_u32(sf::OWNER_COUNT, 1).unwrap();
+        broker.set_u32(sf::LOAN_SEQUENCE, 2).unwrap();
+        seed.update(broker_k.key, broker).unwrap();
+        let mut loan = STObject::new();
+        loan.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Loan.as_u16())
+            .unwrap();
+        loan.set_u32(sf::FLAGS, 0).unwrap();
+        loan.set_h256(sf::PREVIOUS_TXN_ID, Hash256([2; 32]))
+            .unwrap();
+        loan.set_u32(sf::PREVIOUS_TXN_LGR_SEQ, 2).unwrap();
+        loan.set_u32(sf::LOAN_SEQUENCE, 1).unwrap();
+        loan.set_u32(sf::START_DATE, 1000).unwrap();
+        loan.set_u32(sf::PAYMENT_INTERVAL, 3600).unwrap();
+        loan.set_number(
+            sf::PERIODIC_PAYMENT,
+            STNumber::new(5_000_000_000_000_000_000, -17),
+        )
+        .unwrap();
+        loan.set_i32(sf::LOAN_SCALE, -14).unwrap();
+        loan.set_account(sf::BORROWER, borrower).unwrap();
+        loan.set_h256(sf::LOAN_BROKER_ID, broker_k.key).unwrap();
+        loan.set_u64(sf::OWNER_NODE, borrower_page).unwrap();
+        loan.set_u64(sf::LOAN_BROKER_NODE, broker_page).unwrap();
+        seed.insert(loan_k.key, loan).unwrap();
+        let mut objects = Vec::new();
+        seed.visit_changes(|key, _, before, after| {
+            objects.push((*key, before.is_some(), after.unwrap().clone()));
+        });
+        for (key, replace, sle) in objects {
+            if replace {
+                f.view.raw_replace(key, &sle).unwrap();
+            } else {
+                f.view.raw_insert(key, &sle).unwrap();
+            }
+        }
+
+        let tx = lending_tx(&f.alice, 2, TransactionType::LoanDelete, |tx| {
+            tx.set_h256(sf::LOAN_ID, loan_k.key).unwrap();
+        });
+        assert_eq!(apply(&mut f.view, tx), TER::TesSuccess);
+        assert!(!f.view.exists(&loan_k).unwrap());
+        assert!(!f.view.exists(&Keylet::owner_dir(&borrower)).unwrap());
+        let line = Keylet::ripple_state(&issuer, &pseudo, &currency);
+        let dir = f.view.read(&Keylet::owner_dir(&pseudo)).unwrap().unwrap();
+        assert_eq!(dir.get_vector256(&sf::INDEXES), Some(&[line.key][..]));
+        assert!(f.view.exists(&line).unwrap());
+        let broker = f.view.read(&broker_k).unwrap().unwrap();
+        assert!(!broker.contains(&sf::OWNER_COUNT));
+        assert_eq!(owner_count(&f.view, &borrower), 0);
     }
 
     fn owner_count(view: &OpenView, acct: &AccountId) -> u32 {

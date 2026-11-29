@@ -140,6 +140,7 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
         TransactionType::VaultSet => Some(&VaultSet),
         TransactionType::VaultDelete => Some(&VaultDelete),
         TransactionType::LoanBrokerSet => Some(&LoanBrokerSet),
+        TransactionType::LoanDelete => Some(&lending::LoanDelete),
         TransactionType::SponsorshipSet => Some(&SponsorshipSet),
         TransactionType::Batch => Some(&Batch),
         TransactionType::EnableAmendment => Some(&Change),
