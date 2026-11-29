@@ -1,0 +1,23 @@
+[package]
+name = "xrpl-pitwall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pitwall: continuous differential execution oracle and auto-minimized reproducer harness comparing Challenger against rippled."
+
+[dependencies]
+xrpl-crypto.workspace = true
+xrpl-codec.workspace = true
+xrpl-shamap.workspace = true
+xrpl-tx-engine.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+openssl.workspace = true
+tokio-openssl.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

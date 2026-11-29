@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::{Arc, Mutex};
 
 use xrpl_codec::{serialize, sf, Currency, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N};
 use xrpl_crypto::{AccountId, Hash256};
@@ -427,6 +428,7 @@ pub struct OpenView {
     rules: Rules,
     fees: FeeSettings,
     open: bool,
+    read_tracker: Option<Arc<Mutex<BTreeSet<Hash256>>>>,
 }
 
 impl OpenView {
@@ -462,6 +464,7 @@ impl OpenView {
             rules,
             fees,
             open,
+            read_tracker: None,
         }
     }
 
@@ -526,6 +529,7 @@ impl OpenView {
             rules,
             fees,
             open,
+            read_tracker: None,
         }
     }
 
@@ -554,7 +558,25 @@ impl OpenView {
             rules,
             fees,
             open,
+            read_tracker: None,
         }
+    }
+
+    /// Sets the `tx_count` (`TransactionIndex` counter for the next applied transaction).
+    pub fn set_tx_count(&mut self, tx_count: u32) {
+        self.tx_count = tx_count;
+    }
+
+    /// Installs an optional read-key tracker that records every [`Keylet`] key looked up via
+    /// [`ReadView::read`] or [`ReadView::exists`] (used by shadow-replay lazy state slicing).
+    pub fn set_read_tracker(&mut self, tracker: Option<Arc<Mutex<BTreeSet<Hash256>>>>) {
+        self.read_tracker = tracker;
+    }
+
+    /// Inserts or replaces raw canonical SLE bytes directly in the state `SHAMap`.
+    pub fn raw_insert_bytes(&mut self, key: Hash256, bytes: &[u8]) -> Result<(), TxEngineError> {
+        self.state_map.upsert(*key.as_bytes(), bytes.to_vec())?;
+        Ok(())
     }
 
     /// Returns a reference to the [`LedgerHeader`].
@@ -701,6 +723,11 @@ impl ReadView for OpenView {
     }
 
     fn read(&self, keylet: &Keylet) -> Result<Option<STObject>, TxEngineError> {
+        if let Some(tracker) = &self.read_tracker {
+            if let Ok(mut guard) = tracker.lock() {
+                guard.insert(keylet.key);
+            }
+        }
         let Some(bytes) = self.state_map.try_get(keylet.key.as_bytes())? else {
             return Ok(None);
         };
@@ -720,6 +747,11 @@ impl ReadView for OpenView {
     }
 
     fn exists(&self, keylet: &Keylet) -> Result<bool, TxEngineError> {
+        if let Some(tracker) = &self.read_tracker {
+            if let Ok(mut guard) = tracker.lock() {
+                guard.insert(keylet.key);
+            }
+        }
         let Some(bytes) = self.state_map.try_get(keylet.key.as_bytes())? else {
             return Ok(false);
         };

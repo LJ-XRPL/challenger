@@ -1,0 +1,436 @@
+//! Minimal zero-external-HTTP-dependency async JSON-RPC client for `rippled`
+//! (`http://` and `https://` over `tokio` + `tokio-openssl`).
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use openssl::ssl::{SslConnector, SslMethod};
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tokio_openssl::SslStream;
+use xrpl_crypto::Hash256;
+
+use crate::error::PitwallError;
+
+/// Validated ledger header + binary transactions fetched from `rippled`.
+#[derive(Debug, Clone)]
+pub struct RippledLedger {
+    /// Ledger sequence number.
+    pub ledger_seq: u32,
+    /// Ledger hash (uppercase hex).
+    pub ledger_hash: String,
+    /// Parent ledger hash (uppercase hex).
+    pub parent_hash: String,
+    /// Ledger close time (Ripple epoch seconds).
+    pub close_time: u32,
+    /// Parent ledger close time (Ripple epoch seconds).
+    pub parent_close_time: u32,
+    /// Close time resolution in seconds.
+    pub close_time_resolution: u8,
+    /// Total XRP drops.
+    pub total_coins: u64,
+    /// Transactions ordered ascending by `TransactionIndex`.
+    pub txs: Vec<RippledTx>,
+}
+
+/// A single validated transaction + canonical binary metadata from `rippled`.
+#[derive(Debug, Clone)]
+pub struct RippledTx {
+    /// Canonical transaction hash (uppercase hex).
+    pub tx_hash: String,
+    /// Canonical binary transaction blob (uppercase hex).
+    pub tx_blob: String,
+    /// Canonical binary `TransactionMetaData` blob (uppercase hex).
+    pub meta_blob: String,
+    /// `TransactionIndex` within the ledger.
+    pub tx_index: u32,
+}
+
+/// Async JSON-RPC client for querying a `rippled` node over HTTP or HTTPS.
+#[derive(Debug, Clone)]
+pub struct RippledRpcClient {
+    tls: Option<Arc<SslConnector>>,
+    host: String,
+    port: u16,
+    path: String,
+    request_timeout: Duration,
+}
+
+impl RippledRpcClient {
+    /// Parses an `http://` or `https://` `rippled` JSON-RPC endpoint URL.
+    pub fn new(url: &str) -> Result<Self, PitwallError> {
+        let (use_tls, rest) = if let Some(r) = url.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = url.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err(PitwallError::InvalidArg(format!(
+                "RPC URL must start with http:// or https://: {url}"
+            )));
+        };
+
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+            None => (rest, "/".to_string()),
+        };
+
+        let default_port = if use_tls { 443 } else { 80 };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                let port: u16 = p.parse().map_err(|_| {
+                    PitwallError::InvalidArg(format!("invalid port in URL: {url}"))
+                })?;
+                (h.to_string(), port)
+            }
+            None => (authority.to_string(), default_port),
+        };
+
+        if host.is_empty() {
+            return Err(PitwallError::InvalidArg(format!("empty host in URL: {url}")));
+        }
+
+        let tls = if use_tls {
+            let mut builder = SslConnector::builder(SslMethod::tls())
+                .map_err(|e| PitwallError::Tls(e.to_string()))?;
+            let _ = builder.set_default_verify_paths();
+            for ca_file in [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/cert.pem",
+            ] {
+                if std::path::Path::new(ca_file).exists() {
+                    let _ = builder.set_ca_file(ca_file);
+                    break;
+                }
+            }
+            Some(Arc::new(builder.build()))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            tls,
+            host,
+            port,
+            path,
+            request_timeout: Duration::from_secs(20),
+        })
+    }
+
+    /// Executes a raw `rippled` JSON-RPC call and returns the `"result"` object.
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, PitwallError> {
+        let body = serde_json::to_vec(&json!({
+            "method": method,
+            "params": [params],
+        }))?;
+
+        let host_header =
+            if (self.tls.is_some() && self.port == 443) || (self.tls.is_none() && self.port == 80) {
+                self.host.clone()
+            } else {
+                format!("{}:{}", self.host, self.port)
+            };
+
+        let req_bytes = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.path,
+            host_header,
+            body.len()
+        );
+
+        let raw_resp = timeout(self.request_timeout, async {
+            let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+            if let Some(connector) = &self.tls {
+                let ssl = connector
+                    .configure()
+                    .map_err(|e| PitwallError::Tls(e.to_string()))?
+                    .into_ssl(&self.host)
+                    .map_err(|e| PitwallError::Tls(e.to_string()))?;
+                let mut stream =
+                    SslStream::new(ssl, tcp).map_err(|e| PitwallError::Tls(e.to_string()))?;
+                Pin::new(&mut stream)
+                    .connect()
+                    .await
+                    .map_err(|e| PitwallError::Tls(e.to_string()))?;
+                exchange_http(&mut stream, req_bytes.as_bytes(), &body).await
+            } else {
+                let mut stream = tcp;
+                exchange_http(&mut stream, req_bytes.as_bytes(), &body).await
+            }
+        })
+        .await
+        .map_err(|_| PitwallError::Rpc(format!("RPC timeout calling {method}")))??;
+
+        let json_body = parse_http_body(&raw_resp)?;
+        let parsed: Value = serde_json::from_slice(&json_body)?;
+        let result = parsed
+            .get("result")
+            .cloned()
+            .ok_or_else(|| PitwallError::Rpc(format!("missing `result` for {method}")))?;
+        Ok(result)
+    }
+
+    /// Returns the latest validated ledger sequence on the remote `rippled` node.
+    pub async fn validated_seq(&self) -> Result<u32, PitwallError> {
+        let res = self.call("ledger_closed", json!({})).await?;
+        if let Some(err) = res.get("error") {
+            return Err(PitwallError::Rpc(format!("ledger_closed error: {err}")));
+        }
+        let seq = res
+            .get("ledger_index")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| PitwallError::Rpc("missing ledger_index in ledger_closed".into()))?;
+        Ok(seq as u32)
+    }
+
+    /// Fetches a validated ledger header (without transactions).
+    pub async fn ledger_header(&self, seq: u32) -> Result<RippledLedger, PitwallError> {
+        let res = self
+            .call(
+                "ledger",
+                json!({
+                    "ledger_index": seq,
+                    "transactions": false,
+                    "expand": false,
+                }),
+            )
+            .await?;
+        parse_rippled_ledger(&res, seq, false)
+    }
+
+    /// Fetches a validated ledger with expanded binary transactions and binary metadata,
+    /// sorted ascending by `TransactionIndex`.
+    pub async fn ledger_expanded_binary(&self, seq: u32) -> Result<RippledLedger, PitwallError> {
+        let res = self
+            .call(
+                "ledger",
+                json!({
+                    "ledger_index": seq,
+                    "transactions": true,
+                    "expand": true,
+                    "binary": true,
+                }),
+            )
+            .await?;
+        parse_rippled_ledger(&res, seq, true)
+    }
+
+    /// Fetches a single binary SLE (`node_binary`) at `seq` by 64-char hex `index`.
+    /// Returns `Ok(None)` if `rippled` reports `entryNotFound`.
+    pub async fn ledger_entry_binary(
+        &self,
+        seq: u32,
+        index_hex: &str,
+    ) -> Result<Option<Vec<u8>>, PitwallError> {
+        let res = self
+            .call(
+                "ledger_entry",
+                json!({
+                    "index": index_hex,
+                    "ledger_index": seq,
+                    "binary": true,
+                }),
+            )
+            .await?;
+        if let Some(err) = res.get("error").and_then(Value::as_str) {
+            if err == "entryNotFound" {
+                return Ok(None);
+            }
+            return Err(PitwallError::Rpc(format!(
+                "ledger_entry({index_hex}@{seq}) error: {res}"
+            )));
+        }
+        let hex_blob = res
+            .get("node_binary")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                PitwallError::Rpc(format!("missing node_binary for {index_hex}@{seq}"))
+            })?;
+        Ok(Some(hex::decode(hex_blob)?))
+    }
+
+    /// Concurrently fetches a batch of binary SLEs at `seq` with bounded parallelism.
+    pub async fn ledger_entries_binary_batch(
+        &self,
+        seq: u32,
+        keys: &[Hash256],
+        max_concurrency: usize,
+    ) -> Result<Vec<(Hash256, Option<Vec<u8>>)>, PitwallError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
+        let mut set: JoinSet<Result<(Hash256, Option<Vec<u8>>), PitwallError>> = JoinSet::new();
+        for &key in keys {
+            let client = self.clone();
+            let sem = Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| PitwallError::Rpc("batch semaphore closed".into()))?;
+                let k_hex = hex::encode_upper(key.as_bytes());
+                let val = client.ledger_entry_binary(seq, &k_hex).await?;
+                Ok((key, val))
+            });
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        while let Some(joined) = set.join_next().await {
+            let res = joined.map_err(|e| PitwallError::Rpc(format!("batch task failed: {e}")))?;
+            out.push(res?);
+        }
+        Ok(out)
+    }
+}
+
+async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &[u8],
+    body: &[u8],
+) -> Result<Vec<u8>, PitwallError> {
+    stream.write_all(head).await?;
+    stream.write_all(body).await?;
+    stream.flush().await?;
+    let mut buf = Vec::with_capacity(16 * 1024);
+    stream.read_to_end(&mut buf).await?;
+    Ok(buf)
+}
+
+fn parse_http_body(raw: &[u8]) -> Result<Vec<u8>, PitwallError> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| PitwallError::Rpc("malformed HTTP response (no header terminator)".into()))?;
+    let headers = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| PitwallError::Rpc("non-UTF8 HTTP headers".into()))?;
+    let body = &raw[sep + 4..];
+
+    let is_chunked = headers.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+
+    if !is_chunked {
+        return Ok(body.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(body.len());
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let Some(rel_end) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&body[pos..pos + rel_end])
+            .map_err(|_| PitwallError::Rpc("invalid chunk size".into()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_line, 16)
+            .map_err(|_| PitwallError::Rpc(format!("bad hex chunk len: {size_line}")))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > body.len() {
+            return Err(PitwallError::Rpc("truncated chunked HTTP body".into()));
+        }
+        out.extend_from_slice(&body[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_rippled_ledger(
+    res: &Value,
+    requested_seq: u32,
+    with_txs: bool,
+) -> Result<RippledLedger, PitwallError> {
+    if let Some(err) = res.get("error") {
+        return Err(PitwallError::Rpc(format!("ledger RPC error: {err}")));
+    }
+    let lgr = res
+        .get("ledger")
+        .ok_or_else(|| PitwallError::Rpc("missing `ledger` object in response".into()))?;
+
+    let ledger_seq = opt_u64_field(lgr, "ledger_index")
+        .or_else(|| opt_u64_field(res, "ledger_index"))
+        .unwrap_or(u64::from(requested_seq)) as u32;
+    let ledger_hash = lgr
+        .get("ledger_hash")
+        .or_else(|| res.get("ledger_hash"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let parent_hash = lgr
+        .get("parent_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let close_time = opt_u64_field(lgr, "close_time").unwrap_or(0) as u32;
+    let parent_close_time = opt_u64_field(lgr, "parent_close_time").unwrap_or(0) as u32;
+    let close_time_resolution = opt_u64_field(lgr, "close_time_resolution").unwrap_or(10) as u8;
+    let total_coins = opt_u64_field(lgr, "total_coins").unwrap_or(0);
+
+    let mut txs = Vec::new();
+    if with_txs {
+        if let Some(arr) = lgr.get("transactions").and_then(Value::as_array) {
+            for item in arr {
+                let tx_hash = item
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let tx_blob = item
+                    .get("tx_blob")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| PitwallError::Rpc(format!("missing tx_blob in {tx_hash}")))?
+                    .to_ascii_uppercase();
+                let meta_blob = item
+                    .get("meta")
+                    .or_else(|| item.get("metaData"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| PitwallError::Rpc(format!("missing binary meta in {tx_hash}")))?
+                    .to_ascii_uppercase();
+
+                let meta_bytes = hex::decode(&meta_blob)?;
+                let meta_obj = xrpl_codec::deserialize(&meta_bytes)?;
+                let tx_index = meta_obj
+                    .get_u32(&xrpl_codec::sf::TRANSACTION_INDEX)
+                    .unwrap_or(txs.len() as u32);
+
+                txs.push(RippledTx {
+                    tx_hash,
+                    tx_blob,
+                    meta_blob,
+                    tx_index,
+                });
+            }
+            txs.sort_by_key(|t| t.tx_index);
+        }
+    }
+
+    Ok(RippledLedger {
+        ledger_seq,
+        ledger_hash,
+        parent_hash,
+        close_time,
+        parent_close_time,
+        close_time_resolution,
+        total_coins,
+        txs,
+    })
+}
+
+fn opt_u64_field(obj: &Value, key: &str) -> Option<u64> {
+    let val = obj.get(key)?;
+    val.as_u64().or_else(|| val.as_str()?.parse::<u64>().ok())
+}

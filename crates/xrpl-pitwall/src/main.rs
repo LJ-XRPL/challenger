@@ -1,0 +1,289 @@
+//! `xrpl-pitwall` CLI: continuous differential execution oracle and auto-minimized
+//! reproducer harness comparing Challenger (`xrpl-tx-engine`) against `rippled`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use xrpl_pitwall::{verify_dir, PitwallError, PitwallOptions, PitwallReplayer, RippledRpcClient};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    let res = match args[0].as_str() {
+        "replay" => cmd_replay(&args[1..]).await,
+        "follow" => cmd_follow(&args[1..]).await,
+        "verify" => cmd_verify(&args[1..]),
+        other => Err(PitwallError::InvalidArg(format!(
+            "unknown subcommand `{other}` (expected replay | follow | verify)"
+        ))),
+    };
+
+    match res {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("xrpl-pitwall error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "xrpl-pitwall — Challenger vs rippled differential execution oracle
+
+USAGE:
+  xrpl-pitwall replay --rpc <URL> [--start <SEQ>] [--count <N>] [--network-id <ID>]
+                      [--label <NAME>] [--out <DIVERGENCE_DIR>] [--harvest-golden <DIR>]
+                      [--check-post-state]
+  xrpl-pitwall follow --rpc <URL> [--poll-ms <MS>] [--network-id <ID>] [--label <NAME>]
+                      [--out <DIVERGENCE_DIR>] [--harvest-golden <DIR>] [--check-post-state]
+  xrpl-pitwall verify <FILE_OR_DIR>"
+    );
+}
+
+struct CommonFlags {
+    rpc_url: String,
+    start: Option<u32>,
+    count: u32,
+    poll_ms: u64,
+    opts: PitwallOptions,
+}
+
+fn parse_common_flags(args: &[String]) -> Result<CommonFlags, PitwallError> {
+    let mut rpc_url = String::new();
+    let mut start = None;
+    let mut count = 10u32;
+    let mut poll_ms = 2500u64;
+    let mut opts = PitwallOptions {
+        network_label: "xrpl".to_string(),
+        ..PitwallOptions::default()
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rpc" => {
+                i += 1;
+                rpc_url = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--rpc requires a URL".into()))?
+                    .clone();
+            }
+            "--start" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--start requires a seq".into()))?;
+                start = Some(
+                    s.parse::<u32>()
+                        .map_err(|_| PitwallError::InvalidArg(format!("bad --start: {s}")))?,
+                );
+            }
+            "--count" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--count requires a number".into()))?;
+                count = s
+                    .parse::<u32>()
+                    .map_err(|_| PitwallError::InvalidArg(format!("bad --count: {s}")))?;
+            }
+            "--poll-ms" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--poll-ms requires ms".into()))?;
+                poll_ms = s
+                    .parse::<u64>()
+                    .map_err(|_| PitwallError::InvalidArg(format!("bad --poll-ms: {s}")))?;
+            }
+            "--network-id" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--network-id requires a u32".into()))?;
+                opts.network_id = Some(
+                    s.parse::<u32>()
+                        .map_err(|_| PitwallError::InvalidArg(format!("bad --network-id: {s}")))?,
+                );
+            }
+            "--label" => {
+                i += 1;
+                opts.network_label = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--label requires a name".into()))?
+                    .clone();
+            }
+            "--out" => {
+                i += 1;
+                opts.divergence_dir = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| PitwallError::InvalidArg("--out requires a path".into()))?,
+                ));
+            }
+            "--harvest-golden" => {
+                i += 1;
+                opts.golden_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    PitwallError::InvalidArg("--harvest-golden requires a path".into())
+                })?));
+            }
+            "--check-post-state" => {
+                opts.check_post_state = true;
+            }
+            other => {
+                return Err(PitwallError::InvalidArg(format!("unknown flag: {other}")));
+            }
+        }
+        i += 1;
+    }
+
+    if rpc_url.is_empty() {
+        return Err(PitwallError::InvalidArg("--rpc <URL> is required".into()));
+    }
+
+    Ok(CommonFlags {
+        rpc_url,
+        start,
+        count,
+        poll_ms,
+        opts,
+    })
+}
+
+async fn cmd_replay(args: &[String]) -> Result<ExitCode, PitwallError> {
+    let flags = parse_common_flags(args)?;
+    let rpc = RippledRpcClient::new(&flags.rpc_url)?;
+    let start_seq = match flags.start {
+        Some(s) => s,
+        None => rpc.validated_seq().await?.saturating_sub(flags.count.saturating_sub(1)),
+    };
+
+    let mut replayer = PitwallReplayer::new(rpc, flags.opts);
+    let mut total_txs = 0usize;
+    let mut matched_txs = 0usize;
+    let mut diverged_txs = 0usize;
+
+    for seq in start_seq..start_seq.saturating_add(flags.count) {
+        let summary = replayer.replay_ledger(seq).await?;
+        total_txs += summary.total_txs;
+        matched_txs += summary.matched_txs;
+        diverged_txs += summary.diverged_txs;
+
+        println!(
+            "ledger #{}: {}/{} exact match ({} diverged, {} rpc entry fetches)",
+            summary.ledger_seq,
+            summary.matched_txs,
+            summary.total_txs,
+            summary.diverged_txs,
+            summary.rpc_entry_fetches
+        );
+        for rep in &summary.reports {
+            if !rep.outcome.matched {
+                println!(
+                    "  DIVERGED {} ({}): actual={} expected={} meta_match={} post_mismatches={}",
+                    rep.outcome.label,
+                    rep.tx_type,
+                    rep.outcome.actual_ter,
+                    rep.outcome.expected_ter,
+                    rep.outcome.meta_matched,
+                    rep.outcome.post_state_mismatches
+                );
+                for d in &rep.outcome.diffs {
+                    println!("    {d}");
+                }
+                if let Some(p) = &rep.saved_path {
+                    println!("    saved reproducer: {}", p.display());
+                }
+            }
+        }
+    }
+
+    let pct = if total_txs == 0 {
+        100.0
+    } else {
+        (matched_txs as f64) * 100.0 / (total_txs as f64)
+    };
+    println!(
+        "\nPITWALL SUMMARY: {matched_txs}/{total_txs} txs matched ({pct:.2}%), {diverged_txs} diverged"
+    );
+
+    if diverged_txs == 0 {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(2))
+    }
+}
+
+async fn cmd_follow(args: &[String]) -> Result<ExitCode, PitwallError> {
+    let flags = parse_common_flags(args)?;
+    let rpc = RippledRpcClient::new(&flags.rpc_url)?;
+    let mut next_seq = match flags.start {
+        Some(s) => s,
+        None => rpc.validated_seq().await?,
+    };
+    let mut replayer = PitwallReplayer::new(rpc, flags.opts);
+    let mut total_txs = 0usize;
+    let mut matched_txs = 0usize;
+    let mut diverged_txs = 0usize;
+
+    loop {
+        let tip = replayer.rpc().validated_seq().await?;
+        while next_seq <= tip {
+            let summary = replayer.replay_ledger(next_seq).await?;
+            total_txs += summary.total_txs;
+            matched_txs += summary.matched_txs;
+            diverged_txs += summary.diverged_txs;
+            let pct = if total_txs == 0 {
+                100.0
+            } else {
+                (matched_txs as f64) * 100.0 / (total_txs as f64)
+            };
+            println!(
+                "ledger #{}: {}/{} matched (running total: {matched_txs}/{total_txs} = {pct:.2}%, {diverged_txs} diverged)",
+                summary.ledger_seq, summary.matched_txs, summary.total_txs
+            );
+            next_seq += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(flags.poll_ms)).await;
+    }
+}
+
+fn cmd_verify(args: &[String]) -> Result<ExitCode, PitwallError> {
+    let target = args
+        .first()
+        .ok_or_else(|| PitwallError::InvalidArg("verify requires a file or directory".into()))?;
+    let results = verify_dir(&PathBuf::from(target))?;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for (path, outcome) in &results {
+        if outcome.matched {
+            passed += 1;
+            println!("PASS  {} ({})", outcome.label, path.display());
+        } else {
+            failed += 1;
+            println!("FAIL  {} ({})", outcome.label, path.display());
+            for d in &outcome.diffs {
+                println!("  {d}");
+            }
+        }
+    }
+    println!("\nVERIFIED: {passed}/{} passed, {failed} failed", results.len());
+    if failed == 0 {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
+}

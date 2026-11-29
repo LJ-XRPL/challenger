@@ -1,0 +1,305 @@
+//! Minimal self-contained transaction reproducers and offline deterministic replay verification.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use xrpl_codec::{deserialize, deserialize_with_options, stobject_to_json};
+use xrpl_crypto::Hash256;
+use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
+use xrpl_tx_engine::amendments::{retired_amendment_ids, Rules};
+use xrpl_tx_engine::{ApplyFlags, FeeSettings, OpenView, TransactionEngine};
+
+use crate::error::PitwallError;
+
+/// Minimal self-contained binary reproducer for a single XRPL transaction harvested from a
+/// validated `rippled` ledger (Mainnet, Testnet, or Devnet).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TxReproducer {
+    /// Human-readable label / provenance (e.g. `"devnet#97005/tx03/Payment/ABCD1234"`).
+    pub label: String,
+    /// Optional `NetworkID` (None for Mainnet/Testnet, `Some(2)` for Devnet, etc.).
+    pub network_id: Option<u32>,
+    /// Ledger sequence in which the transaction executed (`parent_seq + 1`).
+    pub ledger_seq: u32,
+    /// Parent ledger hash (uppercase 64-char hex).
+    pub parent_hash: String,
+    /// Parent ledger close time (Ripple epoch seconds).
+    pub parent_close_time: u32,
+    /// Parent ledger close time resolution in seconds (typically `10`).
+    pub close_time_resolution: u8,
+    /// Parent ledger total XRP drops.
+    pub parent_drops: u64,
+    /// Enabled amendment IDs (uppercase 64-char hex) from the parent ledger's `Amendments` SLE.
+    /// Retired (`XRPL_RETIRE`) amendments are automatically included during replay.
+    pub enabled_amendments: Vec<String>,
+    /// Active fee settings in the parent ledger.
+    pub fees: FeeSettings,
+    /// `TransactionIndex` within the ledger.
+    pub tx_index: u32,
+    /// Canonical binary transaction blob (uppercase hex).
+    pub tx_blob: String,
+    /// Minimal pre-state ledger entries read or modified by this transaction:
+    /// `ledger_index_hex -> canonical_sle_bytes_hex`.
+    pub pre_state: BTreeMap<String, String>,
+    /// Expected `rippled` TER code name (e.g. `"tesSUCCESS"`).
+    pub expected_ter: String,
+    /// Expected `rippled` canonical binary `TransactionMetaData` (uppercase hex).
+    pub expected_meta_blob: String,
+    /// Expected post-state SLEs for all modified/created/deleted keys (`None` = deleted).
+    #[serde(default)]
+    pub expected_post_state: BTreeMap<String, Option<String>>,
+}
+
+/// Result of replaying a [`TxReproducer`] through `xrpl-tx-engine`.
+#[derive(Debug, Clone)]
+pub struct ReplayOutcome {
+    /// Reproducer label.
+    pub label: String,
+    /// `true` iff TER, binary `TransactionMetaData`, and all checked post-state SLEs match
+    /// `rippled` byte-for-byte.
+    pub matched: bool,
+    /// Actual TER returned by `xrpl-tx-engine`.
+    pub actual_ter: String,
+    /// Expected TER from `rippled`.
+    pub expected_ter: String,
+    /// Whether canonical `TransactionMetaData` bytes matched bit-for-bit.
+    pub meta_matched: bool,
+    /// Number of checked post-state SLEs that differed from `rippled`.
+    pub post_state_mismatches: usize,
+    /// Human-readable diagnostic diff lines (empty when `matched == true`).
+    pub diffs: Vec<String>,
+}
+
+/// Replays a [`TxReproducer`] completely offline through `xrpl-tx-engine` and verifies
+/// byte-for-byte parity on `TER`, `TransactionMetaData`, and post-state SLEs.
+pub fn replay_reproducer(repro: &TxReproducer) -> Result<ReplayOutcome, PitwallError> {
+    let mut parent_hash = [0u8; 32];
+    if !repro.parent_hash.is_empty() {
+        let raw = hex::decode(&repro.parent_hash)?;
+        if raw.len() == 32 {
+            parent_hash.copy_from_slice(&raw);
+        }
+    }
+
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+    for (k_hex, v_hex) in &repro.pre_state {
+        let key = decode_hash256(k_hex)?;
+        let val = hex::decode(v_hex)?;
+        state_map
+            .upsert(key.0, val)
+            .map_err(|e| PitwallError::TxEngine(e.into()))?;
+    }
+
+    let mut rule_ids: Vec<Hash256> = Vec::with_capacity(repro.enabled_amendments.len() + 64);
+    for id_hex in &repro.enabled_amendments {
+        rule_ids.push(decode_hash256(id_hex)?);
+    }
+    rule_ids.extend(retired_amendment_ids());
+    let rules = Rules::from_ids(rule_ids);
+
+    let parent_header = LedgerHeader {
+        ledger_seq: repro.ledger_seq.saturating_sub(1),
+        drops: repro.parent_drops,
+        parent_hash: [0u8; 32],
+        tx_hash: [0u8; 32],
+        account_hash: state_map.root_hash(),
+        parent_close_time: 0,
+        close_time: repro.parent_close_time,
+        close_time_resolution: repro.close_time_resolution,
+        close_flags: 0,
+        hash: parent_hash,
+        validated: true,
+        accepted: true,
+    };
+
+    let mut view = OpenView::new_closing(&parent_header, &state_map, rules, repro.fees);
+    view.set_tx_count(repro.tx_index);
+
+    let tx_bytes = hex::decode(&repro.tx_blob)?;
+    let tx_obj = deserialize_with_options(&tx_bytes, false)?;
+
+    let mut engine = TransactionEngine::new();
+    if let Some(nid) = repro.network_id {
+        engine = engine.with_network_id(nid);
+    }
+
+    let res = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE)?;
+    let actual_ter = res.ter.token().to_string();
+
+    let mut diffs = Vec::new();
+    if actual_ter != repro.expected_ter {
+        diffs.push(format!(
+            "TER mismatch: actual={} expected={}",
+            actual_ter, repro.expected_ter
+        ));
+    }
+
+    let expected_meta_bytes = hex::decode(&repro.expected_meta_blob)?;
+    let actual_meta_bytes = match &res.meta {
+        Some(m) => m.to_bytes()?,
+        None => Vec::new(),
+    };
+    let meta_matched = actual_meta_bytes == expected_meta_bytes;
+    if !meta_matched {
+        diffs.push(format!(
+            "TxMeta binary mismatch: actual_len={} expected_len={}",
+            actual_meta_bytes.len(),
+            expected_meta_bytes.len()
+        ));
+        if let (Ok(actual_obj), Ok(expected_obj)) = (
+            deserialize(&actual_meta_bytes),
+            deserialize(&expected_meta_bytes),
+        ) {
+            if let (Ok(aj), Ok(ej)) = (
+                stobject_to_json(&actual_obj),
+                stobject_to_json(&expected_obj),
+            ) {
+                diff_json_objects("meta", &aj, &ej, &mut diffs);
+            }
+        }
+    }
+
+    let mut post_state_mismatches = 0usize;
+    for (k_hex, expected_opt) in &repro.expected_post_state {
+        let key = decode_hash256(k_hex)?;
+        let actual_opt = view
+            .state_map()
+            .try_get(key.as_bytes())
+            .map_err(|e| PitwallError::TxEngine(e.into()))?
+            .map(|b| hex::encode_upper(b));
+        if actual_opt.as_deref() != expected_opt.as_deref() {
+            post_state_mismatches += 1;
+            diffs.push(format!(
+                "Post-state SLE mismatch for {}: actual={} expected={}",
+                k_hex,
+                actual_opt
+                    .as_ref()
+                    .map_or_else(|| "NONE".to_string(), |s| format!("{}B", s.len() / 2)),
+                expected_opt
+                    .as_ref()
+                    .map_or_else(|| "NONE".to_string(), |s| format!("{}B", s.len() / 2)),
+            ));
+            if let (Some(a_hex), Some(e_hex)) = (&actual_opt, expected_opt) {
+                if let (Ok(ab), Ok(eb)) = (hex::decode(a_hex), hex::decode(e_hex)) {
+                    if let (Ok(ao), Ok(eo)) = (deserialize(&ab), deserialize(&eb)) {
+                        if let (Ok(aj), Ok(ej)) = (stobject_to_json(&ao), stobject_to_json(&eo)) {
+                            diff_json_objects(
+                                &format!("sle[{}]", &k_hex[..12.min(k_hex.len())]),
+                                &aj,
+                                &ej,
+                                &mut diffs,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let matched = actual_ter == repro.expected_ter && meta_matched && post_state_mismatches == 0;
+    Ok(ReplayOutcome {
+        label: repro.label.clone(),
+        matched,
+        actual_ter,
+        expected_ter: repro.expected_ter.clone(),
+        meta_matched,
+        post_state_mismatches,
+        diffs,
+    })
+}
+
+/// Loads a [`TxReproducer`] JSON file from disk.
+pub fn load_reproducer(path: &Path) -> Result<TxReproducer, PitwallError> {
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// Saves a [`TxReproducer`] as pretty-printed JSON (creating parent directories as needed).
+pub fn save_reproducer(path: &Path, repro: &TxReproducer) -> Result<(), PitwallError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_string_pretty(repro)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+/// Verifies every `.json` reproducer file inside `dir` (sorted deterministically by filename).
+pub fn verify_dir(dir: &Path) -> Result<Vec<(PathBuf, ReplayOutcome)>, PitwallError> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if dir.is_file() {
+        paths.push(dir.to_path_buf());
+    } else if dir.is_dir() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+
+    let mut results = Vec::with_capacity(paths.len());
+    for path in paths {
+        let repro = load_reproducer(&path)?;
+        let outcome = replay_reproducer(&repro)?;
+        results.push((path, outcome));
+    }
+    Ok(results)
+}
+
+pub(crate) fn decode_hash256(hex_str: &str) -> Result<Hash256, PitwallError> {
+    let bytes = hex::decode(hex_str)?;
+    if bytes.len() != 32 {
+        return Err(PitwallError::InvalidArg(format!(
+            "expected 32-byte hex hash, got {} bytes: {}",
+            bytes.len(),
+            hex_str
+        )));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Ok(Hash256(arr))
+}
+
+fn diff_json_objects(
+    prefix: &str,
+    actual: &serde_json::Value,
+    expected: &serde_json::Value,
+    out: &mut Vec<String>,
+) {
+    if actual == expected || out.len() >= 24 {
+        return;
+    }
+    match (actual, expected) {
+        (serde_json::Value::Object(a), serde_json::Value::Object(e)) => {
+            let mut keys: Vec<&String> = a.keys().chain(e.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for k in keys {
+                let next = format!("{prefix}.{k}");
+                match (a.get(k), e.get(k)) {
+                    (Some(av), Some(ev)) => diff_json_objects(&next, av, ev, out),
+                    (Some(av), None) => out.push(format!("  + {next} (only ours): {av}")),
+                    (None, Some(ev)) => out.push(format!("  - {next} (only rippled): {ev}")),
+                    (None, None) => {}
+                }
+            }
+        }
+        (serde_json::Value::Array(a), serde_json::Value::Array(e)) => {
+            if a.len() != e.len() {
+                out.push(format!("  ! {prefix}.len: ours={} rippled={}", a.len(), e.len()));
+            }
+            for i in 0..a.len().min(e.len()) {
+                diff_json_objects(&format!("{prefix}[{i}]"), &a[i], &e[i], out);
+            }
+        }
+        _ => {
+            out.push(format!("  ! {prefix}: ours={actual} rippled={expected}"));
+        }
+    }
+}

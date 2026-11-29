@@ -1,0 +1,487 @@
+//! Lazy state-slicing differential ledger replayer (`PitwallReplayer`).
+//!
+//! Streams validated ledgers from any `rippled` JSON-RPC endpoint (Mainnet, Testnet, or Devnet),
+//! discovers the exact minimal pre-state SLE slice per transaction via `OpenView`'s read tracker,
+//! executes each transaction through `xrpl-tx-engine`, and compares `(TER, TxMeta_bytes, post_SLE)`
+//! byte-for-byte against `rippled`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use tracing::{info, warn};
+use xrpl_codec::{deserialize, deserialize_with_options, sf, STObject, TransactionType};
+use xrpl_crypto::Hash256;
+use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
+use xrpl_tx_engine::amendments::{read_enabled_amendments, retired_amendment_ids, Rules};
+use xrpl_tx_engine::{
+    ApplyFlags, FeeSettings, Keylet, OpenView, ReadView, TransactionEngine, TER,
+};
+
+use crate::error::PitwallError;
+use crate::repro::{replay_reproducer, save_reproducer, ReplayOutcome, TxReproducer};
+use crate::rpc::{RippledLedger, RippledRpcClient, RippledTx};
+
+/// Configuration for [`PitwallReplayer`].
+#[derive(Debug, Clone, Default)]
+pub struct PitwallOptions {
+    /// Optional `NetworkID` (None for Mainnet/Testnet, `Some(2)` for Devnet).
+    pub network_id: Option<u32>,
+    /// If set, every diverging transaction is automatically saved as a minimized JSON reproducer
+    /// inside this directory.
+    pub divergence_dir: Option<PathBuf>,
+    /// If set, one passing golden reproducer per unique `(TransactionType, TER)` is harvested
+    /// into this directory.
+    pub golden_dir: Option<PathBuf>,
+    /// If `true`, also verifies post-state SLE binary bytes against `rippled` at `seq` for
+    /// keys not overwritten by a later tx in the same ledger (catches `smd::NEVER` diffs such as
+    /// `DirectoryNode.Indexes`).
+    pub check_post_state: bool,
+    /// Network label prefix used in saved reproducer filenames (e.g. `"devnet"`, `"mainnet"`).
+    pub network_label: String,
+}
+
+/// Per-transaction differential execution report.
+#[derive(Debug, Clone)]
+pub struct TxReplayReport {
+    /// Ledger sequence.
+    pub ledger_seq: u32,
+    /// `TransactionIndex` within the ledger.
+    pub tx_index: u32,
+    /// Canonical transaction hash (uppercase hex).
+    pub tx_hash: String,
+    /// Transaction type name (e.g. `"Payment"`, `"VaultDeposit"`).
+    pub tx_type: String,
+    /// Number of pre-state SLEs in the minimized slice.
+    pub pre_state_sles: usize,
+    /// Replay verification outcome.
+    pub outcome: ReplayOutcome,
+    /// Path where a divergence or golden fixture was written, if any.
+    pub saved_path: Option<PathBuf>,
+}
+
+/// Summary of replaying an entire validated ledger.
+#[derive(Debug, Clone)]
+pub struct LedgerReplaySummary {
+    /// Ledger sequence number.
+    pub ledger_seq: u32,
+    /// Total transactions checked (excluding already-folded Batch inner txs).
+    pub total_txs: usize,
+    /// Number of transactions matching `rippled` byte-for-byte.
+    pub matched_txs: usize,
+    /// Number of diverging transactions.
+    pub diverged_txs: usize,
+    /// Total `ledger_entry` RPC calls issued for this ledger.
+    pub rpc_entry_fetches: usize,
+    /// Per-transaction reports.
+    pub reports: Vec<TxReplayReport>,
+}
+
+/// Stateful Pitwall replayer with golden-harvest deduplication across ledgers.
+pub struct PitwallReplayer {
+    rpc: RippledRpcClient,
+    opts: PitwallOptions,
+    harvested_kinds: HashSet<(String, String)>,
+}
+
+impl PitwallReplayer {
+    /// Creates a new [`PitwallReplayer`] targeting `rpc`.
+    #[must_use]
+    pub fn new(rpc: RippledRpcClient, opts: PitwallOptions) -> Self {
+        Self {
+            rpc,
+            opts,
+            harvested_kinds: HashSet::new(),
+        }
+    }
+
+    /// Replays every transaction in validated ledger `seq` against `rippled` using lazy
+    /// on-demand state slicing and returns a [`LedgerReplaySummary`].
+    pub async fn replay_ledger(&mut self, seq: u32) -> Result<LedgerReplaySummary, PitwallError> {
+        if seq == 0 {
+            return Err(PitwallError::InvalidArg("ledger_seq must be >= 1".into()));
+        }
+        let parent_seq = seq - 1;
+        let amendments_key_hex = hex::encode_upper(Keylet::amendments().key.as_bytes());
+        let fees_key_hex = hex::encode_upper(Keylet::fees().key.as_bytes());
+
+        let (parent, cur, am_bytes, fee_bytes) = tokio::try_join!(
+            self.rpc.ledger_header(parent_seq),
+            self.rpc.ledger_expanded_binary(seq),
+            self.rpc.ledger_entry_binary(parent_seq, &amendments_key_hex),
+            self.rpc.ledger_entry_binary(parent_seq, &fees_key_hex),
+        )?;
+
+        let mut rpc_entry_fetches = 0usize;
+        let enabled_amendments: Vec<String> = match am_bytes {
+            Some(bytes) => {
+                rpc_entry_fetches += 1;
+                let sle = deserialize(&bytes)?;
+                read_enabled_amendments(&sle)
+                    .into_iter()
+                    .map(|h| hex::encode_upper(h.as_bytes()))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+
+        let fees = match fee_bytes {
+            Some(bytes) => {
+                rpc_entry_fetches += 1;
+                let sle = deserialize(&bytes)?;
+                FeeSettings::from_sle(&sle)?
+            }
+            None => FeeSettings::default(),
+        };
+
+        let mut rule_ids: Vec<Hash256> = Vec::with_capacity(enabled_amendments.len() + 64);
+        for id_hex in &enabled_amendments {
+            rule_ids.push(crate::repro::decode_hash256(id_hex)?);
+        }
+        rule_ids.extend(retired_amendment_ids());
+        let rules = Rules::from_ids(rule_ids);
+
+        // Pre-parse each tx's metadata so we know which keys are touched and can prefetch in one wave.
+        let mut parsed_metas: Vec<(STObject, Vec<(Hash256, bool)>)> =
+            Vec::with_capacity(cur.txs.len());
+        let mut last_touch_tx_idx: HashMap<Hash256, usize> = HashMap::new();
+        let mut initial_pre_keys: BTreeSet<Hash256> = BTreeSet::new();
+        for (idx, rtx) in cur.txs.iter().enumerate() {
+            let meta_bytes = hex::decode(&rtx.meta_blob)?;
+            let meta_obj = deserialize(&meta_bytes)?;
+            let touched = extract_affected_keys(&meta_obj);
+            for (k, existed_before) in &touched {
+                if *existed_before && !last_touch_tx_idx.contains_key(k) {
+                    initial_pre_keys.insert(*k);
+                }
+                last_touch_tx_idx.insert(*k, idx);
+            }
+            parsed_metas.push((meta_obj, touched));
+        }
+
+        // Batch-prefetch all parent pre-state keys + optional post-state keys concurrently!
+        const BATCH_CONCURRENCY: usize = 12;
+        let pre_keys_vec: Vec<Hash256> = initial_pre_keys.into_iter().collect();
+        let post_keys_vec: Vec<Hash256> = if self.opts.check_post_state {
+            last_touch_tx_idx.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let (prefetched_pre, prefetched_post) = tokio::try_join!(
+            self.rpc
+                .ledger_entries_binary_batch(parent_seq, &pre_keys_vec, BATCH_CONCURRENCY),
+            self.rpc
+                .ledger_entries_binary_batch(seq, &post_keys_vec, BATCH_CONCURRENCY),
+        )?;
+        rpc_entry_fetches += prefetched_pre.len() + prefetched_post.len();
+
+        let mut ledger_state: HashMap<Hash256, Option<Vec<u8>>> =
+            prefetched_pre.into_iter().collect();
+        let post_state_map: HashMap<Hash256, Option<Vec<u8>>> =
+            prefetched_post.into_iter().collect();
+
+        let mut reports = Vec::new();
+        let mut matched_txs = 0usize;
+        let mut diverged_txs = 0usize;
+
+        for (idx, rtx) in cur.txs.iter().enumerate() {
+            let (meta_obj, touched_keys) = &parsed_metas[idx];
+            // Batch inner transactions are executed atomically when their parent Batch runs.
+            if meta_obj.contains(&sf::PARENT_BATCH_ID) {
+                continue;
+            }
+
+            let tx_bytes = hex::decode(&rtx.tx_blob)?;
+            let tx_obj = deserialize_with_options(&tx_bytes, false)?;
+            let tx_type = tx_obj
+                .get_u16(&sf::TRANSACTION_TYPE)
+                .and_then(TransactionType::from_u16)
+                .map_or_else(|| "Unknown".to_string(), |t| format!("{t:?}"));
+
+            let expected_ter = meta_obj
+                .get_u8(&sf::TRANSACTION_RESULT)
+                .and_then(|b| TER::from_i32(i32::from(b)))
+                .map_or_else(|| "unknown".to_string(), |t| t.token().to_string());
+
+            // Seed pre-state with Modified/Deleted AffectedNodes keys (already prefetched!).
+            let mut tx_pre_state: BTreeMap<Hash256, Vec<u8>> = BTreeMap::new();
+            let mut probed: BTreeSet<Hash256> = BTreeSet::new();
+            let mut uncached_seed: Vec<Hash256> = Vec::new();
+            for (key, existed_before) in touched_keys {
+                if *existed_before {
+                    probed.insert(*key);
+                    match ledger_state.get(key) {
+                        Some(Some(bytes)) => {
+                            tx_pre_state.insert(*key, bytes.clone());
+                        }
+                        Some(None) => {}
+                        None => uncached_seed.push(*key),
+                    }
+                }
+            }
+            if !uncached_seed.is_empty() {
+                let fetched = self
+                    .rpc
+                    .ledger_entries_binary_batch(parent_seq, &uncached_seed, BATCH_CONCURRENCY)
+                    .await?;
+                rpc_entry_fetches += fetched.len();
+                for (k, v) in fetched {
+                    ledger_state.insert(k, v.clone());
+                    if let Some(bytes) = v {
+                        tx_pre_state.insert(k, bytes);
+                    }
+                }
+            }
+
+            // Lazy read-tracking discovery loop: converge on the exact minimal pre-state slice.
+            let mut final_view: Option<OpenView> = None;
+            for _pass in 0..16 {
+                let (mut view, tracker) = build_tx_view(
+                    &parent,
+                    seq,
+                    rtx.tx_index,
+                    &tx_pre_state,
+                    rules.clone(),
+                    fees,
+                )?;
+                let mut engine = TransactionEngine::new();
+                if let Some(nid) = self.opts.network_id {
+                    engine = engine.with_network_id(nid);
+                }
+                let _ = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE)?;
+
+                let read_keys: Vec<Hash256> = tracker
+                    .lock()
+                    .map(|g| g.iter().copied().collect())
+                    .unwrap_or_default();
+                let missing: Vec<Hash256> = read_keys
+                    .into_iter()
+                    .filter(|k| !probed.contains(k))
+                    .collect();
+                if missing.is_empty() {
+                    final_view = Some(view);
+                    break;
+                }
+                let mut to_fetch: Vec<Hash256> = Vec::new();
+                for key in missing {
+                    probed.insert(key);
+                    match ledger_state.get(&key) {
+                        Some(Some(bytes)) => {
+                            tx_pre_state.insert(key, bytes.clone());
+                        }
+                        Some(None) => {}
+                        None => to_fetch.push(key),
+                    }
+                }
+                if !to_fetch.is_empty() {
+                    let fetched = self
+                        .rpc
+                        .ledger_entries_binary_batch(parent_seq, &to_fetch, BATCH_CONCURRENCY)
+                        .await?;
+                    rpc_entry_fetches += fetched.len();
+                    for (k, v) in fetched {
+                        ledger_state.insert(k, v.clone());
+                        if let Some(bytes) = v {
+                            tx_pre_state.insert(k, bytes);
+                        }
+                    }
+                }
+            }
+
+            // Optional post-state SLE verification (already batch-prefetched!).
+            let mut expected_post_state: BTreeMap<String, Option<String>> = BTreeMap::new();
+            if self.opts.check_post_state {
+                for (key, _) in touched_keys {
+                    if last_touch_tx_idx.get(key) == Some(&idx) {
+                        let k_hex = hex::encode_upper(key.as_bytes());
+                        let post_opt = post_state_map.get(key).and_then(|o| o.as_ref());
+                        expected_post_state
+                            .insert(k_hex, post_opt.map(|b| hex::encode_upper(b)));
+                    }
+                }
+            }
+
+            let net_prefix = if self.opts.network_label.is_empty() {
+                "xrpl"
+            } else {
+                self.opts.network_label.as_str()
+            };
+            let short_hash = &rtx.tx_hash[..12.min(rtx.tx_hash.len())];
+            let label = format!(
+                "{net_prefix}#{seq}/tx{:03}/{tx_type}/{short_hash}",
+                rtx.tx_index
+            );
+
+            let repro = TxReproducer {
+                label: label.clone(),
+                network_id: self.opts.network_id,
+                ledger_seq: seq,
+                parent_hash: parent.ledger_hash.clone(),
+                parent_close_time: parent.close_time,
+                close_time_resolution: parent.close_time_resolution,
+                parent_drops: parent.total_coins,
+                enabled_amendments: enabled_amendments.clone(),
+                fees,
+                tx_index: rtx.tx_index,
+                tx_blob: rtx.tx_blob.clone(),
+                pre_state: tx_pre_state
+                    .iter()
+                    .map(|(k, v)| (hex::encode_upper(k.as_bytes()), hex::encode_upper(v)))
+                    .collect(),
+                expected_ter: expected_ter.clone(),
+                expected_meta_blob: rtx.meta_blob.clone(),
+                expected_post_state,
+            };
+
+            let outcome = replay_reproducer(&repro)?;
+
+            // Advance `ledger_state` for subsequent transactions in `seq`.
+            // If this tx matched, use our exact post-state; if it diverged, only propagate
+            // if no later tx needs it or fall back to our post-state.
+            if let Some(view) = final_view {
+                for (key, _) in touched_keys {
+                    let next_bytes = view
+                        .state_map()
+                        .try_get(key.as_bytes())
+                        .map_err(|e| PitwallError::TxEngine(e.into()))?
+                        .map(ToOwned::to_owned);
+                    ledger_state.insert(*key, next_bytes);
+                }
+            }
+
+            let mut saved_path = None;
+            if outcome.matched {
+                matched_txs += 1;
+                if let Some(gdir) = &self.opts.golden_dir {
+                    let kind_key = (tx_type.clone(), expected_ter.clone());
+                    if self.harvested_kinds.insert(kind_key) {
+                        let fname = format!(
+                            "{net_prefix}_{seq}_tx{:03}_{tx_type}_{expected_ter}_{short_hash}.json",
+                            rtx.tx_index
+                        );
+                        let path = gdir.join(fname);
+                        save_reproducer(&path, &repro)?;
+                        saved_path = Some(path);
+                    }
+                }
+            } else {
+                diverged_txs += 1;
+                warn!(
+                    ledger_seq = seq,
+                    tx_index = rtx.tx_index,
+                    tx_type = %tx_type,
+                    tx_hash = %short_hash,
+                    actual_ter = %outcome.actual_ter,
+                    expected_ter = %outcome.expected_ter,
+                    meta_matched = outcome.meta_matched,
+                    post_mismatches = outcome.post_state_mismatches,
+                    "Pitwall divergence detected"
+                );
+                if let Some(ddir) = &self.opts.divergence_dir {
+                    let fname = format!(
+                        "{net_prefix}_{seq}_tx{:03}_{tx_type}_{short_hash}.json",
+                        rtx.tx_index
+                    );
+                    let path = ddir.join(fname);
+                    save_reproducer(&path, &repro)?;
+                    saved_path = Some(path);
+                }
+            }
+
+            reports.push(TxReplayReport {
+                ledger_seq: seq,
+                tx_index: rtx.tx_index,
+                tx_hash: rtx.tx_hash.clone(),
+                tx_type,
+                pre_state_sles: tx_pre_state.len(),
+                outcome,
+                saved_path,
+            });
+        }
+
+        info!(
+            ledger_seq = seq,
+            total = reports.len(),
+            matched = matched_txs,
+            diverged = diverged_txs,
+            rpc_fetches = rpc_entry_fetches,
+            "Pitwall replayed ledger"
+        );
+
+        Ok(LedgerReplaySummary {
+            ledger_seq: seq,
+            total_txs: reports.len(),
+            matched_txs,
+            diverged_txs,
+            rpc_entry_fetches,
+            reports,
+        })
+    }
+
+    /// Replays a single already-fetched [`RippledTx`] helper (exposes `rpc` reference).
+    #[must_use]
+    pub fn rpc(&self) -> &RippledRpcClient {
+        &self.rpc
+    }
+}
+
+fn build_tx_view(
+    parent: &RippledLedger,
+    seq: u32,
+    tx_index: u32,
+    pre_state: &BTreeMap<Hash256, Vec<u8>>,
+    rules: Rules,
+    fees: FeeSettings,
+) -> Result<(OpenView, Arc<Mutex<BTreeSet<Hash256>>>), PitwallError> {
+    let mut parent_hash = [0u8; 32];
+    if let Ok(raw) = hex::decode(&parent.ledger_hash) {
+        if raw.len() == 32 {
+            parent_hash.copy_from_slice(&raw);
+        }
+    }
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+    for (k, v) in pre_state {
+        state_map
+            .upsert(k.0, v.clone())
+            .map_err(|e| PitwallError::TxEngine(e.into()))?;
+    }
+    let parent_header = LedgerHeader {
+        ledger_seq: seq.saturating_sub(1),
+        drops: parent.total_coins,
+        parent_hash: [0u8; 32],
+        tx_hash: [0u8; 32],
+        account_hash: state_map.root_hash(),
+        parent_close_time: parent.parent_close_time,
+        close_time: parent.close_time,
+        close_time_resolution: parent.close_time_resolution,
+        close_flags: 0,
+        hash: parent_hash,
+        validated: true,
+        accepted: true,
+    };
+    let mut view = OpenView::new_closing(&parent_header, &state_map, rules, fees);
+    view.set_tx_count(tx_index);
+    let tracker = Arc::new(Mutex::new(BTreeSet::new()));
+    view.set_read_tracker(Some(Arc::clone(&tracker)));
+    Ok((view, tracker))
+}
+
+/// Extracts `(LedgerIndex, existed_before_tx)` from `sfAffectedNodes`.
+fn extract_affected_keys(meta: &STObject) -> Vec<(Hash256, bool)> {
+    let Some(arr) = meta.get_array(&sf::AFFECTED_NODES) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (wrapper, inner) in arr.iter() {
+        if let Some(key) = inner.get_h256(&sf::LEDGER_INDEX) {
+            let existed_before = *wrapper != sf::CREATED_NODE;
+            out.push((key, existed_before));
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn _assert_read_view_used<T: ReadView>(_v: &T) {}
+#[allow(dead_code)]
+fn _assert_rippled_tx_used(_t: &RippledTx) {}
