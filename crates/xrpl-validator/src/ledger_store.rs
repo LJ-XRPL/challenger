@@ -78,8 +78,16 @@ struct StorageMetrics {
     bonneville_last_diff_entries: AtomicUsize,
 }
 
-/// Self-contained acquired ledger ready to be persisted off the node event loop.
+/// Distinguishes acquired-ledger writes from locally closed ledger writes on `ledger-writer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreJobKind {
+    Acquired,
+    Closed,
+}
+
+/// Self-contained ledger ready to be persisted off the node event loop.
 pub(crate) struct PreparedLedgerStore {
+    pub kind: StoreJobKind,
     store: Arc<dyn NodeStore>,
     flat: Option<Arc<Mutex<FlatState>>>,
     metrics: Arc<StorageMetrics>,
@@ -106,6 +114,7 @@ impl PreparedLedgerStore {
     /// on a dedicated background writer thread so the node event loop never blocks.
     pub(crate) fn persist(self) -> Result<PersistedLedger, ValidatorError> {
         let Self {
+            kind: _,
             store,
             flat,
             metrics,
@@ -239,6 +248,12 @@ pub struct LedgerManager {
     memory_store: Option<Arc<MemoryNodeStore>>,
     snapshots_by_hash: HashMap<Hash256, LedgerSnapshot>,
     snapshot_order: VecDeque<Hash256>,
+    /// Closed ledgers queued for the off-loop `ledger-writer` thread; kept pinned in RAM
+    /// until persisted so reads and validation never miss a ledger before it reaches disk.
+    pending_persist: HashMap<Hash256, LedgerSnapshot>,
+    /// Validated tip waiting for its closed ledger to finish off-loop persistence before
+    /// updating `validated.dat` on disk.
+    deferred_validated_tip: Option<(u32, Hash256)>,
     seq_to_hash: BTreeMap<u32, Hash256>,
     validated_seqs: BTreeSet<u32>,
     lcl_hash: Hash256,
@@ -320,6 +335,8 @@ impl LedgerManager {
                     memory_store: None,
                     snapshots_by_hash: HashMap::new(),
                     snapshot_order: VecDeque::new(),
+                    pending_persist: HashMap::new(),
+                    deferred_validated_tip: None,
                     seq_to_hash: BTreeMap::new(),
                     validated_seqs: BTreeSet::new(),
                     lcl_hash: Hash256::ZERO,
@@ -425,6 +442,8 @@ impl LedgerManager {
             memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
+            pending_persist: HashMap::new(),
+            deferred_validated_tip: None,
             seq_to_hash: BTreeMap::new(),
             validated_seqs: BTreeSet::new(),
             lcl_hash,
@@ -564,6 +583,8 @@ impl LedgerManager {
             memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
+            pending_persist: HashMap::new(),
+            deferred_validated_tip: None,
             seq_to_hash,
             validated_seqs,
             lcl_hash: max_hash,
@@ -663,7 +684,7 @@ impl LedgerManager {
     /// Returns `true` if `hash` is persisted or cached locally.
     #[must_use]
     pub fn has_ledger(&self, hash: &Hash256) -> bool {
-        if self.snapshots_by_hash.contains_key(hash) {
+        if self.snapshots_by_hash.contains_key(hash) || self.pending_persist.contains_key(hash) {
             return true;
         }
         self.store.contains(&hash.0).unwrap_or(false)
@@ -686,6 +707,11 @@ impl LedgerManager {
             snap.header.validated = validated;
             return Ok(Some(snap.clone()));
         }
+        if let Some(mut snap) = self.pending_persist.get(hash).cloned() {
+            snap.header.accepted = true;
+            snap.header.validated = self.is_hash_validated(snap.header.ledger_seq, hash);
+            return Ok(Some(snap));
+        }
         let Some(mut snap) = load_ledger(self.store.as_ref(), &hash.0)? else {
             return Ok(None);
         };
@@ -707,7 +733,11 @@ impl LedgerManager {
     /// without ever triggering a full-ledger disk reload (`load_ledger`).
     #[must_use]
     pub fn get_resident_snapshot(&self, hash: &Hash256) -> Option<LedgerSnapshot> {
-        let mut snap = self.snapshots_by_hash.get(hash)?.clone();
+        let mut snap = self
+            .snapshots_by_hash
+            .get(hash)
+            .or_else(|| self.pending_persist.get(hash))?
+            .clone();
         snap.header.accepted = true;
         snap.header.validated = self.is_hash_validated(snap.header.ledger_seq, hash);
         Some(snap)
@@ -716,7 +746,11 @@ impl LedgerManager {
     /// Returns the header of a local ledger without loading its trees.
     #[must_use]
     pub fn get_header(&self, hash: &Hash256) -> Option<LedgerHeader> {
-        let mut header = if let Some(snap) = self.snapshots_by_hash.get(hash) {
+        let mut header = if let Some(snap) = self
+            .snapshots_by_hash
+            .get(hash)
+            .or_else(|| self.pending_persist.get(hash))
+        {
             snap.header.clone()
         } else {
             let obj = self.store.fetch(&hash.0).ok().flatten()?;
@@ -832,7 +866,11 @@ impl LedgerManager {
         key: &Hash256,
     ) -> Result<Option<Vec<u8>>, ValidatorError> {
         let hash = header.hash256();
-        if let Some(snap) = self.snapshots_by_hash.get(&hash) {
+        if let Some(snap) = self
+            .snapshots_by_hash
+            .get(&hash)
+            .or_else(|| self.pending_persist.get(&hash))
+        {
             return Ok(snap.state_map.try_get(key.as_bytes())?.map(ToOwned::to_owned));
         }
         Ok(load_shamap_leaf(
@@ -949,7 +987,11 @@ impl LedgerManager {
         let amend_key = Keylet::amendments().key;
         let fees_key = Keylet::fees().key;
 
-        let (amend_bytes, fees_bytes) = if let Some(snap) = self.snapshots_by_hash.get(&hash) {
+        let (amend_bytes, fees_bytes) = if let Some(snap) = self
+            .snapshots_by_hash
+            .get(&hash)
+            .or_else(|| self.pending_persist.get(&hash))
+        {
             (
                 snap.state_map
                     .try_get(amend_key.as_bytes())?
@@ -1020,8 +1062,15 @@ impl LedgerManager {
         if is_new_tip {
             let changed = ledger_seq != self.validated_seq || ledger_hash != self.validated_hash;
             if changed {
-                if let Some(path) = &self.validated_meta_path {
-                    write_validated_tip(path, ledger_seq, ledger_hash)?;
+                if self.pending_persist.contains_key(&ledger_hash) {
+                    // Wait until the off-loop writer persists this closed ledger to NodeStore
+                    // before updating validated.dat on disk (crash-safety invariant).
+                    self.deferred_validated_tip = Some((ledger_seq, ledger_hash));
+                } else {
+                    if let Some(path) = &self.validated_meta_path {
+                        write_validated_tip(path, ledger_seq, ledger_hash)?;
+                    }
+                    self.deferred_validated_tip = None;
                 }
                 self.validated_seq = ledger_seq;
                 self.validated_hash = ledger_hash;
@@ -1147,8 +1196,9 @@ impl LedgerManager {
         header.accepted = true;
         header.validated = already_validated;
 
-        let already_stored =
-            self.snapshots_by_hash.contains_key(&hash) || self.store.contains(&hash.0)?;
+        let already_stored = self.snapshots_by_hash.contains_key(&hash)
+            || self.pending_persist.contains_key(&hash)
+            || self.store.contains(&hash.0)?;
         let needs_write = !already_validated && !already_stored;
         let flat_parent = if needs_write {
             self.flat_parent_state(&header, base.as_ref())
@@ -1157,6 +1207,7 @@ impl LedgerManager {
         };
 
         Ok(PreparedLedgerStore {
+            kind: StoreJobKind::Acquired,
             store: Arc::clone(&self.store),
             flat: self.flat.as_ref().map(Arc::clone),
             metrics: Arc::clone(&self.store_metrics),
@@ -1168,6 +1219,21 @@ impl LedgerManager {
             needs_write,
             already_validated,
         })
+    }
+
+    /// Marks a locally closed ledger as persisted by `ledger-writer`, releasing its
+    /// `pending_persist` pin and flushing any deferred `validated.dat` update.
+    pub(crate) fn mark_closed_persisted(&mut self, hash: Hash256) -> Result<(), ValidatorError> {
+        self.pending_persist.remove(&hash);
+        if let Some((seq, tip_hash)) = self.deferred_validated_tip {
+            if !self.pending_persist.contains_key(&tip_hash) {
+                if let Some(path) = &self.validated_meta_path {
+                    write_validated_tip(path, seq, tip_hash)?;
+                }
+                self.deferred_validated_tip = None;
+            }
+        }
+        Ok(())
     }
 
     /// Finalizes an off-loop persisted ledger in memory (snapshot cache + ancestor validation link).
@@ -1520,17 +1586,13 @@ impl LedgerManager {
         }
         Ok(())
     }
-}
-
-impl LedgerExecutor for LedgerManager {
-    fn close_ledger(&mut self, req: &CloseLedgerRequest) -> Result<LedgerHeader, ConsensusError> {
-        self.close_ledger_with_outcome(req).map(|res| res.header)
-    }
-
-    fn close_ledger_with_outcome(
+    /// Executes transactions and closes the ledger in RAM, returning an optional
+    /// [`PreparedLedgerStore`] job so the validator event loop can offload NodeStore +
+    /// Bonneville disk writes onto `ledger-writer` without blocking consensus.
+    pub(crate) fn close_ledger_deferred(
         &mut self,
         req: &CloseLedgerRequest,
-    ) -> Result<CloseLedgerResult, ConsensusError> {
+    ) -> Result<(CloseLedgerResult, Option<PreparedLedgerStore>), ConsensusError> {
         const LEDGER_TOTAL_PASSES: usize = 3;
         const LEDGER_RETRY_PASSES: usize = 1;
 
@@ -1643,26 +1705,34 @@ impl LedgerExecutor for LedgerManager {
         state_map.set_immutable();
         tx_map.set_immutable();
 
-        if !already_validated && !self.snapshots_by_hash.contains_key(&closed_hash) {
-            // M4f carryover note #2: Do NOT spin FileNodeStore::compact()/sync() on hot close path.
-            save_ledger_with_base(
-                self.store.as_ref(),
-                &header,
-                &state_map,
-                Some(&parent_snap.state_map),
-                &tx_map,
-            )
-            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-            self.commit_flat(&header, Some(&parent_snap.state_map), &state_map)
-                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-
+        let prepared = if !already_validated
+            && !self.snapshots_by_hash.contains_key(&closed_hash)
+            && !self.pending_persist.contains_key(&closed_hash)
+        {
             let snap = LedgerSnapshot {
+                header: header.clone(),
+                state_map: state_map.clone(),
+                tx_map: tx_map.clone(),
+            };
+            self.pending_persist.insert(closed_hash, snap.clone());
+            self.cache_snapshot(closed_hash, snap);
+
+            Some(PreparedLedgerStore {
+                kind: StoreJobKind::Closed,
+                store: Arc::clone(&self.store),
+                flat: self.flat.as_ref().map(Arc::clone),
+                metrics: Arc::clone(&self.store_metrics),
                 header: header.clone(),
                 state_map,
                 tx_map,
-            };
-            self.cache_snapshot(closed_hash, snap);
-        }
+                base: Some(parent_snap.state_map.clone()),
+                flat_parent: Some(parent_snap.state_map),
+                needs_write: true,
+                already_validated: false,
+            })
+        } else {
+            None
+        };
         if !self.validated_seqs.contains(&closed_seq) {
             self.seq_to_hash.insert(closed_seq, closed_hash);
         }
@@ -1671,13 +1741,37 @@ impl LedgerExecutor for LedgerManager {
         // A `SetFee` applied in this ledger takes effect for the next open/closing view.
         self.fees = *view.fees();
 
-        Ok(CloseLedgerResult {
-            header,
-            applied_txs,
-            failed_txs,
-            retried_txs,
-            validation_amendments,
-        })
+        Ok((
+            CloseLedgerResult {
+                header,
+                applied_txs,
+                failed_txs,
+                retried_txs,
+                validation_amendments,
+            },
+            prepared,
+        ))
+    }
+}
+
+impl LedgerExecutor for LedgerManager {
+    fn close_ledger(&mut self, req: &CloseLedgerRequest) -> Result<LedgerHeader, ConsensusError> {
+        self.close_ledger_with_outcome(req).map(|res| res.header)
+    }
+
+    fn close_ledger_with_outcome(
+        &mut self,
+        req: &CloseLedgerRequest,
+    ) -> Result<CloseLedgerResult, ConsensusError> {
+        let (result, prepared) = self.close_ledger_deferred(req)?;
+        if let Some(job) = prepared {
+            let persisted = job
+                .persist()
+                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+            self.mark_closed_persisted(persisted.hash)
+                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+        }
+        Ok(result)
     }
 }
 
@@ -2525,5 +2619,51 @@ mod tests {
         .unwrap();
         let mgr = LedgerManager::open_or_init(&cfg).expect("seq 0 tip is not a ledger");
         assert_eq!(mgr.validated(), (0, Hash256::ZERO));
+    }
+
+    #[test]
+    fn deferred_close_pins_snapshot_and_defers_validated_tip_until_persisted() {
+        let dir = temp_dir("deferred_close");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        cfg.resolved_node_db_path = dir.clone();
+
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+        let req2 = CloseLedgerRequest {
+            parent_header: l1_hdr,
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let (outcome, prepared) = mgr.close_ledger_deferred(&req2).unwrap();
+        let h2 = outcome.header.hash256();
+        let job = prepared.expect("closed ledger should produce off-loop persist job");
+        assert_eq!(job.kind, StoreJobKind::Closed);
+
+        // Ledger 2 is immediately readable in RAM even before `job.persist()` runs.
+        assert!(mgr.has_ledger(&h2));
+        assert!(mgr.get_resident_snapshot(&h2).is_some());
+        assert!(mgr.get_header(&h2).is_some());
+
+        // Validating before disk persistence updates in-memory state but defers `validated.dat`.
+        mgr.mark_validated(h2, 2).unwrap();
+        assert_eq!(mgr.validated(), (2, h2));
+        let tip_before = read_validated_tip(&dir.join(VALIDATED_TIP_FILENAME))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tip_before.0, 1, "validated.dat must not advance before persist");
+
+        // Once the off-loop writer persists the ledger, `mark_closed_persisted` flushes `validated.dat`.
+        let persisted = job.persist().unwrap();
+        mgr.mark_closed_persisted(persisted.hash).unwrap();
+        let tip_after = read_validated_tip(&dir.join(VALIDATED_TIP_FILENAME))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tip_after, (2, h2));
     }
 }

@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     AvalancheState, ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusMode,
-    ConsensusParms, ConsensusPhase, LedgerExecutor, PeerProposal, Proposal, SeqProxy,
+    ConsensusParms, ConsensusPhase, PeerProposal, Proposal, SeqProxy,
     SignedValidation, TxSet,
 };
 use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
@@ -39,7 +39,7 @@ use xrpl_tx_engine::{
 
 use crate::config::ValidatorConfig;
 use crate::error::{RpcError, ValidatorError};
-use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore};
+use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind};
 use crate::rpc::spawn_rpc_server;
 use crate::sync::{
     serve_get_ledger_from_store, CompletedSync, FetchEvent, GetLedgerReply, SyncEngine,
@@ -356,21 +356,26 @@ impl ValidatorNode {
         if let Some(snapshot) = &lcl_snap {
             tx_queue.set_last_closed_count(snapshot.tx_map.iter().count());
         }
-        let (store_tx, store_work_rx) = std::sync::mpsc::sync_channel::<PreparedLedgerStore>(4);
-        let (store_done_tx, store_rx) =
-            mpsc::channel::<(Hash256, u32, Result<PersistedLedger, ValidatorError>)>(4);
+        let (store_tx, store_work_rx) = std::sync::mpsc::sync_channel::<PreparedLedgerStore>(8);
+        let (store_done_tx, store_rx) = mpsc::channel::<(
+            StoreJobKind,
+            Hash256,
+            u32,
+            Result<PersistedLedger, ValidatorError>,
+        )>(8);
         let store_thread = std::thread::Builder::new()
             .name("ledger-writer".to_owned())
             .spawn(move || {
                 while let Ok(job) = store_work_rx.recv() {
+                    let kind = job.kind;
                     let result = job.persist();
                     let (hash, seq) = match &result {
                         Ok(p) => (p.hash, p.header.ledger_seq),
                         Err(_) => (Hash256::ZERO, 0),
                     };
-                    if store_done_tx.blocking_send((hash, seq, result)).is_err() {
-                        break;
-                    }
+                    // Drain every queued job until `store_tx` is dropped on shutdown, even
+                    // if `store_rx` has already been closed.
+                    let _ = store_done_tx.blocking_send((kind, hash, seq, result));
                 }
             })
             .expect("spawn ledger-writer thread");
@@ -445,7 +450,12 @@ struct NodeRuntime {
     open_view: OpenView,
     sync: SyncEngine,
     store_tx: Option<std::sync::mpsc::SyncSender<PreparedLedgerStore>>,
-    store_rx: mpsc::Receiver<(Hash256, u32, Result<PersistedLedger, ValidatorError>)>,
+    store_rx: mpsc::Receiver<(
+        StoreJobKind,
+        Hash256,
+        u32,
+        Result<PersistedLedger, ValidatorError>,
+    )>,
     store_thread: Option<std::thread::JoinHandle<()>>,
     pending_store_hash: Option<(Hash256, u32)>,
     overlay: OverlayHandle,
@@ -1105,12 +1115,30 @@ impl NodeRuntime {
 
     async fn handle_stored_ledger(
         &mut self,
-        done: (Hash256, u32, Result<PersistedLedger, ValidatorError>),
+        done: (
+            StoreJobKind,
+            Hash256,
+            u32,
+            Result<PersistedLedger, ValidatorError>,
+        ),
     ) {
         let now_s = self.now_s();
         let now_ms = self.now_mono_ms();
+        let (kind, done_hash, done_seq, result) = done;
+        if kind == StoreJobKind::Closed {
+            match result {
+                Ok(persisted) => {
+                    if let Err(e) = self.ledger_mgr.mark_closed_persisted(persisted.hash) {
+                        warn!(hash = %persisted.hash, seq = persisted.header.ledger_seq, error = %e, "failed to finalize closed ledger persistence");
+                    }
+                }
+                Err(e) => {
+                    warn!(hash = %done_hash, seq = done_seq, error = %e, "off-loop closed ledger storage failed");
+                }
+            }
+            return;
+        }
         let pending_meta = self.pending_store_hash.take();
-        let (done_hash, done_seq, result) = done;
         match result {
             Ok(persisted) => {
                 let hash = persisted.hash;
@@ -1341,7 +1369,37 @@ impl NodeRuntime {
                 }
                 ConsensusAction::CloseLedger(req) => {
                     let close_started = Instant::now();
-                    let close_res = self.ledger_mgr.close_ledger_with_outcome(&req);
+                    let close_res = self.ledger_mgr.close_ledger_deferred(&req).and_then(
+                        |(outcome, prepared)| {
+                            if let Some(job) = prepared {
+                                let fallback_job = match self.store_tx.as_ref() {
+                                    Some(tx) => match tx.try_send(job) {
+                                        Ok(()) => None,
+                                        Err(std::sync::mpsc::TrySendError::Full(job))
+                                        | Err(std::sync::mpsc::TrySendError::Disconnected(job)) => {
+                                            Some(job)
+                                        }
+                                    },
+                                    None => Some(job),
+                                };
+                                if let Some(job) = fallback_job {
+                                    let persisted = job.persist().map_err(|e| {
+                                        xrpl_consensus::ConsensusError::ExecutionFailed(
+                                            e.to_string(),
+                                        )
+                                    })?;
+                                    self.ledger_mgr
+                                        .mark_closed_persisted(persisted.hash)
+                                        .map_err(|e| {
+                                            xrpl_consensus::ConsensusError::ExecutionFailed(
+                                                e.to_string(),
+                                            )
+                                        })?;
+                                }
+                            }
+                            Ok(outcome)
+                        },
+                    );
                     self.last_close_ledger_ms =
                         u64::try_from(close_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     match close_res {
