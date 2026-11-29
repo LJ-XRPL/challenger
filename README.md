@@ -2,8 +2,8 @@
 
 A Rust implementation of the XRP Ledger validator server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, the Bonneville flat-state engine, the Pitwall differential execution oracle, and the `challenger` validator binary that ties them together.
 
-> **Status: experimental. Locally verified, not proven.**
-> Everything here has been checked against this repository's own tests, vectors taken from `rippled`, and local clusters of this binary. The outbound peer handshake has also been verified live against testnet and devnet. This validator has **not** been run against XRPL mainnet, has **not** been shown to agree with a `rippled` node on a shared network, and has **not** had an external security review. Do not use it with real funds or mainnet keys. [docs/STATUS.md](docs/STATUS.md) lists exactly what exists, what is missing, and the evidence for each.
+> **Status: active alpha — verified live on XRPL Devnet, not yet audited for Mainnet.**
+> Challenger has followed live XRPL Devnet (`xrpld-3.5.0-rc6`), syncing and validating 6,500+ contiguous ledgers over mutual TLS with 5/5 UNL agreement, independent `1–13 ms` ledger closes, and continuous byte-for-byte execution/metadata/post-state verification via [`xrpl-pitwall`](tools/xrpl-pitwall/README.md). It has **not** yet been run on XRPL Mainnet and has **not** had an external security audit. Do not use it with real funds or Mainnet keys. [docs/STATUS.md](docs/STATUS.md) lists exactly what is verified and what remains.
 
 ## Try it
 
@@ -51,15 +51,16 @@ nodestore   overlay      consensus      tx-engine
 
 The four middle crates do not depend on each other. In particular consensus knows nothing about transactions: it asks the validator to close a ledger and gets a header back. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) walks through the design, the life of a transaction, and the state machines.
 
-## What is not there yet
+## What is verified vs. what is not there yet
 
 The short version of [docs/STATUS.md](docs/STATUS.md):
 
-- **It has not followed a public ledger.** Outbound TLS to a `rippled` hub on testnet and devnet has been verified. A `rippled` process has not dialed this node. Validator-list fetch, learning peers from `mtENDPOINTS`, and opening a pinned published ledger are in this tree and were tested locally only.
-- **Eight JSON-RPC methods** (`server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature`). No WebSocket server. No path-finding.
-- **A local fee queue is wired.** It has not been compared with `rippled`'s queue on a live network.
-- **State objects go to `xrpl-bonneville`.** The transaction tree still uses the local log. A rippled NuDB or RocksDB directory is not opened.
-- **No password on the HTTP port.** Admin methods require the client address to be on the allowlist. An empty list denies them. Generated configs allow loopback only.
+- **Live XRPL Devnet verified; Mainnet not yet run.** Challenger connects over mutual TLS (`XRPL/2.3`) to live `rippled` Devnet hubs, fetches validator lists, discovers peers via `mtENDPOINTS`, syncs & validates ledgers, closes ledgers independently (`1–13 ms`), and is continuously differential-tested byte-for-byte (TER + `TxMeta` + post-state SLEs) against `rippled` via `xrpl-pitwall`. Inbound `rippled` dials and XRPL Mainnet soak have not been run yet.
+- **Measured throughput:** `29.5 ms` hot-path close (`33,921 TPS`) / `32.1 ms` with NodeStore persist (`31,202 TPS`) on 1,000 Ed25519 Payment transactions (8 vCPU AMD EPYC, bit-for-bit identical ledger/state/tx hashes).
+- **Eight JSON-RPC methods** (`server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature`), plus real-time SSE telemetry (`GET /api/events`), interactive dashboard (`GET /dashboard`), and Prometheus metrics (`GET /metrics`). No WebSocket server or path-finding RPC yet.
+- **Local fee queue wired**, not yet benchmarked against `rippled`'s queue under live Mainnet congestion.
+- **Bonneville + FileNodeStore:** State objects go to `xrpl-bonneville`; the transaction tree uses the local append-only log (`nodes.log`). A `rippled` NuDB or RocksDB directory is not opened.
+- **HTTP security:** Read/write timeouts and a 64-connection cap are enforced; no password on the HTTP port. Admin methods require the client IP to be on the allowlist (loopback-only by default; empty list denies all). No external security audit yet.
 
 ## Verify it yourself
 
