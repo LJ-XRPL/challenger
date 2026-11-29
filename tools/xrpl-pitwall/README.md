@@ -122,7 +122,7 @@ Exit codes for `replay`, `verify`, and `matrix`:
 Pitwall fixtures are pure JSON + canonical XRPL hex with **zero Rust-specific encoding**, so any team building an XRPL client in Go, Zig, C++, TypeScript, Python, or Rust can use the exact same test bench.
 
 ### 1. Versioned JSON Schemas
-- **Input fixture**: [`schema/fixture-v1.schema.json`](schema/fixture-v1.schema.json) (`"schema_version": 1`)
+- **Input fixture**: [`schema/fixture-v1.schema.json`](schema/fixture-v1.schema.json) (`"schema": "xrpl-pitwall/fixture/1.0.0"`, with `parent_drops` encoded as a decimal string for JS/TypeScript IEEE-754 safety, plus optional `apply_flags` and `provenance`)
 - **Adapter output**: [`schema/exec-response-v1.schema.json`](schema/exec-response-v1.schema.json)
 
 ### 2. Plug in any client with `--exec <CMD>`

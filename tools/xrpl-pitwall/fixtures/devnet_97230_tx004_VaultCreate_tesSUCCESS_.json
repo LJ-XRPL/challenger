@@ -1,12 +1,12 @@
 {
-  "schema_version": 1,
+  "schema": "xrpl-pitwall/fixture/1.0.0",
   "label": "devnet#97230/tx004/VaultCreate/",
   "network_id": 2,
   "ledger_seq": 97230,
   "parent_hash": "73818E497FDA522BA4BF9A023F47E082B8A96E3C0007DFC7037E8108B36527F1",
   "parent_close_time": 849273161,
   "close_time_resolution": 10,
-  "parent_drops": 99999986083782589,
+  "parent_drops": "99999986083782589",
   "enabled_amendments": [
     "A360E2BFD775A5B0DCE1C36C16DF31B72735A57584FD163655D2F9564F8E7AC8",
     "31E0DA76FB8FB527CADCDF0E61CB9C94120966328EFA9DCA202135BAF319C0BA",

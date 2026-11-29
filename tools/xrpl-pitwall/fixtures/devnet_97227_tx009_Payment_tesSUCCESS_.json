@@ -1,12 +1,12 @@
 {
-  "schema_version": 1,
+  "schema": "xrpl-pitwall/fixture/1.0.0",
   "label": "devnet#97227/tx009/Payment/",
   "network_id": 2,
   "ledger_seq": 97227,
   "parent_hash": "613E8EC339D1C489B4AC391DFBE72E69AB77F4E2DA6F2541C5CF1366E959CAFA",
   "parent_close_time": 849273151,
   "close_time_resolution": 10,
-  "parent_drops": 99999986083782705,
+  "parent_drops": "99999986083782705",
   "enabled_amendments": [
     "A360E2BFD775A5B0DCE1C36C16DF31B72735A57584FD163655D2F9564F8E7AC8",
     "31E0DA76FB8FB527CADCDF0E61CB9C94120966328EFA9DCA202135BAF319C0BA",

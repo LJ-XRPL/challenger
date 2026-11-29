@@ -13,20 +13,60 @@ use xrpl_tx_engine::{ApplyFlags, FeeSettings, OpenView, TransactionEngine};
 
 use crate::error::PitwallError;
 
-/// Current Pitwall conformance fixture schema version (`fixture-v1.schema.json`).
-pub const PITWALL_SCHEMA_VERSION: u32 = 1;
+/// Current Pitwall conformance fixture namespaced SemVer schema identifier
+/// (`schema/fixture-v1.schema.json`).
+pub const PITWALL_SCHEMA_ID: &str = "xrpl-pitwall/fixture/1.0.0";
 
-const fn default_schema_version() -> u32 {
-    PITWALL_SCHEMA_VERSION
+fn default_schema_id() -> String {
+    PITWALL_SCHEMA_ID.to_string()
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+mod string_u64 {
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&val.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum StrOrU64 {
+            Str(String),
+            Num(u64),
+        }
+        match StrOrU64::deserialize(d)? {
+            StrOrU64::Str(s) => s.parse::<u64>().map_err(de::Error::custom),
+            StrOrU64::Num(n) => Ok(n),
+        }
+    }
+}
+
+/// Optional provenance metadata identifying the network and `rippled` build that produced a fixture.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixtureProvenance {
+    /// Network name (e.g. `"mainnet"`, `"testnet"`, `"devnet"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Upstream `rippled` build version string, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rippled_version: Option<String>,
+    /// Canonical 64-char hex transaction hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
 }
 
 /// Minimal self-contained binary reproducer for a single XRPL transaction harvested from a
 /// validated `rippled` ledger (Mainnet, Testnet, or Devnet).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxReproducer {
-    /// Fixture schema version (`1` for `fixture-v1.schema.json`).
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u32,
+    /// Namespaced SemVer schema identifier (`"xrpl-pitwall/fixture/1.0.0"`).
+    #[serde(default = "default_schema_id")]
+    pub schema: String,
     /// Human-readable label / provenance (e.g. `"devnet#97005/tx03/Payment/ABCD1234"`).
     pub label: String,
     /// Optional `NetworkID` (None for Mainnet/Testnet, `Some(2)` for Devnet, etc.).
@@ -39,7 +79,9 @@ pub struct TxReproducer {
     pub parent_close_time: u32,
     /// Parent ledger close time resolution in seconds (typically `10`).
     pub close_time_resolution: u8,
-    /// Parent ledger total XRP drops.
+    /// Parent ledger total XRP drops (serialized as a decimal string to preserve exact
+    /// precision in IEEE-754 / JavaScript JSON parsers where `10^17 > 2^53`).
+    #[serde(with = "string_u64")]
     pub parent_drops: u64,
     /// Enabled amendment IDs (uppercase 64-char hex) from the parent ledger's `Amendments` SLE.
     /// Retired (`XRPL_RETIRE`) amendments are automatically included during replay.
@@ -48,6 +90,9 @@ pub struct TxReproducer {
     pub fees: FeeSettings,
     /// `TransactionIndex` within the ledger.
     pub tx_index: u32,
+    /// Optional `ApplyFlags` bitmask (defaults to `0` = `tapNONE`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub apply_flags: u32,
     /// Canonical binary transaction blob (uppercase hex).
     pub tx_blob: String,
     /// Minimal pre-state ledger entries read or modified by this transaction:
@@ -60,6 +105,9 @@ pub struct TxReproducer {
     /// Expected post-state SLEs for all modified/created/deleted keys (`None` = deleted).
     #[serde(default)]
     pub expected_post_state: BTreeMap<String, Option<String>>,
+    /// Optional provenance metadata (`network`, `rippled_version`, `tx_hash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<FixtureProvenance>,
 }
 
 /// Result of replaying a [`TxReproducer`] through `xrpl-tx-engine`.
@@ -147,7 +195,7 @@ pub fn eval_builtin(repro: &TxReproducer) -> Result<ExecResponse, PitwallError> 
         engine = engine.with_network_id(nid);
     }
 
-    let res = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE)?;
+    let res = engine.apply(&mut view, &tx_obj, ApplyFlags(repro.apply_flags))?;
     let actual_ter = res.ter.token().to_string();
     let actual_meta_bytes = match &res.meta {
         Some(m) => m.to_bytes()?,

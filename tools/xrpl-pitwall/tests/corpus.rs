@@ -5,9 +5,7 @@
 
 use std::path::PathBuf;
 
-use xrpl_pitwall::{
-    load_reproducer, run_matrix, verify_dir, ClientTarget, PITWALL_SCHEMA_VERSION,
-};
+use xrpl_pitwall::{load_reproducer, run_matrix, verify_dir, ClientTarget, PITWALL_SCHEMA_ID};
 
 #[test]
 fn pitwall_golden_corpus_matches_rippled_byte_for_byte() {
@@ -26,11 +24,19 @@ fn pitwall_golden_corpus_matches_rippled_byte_for_byte() {
     for (path, outcome) in &results {
         let repro = load_reproducer(path).expect("fixture must parse");
         assert_eq!(
-            repro.schema_version,
-            PITWALL_SCHEMA_VERSION,
-            "fixture {} missing schema_version={}",
+            repro.schema,
+            PITWALL_SCHEMA_ID,
+            "fixture {} missing schema={}",
             path.display(),
-            PITWALL_SCHEMA_VERSION
+            PITWALL_SCHEMA_ID
+        );
+        let raw_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read fixture"))
+                .expect("valid json");
+        assert!(
+            raw_json.get("parent_drops").and_then(|v| v.as_str()).is_some(),
+            "fixture {} must encode parent_drops as a decimal string for JS/IEEE-754 safety",
+            path.display()
         );
         if !outcome.matched {
             failures.push(format!(

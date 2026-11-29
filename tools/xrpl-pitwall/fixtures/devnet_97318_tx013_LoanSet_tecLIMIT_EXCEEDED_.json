@@ -1,12 +1,12 @@
 {
-  "schema_version": 1,
+  "schema": "xrpl-pitwall/fixture/1.0.0",
   "label": "devnet#97318/tx013/LoanSet/",
   "network_id": 2,
   "ledger_seq": 97318,
   "parent_hash": "01CDF72EDE5AC2C3F5ECCD27DD3A26600DE905E0DBA444DDA57164C4C71AEF57",
   "parent_close_time": 849273440,
   "close_time_resolution": 10,
-  "parent_drops": 99999986082580698,
+  "parent_drops": "99999986082580698",
   "enabled_amendments": [
     "A360E2BFD775A5B0DCE1C36C16DF31B72735A57584FD163655D2F9564F8E7AC8",
     "31E0DA76FB8FB527CADCDF0E61CB9C94120966328EFA9DCA202135BAF319C0BA",

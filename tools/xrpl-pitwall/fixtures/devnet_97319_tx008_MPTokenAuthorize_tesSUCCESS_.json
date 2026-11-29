@@ -1,12 +1,12 @@
 {
-  "schema_version": 1,
+  "schema": "xrpl-pitwall/fixture/1.0.0",
   "label": "devnet#97319/tx008/MPTokenAuthorize/",
   "network_id": 2,
   "ledger_seq": 97319,
   "parent_hash": "56D4C196DC80B19C1362CAD46974771482B31383CE800B2C390AEC6AF86A4E4C",
   "parent_close_time": 849273441,
   "close_time_resolution": 10,
-  "parent_drops": 99999986082580682,
+  "parent_drops": "99999986082580682",
   "enabled_amendments": [
     "A360E2BFD775A5B0DCE1C36C16DF31B72735A57584FD163655D2F9564F8E7AC8",
     "31E0DA76FB8FB527CADCDF0E61CB9C94120966328EFA9DCA202135BAF319C0BA",

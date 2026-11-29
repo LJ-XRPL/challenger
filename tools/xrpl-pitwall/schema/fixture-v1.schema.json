@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/LJ-XRPL/challenger/blob/main/tools/xrpl-pitwall/schema/fixture-v1.schema.json",
-  "title": "XRPL Pitwall Conformance Fixture (v1)",
+  "title": "XRPL Pitwall Conformance Fixture (v1.0.0)",
   "description": "Language-agnostic, self-contained binary transaction reproducer harvested from a validated XRPL ledger. Contains only the minimal pre-state SLE slice needed to deterministically execute the transaction and assert byte-for-byte parity on TER, TransactionMetaData, and post-state SLEs.",
   "type": "object",
   "required": [
-    "schema_version",
+    "schema",
     "label",
     "ledger_seq",
     "parent_hash",
@@ -21,10 +21,10 @@
     "expected_meta_blob"
   ],
   "properties": {
-    "schema_version": {
-      "type": "integer",
-      "const": 1,
-      "description": "Fixture schema version (always 1 for v1)."
+    "schema": {
+      "type": "string",
+      "pattern": "^xrpl-pitwall/fixture/1\\.[0-9]+\\.[0-9]+$",
+      "description": "Namespaced SemVer schema identifier (e.g. 'xrpl-pitwall/fixture/1.0.0'). Major = breaking, minor = backwards-compatible optional fields, patch = docs/metadata."
     },
     "label": {
       "type": "string",
@@ -58,9 +58,9 @@
       "description": "Parent ledger close time resolution in seconds (typically 10)."
     },
     "parent_drops": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "Total XRP drops in the parent ledger."
+      "type": "string",
+      "pattern": "^[0-9]+$",
+      "description": "Total XRP drops in the parent ledger, encoded as a decimal string so IEEE-754 / JavaScript parsers do not lose precision above 2^53."
     },
     "enabled_amendments": {
       "type": "array",
@@ -89,6 +89,12 @@
       "type": "integer",
       "minimum": 0,
       "description": "Zero-based TransactionIndex within the ledger (stamped into sfTransactionIndex in TxMeta)."
+    },
+    "apply_flags": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Optional rippled ApplyFlags bitmask (0 = tapNONE, 1 = tapRETRY, 2 = tapFAIL_HARD)."
     },
     "tx_blob": {
       "type": "string",
@@ -119,6 +125,15 @@
         "pattern": "^[0-9A-Fa-f]+$"
       },
       "description": "Optional map of 64-char hex LedgerIndex -> expected canonical binary post-state SLE hex (or null if deleted)."
+    },
+    "provenance": {
+      "type": "object",
+      "description": "Optional metadata identifying the network, rippled version, and transaction hash.",
+      "properties": {
+        "network": { "type": "string" },
+        "rippled_version": { "type": "string" },
+        "tx_hash": { "type": "string", "pattern": "^[0-9A-Fa-f]{64}$" }
+      }
     }
   }
 }

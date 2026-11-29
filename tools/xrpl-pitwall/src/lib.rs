@@ -18,7 +18,7 @@ pub use driver::{
 pub use error::PitwallError;
 pub use repro::{
     compare_exec_response, eval_builtin, load_reproducer, replay_reproducer, save_reproducer,
-    verify_dir, ExecResponse, ReplayOutcome, TxReproducer, PITWALL_SCHEMA_VERSION,
+    verify_dir, ExecResponse, FixtureProvenance, ReplayOutcome, TxReproducer, PITWALL_SCHEMA_ID,
 };
 pub use rpc::{RippledLedger, RippledRpcClient, RippledTx};
 pub use slice::{LedgerReplaySummary, PitwallOptions, PitwallReplayer, TxReplayReport};

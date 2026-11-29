@@ -20,7 +20,8 @@ use xrpl_tx_engine::{
 
 use crate::error::PitwallError;
 use crate::repro::{
-    replay_reproducer, save_reproducer, ReplayOutcome, TxReproducer, PITWALL_SCHEMA_VERSION,
+    replay_reproducer, save_reproducer, FixtureProvenance, ReplayOutcome, TxReproducer,
+    PITWALL_SCHEMA_ID,
 };
 use crate::rpc::{RippledLedger, RippledRpcClient, RippledTx};
 
@@ -315,7 +316,7 @@ impl PitwallReplayer {
             );
 
             let repro = TxReproducer {
-                schema_version: PITWALL_SCHEMA_VERSION,
+                schema: PITWALL_SCHEMA_ID.to_string(),
                 label: label.clone(),
                 network_id: self.opts.network_id,
                 ledger_seq: seq,
@@ -326,6 +327,7 @@ impl PitwallReplayer {
                 enabled_amendments: enabled_amendments.clone(),
                 fees,
                 tx_index: rtx.tx_index,
+                apply_flags: 0,
                 tx_blob: rtx.tx_blob.clone(),
                 pre_state: tx_pre_state
                     .iter()
@@ -334,6 +336,15 @@ impl PitwallReplayer {
                 expected_ter: expected_ter.clone(),
                 expected_meta_blob: rtx.meta_blob.clone(),
                 expected_post_state,
+                provenance: Some(FixtureProvenance {
+                    network: Some(net_prefix.to_string()),
+                    rippled_version: None,
+                    tx_hash: if rtx.tx_hash.is_empty() {
+                        None
+                    } else {
+                        Some(rtx.tx_hash.clone())
+                    },
+                }),
             };
 
             let outcome = replay_reproducer(&repro)?;
