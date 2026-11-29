@@ -8,15 +8,17 @@ use xrpl_codec::{sf, LedgerEntryType, STArray, STObject};
 use xrpl_crypto::{sha512_half_chunks, AccountId, Hash256};
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add};
+use crate::directory::owner_dir_add;
 use crate::error::TxEngineError;
 use crate::helpers::{
-    account_reserve_apply, deposit_preauth_delete, is_pseudo_account, read_account,
-    K_MAX_CREDENTIALS_ARRAY_SIZE,
+    deposit_preauth_delete, is_pseudo_account, read_account, K_MAX_CREDENTIALS_ARRAY_SIZE,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve, effective_tx_reserve_sponsor,
+};
 use crate::view::ApplyView;
 
 /// Maximum byte length of `sfCredentialType` (`Protocol.h::kMaxCredentialTypeLength`).
@@ -202,9 +204,10 @@ impl Transactor for DepositPreauth {
             let Some(sle_owner) = ctx.view.peek(&Keylet::account(&acct))? else {
                 return Ok(TER::TefInternal);
             };
-            let reserve = account_reserve_apply(ctx.view, &sle_owner, 1);
-            if ctx.pre_fee_balance < reserve {
-                return Ok(TER::TecInsufficientReserve);
+            let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_owner);
+            let ter = check_new_object_reserve(ctx, &sle_owner, sponsor.as_ref())?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
             }
 
             let preauth_k = Keylet::deposit_preauth(&acct, &auth);
@@ -222,8 +225,11 @@ impl Transactor for DepositPreauth {
             };
             sle.set_u64(sf::OWNER_NODE, page)?;
 
+            if let Some(sponsor) = sponsor {
+                sle.set_account(sf::SPONSOR, sponsor)?;
+            }
             ctx.view.insert(preauth_k.key, sle)?;
-            let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+            adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), 1)?;
             return Ok(TER::TesSuccess);
         }
 
@@ -239,9 +245,10 @@ impl Transactor for DepositPreauth {
             let Some(sle_owner) = ctx.view.peek(&Keylet::account(&acct))? else {
                 return Ok(TER::TefInternal);
             };
-            let reserve = account_reserve_apply(ctx.view, &sle_owner, 1);
-            if ctx.pre_fee_balance < reserve {
-                return Ok(TER::TecInsufficientReserve);
+            let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_owner);
+            let ter = check_new_object_reserve(ctx, &sle_owner, sponsor.as_ref())?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
             }
 
             let Ok((pairs, hashes)) = sorted_cred_pairs_and_hashes(auth_creds) else {
@@ -271,8 +278,11 @@ impl Transactor for DepositPreauth {
             };
             sle.set_u64(sf::OWNER_NODE, page)?;
 
+            if let Some(sponsor) = sponsor {
+                sle.set_account(sf::SPONSOR, sponsor)?;
+            }
             ctx.view.insert(preauth_k.key, sle)?;
-            let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+            adjust_owner_count_sponsored(ctx.view, &acct, sponsor.as_ref(), 1)?;
             return Ok(TER::TesSuccess);
         }
 

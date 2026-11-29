@@ -450,8 +450,17 @@ pub fn adjust_owner_count(
     } else {
         cur.saturating_sub(delta.unsigned_abs())
     };
+    let effective_count = |sle: &STObject| {
+        if view.rules().enabled(&feature_ids::SPONSOR) {
+            crate::tx::sponsor::effective_owner_count(sle)
+        } else {
+            sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0)
+        }
+    };
+    let before = effective_count(&sle);
     sle.set_u32(sf::OWNER_COUNT, next)?;
+    let after = effective_count(&sle);
     view.update(keylet.key, sle)?;
-    view.adjust_owner_count_hook(account, cur, next);
+    view.adjust_owner_count_hook(account, before, after);
     Ok(next)
 }

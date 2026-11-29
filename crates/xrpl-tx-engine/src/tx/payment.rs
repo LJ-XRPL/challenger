@@ -12,9 +12,8 @@ use crate::flags::{
     TF_PAYMENT_MASK, TF_SPONSOR_CREATED_ACCOUNT,
 };
 use crate::helpers::{
-    account_reserve_apply, check_destination_and_tag, create_account_root,
-    credentials_check_fields, credentials_valid, is_pseudo_account, read_account,
-    verify_deposit_preauth,
+    account_reserve_read, check_destination_and_tag, create_account_root, credentials_check_fields,
+    credentials_valid, is_pseudo_account, read_account, verify_deposit_preauth,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -75,18 +74,35 @@ impl Transactor for Payment {
     }
 
     fn flags_mask(&self, ctx: &PreflightContext<'_>) -> u32 {
-        if ctx.rules.enabled(&feature_ids::SPONSOR) {
-            TF_PAYMENT_MASK
-        } else {
+        if matches!(ctx.tx.get_amount(&sf::AMOUNT), Some(STAmount::Mpt { .. }))
+            && !ctx.rules.enabled(&feature_ids::MP_TOKENS_V2)
+            && ctx.tx.is_flag(TF_SPONSOR_CREATED_ACCOUNT)
+        {
             TF_PAYMENT_MASK | TF_SPONSOR_CREATED_ACCOUNT
+        } else {
+            TF_PAYMENT_MASK
         }
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
         let tx = ctx.tx;
 
-        if tx.is_flag(TF_SPONSOR_CREATED_ACCOUNT) && !ctx.rules.enabled(&feature_ids::SPONSOR) {
-            return TER::TemDisabled;
+        if tx.is_flag(TF_SPONSOR_CREATED_ACCOUNT) {
+            if !ctx.rules.enabled(&feature_ids::SPONSOR) {
+                return TER::TemDisabled;
+            }
+            if tx.flags() & (TF_NO_RIPPLE_DIRECT | TF_PARTIAL_PAYMENT | TF_LIMIT_QUALITY) != 0 {
+                return TER::TemInvalidFlag;
+            }
+            if tx.contains(&sf::SEND_MAX) || tx.contains(&sf::PATHS) {
+                return TER::TemInvalid;
+            }
+            if !tx
+                .get_amount(&sf::AMOUNT)
+                .is_some_and(|amt| amt.is_native())
+            {
+                return TER::TemBadAmount;
+            }
         }
 
         if let Some(dom) = tx.get_h256(&sf::DOMAIN_ID) {
@@ -198,6 +214,7 @@ impl Transactor for Payment {
             return TER::TefInternal;
         };
 
+        let sponsor_created_account = ctx.tx.is_flag(TF_SPONSOR_CREATED_ACCOUNT);
         match sle_dst_opt {
             None => {
                 let STAmount::Xrp { drops, negative } = dst_amount else {
@@ -216,10 +233,11 @@ impl Transactor for Payment {
                         return TER::TefNoDstPartial;
                     }
                 }
-                if drops < ctx.view.fees().reserve_base_drops {
+                if !sponsor_created_account && drops < ctx.view.fees().reserve_base_drops {
                     return TER::TecNoDstInsufXrp;
                 }
             }
+            Some(_) if sponsor_created_account => return TER::TecNoSponsorPermission,
             Some(sle_dst) => {
                 let tag_ter =
                     check_destination_and_tag(&sle_dst, ctx.tx.contains(&sf::DESTINATION_TAG));
@@ -301,7 +319,22 @@ impl Transactor for Payment {
                 if !dst_amount.is_native() {
                     return Ok(TER::TecNoDst);
                 }
-                let sle = create_account_root(dst_acct, 0, ctx.view.seq())?;
+                let mut sle = create_account_root(dst_acct, 0, ctx.view.seq())?;
+                if ctx.tx.is_flag(TF_SPONSOR_CREATED_ACCOUNT) {
+                    // Account, not a fee sponsor, funds the destination's base reserve.
+                    // Record the extra reserve before checking the source's spendable XRP.
+                    let source = Keylet::account(&acct);
+                    let Some(mut sponsor) = ctx.view.peek(&source)? else {
+                        return Ok(TER::TefInternal);
+                    };
+                    let count = sponsor.get_u32(&sf::SPONSORING_ACCOUNT_COUNT).unwrap_or(0);
+                    let Some(next) = count.checked_add(1) else {
+                        return Ok(TER::TecInternal);
+                    };
+                    sponsor.set_u32(sf::SPONSORING_ACCOUNT_COUNT, next)?;
+                    ctx.view.update(source.key, sponsor)?;
+                    sle.set_account(sf::SPONSOR, acct)?;
+                }
                 ctx.view.insert(dst_k.key, sle.clone())?;
                 sle
             }
@@ -378,7 +411,7 @@ impl Transactor for Payment {
             .peek(&src_k)?
             .ok_or(TxEngineError::MissingField("AccountRoot"))?;
 
-        let reserve = account_reserve_apply(ctx.view, &sle_src, 0);
+        let reserve = account_reserve_read(ctx.view, &sle_src, 0);
         let fee_drops = match ctx.tx.get_amount(&sf::FEE) {
             Some(STAmount::Xrp {
                 drops,
@@ -386,11 +419,12 @@ impl Transactor for Payment {
             }) => drops,
             _ => 0,
         };
-        let min_required_funds = if crate::transactor::is_fee_sponsored(ctx.tx) {
-            // pre_fee_balance belongs to Account; the sponsor paid the fee.
-            reserve
-        } else {
+        let account_is_payer = crate::transactor::get_initiator(ctx.tx) == Some(acct)
+            && !crate::transactor::is_fee_sponsored(ctx.tx);
+        let min_required_funds = if account_is_payer {
             reserve.max(fee_drops)
+        } else {
+            reserve
         };
         if ctx.pre_fee_balance < dst_drops.saturating_add(min_required_funds) {
             return Ok(TER::TecUnfundedPayment);

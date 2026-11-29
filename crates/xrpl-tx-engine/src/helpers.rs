@@ -188,6 +188,9 @@ pub fn account_reserve_read(view: &dyn ReadView, sle: &STObject, owner_delta: i3
     if is_pseudo_account(sle) {
         return 0;
     }
+    if view.rules().enabled(&feature_ids::SPONSOR) {
+        return crate::tx::sponsor::sponsor_account_reserve(view, sle, owner_delta);
+    }
     let owner_count = sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
     let adjusted = if owner_delta >= 0 {
         owner_count.saturating_add(owner_delta as u32)
@@ -203,6 +206,18 @@ pub fn account_reserve_read(view: &dyn ReadView, sle: &STObject, owner_delta: i3
 pub fn account_reserve_apply(view: &dyn ApplyView, sle: &STObject, owner_delta: i32) -> u64 {
     if is_pseudo_account(sle) {
         return 0;
+    }
+    if view.rules().enabled(&feature_ids::SPONSOR) {
+        use crate::tx::sponsor::{effective_owner_count, reserve_account_count};
+
+        let count = effective_owner_count(sle);
+        let hooked = sle
+            .get_account(&sf::ACCOUNT)
+            .map_or(count, |acct| view.owner_count_hook(&acct, count));
+        return view.fees().account_reserve(
+            hooked.saturating_add_signed(owner_delta),
+            reserve_account_count(sle, 0),
+        );
     }
     let raw_count = sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
     let adjusted = if owner_delta >= 0 {
@@ -1407,7 +1422,7 @@ pub fn deposit_preauth_delete(
     if !owner_dir_remove(view, &account, page, &key, false)? {
         return Ok(TER::TefBadLedger);
     }
-    let _ = adjust_owner_count(view, &account, -1)?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, &account, &sle, 1)?;
     view.erase(key, sle)?;
     Ok(TER::TesSuccess)
 }
