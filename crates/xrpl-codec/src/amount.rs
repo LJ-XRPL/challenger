@@ -1467,16 +1467,23 @@ impl STAmount {
         }
 
         if self.is_native() && other.is_native() && matches!(target, Issue::Xrp) {
-            let v1 = u128::from(self.mantissa());
-            let v2 = u128::from(other.mantissa());
-            let prod = v1 * v2;
-            if prod >= u128::from(K_MP_TOKEN) {
+            if self.is_negative() || other.is_negative() {
                 return Err(CodecError::AmountOverflow);
             }
-            let neg = self.is_negative() != other.is_negative();
+            let v1 = self.mantissa();
+            let v2 = other.mantissa();
+            let min_v = v1.min(v2);
+            let max_v = v1.max(v2);
+            if min_v > 3_000_000_000 || ((max_v >> 32) * min_v) > 2_095_475_792 {
+                return Err(CodecError::AmountOverflow);
+            }
+            let prod = min_v * max_v;
+            if prod > K_MAX_NATIVE {
+                return Err(CodecError::AmountOverflow);
+            }
             return Ok(Self::Xrp {
-                drops: prod as u64,
-                negative: prod != 0 && neg,
+                drops: prod,
+                negative: false,
             });
         }
 
@@ -1549,12 +1556,15 @@ impl STAmount {
         if quot_128 > u128::from(u64::MAX) {
             return Err(CodecError::AmountOverflow);
         }
-        let quotient = quot_128 as u64;
-        let offset = num_offset - den_offset - 17;
+        let mut quotient = quot_128 as u64;
+        let mut offset = num_offset - den_offset - 17;
 
-        // The digit-drop is gated on MPTokensV2 in rippled (STAmount.cpp). That
-        // amendment is Supported::No, so doApply always takes this legacy path.
-        // Applying the drop unconditionally changes OfferCreate book quality.
+        // Match rippled (STAmount.cpp:1277-1282, MPTokensV2): drop a digit before `+ 5`
+        // when `quotient > i64::MAX - 5` so the value cannot wrap or exceed signed range.
+        if quotient > (i64::MAX as u64) - 5 {
+            quotient /= 10;
+            offset += 1;
+        }
 
         let neg = self.is_negative() != other.is_negative();
         from_raw_parts(
@@ -2358,5 +2368,60 @@ mod tests {
         assert_eq!(a, b);
         let sum = a.add(&b).unwrap();
         assert_eq!(sum, STAmount::iou(20, 0, usd, iss1).unwrap());
+    }
+
+    #[test]
+    fn xrp_mul_ceiling_and_negative_rejection() {
+        // Exact boundary: 3_000_000_000 * 3_000_000_000 == 9_000_000_000_000_000_000 (cMaxNative)
+        let max_sqrt = STAmount::xrp(3_000_000_000).unwrap();
+        assert_eq!(
+            max_sqrt.mul(&max_sqrt, Some(Issue::Xrp)).unwrap(),
+            STAmount::Xrp {
+                drops: K_MAX_NATIVE,
+                negative: false,
+            }
+        );
+
+        // Exceeds sqrt(cMaxNative)
+        let over_sqrt = STAmount::xrp(3_000_000_001).unwrap();
+        assert_eq!(
+            over_sqrt.mul(&over_sqrt, Some(Issue::Xrp)),
+            Err(CodecError::AmountOverflow)
+        );
+
+        // High-word check: (maxV >> 32) * minV > 2_095_475_792
+        let big = STAmount::xrp(1u64 << 32).unwrap();
+        let ok_min = STAmount::xrp(2_095_475_792).unwrap();
+        assert!(big.mul(&ok_min, Some(Issue::Xrp)).is_ok());
+        let bad_min = STAmount::xrp(2_095_475_793).unwrap();
+        assert_eq!(
+            big.mul(&bad_min, Some(Issue::Xrp)),
+            Err(CodecError::AmountOverflow)
+        );
+
+        // Negative XRP operands rejected (matches rippled getSNValue uint64_t wrap)
+        let neg = STAmount::xrp_from_parts(10, true).unwrap();
+        let pos = STAmount::xrp(10).unwrap();
+        assert_eq!(
+            neg.mul(&pos, Some(Issue::Xrp)),
+            Err(CodecError::AmountOverflow)
+        );
+        assert_eq!(
+            neg.mul(&neg, Some(Issue::Xrp)),
+            Err(CodecError::AmountOverflow)
+        );
+    }
+
+    #[test]
+    fn div_drops_digit_when_quotient_exceeds_i64_max_minus_5() {
+        let usd = Currency::from_iso("USD").unwrap();
+        let issuer = AccountId::from_bytes([1u8; 20]);
+        // num = 10^17 drops, den = 10^15 * 10^0 -> quot = 10^19 > i64::MAX - 5
+        let num = STAmount::xrp(K_MAX_NATIVE_N).unwrap();
+        let den = STAmount::iou(i128::from(MIN_IOU_MANTISSA), 0, usd, issuer).unwrap();
+        let res = num
+            .div(&den, Some(Issue::iou(usd, issuer).unwrap()))
+            .unwrap();
+        assert_eq!(res, STAmount::iou(100, 0, usd, issuer).unwrap());
     }
 }

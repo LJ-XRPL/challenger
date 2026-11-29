@@ -8,18 +8,18 @@ use crate::field::{decode_header, encode_raw_header, SField, ARRAY_END_MARKER, O
 use crate::path::PathSet;
 use crate::types::{Hash128, Hash160, Hash192, STNumber, STType};
 use crate::value::{STArray, STObject, STValue, MAX_DEPTH};
-use crate::vl::{read_vl, write_vl};
+use crate::vl::{encode_vl_len, read_vl, write_vl};
 
 /// Serializes a top-level `STObject` (all serialized fields, no trailing `0xE1`).
 pub fn serialize(obj: &STObject) -> Result<Vec<u8>, CodecError> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(256);
     serialize_object_body(obj, true, 0, &mut out)?;
     Ok(out)
 }
 
 /// Serializes only signing fields of a top-level `STObject` (omitting all 7 `kNotSigning` fields).
 pub fn serialize_for_signing(obj: &STObject) -> Result<Vec<u8>, CodecError> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(256);
     serialize_object_body(obj, false, 0, &mut out)?;
     Ok(out)
 }
@@ -125,11 +125,15 @@ fn serialize_value(
         }
         STValue::PathSet(ps) => ps.encode(out)?,
         STValue::Vector256(hashes) => {
-            let mut raw = Vec::with_capacity(hashes.len() * 32);
+            let byte_len = hashes
+                .len()
+                .checked_mul(32)
+                .ok_or(CodecError::VlLengthTooLarge(usize::MAX))?;
+            encode_vl_len(byte_len, out)?;
+            out.reserve(byte_len);
             for h in hashes {
-                raw.extend_from_slice(h.as_bytes());
+                out.extend_from_slice(h.as_bytes());
             }
-            write_vl(&raw, out)?;
         }
         STValue::Issue(issue) => issue.encode(out)?,
         STValue::Currency(curr) => out.extend_from_slice(curr.as_bytes()),

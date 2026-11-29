@@ -5,7 +5,7 @@ use std::sync::Arc;
 use xrpl_crypto::Hash256;
 
 use crate::error::SHAMapError;
-use crate::node::{BranchSlot, InnerNode, LeafNode, SHAMapKind, SHAMapNodeType, TreeNode};
+use crate::node::{BranchSlot, InnerNode, LeafNode, SHAMapKind, SHAMapNodeType};
 use crate::node_id::{select_branch, SHAMapNodeID, BRANCH_FACTOR, MAX_DEPTH};
 
 /// Lifecycle state of a [`SHAMap`].
@@ -185,15 +185,8 @@ impl SHAMap {
     /// `Err(SHAMapError::KeyNotFound)` if `key` is not in the map.
     pub fn update(&mut self, key: [u8; 32], data: Vec<u8>) -> Result<(), SHAMapError> {
         self.ensure_mutable()?;
-        match find_leaf(&self.root, 0, &key)? {
-            None => Err(SHAMapError::KeyNotFound(Hash256(key))),
-            Some(existing) if existing.data == data => Ok(()),
-            Some(_) => {
-                let leaf = Arc::new(LeafNode::new(self.kind, key, data));
-                update_in_inner(&mut self.root, 0, leaf);
-                Ok(())
-            }
-        }
+        let _ = update_in_inner(&mut self.root, 0, self.kind, key, data)?;
+        Ok(())
     }
 
     /// Inserts `(key, data)` if absent or updates its payload if already present.
@@ -202,20 +195,8 @@ impl SHAMap {
     /// was updated.
     pub fn upsert(&mut self, key: [u8; 32], data: Vec<u8>) -> Result<bool, SHAMapError> {
         self.ensure_mutable()?;
-        match find_leaf(&self.root, 0, &key)? {
-            None => {
-                let leaf = Arc::new(LeafNode::new(self.kind, key, data));
-                insert_into_inner(&mut self.root, 0, leaf)?;
-                Ok(true)
-            }
-            Some(existing) => {
-                if existing.data != data {
-                    let leaf = Arc::new(LeafNode::new(self.kind, key, data));
-                    update_in_inner(&mut self.root, 0, leaf);
-                }
-                Ok(false)
-            }
-        }
+        let outcome = upsert_in_inner(&mut self.root, 0, self.kind, key, data)?;
+        Ok(matches!(outcome, UpsertOutcome::Inserted))
     }
 
     /// Alias for [`Self::upsert`].
@@ -229,11 +210,8 @@ impl SHAMap {
     /// is immutable/syncing or encounters an unloaded subtree.
     pub fn try_delete(&mut self, key: &[u8; 32]) -> Result<bool, SHAMapError> {
         self.ensure_mutable()?;
-        if find_leaf(&self.root, 0, key)?.is_none() {
-            return Ok(false);
-        }
-        let _ = delete_from_inner(&mut self.root, 0, key)?;
-        Ok(true)
+        let outcome = delete_from_inner(&mut self.root, 0, key)?;
+        Ok(!matches!(outcome, DeleteOutcome::NotFound))
     }
 
     /// Deletes `key` from the map, returning `true` if the key existed and was removed.
@@ -262,6 +240,24 @@ impl SHAMap {
         self.get(key).is_some()
     }
 
+    /// Returns the smallest loaded leaf key strictly greater than `key` (and strictly
+    /// less than `limit` if `Some`), traversing the radix-16 trie in `O(depth)`.
+    #[must_use]
+    pub fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
+        if let Some(lim) = limit {
+            if lim <= key {
+                return None;
+            }
+        }
+        let candidate = succ_in_inner(&self.root, 0, key)?;
+        if let Some(lim) = limit {
+            if candidate >= *lim {
+                return None;
+            }
+        }
+        Some(candidate)
+    }
+
     /// Iterates over all loaded `(key, data)` leaves in ascending 256-bit key order.
     #[must_use]
     pub fn iter(&self) -> SHAMapIter<'_> {
@@ -279,7 +275,7 @@ impl SHAMap {
         if self.root.is_empty() {
             return Ok(());
         }
-        let _ = visit_inner_nodes(&self.root, SHAMapNodeID::root(), &mut visitor)?;
+        let _ = visit_diff_inners(&self.root, None, SHAMapNodeID::root(), &mut visitor)?;
         Ok(())
     }
 
@@ -294,7 +290,7 @@ impl SHAMap {
         if self.root.is_empty() {
             return Ok(());
         }
-        if let Some(b) = base {
+        let base_root = if let Some(b) = base {
             if self.kind != b.kind {
                 return Err(SHAMapError::InvalidState(
                     "cannot diff SHAMaps of different SHAMapKind",
@@ -303,15 +299,11 @@ impl SHAMap {
             if Arc::ptr_eq(&self.root, &b.root) || self.root_hash() == b.root_hash() {
                 return Ok(());
             }
-            let _ = visit_diff_inners(
-                &self.root,
-                Some(&b.root),
-                SHAMapNodeID::root(),
-                &mut visitor,
-            )?;
+            Some(&*b.root)
         } else {
-            let _ = visit_inner_nodes(&self.root, SHAMapNodeID::root(), &mut visitor)?;
-        }
+            None
+        };
+        let _ = visit_diff_inners(&self.root, base_root, SHAMapNodeID::root(), &mut visitor)?;
         Ok(())
     }
 }
@@ -334,14 +326,12 @@ impl<'a> Iterator for SHAMapIter<'a> {
             *next_branch += 1;
             match &inner.branches[branch] {
                 BranchSlot::Empty | BranchSlot::Unloaded(_) => {}
-                BranchSlot::Loaded(node) => match &**node {
-                    TreeNode::Leaf(leaf) => {
-                        return Some((&leaf.key, leaf.data.as_slice()));
-                    }
-                    TreeNode::Inner(child) => {
-                        self.stack.push((child, 0));
-                    }
-                },
+                BranchSlot::Leaf(leaf) => {
+                    return Some((&leaf.key, leaf.data.as_slice()));
+                }
+                BranchSlot::Inner(child) => {
+                    self.stack.push((child, 0));
+                }
             }
         }
         None
@@ -360,14 +350,43 @@ impl<'a> IntoIterator for &'a SHAMap {
 fn count_leaves(inner: &InnerNode) -> usize {
     let mut count = 0usize;
     for slot in &inner.branches {
-        if let BranchSlot::Loaded(node) = slot {
-            match &**node {
-                TreeNode::Leaf(_) => count += 1,
-                TreeNode::Inner(child) => count += count_leaves(child),
-            }
+        match slot {
+            BranchSlot::Leaf(_) => count += 1,
+            BranchSlot::Inner(child) => count += count_leaves(child),
+            BranchSlot::Empty | BranchSlot::Unloaded(_) => {}
         }
     }
     count
+}
+
+fn first_leaf_key(slot: &BranchSlot) -> Option<[u8; 32]> {
+    match slot {
+        BranchSlot::Empty | BranchSlot::Unloaded(_) => None,
+        BranchSlot::Leaf(leaf) => Some(leaf.key),
+        BranchSlot::Inner(inner) => inner.branches.iter().find_map(first_leaf_key),
+    }
+}
+
+fn succ_in_inner(inner: &InnerNode, depth: u8, key: &[u8; 32]) -> Option<[u8; 32]> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
+    let branch = select_branch(depth, key) as usize;
+    match &inner.branches[branch] {
+        BranchSlot::Leaf(leaf) if leaf.key > *key => return Some(leaf.key),
+        BranchSlot::Inner(child) => {
+            if let Some(found) = succ_in_inner(child, depth + 1, key) {
+                return Some(found);
+            }
+        }
+        BranchSlot::Empty | BranchSlot::Unloaded(_) | BranchSlot::Leaf(_) => {}
+    }
+    for slot in &inner.branches[(branch + 1)..] {
+        if let Some(found) = first_leaf_key(slot) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn find_leaf<'a>(
@@ -382,19 +401,17 @@ fn find_leaf<'a>(
         let branch = select_branch(depth, key) as usize;
         match &inner.branches[branch] {
             BranchSlot::Empty => return Ok(None),
-            BranchSlot::Unloaded(hash) => return Err(SHAMapError::MissingNode { hash: *hash }),
-            BranchSlot::Loaded(node) => match &**node {
-                TreeNode::Leaf(leaf) => {
-                    if leaf.key == *key {
-                        return Ok(Some(leaf));
-                    }
-                    return Ok(None);
+            BranchSlot::Unloaded(hash) => return Err(SHAMapError::MissingNode { hash: **hash }),
+            BranchSlot::Leaf(leaf) => {
+                if leaf.key == *key {
+                    return Ok(Some(leaf));
                 }
-                TreeNode::Inner(child) => {
-                    inner = child;
-                    depth += 1;
-                }
-            },
+                return Ok(None);
+            }
+            BranchSlot::Inner(child) => {
+                inner = child;
+                depth += 1;
+            }
         }
     }
 }
@@ -410,32 +427,26 @@ fn insert_into_inner(
     let branch = select_branch(depth, &leaf.key) as usize;
     match &inner.branches[branch] {
         BranchSlot::Empty => {
-            InnerNode::make_mut(inner).branches[branch] =
-                BranchSlot::Loaded(Arc::new(TreeNode::Leaf(leaf)));
+            InnerNode::make_mut(inner).branches[branch] = BranchSlot::Leaf(leaf);
             Ok(())
         }
-        BranchSlot::Unloaded(hash) => Err(SHAMapError::MissingNode { hash: *hash }),
-        BranchSlot::Loaded(existing) => match &**existing {
-            TreeNode::Leaf(existing_leaf) => {
-                if existing_leaf.key == leaf.key {
-                    return Err(SHAMapError::DuplicateKey(Hash256(leaf.key)));
-                }
-                let existing_clone = Arc::clone(existing_leaf);
-                let split_subtree = build_split_subtree(depth + 1, existing_clone, leaf)?;
-                InnerNode::make_mut(inner).branches[branch] = BranchSlot::Loaded(split_subtree);
-                Ok(())
+        BranchSlot::Unloaded(hash) => Err(SHAMapError::MissingNode { hash: **hash }),
+        BranchSlot::Leaf(existing_leaf) => {
+            if existing_leaf.key == leaf.key {
+                return Err(SHAMapError::DuplicateKey(Hash256(leaf.key)));
             }
-            TreeNode::Inner(_) => {
-                let inner_mut = InnerNode::make_mut(inner);
-                let BranchSlot::Loaded(child_node) = &mut inner_mut.branches[branch] else {
-                    unreachable!("checked Loaded(Inner)");
-                };
-                let TreeNode::Inner(child_inner) = Arc::make_mut(child_node) else {
-                    unreachable!("checked Inner");
-                };
-                insert_into_inner(child_inner, depth + 1, leaf)
-            }
-        },
+            let existing_clone = Arc::clone(existing_leaf);
+            let split_subtree = build_split_subtree(depth + 1, existing_clone, leaf)?;
+            InnerNode::make_mut(inner).branches[branch] = BranchSlot::Inner(split_subtree);
+            Ok(())
+        }
+        BranchSlot::Inner(_) => {
+            let inner_mut = InnerNode::make_mut(inner);
+            let BranchSlot::Inner(child_inner) = &mut inner_mut.branches[branch] else {
+                unreachable!("checked Inner");
+            };
+            insert_into_inner(child_inner, depth + 1, leaf)
+        }
     }
 }
 
@@ -443,7 +454,7 @@ fn build_split_subtree(
     depth: u8,
     a: Arc<LeafNode>,
     b: Arc<LeafNode>,
-) -> Result<Arc<TreeNode>, SHAMapError> {
+) -> Result<Arc<InnerNode>, SHAMapError> {
     if depth >= MAX_DEPTH {
         return Err(SHAMapError::DepthExceeded);
     }
@@ -452,54 +463,148 @@ fn build_split_subtree(
     let mut node = InnerNode::new();
     if ba == bb {
         let child = build_split_subtree(depth + 1, a, b)?;
-        node.branches[ba] = BranchSlot::Loaded(child);
+        node.branches[ba] = BranchSlot::Inner(child);
     } else {
-        node.branches[ba] = BranchSlot::Loaded(Arc::new(TreeNode::Leaf(a)));
-        node.branches[bb] = BranchSlot::Loaded(Arc::new(TreeNode::Leaf(b)));
+        node.branches[ba] = BranchSlot::Leaf(a);
+        node.branches[bb] = BranchSlot::Leaf(b);
     }
-    Ok(Arc::new(TreeNode::Inner(Arc::new(node))))
+    Ok(Arc::new(node))
 }
 
-fn update_in_inner(inner: &mut Arc<InnerNode>, depth: u8, leaf: Arc<LeafNode>) {
-    let branch = select_branch(depth, &leaf.key) as usize;
-    let inner_mut = InnerNode::make_mut(inner);
-    match &mut inner_mut.branches[branch] {
-        BranchSlot::Loaded(node_arc) => match Arc::make_mut(node_arc) {
-            TreeNode::Leaf(_) => {
-                inner_mut.branches[branch] = BranchSlot::Loaded(Arc::new(TreeNode::Leaf(leaf)));
+/// Helper that recurses into `inner.branches[branch]` (which must be `BranchSlot::Inner`)
+/// without cloning or invalidating `inner.cached_hash` unless `changed(&res)` is `true`.
+fn mutate_child_inner<T>(
+    inner: &mut Arc<InnerNode>,
+    branch: usize,
+    f: impl FnOnce(&mut Arc<InnerNode>) -> Result<T, SHAMapError>,
+    changed: impl FnOnce(&T) -> bool,
+) -> Result<T, SHAMapError> {
+    if let Some(inner_mut) = Arc::get_mut(inner) {
+        let BranchSlot::Inner(child_inner) = &mut inner_mut.branches[branch] else {
+            unreachable!("checked Inner");
+        };
+        let res = f(child_inner)?;
+        if changed(&res) {
+            let _ = inner_mut.cached_hash.take();
+        }
+        return Ok(res);
+    }
+    let BranchSlot::Inner(child) = &inner.branches[branch] else {
+        unreachable!("checked Inner");
+    };
+    let mut child_clone = Arc::clone(child);
+    let res = f(&mut child_clone)?;
+    if changed(&res) {
+        InnerNode::make_mut(inner).branches[branch] = BranchSlot::Inner(child_clone);
+    }
+    Ok(res)
+}
+
+fn update_in_inner(
+    inner: &mut Arc<InnerNode>,
+    depth: u8,
+    kind: SHAMapKind,
+    key: [u8; 32],
+    data: Vec<u8>,
+) -> Result<bool, SHAMapError> {
+    if depth >= MAX_DEPTH {
+        return Err(SHAMapError::DepthExceeded);
+    }
+    let branch = select_branch(depth, &key) as usize;
+    match &inner.branches[branch] {
+        BranchSlot::Empty => Err(SHAMapError::KeyNotFound(Hash256(key))),
+        BranchSlot::Unloaded(hash) => Err(SHAMapError::MissingNode { hash: **hash }),
+        BranchSlot::Leaf(existing) => {
+            if existing.key != key {
+                return Err(SHAMapError::KeyNotFound(Hash256(key)));
             }
-            TreeNode::Inner(child_inner) => {
-                update_in_inner(child_inner, depth + 1, leaf);
+            if existing.data == data {
+                return Ok(false);
             }
-        },
-        _ => unreachable!("key existence pre-verified before update"),
+            let leaf = Arc::new(LeafNode::new(kind, key, data));
+            InnerNode::make_mut(inner).branches[branch] = BranchSlot::Leaf(leaf);
+            Ok(true)
+        }
+        BranchSlot::Inner(_) => mutate_child_inner(
+            inner,
+            branch,
+            |child| update_in_inner(child, depth + 1, kind, key, data),
+            |&modified| modified,
+        ),
+    }
+}
+
+enum UpsertOutcome {
+    Inserted,
+    Updated,
+    Unchanged,
+}
+
+fn upsert_in_inner(
+    inner: &mut Arc<InnerNode>,
+    depth: u8,
+    kind: SHAMapKind,
+    key: [u8; 32],
+    data: Vec<u8>,
+) -> Result<UpsertOutcome, SHAMapError> {
+    if depth >= MAX_DEPTH {
+        return Err(SHAMapError::DepthExceeded);
+    }
+    let branch = select_branch(depth, &key) as usize;
+    match &inner.branches[branch] {
+        BranchSlot::Empty => {
+            let leaf = Arc::new(LeafNode::new(kind, key, data));
+            InnerNode::make_mut(inner).branches[branch] = BranchSlot::Leaf(leaf);
+            Ok(UpsertOutcome::Inserted)
+        }
+        BranchSlot::Unloaded(hash) => Err(SHAMapError::MissingNode { hash: **hash }),
+        BranchSlot::Leaf(existing) => {
+            if existing.key == key {
+                if existing.data == data {
+                    return Ok(UpsertOutcome::Unchanged);
+                }
+                let leaf = Arc::new(LeafNode::new(kind, key, data));
+                InnerNode::make_mut(inner).branches[branch] = BranchSlot::Leaf(leaf);
+                return Ok(UpsertOutcome::Updated);
+            }
+            let existing_clone = Arc::clone(existing);
+            let leaf = Arc::new(LeafNode::new(kind, key, data));
+            let split_subtree = build_split_subtree(depth + 1, existing_clone, leaf)?;
+            InnerNode::make_mut(inner).branches[branch] = BranchSlot::Inner(split_subtree);
+            Ok(UpsertOutcome::Inserted)
+        }
+        BranchSlot::Inner(_) => mutate_child_inner(
+            inner,
+            branch,
+            |child| upsert_in_inner(child, depth + 1, kind, key, data),
+            |outcome| !matches!(outcome, UpsertOutcome::Unchanged),
+        ),
     }
 }
 
 enum DeleteOutcome {
+    NotFound,
     Empty,
     SingleLeaf(Arc<LeafNode>),
     Keep,
 }
 
-fn only_below(node: &TreeNode) -> Option<Arc<LeafNode>> {
-    match node {
-        TreeNode::Leaf(leaf) => Some(Arc::clone(leaf)),
-        TreeNode::Inner(inner) => {
+fn only_below_slot(slot: &BranchSlot) -> Option<Arc<LeafNode>> {
+    match slot {
+        BranchSlot::Leaf(leaf) => Some(Arc::clone(leaf)),
+        BranchSlot::Inner(inner) => {
             let mut sole_branch: Option<&BranchSlot> = None;
-            for slot in &inner.branches {
-                if !slot.is_empty() {
+            for child in &inner.branches {
+                if !child.is_empty() {
                     if sole_branch.is_some() {
                         return None;
                     }
-                    sole_branch = Some(slot);
+                    sole_branch = Some(child);
                 }
             }
-            match sole_branch {
-                Some(BranchSlot::Loaded(child)) => only_below(child),
-                _ => None,
-            }
+            sole_branch.and_then(only_below_slot)
         }
+        BranchSlot::Empty | BranchSlot::Unloaded(_) => None,
     }
 }
 
@@ -508,24 +613,37 @@ fn delete_from_inner(
     depth: u8,
     key: &[u8; 32],
 ) -> Result<DeleteOutcome, SHAMapError> {
+    if depth >= MAX_DEPTH {
+        return Err(SHAMapError::DepthExceeded);
+    }
     let branch = select_branch(depth, key) as usize;
-    let inner_mut = InnerNode::make_mut(inner);
-    match &mut inner_mut.branches[branch] {
-        BranchSlot::Loaded(child_arc) => match Arc::make_mut(child_arc) {
-            TreeNode::Leaf(_) => {
-                inner_mut.branches[branch] = BranchSlot::Empty;
+    match &inner.branches[branch] {
+        BranchSlot::Empty => return Ok(DeleteOutcome::NotFound),
+        BranchSlot::Unloaded(hash) => return Err(SHAMapError::MissingNode { hash: **hash }),
+        BranchSlot::Leaf(existing) => {
+            if existing.key != *key {
+                return Ok(DeleteOutcome::NotFound);
             }
-            TreeNode::Inner(child_inner) => match delete_from_inner(child_inner, depth + 1, key)? {
+            InnerNode::make_mut(inner).branches[branch] = BranchSlot::Empty;
+        }
+        BranchSlot::Inner(_) => {
+            let child_outcome = mutate_child_inner(
+                inner,
+                branch,
+                |child| delete_from_inner(child, depth + 1, key),
+                |outcome| !matches!(outcome, DeleteOutcome::NotFound),
+            )?;
+            match child_outcome {
+                DeleteOutcome::NotFound => return Ok(DeleteOutcome::NotFound),
                 DeleteOutcome::Empty => {
-                    inner_mut.branches[branch] = BranchSlot::Empty;
+                    InnerNode::make_mut(inner).branches[branch] = BranchSlot::Empty;
                 }
                 DeleteOutcome::SingleLeaf(leaf) => {
-                    inner_mut.branches[branch] = BranchSlot::Loaded(Arc::new(TreeNode::Leaf(leaf)));
+                    InnerNode::make_mut(inner).branches[branch] = BranchSlot::Leaf(leaf);
                 }
                 DeleteOutcome::Keep => {}
-            },
-        },
-        _ => unreachable!("key existence pre-verified before delete"),
+            }
+        }
     }
 
     if depth == 0 {
@@ -534,7 +652,7 @@ fn delete_from_inner(
 
     let mut non_empty_idx: Option<usize> = None;
     let mut non_empty_count = 0usize;
-    for (idx, slot) in inner_mut.branches.iter().enumerate() {
+    for (idx, slot) in inner.branches.iter().enumerate() {
         if !slot.is_empty() {
             non_empty_count += 1;
             non_empty_idx = Some(idx);
@@ -546,63 +664,14 @@ fn delete_from_inner(
 
     match non_empty_idx {
         None => Ok(DeleteOutcome::Empty),
-        Some(idx) => match &inner_mut.branches[idx] {
-            BranchSlot::Loaded(node) => {
-                if let Some(leaf) = only_below(node) {
-                    Ok(DeleteOutcome::SingleLeaf(leaf))
-                } else {
-                    Ok(DeleteOutcome::Keep)
-                }
-            }
-            BranchSlot::Unloaded(_) | BranchSlot::Empty => Ok(DeleteOutcome::Keep),
-        },
-    }
-}
-
-fn visit_inner_nodes(
-    inner: &InnerNode,
-    id: SHAMapNodeID,
-    visitor: &mut impl FnMut(SHAMapNodeInfo) -> bool,
-) -> Result<bool, SHAMapError> {
-    let info = SHAMapNodeInfo {
-        node_type: SHAMapNodeType::Inner,
-        hash: inner.hash(),
-        id,
-        prefixed_bytes: inner.serialize_with_prefix(),
-    };
-    if !visitor(info) {
-        return Ok(false);
-    }
-    for (branch, slot) in inner.branches.iter().enumerate() {
-        match slot {
-            BranchSlot::Empty => {}
-            BranchSlot::Unloaded(hash) => {
-                return Err(SHAMapError::MissingNode { hash: *hash });
-            }
-            BranchSlot::Loaded(child) => {
-                let child_id = id.child(branch as u8)?;
-                match &**child {
-                    TreeNode::Leaf(leaf) => {
-                        let info = SHAMapNodeInfo {
-                            node_type: leaf.kind.leaf_node_type(),
-                            hash: leaf.hash,
-                            id: child_id,
-                            prefixed_bytes: leaf.serialize_with_prefix(),
-                        };
-                        if !visitor(info) {
-                            return Ok(false);
-                        }
-                    }
-                    TreeNode::Inner(child_inner) => {
-                        if !visit_inner_nodes(child_inner, child_id, visitor)? {
-                            return Ok(false);
-                        }
-                    }
-                }
+        Some(idx) => {
+            if let Some(leaf) = only_below_slot(&inner.branches[idx]) {
+                Ok(DeleteOutcome::SingleLeaf(leaf))
+            } else {
+                Ok(DeleteOutcome::Keep)
             }
         }
     }
-    Ok(true)
 }
 
 fn visit_diff_inners(
@@ -630,53 +699,188 @@ fn visit_diff_inners(
         match slot {
             BranchSlot::Empty => {}
             BranchSlot::Unloaded(hash) => {
-                if base_slot.is_some_and(|bs| bs.hash() == *hash) {
+                if base_slot.is_some_and(|bs| bs.hash() == **hash) {
                     continue;
                 }
-                return Err(SHAMapError::MissingNode { hash: *hash });
+                return Err(SHAMapError::MissingNode { hash: **hash });
             }
-            BranchSlot::Loaded(child) => {
+            BranchSlot::Leaf(leaf) => {
                 if let Some(bs) = base_slot {
                     match bs {
-                        BranchSlot::Loaded(b_child)
-                            if Arc::ptr_eq(child, b_child) || child.hash() == b_child.hash() =>
-                        {
+                        BranchSlot::Leaf(bl) if Arc::ptr_eq(leaf, bl) || leaf.hash == bl.hash => {
                             continue;
                         }
-                        BranchSlot::Unloaded(bh) if child.hash() == *bh => {
-                            continue;
-                        }
+                        BranchSlot::Unloaded(bh) if leaf.hash == **bh => continue,
                         _ => {}
                     }
                 }
                 let child_id = id.child(branch as u8)?;
-                match &**child {
-                    TreeNode::Leaf(leaf) => {
-                        let info = SHAMapNodeInfo {
-                            node_type: leaf.kind.leaf_node_type(),
-                            hash: leaf.hash,
-                            id: child_id,
-                            prefixed_bytes: leaf.serialize_with_prefix(),
-                        };
-                        if !visitor(info) {
-                            return Ok(false);
+                let info = SHAMapNodeInfo {
+                    node_type: leaf.kind.leaf_node_type(),
+                    hash: leaf.hash,
+                    id: child_id,
+                    prefixed_bytes: leaf.serialize_with_prefix(),
+                };
+                if !visitor(info) {
+                    return Ok(false);
+                }
+            }
+            BranchSlot::Inner(child_inner) => {
+                if let Some(bs) = base_slot {
+                    match bs {
+                        BranchSlot::Inner(bi)
+                            if Arc::ptr_eq(child_inner, bi) || child_inner.hash() == bi.hash() =>
+                        {
+                            continue;
                         }
+                        BranchSlot::Unloaded(bh) if child_inner.hash() == **bh => continue,
+                        _ => {}
                     }
-                    TreeNode::Inner(child_inner) => {
-                        let next_base = match base_slot {
-                            Some(BranchSlot::Loaded(b_child)) => match &**b_child {
-                                TreeNode::Inner(bi) => Some(&**bi),
-                                TreeNode::Leaf(_) => None,
-                            },
-                            _ => None,
-                        };
-                        if !visit_diff_inners(child_inner, next_base, child_id, visitor)? {
-                            return Ok(false);
-                        }
-                    }
+                }
+                let child_id = id.child(branch as u8)?;
+                let next_base = match base_slot {
+                    Some(BranchSlot::Inner(bi)) => Some(&**bi),
+                    _ => None,
+                };
+                if !visit_diff_inners(child_inner, next_base, child_id, visitor)? {
+                    return Ok(false);
                 }
             }
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_succ(map: &SHAMap, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
+        map.iter()
+            .map(|(k, _)| *k)
+            .find(|k| k > key && limit.is_none_or(|lim| k < lim))
+    }
+
+    #[test]
+    fn inner_node_size_is_compact() {
+        // Without TreeNode double-Arc and with Box<[u8; 32]> for Unloaded,
+        // InnerNode is ~296B (down from ~680B).
+        assert!(
+            std::mem::size_of::<InnerNode>() <= 320,
+            "InnerNode unexpectedly large: {} bytes",
+            std::mem::size_of::<InnerNode>()
+        );
+    }
+
+    #[test]
+    fn succ_matches_iter_across_edge_cases() {
+        let mut map = SHAMap::new(SHAMapKind::State);
+        assert_eq!(map.succ(&[0u8; 32], None), None);
+
+        // Single leaf
+        let single = [0x50u8; 32];
+        map.insert(single, vec![1; 16]).unwrap();
+        assert_eq!(map.succ(&[0u8; 32], None), Some(single));
+        assert_eq!(map.succ(&single, None), None);
+        assert_eq!(map.succ(&[0xFFu8; 32], None), None);
+        assert_eq!(map.succ(&[0u8; 32], Some(&single)), None);
+
+        // Add keys with deep shared prefixes, adjacent keys, and boundary keys.
+        let mut keys = vec![[0x00u8; 32], [0xFFu8; 32], single, [0x12u8; 32]];
+        // Deep shared prefix (first 20 bytes identical)
+        for last in [0x00u8, 0x01, 0x0F, 0x10, 0x7F, 0x80, 0xFE, 0xFF] {
+            let mut k = [0xABu8; 32];
+            k[20] = last;
+            keys.push(k);
+        }
+        // Deterministic pseudo-random spread across all 16 root branches
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for i in 0..80u8 {
+            let mut k = [0u8; 32];
+            for chunk in k.as_chunks_mut::<8>().0 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *chunk = state.to_be_bytes();
+            }
+            k[0] = (i % 16) << 4 | (k[0] & 0x0F);
+            keys.push(k);
+        }
+
+        for k in &keys {
+            let _ = map.upsert(*k, vec![0xCC; 16]).unwrap();
+        }
+
+        // Build probes: every inserted key, key-1, key+1, plus random probes.
+        let mut probes = vec![[0u8; 32], [0xFFu8; 32]];
+        for k in &keys {
+            probes.push(*k);
+            let mut plus = *k;
+            for b in plus.iter_mut().rev() {
+                if *b < 0xFF {
+                    *b += 1;
+                    break;
+                }
+                *b = 0;
+            }
+            probes.push(plus);
+            let mut minus = *k;
+            for b in minus.iter_mut().rev() {
+                if *b > 0 {
+                    *b -= 1;
+                    break;
+                }
+                *b = 0xFF;
+            }
+            probes.push(minus);
+        }
+
+        for probe in &probes {
+            let expected = brute_succ(&map, probe, None);
+            assert_eq!(map.succ(probe, None), expected, "mismatch without limit");
+            if let Some(exp) = expected {
+                // Limit == expected -> excluded (strictly less than limit)
+                assert_eq!(map.succ(probe, Some(&exp)), None);
+                // Limit == probe -> excluded
+                assert_eq!(map.succ(probe, Some(probe)), None);
+                // Limit > expected -> included
+                let mut lim_above = exp;
+                for b in lim_above.iter_mut().rev() {
+                    if *b < 0xFF {
+                        *b += 1;
+                        break;
+                    }
+                    *b = 0;
+                }
+                if lim_above > exp {
+                    assert_eq!(map.succ(probe, Some(&lim_above)), Some(exp));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noop_mutations_preserve_cow_sharing() {
+        let mut map = SHAMap::new(SHAMapKind::State);
+        let k1 = [0x11u8; 32];
+        let k2 = [0x12u8; 32];
+        let missing = [0x13u8; 32];
+        map.insert(k1, vec![1; 16]).unwrap();
+        map.insert(k2, vec![2; 16]).unwrap();
+        let _ = map.root_hash();
+
+        let mut fork = map.snapshot();
+        assert!(Arc::ptr_eq(&map.root, &fork.root));
+
+        // Unchanged update, unchanged upsert, and missing delete must not CoW-clone root.
+        fork.update(k1, vec![1; 16]).unwrap();
+        assert!(Arc::ptr_eq(&map.root, &fork.root));
+        assert!(!fork.upsert(k2, vec![2; 16]).unwrap());
+        assert!(Arc::ptr_eq(&map.root, &fork.root));
+        assert!(!fork.try_delete(&missing).unwrap());
+        assert!(Arc::ptr_eq(&map.root, &fork.root));
+        assert!(matches!(
+            fork.update(missing, vec![3; 16]),
+            Err(SHAMapError::KeyNotFound(_))
+        ));
+        assert!(Arc::ptr_eq(&map.root, &fork.root));
+    }
 }

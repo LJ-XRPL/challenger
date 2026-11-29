@@ -115,11 +115,7 @@ pub fn compute_inner_hash(child_hashes: &[[u8; 32]; BRANCH_FACTOR]) -> [u8; 32] 
     if child_hashes.iter().all(|h| *h == [0u8; 32]) {
         return [0u8; 32];
     }
-    let mut buf = [0u8; BRANCH_FACTOR * 32];
-    for (idx, h) in child_hashes.iter().enumerate() {
-        buf[idx * 32..(idx + 1) * 32].copy_from_slice(h);
-    }
-    sha512_half_prefixed(HashPrefix::InnerNode, &[&buf])
+    sha512_half_prefixed(HashPrefix::InnerNode, &[child_hashes.as_flattened()])
 }
 
 /// Computes the secondary v2 `INR\0` inner-node hash (`INR\0 || u16_be_bitmask || non_empty_children`).
@@ -216,48 +212,63 @@ impl DecodedNode {
     }
 }
 
-fn validate_leaf_payload_wire(
+fn validate_leaf_payload(
     kind: SHAMapKind,
     key: &[u8; 32],
     payload: &[u8],
     strict: bool,
+    err_fn: fn(String) -> SHAMapError,
 ) -> Result<(), SHAMapError> {
     let min_len = if strict { MIN_WIRE_ITEM_BYTES } else { 1 };
     if payload.len() < min_len {
-        return Err(SHAMapError::InvalidWireNode(format!(
+        return Err(err_fn(format!(
             "leaf payload too short: {} bytes (min {})",
             payload.len(),
             min_len
         )));
     }
     if strict && kind == SHAMapKind::State && *key == [0u8; 32] {
-        return Err(SHAMapError::InvalidWireNode(
-            "invalid AccountState node with zero key".to_owned(),
-        ));
+        return Err(err_fn("invalid AccountState node with zero key".to_owned()));
     }
     Ok(())
 }
 
-fn validate_leaf_payload_prefixed(
-    kind: SHAMapKind,
-    key: &[u8; 32],
-    payload: &[u8],
+fn decode_tx_nm_leaf(
+    body: &[u8],
     strict: bool,
-) -> Result<(), SHAMapError> {
-    let min_len = if strict { MIN_WIRE_ITEM_BYTES } else { 1 };
-    if payload.len() < min_len {
-        return Err(SHAMapError::InvalidPrefixedNode(format!(
-            "leaf payload too short: {} bytes (min {})",
-            payload.len(),
-            min_len
-        )));
-    }
-    if strict && kind == SHAMapKind::State && *key == [0u8; 32] {
-        return Err(SHAMapError::InvalidPrefixedNode(
-            "invalid AccountState node with zero key".to_owned(),
-        ));
-    }
-    Ok(())
+    err_fn: fn(String) -> SHAMapError,
+) -> Result<DecodedNode, SHAMapError> {
+    let key = compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], body);
+    validate_leaf_payload(SHAMapKind::TransactionNoMeta, &key, body, strict, err_fn)?;
+    Ok(DecodedNode::Leaf {
+        kind: SHAMapKind::TransactionNoMeta,
+        key,
+        data: body.to_vec(),
+        hash: key,
+    })
+}
+
+fn decode_keyed_leaf(
+    kind: SHAMapKind,
+    body: &[u8],
+    strict: bool,
+    label: &str,
+    err_fn: fn(String) -> SHAMapError,
+) -> Result<DecodedNode, SHAMapError> {
+    let split = body
+        .len()
+        .checked_sub(32)
+        .ok_or_else(|| err_fn(format!("{label} node shorter than 32-byte key")))?;
+    let key: [u8; 32] = body[split..].try_into().expect("32-byte key");
+    let data = &body[..split];
+    validate_leaf_payload(kind, &key, data, strict, err_fn)?;
+    let hash = compute_leaf_hash(kind, &key, data);
+    Ok(DecodedNode::Leaf {
+        kind,
+        key,
+        data: data.to_vec(),
+        hash,
+    })
 }
 
 fn decode_wire_bytes(bytes: &[u8], strict: bool) -> Result<DecodedNode, SHAMapError> {
@@ -266,54 +277,21 @@ fn decode_wire_bytes(bytes: &[u8], strict: bool) -> Result<DecodedNode, SHAMapEr
         .ok_or_else(|| SHAMapError::InvalidWireNode("empty wire buffer".to_owned()))?;
 
     match wire_type {
-        WIRE_TYPE_TRANSACTION => {
-            let key = compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], body);
-            validate_leaf_payload_wire(SHAMapKind::TransactionNoMeta, &key, body, strict)?;
-            Ok(DecodedNode::Leaf {
-                kind: SHAMapKind::TransactionNoMeta,
-                key,
-                data: body.to_vec(),
-                hash: key,
-            })
-        }
-        WIRE_TYPE_ACCOUNT_STATE => {
-            if body.len() < 32 {
-                return Err(SHAMapError::InvalidWireNode(
-                    "AccountState wire node shorter than 32-byte key".to_owned(),
-                ));
-            }
-            let split = body.len() - 32;
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&body[split..]);
-            let data = &body[..split];
-            validate_leaf_payload_wire(SHAMapKind::State, &key, data, strict)?;
-            let hash = compute_leaf_hash(SHAMapKind::State, &key, data);
-            Ok(DecodedNode::Leaf {
-                kind: SHAMapKind::State,
-                key,
-                data: data.to_vec(),
-                hash,
-            })
-        }
-        WIRE_TYPE_TRANSACTION_WITH_META => {
-            if body.len() < 32 {
-                return Err(SHAMapError::InvalidWireNode(
-                    "TransactionWithMeta wire node shorter than 32-byte key".to_owned(),
-                ));
-            }
-            let split = body.len() - 32;
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&body[split..]);
-            let data = &body[..split];
-            validate_leaf_payload_wire(SHAMapKind::TransactionWithMeta, &key, data, strict)?;
-            let hash = compute_leaf_hash(SHAMapKind::TransactionWithMeta, &key, data);
-            Ok(DecodedNode::Leaf {
-                kind: SHAMapKind::TransactionWithMeta,
-                key,
-                data: data.to_vec(),
-                hash,
-            })
-        }
+        WIRE_TYPE_TRANSACTION => decode_tx_nm_leaf(body, strict, SHAMapError::InvalidWireNode),
+        WIRE_TYPE_ACCOUNT_STATE => decode_keyed_leaf(
+            SHAMapKind::State,
+            body,
+            strict,
+            "AccountState wire",
+            SHAMapError::InvalidWireNode,
+        ),
+        WIRE_TYPE_TRANSACTION_WITH_META => decode_keyed_leaf(
+            SHAMapKind::TransactionWithMeta,
+            body,
+            strict,
+            "TransactionWithMeta wire",
+            SHAMapError::InvalidWireNode,
+        ),
         WIRE_TYPE_INNER => {
             if body.len() != BRANCH_FACTOR * 32 {
                 return Err(SHAMapError::InvalidWireNode(format!(
@@ -386,50 +364,23 @@ fn decode_prefixed_bytes(bytes: &[u8], strict: bool) -> Result<DecodedNode, SHAM
     let body = &bytes[4..];
 
     if prefix == HashPrefix::TransactionId.as_bytes() {
-        let key = compute_leaf_hash(SHAMapKind::TransactionNoMeta, &[0u8; 32], body);
-        validate_leaf_payload_prefixed(SHAMapKind::TransactionNoMeta, &key, body, strict)?;
-        Ok(DecodedNode::Leaf {
-            kind: SHAMapKind::TransactionNoMeta,
-            key,
-            data: body.to_vec(),
-            hash: key,
-        })
+        decode_tx_nm_leaf(body, strict, SHAMapError::InvalidPrefixedNode)
     } else if prefix == HashPrefix::LeafNode.as_bytes() {
-        if body.len() < 32 {
-            return Err(SHAMapError::InvalidPrefixedNode(
-                "MLN\\0 node shorter than 32-byte key".to_owned(),
-            ));
-        }
-        let split = body.len() - 32;
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&body[split..]);
-        let data = &body[..split];
-        validate_leaf_payload_prefixed(SHAMapKind::State, &key, data, strict)?;
-        let hash = compute_leaf_hash(SHAMapKind::State, &key, data);
-        Ok(DecodedNode::Leaf {
-            kind: SHAMapKind::State,
-            key,
-            data: data.to_vec(),
-            hash,
-        })
+        decode_keyed_leaf(
+            SHAMapKind::State,
+            body,
+            strict,
+            "MLN\\0",
+            SHAMapError::InvalidPrefixedNode,
+        )
     } else if prefix == HashPrefix::TxNode.as_bytes() {
-        if body.len() < 32 {
-            return Err(SHAMapError::InvalidPrefixedNode(
-                "SND\\0 node shorter than 32-byte key".to_owned(),
-            ));
-        }
-        let split = body.len() - 32;
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&body[split..]);
-        let data = &body[..split];
-        validate_leaf_payload_prefixed(SHAMapKind::TransactionWithMeta, &key, data, strict)?;
-        let hash = compute_leaf_hash(SHAMapKind::TransactionWithMeta, &key, data);
-        Ok(DecodedNode::Leaf {
-            kind: SHAMapKind::TransactionWithMeta,
-            key,
-            data: data.to_vec(),
-            hash,
-        })
+        decode_keyed_leaf(
+            SHAMapKind::TransactionWithMeta,
+            body,
+            strict,
+            "SND\\0",
+            SHAMapError::InvalidPrefixedNode,
+        )
     } else if prefix == HashPrefix::InnerNode.as_bytes() {
         if body.len() != BRANCH_FACTOR * 32 {
             return Err(SHAMapError::InvalidPrefixedNode(format!(
@@ -533,9 +484,11 @@ pub(crate) enum BranchSlot {
     /// Absent child (`[0u8; 32]`).
     Empty,
     /// Known child hash that has not been fetched/loaded yet (partial sync).
-    Unloaded([u8; 32]),
-    /// Loaded in-memory subtree (`Inner` or `Leaf`).
-    Loaded(Arc<TreeNode>),
+    Unloaded(Box<[u8; 32]>),
+    /// Loaded inner subtree.
+    Inner(Arc<InnerNode>),
+    /// Loaded leaf node.
+    Leaf(Arc<LeafNode>),
 }
 
 impl BranchSlot {
@@ -546,8 +499,9 @@ impl BranchSlot {
     pub(crate) fn hash(&self) -> [u8; 32] {
         match self {
             Self::Empty => [0u8; 32],
-            Self::Unloaded(h) => *h,
-            Self::Loaded(node) => node.hash(),
+            Self::Unloaded(h) => **h,
+            Self::Inner(inner) => inner.hash(),
+            Self::Leaf(leaf) => leaf.hash,
         }
     }
 }
@@ -588,7 +542,7 @@ impl InnerNode {
                 BranchSlot::Empty
             } else {
                 has_unloaded = true;
-                BranchSlot::Unloaded(h)
+                BranchSlot::Unloaded(Box::new(h))
             }
         });
         Self {
@@ -600,12 +554,9 @@ impl InnerNode {
 
     pub(crate) fn refresh_has_unloaded(&mut self) {
         self.has_unloaded = self.branches.iter().any(|slot| match slot {
-            BranchSlot::Empty => false,
+            BranchSlot::Empty | BranchSlot::Leaf(_) => false,
             BranchSlot::Unloaded(_) => true,
-            BranchSlot::Loaded(node) => match &**node {
-                TreeNode::Inner(child) => child.has_unloaded,
-                TreeNode::Leaf(_) => false,
-            },
+            BranchSlot::Inner(child) => child.has_unloaded,
         });
     }
 
@@ -631,6 +582,19 @@ impl InnerNode {
     pub(crate) fn make_mut(arc: &mut Arc<Self>) -> &mut Self {
         let inner = Arc::make_mut(arc);
         let _ = inner.cached_hash.take();
+        inner
+    }
+
+    /// Mutates `arc` (via CoW if shared) while preserving its `cached_hash`.
+    ///
+    /// Used when hydrating a hash-verified unloaded branch during sync: the subtree
+    /// hash does not change, so ancestors must keep their cached hashes.
+    pub(crate) fn make_mut_preserve_hash(arc: &mut Arc<Self>) -> &mut Self {
+        let saved = arc.cached_hash.get().copied();
+        let inner = Arc::make_mut(arc);
+        if let Some(h) = saved {
+            let _ = inner.cached_hash.set(h);
+        }
         inner
     }
 
@@ -663,22 +627,6 @@ impl InnerNode {
             }
             out.push(WIRE_TYPE_INNER);
             out
-        }
-    }
-}
-
-/// Either an inner node or a leaf node inside the SHAMap radix tree.
-#[derive(Debug, Clone)]
-pub(crate) enum TreeNode {
-    Inner(Arc<InnerNode>),
-    Leaf(Arc<LeafNode>),
-}
-
-impl TreeNode {
-    pub(crate) fn hash(&self) -> [u8; 32] {
-        match self {
-            Self::Inner(inner) => inner.hash(),
-            Self::Leaf(leaf) => leaf.hash,
         }
     }
 }
@@ -756,7 +704,7 @@ mod tests {
         // Compressed (< 12) and full (>= 12) inner nodes
         let mut inner = InnerNode::new();
         for b in [0usize, 5, 15] {
-            inner.branches[b] = BranchSlot::Unloaded([b as u8 + 1; 32]);
+            inner.branches[b] = BranchSlot::Unloaded(Box::new([b as u8 + 1; 32]));
         }
         let wire_c = inner.serialize_for_wire();
         assert_eq!(*wire_c.last().unwrap(), WIRE_TYPE_COMPRESSED_INNER);
@@ -782,7 +730,7 @@ mod tests {
 
         let mut full_inner = InnerNode::new();
         for (b, slot) in full_inner.branches.iter_mut().enumerate().take(12) {
-            *slot = BranchSlot::Unloaded([b as u8 + 1; 32]);
+            *slot = BranchSlot::Unloaded(Box::new([b as u8 + 1; 32]));
         }
         let wire_f = full_inner.serialize_for_wire();
         assert_eq!(*wire_f.last().unwrap(), WIRE_TYPE_INNER);

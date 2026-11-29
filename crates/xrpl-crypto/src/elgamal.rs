@@ -142,7 +142,7 @@ pub fn verify_revealed_amount(
         };
         c1 == expected_c1 && c2 == q * r + message
     };
-    verify(holder) & verify(issuer) & auditor.is_none_or(verify)
+    verify(holder) && verify(issuer) && auditor.is_none_or(verify)
 }
 
 fn nonzero_scalar(bytes: &[u8]) -> Option<Scalar> {
@@ -271,11 +271,8 @@ pub fn verify_convert_back_proof(
         return false;
     };
     let (sigma, range) = proof.split_at(CONVERT_BACK_SIGMA_LEN);
-    let valid_sigma =
-        verify_convert_back_sigma(sigma, q, b1, b2, balance, context).unwrap_or(false);
-    let remaining = balance - G * Scalar::from(amount);
-    let valid_range = range_proof::verify(range, &[remaining], context);
-    valid_sigma & valid_range
+    verify_convert_back_sigma(sigma, q, b1, b2, balance, context).unwrap_or(false)
+        && range_proof::verify(range, &[balance - G * Scalar::from(amount)], context)
 }
 
 fn verify_convert_back_sigma(

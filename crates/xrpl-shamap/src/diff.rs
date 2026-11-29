@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SHAMapError;
 use crate::map::SHAMap;
-use crate::node::{BranchSlot, InnerNode, LeafNode, TreeNode};
+use crate::node::{BranchSlot, InnerNode, LeafNode};
 use crate::node_id::BRANCH_FACTOR;
 
 /// Classification of a key-level difference between two SHAMaps.
@@ -77,70 +77,64 @@ fn diff_inners(
     for branch in 0..BRANCH_FACTOR {
         match (&a.branches[branch], &b.branches[branch]) {
             (BranchSlot::Empty, BranchSlot::Empty) => {}
-            (BranchSlot::Empty, BranchSlot::Loaded(nb)) => {
-                collect_leaves(nb, true, out)?;
+            (BranchSlot::Empty, slot_b @ (BranchSlot::Inner(_) | BranchSlot::Leaf(_))) => {
+                collect_slot_leaves(slot_b, true, out)?;
             }
-            (BranchSlot::Loaded(na), BranchSlot::Empty) => {
-                collect_leaves(na, false, out)?;
+            (slot_a @ (BranchSlot::Inner(_) | BranchSlot::Leaf(_)), BranchSlot::Empty) => {
+                collect_slot_leaves(slot_a, false, out)?;
             }
-            (BranchSlot::Loaded(na), BranchSlot::Loaded(nb)) => {
-                if Arc::ptr_eq(na, nb) || na.hash() == nb.hash() {
+            (BranchSlot::Inner(ia), BranchSlot::Inner(ib)) => {
+                if !Arc::ptr_eq(ia, ib) && ia.hash() != ib.hash() {
+                    diff_inners(ia, ib, out)?;
+                }
+            }
+            (BranchSlot::Leaf(la), BranchSlot::Leaf(lb)) => {
+                if Arc::ptr_eq(la, lb) || la.hash == lb.hash {
                     continue;
                 }
-                diff_nodes(na, nb, out)?;
+                if la.key == lb.key {
+                    if la.data != lb.data {
+                        out.push(SHAMapDiffItem {
+                            key: la.key,
+                            kind: SHAMapDiffKind::Modified,
+                            old_data: Some(la.data.clone()),
+                            new_data: Some(lb.data.clone()),
+                        });
+                    }
+                } else {
+                    out.push(SHAMapDiffItem {
+                        key: la.key,
+                        kind: SHAMapDiffKind::Deleted,
+                        old_data: Some(la.data.clone()),
+                        new_data: None,
+                    });
+                    out.push(SHAMapDiffItem {
+                        key: lb.key,
+                        kind: SHAMapDiffKind::Added,
+                        old_data: None,
+                        new_data: Some(lb.data.clone()),
+                    });
+                }
+            }
+            (BranchSlot::Inner(ia), BranchSlot::Leaf(lb)) => {
+                if ia.hash() != lb.hash {
+                    diff_inner_vs_leaf(ia, lb, true, out)?;
+                }
+            }
+            (BranchSlot::Leaf(la), BranchSlot::Inner(ib)) => {
+                if la.hash != ib.hash() {
+                    diff_inner_vs_leaf(ib, la, false, out)?;
+                }
             }
             (BranchSlot::Unloaded(ha), BranchSlot::Unloaded(hb)) if ha == hb => {}
-            (BranchSlot::Unloaded(ha), BranchSlot::Loaded(nb)) if *ha == nb.hash() => {}
-            (BranchSlot::Loaded(na), BranchSlot::Unloaded(hb)) if na.hash() == *hb => {}
+            (BranchSlot::Unloaded(ha), slot_b) if **ha == slot_b.hash() => {}
+            (slot_a, BranchSlot::Unloaded(hb)) if slot_a.hash() == **hb => {}
             (BranchSlot::Unloaded(h), _) | (_, BranchSlot::Unloaded(h)) => {
-                return Err(SHAMapError::MissingNode { hash: *h });
+                return Err(SHAMapError::MissingNode { hash: **h });
             }
         }
     }
     Ok(())
-}
-
-fn diff_nodes(
-    a: &TreeNode,
-    b: &TreeNode,
-    out: &mut Vec<SHAMapDiffItem>,
-) -> Result<(), SHAMapError> {
-    match (a, b) {
-        (TreeNode::Inner(ia), TreeNode::Inner(ib)) => {
-            if Arc::ptr_eq(ia, ib) {
-                return Ok(());
-            }
-            diff_inners(ia, ib, out)
-        }
-        (TreeNode::Leaf(la), TreeNode::Leaf(lb)) => {
-            if la.key == lb.key {
-                if la.data != lb.data {
-                    out.push(SHAMapDiffItem {
-                        key: la.key,
-                        kind: SHAMapDiffKind::Modified,
-                        old_data: Some(la.data.clone()),
-                        new_data: Some(lb.data.clone()),
-                    });
-                }
-            } else {
-                out.push(SHAMapDiffItem {
-                    key: la.key,
-                    kind: SHAMapDiffKind::Deleted,
-                    old_data: Some(la.data.clone()),
-                    new_data: None,
-                });
-                out.push(SHAMapDiffItem {
-                    key: lb.key,
-                    kind: SHAMapDiffKind::Added,
-                    old_data: None,
-                    new_data: Some(lb.data.clone()),
-                });
-            }
-            Ok(())
-        }
-        (TreeNode::Inner(ia), TreeNode::Leaf(lb)) => diff_inner_vs_leaf(ia, lb, true, out),
-        (TreeNode::Leaf(la), TreeNode::Inner(ib)) => diff_inner_vs_leaf(ib, la, false, out),
-    }
 }
 
 fn diff_inner_vs_leaf(
@@ -204,13 +198,15 @@ fn diff_inner_vs_leaf(
     Ok(())
 }
 
-fn collect_leaves(
-    node: &TreeNode,
+fn collect_slot_leaves(
+    slot: &BranchSlot,
     is_added: bool,
     out: &mut Vec<SHAMapDiffItem>,
 ) -> Result<(), SHAMapError> {
-    match node {
-        TreeNode::Leaf(leaf) => {
+    match slot {
+        BranchSlot::Empty => Ok(()),
+        BranchSlot::Unloaded(h) => Err(SHAMapError::MissingNode { hash: **h }),
+        BranchSlot::Leaf(leaf) => {
             if is_added {
                 out.push(SHAMapDiffItem {
                     key: leaf.key,
@@ -228,13 +224,9 @@ fn collect_leaves(
             }
             Ok(())
         }
-        TreeNode::Inner(inner) => {
-            for slot in &inner.branches {
-                match slot {
-                    BranchSlot::Empty => {}
-                    BranchSlot::Unloaded(h) => return Err(SHAMapError::MissingNode { hash: *h }),
-                    BranchSlot::Loaded(child) => collect_leaves(child, is_added, out)?,
-                }
+        BranchSlot::Inner(inner) => {
+            for child in &inner.branches {
+                collect_slot_leaves(child, is_added, out)?;
             }
             Ok(())
         }
@@ -248,11 +240,9 @@ fn collect_inner_leaves<'a>(
     for slot in &inner.branches {
         match slot {
             BranchSlot::Empty => {}
-            BranchSlot::Unloaded(h) => return Err(SHAMapError::MissingNode { hash: *h }),
-            BranchSlot::Loaded(child) => match &**child {
-                TreeNode::Leaf(leaf) => out.push(leaf),
-                TreeNode::Inner(sub) => collect_inner_leaves(sub, out)?,
-            },
+            BranchSlot::Unloaded(h) => return Err(SHAMapError::MissingNode { hash: **h }),
+            BranchSlot::Leaf(leaf) => out.push(leaf),
+            BranchSlot::Inner(sub) => collect_inner_leaves(sub, out)?,
         }
     }
     Ok(())

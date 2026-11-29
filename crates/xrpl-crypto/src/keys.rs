@@ -658,415 +658,258 @@ impl SecretKey {
     }
 }
 
-/// Base58Check `TokenType::NodePublic` (`n9...` / `nH...`) wrapper around `PublicKey`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodePublicKey(pub PublicKey);
+macro_rules! define_public_key_wrapper {
+    ($name:ident, $token:expr, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub PublicKey);
+
+        impl $name {
+            /// Wraps a validated `PublicKey`.
+            #[must_use]
+            pub const fn from_public_key(pk: PublicKey) -> Self {
+                Self(pk)
+            }
+
+            /// Validates and wraps a 33-byte public key.
+            pub fn from_bytes(bytes: [u8; 33]) -> Result<Self, CryptoError> {
+                PublicKey::from_bytes(bytes).map(Self)
+            }
+
+            /// Validates and parses a 33-byte public key from a slice.
+            pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
+                PublicKey::from_slice(slice).map(Self)
+            }
+
+            /// Decodes a Base58Check public key token.
+            pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
+                let bytes = decode_base58_token(encoded, $token)?;
+                Self::from_slice(&bytes)
+            }
+
+            /// Encodes this key as a Base58Check string.
+            #[must_use]
+            pub fn to_base58(&self) -> String {
+                encode_base58_fixed($token, self.0.as_bytes())
+            }
+
+            /// Returns the inner `PublicKey`.
+            #[must_use]
+            pub const fn as_public_key(&self) -> &PublicKey {
+                &self.0
+            }
+
+            /// Returns the 33-byte compressed public key.
+            #[must_use]
+            pub const fn as_bytes(&self) -> &[u8; 33] {
+                self.0.as_bytes()
+            }
+
+            /// Returns the `KeyType` (`Secp256k1` or `Ed25519`).
+            #[must_use]
+            pub const fn key_type(&self) -> KeyType {
+                self.0.key_type()
+            }
+
+            /// Returns the 20-byte `AccountId` (`RIPEMD160(SHA256(pk))`).
+            #[must_use]
+            pub fn account_id(&self) -> AccountId {
+                self.0.account_id()
+            }
+
+            /// Verifies a signature over an unprefixed message.
+            #[must_use]
+            pub fn verify(&self, message: &[u8], sig: &[u8]) -> bool {
+                self.0.verify(message, sig)
+            }
+
+            /// Verifies a signature over `prefix || chunks`.
+            #[must_use]
+            pub fn verify_prefixed(
+                &self,
+                prefix: HashPrefix,
+                chunks: &[&[u8]],
+                sig: &[u8],
+            ) -> bool {
+                self.0.verify_prefixed(prefix, chunks, sig)
+            }
+
+            /// Verifies a secp256k1 signature over a 32-byte digest.
+            #[must_use]
+            pub fn verify_digest(
+                &self,
+                digest: &[u8; 32],
+                sig: &[u8],
+                must_be_fully_canonical: bool,
+            ) -> bool {
+                self.0.verify_digest(digest, sig, must_be_fully_canonical)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.to_base58())
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), self.to_base58())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = CryptoError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::from_base58(s)
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if serializer.is_human_readable() {
+                    serializer.serialize_str(&self.to_base58())
+                } else {
+                    self.0.serialize(serializer)
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                if deserializer.is_human_readable() {
+                    let s = String::deserialize(deserializer)?;
+                    Self::from_base58(&s).map_err(de::Error::custom)
+                } else {
+                    PublicKey::deserialize(deserializer).map(Self)
+                }
+            }
+        }
+    };
+}
+
+macro_rules! define_private_key_wrapper {
+    ($name:ident, $pub_ty:ident, $token:expr, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone)]
+        pub struct $name(SecretKey);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}([REDACTED])", stringify!($name))
+            }
+        }
+
+        impl $name {
+            /// Wraps a `SecretKey`.
+            #[must_use]
+            pub const fn from_secret_key(sk: SecretKey) -> Self {
+                Self(sk)
+            }
+
+            /// Wraps a 32-byte array.
+            #[must_use]
+            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+                Self(SecretKey::from_bytes(bytes))
+            }
+
+            /// Parses a 32-byte slice.
+            pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
+                SecretKey::from_slice(slice).map(Self)
+            }
+
+            /// Decodes a Base58Check private key token.
+            pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
+                let bytes = decode_base58_token(encoded, $token)?;
+                Self::from_slice(&bytes)
+            }
+
+            /// Encodes this private key as a Base58Check token.
+            #[must_use]
+            pub fn to_base58(&self) -> String {
+                encode_base58_fixed($token, self.0.as_bytes())
+            }
+
+            /// Returns a reference to the underlying `SecretKey`.
+            #[must_use]
+            pub const fn as_secret_key(&self) -> &SecretKey {
+                &self.0
+            }
+
+            /// Derives the corresponding public key for `key_type`.
+            pub fn derive_public_key(&self, key_type: KeyType) -> Result<$pub_ty, CryptoError> {
+                self.0.derive_public_key(key_type).map($pub_ty)
+            }
+
+            /// Signs `message` with `key_type`.
+            pub fn sign(
+                &self,
+                key_type: KeyType,
+                message: &[u8],
+            ) -> Result<Signature, CryptoError> {
+                self.0.sign_with_type(key_type, message)
+            }
+
+            /// Signs `prefix || chunks` with `key_type`.
+            pub fn sign_prefixed(
+                &self,
+                key_type: KeyType,
+                prefix: HashPrefix,
+                chunks: &[&[u8]],
+            ) -> Result<Signature, CryptoError> {
+                self.0.sign_prefixed(key_type, prefix, chunks)
+            }
+
+            /// Signs a 32-byte digest using secp256k1 RFC 6979 low-S DER.
+            pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<Signature, CryptoError> {
+                self.0.sign_digest(digest)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = CryptoError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::from_base58(s)
+            }
+        }
+    };
+}
+
+define_public_key_wrapper!(
+    NodePublicKey,
+    TokenType::NodePublic,
+    "Base58Check `TokenType::NodePublic` (`n9...` / `nH...`) wrapper around `PublicKey`."
+);
 
 impl NodePublicKey {
-    /// Wraps a validated `PublicKey` as a `NodePublicKey`.
-    #[must_use]
-    pub const fn from_public_key(pk: PublicKey) -> Self {
-        Self(pk)
-    }
-
-    /// Validates and wraps a 33-byte public key.
-    pub fn from_bytes(bytes: [u8; 33]) -> Result<Self, CryptoError> {
-        PublicKey::from_bytes(bytes).map(Self)
-    }
-
-    /// Validates and parses a 33-byte public key from a slice.
-    pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
-        PublicKey::from_slice(slice).map(Self)
-    }
-
-    /// Decodes a Base58Check `n...` node public key token.
-    pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
-        let bytes = decode_base58_token(encoded, TokenType::NodePublic)?;
-        Self::from_slice(&bytes)
-    }
-
-    /// Encodes this key as a Base58Check `n...` string.
-    #[must_use]
-    pub fn to_base58(&self) -> String {
-        encode_base58_fixed(TokenType::NodePublic, self.0.as_bytes())
-    }
-
-    /// Returns the inner `PublicKey`.
-    #[must_use]
-    pub const fn as_public_key(&self) -> &PublicKey {
-        &self.0
-    }
-
-    /// Returns the 33-byte compressed public key.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 33] {
-        self.0.as_bytes()
-    }
-
-    /// Returns the `KeyType` (`Secp256k1` or `Ed25519`).
-    #[must_use]
-    pub const fn key_type(&self) -> KeyType {
-        self.0.key_type()
-    }
-
     /// Returns the 20-byte `NodeID` (`RIPEMD160(SHA256(pk))`).
     #[must_use]
     pub fn node_id(&self) -> [u8; 20] {
         self.0.node_id()
     }
-
-    /// Returns the 20-byte `AccountId` (`RIPEMD160(SHA256(pk))`).
-    #[must_use]
-    pub fn account_id(&self) -> AccountId {
-        self.0.account_id()
-    }
-
-    /// Verifies a signature over an unprefixed message.
-    #[must_use]
-    pub fn verify(&self, message: &[u8], sig: &[u8]) -> bool {
-        self.0.verify(message, sig)
-    }
-
-    /// Verifies a signature over `prefix || chunks`.
-    #[must_use]
-    pub fn verify_prefixed(&self, prefix: HashPrefix, chunks: &[&[u8]], sig: &[u8]) -> bool {
-        self.0.verify_prefixed(prefix, chunks, sig)
-    }
-
-    /// Verifies a secp256k1 signature over a 32-byte digest.
-    #[must_use]
-    pub fn verify_digest(
-        &self,
-        digest: &[u8; 32],
-        sig: &[u8],
-        must_be_fully_canonical: bool,
-    ) -> bool {
-        self.0.verify_digest(digest, sig, must_be_fully_canonical)
-    }
 }
 
-impl fmt::Display for NodePublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_base58())
-    }
-}
+define_private_key_wrapper!(
+    NodePrivateKey,
+    NodePublicKey,
+    TokenType::NodePrivate,
+    "Base58Check `TokenType::NodePrivate` (`p...`) wrapper around `SecretKey`."
+);
 
-impl fmt::Debug for NodePublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NodePublicKey({})", self.to_base58())
-    }
-}
+define_public_key_wrapper!(
+    AccountPublicKey,
+    TokenType::AccountPublic,
+    "Base58Check `TokenType::AccountPublic` (`a...`) wrapper around `PublicKey`."
+);
 
-impl FromStr for NodePublicKey {
-    type Err = CryptoError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_base58(s)
-    }
-}
-
-impl Serialize for NodePublicKey {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            serializer.serialize_str(&self.to_base58())
-        } else {
-            self.0.serialize(serializer)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for NodePublicKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            let s = String::deserialize(deserializer)?;
-            Self::from_base58(&s).map_err(de::Error::custom)
-        } else {
-            PublicKey::deserialize(deserializer).map(Self)
-        }
-    }
-}
-
-/// Base58Check `TokenType::NodePrivate` (`p...`) wrapper around `SecretKey`.
-#[derive(Clone)]
-pub struct NodePrivateKey(SecretKey);
-
-impl fmt::Debug for NodePrivateKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("NodePrivateKey([REDACTED])")
-    }
-}
-
-impl NodePrivateKey {
-    /// Wraps a `SecretKey` as a `NodePrivateKey`.
-    #[must_use]
-    pub const fn from_secret_key(sk: SecretKey) -> Self {
-        Self(sk)
-    }
-
-    /// Wraps a 32-byte array as a `NodePrivateKey`.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(SecretKey::from_bytes(bytes))
-    }
-
-    /// Parses a 32-byte slice as a `NodePrivateKey`.
-    pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
-        SecretKey::from_slice(slice).map(Self)
-    }
-
-    /// Decodes a Base58Check `p...` node private key token.
-    pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
-        let bytes = decode_base58_token(encoded, TokenType::NodePrivate)?;
-        Self::from_slice(&bytes)
-    }
-
-    /// Encodes this private key as a Base58Check `NodePrivate` (`p...`) token.
-    #[must_use]
-    pub fn to_base58(&self) -> String {
-        encode_base58_fixed(TokenType::NodePrivate, self.0.as_bytes())
-    }
-
-    /// Returns a reference to the underlying `SecretKey`.
-    #[must_use]
-    pub const fn as_secret_key(&self) -> &SecretKey {
-        &self.0
-    }
-
-    /// Derives the corresponding `NodePublicKey` for `key_type`.
-    pub fn derive_public_key(&self, key_type: KeyType) -> Result<NodePublicKey, CryptoError> {
-        self.0.derive_public_key(key_type).map(NodePublicKey)
-    }
-
-    /// Signs `message` with `key_type`.
-    pub fn sign(&self, key_type: KeyType, message: &[u8]) -> Result<Signature, CryptoError> {
-        self.0.sign_with_type(key_type, message)
-    }
-
-    /// Signs `prefix || chunks` with `key_type`.
-    pub fn sign_prefixed(
-        &self,
-        key_type: KeyType,
-        prefix: HashPrefix,
-        chunks: &[&[u8]],
-    ) -> Result<Signature, CryptoError> {
-        self.0.sign_prefixed(key_type, prefix, chunks)
-    }
-
-    /// Signs a 32-byte digest using secp256k1 RFC 6979 low-S DER.
-    pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<Signature, CryptoError> {
-        self.0.sign_digest(digest)
-    }
-}
-
-impl FromStr for NodePrivateKey {
-    type Err = CryptoError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_base58(s)
-    }
-}
-
-/// Base58Check `TokenType::AccountPublic` (`a...`) wrapper around `PublicKey`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AccountPublicKey(pub PublicKey);
-
-impl AccountPublicKey {
-    /// Wraps a validated `PublicKey` as an `AccountPublicKey`.
-    #[must_use]
-    pub const fn from_public_key(pk: PublicKey) -> Self {
-        Self(pk)
-    }
-
-    /// Validates and wraps a 33-byte public key.
-    pub fn from_bytes(bytes: [u8; 33]) -> Result<Self, CryptoError> {
-        PublicKey::from_bytes(bytes).map(Self)
-    }
-
-    /// Validates and parses a 33-byte public key from a slice.
-    pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
-        PublicKey::from_slice(slice).map(Self)
-    }
-
-    /// Decodes a Base58Check `a...` account public key token.
-    pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
-        let bytes = decode_base58_token(encoded, TokenType::AccountPublic)?;
-        Self::from_slice(&bytes)
-    }
-
-    /// Encodes this key as a Base58Check `a...` string.
-    #[must_use]
-    pub fn to_base58(&self) -> String {
-        encode_base58_fixed(TokenType::AccountPublic, self.0.as_bytes())
-    }
-
-    /// Returns the inner `PublicKey`.
-    #[must_use]
-    pub const fn as_public_key(&self) -> &PublicKey {
-        &self.0
-    }
-
-    /// Returns the 33-byte compressed public key.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 33] {
-        self.0.as_bytes()
-    }
-
-    /// Returns the `KeyType` (`Secp256k1` or `Ed25519`).
-    #[must_use]
-    pub const fn key_type(&self) -> KeyType {
-        self.0.key_type()
-    }
-
-    /// Returns the 20-byte `AccountId` (`RIPEMD160(SHA256(pk))`).
-    #[must_use]
-    pub fn account_id(&self) -> AccountId {
-        self.0.account_id()
-    }
-
-    /// Verifies a signature over an unprefixed message.
-    #[must_use]
-    pub fn verify(&self, message: &[u8], sig: &[u8]) -> bool {
-        self.0.verify(message, sig)
-    }
-
-    /// Verifies a signature over `prefix || chunks`.
-    #[must_use]
-    pub fn verify_prefixed(&self, prefix: HashPrefix, chunks: &[&[u8]], sig: &[u8]) -> bool {
-        self.0.verify_prefixed(prefix, chunks, sig)
-    }
-
-    /// Verifies a secp256k1 signature over a 32-byte digest.
-    #[must_use]
-    pub fn verify_digest(
-        &self,
-        digest: &[u8; 32],
-        sig: &[u8],
-        must_be_fully_canonical: bool,
-    ) -> bool {
-        self.0.verify_digest(digest, sig, must_be_fully_canonical)
-    }
-}
-
-impl fmt::Display for AccountPublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_base58())
-    }
-}
-
-impl fmt::Debug for AccountPublicKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "AccountPublicKey({})", self.to_base58())
-    }
-}
-
-impl FromStr for AccountPublicKey {
-    type Err = CryptoError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_base58(s)
-    }
-}
-
-impl Serialize for AccountPublicKey {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            serializer.serialize_str(&self.to_base58())
-        } else {
-            self.0.serialize(serializer)
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for AccountPublicKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            let s = String::deserialize(deserializer)?;
-            Self::from_base58(&s).map_err(de::Error::custom)
-        } else {
-            PublicKey::deserialize(deserializer).map(Self)
-        }
-    }
-}
-
-/// Base58Check `TokenType::AccountSecret` (`p...`) wrapper around `SecretKey`.
-#[derive(Clone)]
-pub struct AccountPrivateKey(SecretKey);
-
-impl fmt::Debug for AccountPrivateKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("AccountPrivateKey([REDACTED])")
-    }
-}
-
-impl AccountPrivateKey {
-    /// Wraps a `SecretKey` as an `AccountPrivateKey`.
-    #[must_use]
-    pub const fn from_secret_key(sk: SecretKey) -> Self {
-        Self(sk)
-    }
-
-    /// Wraps a 32-byte array as an `AccountPrivateKey`.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(SecretKey::from_bytes(bytes))
-    }
-
-    /// Parses a 32-byte slice as an `AccountPrivateKey`.
-    pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
-        SecretKey::from_slice(slice).map(Self)
-    }
-
-    /// Decodes a Base58Check `p...` account secret key token.
-    pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
-        let bytes = decode_base58_token(encoded, TokenType::AccountSecret)?;
-        Self::from_slice(&bytes)
-    }
-
-    /// Encodes this private key as a Base58Check `AccountSecret` (`p...`) token.
-    #[must_use]
-    pub fn to_base58(&self) -> String {
-        encode_base58_fixed(TokenType::AccountSecret, self.0.as_bytes())
-    }
-
-    /// Returns a reference to the underlying `SecretKey`.
-    #[must_use]
-    pub const fn as_secret_key(&self) -> &SecretKey {
-        &self.0
-    }
-
-    /// Derives the corresponding `AccountPublicKey` for `key_type`.
-    pub fn derive_public_key(&self, key_type: KeyType) -> Result<AccountPublicKey, CryptoError> {
-        self.0.derive_public_key(key_type).map(AccountPublicKey)
-    }
-
-    /// Signs `message` with `key_type`.
-    pub fn sign(&self, key_type: KeyType, message: &[u8]) -> Result<Signature, CryptoError> {
-        self.0.sign_with_type(key_type, message)
-    }
-
-    /// Signs `prefix || chunks` with `key_type`.
-    pub fn sign_prefixed(
-        &self,
-        key_type: KeyType,
-        prefix: HashPrefix,
-        chunks: &[&[u8]],
-    ) -> Result<Signature, CryptoError> {
-        self.0.sign_prefixed(key_type, prefix, chunks)
-    }
-
-    /// Signs a 32-byte digest using secp256k1 RFC 6979 low-S DER.
-    pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<Signature, CryptoError> {
-        self.0.sign_digest(digest)
-    }
-}
-
-impl FromStr for AccountPrivateKey {
-    type Err = CryptoError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_base58(s)
-    }
-}
+define_private_key_wrapper!(
+    AccountPrivateKey,
+    AccountPublicKey,
+    TokenType::AccountSecret,
+    "Base58Check `TokenType::AccountSecret` (`p...`) wrapper around `SecretKey`."
+);
 
 /// A 128-bit (16-byte) XRPL `FamilySeed` (`s...`), zeroized on drop and redacted in `Debug`.
 #[derive(Clone)]

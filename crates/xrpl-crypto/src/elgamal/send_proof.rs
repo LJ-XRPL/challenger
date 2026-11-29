@@ -72,13 +72,14 @@ fn verify_inner(
         spending: parse_pair(spending)?,
     };
     let (sigma, range) = proof.split_at(SIGMA_LEN);
-    let valid_sigma = statement.verify_sigma(sigma, context).unwrap_or(false);
-    let valid_range = range_proof::verify(
-        range,
-        &[statement.amount, statement.balance - statement.amount],
-        context,
-    );
-    Some(valid_sigma & valid_range)
+    Some(
+        statement.verify_sigma(sigma, context).unwrap_or(false)
+            && range_proof::verify(
+                range,
+                &[statement.amount, statement.balance - statement.amount],
+                context,
+            ),
+    )
 }
 
 struct SendStatement<'a> {

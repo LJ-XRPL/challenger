@@ -138,6 +138,57 @@ impl STArray {
     }
 }
 
+macro_rules! impl_st_copy_accessors {
+    ($($set:ident, $get:ident, $variant:ident, $ty:ty;)*) => {
+        $(
+            #[doc = concat!("Sets a `", stringify!($variant), "` field.")]
+            pub fn $set(&mut self, field: SField, v: $ty) -> Result<(), CodecError> {
+                self.insert(field, STValue::$variant(v))
+            }
+
+            #[doc = concat!("Gets a `", stringify!($variant), "` field value.")]
+            #[must_use]
+            pub fn $get(&self, field: &SField) -> Option<$ty> {
+                match self.get(field) {
+                    Some(STValue::$variant(v)) => Some(*v),
+                    _ => None,
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_st_ref_accessors {
+    ($($set:ident, $get:ident $(, $get_mut:ident)? => $variant:ident, $ty:ty, $ret:ty;)*) => {
+        $(
+            #[doc = concat!("Sets a `", stringify!($variant), "` field.")]
+            pub fn $set(&mut self, field: SField, v: $ty) -> Result<(), CodecError> {
+                self.insert(field, STValue::$variant(v))
+            }
+
+            #[doc = concat!("Gets a `", stringify!($variant), "` field reference.")]
+            #[must_use]
+            pub fn $get(&self, field: &SField) -> Option<&$ret> {
+                match self.get(field) {
+                    Some(STValue::$variant(v)) => Some(v),
+                    _ => None,
+                }
+            }
+
+            $(
+                #[doc = concat!("Gets a mutable reference to a `", stringify!($variant), "` field.")]
+                #[must_use]
+                pub fn $get_mut(&mut self, field: &SField) -> Option<&mut $ty> {
+                    match self.get_mut(field) {
+                        Some(STValue::$variant(v)) => Some(v),
+                        _ => None,
+                    }
+                }
+            )?
+        )*
+    };
+}
+
 /// Canonical XRPL `STObject` storing fields sorted by `SField::sort_key()`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct STObject {
@@ -224,61 +275,30 @@ impl STObject {
         self.fields.is_empty()
     }
 
-    // ---- Typed setters ----
+    // ---- Typed setters & getters ----
 
-    /// Sets a `UInt8` field.
-    pub fn set_u8(&mut self, field: SField, v: u8) -> Result<(), CodecError> {
-        self.insert(field, STValue::UInt8(v))
+    impl_st_copy_accessors! {
+        set_u8, get_u8, UInt8, u8;
+        set_u16, get_u16, UInt16, u16;
+        set_u32, get_u32, UInt32, u32;
+        set_u64, get_u64, UInt64, u64;
+        set_i32, get_i32, Int32, i32;
+        set_h128, get_h128, Hash128, Hash128;
+        set_h160, get_h160, Hash160, Hash160;
+        set_h192, get_h192, Hash192, Hash192;
+        set_h256, get_h256, Hash256, Hash256;
+        set_amount, get_amount, Amount, STAmount;
+        set_number, get_number, Number, STNumber;
+        set_issue, get_issue, Issue, Issue;
+        set_currency, get_currency, Currency, Currency;
     }
 
-    /// Sets a `UInt16` field.
-    pub fn set_u16(&mut self, field: SField, v: u16) -> Result<(), CodecError> {
-        self.insert(field, STValue::UInt16(v))
-    }
-
-    /// Sets a `UInt32` field.
-    pub fn set_u32(&mut self, field: SField, v: u32) -> Result<(), CodecError> {
-        self.insert(field, STValue::UInt32(v))
-    }
-
-    /// Sets a `UInt64` field.
-    pub fn set_u64(&mut self, field: SField, v: u64) -> Result<(), CodecError> {
-        self.insert(field, STValue::UInt64(v))
-    }
-
-    /// Sets an `Int32` field.
-    pub fn set_i32(&mut self, field: SField, v: i32) -> Result<(), CodecError> {
-        self.insert(field, STValue::Int32(v))
-    }
-
-    /// Sets a `Hash128` field.
-    pub fn set_h128(&mut self, field: SField, v: Hash128) -> Result<(), CodecError> {
-        self.insert(field, STValue::Hash128(v))
-    }
-
-    /// Sets a `Hash160` field.
-    pub fn set_h160(&mut self, field: SField, v: Hash160) -> Result<(), CodecError> {
-        self.insert(field, STValue::Hash160(v))
-    }
-
-    /// Sets a `Hash192` field.
-    pub fn set_h192(&mut self, field: SField, v: Hash192) -> Result<(), CodecError> {
-        self.insert(field, STValue::Hash192(v))
-    }
-
-    /// Sets a `Hash256` field.
-    pub fn set_h256(&mut self, field: SField, v: Hash256) -> Result<(), CodecError> {
-        self.insert(field, STValue::Hash256(v))
-    }
-
-    /// Sets an `Amount` field.
-    pub fn set_amount(&mut self, field: SField, v: STAmount) -> Result<(), CodecError> {
-        self.insert(field, STValue::Amount(v))
-    }
-
-    /// Sets a `Vl` blob field.
-    pub fn set_vl(&mut self, field: SField, v: Vec<u8>) -> Result<(), CodecError> {
-        self.insert(field, STValue::Vl(v))
+    impl_st_ref_accessors! {
+        set_vl, get_vl => Vl, Vec<u8>, [u8];
+        set_vector256, get_vector256 => Vector256, Vec<Hash256>, [Hash256];
+        set_pathset, get_pathset => PathSet, PathSet, PathSet;
+        set_object, get_object, get_object_mut => Object, STObject, STObject;
+        set_array, get_array, get_array_mut => Array, STArray, STArray;
     }
 
     /// Sets a present `Account` field (`Some(id)`).
@@ -295,228 +315,11 @@ impl STObject {
         self.insert(field, STValue::Account(v))
     }
 
-    /// Sets a `Number` field.
-    pub fn set_number(&mut self, field: SField, v: STNumber) -> Result<(), CodecError> {
-        self.insert(field, STValue::Number(v))
-    }
-
-    /// Sets a nested `Object` field.
-    pub fn set_object(&mut self, field: SField, v: STObject) -> Result<(), CodecError> {
-        self.insert(field, STValue::Object(v))
-    }
-
-    /// Sets an `Array` field.
-    pub fn set_array(&mut self, field: SField, v: STArray) -> Result<(), CodecError> {
-        self.insert(field, STValue::Array(v))
-    }
-
-    /// Sets a `PathSet` field.
-    pub fn set_pathset(&mut self, field: SField, v: PathSet) -> Result<(), CodecError> {
-        self.insert(field, STValue::PathSet(v))
-    }
-
-    /// Sets a `Vector256` field.
-    pub fn set_vector256(&mut self, field: SField, v: Vec<Hash256>) -> Result<(), CodecError> {
-        self.insert(field, STValue::Vector256(v))
-    }
-
-    /// Sets an `Issue` field.
-    pub fn set_issue(&mut self, field: SField, v: Issue) -> Result<(), CodecError> {
-        self.insert(field, STValue::Issue(v))
-    }
-
-    /// Sets a `Currency` field.
-    pub fn set_currency(&mut self, field: SField, v: Currency) -> Result<(), CodecError> {
-        self.insert(field, STValue::Currency(v))
-    }
-
-    // ---- Typed getters ----
-
-    /// Gets a `UInt8` field value.
-    #[must_use]
-    pub fn get_u8(&self, field: &SField) -> Option<u8> {
-        match self.get(field) {
-            Some(STValue::UInt8(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `UInt16` field value.
-    #[must_use]
-    pub fn get_u16(&self, field: &SField) -> Option<u16> {
-        match self.get(field) {
-            Some(STValue::UInt16(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `UInt32` field value.
-    #[must_use]
-    pub fn get_u32(&self, field: &SField) -> Option<u32> {
-        match self.get(field) {
-            Some(STValue::UInt32(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `UInt64` field value.
-    #[must_use]
-    pub fn get_u64(&self, field: &SField) -> Option<u64> {
-        match self.get(field) {
-            Some(STValue::UInt64(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets an `Int32` field value.
-    #[must_use]
-    pub fn get_i32(&self, field: &SField) -> Option<i32> {
-        match self.get(field) {
-            Some(STValue::Int32(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `Hash128` field value.
-    #[must_use]
-    pub fn get_h128(&self, field: &SField) -> Option<Hash128> {
-        match self.get(field) {
-            Some(STValue::Hash128(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `Hash160` field value.
-    #[must_use]
-    pub fn get_h160(&self, field: &SField) -> Option<Hash160> {
-        match self.get(field) {
-            Some(STValue::Hash160(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `Hash192` field value.
-    #[must_use]
-    pub fn get_h192(&self, field: &SField) -> Option<Hash192> {
-        match self.get(field) {
-            Some(STValue::Hash192(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `Hash256` field value.
-    #[must_use]
-    pub fn get_h256(&self, field: &SField) -> Option<Hash256> {
-        match self.get(field) {
-            Some(STValue::Hash256(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets an `Amount` field value.
-    #[must_use]
-    pub fn get_amount(&self, field: &SField) -> Option<STAmount> {
-        match self.get(field) {
-            Some(STValue::Amount(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `Vl` byte slice.
-    #[must_use]
-    pub fn get_vl(&self, field: &SField) -> Option<&[u8]> {
-        match self.get(field) {
-            Some(STValue::Vl(v)) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-
     /// Gets a present `AccountId` field value (returns `None` if absent or default `0x00` account).
     #[must_use]
     pub fn get_account(&self, field: &SField) -> Option<AccountId> {
         match self.get(field) {
             Some(STValue::Account(v)) => *v,
-            _ => None,
-        }
-    }
-
-    /// Gets a `Number` field value.
-    #[must_use]
-    pub fn get_number(&self, field: &SField) -> Option<STNumber> {
-        match self.get(field) {
-            Some(STValue::Number(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a nested `STObject` reference.
-    #[must_use]
-    pub fn get_object(&self, field: &SField) -> Option<&STObject> {
-        match self.get(field) {
-            Some(STValue::Object(v)) => Some(v),
-            _ => None,
-        }
-    }
-
-    /// Gets a mutable reference to a nested `STObject`.
-    #[must_use]
-    pub fn get_object_mut(&mut self, field: &SField) -> Option<&mut STObject> {
-        match self.get_mut(field) {
-            Some(STValue::Object(v)) => Some(v),
-            _ => None,
-        }
-    }
-
-    /// Gets an `STArray` reference.
-    #[must_use]
-    pub fn get_array(&self, field: &SField) -> Option<&STArray> {
-        match self.get(field) {
-            Some(STValue::Array(v)) => Some(v),
-            _ => None,
-        }
-    }
-
-    /// Gets a mutable reference to an `STArray`.
-    #[must_use]
-    pub fn get_array_mut(&mut self, field: &SField) -> Option<&mut STArray> {
-        match self.get_mut(field) {
-            Some(STValue::Array(v)) => Some(v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `PathSet` reference.
-    #[must_use]
-    pub fn get_pathset(&self, field: &SField) -> Option<&PathSet> {
-        match self.get(field) {
-            Some(STValue::PathSet(v)) => Some(v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `Vector256` slice.
-    #[must_use]
-    pub fn get_vector256(&self, field: &SField) -> Option<&[Hash256]> {
-        match self.get(field) {
-            Some(STValue::Vector256(v)) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-
-    /// Gets an `Issue` field value.
-    #[must_use]
-    pub fn get_issue(&self, field: &SField) -> Option<Issue> {
-        match self.get(field) {
-            Some(STValue::Issue(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
-    /// Gets a `Currency` field value.
-    #[must_use]
-    pub fn get_currency(&self, field: &SField) -> Option<Currency> {
-        match self.get(field) {
-            Some(STValue::Currency(v)) => Some(*v),
             _ => None,
         }
     }

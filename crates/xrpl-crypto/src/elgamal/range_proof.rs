@@ -208,14 +208,15 @@ fn verify_inner(proof: &[u8], commitments: &[Point], context: &[u8; 32]) -> Opti
             .chain_update(t_hat.to_bytes()),
     )?;
     let mut p = nonidentity(a + s * x)?;
-    let mut scaled_h = Vec::with_capacity(n);
     let y_inverse = Option::<Scalar>::from(y.invert())?;
-    for (i, (y_power, y_inv)) in powers(y).zip(powers(y_inverse)).take(n).enumerate() {
-        let h_i = gens.h[i] * y_inv;
-        scaled_h.push(h_i);
+    for (i, y_inv) in powers(y_inverse).take(n).enumerate() {
         p = add_nonzero_term(p, gens.g[i], -z)?;
         let binary_weight = Scalar::from(1u64 << (i % BITS));
-        p = add_nonzero_term(p, h_i, y_power * z + z_weights[i / BITS] * binary_weight)?;
+        p = add_nonzero_term(
+            p,
+            gens.h[i],
+            z + y_inv * z_weights[i / BITS] * binary_weight,
+        )?;
     }
     p = add_nonzero_term(p, gens.u, t_hat * ux)?;
     p = add_nonzero_term(p, h, -mu)?;
@@ -241,7 +242,7 @@ fn verify_inner(proof: &[u8], commitments: &[Point], context: &[u8; 32]) -> Opti
             .flat_map(|w| [w * u, w * u_inv])
             .collect();
     }
-    let fold = |points: &[Point], weights: Vec<Scalar>| {
+    let fold = |points: &[Point], weights: &mut dyn Iterator<Item = Scalar>| {
         points
             .iter()
             .zip(weights)
@@ -249,8 +250,14 @@ fn verify_inner(proof: &[u8], commitments: &[Point], context: &[u8; 32]) -> Opti
                 add_nonzero_term(acc, point, weight)
             })
     };
-    let g_final = fold(&gens.g, g_weights)?;
-    let h_final = fold(&scaled_h, h_weights)?;
+    let g_final = fold(&gens.g, &mut g_weights.into_iter())?;
+    let h_final = fold(
+        &gens.h,
+        &mut h_weights
+            .into_iter()
+            .zip(powers(y_inverse))
+            .map(|(w, y_inv)| w * y_inv),
+    )?;
     let rhs = nonidentity(g_final * a_final + h_final * b_final)?;
     let rhs = add_nonzero_term(rhs, gens.u, a_final * b_final * ux)?;
     Some(p == rhs)

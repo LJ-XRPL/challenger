@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::error::SHAMapError;
 use crate::map::{SHAMap, SHAMapState};
-use crate::node::{BranchSlot, DecodedNode, InnerNode, LeafNode, TreeNode};
+use crate::node::{BranchSlot, DecodedNode, InnerNode, LeafNode};
 use crate::node_id::{select_branch, SHAMapNodeID, MAX_DEPTH};
 
 impl SHAMap {
@@ -53,18 +53,16 @@ impl SHAMap {
                     continue;
                 };
                 match slot {
-                    BranchSlot::Empty => {}
+                    BranchSlot::Empty | BranchSlot::Leaf(_) => {}
                     BranchSlot::Unloaded(hash) => {
-                        missing.push((child_id, *hash));
+                        missing.push((child_id, **hash));
                         if missing.len() >= max {
                             return missing;
                         }
                     }
-                    BranchSlot::Loaded(node) => {
-                        if let TreeNode::Inner(child_inner) = &**node {
-                            if child_inner.has_unloaded {
-                                queue.push_back((child_id, child_inner));
-                            }
+                    BranchSlot::Inner(child_inner) => {
+                        if child_inner.has_unloaded {
+                            queue.push_back((child_id, child_inner));
                         }
                     }
                 }
@@ -200,24 +198,22 @@ impl SHAMap {
             match &cur_inner.branches[branch as usize] {
                 BranchSlot::Empty => return Ok(Vec::new()),
                 BranchSlot::Unloaded(hash) => {
-                    return Err(SHAMapError::MissingNode { hash: *hash });
+                    return Err(SHAMapError::MissingNode { hash: **hash });
                 }
-                BranchSlot::Loaded(node) => match &**node {
-                    TreeNode::Leaf(leaf) => {
-                        if d + 1 == wanted.depth() && cur_id.is_prefix_of(&leaf.key) {
-                            return Ok(vec![(cur_id, leaf.serialize_for_wire())]);
-                        }
-                        return Ok(Vec::new());
+                BranchSlot::Leaf(leaf) => {
+                    if d + 1 == wanted.depth() && cur_id.is_prefix_of(&leaf.key) {
+                        return Ok(vec![(cur_id, leaf.serialize_for_wire())]);
                     }
-                    TreeNode::Inner(child_inner) => {
-                        if d + 1 == wanted.depth() {
-                            let mut out = Vec::new();
-                            collect_fat_inner(cur_id, child_inner, depth, fat_leaves, &mut out)?;
-                            return Ok(out);
-                        }
-                        cur_inner = child_inner;
+                    return Ok(Vec::new());
+                }
+                BranchSlot::Inner(child_inner) => {
+                    if d + 1 == wanted.depth() {
+                        let mut out = Vec::new();
+                        collect_fat_inner(cur_id, child_inner, depth, fat_leaves, &mut out)?;
+                        return Ok(out);
                     }
-                },
+                    cur_inner = child_inner;
+                }
             }
         }
 
@@ -241,14 +237,15 @@ fn insert_synced_node(
                     "target branch in parent inner node is empty",
                 ));
             }
-            BranchSlot::Unloaded(h) => *h,
-            BranchSlot::Loaded(existing) => {
+            BranchSlot::Unloaded(h) => **h,
+            slot @ (BranchSlot::Inner(_) | BranchSlot::Leaf(_)) => {
                 let actual = decoded.hash();
-                if existing.hash() == actual {
+                let existing_hash = slot.hash();
+                if existing_hash == actual {
                     return Ok(());
                 }
                 return Err(SHAMapError::HashMismatch {
-                    expected: existing.hash(),
+                    expected: existing_hash,
                     actual,
                 });
             }
@@ -259,14 +256,14 @@ fn insert_synced_node(
             return Err(SHAMapError::HashMismatch { expected, actual });
         }
 
-        let tree_node = match decoded {
+        let new_slot = match decoded {
             DecodedNode::Inner { child_hashes, hash } => {
                 if target_depth >= MAX_DEPTH {
                     return Err(SHAMapError::DepthExceeded);
                 }
                 let node = InnerNode::from_child_hashes(&child_hashes);
                 let _ = node.cached_hash.set(hash);
-                Arc::new(TreeNode::Inner(Arc::new(node)))
+                BranchSlot::Inner(Arc::new(node))
             }
             DecodedNode::Leaf {
                 kind,
@@ -284,17 +281,17 @@ fn insert_synced_node(
                         "synced leaf key does not match target SHAMapNodeID prefix",
                     ));
                 }
-                Arc::new(TreeNode::Leaf(Arc::new(LeafNode {
+                BranchSlot::Leaf(Arc::new(LeafNode {
                     kind,
                     key,
                     data,
                     hash,
-                })))
+                }))
             }
         };
 
-        let inner_mut = InnerNode::make_mut(inner);
-        inner_mut.branches[branch] = BranchSlot::Loaded(tree_node);
+        let inner_mut = InnerNode::make_mut_preserve_hash(inner);
+        inner_mut.branches[branch] = new_slot;
         inner_mut.refresh_has_unloaded();
         return Ok(());
     }
@@ -303,31 +300,26 @@ fn insert_synced_node(
         BranchSlot::Empty => Err(SHAMapError::InvalidState(
             "ancestor branch is empty during sync",
         )),
-        BranchSlot::Unloaded(h) => Err(SHAMapError::MissingNode { hash: *h }),
-        BranchSlot::Loaded(node) => match &**node {
-            TreeNode::Leaf(_) => Err(SHAMapError::InvalidState(
-                "ancestor slot is a leaf during sync",
-            )),
-            TreeNode::Inner(_) => {
-                let inner_mut = InnerNode::make_mut(inner);
-                let BranchSlot::Loaded(child_arc) = &mut inner_mut.branches[branch] else {
-                    unreachable!("checked Loaded");
-                };
-                let TreeNode::Inner(child_inner) = Arc::make_mut(child_arc) else {
-                    unreachable!("checked Inner");
-                };
-                let res = insert_synced_node(
-                    child_inner,
-                    depth + 1,
-                    id,
-                    target_depth,
-                    expected_kind,
-                    decoded,
-                );
-                inner_mut.refresh_has_unloaded();
-                res
-            }
-        },
+        BranchSlot::Unloaded(h) => Err(SHAMapError::MissingNode { hash: **h }),
+        BranchSlot::Leaf(_) => Err(SHAMapError::InvalidState(
+            "ancestor slot is a leaf during sync",
+        )),
+        BranchSlot::Inner(_) => {
+            let inner_mut = InnerNode::make_mut_preserve_hash(inner);
+            let BranchSlot::Inner(child_inner) = &mut inner_mut.branches[branch] else {
+                unreachable!("checked Inner");
+            };
+            let res = insert_synced_node(
+                child_inner,
+                depth + 1,
+                id,
+                target_depth,
+                expected_kind,
+                decoded,
+            );
+            inner_mut.refresh_has_unloaded();
+            res
+        }
     }
 }
 
@@ -349,20 +341,17 @@ fn collect_fat_inner(
         match slot {
             BranchSlot::Empty => {}
             BranchSlot::Unloaded(hash) => {
-                return Err(SHAMapError::MissingNode { hash: *hash });
+                return Err(SHAMapError::MissingNode { hash: **hash });
             }
-            BranchSlot::Loaded(child) => {
-                let child_id = id.child(branch as u8)?;
-                match &**child {
-                    TreeNode::Leaf(leaf) => {
-                        if fat_leaves {
-                            out.push((child_id, leaf.serialize_for_wire()));
-                        }
-                    }
-                    TreeNode::Inner(child_inner) => {
-                        collect_fat_inner(child_id, child_inner, next_depth, fat_leaves, out)?;
-                    }
+            BranchSlot::Leaf(leaf) => {
+                if fat_leaves {
+                    let child_id = id.child(branch as u8)?;
+                    out.push((child_id, leaf.serialize_for_wire()));
                 }
+            }
+            BranchSlot::Inner(child_inner) => {
+                let child_id = id.child(branch as u8)?;
+                collect_fat_inner(child_id, child_inner, next_depth, fat_leaves, out)?;
             }
         }
     }
