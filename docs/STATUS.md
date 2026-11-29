@@ -78,8 +78,7 @@ All of the following are local except the last row, which is the only public-net
 ## What has not been verified
 
 - Anything on XRPL Mainnet.
-- A `rippled` node dialing this node (outbound TLS to `rippled` hubs on Testnet and Devnet is verified live; inbound from `rippled` is untested).
-- TLS 1.2 against `rippled` (live sessions negotiated TLS 1.3) and LZ4-compressed overlay frames from `rippled`.
+- TLS 1.2 against `rippled` (live outbound & inbound sessions negotiated TLS 1.3) and LZ4-compressed overlay frames from `rippled`.
 - WebSocket server, path-finding RPC, and the rest of the `rippled` RPC surface beyond the 8 implemented JSON-RPC methods (`server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature`).
 - Opening a `rippled` NuDB or RocksDB directory (Challenger uses `xrpl-bonneville` for state objects and `FileNodeStore` for the transaction tree).
 - Live fee-queue comparison against `rippled` under Mainnet congestion.
