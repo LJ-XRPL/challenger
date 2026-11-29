@@ -1,0 +1,1346 @@
+//! Off-loop ledger fetch: one coordinator thread and a fixed pool of shard workers.
+//!
+//! The node loop never touches a tree. It hands a peer's reply to the
+//! coordinator through a bounded queue and goes back to its sockets. The
+//! coordinator is the only owner of the two root commitments of the ledger
+//! being fetched. It routes each node of a reply to the worker that owns the
+//! node's root branch, waits until every branch the reply touched has reported,
+//! and only then tells the node loop that the reply is done.
+//!
+//! A worker owns the [`SyncShard`]s it was given until it seals or drops them.
+//! A shard is in exactly one worker's map, so two threads cannot write one
+//! branch, and no thread but the coordinator can reach a root. There is no
+//! lock around a tree and no thread is spawned per reply.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use tokio::sync::mpsc as tokio_mpsc;
+use tracing::{debug, warn};
+use xrpl_crypto::Hash256;
+use xrpl_overlay::messages::TMLedgerNode;
+use xrpl_overlay::PeerId;
+use xrpl_shamap::{
+    select_branch, wire_leaf_key, DecodedNode, DetachedBranch, DetachedRoot, DetachedSync,
+    LedgerHeader, NodeEncoding, SHAMap, SHAMapError, SHAMapKind, SHAMapNodeID, SealError,
+    SealedBranch, ShardApply, ShardFrontier, SyncShard, BRANCH_FACTOR,
+};
+
+/// Node ids in one ask.
+pub(crate) const FETCH_BATCH: usize = 256;
+/// Shard workers, whatever the core count.
+const MAX_WORKERS: usize = BRANCH_FACTOR;
+/// Replies and requests the node loop may have waiting for the coordinator.
+pub(crate) const COMMAND_QUEUE: usize = 64;
+/// Events the coordinator may have waiting for the node loop.
+const EVENT_QUEUE: usize = 256;
+/// Commands one worker may have waiting.
+const WORKER_QUEUE: usize = 32;
+/// Missing ids one shard reports after each batch.
+const FRONTIER_PER_SHARD: usize = 512;
+
+/// Reads a tree node this process already stores, by hash, as `NodeStore`-prefixed bytes.
+pub(crate) type LocalSource = Arc<dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Which of a ledger's two trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MapKind {
+    /// Account state tree.
+    State,
+    /// Transaction tree.
+    Tx,
+}
+
+impl MapKind {
+    const fn index(self) -> usize {
+        match self {
+            Self::State => 0,
+            Self::Tx => 1,
+        }
+    }
+
+    const fn shamap_kind(self) -> SHAMapKind {
+        match self {
+            Self::State => SHAMapKind::State,
+            Self::Tx => SHAMapKind::TransactionWithMeta,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::State => "state",
+            Self::Tx => "transaction",
+        }
+    }
+}
+
+/// Node ids of one tree to ask one peer for. The ids stay reserved by the
+/// coordinator until a reply to this batch is fully applied.
+#[derive(Debug, Clone)]
+pub(crate) struct AskBatch {
+    /// Coordinator's name for the batch.
+    pub id: u64,
+    /// Tree the ids belong to.
+    pub map: MapKind,
+    /// Wire node ids, at most [`FETCH_BATCH`].
+    pub ids: Vec<[u8; 33]>,
+}
+
+/// Starts fetching one ledger whose header has been checked against its hash.
+pub(crate) struct BeginFetch {
+    /// Generation of this fetch. Unique per start.
+    pub acq: u64,
+    /// Ledger hash.
+    pub hash: Hash256,
+    /// Verified header.
+    pub header: LedgerHeader,
+    /// A complete local state tree to share unchanged nodes from.
+    pub base: Option<SHAMap>,
+    /// State root node from the header reply, if it came with one.
+    pub state_root: Option<Vec<u8>>,
+    /// Transaction root node from the header reply, if it came with one.
+    pub tx_root: Option<Vec<u8>>,
+    /// Local node store lookup.
+    pub local: Option<LocalSource>,
+    /// Batches that may be out at once.
+    pub window: usize,
+}
+
+/// One peer's node reply.
+pub(crate) struct ReplyJob {
+    /// Fetch the ask belonged to.
+    pub acq: u64,
+    /// Peer that answered.
+    pub peer: PeerId,
+    /// The ask this answers.
+    pub request: u32,
+    /// Tree the ask was for.
+    pub map: MapKind,
+    /// Batch the ask carried.
+    pub batch: Option<u64>,
+    /// The reply's nodes, moved out of the message.
+    pub nodes: Vec<TMLedgerNode>,
+    /// Batches that may be out at once.
+    pub window: usize,
+}
+
+/// Work for the coordinator.
+pub(crate) enum Command {
+    /// Start a fetch.
+    Begin(Box<BeginFetch>),
+    /// Apply a reply.
+    Reply(Box<ReplyJob>),
+    /// The node loop has idle peers; hand out batches up to `window`.
+    Want {
+        /// Fetch.
+        acq: u64,
+        /// Batches that may be out at once.
+        window: usize,
+    },
+    /// Releases a previously handed-out batch whose peer errored, stalled, or disconnected.
+    ReleaseBatch {
+        /// Fetch.
+        acq: u64,
+        /// Batch to release back into the frontier.
+        batch: u64,
+    },
+    /// Drop a fetch and its trees.
+    Abort {
+        /// Fetch.
+        acq: u64,
+    },
+    /// Stop the coordinator and its workers.
+    Shutdown,
+}
+
+/// A fetched ledger. Both trees are attached, complete and hash to the header.
+pub(crate) struct FinishedFetch {
+    /// Fetch.
+    pub acq: u64,
+    /// Ledger hash.
+    pub hash: Hash256,
+    /// Verified header.
+    pub header: LedgerHeader,
+    /// Complete state tree.
+    pub state_map: SHAMap,
+    /// Complete transaction tree.
+    pub tx_map: SHAMap,
+    /// The base the state tree shares nodes with.
+    pub base: Option<SHAMap>,
+}
+
+/// What the coordinator tells the node loop.
+pub(crate) enum FetchEvent {
+    /// Every branch a reply touched has applied or refused its nodes.
+    ReplyAcked {
+        /// Fetch.
+        acq: u64,
+        /// Peer that answered.
+        peer: PeerId,
+        /// The ask the reply answered.
+        request: u32,
+        /// Nodes linked into a tree.
+        applied: usize,
+        /// Nodes that were duplicates, orphans or unusable.
+        unused: usize,
+    },
+    /// Batches ready to be asked of peers.
+    Asks {
+        /// Fetch.
+        acq: u64,
+        /// Batches.
+        batches: Vec<AskBatch>,
+    },
+    /// The fetch stopped. Its trees are gone.
+    Failed {
+        /// Fetch.
+        acq: u64,
+        /// Why.
+        reason: String,
+    },
+    /// The ledger is complete.
+    Finished(Box<FinishedFetch>),
+}
+
+/// Test probe run by a worker before it applies a batch to a branch.
+#[cfg(test)]
+pub(crate) type ApplyProbe = Arc<dyn Fn(MapKind, u8) + Send + Sync>;
+
+/// How to start the coordinator.
+#[derive(Clone, Default)]
+pub(crate) struct FetchOptions {
+    /// Worker threads. Defaults to the core count less two, at least one, at most sixteen.
+    pub workers: Option<usize>,
+    /// Called on the worker thread before a batch is applied.
+    #[cfg(test)]
+    pub before_apply: Option<ApplyProbe>,
+}
+
+fn default_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .saturating_sub(2)
+}
+
+enum Inbox {
+    Command(Command),
+    Worker(WorkerMsg),
+}
+
+/// The node loop's end of the coordinator.
+pub(crate) struct FetchHandle {
+    inbox: Sender<Inbox>,
+    queued: Arc<AtomicUsize>,
+    local_hits: Arc<AtomicU64>,
+    local_neg_cache_hits: Arc<AtomicU64>,
+    events: tokio_mpsc::Receiver<FetchEvent>,
+    thread: Option<JoinHandle<()>>,
+    workers: usize,
+}
+
+impl std::fmt::Debug for FetchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchHandle")
+            .field("workers", &self.workers)
+            .field("queued", &self.queued.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl FetchHandle {
+    /// Starts the coordinator thread and its workers. They live until the handle is dropped.
+    pub(crate) fn start(options: &FetchOptions) -> Self {
+        let workers = options
+            .workers
+            .unwrap_or_else(default_workers)
+            .clamp(1, MAX_WORKERS);
+        let (inbox_tx, inbox_rx) = mpsc::channel();
+        let (event_tx, event_rx) = tokio_mpsc::channel(EVENT_QUEUE);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let local_hits = Arc::new(AtomicU64::new(0));
+        let local_neg_cache_hits = Arc::new(AtomicU64::new(0));
+
+        let mut links = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE);
+            let out = inbox_tx.clone();
+            let worker_hits = Arc::clone(&local_hits);
+            let worker_neg = Arc::clone(&local_neg_cache_hits);
+            #[cfg(test)]
+            let probe = options.before_apply.clone();
+            let thread = std::thread::Builder::new()
+                .name(format!("ledger-shard-{index}"))
+                .spawn(move || {
+                    worker_main(
+                        &rx,
+                        &out,
+                        &worker_hits,
+                        &worker_neg,
+                        #[cfg(test)]
+                        probe,
+                    );
+                })
+                .expect("spawn shard worker");
+            links.push(WorkerLink {
+                tx: Some(tx),
+                thread: Some(thread),
+            });
+        }
+
+        let coordinator = Coordinator {
+            inbox: inbox_rx,
+            events: event_tx,
+            queued: Arc::clone(&queued),
+            workers: links,
+            fetches: HashMap::new(),
+            stopped: false,
+        };
+        let thread = std::thread::Builder::new()
+            .name("ledger-fetch".to_owned())
+            .spawn(move || coordinator.run())
+            .expect("spawn fetch coordinator");
+
+        Self {
+            inbox: inbox_tx,
+            queued,
+            local_hits,
+            local_neg_cache_hits,
+            events: event_rx,
+            thread: Some(thread),
+            workers,
+        }
+    }
+
+    /// Queues work without waiting. Gives the command back when
+    /// [`COMMAND_QUEUE`] commands are already waiting.
+    pub(crate) fn try_submit(&self, cmd: Command) -> Result<(), Command> {
+        if self.queued.fetch_add(1, Ordering::AcqRel) >= COMMAND_QUEUE {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return Err(cmd);
+        }
+        self.push(cmd)
+    }
+
+    /// Queues a start or a stop. There is one of each per fetch, so these are not refused.
+    pub(crate) fn submit_control(&self, cmd: Command) {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        let _ = self.push(cmd);
+    }
+
+    fn push(&self, cmd: Command) -> Result<(), Command> {
+        match self.inbox.send(Inbox::Command(cmd)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::SendError(Inbox::Command(cmd))) => {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                Err(cmd)
+            }
+            Err(mpsc::SendError(Inbox::Worker(_))) => unreachable!("sent a command"),
+        }
+    }
+
+    /// Waits for the coordinator's next event.
+    pub(crate) async fn next_event(&mut self) -> Option<FetchEvent> {
+        self.events.recv().await
+    }
+
+    /// Worker threads in the pool.
+    #[allow(dead_code)]
+    pub(crate) const fn worker_count(&self) -> usize {
+        self.workers
+    }
+
+    /// Commands waiting for the coordinator.
+    pub(crate) fn queued_commands(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    /// Cumulative `(local_hits, local_neg_cache_hits)` across shard workers.
+    pub(crate) fn local_lookup_stats(&self) -> (u64, u64) {
+        (
+            self.local_hits.load(Ordering::Relaxed),
+            self.local_neg_cache_hits.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl Drop for FetchHandle {
+    fn drop(&mut self) {
+        // Closing the event queue first wakes a coordinator that is waiting to send.
+        self.events.close();
+        let _ = self.inbox.send(Inbox::Command(Command::Shutdown));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+enum WorkerCmd {
+    Adopt {
+        acq: u64,
+        map: MapKind,
+        shard: Box<SyncShard>,
+        local: Option<LocalSource>,
+    },
+    Apply {
+        acq: u64,
+        map: MapKind,
+        branch: u8,
+        reply: u64,
+        nodes: Vec<(SHAMapNodeID, Vec<u8>)>,
+    },
+    Seal {
+        acq: u64,
+        map: MapKind,
+        branch: u8,
+    },
+    Drop {
+        acq: u64,
+    },
+}
+
+enum ReportCause {
+    Adopted,
+    Applied(u64),
+    SealRefused,
+}
+
+enum WorkerMsg {
+    Report {
+        acq: u64,
+        map: MapKind,
+        branch: u8,
+        cause: ReportCause,
+        outcome: Result<ShardApply, SHAMapError>,
+        frontier: ShardFrontier,
+    },
+    Sealed {
+        acq: u64,
+        map: MapKind,
+        branch: u8,
+        result: Result<SealedBranch, SHAMapError>,
+    },
+}
+
+struct WorkerLink {
+    tx: Option<SyncSender<WorkerCmd>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WorkerLink {
+    /// Waits for room in the worker's queue. A worker never waits on the
+    /// coordinator, so this cannot deadlock.
+    fn send(&self, cmd: WorkerCmd) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(cmd);
+        }
+    }
+}
+
+const fn worker_for(map: MapKind, branch: u8, workers: usize) -> usize {
+    (map.index() * 5 + branch as usize) % workers
+}
+
+fn shard_frontier(
+    shard: &mut SyncShard,
+    local: Option<&LocalSource>,
+    checked_missing: &mut HashSet<[u8; 32]>,
+    local_hits: &AtomicU64,
+    local_neg_cache_hits: &AtomicU64,
+) -> ShardFrontier {
+    match local {
+        Some(source) => {
+            let missed = std::cell::RefCell::new(checked_missing);
+            let lookup = |hash: &[u8; 32]| {
+                if missed.borrow().contains(hash) {
+                    local_neg_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                match source(hash) {
+                    Some(bytes) => {
+                        local_hits.fetch_add(1, Ordering::Relaxed);
+                        Some(bytes)
+                    }
+                    None => {
+                        missed.borrow_mut().insert(*hash);
+                        None
+                    }
+                }
+            };
+            shard.frontier(FRONTIER_PER_SHARD, Some(&lookup))
+        }
+        None => shard.frontier(FRONTIER_PER_SHARD, None),
+    }
+}
+
+struct WorkerShard {
+    shard: SyncShard,
+    local: Option<LocalSource>,
+    /// Hashes already probed in `local` and confirmed absent during this acquisition.
+    checked_missing: HashSet<[u8; 32]>,
+}
+
+fn worker_main(
+    rx: &Receiver<WorkerCmd>,
+    out: &Sender<Inbox>,
+    local_hits: &AtomicU64,
+    local_neg_cache_hits: &AtomicU64,
+    #[cfg(test)] probe: Option<ApplyProbe>,
+) {
+    let mut shards: HashMap<(u64, MapKind, u8), WorkerShard> = HashMap::new();
+    while let Ok(cmd) = rx.recv() {
+        let msg = match cmd {
+            WorkerCmd::Adopt {
+                acq,
+                map,
+                shard,
+                local,
+            } => {
+                let mut shard = *shard;
+                let branch = shard.branch();
+                let mut checked_missing = HashSet::new();
+                let frontier = shard_frontier(
+                    &mut shard,
+                    local.as_ref(),
+                    &mut checked_missing,
+                    local_hits,
+                    local_neg_cache_hits,
+                );
+                shards.insert(
+                    (acq, map, branch),
+                    WorkerShard {
+                        shard,
+                        local,
+                        checked_missing,
+                    },
+                );
+                WorkerMsg::Report {
+                    acq,
+                    map,
+                    branch,
+                    cause: ReportCause::Adopted,
+                    outcome: Ok(ShardApply::default()),
+                    frontier,
+                }
+            }
+            WorkerCmd::Apply {
+                acq,
+                map,
+                branch,
+                reply,
+                nodes,
+            } => {
+                let Some(entry) = shards.get_mut(&(acq, map, branch)) else {
+                    continue;
+                };
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    probe(map, branch);
+                }
+                let outcome = entry.shard.apply(nodes, NodeEncoding::Wire);
+                let frontier = if outcome.is_ok() {
+                    shard_frontier(
+                        &mut entry.shard,
+                        entry.local.as_ref(),
+                        &mut entry.checked_missing,
+                        local_hits,
+                        local_neg_cache_hits,
+                    )
+                } else {
+                    ShardFrontier::default()
+                };
+                WorkerMsg::Report {
+                    acq,
+                    map,
+                    branch,
+                    cause: ReportCause::Applied(reply),
+                    outcome,
+                    frontier,
+                }
+            }
+            WorkerCmd::Seal { acq, map, branch } => {
+                let Some(entry) = shards.remove(&(acq, map, branch)) else {
+                    continue;
+                };
+                let WorkerShard {
+                    shard,
+                    local,
+                    mut checked_missing,
+                } = entry;
+                match shard.seal() {
+                    Ok(sealed) => WorkerMsg::Sealed {
+                        acq,
+                        map,
+                        branch,
+                        result: Ok(sealed),
+                    },
+                    Err(SealError::Corrupt(e)) => WorkerMsg::Sealed {
+                        acq,
+                        map,
+                        branch,
+                        result: Err(e),
+                    },
+                    Err(SealError::Incomplete(shard)) => {
+                        let mut shard = *shard;
+                        let frontier = shard_frontier(
+                            &mut shard,
+                            local.as_ref(),
+                            &mut checked_missing,
+                            local_hits,
+                            local_neg_cache_hits,
+                        );
+                        shards.insert(
+                            (acq, map, branch),
+                            WorkerShard {
+                                shard,
+                                local,
+                                checked_missing,
+                            },
+                        );
+                        WorkerMsg::Report {
+                            acq,
+                            map,
+                            branch,
+                            cause: ReportCause::SealRefused,
+                            outcome: Ok(ShardApply::default()),
+                            frontier,
+                        }
+                    }
+                }
+            }
+            WorkerCmd::Drop { acq } => {
+                shards.retain(|(owner, _, _), _| *owner != acq);
+                continue;
+            }
+        };
+        if out.send(Inbox::Worker(msg)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Node id of a reply node, without hashing its payload.
+fn resolve_node_id(node: &TMLedgerNode) -> Option<SHAMapNodeID> {
+    if let Some(raw) = node.nodeid.as_deref().or(node.id.as_deref()) {
+        return SHAMapNodeID::from_bytes(raw).ok();
+    }
+    let depth = u8::try_from(node.depth?).ok()?;
+    let key = match wire_leaf_key(&node.nodedata) {
+        Some(key) => key,
+        None => match DecodedNode::from_wire_bytes(&node.nodedata).ok()? {
+            DecodedNode::Leaf { key, .. } => key,
+            DecodedNode::Inner { .. } => return None,
+        },
+    };
+    SHAMapNodeID::new(depth, key).ok()
+}
+
+struct OwnedBranch {
+    worker: usize,
+    /// The shard's last report of what it lacks.
+    frontier: Vec<(SHAMapNodeID, [u8; 32])>,
+    /// The shard's last report said nothing is unloaded. Sealing checks it.
+    complete: bool,
+    /// Commands sent to the shard that it has not reported on.
+    pending: usize,
+    sealing: bool,
+}
+
+enum BranchState {
+    Settled(SealedBranch),
+    Owned(OwnedBranch),
+}
+
+enum MapState {
+    /// The root node has not arrived. No branch exists yet.
+    AwaitingRoot(SHAMap),
+    /// The root is a commitment and the branches are with their owners.
+    Detached {
+        root: DetachedRoot,
+        branches: Vec<BranchState>,
+    },
+    /// Sealed branches were attached and hashed to the commitment.
+    Attached(SHAMap),
+    /// Placeholder while a state is being replaced.
+    Gone,
+}
+
+struct PendingReply {
+    peer: PeerId,
+    request: u32,
+    batch: Option<u64>,
+    /// Branches that were sent nodes of this reply and have not reported.
+    waiting: usize,
+    applied: usize,
+    unused: usize,
+}
+
+enum Pump {
+    Asks(Vec<AskBatch>),
+    Finished,
+    Failed(String),
+}
+
+struct Acquisition {
+    acq: u64,
+    hash: Hash256,
+    header: LedgerHeader,
+    base: Option<SHAMap>,
+    local: Option<LocalSource>,
+    maps: [MapState; 2],
+    replies: HashMap<u64, PendingReply>,
+    next_reply: u64,
+    next_batch: u64,
+    /// Batches handed to the node loop and not yet answered in full.
+    reserved: HashMap<u64, (MapKind, Vec<SHAMapNodeID>)>,
+    reserved_ids: [HashSet<SHAMapNodeID>; 2],
+    window: usize,
+}
+
+impl Acquisition {
+    /// Creates the tree for `map` and installs its root if one is at hand.
+    fn install_map(
+        &mut self,
+        map: MapKind,
+        root_hash: [u8; 32],
+        wire: Option<Vec<u8>>,
+        workers: &[WorkerLink],
+    ) -> Result<(), String> {
+        let mut tree = SHAMap::new_syncing(map.shamap_kind(), root_hash);
+        if root_hash == [0u8; 32] {
+            // An empty tree is complete as it stands.
+            tree.set_immutable();
+            self.maps[map.index()] = MapState::Attached(tree);
+            return Ok(());
+        }
+        if let Some(wire) = wire {
+            match tree.add_root_node_wire(&wire) {
+                Ok(()) => {}
+                Err(e @ SHAMapError::HashMismatch { .. }) => {
+                    return Err(format!(
+                        "{} root does not hash to the header: {e}",
+                        map.name()
+                    ));
+                }
+                Err(e) => {
+                    warn!(hash = %self.hash, error = %e, map = map.name(), "root node in the header reply is unusable");
+                }
+            }
+        }
+        if tree.is_empty() {
+            if let Some(bytes) = self.local.as_ref().and_then(|local| local(&root_hash)) {
+                let _ = tree.add_root_node_prefixed(&bytes);
+            }
+        }
+        if tree.is_empty() {
+            self.maps[map.index()] = MapState::AwaitingRoot(tree);
+            Ok(())
+        } else {
+            self.detach(map, tree, workers)
+        }
+    }
+
+    /// Turns the root into a commitment and gives every branch that differs
+    /// from the base to its worker.
+    fn detach(&mut self, map: MapKind, tree: SHAMap, workers: &[WorkerLink]) -> Result<(), String> {
+        let base = match map {
+            MapKind::State => self.base.as_ref(),
+            MapKind::Tx => None,
+        };
+        let DetachedSync { root, branches } = tree
+            .detach_for_sync(base)
+            .map_err(|e| format!("{} root could not be detached: {e}", map.name()))?;
+        let mut states = Vec::with_capacity(BRANCH_FACTOR);
+        for entry in branches {
+            match entry {
+                DetachedBranch::Settled(sealed) => states.push(BranchState::Settled(sealed)),
+                DetachedBranch::Owned(shard) => {
+                    let worker = worker_for(map, shard.branch(), workers.len());
+                    workers[worker].send(WorkerCmd::Adopt {
+                        acq: self.acq,
+                        map,
+                        shard: Box::new(shard),
+                        local: self.local.clone(),
+                    });
+                    states.push(BranchState::Owned(OwnedBranch {
+                        worker,
+                        frontier: Vec::new(),
+                        complete: false,
+                        pending: 1,
+                        sealing: false,
+                    }));
+                }
+            }
+        }
+        self.maps[map.index()] = MapState::Detached {
+            root,
+            branches: states,
+        };
+        Ok(())
+    }
+
+    /// Handles a root node that arrived in a node reply. `Ok(true)` if it was installed.
+    fn root_arrived(
+        &mut self,
+        map: MapKind,
+        wire: &[u8],
+        workers: &[WorkerLink],
+    ) -> Result<bool, String> {
+        let idx = map.index();
+        let mismatch =
+            |e: &SHAMapError| format!("{} root does not hash to the header: {e}", map.name());
+        match std::mem::replace(&mut self.maps[idx], MapState::Gone) {
+            MapState::AwaitingRoot(mut tree) => match tree.add_root_node_wire(wire) {
+                Ok(()) => {
+                    self.detach(map, tree, workers)?;
+                    Ok(true)
+                }
+                Err(e @ SHAMapError::HashMismatch { .. }) => Err(mismatch(&e)),
+                Err(_) => {
+                    self.maps[idx] = MapState::AwaitingRoot(tree);
+                    Ok(false)
+                }
+            },
+            MapState::Detached { root, branches } => {
+                // The root is already a commitment. A second copy is compared, never installed.
+                let checked = root.check_root_wire(wire);
+                self.maps[idx] = MapState::Detached { root, branches };
+                match checked {
+                    Err(e @ SHAMapError::HashMismatch { .. }) => Err(mismatch(&e)),
+                    _ => Ok(false),
+                }
+            }
+            MapState::Attached(tree) => {
+                let expected = tree.root_hash();
+                self.maps[idx] = MapState::Attached(tree);
+                match DecodedNode::from_wire_bytes(wire) {
+                    Ok(decoded) if decoded.hash() != expected => {
+                        Err(mismatch(&SHAMapError::HashMismatch {
+                            expected,
+                            actual: decoded.hash(),
+                        }))
+                    }
+                    _ => Ok(false),
+                }
+            }
+            MapState::Gone => Ok(false),
+        }
+    }
+
+    /// Sends each node of a reply to the owner of its root branch. Returns the
+    /// ack at once if no branch was sent anything.
+    fn route_reply(
+        &mut self,
+        job: ReplyJob,
+        workers: &[WorkerLink],
+    ) -> Result<Option<FetchEvent>, String> {
+        let ReplyJob {
+            acq,
+            peer,
+            request,
+            map,
+            batch,
+            nodes,
+            window,
+        } = job;
+        self.window = window;
+        let seq = self.next_reply;
+        self.next_reply += 1;
+        let mut applied = 0usize;
+        let mut unused = 0usize;
+
+        let mut groups: Vec<Vec<(SHAMapNodeID, Vec<u8>)>> =
+            (0..BRANCH_FACTOR).map(|_| Vec::new()).collect();
+        for node in nodes {
+            let Some(id) = resolve_node_id(&node) else {
+                unused += 1;
+                continue;
+            };
+            if id.is_root() {
+                // The root goes in on this thread, before any of its children is routed.
+                if self.root_arrived(map, &node.nodedata, workers)? {
+                    applied += 1;
+                } else {
+                    unused += 1;
+                }
+            } else {
+                groups[select_branch(0, id.node_id()) as usize].push((id, node.nodedata));
+            }
+        }
+
+        let mut waiting = 0usize;
+        match &mut self.maps[map.index()] {
+            MapState::Detached { branches, .. } => {
+                for (branch, group) in groups.into_iter().enumerate() {
+                    if group.is_empty() {
+                        continue;
+                    }
+                    match &mut branches[branch] {
+                        BranchState::Owned(owned) if !owned.sealing => {
+                            owned.pending += 1;
+                            waiting += 1;
+                            workers[owned.worker].send(WorkerCmd::Apply {
+                                acq,
+                                map,
+                                branch: branch as u8,
+                                reply: seq,
+                                nodes: group,
+                            });
+                        }
+                        // The branch is settled: these nodes are already in it or do not belong.
+                        _ => unused += group.len(),
+                    }
+                }
+            }
+            // No root yet, so every node is an orphan. Complete, so every node is a duplicate.
+            _ => unused += groups.iter().map(Vec::len).sum::<usize>(),
+        }
+
+        if waiting == 0 {
+            self.release_batch(batch);
+            return Ok(Some(FetchEvent::ReplyAcked {
+                acq,
+                peer,
+                request,
+                applied,
+                unused,
+            }));
+        }
+        self.replies.insert(
+            seq,
+            PendingReply {
+                peer,
+                request,
+                batch,
+                waiting,
+                applied,
+                unused,
+            },
+        );
+        Ok(None)
+    }
+
+    fn release_batch(&mut self, batch: Option<u64>) {
+        let Some((map, ids)) = batch.and_then(|id| self.reserved.remove(&id)) else {
+            return;
+        };
+        for id in ids {
+            self.reserved_ids[map.index()].remove(&id);
+        }
+    }
+
+    /// Records a shard's report. Returns the reply's ack when this was the
+    /// last branch the reply was waiting on.
+    fn on_report(
+        &mut self,
+        map: MapKind,
+        branch: u8,
+        cause: &ReportCause,
+        outcome: Result<ShardApply, SHAMapError>,
+        frontier: ShardFrontier,
+    ) -> Result<Option<FetchEvent>, String> {
+        if let MapState::Detached { branches, .. } = &mut self.maps[map.index()] {
+            if let Some(BranchState::Owned(owned)) = branches.get_mut(branch as usize) {
+                match cause {
+                    ReportCause::Adopted | ReportCause::Applied(_) => {
+                        owned.pending = owned.pending.saturating_sub(1);
+                    }
+                    ReportCause::SealRefused => owned.sealing = false,
+                }
+                owned.complete = frontier.complete;
+                owned.frontier = frontier.missing;
+            }
+        }
+        let done = outcome
+            .map_err(|e| format!("{} branch {branch} refused a node: {e}", map.name()))?;
+        let ReportCause::Applied(seq) = cause else {
+            return Ok(None);
+        };
+        let Some(pending) = self.replies.get_mut(seq) else {
+            return Ok(None);
+        };
+        pending.applied += done.applied;
+        pending.unused += done.duplicates + done.orphaned + done.rejected;
+        pending.waiting = pending.waiting.saturating_sub(1);
+        if pending.waiting > 0 {
+            return Ok(None);
+        }
+        let Some(pending) = self.replies.remove(seq) else {
+            return Ok(None);
+        };
+        self.release_batch(pending.batch);
+        Ok(Some(FetchEvent::ReplyAcked {
+            acq: self.acq,
+            peer: pending.peer,
+            request: pending.request,
+            applied: pending.applied,
+            unused: pending.unused,
+        }))
+    }
+
+    fn on_sealed(
+        &mut self,
+        map: MapKind,
+        branch: u8,
+        result: Result<SealedBranch, SHAMapError>,
+    ) -> Result<(), String> {
+        let sealed = result
+            .map_err(|e| format!("{} branch {branch} does not hash to the root: {e}", map.name()))?;
+        if let MapState::Detached { branches, .. } = &mut self.maps[map.index()] {
+            if let Some(state) = branches.get_mut(branch as usize) {
+                *state = BranchState::Settled(sealed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Seals what reports complete, attaches what is all sealed, and otherwise
+    /// hands out batches up to the window.
+    fn pump(&mut self, workers: &[WorkerLink]) -> Pump {
+        for map in [MapKind::State, MapKind::Tx] {
+            let idx = map.index();
+            let MapState::Detached { branches, .. } = &mut self.maps[idx] else {
+                continue;
+            };
+            let mut all_settled = true;
+            for (branch, state) in branches.iter_mut().enumerate() {
+                let BranchState::Owned(owned) = state else {
+                    continue;
+                };
+                all_settled = false;
+                if owned.complete && owned.pending == 0 && !owned.sealing {
+                    owned.sealing = true;
+                    workers[owned.worker].send(WorkerCmd::Seal {
+                        acq: self.acq,
+                        map,
+                        branch: branch as u8,
+                    });
+                }
+            }
+            if !all_settled {
+                continue;
+            }
+            let MapState::Detached { root, branches } =
+                std::mem::replace(&mut self.maps[idx], MapState::Gone)
+            else {
+                unreachable!("matched above");
+            };
+            let sealed: Vec<SealedBranch> = branches
+                .into_iter()
+                .filter_map(|state| match state {
+                    BranchState::Settled(sealed) => Some(sealed),
+                    BranchState::Owned(_) => None,
+                })
+                .collect();
+            match root.attach(sealed) {
+                Ok(tree) => self.maps[idx] = MapState::Attached(tree),
+                Err(e) => {
+                    return Pump::Failed(format!(
+                        "{} tree does not hash to the header: {e}",
+                        map.name()
+                    ));
+                }
+            }
+        }
+
+        if let [MapState::Attached(state), MapState::Attached(tx)] = &self.maps {
+            if !state.is_complete()
+                || !tx.is_complete()
+                || state.root_hash() != self.header.account_hash
+                || tx.root_hash() != self.header.tx_hash
+            {
+                return Pump::Failed("attached trees do not match the header".to_owned());
+            }
+            return Pump::Finished;
+        }
+
+        let mut batches = Vec::new();
+        while self.reserved.len() < self.window {
+            let Some(batch) = self
+                .compose(MapKind::State)
+                .or_else(|| self.compose(MapKind::Tx))
+            else {
+                break;
+            };
+            batches.push(batch);
+        }
+        Pump::Asks(batches)
+    }
+
+    /// Takes up to [`FETCH_BATCH`] missing ids of one tree that no batch holds
+    /// yet, one branch after another so every owner gets work.
+    fn compose(&mut self, map: MapKind) -> Option<AskBatch> {
+        let idx = map.index();
+        let reserved = &self.reserved_ids[idx];
+        let mut picked: Vec<SHAMapNodeID> = Vec::new();
+        match &self.maps[idx] {
+            MapState::AwaitingRoot(_) => {
+                let root = SHAMapNodeID::root();
+                if !reserved.contains(&root) {
+                    picked.push(root);
+                }
+            }
+            MapState::Detached { branches, .. } => {
+                let mut cursors = [0usize; BRANCH_FACTOR];
+                loop {
+                    let mut progressed = false;
+                    for (branch, state) in branches.iter().enumerate() {
+                        let BranchState::Owned(owned) = state else {
+                            continue;
+                        };
+                        if owned.sealing || picked.len() >= FETCH_BATCH {
+                            continue;
+                        }
+                        while cursors[branch] < owned.frontier.len() {
+                            let id = owned.frontier[cursors[branch]].0;
+                            cursors[branch] += 1;
+                            if !reserved.contains(&id) {
+                                picked.push(id);
+                                progressed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !progressed || picked.len() >= FETCH_BATCH {
+                        break;
+                    }
+                }
+            }
+            MapState::Attached(_) | MapState::Gone => {}
+        }
+        if picked.is_empty() {
+            return None;
+        }
+        let id = self.next_batch;
+        self.next_batch += 1;
+        let ids = picked.iter().map(SHAMapNodeID::to_bytes).collect();
+        self.reserved_ids[idx].extend(picked.iter().copied());
+        self.reserved.insert(id, (map, picked));
+        Some(AskBatch { id, map, ids })
+    }
+
+    fn into_finished(self) -> Option<FinishedFetch> {
+        let Self {
+            acq,
+            hash,
+            header,
+            base,
+            maps,
+            ..
+        } = self;
+        let [MapState::Attached(state_map), MapState::Attached(tx_map)] = maps else {
+            return None;
+        };
+        Some(FinishedFetch {
+            acq,
+            hash,
+            header,
+            state_map,
+            tx_map,
+            base,
+        })
+    }
+}
+
+struct Coordinator {
+    inbox: Receiver<Inbox>,
+    events: tokio_mpsc::Sender<FetchEvent>,
+    queued: Arc<AtomicUsize>,
+    workers: Vec<WorkerLink>,
+    fetches: HashMap<u64, Acquisition>,
+    stopped: bool,
+}
+
+impl Coordinator {
+    fn run(mut self) {
+        while !self.stopped {
+            let Ok(msg) = self.inbox.recv() else {
+                break;
+            };
+            match msg {
+                Inbox::Command(cmd) => {
+                    self.queued.fetch_sub(1, Ordering::AcqRel);
+                    match cmd {
+                        Command::Shutdown => break,
+                        Command::Begin(begin) => self.begin(*begin),
+                        Command::Reply(job) => self.reply(*job),
+                        Command::Want { acq, window } => {
+                            if let Some(fetch) = self.fetches.get_mut(&acq) {
+                                fetch.window = window;
+                            }
+                            self.advance(acq);
+                        }
+                        Command::ReleaseBatch { acq, batch } => {
+                            if let Some(fetch) = self.fetches.get_mut(&acq) {
+                                fetch.release_batch(Some(batch));
+                            }
+                            self.advance(acq);
+                        }
+                        Command::Abort { acq } => self.discard(acq),
+                    }
+                }
+                Inbox::Worker(msg) => self.on_worker(msg),
+            }
+        }
+        // Closing a worker's queue ends its loop; the shards it holds go with it.
+        for worker in &mut self.workers {
+            worker.tx = None;
+        }
+        for worker in &mut self.workers {
+            if let Some(thread) = worker.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Waits for room in the node loop's event queue. The node loop never
+    /// waits on this thread, and closing the queue wakes the wait.
+    fn emit(&mut self, event: FetchEvent) {
+        if self.events.blocking_send(event).is_err() {
+            self.stopped = true;
+        }
+    }
+
+    fn begin(&mut self, begin: BeginFetch) {
+        let BeginFetch {
+            acq,
+            hash,
+            header,
+            base,
+            state_root,
+            tx_root,
+            local,
+            window,
+        } = begin;
+        let roots = [
+            (MapKind::State, header.account_hash, state_root),
+            (MapKind::Tx, header.tx_hash, tx_root),
+        ];
+        let mut fetch = Acquisition {
+            acq,
+            hash,
+            header,
+            base,
+            local,
+            maps: [MapState::Gone, MapState::Gone],
+            replies: HashMap::new(),
+            next_reply: 0,
+            next_batch: 0,
+            reserved: HashMap::new(),
+            reserved_ids: [HashSet::new(), HashSet::new()],
+            window: window.max(1),
+        };
+        for (map, root_hash, wire) in roots {
+            if let Err(reason) = fetch.install_map(map, root_hash, wire, &self.workers) {
+                self.fail(acq, reason);
+                return;
+            }
+        }
+        self.fetches.insert(acq, fetch);
+        self.advance(acq);
+    }
+
+    fn reply(&mut self, job: ReplyJob) {
+        let acq = job.acq;
+        let Some(fetch) = self.fetches.get_mut(&acq) else {
+            // The fetch ended while this reply was queued. The ask is still over.
+            self.emit(FetchEvent::ReplyAcked {
+                acq,
+                peer: job.peer,
+                request: job.request,
+                applied: 0,
+                unused: job.nodes.len(),
+            });
+            return;
+        };
+        match fetch.route_reply(job, &self.workers) {
+            Err(reason) => self.fail(acq, reason),
+            Ok(Some(ack)) => {
+                self.emit(ack);
+                self.advance(acq);
+            }
+            Ok(None) => {}
+        }
+    }
+
+    fn on_worker(&mut self, msg: WorkerMsg) {
+        match msg {
+            WorkerMsg::Report {
+                acq,
+                map,
+                branch,
+                cause,
+                outcome,
+                frontier,
+            } => {
+                let Some(fetch) = self.fetches.get_mut(&acq) else {
+                    return;
+                };
+                match fetch.on_report(map, branch, &cause, outcome, frontier) {
+                    Err(reason) => self.fail(acq, reason),
+                    Ok(ack) => {
+                        if let Some(ack) = ack {
+                            self.emit(ack);
+                        }
+                        self.advance(acq);
+                    }
+                }
+            }
+            WorkerMsg::Sealed {
+                acq,
+                map,
+                branch,
+                result,
+            } => {
+                let Some(fetch) = self.fetches.get_mut(&acq) else {
+                    return;
+                };
+                match fetch.on_sealed(map, branch, result) {
+                    Err(reason) => self.fail(acq, reason),
+                    Ok(()) => self.advance(acq),
+                }
+            }
+        }
+    }
+
+    fn advance(&mut self, acq: u64) {
+        let Some(fetch) = self.fetches.get_mut(&acq) else {
+            return;
+        };
+        match fetch.pump(&self.workers) {
+            Pump::Failed(reason) => self.fail(acq, reason),
+            Pump::Asks(batches) => {
+                if !batches.is_empty() {
+                    self.emit(FetchEvent::Asks { acq, batches });
+                }
+            }
+            Pump::Finished => {
+                let Some(finished) = self
+                    .fetches
+                    .remove(&acq)
+                    .and_then(Acquisition::into_finished)
+                else {
+                    return;
+                };
+                debug!(hash = %finished.hash, seq = finished.header.ledger_seq, "ledger trees complete");
+                self.emit(FetchEvent::Finished(Box::new(finished)));
+            }
+        }
+    }
+
+    /// Drops a fetch: its commitments here, its shards on every worker.
+    fn discard(&mut self, acq: u64) {
+        self.fetches.remove(&acq);
+        for worker in &self.workers {
+            worker.send(WorkerCmd::Drop { acq });
+        }
+    }
+
+    /// Stops a fetch. Nothing it holds is patched or reused.
+    fn fail(&mut self, acq: u64, reason: String) {
+        self.discard(acq);
+        self.emit(FetchEvent::Failed { acq, reason });
+    }
+}

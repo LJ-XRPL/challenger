@@ -38,16 +38,16 @@ use xrpl_tx_engine::{
 
 use crate::config::ValidatorConfig;
 use crate::error::{RpcError, ValidatorError};
-use crate::ledger_store::LedgerManager;
+use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore};
 use crate::rpc::spawn_rpc_server;
-use crate::sync::{CompletedSync, SyncEngine};
+use crate::sync::{CompletedSync, FetchEvent, SyncEngine};
 use crate::telemetry::{
-    message_type_wire_name, AcquiringLedgerEntry, AmendmentItem, AmendmentsSummary,
-    AmendmentsTelemetry, AvalancheStageThreshold, AvalancheThresholds, ConsensusTelemetry,
-    DisputeEntry, FeeTelemetry, FlagLedgerCountdown, LedgerSummary, LedgerTelemetry, NodeTelemetry,
-    OpenLedgerTelemetry, OverlayMessageCounters, OverlayTelemetry, PeerTelemetry, ProposalEntry,
-    SyncTelemetry, TelemetrySnapshot, TrustedValidatorEntry, ValidationEntry,
-    CORE_OVERLAY_MESSAGE_TYPES,
+    message_type_wire_name, read_process_memory_bytes, AcquiringLedgerEntry, AmendmentItem,
+    AmendmentsSummary, AmendmentsTelemetry, AvalancheStageThreshold, AvalancheThresholds,
+    ConsensusTelemetry, DisputeEntry, FeeTelemetry, FlagLedgerCountdown, LedgerSummary,
+    LedgerTelemetry, NodeTelemetry, OpenLedgerTelemetry, OverlayMessageCounters, OverlayTelemetry,
+    PeerTelemetry, ProposalEntry, RuntimeTelemetry, TelemetrySnapshot, TrustedValidatorEntry,
+    ValidationEntry, CORE_OVERLAY_MESSAGE_TYPES,
 };
 use crate::tx_queue::TxQueue;
 use crate::validator_list::{fetch_periodically, ValidatorList};
@@ -350,6 +350,25 @@ impl ValidatorNode {
         if let Some(snapshot) = &lcl_snap {
             tx_queue.set_last_closed_count(snapshot.tx_map.iter().count());
         }
+        let (store_tx, store_work_rx) = std::sync::mpsc::sync_channel::<PreparedLedgerStore>(4);
+        let (store_done_tx, store_rx) =
+            mpsc::channel::<(Hash256, u32, Result<PersistedLedger, ValidatorError>)>(4);
+        let store_thread = std::thread::Builder::new()
+            .name("ledger-writer".to_owned())
+            .spawn(move || {
+                while let Ok(job) = store_work_rx.recv() {
+                    let result = job.persist();
+                    let (hash, seq) = match &result {
+                        Ok(p) => (p.hash, p.header.ledger_seq),
+                        Err(_) => (Hash256::ZERO, 0),
+                    };
+                    if store_done_tx.blocking_send((hash, seq, result)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn ledger-writer thread");
+
         let state = NodeRuntime {
             tx_queue,
             cfg,
@@ -363,6 +382,10 @@ impl ValidatorNode {
             engine,
             open_view,
             sync: SyncEngine::new(),
+            store_tx: Some(store_tx),
+            store_rx,
+            store_thread: Some(store_thread),
+            pending_store_hash: None,
             overlay,
             overlay_rx,
             cmd_rx,
@@ -377,6 +400,10 @@ impl ValidatorNode {
             last_self_validation: None,
             overlay_rx_counts: seeded_overlay_counters(),
             overlay_tx_counts: seeded_overlay_counters(),
+            event_loop_max_stall_ms: 0,
+            event_loop_stalls: BTreeMap::new(),
+            last_close_ledger_ms: 0,
+            wrong_ledger_switches_total: 0,
         };
 
         let node_task = tokio::spawn(state.run());
@@ -408,6 +435,10 @@ struct NodeRuntime {
     engine: ConsensusEngine,
     open_view: OpenView,
     sync: SyncEngine,
+    store_tx: Option<std::sync::mpsc::SyncSender<PreparedLedgerStore>>,
+    store_rx: mpsc::Receiver<(Hash256, u32, Result<PersistedLedger, ValidatorError>)>,
+    store_thread: Option<std::thread::JoinHandle<()>>,
+    pending_store_hash: Option<(Hash256, u32)>,
     overlay: OverlayHandle,
     overlay_rx: mpsc::Receiver<OverlayEvent>,
     cmd_rx: mpsc::Receiver<NodeCommand>,
@@ -423,6 +454,10 @@ struct NodeRuntime {
     last_self_validation: Option<SignedValidation>,
     overlay_rx_counts: BTreeMap<String, u64>,
     overlay_tx_counts: BTreeMap<String, u64>,
+    event_loop_max_stall_ms: u64,
+    event_loop_stalls: BTreeMap<String, u64>,
+    last_close_ledger_ms: u64,
+    wrong_ledger_switches_total: u64,
 }
 
 impl NodeRuntime {
@@ -480,6 +515,19 @@ impl NodeRuntime {
         u64::try_from(self.boot_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    fn record_handler_elapsed(&mut self, handler: &str, started: Instant) {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if elapsed_ms > self.event_loop_max_stall_ms {
+            self.event_loop_max_stall_ms = elapsed_ms;
+        }
+        if elapsed_ms >= 50 {
+            *self
+                .event_loop_stalls
+                .entry(handler.to_owned())
+                .or_insert(0) += 1;
+        }
+    }
+
     async fn run(mut self) -> Result<(), ValidatorError> {
         let (list_tx, mut list_rx) = mpsc::channel(1);
         let list_task = self
@@ -501,7 +549,9 @@ impl NodeRuntime {
             // Check the deadline before polling either queue. Skip missed ticks.
             if now >= next_tick {
                 next_tick = now + tick_period;
+                let started = Instant::now();
                 self.on_tick().await;
+                self.record_handler_elapsed("tick", started);
             }
             tokio::select! {
                 changed = self.shutdown_rx.changed() => {
@@ -511,7 +561,9 @@ impl NodeRuntime {
                 }
                 _ = tokio::time::sleep_until(next_tick) => {}
                 Some(cmd) = self.cmd_rx.recv() => {
+                    let started = Instant::now();
                     self.handle_command(cmd).await;
+                    self.record_handler_elapsed("rpc", started);
                 }
                 Some(body) = list_rx.recv() => {
                     if let Err(error) = self.validator_list.ingest(&body, self.now_s()) {
@@ -520,7 +572,19 @@ impl NodeRuntime {
                     self.refresh_validator_list();
                 }
                 Some(ev) = self.overlay_rx.recv() => {
+                    let started = Instant::now();
                     self.handle_overlay_event(ev).await;
+                    self.record_handler_elapsed("overlay", started);
+                }
+                Some(ev) = self.sync.next_fetch_event() => {
+                    let started = Instant::now();
+                    self.handle_fetch_event(ev).await;
+                    self.record_handler_elapsed("fetch", started);
+                }
+                Some(done) = self.store_rx.recv() => {
+                    let started = Instant::now();
+                    self.handle_stored_ledger(done).await;
+                    self.record_handler_elapsed("store", started);
                 }
             }
         }
@@ -528,6 +592,12 @@ impl NodeRuntime {
         if let Some(task) = list_task {
             task.abort();
             let _ = task.await;
+        }
+        // Drain and join the off-loop storage writer before syncing on shutdown.
+        self.store_tx = None;
+        self.store_rx.close();
+        if let Some(thread) = self.store_thread.take() {
+            let _ = thread.join();
         }
         self.overlay.shutdown().await;
         self.ledger_mgr.sync_on_shutdown()?;
@@ -566,26 +636,26 @@ impl NodeRuntime {
             self.refresh_validator_list();
         }
         if let Some(hash) = self.bootstrap {
-            match self.ledger_mgr.get_snapshot(&hash) {
-                Ok(Some(snapshot)) => {
-                    if let Err(e) = self.finish_bootstrap(snapshot.header).await {
-                        warn!(error = %e, "could not install bootstrap ledger");
-                    }
+            if let Some(header) = self.ledger_mgr.get_header(&hash) {
+                if let Err(e) = self.finish_bootstrap(header).await {
+                    warn!(error = %e, "could not install bootstrap ledger");
                 }
-                Ok(None) => {
-                    self.sync
-                        .start_acquire_ledger(hash, None, now_ms, &self.ledger_mgr, &self.overlay)
-                        .await;
-                    self.sync.poll_retries(now_ms, &self.overlay).await;
-                }
-                Err(e) => warn!(error = %e, "could not read bootstrap ledger"),
+            } else {
+                self.sync
+                    .start_acquire_ledger(hash, None, now_ms, &self.ledger_mgr, &self.overlay)
+                    .await;
+                self.sync
+                    .poll_retries(now_ms, &self.ledger_mgr, &self.overlay)
+                    .await;
             }
             return;
         }
         self.refresh_flag_pseudo_txs();
         let actions = self.engine.timer_entry(now_s, now_ms);
         self.process_actions(actions).await;
-        self.sync.poll_retries(now_ms, &self.overlay).await;
+        self.sync
+            .poll_retries(now_ms, &self.ledger_mgr, &self.overlay)
+            .await;
     }
 
     async fn finish_bootstrap(&mut self, header: LedgerHeader) -> Result<(), ValidatorError> {
@@ -780,7 +850,7 @@ impl NodeRuntime {
                     .sync
                     .handle_ledger_data(
                         peer_id,
-                        &ldata,
+                        ldata,
                         now_ms,
                         &mut self.ledger_mgr,
                         &self.overlay,
@@ -788,21 +858,7 @@ impl NodeRuntime {
                     .await
                 {
                     Ok(Some(CompletedSync::Ledger(hdr))) => {
-                        let hdr_hash = hdr.hash256();
-                        if let Some(checkpoint) = self.bootstrap {
-                            if hdr_hash == checkpoint {
-                                if let Err(e) = self.finish_bootstrap(hdr).await {
-                                    warn!(error = %e, "could not install bootstrap ledger");
-                                }
-                            }
-                            return;
-                        }
-                        let actions = self.engine.on_ledger_acquired(now_s, now_ms, hdr);
-                        self.process_actions(actions).await;
-                        if self.engine.prev_ledger_id() == hdr_hash {
-                            let promoted = self.sync_open_view_to_engine();
-                            self.broadcast_promoted_txs(promoted).await;
-                        }
+                        self.on_acquired_ledger_stored(hdr, now_s, now_ms).await;
                     }
                     Ok(Some(CompletedSync::TxSet(ts))) => {
                         let actions = self.engine.got_tx_set(now_s, ts);
@@ -813,6 +869,120 @@ impl NodeRuntime {
                 }
             }
             _ => {}
+        }
+    }
+
+    async fn handle_fetch_event(&mut self, event: FetchEvent) {
+        let now_ms = self.now_mono_ms();
+        let Some(finished) = self
+            .sync
+            .handle_fetch_event(event, now_ms, &self.ledger_mgr, &self.overlay)
+            .await
+        else {
+            return;
+        };
+
+        let hash = finished.hash;
+        let header = finished.header;
+        let trees_valid = finished.state_map.is_complete()
+            && finished.tx_map.is_complete()
+            && finished.state_map.root_hash() == header.account_hash
+            && finished.tx_map.root_hash() == header.tx_hash;
+        if !trees_valid {
+            warn!(%hash, seq = header.ledger_seq, "refusing to store incomplete or mismatched acquired ledger");
+            self.sync
+                .complete_storage(hash, None, now_ms, &self.ledger_mgr, &self.overlay)
+                .await;
+            return;
+        }
+
+        match self.ledger_mgr.prepare_acquired_store(
+            header.clone(),
+            finished.state_map,
+            finished.tx_map,
+            finished.base,
+        ) {
+            Ok(prepared) => {
+                self.pending_store_hash = Some((hash, header.ledger_seq));
+                let sent = self
+                    .store_tx
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(prepared).is_ok());
+                if !sent {
+                    self.pending_store_hash = None;
+                    warn!(%hash, seq = header.ledger_seq, "ledger-writer channel closed");
+                    self.sync
+                        .complete_storage(hash, None, now_ms, &self.ledger_mgr, &self.overlay)
+                        .await;
+                }
+            }
+            Err(e) => {
+                warn!(%hash, seq = header.ledger_seq, error = %e, "failed to prepare acquired ledger for storage");
+                self.sync
+                    .complete_storage(hash, None, now_ms, &self.ledger_mgr, &self.overlay)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_stored_ledger(
+        &mut self,
+        done: (Hash256, u32, Result<PersistedLedger, ValidatorError>),
+    ) {
+        let now_s = self.now_s();
+        let now_ms = self.now_mono_ms();
+        let pending_meta = self.pending_store_hash.take();
+        let (done_hash, done_seq, result) = done;
+        match result {
+            Ok(persisted) => {
+                let hash = persisted.hash;
+                let header = persisted.header.clone();
+                match self.ledger_mgr.finalize_acquired_store(persisted) {
+                    Ok(()) => {
+                        self.sync
+                            .complete_storage(
+                                hash,
+                                Some(&header),
+                                now_ms,
+                                &self.ledger_mgr,
+                                &self.overlay,
+                            )
+                            .await;
+                        self.on_acquired_ledger_stored(header, now_s, now_ms).await;
+                    }
+                    Err(e) => {
+                        warn!(%hash, seq = header.ledger_seq, error = %e, "failed to finalize stored ledger");
+                        self.sync
+                            .complete_storage(hash, None, now_ms, &self.ledger_mgr, &self.overlay)
+                            .await;
+                    }
+                }
+            }
+            Err(e) => {
+                let (hash, seq) = pending_meta.unwrap_or((done_hash, done_seq));
+                warn!(%hash, seq, error = %e, "off-loop ledger storage failed");
+                self.sync
+                    .complete_storage(hash, None, now_ms, &self.ledger_mgr, &self.overlay)
+                    .await;
+            }
+        }
+    }
+
+    async fn on_acquired_ledger_stored(&mut self, hdr: LedgerHeader, now_s: u32, now_ms: u64) {
+        let hdr_hash = hdr.hash256();
+        if let Some(checkpoint) = self.bootstrap {
+            if hdr_hash == checkpoint {
+                if let Err(e) = self.finish_bootstrap(hdr).await {
+                    warn!(error = %e, "could not install bootstrap ledger");
+                }
+            }
+            return;
+        }
+        let actions = self.engine.on_ledger_acquired(now_s, now_ms, hdr);
+        self.process_actions(actions).await;
+        if self.engine.prev_ledger_id() == hdr_hash {
+            let promoted = self.sync_open_view_to_engine();
+            self.broadcast_promoted_txs(promoted).await;
         }
     }
 
@@ -992,7 +1162,11 @@ impl NodeRuntime {
                     self.inc_tx("mtTRANSACTION", sent as u64);
                 }
                 ConsensusAction::CloseLedger(req) => {
-                    match self.ledger_mgr.close_ledger_with_outcome(&req) {
+                    let close_started = Instant::now();
+                    let close_res = self.ledger_mgr.close_ledger_with_outcome(&req);
+                    self.last_close_ledger_ms =
+                        u64::try_from(close_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    match close_res {
                         Ok(outcome) => {
                             let closed = outcome.header;
                             for tx_id in &outcome.applied_txs {
@@ -1141,8 +1315,8 @@ impl NodeRuntime {
                     ledger_hash,
                     ledger_seq,
                 } => {
-                    if let Ok(Some(snap)) = self.ledger_mgr.get_snapshot(&ledger_hash) {
-                        let sub = self.engine.on_ledger_acquired(now_s, now_ms, snap.header);
+                    if let Some(header) = self.ledger_mgr.get_header(&ledger_hash) {
+                        let sub = self.engine.on_ledger_acquired(now_s, now_ms, header);
                         queue.extend(sub);
                     } else {
                         self.sync
@@ -1157,7 +1331,10 @@ impl NodeRuntime {
                     }
                 }
                 ConsensusAction::ModeChanged { after, .. } => {
-                    if after == ConsensusMode::SwitchedLedger {
+                    if after == ConsensusMode::WrongLedger {
+                        self.wrong_ledger_switches_total =
+                            self.wrong_ledger_switches_total.saturating_add(1);
+                    } else if after == ConsensusMode::SwitchedLedger {
                         let hdr = self.engine.prev_ledger().clone();
                         self.ledger_mgr.switch_lcl(hdr.hash256(), hdr.ledger_seq);
                         self.sync
@@ -2303,7 +2480,7 @@ impl NodeRuntime {
         }
         let rx_total: u64 = rx.values().copied().sum();
         let tx_total: u64 = tx.values().copied().sum();
-        let (pending_ledgers_count, pending_tx_sets_count) = self.sync.pending_counts();
+        let sync_telemetry = self.sync.telemetry();
 
         let overlay = OverlayTelemetry {
             transport_mode: self.overlay.transport_mode().to_string(),
@@ -2316,10 +2493,7 @@ impl NodeRuntime {
                 rx_total,
                 tx_total,
             },
-            sync: SyncTelemetry {
-                pending_ledgers_count,
-                pending_tx_sets_count,
-            },
+            sync: sync_telemetry,
         };
 
         let all_states = self.ledger_mgr.amendment_table().all_states();
@@ -2389,6 +2563,22 @@ impl NodeRuntime {
             items,
         };
 
+        let (rss_bytes, vsz_bytes) = read_process_memory_bytes();
+        let validated_seq = self.ledger_mgr.validated().0;
+        let max_peer_seq = self.sync.max_peer_seq();
+        let runtime = RuntimeTelemetry {
+            rss_bytes,
+            vsz_bytes,
+            event_loop_max_stall_ms: self.event_loop_max_stall_ms,
+            event_loop_stalls: self.event_loop_stalls.clone(),
+            last_ledger_acquire_ms: self.sync.last_ledger_acquire_ms(),
+            last_store_persist_ms: self.ledger_mgr.last_store_persist_ms(),
+            last_close_ledger_ms: self.last_close_ledger_ms,
+            wrong_ledger_switches_total: self.wrong_ledger_switches_total,
+            validated_tip_lag_ledgers: max_peer_seq.saturating_sub(validated_seq),
+            complete_ledgers_gaps: self.ledger_mgr.complete_ledgers_gaps(),
+        };
+
         TelemetrySnapshot {
             schema_version: 1,
             node,
@@ -2397,6 +2587,7 @@ impl NodeRuntime {
             overlay,
             amendments,
             nodestore,
+            runtime,
         }
     }
 }
@@ -2517,40 +2708,48 @@ async fn run_peer_connector(
             .iter()
             .filter(|p| p.direction == PeerDirection::Outbound)
             .count()
-            < 8
+            < 12
         {
             for (&addr, (_, retry)) in learned
                 .iter_mut()
                 .filter(|(addr, (_, retry))| *retry <= now && !connected_addrs.contains(addr))
-                .take(2)
+                .take(6)
             {
                 *retry = now + Duration::from_secs(30);
                 candidates.push(addr);
             }
         }
-        for addr in targets.iter().chain(&candidates) {
+        let mut dial_set = tokio::task::JoinSet::new();
+        for &addr in targets.iter().chain(&candidates) {
             if *shutdown_rx.borrow() {
                 break;
             }
-            if *addr == local_addr
-                || connected_addrs.contains(addr)
+            if addr == local_addr
+                || connected_addrs.contains(&addr)
                 || target_keys
-                    .get(addr)
+                    .get(&addr)
                     .is_some_and(|pk| connected_keys.contains(pk))
             {
                 continue;
             }
-            match overlay.connect(*addr).await {
+            let ov = overlay.clone();
+            dial_set.spawn(async move { (addr, ov.connect(addr).await) });
+        }
+        while let Some(joined) = dial_set.join_next().await {
+            let Ok((addr, res)) = joined else {
+                continue;
+            };
+            match res {
                 Ok(pid) => {
                     if let Some(info) = overlay.peers().await.into_iter().find(|p| p.id == pid) {
-                        target_keys.insert(*addr, info.public_key);
+                        target_keys.insert(addr, info.public_key);
                     }
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     if let Some((_, key_str)) = msg.split_once("duplicate peer connection: ") {
                         if let Ok(pk) = NodePublicKey::from_base58(key_str.trim()) {
-                            target_keys.insert(*addr, pk);
+                            target_keys.insert(addr, pk);
                         }
                     }
                 }
@@ -2722,6 +2921,10 @@ mod tests {
             engine,
             open_view,
             sync: SyncEngine::new(),
+            store_tx: None,
+            store_rx: mpsc::channel(1).1,
+            store_thread: None,
+            pending_store_hash: None,
             overlay,
             overlay_rx,
             cmd_rx,
@@ -2736,6 +2939,10 @@ mod tests {
             last_self_validation: None,
             overlay_rx_counts: seeded_overlay_counters(),
             overlay_tx_counts: seeded_overlay_counters(),
+            event_loop_max_stall_ms: 0,
+            event_loop_stalls: BTreeMap::new(),
+            last_close_ledger_ms: 0,
+            wrong_ledger_switches_total: 0,
         }
     }
 

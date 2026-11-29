@@ -197,6 +197,29 @@ impl DecodedNode {
         decode_wire_bytes(bytes, true)
     }
 
+    /// [`Self::from_wire_bytes`] for a buffer the caller gives up. A leaf keeps
+    /// its payload in that buffer instead of copying it out.
+    pub fn from_wire_vec(mut bytes: Vec<u8>) -> Result<Self, SHAMapError> {
+        let kind = match bytes.last() {
+            Some(&WIRE_TYPE_ACCOUNT_STATE) => SHAMapKind::State,
+            Some(&WIRE_TYPE_TRANSACTION_WITH_META) => SHAMapKind::TransactionWithMeta,
+            _ => return decode_wire_bytes(&bytes, false),
+        };
+        let Some(key) = wire_leaf_key(&bytes) else {
+            return decode_wire_bytes(&bytes, false);
+        };
+        bytes.truncate(bytes.len() - 33);
+        validate_leaf_payload(kind, &key, &bytes, false, SHAMapError::InvalidWireNode)?;
+        bytes.shrink_to_fit();
+        let hash = compute_leaf_hash(kind, &key, &bytes);
+        Ok(Self::Leaf {
+            kind,
+            key,
+            data: bytes,
+            hash,
+        })
+    }
+
     /// Parses a `NodeStore`-prefixed SHAMap node (`MIN\0`, `INR\0`, `MLN\0`, `TXN\0`, or `SND\0`).
     ///
     /// Rejects 0-byte leaf payloads and empty inner nodes. Use
@@ -210,6 +233,20 @@ impl DecodedNode {
     pub fn from_prefixed_bytes_strict(bytes: &[u8]) -> Result<Self, SHAMapError> {
         decode_prefixed_bytes(bytes, true)
     }
+}
+
+/// Key of a wire-serialized `AccountState` or `TransactionWithMeta` leaf, read
+/// from the buffer without hashing it. `None` for an inner node, for a
+/// `TransactionNoMeta` leaf (its key is its hash), and for a buffer too short
+/// to hold a key.
+#[must_use]
+pub fn wire_leaf_key(bytes: &[u8]) -> Option<[u8; 32]> {
+    let (&wire_type, body) = bytes.split_last()?;
+    if wire_type != WIRE_TYPE_ACCOUNT_STATE && wire_type != WIRE_TYPE_TRANSACTION_WITH_META {
+        return None;
+    }
+    let split = body.len().checked_sub(32)?;
+    body[split..].try_into().ok()
 }
 
 fn validate_leaf_payload(

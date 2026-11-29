@@ -6,8 +6,15 @@ use std::sync::Arc;
 
 use crate::error::SHAMapError;
 use crate::map::{SHAMap, SHAMapState};
-use crate::node::{BranchSlot, DecodedNode, InnerNode, LeafNode};
+use crate::node::{BranchSlot, DecodedNode, InnerNode, LeafNode, SHAMapKind};
 use crate::node_id::{select_branch, SHAMapNodeID, MAX_DEPTH};
+
+pub mod shard;
+
+#[cfg(test)]
+mod graft_tests;
+#[cfg(test)]
+mod shard_tests;
 
 impl SHAMap {
     /// Returns `true` when this map has no missing/unloaded nodes (including an empty
@@ -221,12 +228,12 @@ impl SHAMap {
     }
 }
 
-fn insert_synced_node(
+pub(crate) fn insert_synced_node(
     inner: &mut Arc<InnerNode>,
     depth: u8,
     id: &SHAMapNodeID,
     target_depth: u8,
-    expected_kind: crate::node::SHAMapKind,
+    expected_kind: SHAMapKind,
     decoded: DecodedNode,
 ) -> Result<(), SHAMapError> {
     let branch = select_branch(depth, id.node_id()) as usize;
@@ -256,39 +263,7 @@ fn insert_synced_node(
             return Err(SHAMapError::HashMismatch { expected, actual });
         }
 
-        let new_slot = match decoded {
-            DecodedNode::Inner { child_hashes, hash } => {
-                if target_depth >= MAX_DEPTH {
-                    return Err(SHAMapError::DepthExceeded);
-                }
-                let node = InnerNode::from_child_hashes(&child_hashes);
-                let _ = node.cached_hash.set(hash);
-                BranchSlot::Inner(Arc::new(node))
-            }
-            DecodedNode::Leaf {
-                kind,
-                key,
-                data,
-                hash,
-            } => {
-                if kind != expected_kind {
-                    return Err(SHAMapError::InvalidState(
-                        "synced leaf kind does not match SHAMapKind",
-                    ));
-                }
-                if !id.is_prefix_of(&key) {
-                    return Err(SHAMapError::InvalidState(
-                        "synced leaf key does not match target SHAMapNodeID prefix",
-                    ));
-                }
-                BranchSlot::Leaf(Arc::new(LeafNode {
-                    kind,
-                    key,
-                    data,
-                    hash,
-                }))
-            }
-        };
+        let new_slot = synced_slot(decoded, id, expected_kind)?;
 
         let inner_mut = InnerNode::make_mut_preserve_hash(inner);
         inner_mut.branches[branch] = new_slot;
@@ -319,6 +294,49 @@ fn insert_synced_node(
             );
             inner_mut.refresh_has_unloaded();
             res
+        }
+    }
+}
+
+/// Builds the loaded slot for a node at `id` whose hash the caller has already
+/// checked against the hash its parent holds. A leaf must be of the map's kind
+/// and its key must lie under `id`.
+pub(crate) fn synced_slot(
+    decoded: DecodedNode,
+    id: &SHAMapNodeID,
+    expected_kind: SHAMapKind,
+) -> Result<BranchSlot, SHAMapError> {
+    match decoded {
+        DecodedNode::Inner { child_hashes, hash } => {
+            if id.depth() >= MAX_DEPTH {
+                return Err(SHAMapError::DepthExceeded);
+            }
+            let node = InnerNode::from_child_hashes(&child_hashes);
+            let _ = node.cached_hash.set(hash);
+            Ok(BranchSlot::Inner(Arc::new(node)))
+        }
+        DecodedNode::Leaf {
+            kind,
+            key,
+            data,
+            hash,
+        } => {
+            if kind != expected_kind {
+                return Err(SHAMapError::InvalidState(
+                    "synced leaf kind does not match SHAMapKind",
+                ));
+            }
+            if !id.is_prefix_of(&key) {
+                return Err(SHAMapError::InvalidState(
+                    "synced leaf key does not match target SHAMapNodeID prefix",
+                ));
+            }
+            Ok(BranchSlot::Leaf(Arc::new(LeafNode {
+                kind,
+                key,
+                data,
+                hash,
+            })))
         }
     }
 }

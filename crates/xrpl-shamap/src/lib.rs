@@ -19,8 +19,9 @@ pub use ledger_header::{
 };
 pub use map::{SHAMap, SHAMapIter, SHAMapNodeInfo};
 pub use node::{
-    compute_inner_hash, compute_inner_hash_v2, compute_leaf_hash, DecodedNode, SHAMapKind,
-    SHAMapNodeType, FULL_INNER_WIRE_THRESHOLD, MIN_WIRE_ITEM_BYTES, WIRE_TYPE_ACCOUNT_STATE,
+    compute_inner_hash, compute_inner_hash_v2, compute_leaf_hash, wire_leaf_key, DecodedNode,
+    SHAMapKind, SHAMapNodeType, FULL_INNER_WIRE_THRESHOLD, MIN_WIRE_ITEM_BYTES,
+    WIRE_TYPE_ACCOUNT_STATE,
     WIRE_TYPE_COMPRESSED_INNER, WIRE_TYPE_INNER, WIRE_TYPE_TRANSACTION,
     WIRE_TYPE_TRANSACTION_WITH_META,
 };
@@ -28,3 +29,7 @@ pub use node_id::{
     mask_id, select_branch, try_select_branch, SHAMapNodeID, BRANCH_FACTOR, MAX_DEPTH,
 };
 pub use proof::{verify_proof, verify_proof_extract, SHAMapProof, SHAMapProofOutcome};
+pub use sync::shard::{
+    DetachedBranch, DetachedRoot, DetachedSync, LocalNodes, NodeEncoding, SealError, SealedBranch,
+    ShardApply, ShardFrontier, SyncShard,
+};

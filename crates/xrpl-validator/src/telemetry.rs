@@ -65,6 +65,53 @@ pub struct TelemetrySnapshot {
     pub amendments: AmendmentsTelemetry,
     /// NodeStore backend, object counts, LRU cache stats, and disk footprint.
     pub nodestore: NodeStoreTelemetry,
+    /// Runtime performance, memory, event-loop stall, and catch-up health telemetry.
+    pub runtime: RuntimeTelemetry,
+}
+
+/// Runtime performance, memory, event-loop stall, and catch-up health telemetry.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RuntimeTelemetry {
+    /// Process resident set size (RSS) in bytes (`0` on non-Linux).
+    pub rss_bytes: u64,
+    /// Process virtual memory size (VSZ) in bytes (`0` on non-Linux).
+    pub vsz_bytes: u64,
+    /// Maximum single event-loop handler duration observed in milliseconds.
+    pub event_loop_max_stall_ms: u64,
+    /// Event-loop handler stalls exceeding 50ms, keyed by handler name (`tick`, `overlay`, `fetch`, `store`, `rpc`).
+    pub event_loop_stalls: BTreeMap<String, u64>,
+    /// Wall-clock milliseconds to acquire the most recent ledger (header to complete trees).
+    pub last_ledger_acquire_ms: u64,
+    /// Wall-clock milliseconds for the most recent off-loop ledger persistence (`NodeStore` + Bonneville).
+    pub last_store_persist_ms: u64,
+    /// Wall-clock milliseconds for the most recent consensus `close_ledger`.
+    pub last_close_ledger_ms: u64,
+    /// Number of times consensus switched into `WrongLedger` mode.
+    pub wrong_ledger_switches_total: u64,
+    /// Validated tip lag behind the highest peer-announced ledger (`max_peer_seq - validated_seq`).
+    pub validated_tip_lag_ledgers: u32,
+    /// Number of disjoint gaps in `complete_ledgers` (`ranges.len() - 1`, `0` when contiguous or empty).
+    pub complete_ledgers_gaps: usize,
+}
+
+/// Reads `(rss_bytes, vsz_bytes)` from `/proc/self/statm` on Linux (`(0, 0)` elsewhere).
+#[must_use]
+pub fn read_process_memory_bytes() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+            return (0, 0);
+        };
+        let mut parts = statm.split_whitespace();
+        let vsz_pages = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let rss_pages = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let page_size = 4096u64;
+        (rss_pages.saturating_mul(page_size), vsz_pages.saturating_mul(page_size))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (0, 0)
+    }
 }
 
 /// Node identity and status metadata.
@@ -483,13 +530,41 @@ pub struct OverlayMessageCounters {
     pub tx_total: u64,
 }
 
-/// Sync engine in-flight counts.
-#[derive(Debug, Clone, Serialize)]
+/// Sync engine in-flight counts and off-loop pipeline health.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SyncTelemetry {
     /// Number of closed ledgers currently being acquired.
     pub pending_ledgers_count: usize,
     /// Number of consensus `TxSet`s currently being acquired.
     pub pending_tx_sets_count: usize,
+    /// Pending ledgers waiting for their `LiBase` header.
+    pub awaiting_base_count: usize,
+    /// Pending ledgers holding metadata-only verified headers.
+    pub header_only_count: usize,
+    /// Ledgers currently holding state and transaction trees (`Active` + `AwaitingStorage`).
+    pub resident_trees_count: usize,
+    /// Peer slots currently waiting on a wire reply (`Sent`).
+    pub peer_slots_sent: usize,
+    /// Peer slots currently applying in the off-loop coordinator (`Applying`).
+    pub peer_slots_applying: usize,
+    /// Peers currently deprioritized after a timeout or error reply.
+    pub stalled_peers_count: usize,
+    /// Commands queued for the off-loop coordinator.
+    pub coordinator_queue_depth: usize,
+    /// Cumulative peer slots expired on timeout.
+    pub peer_slot_timeouts_total: u64,
+    /// Cumulative stale `TMLedgerData` replies ignored without clearing a newer slot.
+    pub stale_replies_ignored_total: u64,
+    /// Cumulative stale `ReplyAcked` events ignored without clearing a newer slot.
+    pub stale_acks_ignored_total: u64,
+    /// Cumulative SHAMap nodes linked into trees by shard workers.
+    pub nodes_applied_total: u64,
+    /// Cumulative duplicate, orphaned, or unusable nodes in peer replies.
+    pub nodes_unused_total: u64,
+    /// Cumulative local NodeStore hits inside shard frontier lookups.
+    pub local_hits_total: u64,
+    /// Cumulative local NodeStore misses skipped by the per-shard negative cache.
+    pub local_neg_cache_hits_total: u64,
 }
 
 /// Amendments matrix and 256-ledger flag countdown telemetry.
@@ -620,6 +695,14 @@ pub struct NodeStoreTelemetry {
     pub in_memory_snapshots: usize,
     /// Number of candidate `TxSet`s cached by `LedgerManager`.
     pub cached_tx_sets: usize,
+    /// Cumulative full-ledger disk reloads (`load_ledger` calls).
+    pub load_ledger_from_disk_total: u64,
+    /// Latest ledger sequence committed to Bonneville `FlatState` (`0` if disabled/empty).
+    pub bonneville_latest_seq: u32,
+    /// Wall-clock milliseconds for the most recent Bonneville `apply_ledger`.
+    pub bonneville_last_apply_ms: u64,
+    /// Number of state entries changed in the most recent Bonneville `apply_ledger`.
+    pub bonneville_last_diff_entries: usize,
 }
 
 /// Escapes a Prometheus `0.0.4` label value (`\`, `"`, `\n`).
@@ -810,6 +893,224 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
         "counter",
         snap.node.uptime_s,
     );
+    write_metric_u64(
+        &mut out,
+        "xrpl_process_resident_memory_bytes",
+        "Process resident set size (RSS) in bytes.",
+        "gauge",
+        snap.runtime.rss_bytes,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_process_virtual_memory_bytes",
+        "Process virtual memory size (VSZ) in bytes.",
+        "gauge",
+        snap.runtime.vsz_bytes,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_event_loop_max_stall_ms",
+        "Maximum single event-loop handler duration observed in milliseconds.",
+        "gauge",
+        snap.runtime.event_loop_max_stall_ms,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_last_ledger_acquire_ms",
+        "Wall-clock milliseconds to acquire the most recent ledger.",
+        "gauge",
+        snap.runtime.last_ledger_acquire_ms,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_last_store_persist_ms",
+        "Wall-clock milliseconds for the most recent off-loop ledger persistence.",
+        "gauge",
+        snap.runtime.last_store_persist_ms,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_last_close_ledger_ms",
+        "Wall-clock milliseconds for the most recent consensus close_ledger.",
+        "gauge",
+        snap.runtime.last_close_ledger_ms,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_wrong_ledger_switches_total",
+        "Cumulative transitions into WrongLedger mode.",
+        "counter",
+        snap.runtime.wrong_ledger_switches_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_validated_tip_lag_ledgers",
+        "Validated tip lag behind the highest peer-announced ledger.",
+        "gauge",
+        u64::from(snap.runtime.validated_tip_lag_ledgers),
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_complete_ledgers_gaps",
+        "Number of disjoint gaps in complete_ledgers.",
+        "gauge",
+        snap.runtime.complete_ledgers_gaps as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_nodestore_in_memory_snapshots",
+        "Number of full ledger snapshots resident in LedgerManager cache.",
+        "gauge",
+        snap.nodestore.in_memory_snapshots as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_nodestore_load_ledger_from_disk_total",
+        "Cumulative full-ledger disk reloads via load_ledger.",
+        "counter",
+        snap.nodestore.load_ledger_from_disk_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_bonneville_latest_seq",
+        "Latest ledger sequence committed to Bonneville FlatState.",
+        "gauge",
+        u64::from(snap.nodestore.bonneville_latest_seq),
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_bonneville_last_apply_ms",
+        "Wall-clock milliseconds for the most recent Bonneville apply_ledger.",
+        "gauge",
+        snap.nodestore.bonneville_last_apply_ms,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_bonneville_last_diff_entries",
+        "Number of state entries changed in the most recent Bonneville apply_ledger.",
+        "gauge",
+        snap.nodestore.bonneville_last_diff_entries as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_pending_ledgers",
+        "Number of closed ledgers currently pending acquisition.",
+        "gauge",
+        snap.overlay.sync.pending_ledgers_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_awaiting_base",
+        "Pending ledgers waiting for a LiBase header.",
+        "gauge",
+        snap.overlay.sync.awaiting_base_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_header_only",
+        "Pending ledgers holding verified headers only.",
+        "gauge",
+        snap.overlay.sync.header_only_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_resident_trees",
+        "Ledgers currently holding state and transaction trees in sync.",
+        "gauge",
+        snap.overlay.sync.resident_trees_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_peer_slots_sent",
+        "Global peer slots currently waiting on a wire reply.",
+        "gauge",
+        snap.overlay.sync.peer_slots_sent as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_peer_slots_applying",
+        "Global peer slots currently applying in the off-loop coordinator.",
+        "gauge",
+        snap.overlay.sync.peer_slots_applying as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_stalled_peers",
+        "Peers currently deprioritized after timeout or error.",
+        "gauge",
+        snap.overlay.sync.stalled_peers_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_coordinator_queue_depth",
+        "Commands queued for the off-loop fetch coordinator.",
+        "gauge",
+        snap.overlay.sync.coordinator_queue_depth as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_peer_slot_timeouts_total",
+        "Cumulative peer slots expired on timeout.",
+        "counter",
+        snap.overlay.sync.peer_slot_timeouts_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_stale_replies_ignored_total",
+        "Cumulative stale TMLedgerData replies ignored.",
+        "counter",
+        snap.overlay.sync.stale_replies_ignored_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_stale_acks_ignored_total",
+        "Cumulative stale ReplyAcked events ignored.",
+        "counter",
+        snap.overlay.sync.stale_acks_ignored_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_nodes_applied_total",
+        "Cumulative SHAMap nodes linked into trees by shard workers.",
+        "counter",
+        snap.overlay.sync.nodes_applied_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_nodes_unused_total",
+        "Cumulative duplicate, orphaned, or unusable nodes in peer replies.",
+        "counter",
+        snap.overlay.sync.nodes_unused_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_local_hits_total",
+        "Cumulative local NodeStore hits inside shard frontier lookups.",
+        "counter",
+        snap.overlay.sync.local_hits_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_local_neg_cache_hits_total",
+        "Cumulative local NodeStore misses skipped by per-shard negative cache.",
+        "counter",
+        snap.overlay.sync.local_neg_cache_hits_total,
+    );
+
+    if !snap.runtime.event_loop_stalls.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP xrpl_event_loop_stalls_total Event-loop handler stalls exceeding 50ms by handler."
+        );
+        let _ = writeln!(out, "# TYPE xrpl_event_loop_stalls_total counter");
+        for (handler, count) in &snap.runtime.event_loop_stalls {
+            let escaped = escape_prom_label(handler);
+            let _ = writeln!(
+                out,
+                "xrpl_event_loop_stalls_total{{handler=\"{escaped}\"}} {count}"
+            );
+        }
+    }
 
     let _ = writeln!(
         out,
