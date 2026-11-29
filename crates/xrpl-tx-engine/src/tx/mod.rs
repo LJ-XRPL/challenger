@@ -44,7 +44,9 @@ pub use change::{build_enable_amendment_pseudo_tx, is_pseudo_tx, Change};
 pub use check::{CheckCancel, CheckCash, CheckCreate};
 pub use clawback::Clawback;
 pub use confidential::{
+    ConfidentialMPTClawback, ConfidentialMPTConvert, ConfidentialMPTConvertBack,
     ConfidentialMPTHolderKeyUpdate, ConfidentialMPTMergeInbox, ConfidentialMPTMirrorUpdate,
+    ConfidentialMPTSend,
 };
 pub use credential::{CredentialAccept, CredentialCreate, CredentialDelete};
 pub use delegate::DelegateSet;
@@ -152,6 +154,10 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
         TransactionType::EnableAmendment => Some(&Change),
         TransactionType::SetFee => Some(&SetFee),
         TransactionType::UNLModify => Some(&UNLModify),
+        TransactionType::ConfidentialMPTConvert => Some(&ConfidentialMPTConvert),
+        TransactionType::ConfidentialMPTConvertBack => Some(&ConfidentialMPTConvertBack),
+        TransactionType::ConfidentialMPTClawback => Some(&ConfidentialMPTClawback),
+        TransactionType::ConfidentialMPTSend => Some(&ConfidentialMPTSend),
         TransactionType::ConfidentialMPTMergeInbox => Some(&ConfidentialMPTMergeInbox),
         TransactionType::ConfidentialMPTMirrorUpdate => Some(&ConfidentialMPTMirrorUpdate),
         TransactionType::ConfidentialMPTHolderKeyUpdate => Some(&ConfidentialMPTHolderKeyUpdate),

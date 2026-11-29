@@ -228,7 +228,10 @@ pub fn is_delegable_tx(permission_value: u32, rules: &Rules) -> bool {
                     rules.enabled(&feature_ids::PERMISSIONED_DOMAINS)
                 }
                 TransactionType::SponsorshipSet => rules.enabled(&feature_ids::SPONSOR),
-                TransactionType::ConfidentialMPTMergeInbox => {
+                TransactionType::ConfidentialMPTMergeInbox
+                | TransactionType::ConfidentialMPTConvertBack
+                | TransactionType::ConfidentialMPTClawback
+                | TransactionType::ConfidentialMPTSend => {
                     rules.enabled(&feature_ids::CONFIDENTIAL_TRANSFER)
                 }
                 TransactionType::ConfidentialMPTMirrorUpdate => {

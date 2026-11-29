@@ -211,12 +211,13 @@ All 96 entries in `AMENDMENTS_96` (`crates/xrpl-tx-engine/src/amendments.rs`) ha
 
 - `VaultWithdraw`, `VaultClawback` (`VaultCreate`, `VaultSet`, `VaultDelete`, and `VaultDeposit` are wired)
 - `LoanBrokerDelete`, `LoanBrokerCoverDeposit`, `LoanBrokerCoverWithdraw`, `LoanBrokerCoverClawback`, `LoanSet`, `LoanDelete`, `LoanManage`, `LoanPay` (`LoanBrokerSet` is wired)
-- `ConfidentialMPTConvert`, `ConfidentialMPTConvertBack`, `ConfidentialMPTSend`, `ConfidentialMPTClawback` (`ConfidentialMPTMergeInbox`, `ConfidentialMPTMirrorUpdate`, and `ConfidentialMPTHolderKeyUpdate` are wired)
 - `SponsorshipTransfer` (`SponsorshipSet` is wired)
 - `XChainCreateClaimID`, `XChainCommit`, `XChainClaim`, `XChainAccountCreateCommit`, `XChainAddClaimAttestation`, `XChainAddAccountCreateAttestation`, `XChainModifyBridge`, `XChainCreateBridge` (`XChainBridge` is `supported: true`, vote behaviour `Obsolete`)
 - `LedgerStateFix`
 - `TransactionProposalCreate`, `TransactionProposalCancel` (aligned with `Cosign`, which is `supported: false`)
 - deprecated `NicknameSet`, `Contract`, `SpinalTap`, `HookSet`
+
+The four proof-bearing confidential MPT transactors are locally verified using mpt-crypto 1.0.2 vectors. This is not a devnet follow result. Adjacent MPT lifecycle paths still need parity work: `MPTokenIssuanceSet` does not persist issuer/auditor encryption keys, and `MPTokenAuthorize` lacks the confidential-balance deletion guard. The global `ValidConfidentialMPToken` invariant is also not ported.
 
 Escrow cryptoconditions in `crates/xrpl-tx-engine/src/tx/escrow.rs` implement preimage-SHA-256. Condition types `1..=4` return `DerError::UnsupportedType`. `CryptoConditionsSuite` is still `supported: true` in `EXTRA_KNOWN_AMENDMENTS`.
 

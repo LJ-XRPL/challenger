@@ -1,17 +1,11 @@
 //! Confidential MPT transactors (XLS-0096, `featureConfidentialTransfer`), matching rippled's
 //! `src/libxrpl/tx/transactors/token/ConfidentialMPT*.cpp`.
 //!
-//! Only types whose rippled `preclaim`/`doApply` verify no zero-knowledge proof are wired:
-//! - `ConfidentialMPTMergeInbox` (86): homomorphic addition and the canonical encrypted zero,
-//!   deterministic EC operations ported in [`xrpl_crypto::elgamal`].
-//! - `ConfidentialMPTMirrorUpdate` (92) and `ConfidentialMPTHolderKeyUpdate` (93): rippled's
-//!   preclaim carries `TODO: Verify sfZKProof` and checks only the proof's presence/length,
-//!   so this port does the same and no more.
-
-use xrpl_codec::{sf, STObject};
+use xrpl_codec::{sf, SField, STObject, K_MAX_MP_TOKEN_AMOUNT};
 use xrpl_crypto::elgamal::{
-    encrypt_canonical_zero, homomorphic_add, is_valid_ciphertext, is_valid_compressed_point,
-    CIPHERTEXT_LEN,
+    convert_context_hash, encrypt_canonical_zero, homomorphic_add, is_valid_ciphertext,
+    is_valid_compressed_point, verify_revealed_amount, verify_schnorr_proof, CIPHERTEXT_LEN,
+    SCHNORR_PROOF_LEN,
 };
 use xrpl_crypto::AccountId;
 
@@ -28,6 +22,13 @@ use crate::transactor::{
     default_base_fee, ApplyContext, PreclaimContext, PreflightContext, Transactor,
 };
 use crate::view::{ApplyView, ReadView};
+
+mod clawback;
+mod convert_back;
+mod send;
+pub use clawback::ConfidentialMPTClawback;
+pub use convert_back::ConfidentialMPTConvertBack;
+pub use send::ConfidentialMPTSend;
 
 /// Extra base fees charged on every confidential transaction (`kConfidentialFeeMultiplier`).
 const CONFIDENTIAL_FEE_MULTIPLIER: u64 = 9;
@@ -118,6 +119,304 @@ fn set_auditor_mirror_epoch(
         mptoken.set_u32(sf::AUDITOR_KEY_MIRROR_EPOCH, epoch)?;
     }
     Ok(())
+}
+
+fn check_encrypted_amount_format(tx: &STObject) -> TER {
+    let (Some(holder), Some(issuer)) = (
+        tx.get_vl(&sf::HOLDER_ENCRYPTED_AMOUNT),
+        tx.get_vl(&sf::ISSUER_ENCRYPTED_AMOUNT),
+    ) else {
+        return TER::TemMalformed;
+    };
+    if !is_valid_ciphertext(holder)
+        || !is_valid_ciphertext(issuer)
+        || tx
+            .get_vl(&sf::AUDITOR_ENCRYPTED_AMOUNT)
+            .is_some_and(|a| !is_valid_ciphertext(a))
+    {
+        return TER::TemBadCiphertext;
+    }
+    TER::TesSuccess
+}
+
+fn check_holder_access(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    id: &[u8; 24],
+    iss: &STObject,
+) -> TER {
+    match is_mpt_frozen(view, holder, id) {
+        Ok(true) => TER::TecLocked,
+        Ok(false) => require_holder_auth(view, holder, id, iss).unwrap_or(TER::TefInternal),
+        Err(_) => TER::TefInternal,
+    }
+}
+
+/// These callers already verified that the holder has an MPToken. In that case
+/// `requireAuth` allows either explicit authorization or a current domain credential.
+fn require_holder_auth(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    id: &[u8; 24],
+    issuance: &STObject,
+) -> Result<TER, TxEngineError> {
+    let ter = is_mpt_authorized(view, holder, id, false)?;
+    if ter == TER::TecNoAuth {
+        if let Some(domain) = issuance.get_h256(&sf::DOMAIN_ID) {
+            if crate::helpers::has_domain_credential(view, holder, domain)? {
+                return Ok(TER::TesSuccess);
+            }
+        }
+    }
+    Ok(ter)
+}
+
+fn sequence_proxy(tx: &STObject) -> u32 {
+    match tx.get_u32(&sf::SEQUENCE).unwrap_or(0) {
+        0 => tx.get_u32(&sf::TICKET_SEQUENCE).unwrap_or(0),
+        sequence => sequence,
+    }
+}
+
+fn check_revealed_amount(tx: &STObject, amount: u64, holder_key: &[u8], iss: &STObject) -> bool {
+    let (Some(blinding), Some(holder_ct), Some(issuer_ct), Some(issuer_key)) = (
+        tx.get_h256(&sf::BLINDING_FACTOR),
+        tx.get_vl(&sf::HOLDER_ENCRYPTED_AMOUNT),
+        tx.get_vl(&sf::ISSUER_ENCRYPTED_AMOUNT),
+        iss.get_vl(&sf::ISSUER_ENCRYPTION_KEY),
+    ) else {
+        return false;
+    };
+    let auditor = match tx.get_vl(&sf::AUDITOR_ENCRYPTED_AMOUNT) {
+        Some(ct) => {
+            let Some(key) = iss.get_vl(&sf::AUDITOR_ENCRYPTION_KEY) else {
+                return false;
+            };
+            Some((key, ct))
+        }
+        None => None,
+    };
+    verify_revealed_amount(
+        amount,
+        &blinding.0,
+        (holder_key, holder_ct),
+        (issuer_key, issuer_ct),
+        auditor,
+    )
+}
+
+/// Assign a `SoeDefault` UInt64 (rippled omits the field when the value is zero).
+fn set_default_u64(sle: &mut STObject, field: SField, amount: u64) -> Result<(), TxEngineError> {
+    if amount == 0 {
+        sle.remove(&field);
+    } else {
+        sle.set_u64(field, amount)?;
+    }
+    Ok(())
+}
+
+/// Convert public MPTs into the holder's confidential inbox; optionally register a key.
+pub struct ConfidentialMPTConvert;
+
+impl Transactor for ConfidentialMPTConvert {
+    fn check_extra_features(&self, ctx: &PreflightContext<'_>) -> TER {
+        confidential_transfer_enabled(ctx)
+    }
+
+    fn calculate_base_fee(&self, ctx: &PreclaimContext<'_>) -> u64 {
+        confidential_base_fee(ctx)
+    }
+
+    fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        let tx = ctx.tx;
+        let (Some(id), Some(amount), Some(_)) = (
+            tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID),
+            tx.get_u64(&sf::MPT_AMOUNT),
+            tx.get_h256(&sf::BLINDING_FACTOR),
+        ) else {
+            return TER::TemMalformed;
+        };
+        if mpt_id_issuer(&id.0) == tx.get_account(&sf::ACCOUNT) {
+            return TER::TemMalformed;
+        }
+        if amount > K_MAX_MP_TOKEN_AMOUNT {
+            return TER::TemBadAmount;
+        }
+        match (
+            tx.get_vl(&sf::HOLDER_ENCRYPTION_KEY),
+            tx.get_vl(&sf::ZK_PROOF),
+        ) {
+            (Some(key), Some(proof))
+                if is_valid_compressed_point(key) && proof.len() == SCHNORR_PROOF_LEN => {}
+            (None, None) => {}
+            _ => return TER::TemMalformed,
+        }
+        check_encrypted_amount_format(tx)
+    }
+
+    fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let tx = ctx.tx;
+        let Some(account) = tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemBadSrcAccount;
+        };
+        let (Some(id), Some(amount)) = (
+            tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID),
+            tx.get_u64(&sf::MPT_AMOUNT),
+        ) else {
+            return TER::TemMalformed;
+        };
+        let iss_k = Keylet::mptoken_issuance(&id.0);
+        let iss = match ctx.view.read(&iss_k) {
+            Ok(Some(iss)) => iss,
+            Ok(None) => return TER::TecObjectNotFound,
+            Err(_) => return TER::TefInternal,
+        };
+        if !iss.is_flag(LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE)
+            || !iss.contains(&sf::ISSUER_ENCRYPTION_KEY)
+        {
+            return TER::TecNoPermission;
+        }
+        if iss.get_account(&sf::ISSUER) == Some(account) {
+            return TER::TefInternal;
+        }
+        if iss.contains(&sf::AUDITOR_ENCRYPTION_KEY) != tx.contains(&sf::AUDITOR_ENCRYPTED_AMOUNT) {
+            return TER::TecNoPermission;
+        }
+        let tok = match ctx.view.read(&Keylet::mptoken(&iss_k.key, &account)) {
+            Ok(Some(tok)) => tok,
+            Ok(None) => return TER::TecObjectNotFound,
+            Err(_) => return TER::TefInternal,
+        };
+        if ctx
+            .view
+            .rules()
+            .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
+            && tok.contains(&sf::ISSUER_ENCRYPTED_BALANCE)
+            && !(is_issuer_mirror_current(&iss, &tok) && is_auditor_mirror_current(&iss, &tok))
+        {
+            return TER::TecNoPermission;
+        }
+        let access = check_holder_access(ctx.view, &account, &id.0, &iss);
+        if !access.is_tes_success() {
+            return access;
+        }
+        if tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0) < amount {
+            return TER::TecInsufficientFunds;
+        }
+        let (key, valid_key_proof) = match (
+            tok.get_vl(&sf::HOLDER_ENCRYPTION_KEY),
+            tx.get_vl(&sf::HOLDER_ENCRYPTION_KEY),
+        ) {
+            (None, None) => return TER::TecNoPermission,
+            (Some(_), Some(_)) => return TER::TecDuplicate,
+            (Some(key), None) => (key, true),
+            (None, Some(key)) => {
+                let context = convert_context_hash(&account.0, &id.0, sequence_proxy(tx));
+                let proof = tx.get_vl(&sf::ZK_PROOF).unwrap_or_default();
+                (key, verify_schnorr_proof(key, proof, &context))
+            }
+        };
+        // Run both checks even if key registration failed, as rippled does.
+        let valid_amount = check_revealed_amount(tx, amount, key, &iss);
+        if !valid_key_proof || !valid_amount {
+            return TER::TecBadProof;
+        }
+        TER::TesSuccess
+    }
+
+    fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+        let tx = ctx.tx;
+        let (Some(account), Some(id), Some(amount), Some(holder_ct), Some(issuer_ct)) = (
+            tx.get_account(&sf::ACCOUNT),
+            tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID),
+            tx.get_u64(&sf::MPT_AMOUNT),
+            tx.get_vl(&sf::HOLDER_ENCRYPTED_AMOUNT),
+            tx.get_vl(&sf::ISSUER_ENCRYPTED_AMOUNT),
+        ) else {
+            return Ok(TER::TecInternal);
+        };
+        let iss_k = Keylet::mptoken_issuance(&id.0);
+        let tok_k = Keylet::mptoken(&iss_k.key, &account);
+        let (Some(mut iss), Some(mut tok)) = (ctx.view.peek(&iss_k)?, ctx.view.peek(&tok_k)?)
+        else {
+            return Ok(TER::TecInternal);
+        };
+        if let Some(key) = tx.get_vl(&sf::HOLDER_ENCRYPTION_KEY) {
+            tok.set_vl(sf::HOLDER_ENCRYPTION_KEY, key.to_vec())?;
+        }
+        let Some(public) = tok
+            .get_u64(&sf::MPT_AMOUNT)
+            .unwrap_or(0)
+            .checked_sub(amount)
+        else {
+            return Ok(TER::TecInternal);
+        };
+        let Some(confidential) = iss
+            .get_u64(&sf::CONFIDENTIAL_OUTSTANDING_AMOUNT)
+            .unwrap_or(0)
+            .checked_add(amount)
+            .filter(|&a| a <= K_MAX_MP_TOKEN_AMOUNT)
+        else {
+            return Ok(TER::TecInternal);
+        };
+        set_default_u64(&mut tok, sf::MPT_AMOUNT, public)?;
+        set_default_u64(&mut iss, sf::CONFIDENTIAL_OUTSTANDING_AMOUNT, confidential)?;
+
+        let auditor_ct = tx.get_vl(&sf::AUDITOR_ENCRYPTED_AMOUNT);
+        let has_spending = tok.contains(&sf::CONFIDENTIAL_BALANCE_SPENDING);
+        match (
+            tok.get_vl(&sf::CONFIDENTIAL_BALANCE_INBOX),
+            tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE),
+            has_spending,
+        ) {
+            (Some(inbox), Some(issuer), true) => {
+                let (Some(inbox), Some(issuer)) = (
+                    homomorphic_add(holder_ct, inbox),
+                    homomorphic_add(issuer_ct, issuer),
+                ) else {
+                    return Ok(TER::TecInternal);
+                };
+                tok.set_vl(sf::CONFIDENTIAL_BALANCE_INBOX, inbox.to_vec())?;
+                tok.set_vl(sf::ISSUER_ENCRYPTED_BALANCE, issuer.to_vec())?;
+                if let Some(ct) = auditor_ct {
+                    let Some(sum) = tok
+                        .get_vl(&sf::AUDITOR_ENCRYPTED_BALANCE)
+                        .and_then(|mirror| homomorphic_add(ct, mirror))
+                    else {
+                        return Ok(TER::TecInternal);
+                    };
+                    tok.set_vl(sf::AUDITOR_ENCRYPTED_BALANCE, sum.to_vec())?;
+                }
+            }
+            (None, None, false) if !tok.contains(&sf::AUDITOR_ENCRYPTED_BALANCE) => {
+                let Some(zero) = tok
+                    .get_vl(&sf::HOLDER_ENCRYPTION_KEY)
+                    .and_then(|key| encrypt_canonical_zero(key, &account.0, &id.0))
+                else {
+                    return Ok(TER::TecInternal);
+                };
+                tok.set_vl(sf::CONFIDENTIAL_BALANCE_INBOX, holder_ct.to_vec())?;
+                tok.set_vl(sf::ISSUER_ENCRYPTED_BALANCE, issuer_ct.to_vec())?;
+                tok.set_vl(sf::CONFIDENTIAL_BALANCE_SPENDING, zero.to_vec())?;
+                tok.remove(&sf::CONFIDENTIAL_BALANCE_VERSION);
+                if let Some(ct) = auditor_ct {
+                    tok.set_vl(sf::AUDITOR_ENCRYPTED_BALANCE, ct.to_vec())?;
+                }
+                if ctx
+                    .view
+                    .rules()
+                    .enabled(&feature_ids::CONFIDENTIAL_MPT_KEY_ROTATION)
+                {
+                    set_issuer_mirror_current(&iss, &mut tok)?;
+                    set_auditor_mirror_epoch(&iss, &mut tok)?;
+                }
+            }
+            _ => return Ok(TER::TecInternal),
+        }
+        ctx.view.update(iss_k.key, iss)?;
+        ctx.view.update(tok_k.key, tok)?;
+        Ok(TER::TesSuccess)
+    }
 }
 
 /// `ConfidentialMPTMergeInbox` (86): folds `ConfidentialBalanceInbox` into
@@ -729,6 +1028,461 @@ mod tests {
             tx
         };
         (view, tok_k, Box::new(make_tx))
+    }
+
+    // 1.0.2 reference native library; proof bound to HOLDER_ID, MPT_ID and sequence 1.
+    const CONVERT_PROOF: &str = "1ED42710C298E5FEFD58FD4E3E1D44F41237A066222C12DE18952476B7B6F4AE6\
+                                 719E9DFBF9A0ACE17899938FF3857C17393640C380BCD3B5D111C21B799D890";
+    const ISSUER_CT_25: &str = "023C72ADDB4FDF09AF94F0C94D7FE92A386A7E70CF8A1D85916386BB2535C7B1B1\
+                                036F1BC73EB4940A6A6340CD19DBF43FE4FD06853F03DAFBCDF479D2009AB740BC";
+
+    fn convert_tx(
+        ids: &[Hash256],
+        proof: Vec<u8>,
+        issuer_ct: Vec<u8>,
+    ) -> (OpenView, Keylet, STObject) {
+        let (view, tok_k, make_tx) = setup(ids, &|iss, tok| {
+            iss.set_vl(sf::ISSUER_ENCRYPTION_KEY, unhex(NEW_PK))
+                .unwrap();
+            iss.set_u32(sf::ISSUER_KEY_EPOCH, 1).unwrap();
+            iss.set_u64(sf::OUTSTANDING_AMOUNT, 25).unwrap();
+            tok.set_u64(sf::MPT_AMOUNT, 25).unwrap();
+            for field in [
+                sf::HOLDER_ENCRYPTION_KEY,
+                sf::CONFIDENTIAL_BALANCE_SPENDING,
+                sf::CONFIDENTIAL_BALANCE_INBOX,
+            ] {
+                tok.remove(&field);
+            }
+        });
+        let tx = make_tx(TransactionType::ConfidentialMPTConvert, 0, &|tx| {
+            tx.set_u64(sf::MPT_AMOUNT, 25).unwrap();
+            tx.set_vl(sf::HOLDER_ENCRYPTION_KEY, unhex(PK)).unwrap();
+            tx.set_vl(sf::HOLDER_ENCRYPTED_AMOUNT, unhex(INBOX))
+                .unwrap();
+            tx.set_vl(sf::ISSUER_ENCRYPTED_AMOUNT, issuer_ct.clone())
+                .unwrap();
+            tx.set_h256(sf::BLINDING_FACTOR, Hash256([0x33; 32]))
+                .unwrap();
+            tx.set_vl(sf::ZK_PROOF, proof.clone()).unwrap();
+        });
+        (view, tok_k, tx)
+    }
+
+    #[test]
+    fn convert_dispatch_and_apply_registers_key() {
+        let (mut view, tok_k, tx) =
+            convert_tx(&[CT, KR], unhex(CONVERT_PROOF), unhex(ISSUER_CT_25));
+        assert_eq!(preflight(&tx, &[]), TER::TemDisabled);
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+        let tok = view.read(&tok_k).unwrap().unwrap();
+        assert_eq!(tok.get_u64(&sf::MPT_AMOUNT), None);
+        assert_eq!(tok.get_u32(&sf::CONFIDENTIAL_BALANCE_VERSION), None);
+        assert_eq!(
+            tok.get_vl(&sf::HOLDER_ENCRYPTION_KEY),
+            Some(unhex(PK).as_slice())
+        );
+        assert_eq!(
+            tok.get_vl(&sf::CONFIDENTIAL_BALANCE_SPENDING),
+            Some(unhex(ZERO).as_slice())
+        );
+        assert_eq!(
+            tok.get_vl(&sf::CONFIDENTIAL_BALANCE_INBOX),
+            Some(unhex(INBOX).as_slice())
+        );
+        assert_eq!(
+            tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE),
+            Some(unhex(ISSUER_CT_25).as_slice())
+        );
+        assert_eq!(tok.get_u32(&sf::ISSUER_KEY_MIRROR_EPOCH), Some(1));
+        let id = tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID).unwrap();
+        let iss = view
+            .read(&Keylet::mptoken_issuance(&id.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(iss.get_u64(&sf::OUTSTANDING_AMOUNT), Some(25));
+        assert_eq!(iss.get_u64(&sf::CONFIDENTIAL_OUTSTANDING_AMOUNT), Some(25));
+    }
+
+    #[test]
+    fn convert_checks_domain_credentials_without_owner_shortcut() {
+        let (view, _, tx) = convert_tx(&[CT], unhex(CONVERT_PROOF), unhex(ISSUER_CT_25));
+        let holder = tx.get_account(&sf::ACCOUNT).unwrap();
+        let id = tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID).unwrap();
+        let issuer = mpt_id_issuer(&id.0).unwrap();
+        let iss_k = Keylet::mptoken_issuance(&id.0);
+        let domain = Hash256([5; 32]);
+        let mut view = view;
+        let mut iss = view.read(&iss_k).unwrap().unwrap();
+        iss.set_u32(
+            sf::FLAGS,
+            LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE | crate::flags::LSF_MPT_REQUIRE_AUTH,
+        )
+        .unwrap();
+        iss.set_h256(sf::DOMAIN_ID, domain).unwrap();
+        view.raw_replace(iss_k.key, &iss).unwrap();
+        let mut entry = STObject::new();
+        entry.set_account(sf::ISSUER, issuer).unwrap();
+        entry
+            .set_vl(sf::CREDENTIAL_TYPE, b"member".to_vec())
+            .unwrap();
+        let mut accepted = xrpl_codec::STArray::new();
+        accepted.push(sf::CREDENTIAL, entry.clone()).unwrap();
+        let mut domain_sle = STObject::new();
+        domain_sle
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::PermissionedDomain.as_u16(),
+            )
+            .unwrap();
+        domain_sle.set_account(sf::OWNER, holder).unwrap();
+        domain_sle
+            .set_array(sf::ACCEPTED_CREDENTIALS, accepted)
+            .unwrap();
+        view.raw_insert(domain, &domain_sle).unwrap();
+        let engine = TransactionEngine::new();
+        let denied = engine
+            .apply(&mut view.clone(), &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(denied.ter, TER::TecNoAuth);
+        entry
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Credential.as_u16())
+            .unwrap();
+        entry.set_account(sf::SUBJECT, holder).unwrap();
+        entry
+            .set_u32(sf::FLAGS, crate::flags::LSF_ACCEPTED)
+            .unwrap();
+        view.raw_insert(Keylet::credential(&holder, &issuer, b"member").key, &entry)
+            .unwrap();
+        let permitted = engine.apply(&mut view, &tx, ApplyFlags::NONE).unwrap();
+        assert_eq!(permitted.ter, TER::TesSuccess);
+    }
+
+    #[test]
+    fn convert_rejects_bad_schnorr_length_and_valid_length_bad_proof() {
+        let mut proof = unhex(CONVERT_PROOF);
+        let (_, _, short_tx) = convert_tx(&[CT], proof[..63].to_vec(), unhex(ISSUER_CT_25));
+        assert_eq!(preflight(&short_tx, &[CT]), TER::TemMalformed);
+        proof[63] ^= 1;
+        let (mut view, tok_k, tx) = convert_tx(&[CT], proof, unhex(ISSUER_CT_25));
+        assert_eq!(preflight(&tx, &[CT]), TER::TesSuccess);
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TecBadProof);
+        assert!(!view
+            .read(&tok_k)
+            .unwrap()
+            .unwrap()
+            .contains(&sf::HOLDER_ENCRYPTION_KEY));
+    }
+
+    #[test]
+    fn convert_rejects_wrong_issuer_ciphertext_with_valid_schnorr() {
+        let (mut view, _, tx) = convert_tx(&[CT], unhex(CONVERT_PROOF), unhex(INBOX));
+        assert_eq!(preflight(&tx, &[CT]), TER::TesSuccess);
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TecBadProof);
+    }
+
+    const BACK_COMMITMENT: &str =
+        "0208BEAAFFE1B43BD43821F627328266FC1BFCCB89EA51E7BC247D55C9BD99AD3A";
+    const ISSUER_CT_100: &str = "02466D7FCAE563E5CB09A0D1870BB580344804617879A14949CF22285F1BAE3F27\
+                                 03B57A5D5C279E39948307CEF82F5EC62A57983837C6C3191629D517E3B5206F4E";
+
+    fn convert_back_proof() -> Vec<u8> {
+        unhex(include_str!("../../../../fixtures/confidential/convert-back-proof.hex").trim())
+    }
+
+    fn convert_back_tx(proof: &[u8], issuer_ct: &str) -> (OpenView, Keylet, STObject) {
+        let (view, tok_k, make_tx) = setup(&[CT], &|iss, tok| {
+            iss.set_vl(sf::ISSUER_ENCRYPTION_KEY, unhex(NEW_PK))
+                .unwrap();
+            iss.set_u64(sf::OUTSTANDING_AMOUNT, 125).unwrap();
+            iss.set_u64(sf::CONFIDENTIAL_OUTSTANDING_AMOUNT, 125)
+                .unwrap();
+            tok.set_vl(sf::ISSUER_ENCRYPTED_BALANCE, unhex(ISSUER_CT_100))
+                .unwrap();
+            tok.set_vl(sf::CONFIDENTIAL_BALANCE_INBOX, unhex(ZERO))
+                .unwrap();
+        });
+        let tx = make_tx(TransactionType::ConfidentialMPTConvertBack, 0, &|tx| {
+            tx.set_u64(sf::MPT_AMOUNT, 25).unwrap();
+            tx.set_vl(sf::HOLDER_ENCRYPTED_AMOUNT, unhex(INBOX))
+                .unwrap();
+            tx.set_vl(sf::ISSUER_ENCRYPTED_AMOUNT, unhex(issuer_ct))
+                .unwrap();
+            tx.set_h256(sf::BLINDING_FACTOR, Hash256([0x33; 32]))
+                .unwrap();
+            tx.set_vl(sf::BALANCE_COMMITMENT, unhex(BACK_COMMITMENT))
+                .unwrap();
+            tx.set_vl(sf::ZK_PROOF, proof.to_vec()).unwrap();
+        });
+        (view, tok_k, tx)
+    }
+
+    #[test]
+    fn convert_back_dispatch_and_apply_withdraws_from_spending() {
+        let (mut view, tok_k, tx) = convert_back_tx(&convert_back_proof(), ISSUER_CT_25);
+        assert_eq!(preflight(&tx, &[]), TER::TemDisabled);
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+        let tok = view.read(&tok_k).unwrap().unwrap();
+        assert_eq!(tok.get_u64(&sf::MPT_AMOUNT), Some(25));
+        assert_eq!(tok.get_u32(&sf::CONFIDENTIAL_BALANCE_VERSION), Some(1));
+        assert_eq!(
+            hex::encode_upper(tok.get_vl(&sf::CONFIDENTIAL_BALANCE_SPENDING).unwrap()),
+            "024F355BDCB7CC0AF728EF3CCEB9615D90684BB5B2CA5F859AB0F0B704075871AA\
+             03491F6CBBCD8079D57C6CD212CD1D92EF137EF947D9630424B044C7F4A209BCD4"
+        );
+        assert_eq!(
+            hex::encode_upper(tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE).unwrap()),
+            "024F355BDCB7CC0AF728EF3CCEB9615D90684BB5B2CA5F859AB0F0B704075871AA\
+             03C74A2CE11F8FC4E26E11FF38862B465F82B99FDA38976335B7FE2D52B1B4835D"
+        );
+        let id = tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID).unwrap();
+        let iss = view
+            .read(&Keylet::mptoken_issuance(&id.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(iss.get_u64(&sf::CONFIDENTIAL_OUTSTANDING_AMOUNT), Some(100));
+        assert_eq!(iss.get_u64(&sf::OUTSTANDING_AMOUNT), Some(125));
+    }
+
+    #[test]
+    fn convert_back_rejects_bad_length_and_invalid_proof_components() {
+        let proof = convert_back_proof();
+        let (_, _, short) = convert_back_tx(&proof[..proof.len() - 1], ISSUER_CT_25);
+        assert_eq!(preflight(&short, &[CT]), TER::TemMalformed);
+        for offset in [127, 128 + 16 * 33 + 31] {
+            let mut bad = proof.clone();
+            bad[offset] ^= 1;
+            let (mut view, _, tx) = convert_back_tx(&bad, ISSUER_CT_25);
+            assert_eq!(preflight(&tx, &[CT]), TER::TesSuccess);
+            let res = TransactionEngine::new()
+                .apply(&mut view, &tx, ApplyFlags::NONE)
+                .unwrap();
+            assert_eq!(res.ter, TER::TecBadProof, "proof byte {offset}");
+        }
+    }
+
+    #[test]
+    fn convert_back_rejects_wrong_issuer_ciphertext_with_valid_proof() {
+        let (mut view, _, tx) = convert_back_tx(&convert_back_proof(), INBOX);
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TecBadProof);
+    }
+
+    const CLAWBACK_PROOF: &str =
+        "746949850E2DA7779B3154EBBCFD2C17A04F4426790EABB67EFBC68136FEC184A\
+                                  DC2958CD3AE5B98145102FB32D1CFA4BA2FBB64E8DB9E70D77CA0DD0204A2C9";
+
+    fn clawback_tx(amount: u64, proof: &[u8]) -> (OpenView, Keylet, STObject) {
+        let (view, tok_k, make_tx) = setup(&[CT, KR], &|iss, tok| {
+            iss.set_u32(
+                sf::FLAGS,
+                LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE | crate::flags::LSF_MPT_CAN_CLAWBACK,
+            )
+            .unwrap();
+            iss.set_vl(sf::ISSUER_ENCRYPTION_KEY, unhex(NEW_PK))
+                .unwrap();
+            iss.set_u32(sf::ISSUER_KEY_EPOCH, 1).unwrap();
+            iss.set_u64(sf::OUTSTANDING_AMOUNT, 100).unwrap();
+            iss.set_u64(sf::CONFIDENTIAL_OUTSTANDING_AMOUNT, 100)
+                .unwrap();
+            tok.set_vl(sf::ISSUER_ENCRYPTED_BALANCE, unhex(ISSUER_CT_100))
+                .unwrap();
+            tok.set_vl(sf::CONFIDENTIAL_BALANCE_INBOX, unhex(ZERO))
+                .unwrap();
+        });
+        let (pk, sk) = Seed::from_bytes([1; 16])
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut tx = make_tx(TransactionType::ConfidentialMPTClawback, 0, &|tx| {
+            let holder = tx.get_account(&sf::ACCOUNT).unwrap();
+            tx.set_account(sf::HOLDER, holder).unwrap();
+            tx.set_u64(sf::MPT_AMOUNT, amount).unwrap();
+            tx.set_vl(sf::ZK_PROOF, proof.to_vec()).unwrap();
+        });
+        tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        sign_transaction(&mut tx, &pk.0, sk.as_secret_key()).unwrap();
+        (view, tok_k, tx)
+    }
+
+    #[test]
+    fn clawback_dispatch_and_apply_resets_balances_and_burns_supply() {
+        let (mut view, tok_k, tx) = clawback_tx(100, &unhex(CLAWBACK_PROOF));
+        assert_eq!(preflight(&tx, &[KR]), TER::TemDisabled);
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+        let tok = view.read(&tok_k).unwrap().unwrap();
+        for field in [
+            sf::CONFIDENTIAL_BALANCE_SPENDING,
+            sf::CONFIDENTIAL_BALANCE_INBOX,
+        ] {
+            assert_eq!(tok.get_vl(&field), Some(unhex(ZERO).as_slice()));
+        }
+        assert_eq!(tok.get_u32(&sf::CONFIDENTIAL_BALANCE_VERSION), Some(1));
+        assert_eq!(tok.get_u32(&sf::ISSUER_KEY_MIRROR_EPOCH), Some(1));
+        assert_eq!(
+            hex::encode_upper(tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE).unwrap()),
+            "038E0717E69679E7126C603D358A7B70FACB176AA439D24A4457BEBA59DB49E005\
+             038E0717E69679E7126C603D358A7B70FACB176AA439D24A4457BEBA59DB49E005"
+        );
+        let id = tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID).unwrap();
+        let iss = view
+            .read(&Keylet::mptoken_issuance(&id.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(iss.get_u64(&sf::CONFIDENTIAL_OUTSTANDING_AMOUNT), None);
+        assert_eq!(iss.get_u64(&sf::OUTSTANDING_AMOUNT), Some(0));
+    }
+
+    #[test]
+    fn clawback_rejects_bad_length_and_wrong_revealed_amount() {
+        let proof = unhex(CLAWBACK_PROOF);
+        let (_, _, short) = clawback_tx(100, &proof[..63]);
+        assert_eq!(preflight(&short, &[CT]), TER::TemMalformed);
+        let (mut view, tok_k, tx) = clawback_tx(99, &proof);
+        assert_eq!(preflight(&tx, &[CT]), TER::TesSuccess);
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TecBadProof);
+        let tok = view.read(&tok_k).unwrap().unwrap();
+        assert_eq!(
+            tok.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE),
+            Some(unhex(ISSUER_CT_100).as_slice())
+        );
+    }
+
+    const DEST_KEY: &str = "02C6047F9441ED7D6D3045406E95C07CD85C778E4B8CEF3CA7ABAC09B95C709EE5";
+    const DEST_CT_25: &str = "023C72ADDB4FDF09AF94F0C94D7FE92A386A7E70CF8A1D85916386BB2535C7B1B1\
+                              0281DB2D2C92B24B3B280CDEC2F9C044F86AEEB202CB78BCD6F808E4D9CE124DEC";
+    const SEND_AMOUNT_COM: &str =
+        "020D6DD48F9E2AE84FB6C7702646FA3A75A5773D07D4350DCD7A7FEC655119B9E0";
+
+    fn send_proof() -> Vec<u8> {
+        unhex(include_str!("../../../../fixtures/confidential/send-proof-3.hex").trim())
+    }
+
+    fn send_tx(proof: &[u8]) -> (OpenView, Keylet, Keylet, STObject) {
+        let (mut view, tok_k, make_tx) = setup(&[CT], &|iss, tok| {
+            iss.set_u32(
+                sf::FLAGS,
+                LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE | crate::flags::LSF_MPT_CAN_TRANSFER,
+            )
+            .unwrap();
+            iss.set_vl(sf::ISSUER_ENCRYPTION_KEY, unhex(NEW_PK))
+                .unwrap();
+            iss.set_u64(sf::OUTSTANDING_AMOUNT, 100).unwrap();
+            iss.set_u64(sf::CONFIDENTIAL_OUTSTANDING_AMOUNT, 100)
+                .unwrap();
+            tok.set_vl(sf::ISSUER_ENCRYPTED_BALANCE, unhex(ISSUER_CT_100))
+                .unwrap();
+            tok.set_vl(sf::CONFIDENTIAL_BALANCE_INBOX, unhex(ZERO))
+                .unwrap();
+        });
+        let dst = AccountId([3; 20]);
+        let tx = make_tx(TransactionType::ConfidentialMPTSend, 0, &|tx| {
+            tx.set_account(sf::DESTINATION, dst).unwrap();
+            for (field, value) in [
+                (sf::SENDER_ENCRYPTED_AMOUNT, INBOX),
+                (sf::DESTINATION_ENCRYPTED_AMOUNT, DEST_CT_25),
+                (sf::ISSUER_ENCRYPTED_AMOUNT, ISSUER_CT_25),
+                (sf::AMOUNT_COMMITMENT, SEND_AMOUNT_COM),
+                (sf::BALANCE_COMMITMENT, BACK_COMMITMENT),
+            ] {
+                tx.set_vl(field, unhex(value)).unwrap();
+            }
+            tx.set_vl(sf::ZK_PROOF, proof.to_vec()).unwrap();
+        });
+        let id = tx.get_h192(&sf::MPTOKEN_ISSUANCE_ID).unwrap();
+        let dst_k = Keylet::mptoken(&Keylet::mptoken_issuance(&id.0).key, &dst);
+        view.raw_insert(
+            Keylet::account(&dst).key,
+            &create_account_root(dst, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.header_mut().drops = 300_000_000;
+        let mut token = view.read(&tok_k).unwrap().unwrap();
+        token.set_account(sf::ACCOUNT, dst).unwrap();
+        let dest_key = unhex(DEST_KEY);
+        let zero = encrypt_canonical_zero(&dest_key, &dst.0, &id.0).unwrap();
+        token.set_vl(sf::HOLDER_ENCRYPTION_KEY, dest_key).unwrap();
+        token
+            .set_vl(sf::CONFIDENTIAL_BALANCE_SPENDING, zero.to_vec())
+            .unwrap();
+        token
+            .set_vl(sf::CONFIDENTIAL_BALANCE_INBOX, zero.to_vec())
+            .unwrap();
+        token
+            .set_vl(
+                sf::ISSUER_ENCRYPTED_BALANCE,
+                encrypt_canonical_zero(&unhex(NEW_PK), &dst.0, &id.0)
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+        view.raw_insert(dst_k.key, &token).unwrap();
+        (view, tok_k, dst_k, tx)
+    }
+
+    #[test]
+    fn send_dispatch_and_apply_rerandomizes_destination() {
+        let (mut view, src_k, dst_k, tx) = send_tx(&send_proof());
+        assert_eq!(preflight(&tx, &[]), TER::TemDisabled);
+        let res = TransactionEngine::new()
+            .apply(&mut view, &tx, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+        let src = view.read(&src_k).unwrap().unwrap();
+        let dest = view.read(&dst_k).unwrap().unwrap();
+        assert_eq!(src.get_u32(&sf::CONFIDENTIAL_BALANCE_VERSION), Some(1));
+        assert_eq!(dest.get_u32(&sf::CONFIDENTIAL_BALANCE_VERSION), None);
+        assert_eq!(
+            hex::encode_upper(src.get_vl(&sf::CONFIDENTIAL_BALANCE_SPENDING).unwrap()),
+            "024F355BDCB7CC0AF728EF3CCEB9615D90684BB5B2CA5F859AB0F0B704075871AA\
+             03491F6CBBCD8079D57C6CD212CD1D92EF137EF947D9630424B044C7F4A209BCD4"
+        );
+        assert_eq!(
+            hex::encode_upper(dest.get_vl(&sf::CONFIDENTIAL_BALANCE_INBOX).unwrap()),
+            "03054F732FDA846C09FBA640AD08B6F61EA073FB2FF0AEAA28C757FDFD9D33CCE9\
+             03D5942781109FC21EC31AE21259563452C677276C11A323A7F4CFB0D12C8B3169"
+        );
+        assert_eq!(
+            hex::encode_upper(dest.get_vl(&sf::ISSUER_ENCRYPTED_BALANCE).unwrap()),
+            "03054F732FDA846C09FBA640AD08B6F61EA073FB2FF0AEAA28C757FDFD9D33CCE9\
+             035DC1367D16132187A52BD00AE0414EB8F84511D3D5CC0667D927EA0D8F256F32"
+        );
+    }
+
+    #[test]
+    fn send_rejects_bad_length_and_invalid_proof_components() {
+        let good = send_proof();
+        let (_, _, _, short) = send_tx(&good[..good.len() - 1]);
+        assert_eq!(preflight(&short, &[CT]), TER::TemMalformed);
+        for offset in [191, 192 + 18 * 33 + 31] {
+            let mut bad = good.clone();
+            bad[offset] ^= 1;
+            let (mut view, _, _, tx) = send_tx(&bad);
+            assert_eq!(preflight(&tx, &[CT]), TER::TesSuccess);
+            let res = TransactionEngine::new()
+                .apply(&mut view, &tx, ApplyFlags::NONE)
+                .unwrap();
+            assert_eq!(res.ter, TER::TecBadProof, "proof byte {offset}");
+        }
     }
 
     fn merge_tx(ids: &[Hash256]) -> (OpenView, Keylet, STObject) {

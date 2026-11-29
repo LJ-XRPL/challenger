@@ -12,6 +12,7 @@ It is layer 0. Every other crate in the workspace depends on it, directly or thr
 | `src/base58.rs` | XRPL alphabet, `TokenType`, encode and decode |
 | `src/account.rs` | 20-byte `AccountId` and `r...` addresses |
 | `src/keys.rs` | Seeds, public and secret keys, DER and Ed25519 signatures |
+| `src/elgamal.rs`, `src/elgamal/` | Confidential MPT ElGamal arithmetic and proof verification, locally verified against mpt-crypto 1.0.2 vectors |
 | `src/error.rs` | `CryptoError` |
 | `src/lib.rs` | Re-exports the public surface |
 

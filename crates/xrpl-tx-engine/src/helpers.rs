@@ -1594,6 +1594,37 @@ pub fn delete_amm_trust_line(
 // Credentials & DepositPreauth verification helpers
 // ============================================================================
 
+/// The success path of rippled's `credentials::validDomain`. The domain owner
+/// still needs a credential here, unlike `permissioned_dex::accountInDomain`.
+pub(crate) fn has_domain_credential(
+    view: &dyn ReadView,
+    account: &AccountId,
+    domain: Hash256,
+) -> Result<bool, TxEngineError> {
+    let Some(sle) = view.read(&Keylet::new(domain, LedgerEntryType::PermissionedDomain))? else {
+        return Ok(false);
+    };
+    let Some(accepted) = sle.get_array(&sf::ACCEPTED_CREDENTIALS) else {
+        return Ok(false);
+    };
+    for (_, entry) in accepted.iter() {
+        let (Some(issuer), Some(kind)) = (
+            entry.get_account(&sf::ISSUER),
+            entry.get_vl(&sf::CREDENTIAL_TYPE),
+        ) else {
+            continue;
+        };
+        if let Some(cred) = view.read(&Keylet::credential(account, &issuer, kind))? {
+            if cred.is_flag(LSF_ACCEPTED)
+                && view.parent_close_time() <= cred.get_u32(&sf::EXPIRATION).unwrap_or(u32::MAX)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Stateless validation of `sfCredentialIDs` (`credentials::checkFields`).
 #[must_use]
 pub fn credentials_check_fields(tx: &STObject, rules: &Rules) -> TER {
@@ -1695,7 +1726,17 @@ pub fn verify_deposit_preauth(
     if !cleanup_ter.is_tes_success() {
         return Ok(cleanup_ter);
     }
+    check_deposit_preauth(tx, view, src, dst, dst_sle)
+}
 
+/// Read-only `checkDepositPreauth`; callers handle credential expiry separately.
+pub(crate) fn check_deposit_preauth(
+    tx: &STObject,
+    view: &dyn ReadView,
+    src: &AccountId,
+    dst: &AccountId,
+    dst_sle: &STObject,
+) -> Result<TER, TxEngineError> {
     if !dst_sle.is_flag(LSF_DEPOSIT_AUTH) || src == dst {
         return Ok(TER::TesSuccess);
     }
@@ -1722,6 +1763,9 @@ pub fn verify_deposit_preauth(
         cred_pairs.push((issuer, ctype.to_vec()));
     }
     cred_pairs.sort();
+    if cred_pairs.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Ok(TER::TefInternal);
+    }
     let hashes: Vec<Hash256> = cred_pairs
         .iter()
         .map(|(iss, ctype)| {
