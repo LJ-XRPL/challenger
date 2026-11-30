@@ -3386,8 +3386,6 @@ impl Transactor for AMMClawback {
         }
 
         let new_lpt = lpt_bal.sub(&lp_burn)?;
-        amm_sle.set_amount(sf::LP_TOKEN_BALANCE, new_lpt)?;
-        ctx.view.update(amm_kl.key, amm_sle.clone())?;
 
         if rules.enabled(&feature_ids::FIX_CLEANUP3_3_0)
             && rules.enabled(&feature_ids::FIX_AM_MV1_3)
@@ -3413,11 +3411,17 @@ impl Transactor for AMMClawback {
             }
         }
 
+        let mut update_balance = true;
         if new_lpt.is_zero() {
             let ter = delete_amm_account(ctx.view, &amm_sle, &amm_kl, &asset1, &asset2)?;
             if ter != TER::TesSuccess && ter != TER::TecIncomplete {
                 return Ok(ter);
             }
+            update_balance = ter == TER::TecIncomplete;
+        }
+        if update_balance {
+            amm_sle.set_amount(sf::LP_TOKEN_BALANCE, new_lpt)?;
+            ctx.view.update(amm_kl.key, amm_sle)?;
         }
 
         let _ = trust_delete;
