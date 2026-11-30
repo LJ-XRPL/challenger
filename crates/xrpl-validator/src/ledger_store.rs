@@ -535,9 +535,14 @@ impl LedgerManager {
             ));
         }
         let dual_state_store = cfg.node_db.state_store.eq_ignore_ascii_case("dual");
+        let tx_online_delete = match cfg.node_db.online_delete {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => Some(crate::tx_store::DEFAULT_TX_STORE_ONLINE_DELETE),
+        };
         if cfg.start_fresh {
             reset_node_db_dir(db_dir)?;
-            let tx_handle = Arc::new(TxLedgerStore::open(db_dir)?);
+            let tx_handle = Arc::new(TxLedgerStore::open_with_retention(db_dir, tx_online_delete)?);
             let store: Arc<dyn NodeStore> = Arc::clone(&tx_handle) as Arc<dyn NodeStore>;
             Self::init_genesis_with_store(
                 store,
@@ -551,7 +556,7 @@ impl LedgerManager {
                 validated_meta_path,
             )
         } else {
-            let has_db = db_dir.join("txs.log").exists()
+            let has_db = TxLedgerStore::has_files(db_dir)
                 || db_dir.join("journal.log").exists()
                 || db_dir.join("checkpoint.bin").exists();
             if !has_db && cfg.bootstrap_ledger.is_none() {
@@ -560,7 +565,7 @@ impl LedgerManager {
                     db_dir.display()
                 )));
             }
-            let tx_handle = Arc::new(TxLedgerStore::open(db_dir)?);
+            let tx_handle = Arc::new(TxLedgerStore::open_with_retention(db_dir, tx_online_delete)?);
             let store: Arc<dyn NodeStore> = Arc::clone(&tx_handle) as Arc<dyn NodeStore>;
             let flat = open_flat(db_dir)?;
             let flat_empty = flat.lock().ok().is_none_or(|g| g.latest_seq() == 0);

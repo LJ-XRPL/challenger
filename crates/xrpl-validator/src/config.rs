@@ -40,6 +40,8 @@ pub struct CliArgs {
     pub fg: bool,
     /// Optional P2P overlay transport override (`--peer-tls` or `--peer-tls=<plain|tls|auto>`).
     pub peer_tls: Option<TransportMode>,
+    /// Optional `online_delete` ledger retention override (`--online-delete <N>`, `0` disables pruning).
+    pub online_delete: Option<u32>,
     /// Print help (`--help` / `-h`).
     pub help: bool,
     /// Print version (`--version`).
@@ -110,6 +112,22 @@ impl CliArgs {
                     let val = &s["--peer-tls=".len()..];
                     parsed.peer_tls = Some(parse_transport_mode(val, "--peer-tls")?);
                 }
+                "--online-delete" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing integer after --online-delete".to_owned())
+                    })?;
+                    let n: u32 = val.parse().map_err(|_| {
+                        ValidatorError::Config(format!("invalid --online-delete value `{val}`"))
+                    })?;
+                    parsed.online_delete = Some(n);
+                }
+                s if s.starts_with("--online-delete=") => {
+                    let val = &s["--online-delete=".len()..];
+                    let n: u32 = val.parse().map_err(|_| {
+                        ValidatorError::Config(format!("invalid --online-delete value `{val}`"))
+                    })?;
+                    parsed.online_delete = Some(n);
+                }
                 "--help" | "-h" => parsed.help = true,
                 "--version" => parsed.version = true,
                 other => {
@@ -140,6 +158,7 @@ impl CliArgs {
          \x20 --silent          Suppress console logs\n\
          \x20 --fg              Run in foreground\n\
          \x20 --peer-tls[=MODE] Peer TLS transport mode (plain|tls|auto; bare enables tls)\n\
+         \x20 --online-delete N Rotate/prune tx history every N ledgers (0 = keep all, default 2000)\n\
          \x20 --init [DIR]      Alias for `xrpl-validator init --dir <DIR>`\n\
          \x20 -h, --help        Show this help\n\
          \x20 --version         Show version\n"
@@ -601,6 +620,9 @@ impl ValidatorConfig {
         cfg.quorum_override = cli.quorum;
         if let Some(mode) = cli.peer_tls {
             cfg.peer_transport = mode;
+        }
+        if let Some(n) = cli.online_delete {
+            cfg.node_db.online_delete = Some(n);
         }
 
         if cfg.standalone && cfg.validators.is_empty() {
@@ -1564,5 +1586,27 @@ protocol = peer
         .unwrap();
         let _ = fs::remove_file(&tmp_path);
         assert_eq!(merged.peer_transport, TransportMode::Tls);
+    }
+
+    #[test]
+    fn cli_parses_online_delete_and_overrides_file() {
+        let cli_space = CliArgs::parse_from(["--online-delete", "512"]).unwrap();
+        assert_eq!(cli_space.online_delete, Some(512));
+        let cli_eq = CliArgs::parse_from(["--online-delete=0"]).unwrap();
+        assert_eq!(cli_eq.online_delete, Some(0));
+        assert!(CliArgs::parse_from(["--online-delete"]).is_err());
+        assert!(CliArgs::parse_from(["--online-delete=abc"]).is_err());
+
+        let tmp_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/validator_unit_tmp");
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_path = tmp_dir.join(format!("cli_online_delete_{}.cfg", std::process::id()));
+        fs::write(&tmp_path, "[node_db]\nonline_delete = 4000\n").unwrap();
+        let merged = ValidatorConfig::from_cli_and_file(
+            &CliArgs::parse_from(["--conf", tmp_path.to_str().unwrap(), "--online-delete", "256"])
+                .unwrap(),
+        )
+        .unwrap();
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(merged.node_db.online_delete, Some(256));
     }
 }
