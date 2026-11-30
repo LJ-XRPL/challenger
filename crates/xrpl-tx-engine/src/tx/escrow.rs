@@ -1097,6 +1097,19 @@ impl Transactor for EscrowFinish {
                     let dst_tok_k = Keylet::mptoken(&iss_k.key, &dest_id);
                     if !ctx.view.exists(&dst_tok_k)? {
                         if tx_acct == dest_id {
+                            let Some(sle_dst_acct) = ctx.view.read(&dest_k)? else {
+                                return Ok(TER::TecInternal);
+                            };
+                            let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_dst_acct);
+                            let reserve_ter = check_new_object_reserve_with_delta(
+                                ctx,
+                                &sle_dst_acct,
+                                sponsor.as_ref(),
+                                1,
+                            )?;
+                            if !reserve_ter.is_tes_success() {
+                                return Ok(reserve_ter);
+                            }
                             let ter = crate::tx::lending_assets::mptoken_holder_create(
                                 ctx.view,
                                 ctx.pre_fee_balance,
