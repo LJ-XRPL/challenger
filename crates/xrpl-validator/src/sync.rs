@@ -1169,13 +1169,18 @@ impl SyncEngine {
         overlay: &OverlayHandle,
     ) {
         let acq = self.alloc_acq();
-        let base = ledger_mgr
-            .resident_base_state(header.ledger_seq)
-            .map(|(_, map)| map);
-        let external_base = if base.is_none() {
-            ledger_mgr.external_state_base(header.ledger_seq)
+        let (base, external_base) = if ledger_mgr.uses_bonneville_only_state() {
+            (None, ledger_mgr.external_state_base(header.ledger_seq))
         } else {
-            None
+            let base = ledger_mgr
+                .resident_base_state(header.ledger_seq)
+                .map(|(_, map)| map);
+            let external_base = if base.is_none() {
+                ledger_mgr.external_state_base(header.ledger_seq)
+            } else {
+                None
+            };
+            (base, external_base)
         };
         let local = (!ledger_mgr.is_store_empty()).then(|| ledger_mgr.local_node_source());
         let window = overlay.peers().await.len().max(1);
