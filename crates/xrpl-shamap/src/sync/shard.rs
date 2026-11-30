@@ -423,9 +423,10 @@ struct FrontierWalk<'a> {
 }
 
 impl FrontierWalk<'_> {
-    fn visit(&mut self, slot: &mut BranchSlot, id: SHAMapNodeID, base: Option<&BranchSlot>) {
+    /// Returns `true` if `slot` still has any unresolved (non-pruned) unloaded node.
+    fn visit(&mut self, slot: &mut BranchSlot, id: SHAMapNodeID, base: Option<&BranchSlot>) -> bool {
         match slot {
-            BranchSlot::Empty | BranchSlot::Leaf(_) => {}
+            BranchSlot::Empty | BranchSlot::Leaf(_) => false,
             BranchSlot::Unloaded(hash) => {
                 let hash = **hash;
                 if self
@@ -433,47 +434,55 @@ impl FrontierWalk<'_> {
                     .is_some_and(|ext| ext(id.depth(), id.node_id(), &hash))
                 {
                     self.grafted += 1;
+                    false
                 } else if let Some(shared) = graftable(base, &hash) {
                     *slot = shared;
                     self.grafted += 1;
+                    false
                 } else if let Some(loaded) = self.load_local(&id, &hash) {
                     *slot = loaded;
                     self.loaded_local += 1;
                     // A stored inner node names children that may be stored too.
-                    self.visit(slot, id, base);
+                    self.visit(slot, id, base)
                 } else {
                     self.has_unresolved = true;
                     if self.missing.len() < self.max {
                         self.missing.push((id, hash));
                     }
+                    true
                 }
             }
             BranchSlot::Inner(node) => {
                 if !node.has_unloaded {
-                    return;
+                    return false;
                 }
                 let base_inner = match base {
                     Some(BranchSlot::Inner(base_node)) => {
                         if Arc::ptr_eq(node, base_node) {
-                            return;
+                            return false;
                         }
                         Some(&**base_node)
                     }
                     _ => None,
                 };
                 let inner = InnerNode::make_mut_preserve_hash(node);
+                let mut any_unresolved = false;
                 for branch in 0..BRANCH_FACTOR {
                     if self.missing.len() >= self.max {
                         self.has_unresolved = true;
+                        any_unresolved = true;
                         break;
                     }
                     let Ok(child_id) = id.child(branch as u8) else {
                         continue;
                     };
                     let base_child = base_inner.map(|b| &b.branches[branch]);
-                    self.visit(&mut inner.branches[branch], child_id, base_child);
+                    if self.visit(&mut inner.branches[branch], child_id, base_child) {
+                        any_unresolved = true;
+                    }
                 }
-                inner.refresh_has_unloaded();
+                inner.has_unloaded = any_unresolved;
+                any_unresolved
             }
         }
     }
