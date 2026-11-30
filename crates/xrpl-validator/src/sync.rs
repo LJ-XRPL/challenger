@@ -27,16 +27,24 @@ const SYNC_RETRY_INTERVAL_MS: u64 = 600;
 /// send 1 request immediately to the fastest `have_peer`, then hedge to another peer
 /// every 100ms if no progress arrives (or immediately on `TMReplyError`).
 const TX_SET_HEDGE_INTERVAL_MS: u64 = 100;
+/// Maximum number of peers queried in parallel when a large candidate `TxSet` has many missing nodes.
+const TX_SET_MAX_PARALLEL_PEERS: usize = 3;
 const SYNC_MAX_MISSING_BATCH: usize = 128;
 const SYNC_MAX_ATTEMPTS: u32 = 32;
 const MAX_PENDING_SYNCS: usize = 64;
-/// One outstanding request per peer globally across all ledger fetches (headers and nodes).
+/// One outstanding bulk node request per peer across active ledger fetches.
 #[cfg_attr(not(test), allow(dead_code))]
 const SYNC_INFLIGHT_PER_PEER: usize = 1;
 /// How long a node request may sit unanswered before its ids can be asked again.
 /// Under Bonneville `ExternalBase`, applying a reply takes <2ms, so 2.5s avoids
 /// re-asking in-flight work while cutting worst-case peer-stall recovery by 3.2x.
 const SYNC_FETCH_STALL_MS: u64 = 2_500;
+/// If an `Active` ledger applies zero nodes for this long while a newer live `HeaderOnly`
+/// ledger is waiting, abort the stalled acquisition and jump straight to the live tip.
+const ACTIVE_STALL_PREEMPT_MS: u64 = 5_000;
+/// Hard ceiling on zero-progress time for any `Active` ledger so an orphaned/dead hash
+/// can never pin the single resident slot indefinitely.
+const ACTIVE_HARD_STALL_MS: u64 = 20_000;
 /// Stalled peers automatically recover into the active pool after 15s.
 const STALLED_PEER_DECAY_MS: u64 = 15_000;
 /// Default `query_depth` for wide node batches (stays under the peer's 8,192-node cap).
@@ -175,6 +183,8 @@ enum LedgerSyncStage {
         header: Box<LedgerHeader>,
         queued_batches: VecDeque<AskBatch>,
         started_ms: u64,
+        /// Wall-clock timestamp of the most recent reply that applied `> 0` nodes (or `started_ms`).
+        last_progress_ms: u64,
         /// `true` when syncing a delta against a resident or Bonneville `ExternalBase`
         /// state tree; uses `query_depth = 0` for `LiAsNode` so unchanged subtrees are
         /// pruned at every level instead of pulling 4,096x descendant amplification.
@@ -275,8 +285,11 @@ pub struct SyncEngine {
     fetch: FetchHandle,
     pending_ledgers: HashMap<Hash256, PendingLedgerSync>,
     pending_tx_sets: HashMap<Hash256, PendingTxSetSync>,
-    /// Global per-peer in-flight slot (at most 1 outstanding ledger request per peer).
+    /// Global per-peer in-flight slot for bulk `LiAsNode` / `LiTxNode` requests.
     peer_slots: HashMap<PeerId, PeerSlot>,
+    /// Dedicated fast-lane per-peer slot for tiny `LiBase` header requests so live
+    /// consensus headers are never starved behind bulk state-node fetches.
+    base_slots: HashMap<PeerId, PeerSlot>,
     /// Peers whose last request timed out or errored (`peer_id -> stalled_at_ms`),
     /// deprioritized until they answer or `STALLED_PEER_DECAY_MS` elapses.
     stalled_peers: HashMap<PeerId, u64>,
@@ -316,6 +329,7 @@ impl SyncEngine {
             pending_ledgers: HashMap::new(),
             pending_tx_sets: HashMap::new(),
             peer_slots: HashMap::new(),
+            base_slots: HashMap::new(),
             stalled_peers: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
             peer_versions: HashMap::new(),
@@ -353,7 +367,7 @@ impl SyncEngine {
         }
         let mut peer_slots_sent = 0usize;
         let mut peer_slots_applying = 0usize;
-        for slot in self.peer_slots.values() {
+        for slot in self.peer_slots.values().chain(self.base_slots.values()) {
             match slot.state {
                 PeerSlotState::Sent => peer_slots_sent += 1,
                 PeerSlotState::Applying => peer_slots_applying += 1,
@@ -442,6 +456,7 @@ impl SyncEngine {
         self.peer_ledger_seqs.remove(&peer_id);
         self.stalled_peers.remove(&peer_id);
         self.peer_rtt_ms.remove(&peer_id);
+        self.base_slots.remove(&peer_id);
         if let Some(slot) = self.peer_slots.remove(&peer_id) {
             if slot.state == PeerSlotState::Sent {
                 if let PeerSlotKind::Nodes { acq, batch, .. } = slot.kind {
@@ -925,13 +940,18 @@ impl SyncEngine {
         let hash = ldata.ledger_hash;
         if let Some(err) = ldata.error {
             warn!(%hash, error = ?err, "ledger data reply carried an error");
-            let matched = self
-                .peer_slots
+            let is_base = ldata.info_type == TMLedgerInfoType::LiBase;
+            let slots = if is_base {
+                &mut self.base_slots
+            } else {
+                &mut self.peer_slots
+            };
+            let matched = slots
                 .get(&peer_id)
                 .is_some_and(|slot| Self::slot_matches_reply(slot, hash, ldata.info_type, ldata.request_cookie));
             if matched {
                 self.stalled_peers.insert(peer_id, now_ms);
-                if let Some(slot) = self.peer_slots.remove(&peer_id) {
+                if let Some(slot) = slots.remove(&peer_id) {
                     match slot.kind {
                         PeerSlotKind::Base => {
                             self.send_base_request(hash, now_ms, overlay).await;
@@ -942,7 +962,9 @@ impl SyncEngine {
                         }
                     }
                 }
-                self.dispatch_active_asks(now_ms, overlay).await;
+                if !is_base {
+                    self.dispatch_active_asks(now_ms, overlay).await;
+                }
             }
             return Ok(None);
         }
@@ -950,11 +972,11 @@ impl SyncEngine {
         match ldata.info_type {
             TMLedgerInfoType::LiBase => {
                 self.stalled_peers.remove(&peer_id);
-                let matched = self.peer_slots.get(&peer_id).is_some_and(|slot| {
+                let matched = self.base_slots.get(&peer_id).is_some_and(|slot| {
                     Self::slot_matches_reply(slot, hash, TMLedgerInfoType::LiBase, ldata.request_cookie)
                 });
                 if matched {
-                    if let Some(slot) = self.peer_slots.remove(&peer_id) {
+                    if let Some(slot) = self.base_slots.remove(&peer_id) {
                         self.record_peer_rtt(peer_id, now_ms.saturating_sub(slot.sent_ms));
                     }
                 }
@@ -964,9 +986,6 @@ impl SyncEngine {
                     .get(&hash)
                     .is_some_and(|entry| matches!(entry.stage, LedgerSyncStage::AwaitingBase))
                 {
-                    if matched {
-                        self.dispatch_active_asks(now_ms, overlay).await;
-                    }
                     return Ok(None);
                 }
 
@@ -988,10 +1007,19 @@ impl SyncEngine {
                     seq = header.ledger_seq,
                     "pinned ledger header applied"
                 );
-                if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
+                let is_live = if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
                     entry.ledger_seq = Some(header.ledger_seq);
                     entry.last_request_ms = now_ms;
                     entry.attempts = 0;
+                    !entry.is_backfill
+                } else {
+                    false
+                };
+
+                // Live consensus ledgers immediately preempt any active historical backfill
+                // so recovery never waits behind background ancestor backfill.
+                if is_live && self.resident_tree_count() >= MAX_RESIDENT_SYNC_TREES {
+                    self.preempt_active_backfill();
                 }
 
                 if self.resident_tree_count() < MAX_RESIDENT_SYNC_TREES {
@@ -1010,9 +1038,6 @@ impl SyncEngine {
                     entry.stage = LedgerSyncStage::HeaderOnly {
                         header: Box::new(header),
                     };
-                }
-                if matched {
-                    self.dispatch_active_asks(now_ms, overlay).await;
                 }
                 Ok(None)
             }
@@ -1047,7 +1072,6 @@ impl SyncEngine {
                 if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
                     if matches!(entry.stage, LedgerSyncStage::Active { acq: a, .. } if a == acq) {
                         entry.last_request_ms = now_ms;
-                        entry.attempts = 0;
                     }
                 }
 
@@ -1111,6 +1135,19 @@ impl SyncEngine {
                         self.nodes_applied_total.saturating_add(applied as u64);
                     self.nodes_unused_total =
                         self.nodes_unused_total.saturating_add(unused as u64);
+                    if applied > 0 {
+                        if let Some(entry) = self.pending_ledgers.values_mut().find(|entry| {
+                            matches!(entry.stage, LedgerSyncStage::Active { acq: a, .. } if a == acq)
+                        }) {
+                            entry.attempts = 0;
+                            if let LedgerSyncStage::Active {
+                                last_progress_ms, ..
+                            } = &mut entry.stage
+                            {
+                                *last_progress_ms = now_ms;
+                            }
+                        }
+                    }
                     debug!(?peer, acq, request, applied, unused, "peer reply acknowledged");
                     self.peer_slots.remove(&peer);
                 } else {
@@ -1197,6 +1234,106 @@ impl SyncEngine {
         });
     }
 
+    /// Immediately yields the single resident slot if a historical backfill ledger is `Active`,
+    /// demoting it back to `HeaderOnly` so live consensus recovery never waits behind backfill.
+    fn preempt_active_backfill(&mut self) -> bool {
+        let active_backfill = self.pending_ledgers.iter().find_map(|(&hash, entry)| {
+            if !entry.is_backfill {
+                return None;
+            }
+            if let LedgerSyncStage::Active { acq, .. } = &entry.stage {
+                Some((hash, *acq))
+            } else {
+                None
+            }
+        });
+        let Some((hash, acq)) = active_backfill else {
+            return false;
+        };
+        if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
+            let prev = std::mem::replace(&mut entry.stage, LedgerSyncStage::AwaitingBase);
+            if let LedgerSyncStage::Active { header, .. } = prev {
+                info!(
+                    %hash,
+                    seq = header.ledger_seq,
+                    acq,
+                    "preempting active backfill ledger for live consensus recovery"
+                );
+                entry.stage = LedgerSyncStage::HeaderOnly { header };
+            }
+        }
+        self.clear_slots_for_acq(acq);
+        self.fetch.submit_control(Command::Abort { acq });
+        true
+    }
+
+    /// Aborts a stalled `Active` acquisition when either:
+    /// 1. It is a backfill ledger and any live `HeaderOnly` ledger is waiting,
+    /// 2. It has applied zero nodes for `ACTIVE_STALL_PREEMPT_MS` while a newer live
+    ///    `HeaderOnly` ledger is queued, or
+    /// 3. It has applied zero nodes for `ACTIVE_HARD_STALL_MS` (hard ceiling).
+    fn preempt_stalled_active(&mut self, now_ms: u64) {
+        let newest_live_header_seq = self
+            .pending_ledgers
+            .values()
+            .filter_map(|entry| {
+                if entry.is_backfill {
+                    return None;
+                }
+                match &entry.stage {
+                    LedgerSyncStage::HeaderOnly { header } => Some(header.ledger_seq),
+                    _ => None,
+                }
+            })
+            .max();
+
+        let active_info = self.pending_ledgers.iter().find_map(|(&hash, entry)| {
+            if let LedgerSyncStage::Active {
+                acq,
+                header,
+                last_progress_ms,
+                ..
+            } = &entry.stage
+            {
+                Some((
+                    hash,
+                    *acq,
+                    header.ledger_seq,
+                    *last_progress_ms,
+                    entry.is_backfill,
+                ))
+            } else {
+                None
+            }
+        });
+        let Some((hash, acq, active_seq, last_progress_ms, is_backfill)) = active_info else {
+            return;
+        };
+
+        if is_backfill && newest_live_header_seq.is_some() {
+            self.preempt_active_backfill();
+            return;
+        }
+
+        let stalled_ms = now_ms.saturating_sub(last_progress_ms);
+        let superseded = newest_live_header_seq.is_some_and(|seq| seq > active_seq);
+        if (superseded && stalled_ms >= ACTIVE_STALL_PREEMPT_MS)
+            || stalled_ms >= ACTIVE_HARD_STALL_MS
+        {
+            warn!(
+                %hash,
+                seq = active_seq,
+                acq,
+                stalled_ms,
+                newest_live_header_seq = ?newest_live_header_seq,
+                "aborting stalled active ledger acquisition to unblock sync"
+            );
+            self.pending_ledgers.remove(&hash);
+            self.clear_slots_for_acq(acq);
+            self.fetch.submit_control(Command::Abort { acq });
+        }
+    }
+
     async fn activate_fetch(
         &mut self,
         hash: Hash256,
@@ -1233,6 +1370,7 @@ impl SyncEngine {
                 header: Box::new(header.clone()),
                 queued_batches: VecDeque::new(),
                 started_ms: now_ms,
+                last_progress_ms: now_ms,
                 has_state_base,
             };
         }
@@ -1356,6 +1494,21 @@ impl SyncEngine {
     }
 
     fn expire_stalled_slots(&mut self, now_ms: u64) {
+        let expired_base: Vec<PeerId> = self
+            .base_slots
+            .iter()
+            .filter_map(|(&peer, slot)| {
+                (slot.state == PeerSlotState::Sent
+                    && now_ms.saturating_sub(slot.sent_ms) >= slot.kind.stall_ms())
+                .then_some(peer)
+            })
+            .collect();
+        for peer in expired_base {
+            self.base_slots.remove(&peer);
+            self.stalled_peers.insert(peer, now_ms);
+            self.peer_slot_timeouts_total = self.peer_slot_timeouts_total.saturating_add(1);
+        }
+
         let expired: Vec<(PeerId, PeerSlotKind)> = self
             .peer_slots
             .iter()
@@ -1390,6 +1543,7 @@ impl SyncEngine {
         overlay: &OverlayHandle,
     ) {
         self.expire_stalled_slots(now_ms);
+        self.preempt_stalled_active(now_ms);
 
         // Drop exhausted AwaitingBase entries; never evict HeaderOnly or AwaitingStorage
         // just for waiting in line.
@@ -1470,12 +1624,13 @@ impl SyncEngine {
                 (p.id, (stalled, unknown_seq, self.effective_peer_rtt_ms(p)))
             })
             .collect();
-        let cookie = self.alloc_cookie();
-        let (node_ids, target_peer) = {
+        let dispatches: Vec<(PeerId, Vec<[u8; 33]>)> = {
             let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
                 return;
             };
-            let missing = entry.map.missing_nodes(SYNC_MAX_MISSING_BATCH);
+            let missing = entry
+                .map
+                .missing_nodes(SYNC_MAX_MISSING_BATCH * TX_SET_MAX_PARALLEL_PEERS);
             if missing.is_empty() {
                 return;
             }
@@ -1486,67 +1641,98 @@ impl SyncEngine {
             entry.attempts = entry.attempts.saturating_add(1);
             entry.hint_peers.retain(|p| connected.contains(p));
 
-            // Hedged peer selection:
-            // 1. Lowest-RTT non-stalled converged unasked `hint_peer` (not in `failed_peers`)
-            // 2. Lowest-RTT non-stalled converged unasked connected peer (not in `failed_peers`)
-            // 3. Fallback: cycle across non-failed peers (or all connected peers if exhausted)
+            // Small frontier (root or tail): send to 1 fastest peer and rely on fast hedging.
+            // Larger frontier (medium/large 200-600 tx sets): shard missing nodes across up to
+            // `TX_SET_MAX_PARALLEL_PEERS` fastest converged peers concurrently.
+            let desired_peers = if node_ids.len() <= 16 {
+                1
+            } else {
+                (node_ids.len() / 16).clamp(2, TX_SET_MAX_PARALLEL_PEERS)
+            };
+
             let mut hints_by_rtt = entry.hint_peers.clone();
             hints_by_rtt.sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
             let mut all_by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
             all_by_rtt.sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
 
-            let chosen = hints_by_rtt
+            let mut ordered_candidates: Vec<PeerId> = Vec::with_capacity(peers.len());
+            for id in hints_by_rtt.into_iter().chain(all_by_rtt.iter().copied()) {
+                if !ordered_candidates.contains(&id) {
+                    ordered_candidates.push(id);
+                }
+            }
+
+            let mut chosen: Vec<PeerId> = ordered_candidates
                 .iter()
                 .copied()
-                .find(|p| !entry.failed_peers.contains(p) && !entry.asked_peers.contains(p))
-                .or_else(|| {
-                    all_by_rtt
-                        .iter()
-                        .copied()
-                        .find(|p| !entry.failed_peers.contains(p) && !entry.asked_peers.contains(p))
-                })
-                .or_else(|| {
-                    entry.asked_peers.clear();
-                    let eligible: Vec<PeerId> = all_by_rtt
-                        .iter()
-                        .copied()
-                        .filter(|p| !entry.failed_peers.contains(p))
-                        .collect();
-                    if eligible.is_empty() {
-                        entry.failed_peers.clear();
-                        all_by_rtt.get(attempt % all_by_rtt.len()).copied()
-                    } else {
-                        eligible.get(attempt % eligible.len()).copied()
+                .filter(|p| !entry.failed_peers.contains(p) && !entry.asked_peers.contains(p))
+                .take(desired_peers)
+                .collect();
+
+            if chosen.is_empty() {
+                entry.asked_peers.clear();
+                let eligible: Vec<PeerId> = ordered_candidates
+                    .iter()
+                    .copied()
+                    .filter(|p| !entry.failed_peers.contains(p))
+                    .collect();
+                let pool = if eligible.is_empty() {
+                    entry.failed_peers.clear();
+                    &all_by_rtt
+                } else {
+                    &eligible
+                };
+                if !pool.is_empty() {
+                    let count = desired_peers.min(pool.len());
+                    for i in 0..count {
+                        chosen.push(pool[(attempt + i) % pool.len()]);
                     }
-                });
-            let Some(target) = chosen else {
+                }
+            }
+
+            if chosen.is_empty() {
                 return;
-            };
-            entry.asked_peers.insert(target);
-            entry.sent_by_peer.insert(target, now_ms);
-            (node_ids, target)
+            }
+
+            let chunk_size = node_ids
+                .len()
+                .div_ceil(chosen.len())
+                .min(SYNC_MAX_MISSING_BATCH);
+            let mut out = Vec::with_capacity(chosen.len());
+            for (peer, chunk) in chosen.into_iter().zip(node_ids.chunks(chunk_size)) {
+                entry.asked_peers.insert(peer);
+                entry.sent_by_peer.insert(peer, now_ms);
+                out.push((peer, chunk.to_vec()));
+            }
+            out
         };
 
-        let req = TMGetLedger {
-            itype: TMLedgerInfoType::LiTsCandidate,
-            ltype: None,
-            ledger_hash: Some(hash),
-            ledger_seq: None,
-            node_ids,
-            request_cookie: Some(u64::from(cookie)),
-            query_type: None,
-            query_depth: Some(3),
-        };
-        if overlay.request_ledger(target_peer, req).await.is_ok() {
-            self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+        for (target_peer, node_ids) in dispatches {
+            let cookie = self.alloc_cookie();
+            let req = TMGetLedger {
+                itype: TMLedgerInfoType::LiTsCandidate,
+                ltype: None,
+                ledger_hash: Some(hash),
+                ledger_seq: None,
+                node_ids,
+                request_cookie: Some(u64::from(cookie)),
+                query_type: None,
+                query_depth: Some(3),
+            };
+            if overlay.request_ledger(target_peer, req).await.is_ok() {
+                self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+            }
         }
     }
 
-    /// Orders globally-free peers so responsive, seq-covering, lowest-RTT peers come first.
+    /// Orders free peers for either the fast `LiBase` header lane (`base_lane = true`) or the
+    /// bulk `LiAsNode`/`LiTxNode` lane (`base_lane = false`), ranking responsive, seq-covering,
+    /// lowest-RTT peers first.
     fn ordered_free_peers(
         &mut self,
         peers: &[xrpl_overlay::PeerInfo],
         min_seq: Option<u32>,
+        base_lane: bool,
     ) -> Vec<PeerId> {
         let peer_meta: HashMap<PeerId, (Option<u32>, u64)> = peers
             .iter()
@@ -1555,10 +1741,15 @@ impl SyncEngine {
                 (p.id, (seq, self.effective_peer_rtt_ms(p)))
             })
             .collect();
+        let occupied = if base_lane {
+            &self.base_slots
+        } else {
+            &self.peer_slots
+        };
         let mut free: Vec<PeerId> = peers
             .iter()
             .map(|p| p.id)
-            .filter(|id| !self.peer_slots.contains_key(id))
+            .filter(|id| !occupied.contains_key(id))
             .collect();
         if free.is_empty() {
             return free;
@@ -1582,7 +1773,7 @@ impl SyncEngine {
         free
     }
 
-    /// Sends one `LiBase` header request for `hash` to a single globally-free peer.
+    /// Sends one `LiBase` header request for `hash` on the dedicated fast `base_slots` lane.
     async fn send_base_request(&mut self, hash: Hash256, now_ms: u64, overlay: &OverlayHandle) {
         self.expire_stalled_slots(now_ms);
         let peers = overlay.peers().await;
@@ -1595,7 +1786,7 @@ impl SyncEngine {
             _ => return,
         };
 
-        let ordered = self.ordered_free_peers(&peers, ledger_seq);
+        let ordered = self.ordered_free_peers(&peers, ledger_seq, true);
         let Some(&target_peer) = ordered.first() else {
             return;
         };
@@ -1612,7 +1803,7 @@ impl SyncEngine {
             query_depth: None,
         };
         if overlay.request_ledger(target_peer, req).await.is_ok() {
-            self.peer_slots.insert(
+            self.base_slots.insert(
                 target_peer,
                 PeerSlot {
                     request: cookie,
@@ -1657,7 +1848,7 @@ impl SyncEngine {
             return;
         };
 
-        let free_peers = self.ordered_free_peers(&peers, Some(seq));
+        let free_peers = self.ordered_free_peers(&peers, Some(seq), false);
         if free_peers.is_empty() {
             return;
         }
@@ -2511,5 +2702,140 @@ mod tests {
         }
         assert_eq!(SYNC_FETCH_DEPTH, 1, "depth 3 on a 256-id ask pegs apply");
         assert_eq!(SYNC_INFLIGHT_PER_PEER, 1);
+    }
+
+    #[test]
+    fn live_header_preempts_active_backfill_and_stalled_active() {
+        let mut sync = SyncEngine::new();
+        let backfill_hash = Hash256([0x11; 32]);
+        let live_hash = Hash256([0x22; 32]);
+        let mut backfill_hdr = LedgerHeader::default();
+        backfill_hdr.ledger_seq = 100;
+        let mut live_hdr = LedgerHeader::default();
+        live_hdr.ledger_seq = 105;
+
+        // 1. Active backfill is immediately demoted to HeaderOnly when a live HeaderOnly waits.
+        sync.pending_ledgers.insert(
+            backfill_hash,
+            PendingLedgerSync {
+                ledger_seq: Some(100),
+                stage: LedgerSyncStage::Active {
+                    acq: 1,
+                    header: Box::new(backfill_hdr),
+                    queued_batches: VecDeque::new(),
+                    started_ms: 1_000,
+                    last_progress_ms: 1_000,
+                    has_state_base: true,
+                },
+                last_request_ms: 1_000,
+                attempts: 0,
+                is_backfill: true,
+            },
+        );
+        sync.pending_ledgers.insert(
+            live_hash,
+            PendingLedgerSync {
+                ledger_seq: Some(105),
+                stage: LedgerSyncStage::HeaderOnly {
+                    header: Box::new(live_hdr.clone()),
+                },
+                last_request_ms: 1_050,
+                attempts: 0,
+                is_backfill: false,
+            },
+        );
+        sync.preempt_stalled_active(1_100);
+        assert_eq!(sync.resident_tree_count(), 0);
+        assert!(matches!(
+            sync.pending_ledgers.get(&backfill_hash).map(|e| &e.stage),
+            Some(LedgerSyncStage::HeaderOnly { .. })
+        ));
+
+        // 2. Stalled live Active is aborted after ACTIVE_STALL_PREEMPT_MS when a newer live
+        // HeaderOnly ledger is waiting, but NOT before the threshold.
+        let newer_hash = Hash256([0x33; 32]);
+        let mut newer_hdr = LedgerHeader::default();
+        newer_hdr.ledger_seq = 106;
+        sync.pending_ledgers.insert(
+            live_hash,
+            PendingLedgerSync {
+                ledger_seq: Some(105),
+                stage: LedgerSyncStage::Active {
+                    acq: 2,
+                    header: Box::new(live_hdr),
+                    queued_batches: VecDeque::new(),
+                    started_ms: 2_000,
+                    last_progress_ms: 2_000,
+                    has_state_base: true,
+                },
+                last_request_ms: 2_000,
+                attempts: 0,
+                is_backfill: false,
+            },
+        );
+        sync.pending_ledgers.insert(
+            newer_hash,
+            PendingLedgerSync {
+                ledger_seq: Some(106),
+                stage: LedgerSyncStage::HeaderOnly {
+                    header: Box::new(newer_hdr),
+                },
+                last_request_ms: 3_000,
+                attempts: 0,
+                is_backfill: false,
+            },
+        );
+        sync.preempt_stalled_active(2_000 + ACTIVE_STALL_PREEMPT_MS - 1);
+        assert_eq!(sync.resident_tree_count(), 1);
+        sync.preempt_stalled_active(2_000 + ACTIVE_STALL_PREEMPT_MS);
+        assert_eq!(sync.resident_tree_count(), 0);
+        assert!(!sync.pending_ledgers.contains_key(&live_hash));
+        assert!(sync.pending_ledgers.contains_key(&newer_hash));
+    }
+
+    #[test]
+    fn base_lane_is_not_blocked_by_bulk_peer_slots() {
+        let mut sync = SyncEngine::new();
+        let peer_id = PeerId(7);
+        let (pk, _) = Seed::from_passphrase("base-lane-test")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let peers = vec![xrpl_overlay::PeerInfo {
+            id: peer_id,
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: xrpl_overlay::PeerDirection::Outbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: xrpl_overlay::PeerState::Active,
+            protocol_version: ProtocolVersion::V2_3,
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: Some(100),
+            node_status: None,
+            tracking: xrpl_overlay::TrackingState::Unknown,
+            latency: Some(std::time::Duration::from_millis(12)),
+        }];
+        sync.peer_slots.insert(
+            peer_id,
+            PeerSlot {
+                request: 1,
+                hash: Hash256([0xAA; 32]),
+                kind: PeerSlotKind::Nodes {
+                    acq: 1,
+                    batch: 1,
+                    map: MapKind::State,
+                },
+                sent_ms: 1_000,
+                state: PeerSlotState::Sent,
+            },
+        );
+        // Bulk lane is occupied, but fast LiBase lane is still free for this peer.
+        assert!(sync.ordered_free_peers(&peers, Some(100), false).is_empty());
+        assert_eq!(
+            sync.ordered_free_peers(&peers, Some(100), true),
+            vec![peer_id]
+        );
     }
 }
