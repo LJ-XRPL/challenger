@@ -194,22 +194,62 @@ struct RoundState {
     round_time: ConsensusTimer,
     state: ConsensusState,
     consensus_fail: bool,
+    last_establish_step_ms: u64,
+    close_time_avalanche_rounds: usize,
+}
+
+#[derive(Debug, Clone)]
+enum PhaseState {
+    Open { open_time: ConsensusTimer },
+    Establish(RoundState),
+    Processing(RoundState),
+    Accepted(RoundState),
+}
+
+impl PhaseState {
+    const fn phase(&self) -> ConsensusPhase {
+        match self {
+            Self::Open { .. } => ConsensusPhase::Open,
+            Self::Establish(_) => ConsensusPhase::Establish,
+            Self::Processing(_) => ConsensusPhase::Processing,
+            Self::Accepted(_) => ConsensusPhase::Accepted,
+        }
+    }
+
+    const fn round(&self) -> Option<&RoundState> {
+        match self {
+            Self::Open { .. } => None,
+            Self::Establish(r) | Self::Processing(r) | Self::Accepted(r) => Some(r),
+        }
+    }
+
+    fn round_mut(&mut self) -> Option<&mut RoundState> {
+        match self {
+            Self::Open { .. } => None,
+            Self::Establish(r) | Self::Processing(r) | Self::Accepted(r) => Some(r),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        match self {
+            Self::Open { open_time } => open_time.read_ms(),
+            Self::Establish(r) | Self::Processing(r) | Self::Accepted(r) => r.round_time.read_ms(),
+        }
+    }
 }
 
 /// Deterministic, sans-IO Ripple Consensus Protocol Algorithm (RCPA) state machine.
 #[derive(Debug, Clone)]
 pub struct ConsensusEngine {
     config: ConsensusConfig,
-    phase: ConsensusPhase,
+    phase_state: PhaseState,
     mode: ConsensusMode,
     prev_ledger_id: Hash256,
     prev_ledger: LedgerHeader,
     close_resolution: u8,
     open_txs: TxSet,
     open_pseudo_txs: Vec<Vec<u8>>,
-    open_time: ConsensusTimer,
     now_s: u32,
-    round: Option<RoundState>,
     curr_peer_positions: BTreeMap<[u8; 20], PeerProposal>,
     recent_peer_positions: BTreeMap<[u8; 20], VecDeque<PeerProposal>>,
     acquired: BTreeMap<Hash256, TxSet>,
@@ -229,7 +269,7 @@ pub struct ConsensusEngine {
     validated_seq: u32,
     validated_hash: Option<Hash256>,
     last_clock_offset_s: i64,
-    last_expire_s: u32,
+    last_expire_mono_ms: u64,
     validation_tracker: ValidationTracker,
     validator_signers: Option<BTreeMap<NodePublicKey, NodePublicKey>>,
     fee_vote: (Option<u64>, Option<u64>, Option<u64>),
@@ -251,6 +291,12 @@ impl ConsensusEngine {
         validation_tracker.register_ledger_header(initial_lcl.clone());
 
         let prev_ledger_id = initial_lcl.hash256();
+        let (validated_seq, validated_hash) =
+            if initial_lcl.validated && initial_lcl.ledger_seq > 0 {
+                (initial_lcl.ledger_seq, Some(prev_ledger_id))
+            } else {
+                (0, None)
+            };
         let prev_close_time_s = if initial_lcl.close_time == 0 {
             now_s
         } else {
@@ -270,16 +316,16 @@ impl ConsensusEngine {
 
         Self {
             config,
-            phase: ConsensusPhase::Open,
+            phase_state: PhaseState::Open {
+                open_time: ConsensusTimer::new(now_mono_ms),
+            },
             mode,
             prev_ledger_id,
             prev_ledger: initial_lcl,
             close_resolution,
             open_txs: TxSet::new(),
             open_pseudo_txs: Vec::new(),
-            open_time: ConsensusTimer::new(now_mono_ms),
             now_s,
-            round: None,
             curr_peer_positions: BTreeMap::new(),
             recent_peer_positions: BTreeMap::new(),
             acquired: BTreeMap::new(),
@@ -296,10 +342,10 @@ impl ConsensusEngine {
             peer_unchanged_counter: 0,
             establish_counter: 0,
             last_validation_time_s: 0,
-            validated_seq: 0,
-            validated_hash: None,
+            validated_seq,
+            validated_hash,
             last_clock_offset_s: 0,
-            last_expire_s: now_s,
+            last_expire_mono_ms: now_mono_ms,
             validation_tracker,
             validator_signers: None,
             fee_vote: (None, None, None),
@@ -329,7 +375,7 @@ impl ConsensusEngine {
     /// Returns the current [`ConsensusPhase`].
     #[must_use]
     pub const fn phase(&self) -> ConsensusPhase {
-        self.phase
+        self.phase_state.phase()
     }
 
     /// Returns the current [`ConsensusMode`].
@@ -379,22 +425,23 @@ impl ConsensusEngine {
     /// Returns a snapshot of consensus state for `consensus_info` RPC responses.
     #[must_use]
     pub fn consensus_info(&self) -> ConsensusInfo {
+        let round = self.phase_state.round();
         ConsensusInfo {
-            phase: self.phase,
+            phase: self.phase(),
             mode: self.mode,
             proposing: self.mode == ConsensusMode::Proposing,
             synched: self.mode != ConsensusMode::WrongLedger,
             ledger_seq: self.prev_ledger.ledger_seq.saturating_add(1),
             prev_ledger_hash: self.prev_ledger_id,
-            propose_seq: self.round.as_ref().map(|r| r.position.propose_seq),
+            propose_seq: round.map(|r| r.position.propose_seq),
             peer_proposals: self.curr_peer_positions.len(),
             prev_proposers: self.prev_proposers,
-            disputed_txs: self.round.as_ref().map_or(0, |r| r.disputes.len()),
+            disputed_txs: round.map_or(0, |r| r.disputes.len()),
             close_resolution: self.close_resolution,
             have_time_consensus: self.have_close_time_consensus,
             converge_percent: self.converge_percent,
             prev_round_ms: self.prev_round_time_ms,
-            consensus_state: self.round.as_ref().map(|r| r.state),
+            consensus_state: round.map(|r| r.state),
             validated_ledger_seq: self.validated_seq,
         }
     }
@@ -420,8 +467,8 @@ impl ConsensusEngine {
     /// Returns active disputed transactions for the current `Establish` round.
     #[must_use]
     pub fn disputes(&self) -> Vec<&DisputedTx> {
-        self.round
-            .as_ref()
+        self.phase_state
+            .round()
             .map_or_else(Vec::new, |r| r.disputes.values().collect())
     }
 
@@ -434,9 +481,7 @@ impl ConsensusEngine {
     /// Returns elapsed milliseconds in the active `Open` or `Establish` timer.
     #[must_use]
     pub fn round_elapsed_ms(&self) -> u64 {
-        self.round
-            .as_ref()
-            .map_or_else(|| self.open_time.read_ms(), |r| r.round_time.read_ms())
+        self.phase_state.elapsed_ms()
     }
 
     /// Adds a serialized candidate transaction to the open transaction set.
@@ -527,7 +572,7 @@ impl ConsensusEngine {
             Some(prev_seq.saturating_sub(2)),
             Some(prev_seq.saturating_add(2)),
         );
-        self.last_expire_s = now_s;
+        self.last_expire_mono_ms = now_mono_ms;
 
         let can_propose = proposing && self.config.validator_keys.is_some();
         let mut start_mode = if can_propose {
@@ -581,16 +626,16 @@ impl ConsensusEngine {
         mode: ConsensusMode,
         actions: &mut Vec<ConsensusAction>,
     ) {
-        self.phase = ConsensusPhase::Open;
+        self.phase_state = PhaseState::Open {
+            open_time: ConsensusTimer::new(now_mono_ms),
+        };
         self.set_mode(mode, actions);
         self.now_s = now_s;
         self.prev_ledger_id = prev_ledger_id;
         self.prev_ledger = prev_ledger;
-        self.round = None;
         self.converge_percent = 0;
         self.close_time_avalanche_state = AvalancheState::Init;
         self.have_close_time_consensus = false;
-        self.open_time.reset(now_mono_ms);
         self.curr_peer_positions.clear();
         self.acquired.clear();
         self.requested_tx_sets.clear();
@@ -605,36 +650,29 @@ impl ConsensusEngine {
         );
 
         self.playback_proposals(actions);
-
-        if self.curr_peer_positions.len() > (self.prev_proposers / 2) {
-            let mut sub = self.timer_entry(now_s, now_mono_ms);
-            actions.append(&mut sub);
-        }
     }
 
     /// Handles a periodic consensus timer tick (`rippled::Consensus::timerEntry`).
     pub fn timer_entry(&mut self, now_s: u32, now_mono_ms: u64) -> Vec<ConsensusAction> {
         let mut actions = Vec::new();
         if matches!(
-            self.phase,
-            ConsensusPhase::Accepted | ConsensusPhase::Processing
+            self.phase_state,
+            PhaseState::Accepted(_) | PhaseState::Processing(_)
         ) {
             return actions;
         }
 
         self.now_s = now_s;
-        if now_s
-            >= self
-                .last_expire_s
-                .saturating_add(self.config.parms.validation_freshness_s)
-        {
+        let expire_interval_ms =
+            u64::from(self.config.parms.validation_freshness_s).saturating_mul(1_000);
+        if now_mono_ms.saturating_sub(self.last_expire_mono_ms) >= expire_interval_ms {
             let prev_seq = self.prev_ledger.ledger_seq;
             self.validation_tracker.expire(
                 now_s,
                 Some(prev_seq.saturating_sub(2)),
                 Some(prev_seq.saturating_add(2)),
             );
-            self.last_expire_s = now_s;
+            self.last_expire_mono_ms = now_mono_ms;
         }
         self.check_ledger(now_s, now_mono_ms, &mut actions);
 
@@ -642,7 +680,7 @@ impl ConsensusEngine {
             return actions;
         }
 
-        match self.phase {
+        match self.phase() {
             ConsensusPhase::Open => {
                 self.phase_open(now_s, now_mono_ms, &mut actions);
             }
@@ -701,7 +739,7 @@ impl ConsensusEngine {
             .collect();
         for id in retired {
             self.curr_peer_positions.remove(&id);
-            if let Some(round) = &mut self.round {
+            if let Some(round) = self.phase_state.round_mut() {
                 for dispute in round.disputes.values_mut() {
                     dispute.un_vote(&id);
                 }
@@ -758,8 +796,8 @@ impl ConsensusEngine {
         actions: &mut Vec<ConsensusAction>,
     ) -> bool {
         if matches!(
-            self.phase,
-            ConsensusPhase::Accepted | ConsensusPhase::Processing
+            self.phase_state,
+            PhaseState::Accepted(_) | PhaseState::Processing(_)
         ) {
             return false;
         }
@@ -783,7 +821,7 @@ impl ConsensusEngine {
         }
 
         if prop.is_bow_out() {
-            if let Some(round) = &mut self.round {
+            if let Some(round) = self.phase_state.round_mut() {
                 for dispute in round.disputes.values_mut() {
                     dispute.un_vote(&peer_id);
                 }
@@ -804,7 +842,7 @@ impl ConsensusEngine {
         }
 
         if let Some(tx_set) = self.acquired.get(&pos_hash).cloned() {
-            if self.round.is_some() {
+            if self.phase_state.round().is_some() {
                 self.update_disputes(peer_id, &tx_set, actions);
             }
         } else if self.requested_tx_sets.insert(pos_hash) {
@@ -818,21 +856,20 @@ impl ConsensusEngine {
     pub fn got_tx_set(&mut self, now_s: u32, tx_set: TxSet) -> Vec<ConsensusAction> {
         let mut actions = Vec::new();
         if matches!(
-            self.phase,
-            ConsensusPhase::Accepted | ConsensusPhase::Processing
+            self.phase_state,
+            PhaseState::Accepted(_) | PhaseState::Processing(_)
         ) {
             return actions;
         }
 
         self.now_s = now_s;
         let id = tx_set.id();
-        if self.acquired.contains_key(&id) {
+        if !self.requested_tx_sets.remove(&id) || self.acquired.contains_key(&id) {
             return actions;
         }
         self.acquired.insert(id, tx_set.clone());
-        self.requested_tx_sets.remove(&id);
 
-        if self.round.is_some() {
+        if self.phase_state.round().is_some() {
             let matching_peers: Vec<[u8; 20]> = self
                 .curr_peer_positions
                 .iter()
@@ -853,21 +890,30 @@ impl ConsensusEngine {
         actions
     }
 
-    /// Processes an incoming verified [`SignedValidation`], checking UNL quorum and fork divergence.
+    /// Processes an incoming [`SignedValidation`], verifying its signature first.
     pub fn peer_validation(
         &mut self,
         now_s: u32,
-        mut val: SignedValidation,
+        val: SignedValidation,
     ) -> Result<Vec<ConsensusAction>, ConsensusError> {
         if !val.verify()? {
             return Err(ConsensusError::InvalidValidation(
                 "VAL\\0 signature verification failed".to_owned(),
             ));
         }
+        Ok(self.peer_validation_verified(now_s, val))
+    }
 
+    /// Processes an already-verified [`SignedValidation`] (e.g. parsed via
+    /// [`SignedValidation::from_bytes`]), avoiding duplicate cryptographic verification.
+    pub fn peer_validation_verified(
+        &mut self,
+        now_s: u32,
+        mut val: SignedValidation,
+    ) -> Vec<ConsensusAction> {
         if let Some(signers) = &self.validator_signers {
             let Some(master) = signers.get(&val.signer_pub_key) else {
-                return Ok(Vec::new());
+                return Vec::new();
             };
             val.node_id = master.node_id();
         }
@@ -880,21 +926,24 @@ impl ConsensusEngine {
         let ledger_seq = val.ledger_seq;
         let is_trusted = self.validation_tracker.is_trusted(&val.node_id);
 
-        let status = self.validation_tracker.add(now_s, val);
+        let status = self.validation_tracker.add(now_s, val.clone());
         if status != ValStatus::Current {
             debug!(?status, %ledger_hash, ledger_seq, "ignoring non-current validation");
-            return Ok(actions);
+            return actions;
         }
 
-        if is_trusted && !self.validation_tracker.has_ledger(&ledger_hash) {
-            actions.push(ConsensusAction::AcquireLedger {
-                ledger_hash,
-                ledger_seq: Some(ledger_seq),
-            });
+        if is_trusted {
+            actions.push(ConsensusAction::RelayValidation(val));
+            if !self.validation_tracker.has_ledger(&ledger_hash) {
+                actions.push(ConsensusAction::AcquireLedger {
+                    ledger_hash,
+                    ledger_seq: Some(ledger_seq),
+                });
+            }
         }
 
         self.maybe_emit_ledger_validated(ledger_hash, ledger_seq, &mut actions);
-        Ok(actions)
+        actions
     }
 
     /// Completes `Processing -> Accepted` once `LedgerExecutor` has closed the ledger.
@@ -916,10 +965,10 @@ impl ConsensusEngine {
         mut closed_header: LedgerHeader,
         validation_amendments: Vec<Hash256>,
     ) -> Result<Vec<ConsensusAction>, ConsensusError> {
-        if self.phase != ConsensusPhase::Processing {
+        if self.phase() != ConsensusPhase::Processing {
             return Err(ConsensusError::InvalidPhase {
                 expected: "processing",
-                actual: self.phase,
+                actual: self.phase(),
             });
         }
 
@@ -930,15 +979,26 @@ impl ConsensusEngine {
             .register_ledger_header(closed_header.clone());
 
         self.last_clock_offset_s = median_close_offset(&self.raw_close_times);
-        self.phase = ConsensusPhase::Accepted;
+        let prev_state = std::mem::replace(
+            &mut self.phase_state,
+            PhaseState::Open {
+                open_time: ConsensusTimer::new(0),
+            },
+        );
+        let PhaseState::Processing(round) = prev_state else {
+            unreachable!("checked Processing above");
+        };
+        let consensus_fail = round.consensus_fail;
+        let consensus_hash = Some(round.txns.id());
+        self.phase_state = PhaseState::Accepted(round);
 
         let mut actions = Vec::new();
-        let consensus_fail = self.round.as_ref().is_some_and(|r| r.consensus_fail);
-        let consensus_hash = self.round.as_ref().map(|r| r.txns.id());
-
+        let empty_required_unl =
+            self.config.require_trusted_proposals && self.validation_tracker.unl_size() == 0;
         let should_validate = self.config.proposing
             && self.mode == ConsensusMode::Proposing
             && !consensus_fail
+            && !empty_required_unl
             && self.validation_tracker.can_validate_seq(now_s, ledger_seq);
 
         if should_validate {
@@ -1004,6 +1064,7 @@ impl ConsensusEngine {
         if self.mode == ConsensusMode::WrongLedger && hash == self.prev_ledger_id {
             info!(%hash, seq, "acquired preferred ledger; switching from WrongLedger to SwitchedLedger");
             self.open_pseudo_txs.clear();
+            actions.push(ConsensusAction::SwitchedLedger(header.clone()));
             self.start_round_internal(
                 now_s,
                 now_mono_ms,
@@ -1025,13 +1086,19 @@ impl ConsensusEngine {
         now_mono_ms: u64,
         consensus_delay_ms: Option<u64>,
     ) -> Vec<ConsensusAction> {
+        if matches!(
+            self.phase_state,
+            PhaseState::Processing(_) | PhaseState::Accepted(_)
+        ) {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         self.now_s = now_s;
-        if self.phase == ConsensusPhase::Open {
+        if matches!(self.phase_state, PhaseState::Open { .. }) {
             self.close_ledger(now_s, now_mono_ms, &mut actions);
         }
         let delay = consensus_delay_ms.unwrap_or(100);
-        if let Some(round) = &mut self.round {
+        if let PhaseState::Establish(round) = &mut self.phase_state {
             round.round_time.tick_by(delay);
             round.state = ConsensusState::Yes;
             round.consensus_fail = false;
@@ -1075,7 +1142,7 @@ impl ConsensusEngine {
     /// Evaluates laggard pausing (`rippled::Consensus::shouldPause`).
     #[must_use]
     pub fn should_pause(&self, now_s: u32) -> bool {
-        let Some(round) = &self.round else {
+        let Some(round) = self.phase_state.round() else {
             return false;
         };
         let ahead = self
@@ -1145,7 +1212,7 @@ impl ConsensusEngine {
             warn!(
                 current = %self.prev_ledger_id,
                 preferred = %net_lgr,
-                phase = %self.phase,
+                phase = %self.phase(),
                 mode = %self.mode,
                 "wrong ledger detected"
             );
@@ -1166,13 +1233,15 @@ impl ConsensusEngine {
         let ledger_changed = self.prev_ledger_id != target_lgr_id;
         if ledger_changed {
             self.prev_ledger_id = target_lgr_id;
-            if let Some(round) = &mut self.round {
+            if let Some(round) = self.phase_state.round_mut() {
                 round.disputes.clear();
                 round.compares.clear();
             }
             self.curr_peer_positions.clear();
             self.raw_close_times.peers.clear();
             self.dead_nodes.clear();
+            self.initial_close_time_peers.clear();
+            self.requested_tx_sets.clear();
         }
 
         if self.prev_ledger.hash256() == self.prev_ledger_id {
@@ -1188,6 +1257,7 @@ impl ConsensusEngine {
             .cloned()
         {
             self.open_pseudo_txs.clear();
+            actions.push(ConsensusAction::SwitchedLedger(new_ledger.clone()));
             self.start_round_internal(
                 now_s,
                 now_mono_ms,
@@ -1197,6 +1267,9 @@ impl ConsensusEngine {
                 actions,
             );
         } else {
+            self.phase_state = PhaseState::Open {
+                open_time: ConsensusTimer::new(now_mono_ms),
+            };
             if ledger_changed {
                 self.playback_proposals(actions);
             }
@@ -1236,7 +1309,13 @@ impl ConsensusEngine {
             .validation_tracker
             .trusted_peer_full_count(&self.prev_ledger_id, self_id.as_ref());
 
-        self.open_time.tick(now_mono_ms);
+        let open_time_ms = {
+            let PhaseState::Open { open_time } = &mut self.phase_state else {
+                return;
+            };
+            open_time.tick(now_mono_ms);
+            open_time.read_ms()
+        };
 
         let prev_close_agree = self.prev_ledger.close_agree();
         let prev_ct = self.prev_ledger.close_time;
@@ -1268,7 +1347,7 @@ impl ConsensusEngine {
             proposers_validated,
             i64::try_from(self.prev_round_time_ms).unwrap_or(i64::MAX),
             since_close_ms,
-            self.open_time.read_ms(),
+            open_time_ms,
             idle_interval_ms,
             &self.config.parms,
         ) {
@@ -1277,7 +1356,6 @@ impl ConsensusEngine {
     }
 
     fn close_ledger(&mut self, now_s: u32, now_mono_ms: u64, actions: &mut Vec<ConsensusAction>) {
-        self.phase = ConsensusPhase::Establish;
         self.raw_close_times.self_time = now_s;
         self.peer_unchanged_counter = 0;
         self.establish_counter = 0;
@@ -1299,7 +1377,7 @@ impl ConsensusEngine {
         let mut round_time = ConsensusTimer::new(now_mono_ms);
         round_time.reset(now_mono_ms);
 
-        self.round = Some(RoundState {
+        self.phase_state = PhaseState::Establish(RoundState {
             txns: txns.clone(),
             position: position.clone(),
             disputes: BTreeMap::new(),
@@ -1307,6 +1385,8 @@ impl ConsensusEngine {
             round_time,
             state: ConsensusState::No,
             consensus_fail: false,
+            last_establish_step_ms: 0,
+            close_time_avalanche_rounds: 0,
         });
 
         if let std::collections::btree_map::Entry::Vacant(e) = self.acquired.entry(tx_hash) {
@@ -1349,18 +1429,17 @@ impl ConsensusEngine {
         now_mono_ms: u64,
         actions: &mut Vec<ConsensusAction>,
     ) {
-        self.peer_unchanged_counter += 1;
-        self.establish_counter += 1;
-
         let denom = self
             .prev_round_time_ms
             .max(self.config.parms.av_min_consensus_time_ms)
             .max(1);
 
-        let round_ms = {
-            let round = self.round.as_mut().expect("round must be set in Establish");
+        let (round_ms, last_step_ms) = {
+            let PhaseState::Establish(round) = &mut self.phase_state else {
+                return;
+            };
             round.round_time.tick(now_mono_ms);
-            round.round_time.read_ms()
+            (round.round_time.read_ms(), round.last_establish_step_ms)
         };
 
         self.converge_percent =
@@ -1370,13 +1449,30 @@ impl ConsensusEngine {
             return;
         }
 
-        self.update_our_positions(now_s, actions);
+        let step_ms = self
+            .config
+            .parms
+            .ledger_granularity_ms
+            .min(self.config.parms.ledger_min_consensus_ms)
+            .max(1);
+        if round_ms.saturating_sub(last_step_ms) >= step_ms {
+            if let PhaseState::Establish(round) = &mut self.phase_state {
+                round.last_establish_step_ms = round_ms;
+                round.close_time_avalanche_rounds += 1;
+            }
+            self.peer_unchanged_counter += 1;
+            self.establish_counter += 1;
+            self.update_our_positions(now_s, actions);
+        }
 
         if self.should_pause(now_s) || !self.have_consensus(actions) {
             return;
         }
 
-        let state = self.round.as_ref().map_or(ConsensusState::No, |r| r.state);
+        let state = self
+            .phase_state
+            .round()
+            .map_or(ConsensusState::No, |r| r.state);
         if state == ConsensusState::Yes && !self.have_close_time_consensus {
             return;
         }
@@ -1384,15 +1480,19 @@ impl ConsensusEngine {
         self.prev_proposers = self.curr_peer_positions.len();
         self.prev_round_time_ms = round_ms;
 
-        let consensus_fail = self
-            .round
-            .as_ref()
-            .is_some_and(|r| r.state != ConsensusState::Yes);
+        let consensus_fail = state != ConsensusState::Yes;
         self.emit_close_ledger(consensus_fail, actions);
     }
 
     fn emit_close_ledger(&mut self, consensus_fail: bool, actions: &mut Vec<ConsensusAction>) {
-        let Some(round) = &mut self.round else {
+        let prev_state = std::mem::replace(
+            &mut self.phase_state,
+            PhaseState::Open {
+                open_time: ConsensusTimer::new(0),
+            },
+        );
+        let PhaseState::Establish(mut round) = prev_state else {
+            self.phase_state = prev_state;
             return;
         };
         round.consensus_fail = consensus_fail;
@@ -1437,10 +1537,11 @@ impl ConsensusEngine {
             decoded
         };
 
-        self.phase = ConsensusPhase::Processing;
+        let tx_set = round.txns.clone();
+        self.phase_state = PhaseState::Processing(round);
         actions.push(ConsensusAction::CloseLedger(CloseLedgerRequest {
             parent_header: self.prev_ledger.clone(),
-            tx_set: round.txns.clone(),
+            tx_set,
             ordered_txs,
             close_time,
             close_time_agreed,
@@ -1466,7 +1567,7 @@ impl ConsensusEngine {
             }
         }
 
-        if let Some(round) = &mut self.round {
+        if let Some(round) = self.phase_state.round_mut() {
             for peer_id in &stale_peers {
                 for dispute in round.disputes.values_mut() {
                     dispute.un_vote(peer_id);
@@ -1476,7 +1577,7 @@ impl ConsensusEngine {
         }
 
         let mut our_new_set: Option<TxSet> = None;
-        if let Some(round) = &mut self.round {
+        if let Some(round) = self.phase_state.round_mut() {
             let mut mutable_set: Option<TxSet> = None;
             for (&tx_id, dispute) in &mut round.disputes {
                 if dispute.update_vote(self.converge_percent, proposing, &parms) {
@@ -1496,7 +1597,7 @@ impl ConsensusEngine {
         let mut consensus_close_time = 0u32;
         self.have_close_time_consensus = false;
 
-        let our_raw_ct = self.round.as_ref().map_or(0, |r| {
+        let our_raw_ct = self.phase_state.round().map_or(0, |r| {
             round_close_time(r.position.close_time, self.close_resolution)
         });
 
@@ -1504,14 +1605,21 @@ impl ConsensusEngine {
             self.have_close_time_consensus = true;
             consensus_close_time = our_raw_ct;
         } else {
+            let ct_rounds = self
+                .phase_state
+                .round()
+                .map_or(0, |r| r.close_time_avalanche_rounds);
             let (needed_weight, new_state) = parms.get_needed_weight(
                 self.close_time_avalanche_state,
                 self.converge_percent,
-                self.establish_counter,
+                ct_rounds,
                 parms.av_min_rounds,
             );
             if let Some(s) = new_state {
                 self.close_time_avalanche_state = s;
+                if let Some(round) = self.phase_state.round_mut() {
+                    round.close_time_avalanche_rounds = 0;
+                }
             }
 
             let mut participants = self.curr_peer_positions.len();
@@ -1537,7 +1645,7 @@ impl ConsensusEngine {
         }
 
         if our_new_set.is_none() {
-            if let Some(round) = &self.round {
+            if let Some(round) = self.phase_state.round() {
                 if consensus_close_time
                     != round_close_time(round.position.close_time, self.close_resolution)
                     || round.position.is_stale(our_cutoff)
@@ -1550,7 +1658,7 @@ impl ConsensusEngine {
         if let Some(new_set) = our_new_set {
             let new_id = new_set.id();
             let (is_bow_out, updated_pos) = {
-                let round = self.round.as_mut().expect("round set");
+                let round = self.phase_state.round_mut().expect("round set");
                 round.txns = new_set.clone();
                 round
                     .position
@@ -1599,7 +1707,9 @@ impl ConsensusEngine {
 
     fn have_consensus(&mut self, actions: &mut Vec<ConsensusAction>) -> bool {
         let solo_self_unl = self.is_solo_self_unl();
-        let Some(round) = &mut self.round else {
+        let empty_required_unl =
+            self.config.require_trusted_proposals && self.validation_tracker.unl_size() == 0;
+        let Some(round) = self.phase_state.round_mut() else {
             return false;
         };
         let our_pos = round.position.position;
@@ -1635,7 +1745,7 @@ impl ConsensusEngine {
                 (agree + disagree, agree, proposing)
             };
 
-        let state = check_consensus(
+        let mut state = check_consensus(
             self.prev_proposers,
             effective_proposers,
             effective_agree,
@@ -1646,6 +1756,9 @@ impl ConsensusEngine {
             &self.config.parms,
             effective_proposing,
         );
+        if empty_required_unl && state == ConsensusState::Yes {
+            state = ConsensusState::No;
+        }
         round.state = state;
 
         match state {
@@ -1668,7 +1781,7 @@ impl ConsensusEngine {
 
     fn leave_consensus(&mut self, actions: &mut Vec<ConsensusAction>) {
         if self.mode == ConsensusMode::Proposing {
-            let bow_out_prop = if let Some(round) = &mut self.round {
+            let bow_out_prop = if let Some(round) = self.phase_state.round_mut() {
                 if !round.position.is_bow_out() {
                     round.position.bow_out(self.now_s);
                     Some(round.position.clone())
@@ -1689,7 +1802,7 @@ impl ConsensusEngine {
     }
 
     fn create_disputes(&mut self, other: &TxSet, actions: &mut Vec<ConsensusAction>) {
-        let Some(round) = &mut self.round else {
+        let Some(round) = self.phase_state.round_mut() else {
             return;
         };
         if !round.compares.insert(other.id()) {
@@ -1736,14 +1849,14 @@ impl ConsensusEngine {
         actions: &mut Vec<ConsensusAction>,
     ) {
         let needs_create = self
-            .round
-            .as_ref()
+            .phase_state
+            .round()
             .is_some_and(|r| !r.compares.contains(&other.id()));
         if needs_create {
             self.create_disputes(other, actions);
         }
 
-        let Some(round) = &mut self.round else {
+        let Some(round) = self.phase_state.round_mut() else {
             return;
         };
         for dispute in round.disputes.values_mut() {
@@ -1996,7 +2109,7 @@ mod tests {
         assert_eq!(engine.phase(), ConsensusPhase::Establish);
         assert!(engine.should_pause(now + 10));
         // Once max_consensus_ms elapses, should_pause becomes false
-        if let Some(round) = &mut engine.round {
+        if let Some(round) = engine.phase_state.round_mut() {
             round.round_time.tick_by(20_000);
         }
         assert!(!engine.should_pause(now + 10));
@@ -2592,5 +2705,176 @@ mod tests {
 
         let _ = engine.timer_entry(104, 5_000);
         assert_eq!(engine.round_elapsed_ms(), 2_000);
+    }
+
+    #[test]
+    fn establish_granularity_gating_prevents_50ms_avalanche_acceleration() {
+        let (pk, sk) = make_key("gran-self");
+        let (peer1_pk, peer1_sk) = make_key("gran-peer-1");
+        let (peer2_pk, peer2_sk) = make_key("gran-peer-2");
+        let genesis = make_genesis();
+        let cfg = ConsensusConfig {
+            validator_keys: Some((pk, sk)),
+            parms: ConsensusParms {
+                ledger_idle_interval_ms: 2_000,
+                enforce_resolution_idle_floor: false,
+                ..ConsensusParms::default()
+            },
+            trusted_unl: vec![pk, peer1_pk, peer2_pk],
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: None,
+        };
+        let mut engine = ConsensusEngine::new(cfg, genesis.clone(), 100, 0);
+        let raw_tx = make_valid_tx(1, 1);
+        engine.submit_open_tx(raw_tx.clone()).unwrap();
+        let mut our_set = TxSet::new();
+        our_set.insert_raw(raw_tx).unwrap();
+        let _ = engine.timer_entry(102, 2_000);
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+
+        // Peer 1 agrees with us, Peer 2 proposes empty set (2/3 = 66% < 80% -> stays Establish)
+        let p1 = PeerProposal::sign_new(
+            Proposal::new_initial(
+                peer1_pk.node_id(),
+                genesis.hash256(),
+                our_set.id(),
+                100,
+                102,
+            ),
+            &peer1_pk,
+            &peer1_sk,
+        )
+        .unwrap();
+        let p2 = PeerProposal::sign_new(
+            Proposal::new_initial(
+                peer2_pk.node_id(),
+                genesis.hash256(),
+                Hash256::ZERO,
+                100,
+                102,
+            ),
+            &peer2_pk,
+            &peer2_sk,
+        )
+        .unwrap();
+        let _ = engine.peer_proposal(102, p1).unwrap();
+        let _ = engine.peer_proposal(102, p2).unwrap();
+        let _ = engine.got_tx_set(102, TxSet::new());
+
+        // 20 ticks at 50ms spacing over 1 second (round_ms = 2000..2950):
+        // must only step establish_counter ONCE (at round_ms = 2000), not 20 times!
+        for i in 0..20u64 {
+            let mono = 4_000 + i * 50;
+            let _ = engine.timer_entry(104, mono);
+        }
+        assert_eq!(engine.phase(), ConsensusPhase::Establish);
+        assert_eq!(engine.establish_counter, 1);
+        assert_eq!(engine.close_time_avalanche_state(), AvalancheState::Init);
+
+        // Next tick at round_ms = 3000 (>= 1000ms after 2000ms) advances by 1
+        let _ = engine.timer_entry(105, 5_000);
+        assert_eq!(engine.establish_counter, 2);
+    }
+
+    #[test]
+    fn handle_wrong_ledger_emits_switched_ledger_on_consecutive_switches() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..5)
+            .map(|i| make_key(&format!("sw-consec-{i}")))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let genesis = make_genesis();
+
+        let mut l2a = genesis.clone();
+        l2a.ledger_seq = 2;
+        l2a.parent_hash = genesis.hash;
+        l2a.account_hash = [0x11; 32];
+        l2a.close_time = 110;
+        l2a.update_hash();
+
+        let mut l2b = genesis.clone();
+        l2b.ledger_seq = 2;
+        l2b.parent_hash = genesis.hash;
+        l2b.account_hash = [0x22; 32];
+        l2b.close_time = 110;
+        l2b.update_hash();
+
+        let mut l3b = l2b.clone();
+        l3b.ledger_seq = 3;
+        l3b.parent_hash = l2b.hash;
+        l3b.account_hash = [0x33; 32];
+        l3b.close_time = 120;
+        l3b.update_hash();
+
+        let mut l4b = l3b.clone();
+        l4b.ledger_seq = 4;
+        l4b.parent_hash = l3b.hash;
+        l4b.account_hash = [0x44; 32];
+        l4b.close_time = 130;
+        l4b.update_hash();
+
+        let now = 200u32;
+        let cfg = ConsensusConfig {
+            validator_keys: Some((keys[4].0, keys[4].1.clone())),
+            parms: ConsensusParms::default(),
+            trusted_unl: unl,
+            proposing: true,
+            require_trusted_proposals: true,
+            validation_cookie: 1,
+            quorum_override: None,
+        };
+        let mut engine = ConsensusEngine::new(cfg, genesis, now - 10, 1_000);
+        engine.register_ledger_header(l2b.clone());
+        engine.register_ledger_header(l3b.clone());
+        engine.register_ledger_header(l4b.clone());
+        let _ = engine.start_round(now, 2_000, l2a.hash256(), l2a, &[], true);
+
+        let send_vals = |eng: &mut ConsensusEngine, seq: u32, hash: Hash256, t: u32| {
+            for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+                let v = SignedValidation::build_and_sign(
+                    &ValidationPayload {
+                        ledger_seq: seq,
+                        ledger_hash: hash,
+                        signing_time: t,
+                        is_full: true,
+                        consensus_hash: None,
+                        close_time: Some(t),
+                        cookie: Some(idx as u64 + 1),
+                        validated_hash: None,
+                        load_fee: None,
+                        server_version: None,
+                        base_fee_drops: None,
+                        reserve_base_drops: None,
+                        reserve_increment_drops: None,
+                        amendments: None,
+                    },
+                    pk,
+                    sk,
+                )
+                .unwrap();
+                let _ = eng.peer_validation(t, v).unwrap();
+            }
+        };
+
+        // First switch: Proposing -> SwitchedLedger (onto l2b)
+        send_vals(&mut engine, 2, l2b.hash256(), now);
+        let acts1 = engine.timer_entry(now + 1, 3_000);
+        assert_eq!(engine.mode(), ConsensusMode::SwitchedLedger);
+        assert!(acts1
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l2b.hash256())));
+
+        // Second consecutive switch: SwitchedLedger -> SwitchedLedger (onto l4b)
+        // ModeChanged does NOT fire, but SwitchedLedger(l4b) MUST fire!
+        send_vals(&mut engine, 4, l4b.hash256(), now + 2);
+        let acts2 = engine.timer_entry(now + 2, 4_000);
+        assert_eq!(engine.mode(), ConsensusMode::SwitchedLedger);
+        assert!(!acts2
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::ModeChanged { .. })));
+        assert!(acts2
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l4b.hash256())));
     }
 }

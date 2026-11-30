@@ -258,7 +258,7 @@ async fn standalone_tx_suite_and_96_amendments_parity() {
         tx.set_u32(sf::SEQUENCE, seq).unwrap();
         let (blob, id) = sign_single_blob(tx, &gpk, &gsk);
         let entry = submit_and_wait(&h, &blob, &id).await;
-        assert_eq!(entry["meta"]["TransactionResult"], "tesSUCCESS");
+        assert_eq!(entry["metaData"]["TransactionResult"], "tesSUCCESS");
     }
 
     // 3. Gateway AccountSet DefaultRipple + Alice TrustSet + IOU Payment + OfferCreate + OfferCancel
@@ -505,7 +505,7 @@ async fn submit_expect_success(
     let (blob, id) = sign_single_blob(tx, pk, sk);
     let entry = submit_and_wait(h, &blob, &id).await;
     assert_eq!(
-        entry["meta"]["TransactionResult"], "tesSUCCESS",
+        entry["metaData"]["TransactionResult"], "tesSUCCESS",
         "transaction type {tx_type} did not succeed: {entry}"
     );
 }
@@ -1074,6 +1074,7 @@ fn mark_validated_ignores_unacquired_tip_and_walks_past_4096() {
     let dir = TempClusterDir::new("mark_val_4100");
     let mut cfg = ValidatorConfig::default_for_standalone();
     cfg.resolved_node_db_path = dir.0.clone();
+    cfg.node_db.online_delete = Some(0);
     cfg.start_fresh = true;
 
     let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
@@ -1123,6 +1124,7 @@ fn restart_without_validated_dat_does_not_promote_unvalidated_tip() {
     let dir = TempClusterDir::new("no_validated_dat");
     let mut cfg = ValidatorConfig::default_for_standalone();
     cfg.resolved_node_db_path = dir.0.clone();
+    cfg.node_db.online_delete = Some(0);
     cfg.start_fresh = true;
 
     let l1_hash;
@@ -1764,7 +1766,7 @@ async fn five_validator_tls_consensus_tx_submission_and_catchup() {
     fund_tx.set_u32(sf::SEQUENCE, 1).unwrap();
     let (blob1, id1) = sign_single_blob(fund_tx, &gpk, &gsk);
     let entry1 = submit_and_wait(&handles_4[0], &blob1, &id1).await;
-    assert_eq!(entry1["meta"]["TransactionResult"], "tesSUCCESS");
+    assert_eq!(entry1["metaData"]["TransactionResult"], "tesSUCCESS");
 
     let alice_seq = query_account_seq(&handles_4[1], &aid).await;
     let mut pay_tx = STObject::new();
@@ -1782,7 +1784,7 @@ async fn five_validator_tls_consensus_tx_submission_and_catchup() {
     pay_tx.set_u32(sf::SEQUENCE, alice_seq).unwrap();
     let (blob2, id2) = sign_single_blob(pay_tx, &apk, &ask);
     let entry2 = submit_and_wait(&handles_4[2], &blob2, &id2).await;
-    assert_eq!(entry2["meta"]["TransactionResult"], "tesSUCCESS");
+    assert_eq!(entry2["metaData"]["TransactionResult"], "tesSUCCESS");
 
     let conv4 = wait_cluster_converged(&handles_4, 4, 30).await;
     let base_seq = conv4[0]["ledger_index"].as_u64().unwrap() as u32;

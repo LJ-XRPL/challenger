@@ -971,14 +971,15 @@ impl SyncEngine {
 
         match ldata.info_type {
             TMLedgerInfoType::LiBase => {
-                self.stalled_peers.remove(&peer_id);
                 let matched = self.base_slots.get(&peer_id).is_some_and(|slot| {
                     Self::slot_matches_reply(slot, hash, TMLedgerInfoType::LiBase, ldata.request_cookie)
                 });
-                if matched {
-                    if let Some(slot) = self.base_slots.remove(&peer_id) {
-                        self.record_peer_rtt(peer_id, now_ms.saturating_sub(slot.sent_ms));
-                    }
+                if !matched {
+                    debug!(%hash, ?peer_id, "ignoring unsolicited or stale LiBase reply");
+                    return Ok(None);
+                }
+                if let Some(slot) = self.base_slots.remove(&peer_id) {
+                    self.record_peer_rtt(peer_id, now_ms.saturating_sub(slot.sent_ms));
                 }
 
                 if !self
@@ -993,12 +994,12 @@ impl SyncEngine {
                     Ok(v) => v,
                     Err(e) => {
                         warn!(%hash, error = %e, "ignoring malformed LiBase response");
-                        if matched {
-                            self.send_base_request(hash, now_ms, overlay).await;
-                        }
+                        self.stalled_peers.insert(peer_id, now_ms);
+                        self.send_base_request(hash, now_ms, overlay).await;
                         return Ok(None);
                     }
                 };
+                self.stalled_peers.remove(&peer_id);
                 let state_root = state_root_wire.map(ToOwned::to_owned);
                 let tx_root = tx_root_wire.map(ToOwned::to_owned);
 
@@ -1123,7 +1124,11 @@ impl SyncEngine {
                 request,
                 applied,
                 unused,
+                bad_peer,
             } => {
+                if bad_peer {
+                    self.stalled_peers.insert(peer, now_ms);
+                }
                 // Only clear the peer's slot if this ack matches the exact active request;
                 // a stale acknowledgement must never clear a newer slot.
                 let matches_slot = self.peer_slots.get(&peer).is_some_and(|slot| {
@@ -1436,6 +1441,10 @@ impl SyncEngine {
             return Ok(None);
         };
         if ldata.error.is_some() {
+            if entry.sent_by_peer.remove(&peer_id).is_none() {
+                debug!(%hash, ?peer_id, "ignoring unsolicited TxSet error from unqueried peer");
+                return Ok(None);
+            }
             // Immediate failover: mark this peer as lacking the TxSet and ask another
             // peer right away (0 ms) without resetting `attempts`.
             entry.failed_peers.insert(peer_id);
@@ -2134,8 +2143,24 @@ mod tests {
             .await;
 
         // Deliver LiBase with state root so coordinator detaches branches 0 and 1.
-        let base_reply =
-            TMLedgerData::from_ledger_base(&header, Some(&state_map), Some(&tx_map), None).unwrap();
+        let base_cookie = sync.alloc_cookie();
+        sync.base_slots.insert(
+            peer,
+            PeerSlot {
+                request: base_cookie,
+                hash,
+                kind: PeerSlotKind::Base,
+                sent_ms: 100,
+                state: PeerSlotState::Sent,
+            },
+        );
+        let base_reply = TMLedgerData::from_ledger_base(
+            &header,
+            Some(&state_map),
+            Some(&tx_map),
+            Some(base_cookie),
+        )
+        .unwrap();
         sync.handle_ledger_data(peer, base_reply, 110, &mut dst, &overlay)
             .await
             .unwrap();
@@ -2290,6 +2315,7 @@ mod tests {
                 request: 10,
                 applied: 3,
                 unused: 0,
+                bad_peer: false,
             },
             110,
             &dst,
@@ -2306,6 +2332,7 @@ mod tests {
                 request: 19,
                 applied: 1,
                 unused: 0,
+                bad_peer: false,
             },
             115,
             &dst,
@@ -2367,6 +2394,7 @@ mod tests {
                 request: 20,
                 applied: 2,
                 unused: 0,
+                bad_peer: false,
             },
             135,
             &dst,
@@ -2441,11 +2469,22 @@ mod tests {
         // Deliver LiBase headers for all 57 ledgers.
         for hdr in &headers[1..] {
             let snap = src.get_snapshot(&hdr.hash256()).unwrap().unwrap();
+            let base_cookie = sync.alloc_cookie();
+            sync.base_slots.insert(
+                connected_peer,
+                PeerSlot {
+                    request: base_cookie,
+                    hash: hdr.hash256(),
+                    kind: PeerSlotKind::Base,
+                    sent_ms: 100,
+                    state: PeerSlotState::Sent,
+                },
+            );
             let base = TMLedgerData::from_ledger_base(
                 &snap.header,
                 Some(&snap.state_map),
                 Some(&snap.tx_map),
-                None,
+                Some(base_cookie),
             )
             .unwrap();
             sync.handle_ledger_data(connected_peer, base, 110, &mut dst, &overlay)
@@ -2600,11 +2639,22 @@ mod tests {
                 .await;
 
             // Feed LiBase (with state/tx root wire bytes) and drive coordinator to Finished.
+            let base_cookie = sync.alloc_cookie();
+            sync.base_slots.insert(
+                peer,
+                PeerSlot {
+                    request: base_cookie,
+                    hash: hash2,
+                    kind: PeerSlotKind::Base,
+                    sent_ms: 100,
+                    state: PeerSlotState::Sent,
+                },
+            );
             let base = TMLedgerData::from_ledger_base(
                 &snap2.header,
                 Some(&snap2.state_map),
                 Some(&snap2.tx_map),
-                None,
+                Some(base_cookie),
             )
             .unwrap();
             sync.handle_ledger_data(peer, base, 110, &mut dst, &overlay)
@@ -2837,5 +2887,235 @@ mod tests {
             sync.ordered_free_peers(&peers, Some(100), true),
             vec![peer_id]
         );
+    }
+
+    #[tokio::test]
+    async fn corrupt_reply_isolates_peer_without_failing_acquisition() {
+        use std::time::Duration;
+        use xrpl_overlay::messages::TMLedgerNode;
+        use xrpl_shamap::SHAMapNodeID;
+
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        let mut k0 = [0u8; 32];
+        k0[0] = 0x01;
+        state_map.insert(k0, vec![0xAA; 64]).unwrap();
+        state_map.set_immutable();
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx_map.set_immutable();
+
+        let mut header = LedgerHeader {
+            ledger_seq: 42,
+            drops: 100_000_000_000,
+            parent_hash: [7u8; 32],
+            tx_hash: tx_map.root_hash(),
+            account_hash: state_map.root_hash(),
+            parent_close_time: 100,
+            close_time: 110,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: true,
+        };
+        header.update_hash();
+        let hash = header.hash256();
+
+        let mut sync = SyncEngine::new();
+        let mut dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("dst genesis");
+        let (pk, sk) = Seed::from_passphrase("corrupt-peer-isolation")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, _rx) =
+            OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+        let bad_peer = PeerId(10);
+        let good_peer = PeerId(11);
+        sync.start_acquire_ledger(hash, Some(42), 100, &dst, &overlay)
+            .await;
+
+        // Deliver LiBase without root nodes so coordinator enters AwaitingRoot.
+        let base_cookie = sync.alloc_cookie();
+        sync.base_slots.insert(
+            good_peer,
+            PeerSlot {
+                request: base_cookie,
+                hash,
+                kind: PeerSlotKind::Base,
+                sent_ms: 100,
+                state: PeerSlotState::Sent,
+            },
+        );
+        let base_reply =
+            TMLedgerData::from_ledger_base(&header, None, None, Some(base_cookie)).unwrap();
+        sync.handle_ledger_data(good_peer, base_reply, 110, &mut dst, &overlay)
+            .await
+            .unwrap();
+
+        // Wait for coordinator to ask for the state root.
+        let (acq, root_batch) = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), sync.next_fetch_event())
+                .await
+                .expect("timed out waiting for root AskBatch")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { acq, mut batches } = ev {
+                break (acq, batches.remove(0));
+            }
+        };
+
+        // Bad peer sends a corrupt root node (valid leaf wire format, wrong hash).
+        let bad_cookie = sync.alloc_cookie();
+        sync.peer_slots.insert(
+            bad_peer,
+            PeerSlot {
+                request: bad_cookie,
+                hash,
+                kind: PeerSlotKind::Nodes {
+                    acq,
+                    batch: root_batch.id,
+                    map: root_batch.map,
+                },
+                sent_ms: 120,
+                state: PeerSlotState::Sent,
+            },
+        );
+        let mut wrong_leaf = vec![0xBB; 64];
+        wrong_leaf.extend_from_slice(&[0x99; 32]);
+        wrong_leaf.push(xrpl_shamap::WIRE_TYPE_ACCOUNT_STATE);
+        let bad_reply = TMLedgerData {
+            ledger_hash: hash,
+            ledger_seq: 42,
+            info_type: TMLedgerInfoType::LiAsNode,
+            nodes: vec![TMLedgerNode {
+                nodeid: Some(SHAMapNodeID::root().to_bytes().to_vec()),
+                nodedata: wrong_leaf,
+                id: None,
+                depth: None,
+            }],
+            request_cookie: Some(bad_cookie),
+            error: None,
+        };
+        sync.handle_ledger_data(bad_peer, bad_reply, 130, &mut dst, &overlay)
+            .await
+            .unwrap();
+
+        // Coordinator must emit ReplyAcked { bad_peer: true } instead of Failed.
+        let ack = tokio::time::timeout(Duration::from_secs(2), sync.next_fetch_event())
+            .await
+            .expect("timed out waiting for ReplyAcked")
+            .expect("coordinator closed");
+        match &ack {
+            FetchEvent::ReplyAcked {
+                peer,
+                bad_peer: is_bad,
+                applied,
+                unused,
+                ..
+            } => {
+                assert_eq!(*peer, bad_peer);
+                assert!(*is_bad);
+                assert_eq!(*applied, 0);
+                assert!(*unused >= 1);
+            }
+            other => panic!("expected ReplyAcked, got {:?}", std::mem::discriminant(other)),
+        }
+        sync.handle_fetch_event(ack, 140, &dst, &overlay).await;
+        assert!(sync.stalled_peers.contains_key(&bad_peer));
+        assert_eq!(sync.resident_tree_count(), 1);
+
+        // Next AskBatch re-asks for the root; good_peer supplies valid root + completes fetch.
+        let retry_batch = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), sync.next_fetch_event())
+                .await
+                .expect("timed out waiting for retry AskBatch")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { mut batches, .. } = ev {
+                break batches.remove(0);
+            }
+        };
+        let good_cookie = sync.alloc_cookie();
+        sync.peer_slots.insert(
+            good_peer,
+            PeerSlot {
+                request: good_cookie,
+                hash,
+                kind: PeerSlotKind::Nodes {
+                    acq,
+                    batch: retry_batch.id,
+                    map: retry_batch.map,
+                },
+                sent_ms: 150,
+                state: PeerSlotState::Sent,
+            },
+        );
+        let ids: Vec<SHAMapNodeID> = retry_batch
+            .ids
+            .iter()
+            .map(|b| SHAMapNodeID::from_bytes(b).unwrap())
+            .collect();
+        let good_nodes = TMLedgerData::from_shamap_nodes(
+            hash,
+            42,
+            TMLedgerInfoType::LiAsNode,
+            &state_map,
+            &ids,
+            2,
+            true,
+        )
+        .unwrap()
+        .with_request_cookie(Some(good_cookie));
+        sync.handle_ledger_data(good_peer, good_nodes, 160, &mut dst, &overlay)
+            .await
+            .unwrap();
+
+        let finished = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), sync.next_fetch_event())
+                .await
+                .expect("timed out waiting for Finished")
+                .expect("coordinator closed");
+            if let FetchEvent::Finished(f) = ev {
+                break *f;
+            }
+        };
+        assert_eq!(finished.hash, hash);
+        overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unsolicited_tx_set_error_does_not_burn_attempts() {
+        let mut sync = SyncEngine::new();
+        let mut dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("dst genesis");
+        let (pk, sk) = Seed::from_passphrase("unsolicited-txset-err")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, _rx) =
+            OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+        let tx_set_hash = Hash256([0x55; 32]);
+        let unqueried_peer = PeerId(2);
+        sync.start_acquire_tx_set(tx_set_hash, 100, &overlay).await;
+        let attempts_before = sync.pending_tx_sets.get(&tx_set_hash).unwrap().attempts;
+
+        let unsolicited_err = TMLedgerData {
+            ledger_hash: tx_set_hash,
+            ledger_seq: 0,
+            info_type: TMLedgerInfoType::LiTsCandidate,
+            nodes: Vec::new(),
+            request_cookie: None,
+            error: Some(TMReplyError::ReNoNode),
+        };
+        sync.handle_ledger_data(unqueried_peer, unsolicited_err, 110, &mut dst, &overlay)
+            .await
+            .unwrap();
+
+        let entry = sync.pending_tx_sets.get(&tx_set_hash).unwrap();
+        assert_eq!(entry.attempts, attempts_before);
+        assert!(!entry.failed_peers.contains(&unqueried_peer));
+        overlay.shutdown().await;
     }
 }

@@ -10,6 +10,7 @@ use xrpl_tx_engine::{calculate_base_fee_tx, feature_ids, ApplyFlags, OpenView, R
 const BASE_LEVEL: u128 = 256;
 const MIN_ESCALATION: u128 = BASE_LEVEL * 500;
 const CAPACITY: usize = 1024;
+const MAX_PER_ACCOUNT: usize = 10;
 const RETRIES: u8 = 6;
 
 #[derive(Debug)]
@@ -54,8 +55,14 @@ impl TxQueue {
         }
     }
 
-    pub(crate) fn set_last_closed_count(&mut self, count: usize) {
+    pub(crate) fn update_from_closed_ledger(&mut self, count: usize, mut fee_levels: Vec<u128>) {
         self.target = count.max(self.floor);
+        if fee_levels.is_empty() {
+            self.median_level = MIN_ESCALATION;
+        } else {
+            fee_levels.sort_unstable();
+            self.median_level = fee_levels[fee_levels.len() / 2].max(MIN_ESCALATION);
+        }
     }
 
     /// Computes live `rippled`-compatible `fee` RPC metrics for the current open ledger.
@@ -152,14 +159,37 @@ impl TxQueue {
         {
             return TER::TelCanNotQueue;
         }
+        let mut replaced = false;
         if let Some((&old_id, old)) = self.txs.iter().find(|(_, old)| old.identity == identity) {
             if level <= old.level.saturating_mul(125) / 100 {
                 return TER::TelCanNotQueueFee;
             }
             self.txs.remove(&old_id);
+            replaced = true;
+        }
+        if !replaced {
+            let acct_count = self
+                .txs
+                .values()
+                .filter(|old| old.identity.0 == identity.0)
+                .count();
+            if acct_count >= MAX_PER_ACCOUNT {
+                return TER::TelCanNotQueueFull;
+            }
         }
         if self.txs.len() == CAPACITY {
-            return TER::TelCanNotQueueFull;
+            let Some((min_id, min_level)) = self
+                .txs
+                .iter()
+                .min_by_key(|(&h, q)| (q.level, h))
+                .map(|(&h, q)| (h, q.level))
+            else {
+                return TER::TelCanNotQueueFull;
+            };
+            if level <= min_level.saturating_mul(125) / 100 {
+                return TER::TelCanNotQueueFull;
+            }
+            self.txs.remove(&min_id);
         }
         self.txs.insert(
             id,
@@ -203,5 +233,74 @@ impl TxQueue {
             tx.ttl -= 1;
             self.txs.insert(id, tx);
         }
+    }
+
+    pub(crate) fn requeue_unattempted(&mut self, id: Hash256, tx: QueuedTx) {
+        if self.txs.len() < CAPACITY {
+            self.txs.insert(id, tx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_codec::{serialize, TransactionType};
+    use xrpl_tx_engine::{FeeSettings, Rules};
+
+    fn make_tx(acct: u8, seq: u32, fee_drops: u64) -> (Hash256, STObject, Vec<u8>) {
+        let mut obj = STObject::new();
+        obj.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
+        obj.set_account(sf::ACCOUNT, AccountId([acct; 20])).unwrap();
+        obj.set_u32(sf::SEQUENCE, seq).unwrap();
+        obj.set_amount(sf::FEE, STAmount::xrp(fee_drops).unwrap())
+            .unwrap();
+        let raw = serialize(&obj).unwrap();
+        let mut id = [0u8; 32];
+        id[0] = acct;
+        id[1..5].copy_from_slice(&seq.to_be_bytes());
+        id[5..13].copy_from_slice(&fee_drops.to_be_bytes());
+        (Hash256(id), obj, raw)
+    }
+
+    #[test]
+    fn tx_queue_evicts_lowest_fee_when_full_and_preserves_ttl_on_requeue_unattempted() {
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let mut q = TxQueue::new(false);
+
+        // Fill queue to CAPACITY across distinct accounts (respecting MAX_PER_ACCOUNT)
+        for i in 0..CAPACITY {
+            let acct = (i / MAX_PER_ACCOUNT) as u8;
+            let seq = (i % MAX_PER_ACCOUNT) as u32 + 1;
+            let fee = if i == 0 { 100 } else { 200 };
+            let (id, obj, raw) = make_tx(acct, seq, fee);
+            assert_eq!(q.enqueue(&view, id, &obj, raw), TER::TerQueued);
+        }
+        assert_eq!(q.txs.len(), CAPACITY);
+
+        // Fee <= 125% of min (100 * 125 / 100 = 125) is rejected when full
+        let (low_id, low_obj, low_raw) = make_tx(0xFE, 1, 125);
+        assert_eq!(
+            q.enqueue(&view, low_id, &low_obj, low_raw),
+            TER::TelCanNotQueueFull
+        );
+
+        // Fee > 125% of min (126 > 125) evicts the lowest-fee entry
+        let (hi_id, hi_obj, hi_raw) = make_tx(0xFF, 1, 126);
+        assert_eq!(q.enqueue(&view, hi_id, &hi_obj, hi_raw), TER::TerQueued);
+        assert_eq!(q.txs.len(), CAPACITY);
+        assert!(q.txs.contains_key(&hi_id));
+
+        // requeue_unattempted preserves ttl while retry decrements it
+        let drained = q.drain(&view);
+        let (id_a, item_a, _) = drained.into_iter().next().unwrap();
+        let orig_ttl = item_a.ttl;
+        q.requeue_unattempted(id_a, item_a);
+        assert_eq!(q.txs.get(&id_a).unwrap().ttl, orig_ttl);
+
+        let item_b = q.txs.remove(&id_a).unwrap();
+        q.retry(id_a, item_b);
+        assert_eq!(q.txs.get(&id_a).unwrap().ttl, orig_ttl - 1);
     }
 }

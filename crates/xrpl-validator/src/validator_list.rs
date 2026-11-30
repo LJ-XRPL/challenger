@@ -278,10 +278,36 @@ impl ValidatorList {
     pub(crate) fn clear_expired(&mut self, now: u32) -> bool {
         if self.expires != 0 && now >= self.expires {
             self.expires = 0;
+            self.listed.clear();
             true
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_crypto::{KeyType, Seed};
+
+    #[test]
+    fn clear_expired_clears_listed_validators() {
+        let (pk, _) = Seed::from_passphrase("vl-exp-val")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut vl = ValidatorList::new(None);
+        vl.listed.insert(pk);
+        vl.expires = 1_000;
+
+        assert!(!vl.clear_expired(999));
+        assert!(vl.listed.contains(&pk));
+        assert_eq!(vl.keys(&[], 999).len(), 1);
+
+        assert!(vl.clear_expired(1_000));
+        assert!(vl.listed.is_empty());
+        assert_eq!(vl.expires, 0);
+        assert!(vl.keys(&[], 1_000).is_empty());
     }
 }
 

@@ -190,6 +190,8 @@ pub(crate) enum FetchEvent {
         applied: usize,
         /// Nodes that were duplicates, orphans or unusable.
         unused: usize,
+        /// `true` if the peer supplied corrupt or hash-mismatched nodes.
+        bad_peer: bool,
     },
     /// Batches ready to be asked of peers.
     Asks {
@@ -417,8 +419,8 @@ enum WorkerMsg {
         map: MapKind,
         branch: u8,
         cause: ReportCause,
-        outcome: Result<ShardApply, SHAMapError>,
-        frontier: ShardFrontier,
+        outcome: Result<ShardApply, (SHAMapError, usize)>,
+        frontier: Option<ShardFrontier>,
     },
     Sealed {
         acq: u64,
@@ -526,7 +528,7 @@ fn worker_main(
                     branch,
                     cause: ReportCause::Adopted,
                     outcome: Ok(ShardApply::default()),
-                    frontier,
+                    frontier: Some(frontier),
                 }
             }
             WorkerCmd::Apply {
@@ -536,25 +538,41 @@ fn worker_main(
                 reply,
                 nodes,
             } => {
+                let node_count = nodes.len();
                 let Some(entry) = shards.get_mut(&(acq, map, branch)) else {
+                    if out
+                        .send(Inbox::Worker(WorkerMsg::Report {
+                            acq,
+                            map,
+                            branch,
+                            cause: ReportCause::Applied(reply),
+                            outcome: Ok(ShardApply {
+                                rejected: node_count,
+                                ..ShardApply::default()
+                            }),
+                            frontier: None,
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
                     continue;
                 };
                 #[cfg(test)]
                 if let Some(probe) = &probe {
                     probe(map, branch);
                 }
-                let outcome = entry.shard.apply(nodes, NodeEncoding::Wire);
-                let frontier = if outcome.is_ok() {
-                    shard_frontier(
-                        &mut entry.shard,
-                        entry.local.as_ref(),
-                        &mut entry.checked_missing,
-                        local_hits,
-                        local_neg_cache_hits,
-                    )
-                } else {
-                    ShardFrontier::default()
-                };
+                let outcome = entry
+                    .shard
+                    .apply(nodes, NodeEncoding::Wire)
+                    .map_err(|e| (e, node_count));
+                let frontier = Some(shard_frontier(
+                    &mut entry.shard,
+                    entry.local.as_ref(),
+                    &mut entry.checked_missing,
+                    local_hits,
+                    local_neg_cache_hits,
+                ));
                 WorkerMsg::Report {
                     acq,
                     map,
@@ -609,7 +627,7 @@ fn worker_main(
                             branch,
                             cause: ReportCause::SealRefused,
                             outcome: Ok(ShardApply::default()),
-                            frontier,
+                            frontier: Some(frontier),
                         }
                     }
                 }
@@ -679,6 +697,13 @@ struct PendingReply {
     waiting: usize,
     applied: usize,
     unused: usize,
+    bad_peer: bool,
+}
+
+enum RootOutcome {
+    Installed,
+    Ignored,
+    Rejected,
 }
 
 enum Pump {
@@ -721,17 +746,8 @@ impl Acquisition {
             return Ok(());
         }
         if let Some(wire) = wire {
-            match tree.add_root_node_wire(&wire) {
-                Ok(()) => {}
-                Err(e @ SHAMapError::HashMismatch { .. }) => {
-                    return Err(format!(
-                        "{} root does not hash to the header: {e}",
-                        map.name()
-                    ));
-                }
-                Err(e) => {
-                    warn!(hash = %self.hash, error = %e, map = map.name(), "root node in the header reply is unusable");
-                }
+            if let Err(e) = tree.add_root_node_wire(&wire) {
+                warn!(hash = %self.hash, error = %e, map = map.name(), "root node in the header reply is unusable");
             }
         }
         if tree.is_empty() {
@@ -789,26 +805,24 @@ impl Acquisition {
         Ok(())
     }
 
-    /// Handles a root node that arrived in a node reply. `Ok(true)` if it was installed.
+    /// Handles a root node that arrived in a node reply.
     fn root_arrived(
         &mut self,
         map: MapKind,
         wire: &[u8],
         workers: &[WorkerLink],
-    ) -> Result<bool, String> {
+    ) -> Result<RootOutcome, String> {
         let idx = map.index();
-        let mismatch =
-            |e: &SHAMapError| format!("{} root does not hash to the header: {e}", map.name());
         match std::mem::replace(&mut self.maps[idx], MapState::Gone) {
             MapState::AwaitingRoot(mut tree) => match tree.add_root_node_wire(wire) {
                 Ok(()) => {
                     self.detach(map, tree, workers)?;
-                    Ok(true)
+                    Ok(RootOutcome::Installed)
                 }
-                Err(e @ SHAMapError::HashMismatch { .. }) => Err(mismatch(&e)),
-                Err(_) => {
+                Err(e) => {
+                    warn!(hash = %self.hash, map = map.name(), error = %e, "rejecting bad root node from peer");
                     self.maps[idx] = MapState::AwaitingRoot(tree);
-                    Ok(false)
+                    Ok(RootOutcome::Rejected)
                 }
             },
             MapState::Detached { root, branches } => {
@@ -816,8 +830,11 @@ impl Acquisition {
                 let checked = root.check_root_wire(wire);
                 self.maps[idx] = MapState::Detached { root, branches };
                 match checked {
-                    Err(e @ SHAMapError::HashMismatch { .. }) => Err(mismatch(&e)),
-                    _ => Ok(false),
+                    Err(e) => {
+                        warn!(hash = %self.hash, map = map.name(), error = %e, "rejecting bad duplicate root node from peer");
+                        Ok(RootOutcome::Rejected)
+                    }
+                    Ok(()) => Ok(RootOutcome::Ignored),
                 }
             }
             MapState::Attached(tree) => {
@@ -825,15 +842,17 @@ impl Acquisition {
                 self.maps[idx] = MapState::Attached(tree);
                 match DecodedNode::from_wire_bytes(wire) {
                     Ok(decoded) if decoded.hash() != expected => {
-                        Err(mismatch(&SHAMapError::HashMismatch {
-                            expected,
-                            actual: decoded.hash(),
-                        }))
+                        warn!(hash = %self.hash, map = map.name(), "rejecting mismatched root node from peer");
+                        Ok(RootOutcome::Rejected)
                     }
-                    _ => Ok(false),
+                    Err(e) => {
+                        warn!(hash = %self.hash, map = map.name(), error = %e, "rejecting malformed root node from peer");
+                        Ok(RootOutcome::Rejected)
+                    }
+                    Ok(_) => Ok(RootOutcome::Ignored),
                 }
             }
-            MapState::Gone => Ok(false),
+            MapState::Gone => Ok(RootOutcome::Ignored),
         }
     }
 
@@ -858,6 +877,7 @@ impl Acquisition {
         self.next_reply += 1;
         let mut applied = 0usize;
         let mut unused = 0usize;
+        let mut bad_peer = false;
 
         let mut groups: Vec<Vec<(SHAMapNodeID, Vec<u8>)>> =
             (0..BRANCH_FACTOR).map(|_| Vec::new()).collect();
@@ -868,10 +888,13 @@ impl Acquisition {
             };
             if id.is_root() {
                 // The root goes in on this thread, before any of its children is routed.
-                if self.root_arrived(map, &node.nodedata, workers)? {
-                    applied += 1;
-                } else {
-                    unused += 1;
+                match self.root_arrived(map, &node.nodedata, workers)? {
+                    RootOutcome::Installed => applied += 1,
+                    RootOutcome::Ignored => unused += 1,
+                    RootOutcome::Rejected => {
+                        unused += 1;
+                        bad_peer = true;
+                    }
                 }
             } else {
                 groups[select_branch(0, id.node_id()) as usize].push((id, node.nodedata));
@@ -914,6 +937,7 @@ impl Acquisition {
                 request,
                 applied,
                 unused,
+                bad_peer,
             }));
         }
         self.replies.insert(
@@ -925,6 +949,7 @@ impl Acquisition {
                 waiting,
                 applied,
                 unused,
+                bad_peer,
             },
         );
         Ok(None)
@@ -946,9 +971,9 @@ impl Acquisition {
         map: MapKind,
         branch: u8,
         cause: &ReportCause,
-        outcome: Result<ShardApply, SHAMapError>,
-        frontier: ShardFrontier,
-    ) -> Result<Option<FetchEvent>, String> {
+        outcome: Result<ShardApply, (SHAMapError, usize)>,
+        frontier: Option<ShardFrontier>,
+    ) -> Option<FetchEvent> {
         if let MapState::Detached { branches, .. } = &mut self.maps[map.index()] {
             if let Some(BranchState::Owned(owned)) = branches.get_mut(branch as usize) {
                 match cause {
@@ -957,35 +982,52 @@ impl Acquisition {
                     }
                     ReportCause::SealRefused => owned.sealing = false,
                 }
-                owned.complete = frontier.complete;
-                owned.frontier = frontier.missing;
+                if let Some(frontier) = frontier {
+                    owned.complete = frontier.complete;
+                    owned.frontier = frontier.missing;
+                }
             }
         }
-        let done = outcome
-            .map_err(|e| format!("{} branch {branch} refused a node: {e}", map.name()))?;
         let ReportCause::Applied(seq) = cause else {
-            return Ok(None);
+            return None;
         };
         let Some(pending) = self.replies.get_mut(seq) else {
-            return Ok(None);
+            return None;
         };
-        pending.applied += done.applied;
-        pending.unused += done.duplicates + done.orphaned + done.rejected;
+        match outcome {
+            Ok(done) => {
+                pending.applied += done.applied;
+                pending.unused += done.duplicates + done.orphaned + done.rejected;
+            }
+            Err((e, rejected)) => {
+                warn!(
+                    hash = %self.hash,
+                    peer = ?pending.peer,
+                    map = map.name(),
+                    branch,
+                    error = %e,
+                    "rejecting corrupt shard reply from peer"
+                );
+                pending.unused += rejected;
+                pending.bad_peer = true;
+            }
+        }
         pending.waiting = pending.waiting.saturating_sub(1);
         if pending.waiting > 0 {
-            return Ok(None);
+            return None;
         }
         let Some(pending) = self.replies.remove(seq) else {
-            return Ok(None);
+            return None;
         };
         self.release_batch(pending.batch);
-        Ok(Some(FetchEvent::ReplyAcked {
+        Some(FetchEvent::ReplyAcked {
             acq: self.acq,
             peer: pending.peer,
             request: pending.request,
             applied: pending.applied,
             unused: pending.unused,
-        }))
+            bad_peer: pending.bad_peer,
+        })
     }
 
     fn on_sealed(
@@ -1267,6 +1309,7 @@ impl Coordinator {
                 request: job.request,
                 applied: 0,
                 unused: job.nodes.len(),
+                bad_peer: false,
             });
             return;
         };
@@ -1293,15 +1336,10 @@ impl Coordinator {
                 let Some(fetch) = self.fetches.get_mut(&acq) else {
                     return;
                 };
-                match fetch.on_report(map, branch, &cause, outcome, frontier) {
-                    Err(reason) => self.fail(acq, reason),
-                    Ok(ack) => {
-                        if let Some(ack) = ack {
-                            self.emit(ack);
-                        }
-                        self.advance(acq);
-                    }
+                if let Some(ack) = fetch.on_report(map, branch, &cause, outcome, frontier) {
+                    self.emit(ack);
                 }
+                self.advance(acq);
             }
             WorkerMsg::Sealed {
                 acq,

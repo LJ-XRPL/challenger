@@ -416,7 +416,7 @@ impl DisputedTx {
         }
 
         if peers_unchanged < parms.av_stalled_rounds
-            && (proposing && self.current_vote_counter < parms.av_stalled_rounds)
+            && (!proposing || self.current_vote_counter < parms.av_stalled_rounds)
         {
             return false;
         }
@@ -537,5 +537,24 @@ mod tests {
         assert!(d3.set_vote([0; 20], false));
         assert!(d3.update_vote(250, true, &parms));
         assert!(!d3.our_vote());
+    }
+
+    #[test]
+    fn disputed_tx_stalled_when_observing_requires_peers_unchanged() {
+        let parms = ConsensusParms::default();
+        let mut d = DisputedTx::new(Hash256([0xBB; 32]), vec![1, 2, 3], false);
+        for i in 0..9u8 {
+            d.set_vote([i; 20], true);
+        }
+        d.set_vote([9; 20], false);
+        // Advance through Init -> Mid -> Late -> Stuck while observing (proposing = false)
+        for pct in [50, 50, 85, 85, 200, 200, 250, 250] {
+            let _ = d.update_vote(pct, false, &parms);
+        }
+        assert_eq!(d.avalanche_state(), AvalancheState::Stuck);
+        // Must NOT stall when observing with peers_unchanged < av_stalled_rounds
+        assert!(!d.stalled(&parms, false, 0));
+        assert!(!d.stalled(&parms, false, parms.av_stalled_rounds - 1));
+        assert!(d.stalled(&parms, false, parms.av_stalled_rounds));
     }
 }

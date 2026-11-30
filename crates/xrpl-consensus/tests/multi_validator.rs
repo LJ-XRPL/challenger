@@ -327,6 +327,7 @@ fn process_actions_single(
                     val,
                 });
             }
+            ConsensusAction::RelayValidation(_) | ConsensusAction::SwitchedLedger(_) => {}
             ConsensusAction::LedgerValidated {
                 ledger_hash,
                 ledger_seq,

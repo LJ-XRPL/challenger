@@ -84,6 +84,18 @@ impl SeqEnforcer {
         self.largest
     }
 
+    /// Returns `true` if `try_advance` would accept `seq` at `now_s` without mutating state.
+    #[must_use]
+    pub const fn can_advance(&self, now_s: u32, seq: u32, expires_s: u32) -> bool {
+        let effective_largest =
+            if self.initialized && now_s > self.when_s.saturating_add(expires_s) {
+                0
+            } else {
+                self.largest
+            };
+        seq > effective_largest
+    }
+
     /// Attempts to advance the sequence watermark to `seq` at `now_s`.
     ///
     /// Resets the watermark if `now_s > when_s + expires_s`. Returns `false` if
@@ -545,22 +557,14 @@ impl ValidationTracker {
         let seq = val.ledger_seq;
         let ledger_hash = val.ledger_hash;
 
-        // Track in by_seq for Byzantine duplicate/conflict inspection
-        let seq_map = self.by_seq.entry(seq).or_default();
-        self.by_seq_last_access.insert(seq, now_s);
-
-        if let Some(existing) = seq_map.get(&node_id) {
-            let diff = existing.signing_time.abs_diff(val.signing_time);
-            if diff > self.parms.validation_valid_wall_s && val.signing_time > existing.signing_time
-            {
-                seq_map.insert(node_id, val.clone());
-            }
-        } else {
-            seq_map.insert(node_id, val.clone());
-        }
-
-        let enforcer = self.seq_enforcers.entry(node_id).or_default();
-        if !enforcer.try_advance(now_s, seq, self.parms.validation_set_expires_s) {
+        // Check `by_seq` conflicts before mutating `seq_map`, `seq_enforcers`, or `by_ledger`.
+        let can_advance = self
+            .seq_enforcers
+            .get(&node_id)
+            .map_or(seq > 0, |e| {
+                e.can_advance(now_s, seq, self.parms.validation_set_expires_s)
+            });
+        if !can_advance {
             if let Some(tracked) = self.by_seq.get(&seq).and_then(|m| m.get(&node_id)) {
                 if tracked.ledger_seq == seq {
                     if tracked.ledger_hash != ledger_hash
@@ -576,34 +580,33 @@ impl ValidationTracker {
             return ValStatus::BadSeq;
         }
 
+        // Validate `signing_time` ordering before mutating `seq_enforcers` / `by_ledger`.
+        let old_current = self.current.get(&node_id).cloned();
+        if let Some(ref old) = old_current {
+            if val.signing_time <= old.signing_time {
+                return ValStatus::Stale;
+            }
+        }
+
+        let seq_map = self.by_seq.entry(seq).or_default();
+        self.by_seq_last_access.insert(seq, now_s);
+        seq_map.insert(node_id, val.clone());
+
+        let enforcer = self.seq_enforcers.entry(node_id).or_default();
+        let _ = enforcer.try_advance(now_s, seq, self.parms.validation_set_expires_s);
+
         self.by_ledger
             .entry(ledger_hash)
             .or_default()
             .insert(node_id, val.clone());
         self.by_ledger_last_access.insert(ledger_hash, now_s);
 
-        if let Some(old) = self.current.get(&node_id).cloned() {
-            if val.signing_time > old.signing_time {
-                self.current.insert(node_id, val.clone());
-                if val.trusted {
-                    self.insert_trie_for(
-                        node_id,
-                        seq,
-                        ledger_hash,
-                        Some((old.ledger_seq, old.ledger_hash)),
-                    );
-                }
-                ValStatus::Current
-            } else {
-                ValStatus::Stale
-            }
-        } else {
-            self.current.insert(node_id, val.clone());
-            if val.trusted {
-                self.insert_trie_for(node_id, seq, ledger_hash, None);
-            }
-            ValStatus::Current
+        self.current.insert(node_id, val.clone());
+        if val.trusted {
+            let old = old_current.map(|o| (o.ledger_seq, o.ledger_hash));
+            self.insert_trie_for(node_id, seq, ledger_hash, old);
         }
+        ValStatus::Current
     }
 
     fn insert_trie_for(
@@ -635,13 +638,10 @@ impl ValidationTracker {
                 self.acquiring.remove(&(seq, hash));
             }
         }
-        if let Some(history) = self.build_history(&hash) {
+        if let Some(history) = self.last_ledger.remove(&node_id) {
             self.trie.remove(&history, 1);
-        }
-        if let Some(last) = self.last_ledger.get(&node_id) {
-            if last.id == hash {
-                self.last_ledger.remove(&node_id);
-            }
+        } else if let Some(history) = self.build_history(&hash) {
+            self.trie.remove(&history, 1);
         }
     }
 
@@ -654,6 +654,27 @@ impl ValidationTracker {
                 _ => false,
             }
         };
+
+        // Prune `stale_current` BEFORE `known_ledgers` so trie removal has intact histories.
+        let stale_current: Vec<([u8; 20], u32, Hash256, bool)> = self
+            .current
+            .iter()
+            .filter_map(|(&node_id, val)| {
+                if !is_current_validation(&self.parms, now_s, val.signing_time, val.seen_time) {
+                    Some((node_id, val.ledger_seq, val.ledger_hash, val.trusted))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (node_id, seq, hash, trusted) in stale_current {
+            self.current.remove(&node_id);
+            if trusted {
+                self.remove_trie_for(node_id, seq, hash);
+            } else {
+                self.last_ledger.remove(&node_id);
+            }
+        }
 
         let expired_ledgers: Vec<Hash256> = self
             .by_ledger_last_access
@@ -691,26 +712,6 @@ impl ValidationTracker {
         for seq in expired_seqs {
             self.by_seq.remove(&seq);
             self.by_seq_last_access.remove(&seq);
-        }
-
-        let stale_current: Vec<([u8; 20], u32, Hash256, bool)> = self
-            .current
-            .iter()
-            .filter_map(|(&node_id, val)| {
-                if !is_current_validation(&self.parms, now_s, val.signing_time, val.seen_time) {
-                    Some((node_id, val.ledger_seq, val.ledger_hash, val.trusted))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (node_id, seq, hash, trusted) in stale_current {
-            self.current.remove(&node_id);
-            if trusted {
-                self.remove_trie_for(node_id, seq, hash);
-            } else {
-                self.last_ledger.remove(&node_id);
-            }
         }
 
         self.acquiring.retain(|&(seq, hash), peers| {
@@ -1449,5 +1450,35 @@ mod tests {
         assert_eq!(tracker.trusted_full_count(&l2_hash), 3);
         assert_eq!(tracker.trusted_peer_full_count(&l2_hash, Some(&self_id)), 2);
         assert_eq!(tracker.trusted_peer_full_count(&l2_hash, None), 3);
+    }
+
+    #[test]
+    fn expire_cleans_trie_even_when_known_ledgers_expire_in_same_call() {
+        let (pk, sk) = make_key("trie-exp-0", KeyType::Secp256k1);
+        let mut tracker = ValidationTracker::new(vec![pk], ConsensusParms::default());
+        let genesis = make_header(1, [0u8; 32], 100);
+        let l2 = make_header(2, genesis.hash, 110);
+        let l3 = make_header(3, l2.hash, 120);
+        tracker.register_ledger_header(genesis);
+        tracker.register_ledger_header(l2.clone());
+        tracker.register_ledger_header(l3.clone());
+
+        let t0 = 1_000u32;
+        let v = SignedValidation::build_and_sign(
+            &make_payload(3, l3.hash256(), t0, true, 1),
+            &pk,
+            &sk,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(t0, v), ValStatus::Current);
+        assert_eq!(tracker.get_preferred(&l2), Some((2, l2.hash256())));
+        assert_eq!(tracker.get_nodes_after(&l2, &l2.hash256()), 1);
+
+        // Single expire call past both validation_valid_early_s (180s) and validation_set_expires_s (600s)
+        // must remove trie support using last_ledger before/despite known_ledgers eviction.
+        tracker.expire(t0 + 700, None, None);
+        assert!(tracker.current_validations().is_empty());
+        assert_eq!(tracker.get_preferred(&l2), None);
+        assert_eq!(tracker.get_nodes_after(&l2, &l2.hash256()), 0);
     }
 }

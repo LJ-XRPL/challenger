@@ -101,6 +101,8 @@ pub enum ConsensusAction {
     CloseLedger(CloseLedgerRequest),
     /// Broadcast our signed `STValidation` (`TMValidation`, `VAL\0`).
     BroadcastValidation(SignedValidation),
+    /// Relay a newly received current, trusted peer validation (`TMValidation`).
+    RelayValidation(SignedValidation),
     /// A ledger reached `>= 80%` UNL full validation quorum.
     LedgerValidated {
         /// Canonical `LWR\0` ledger hash.
@@ -115,6 +117,8 @@ pub enum ConsensusAction {
         /// Target ledger sequence if known.
         ledger_seq: Option<u32>,
     },
+    /// Switched working prior ledger (`prev_ledger`) to a different ledger header.
+    SwitchedLedger(LedgerHeader),
     /// Consensus operating mode changed.
     ModeChanged {
         /// Previous mode.

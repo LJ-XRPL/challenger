@@ -11,7 +11,9 @@ use std::time::Instant;
 
 #[cfg(test)]
 use xrpl_bonneville::{CompactOptions, CompactStats, CompactionJob, CompactionOutput};
-use xrpl_bonneville::{FlatState, FlatStateConfig, FlatStateError, HashIndexMode, NodeId};
+use xrpl_bonneville::{
+    FlatState, FlatStateConfig, FlatStateError, HashIndexMode, NodeId, StateSnapshot,
+};
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     CloseLedgerRequest, CloseLedgerResult, ConsensusAdaptor, ConsensusError, LedgerExecutor,
@@ -74,39 +76,32 @@ fn open_flat(dir: &Path) -> Result<Arc<Mutex<FlatState>>, ValidatorError> {
 }
 
 /// [`StateBacking`] adapter that serves `OpenView` reads and `succ` scans directly
-/// from a retained Bonneville `FlatState` ledger version with zero in-RAM `SHAMap`.
+/// from a lock-free Bonneville [`StateSnapshot`] with zero in-RAM `SHAMap`.
 struct BonnevilleBacking {
-    flat: Arc<Mutex<FlatState>>,
-    seq: u32,
-    root_hash: [u8; 32],
+    snap: Arc<StateSnapshot>,
 }
 
 impl std::fmt::Debug for BonnevilleBacking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BonnevilleBacking")
-            .field("seq", &self.seq)
+            .field("seq", &self.snap.seq())
             .finish_non_exhaustive()
     }
 }
 
 impl StateBacking for BonnevilleBacking {
     fn get(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, TxEngineError> {
-        let guard = self
-            .flat
-            .lock()
-            .map_err(|_| TxEngineError::InvalidViewOperation("bonneville flat state lock poisoned"))?;
-        guard
-            .get_at(self.seq, key)
-            .map_err(|_| TxEngineError::InvalidViewOperation("bonneville get_at failed"))
+        self.snap
+            .get(key)
+            .map_err(|_| TxEngineError::InvalidViewOperation("bonneville snapshot get failed"))
     }
 
     fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
-        let guard = self.flat.lock().ok()?;
-        guard.succ_at(self.seq, key, limit).ok().flatten()
+        self.snap.succ(key, limit).ok().flatten()
     }
 
     fn root_hash(&self) -> [u8; 32] {
-        self.root_hash
+        self.snap.root_hash()
     }
 }
 
@@ -419,6 +414,9 @@ fn commit_flat_locked(
         match flat.apply_ledger(seq, &header_raw, &changes) {
             Ok(_) => count,
             Err(xrpl_bonneville::FlatStateError::Limit(msg)) => {
+                if !state.is_complete() {
+                    return Err(flat_err(FlatStateError::Limit(msg)));
+                }
                 tracing::info!(
                     seq,
                     diff_count = count,
@@ -848,6 +846,28 @@ impl LedgerManager {
                 }
 
                 (val_seq, val_hash, hdr, tx_map, seq_to_hash, validated_seqs)
+            } else if let Some(raw_hash) = store.fetch_ledger_hash_by_seq(1)? {
+                let gen_hash = Hash256(raw_hash);
+                let (mut hdr, tx_map) = load_ledger_header_and_tx_map(store.as_ref(), &gen_hash.0)?
+                    .ok_or_else(|| {
+                        ValidatorError::Database(format!(
+                            "genesis ledger 1 ({gen_hash}) is missing from NodeStore"
+                        ))
+                    })?;
+                if hdr.ledger_seq != 1 {
+                    return Err(ValidatorError::Database(format!(
+                        "genesis ledger seq mismatch: expected 1, found {}",
+                        hdr.ledger_seq
+                    )));
+                }
+                // M4f carryover note #1: LedgerHeader::decode_raw clears in-memory accepted/validated flags.
+                hdr.accepted = true;
+                hdr.validated = true;
+                let mut seq_to_hash = BTreeMap::new();
+                let mut validated_seqs = BTreeSet::new();
+                seq_to_hash.insert(1, gen_hash);
+                validated_seqs.insert(1);
+                (1u32, gen_hash, hdr, tx_map, seq_to_hash, validated_seqs)
             } else if let Some((flat_seq, flat_hash, mut flat_hdr, flat_tx_map)) =
                 flat.as_ref().and_then(|flat_lock| {
                     let g = flat_lock.lock().ok()?;
@@ -878,7 +898,7 @@ impl LedgerManager {
                 tracing::info!(
                     flat_seq,
                     flat_hash = %flat_hash,
-                    "no validated.dat; booting directly from latest Bonneville ledger"
+                    "no validated.dat or genesis ledger; booting directly from latest Bonneville ledger"
                 );
                 flat_hdr.accepted = true;
                 flat_hdr.validated = true;
@@ -888,33 +908,10 @@ impl LedgerManager {
                 validated_seqs.insert(flat_seq);
                 (flat_seq, flat_hash, flat_hdr, flat_tx_map, seq_to_hash, validated_seqs)
             } else {
-                let Some(raw_hash) = store.fetch_ledger_hash_by_seq(1)? else {
-                    return Err(ValidatorError::Database(
-                        "persisted database contains no validated tip or genesis ledger; pass --start to initialize genesis"
-                            .to_owned(),
-                    ));
-                };
-                let gen_hash = Hash256(raw_hash);
-                let (mut hdr, tx_map) = load_ledger_header_and_tx_map(store.as_ref(), &gen_hash.0)?
-                    .ok_or_else(|| {
-                        ValidatorError::Database(format!(
-                            "genesis ledger 1 ({gen_hash}) is missing from NodeStore"
-                        ))
-                    })?;
-                if hdr.ledger_seq != 1 {
-                    return Err(ValidatorError::Database(format!(
-                        "genesis ledger seq mismatch: expected 1, found {}",
-                        hdr.ledger_seq
-                    )));
-                }
-                // M4f carryover note #1: LedgerHeader::decode_raw clears in-memory accepted/validated flags.
-                hdr.accepted = true;
-                hdr.validated = true;
-                let mut seq_to_hash = BTreeMap::new();
-                let mut validated_seqs = BTreeSet::new();
-                seq_to_hash.insert(1, gen_hash);
-                validated_seqs.insert(1);
-                (1u32, gen_hash, hdr, tx_map, seq_to_hash, validated_seqs)
+                return Err(ValidatorError::Database(
+                    "persisted database contains no validated tip or genesis ledger; pass --start to initialize genesis"
+                        .to_owned(),
+                ));
             };
 
         header.accepted = true;
@@ -935,11 +932,9 @@ impl LedgerManager {
             flat.as_ref().and_then(|flat_lock| {
                 let g = flat_lock.lock().ok()?;
                 if g.root_at(header.ledger_seq) == Some(header.account_hash) {
-                    return Some(Arc::new(BonnevilleBacking {
-                        flat: Arc::clone(flat_lock),
-                        seq: header.ledger_seq,
-                        root_hash: header.account_hash,
-                    }) as Arc<dyn StateBacking>);
+                    if let Some(snap) = g.snapshot_at(header.ledger_seq) {
+                        return Some(Arc::new(BonnevilleBacking { snap }) as Arc<dyn StateBacking>);
+                    }
                 }
                 let flat_seq = g.latest_seq();
                 if flat_seq == 0 {
@@ -972,13 +967,12 @@ impl LedgerManager {
                 tx_map = flat_tx_map;
                 max_seq = flat_seq;
                 max_hash = flat_hash;
+                seq_to_hash.clear();
+                validated_seqs.clear();
                 seq_to_hash.insert(flat_seq, flat_hash);
                 validated_seqs.insert(flat_seq);
-                Some(Arc::new(BonnevilleBacking {
-                    flat: Arc::clone(flat_lock),
-                    seq: header.ledger_seq,
-                    root_hash: header.account_hash,
-                }) as Arc<dyn StateBacking>)
+                g.snapshot_at(header.ledger_seq)
+                    .map(|snap| Arc::new(BonnevilleBacking { snap }) as Arc<dyn StateBacking>)
             })
         } else {
             None
@@ -1123,17 +1117,12 @@ impl LedgerManager {
     /// Returns a [`StateBacking`] for `header` if Bonneville retains `(seq, account_hash)`.
     fn flat_backing_for(&self, header: &LedgerHeader) -> Option<Arc<dyn StateBacking>> {
         let flat_lock = self.flat.as_ref()?;
-        let retained = flat_lock
-            .lock()
-            .ok()
-            .is_some_and(|g| g.root_at(header.ledger_seq) == Some(header.account_hash));
-        retained.then(|| {
-            Arc::new(BonnevilleBacking {
-                flat: Arc::clone(flat_lock),
-                seq: header.ledger_seq,
-                root_hash: header.account_hash,
-            }) as Arc<dyn StateBacking>
-        })
+        let guard = flat_lock.lock().ok()?;
+        if guard.root_at(header.ledger_seq) != Some(header.account_hash) {
+            return None;
+        }
+        let snap = guard.snapshot_at(header.ledger_seq)?;
+        Some(Arc::new(BonnevilleBacking { snap }) as Arc<dyn StateBacking>)
     }
 
     /// Serves a single state tree node in `rippled` wire format directly from Bonneville
@@ -1500,13 +1489,13 @@ impl LedgerManager {
     /// purely from Bonneville's in-RAM arena (zero disk I/O, zero `SHAMap` build),
     /// fetching only the ~200–2,000 changed nodes from peers in < 500 ms.
     #[must_use]
-    pub fn external_state_base(&self, _target_seq: u32) -> Option<xrpl_shamap::ExternalBase> {
+    pub fn external_state_base(&self, target_seq: u32) -> Option<xrpl_shamap::ExternalBase> {
         if self.dual_state_store || self.store_metrics.bonneville_disabled.load(Ordering::Relaxed) {
             return None;
         }
         let flat_lock = self.flat.as_ref()?;
         let tip_seq = flat_lock.lock().ok()?.latest_seq();
-        if tip_seq <= 1 {
+        if tip_seq <= 1 || target_seq <= tip_seq {
             return None;
         }
         let flat = Arc::clone(flat_lock);
@@ -1830,6 +1819,20 @@ impl LedgerManager {
             }
             let (hdr_seq, parent_hash) =
                 if let Some(snap) = self.snapshots_by_hash.get_mut(&cur_hash) {
+                    if snap.header.ledger_seq != expected_seq {
+                        break;
+                    }
+                    snap.header.accepted = true;
+                    snap.header.validated = true;
+                    (snap.header.ledger_seq, snap.header.parent_hash)
+                } else if let Some((hdr, _)) = self.flat_tx_cache.get_mut(&cur_hash) {
+                    if hdr.ledger_seq != expected_seq {
+                        break;
+                    }
+                    hdr.accepted = true;
+                    hdr.validated = true;
+                    (hdr.ledger_seq, hdr.parent_hash)
+                } else if let Some(snap) = self.pending_persist.get_mut(&cur_hash) {
                     if snap.header.ledger_seq != expected_seq {
                         break;
                     }
@@ -2603,18 +2606,31 @@ impl LedgerManager {
                     {
                         flat.apply_ledger(closed_seq, &header_raw, &changes)
                             .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                        let elapsed_ms =
-                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        self.store_metrics
-                            .bonneville_latest_seq
-                            .store(closed_seq, Ordering::Relaxed);
-                        self.store_metrics
-                            .bonneville_last_apply_ms
-                            .store(elapsed_ms, Ordering::Relaxed);
-                        self.store_metrics
-                            .bonneville_last_diff_entries
-                            .store(diff_count, Ordering::Relaxed);
+                    } else if flat.latest_seq() == closed_seq {
+                        if flat.root_hash() != header.account_hash {
+                            flat.replace_latest_ledger(closed_seq, &header_raw, &changes)
+                                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                        }
+                    } else {
+                        return Err(ConsensusError::ExecutionFailed(format!(
+                            "bonneville tip diverged before close: tip seq {} root {}, expected parent seq {} root {}",
+                            flat.latest_seq(),
+                            hex::encode_upper(flat.root_hash()),
+                            req.parent_header.ledger_seq,
+                            hex::encode_upper(req.parent_header.account_hash),
+                        )));
                     }
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    self.store_metrics
+                        .bonneville_latest_seq
+                        .store(closed_seq, Ordering::Relaxed);
+                    self.store_metrics
+                        .bonneville_last_apply_ms
+                        .store(elapsed_ms, Ordering::Relaxed);
+                    self.store_metrics
+                        .bonneville_last_diff_entries
+                        .store(diff_count, Ordering::Relaxed);
                 }
                 self.pending_flat_persist.insert(closed_hash);
                 self.cache_flat_tx(closed_hash, header.clone(), tx_map.clone());
@@ -3896,6 +3912,43 @@ mod tests {
             snap_after.get(&acct_key).unwrap().as_deref(),
             Some(raw_before.as_slice())
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn external_state_base_returns_none_for_target_at_or_below_tip() {
+        let dir = temp_dir("ext_state_base_tip");
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert!(mgr.has_bonneville());
+        // At genesis (tip_seq == 1), external_state_base is always None.
+        assert!(mgr.external_state_base(2).is_none());
+
+        // Close ledger 2 so Bonneville tip advances to 2.
+        let parent = mgr.lcl_snapshot().unwrap().header;
+        let req = CloseLedgerRequest {
+            parent_header: parent,
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 10,
+            close_time_resolution: 10,
+            close_time_agreed: true,
+            consensus_fail: false,
+        };
+        mgr.close_ledger(&req).unwrap();
+        assert_eq!(mgr.lcl_seq, 2);
+
+        // Historical / same-seq targets must NOT prune against tip_seq == 2.
+        assert!(mgr.external_state_base(1).is_none());
+        assert!(mgr.external_state_base(2).is_none());
+        // Newer target_seq > tip_seq uses Bonneville external base.
+        assert!(mgr.external_state_base(3).is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
