@@ -327,6 +327,32 @@ fn check_freeze(
             }
         }
     }
+    if view
+        .rules()
+        .enabled(&feature_ids::FIX_FROZEN_LP_TOKEN_TRANSFER)
+    {
+        if let Some(sle_dst) = read_account(view, dst)? {
+            if let Some(amm_id) = sle_dst.get_h256(&sf::AMMID) {
+                let Some(sle_amm) = view.read(&Keylet::new(amm_id, LedgerEntryType::Amm))? else {
+                    return Ok(TER::TecInternal);
+                };
+                for field in [&sf::ASSET, &sf::ASSET2] {
+                    if let Some(asset) = sle_amm.get_issue(field) {
+                        let frozen = match asset {
+                            Issue::Xrp => false,
+                            Issue::Iou { currency, issuer } => {
+                                crate::helpers::is_frozen(view, src, &currency, &issuer)?
+                            }
+                            Issue::Mpt { mpt_id } => is_mpt_frozen(view, src, &mpt_id)?,
+                        };
+                        if frozen {
+                            return Ok(TER::TerNoLine);
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(TER::TesSuccess)
 }
 
