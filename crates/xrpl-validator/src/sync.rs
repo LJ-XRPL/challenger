@@ -23,10 +23,10 @@ use crate::ledger_store::LedgerManager;
 use crate::telemetry::SyncTelemetry;
 
 const SYNC_RETRY_INTERVAL_MS: u64 = 1_200;
-/// Fast retry cadence for live consensus candidate `TxSet`s (must finish inside the ~1.5s Establish phase).
-const TX_SET_RETRY_INTERVAL_MS: u64 = 250;
-/// Number of peers queried in parallel per candidate `TxSet` request attempt.
-const TX_SET_FANOUT_PEERS: usize = 3;
+/// Tail-latency hedge interval for live consensus candidate `TxSet`s:
+/// send 1 request immediately to the fastest `have_peer`, then hedge to another peer
+/// every 100ms if no progress arrives (or immediately on `TMReplyError`).
+const TX_SET_HEDGE_INTERVAL_MS: u64 = 100;
 const SYNC_MAX_MISSING_BATCH: usize = 128;
 const SYNC_MAX_ATTEMPTS: u32 = 32;
 const MAX_PENDING_SYNCS: usize = 64;
@@ -252,6 +252,10 @@ struct PendingTxSetSync {
     attempts: u32,
     /// Peers that announced this `TxSet` (via `TMProposeSet` or `TMHaveSet`), queried first.
     hint_peers: Vec<PeerId>,
+    /// Peers already queried for the current frontier of missing nodes.
+    asked_peers: HashSet<PeerId>,
+    /// Peers that replied with an error (`ReNoLedger`/`ReNoNode`) or 0 useful nodes.
+    failed_peers: HashSet<PeerId>,
 }
 
 /// Coordinates inbound `TMGetLedger` serving and outbound `TxSet` / `LedgerSnapshot` syncing.
@@ -731,7 +735,8 @@ impl SyncEngine {
         }
         if let Some(existing) = self.pending_tx_sets.get_mut(&tx_set_hash) {
             if let Some(peer) = hint_peer {
-                if !existing.hint_peers.contains(&peer) && existing.hint_peers.len() < 8 {
+                existing.failed_peers.remove(&peer);
+                if !existing.hint_peers.contains(&peer) && existing.hint_peers.len() < 16 {
                     existing.hint_peers.push(peer);
                 }
             }
@@ -749,6 +754,8 @@ impl SyncEngine {
                 last_request_ms: now_ms,
                 attempts: 0,
                 hint_peers,
+                asked_peers: HashSet::new(),
+                failed_peers: HashSet::new(),
             },
         );
         self.send_tx_set_requests(tx_set_hash, now_ms, overlay)
@@ -824,10 +831,15 @@ impl SyncEngine {
         {
             return;
         }
+        let min_backfill_seq = if ledger_mgr.uses_bonneville_only_state() {
+            tip.ledger_seq.saturating_sub(256)
+        } else {
+            1
+        };
         let mut cur_seq = tip.ledger_seq;
         let mut cur_parent = Hash256(tip.parent_hash);
         let mut visited = HashSet::new();
-        while cur_seq > 1 && !cur_parent.is_zero() {
+        while cur_seq > min_backfill_seq && !cur_parent.is_zero() {
             if !visited.insert(cur_parent) {
                 break;
             }
@@ -883,7 +895,7 @@ impl SyncEngine {
     ) -> Result<Option<CompletedSync>, ValidatorError> {
         if ldata.info_type == TMLedgerInfoType::LiTsCandidate {
             return self
-                .handle_tx_set_data(&ldata, now_ms, ledger_mgr, overlay)
+                .handle_tx_set_data(peer_id, &ldata, now_ms, ledger_mgr, overlay)
                 .await;
         }
 
@@ -1250,6 +1262,7 @@ impl SyncEngine {
 
     async fn handle_tx_set_data(
         &mut self,
+        peer_id: PeerId,
         ldata: &TMLedgerData,
         now_ms: u64,
         ledger_mgr: &mut LedgerManager,
@@ -1259,9 +1272,27 @@ impl SyncEngine {
         let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
             return Ok(None);
         };
-        let _ = ldata.apply_to_shamap(&mut entry.map);
-        entry.last_request_ms = now_ms;
-        entry.attempts = 0;
+        if ldata.error.is_some() {
+            // Immediate failover: mark this peer as lacking the TxSet and ask another
+            // peer right away (0 ms) without resetting `attempts`.
+            entry.failed_peers.insert(peer_id);
+            entry.asked_peers.insert(peer_id);
+            self.send_tx_set_requests(hash, now_ms, overlay).await;
+            return Ok(None);
+        }
+        let applied = ldata.apply_to_shamap(&mut entry.map).unwrap_or(0);
+        if applied > 0 {
+            entry.last_request_ms = now_ms;
+            entry.attempts = 0;
+            entry.asked_peers.clear();
+            entry.failed_peers.remove(&peer_id);
+            if !entry.hint_peers.contains(&peer_id) {
+                entry.hint_peers.insert(0, peer_id);
+            }
+        } else {
+            entry.failed_peers.insert(peer_id);
+            entry.asked_peers.insert(peer_id);
+        }
 
         if entry.map.is_complete() {
             let mut completed = self.pending_tx_sets.remove(&hash).expect("checked");
@@ -1365,7 +1396,7 @@ impl SyncEngine {
             .pending_tx_sets
             .iter()
             .filter_map(|(&h, p)| {
-                if now_ms.saturating_sub(p.last_request_ms) >= TX_SET_RETRY_INTERVAL_MS {
+                if now_ms.saturating_sub(p.last_request_ms) >= TX_SET_HEDGE_INTERVAL_MS {
                     Some(h)
                 } else {
                     None
@@ -1384,7 +1415,7 @@ impl SyncEngine {
         }
         let connected: HashSet<PeerId> = peers.iter().map(|p| p.id).collect();
         let cookie = self.alloc_cookie();
-        let (node_ids, targets) = {
+        let (node_ids, target_peer) = {
             let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
                 return;
             };
@@ -1399,45 +1430,58 @@ impl SyncEngine {
             entry.attempts = entry.attempts.saturating_add(1);
             entry.hint_peers.retain(|p| connected.contains(p));
 
-            // Build candidate list: hint peers first, then lowest-RTT peers (deduped),
-            // and fan out to up to `TX_SET_FANOUT_PEERS` per attempt so consensus `TxSet`
-            // acquisition completes within 1 RTT instead of stalling on a single peer.
-            let mut by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
-            by_rtt.sort_by_key(|id| self.peer_rtt_ms.get(id).copied().unwrap_or(120));
-            let mut ordered: Vec<PeerId> = Vec::with_capacity(entry.hint_peers.len() + by_rtt.len());
-            for &p in &entry.hint_peers {
-                if !ordered.contains(&p) {
-                    ordered.push(p);
-                }
-            }
-            for p in by_rtt {
-                if !ordered.contains(&p) {
-                    ordered.push(p);
-                }
-            }
-            let fanout = TX_SET_FANOUT_PEERS.min(ordered.len());
-            let start = (attempt.saturating_mul(fanout)) % ordered.len();
-            let mut targets = Vec::with_capacity(fanout);
-            for i in 0..fanout {
-                targets.push(ordered[(start + i) % ordered.len()]);
-            }
-            (node_ids, targets)
+            // Hedged peer selection:
+            // 1. Lowest-RTT unasked `hint_peer` (not in `failed_peers`)
+            // 2. Lowest-RTT unasked connected peer (not in `failed_peers`)
+            // 3. Fallback: cycle across non-failed peers (or all connected peers if exhausted)
+            let mut hints_by_rtt = entry.hint_peers.clone();
+            hints_by_rtt.sort_by_key(|id| self.peer_rtt_ms.get(id).copied().unwrap_or(120));
+            let mut all_by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
+            all_by_rtt.sort_by_key(|id| self.peer_rtt_ms.get(id).copied().unwrap_or(120));
+
+            let chosen = hints_by_rtt
+                .iter()
+                .copied()
+                .find(|p| !entry.failed_peers.contains(p) && !entry.asked_peers.contains(p))
+                .or_else(|| {
+                    all_by_rtt
+                        .iter()
+                        .copied()
+                        .find(|p| !entry.failed_peers.contains(p) && !entry.asked_peers.contains(p))
+                })
+                .or_else(|| {
+                    entry.asked_peers.clear();
+                    let eligible: Vec<PeerId> = all_by_rtt
+                        .iter()
+                        .copied()
+                        .filter(|p| !entry.failed_peers.contains(p))
+                        .collect();
+                    if eligible.is_empty() {
+                        entry.failed_peers.clear();
+                        all_by_rtt.get(attempt % all_by_rtt.len()).copied()
+                    } else {
+                        eligible.get(attempt % eligible.len()).copied()
+                    }
+                });
+            let Some(target) = chosen else {
+                return;
+            };
+            entry.asked_peers.insert(target);
+            (node_ids, target)
         };
 
-        for target_peer in targets {
-            let req = TMGetLedger {
-                itype: TMLedgerInfoType::LiTsCandidate,
-                ltype: None,
-                ledger_hash: Some(hash),
-                ledger_seq: None,
-                node_ids: node_ids.clone(),
-                request_cookie: Some(u64::from(cookie)),
-                query_type: None,
-                query_depth: Some(3),
-            };
-            if overlay.request_ledger(target_peer, req).await.is_ok() {
-                self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
-            }
+        let req = TMGetLedger {
+            itype: TMLedgerInfoType::LiTsCandidate,
+            ltype: None,
+            ledger_hash: Some(hash),
+            ledger_seq: None,
+            node_ids,
+            request_cookie: Some(u64::from(cookie)),
+            query_type: None,
+            query_depth: Some(3),
+        };
+        if overlay.request_ledger(target_peer, req).await.is_ok() {
+            self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
         }
     }
 
