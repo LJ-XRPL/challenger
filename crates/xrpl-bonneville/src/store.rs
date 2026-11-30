@@ -545,6 +545,136 @@ impl FlatState {
         Ok(Some(root_hash))
     }
 
+    /// Computes the exact set of state changes `(key, Some(blob) | None)` needed to
+    /// transform this store's current tip into `target`, pruning all identical subtrees
+    /// in `O(1)` by comparing 32-byte Merkle hashes.
+    ///
+    /// This lets Bonneville fast-forward across any fork or multi-ledger catch-up gap
+    /// in milliseconds without needing the parent `SHAMap` in RAM or running `bulk_load`.
+    pub fn diff_to_shamap(
+        &self,
+        target: &xrpl_shamap::SHAMap,
+    ) -> Result<Vec<(Key, Option<Vec<u8>>)>, FlatStateError> {
+        use std::collections::BTreeMap;
+        use xrpl_shamap::SHAMapSlotView;
+
+        let flat_root = self.current_root();
+        let flat_hash = self.hash_of_root(flat_root);
+        let target_hash = target.root_hash();
+        if flat_hash == target_hash {
+            return Ok(Vec::new());
+        }
+
+        let mut changes: BTreeMap<Key, Option<Vec<u8>>> = BTreeMap::new();
+
+        fn set_nibble(path: &mut [u8; 32], depth: usize, branch: usize) {
+            let byte = &mut path[depth / 2];
+            if depth.is_multiple_of(2) {
+                *byte = (*byte & 0x0F) | ((branch as u8) << 4);
+            } else {
+                *byte = (*byte & 0xF0) | (branch as u8);
+            }
+        }
+
+        fn collect_flat_deletes(
+            st: &FlatState,
+            slot: Slot,
+            out: &mut BTreeMap<Key, Option<Vec<u8>>>,
+        ) -> Result<(), FlatStateError> {
+            match slot {
+                Slot::Empty => Ok(()),
+                Slot::Leaf(l) => {
+                    let key = st.leaf_key(l)?;
+                    out.entry(key).or_insert(None);
+                    Ok(())
+                }
+                Slot::Inner(n) => {
+                    let mut stack = vec![n];
+                    while let Some(cur) = stack.pop() {
+                        for child in st.arena.inner(cur).expand() {
+                            match child {
+                                Slot::Empty => {}
+                                Slot::Leaf(l) => {
+                                    let key = st.leaf_key(l)?;
+                                    out.entry(key).or_insert(None);
+                                }
+                                Slot::Inner(c) => stack.push(c),
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn walk(
+            st: &FlatState,
+            target: &xrpl_shamap::SHAMap,
+            depth: u8,
+            path: [u8; 32],
+            flat_slot: Slot,
+            out: &mut BTreeMap<Key, Option<Vec<u8>>>,
+        ) -> Result<(), FlatStateError> {
+            let t_slot = target
+                .slot_at(depth, &path)
+                .map_err(|e| FlatStateError::invalid(e.to_string()))?;
+            match (flat_slot, t_slot) {
+                (Slot::Empty, SHAMapSlotView::Empty) => Ok(()),
+                (Slot::Empty, _) => target
+                    .visit_subtree_leaves(depth, &path, &mut |k, data| {
+                        out.insert(k, Some(data.to_vec()));
+                    })
+                    .map_err(|e| FlatStateError::invalid(e.to_string())),
+                (slot, SHAMapSlotView::Empty) => collect_flat_deletes(st, slot, out),
+                (Slot::Leaf(l), SHAMapSlotView::Leaf { key, hash, data }) => {
+                    if st.arena.leaf_hash(l) == hash {
+                        return Ok(());
+                    }
+                    let old_key = st.leaf_key(l)?;
+                    if old_key != key {
+                        out.entry(old_key).or_insert(None);
+                    }
+                    out.insert(key, Some(data.to_vec()));
+                    Ok(())
+                }
+                (Slot::Inner(n), SHAMapSlotView::Inner { hash }) => {
+                    if st.arena.inner(n).hash() == hash {
+                        return Ok(());
+                    }
+                    let children = st.arena.inner(n).expand();
+                    for (b, child) in children.into_iter().enumerate() {
+                        let mut child_path = path;
+                        set_nibble(&mut child_path, usize::from(depth), b);
+                        walk(st, target, depth + 1, child_path, child, out)?;
+                    }
+                    Ok(())
+                }
+                (Slot::Inner(n), SHAMapSlotView::Leaf { key, data, .. }) => {
+                    collect_flat_deletes(st, Slot::Inner(n), out)?;
+                    out.insert(key, Some(data.to_vec()));
+                    Ok(())
+                }
+                (Slot::Leaf(l), SHAMapSlotView::Inner { .. }) => {
+                    let old_key = st.leaf_key(l)?;
+                    out.entry(old_key).or_insert(None);
+                    target
+                        .visit_subtree_leaves(depth, &path, &mut |k, data| {
+                            out.insert(k, Some(data.to_vec()));
+                        })
+                        .map_err(|e| FlatStateError::invalid(e.to_string()))
+                }
+            }
+        }
+
+        let root_slot = if flat_root == NIL {
+            Slot::Empty
+        } else {
+            Slot::Inner(flat_root)
+        };
+        walk(self, target, 0, [0u8; 32], root_slot, &mut changes)?;
+        Ok(changes.into_iter().collect())
+    }
+
     // ---- stats / sync -------------------------------------------------------
 
     /// Current size and memory figures.

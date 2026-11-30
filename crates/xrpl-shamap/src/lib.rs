@@ -12,7 +12,7 @@ pub mod proof;
 pub mod sparse;
 pub mod sync;
 
-pub use diff::{SHAMapDiffItem, SHAMapDiffKind};
+pub use diff::{SHAMapDiffItem, SHAMapDiffKind, SHAMapSlotView};
 pub use error::SHAMapError;
 pub use ledger_header::{
     compute_ledger_header_hash, LedgerHeader, LCF_NO_CONSENSUS_TIME, LEDGER_HEADER_HASHED_LEN,

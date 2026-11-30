@@ -7,7 +7,28 @@ use serde::{Deserialize, Serialize};
 use crate::error::SHAMapError;
 use crate::map::SHAMap;
 use crate::node::{BranchSlot, InnerNode, LeafNode};
-use crate::node_id::BRANCH_FACTOR;
+use crate::node_id::{select_branch, BRANCH_FACTOR};
+
+/// Result of inspecting a single slot at `(depth, path)` in a [`SHAMap`].
+#[derive(Debug, Clone, Copy)]
+pub enum SHAMapSlotView<'a> {
+    /// Empty branch.
+    Empty,
+    /// Inner node with its 32-byte `MIN\0` hash.
+    Inner {
+        /// 32-byte inner node hash.
+        hash: [u8; 32],
+    },
+    /// Leaf node with its 32-byte key, 32-byte hash, and raw payload bytes.
+    Leaf {
+        /// 32-byte leaf key.
+        key: [u8; 32],
+        /// 32-byte leaf hash.
+        hash: [u8; 32],
+        /// Raw leaf payload bytes.
+        data: &'a [u8],
+    },
+}
 
 /// Classification of a key-level difference between two SHAMaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,6 +84,97 @@ impl SHAMap {
     pub fn diff(&self, other: &SHAMap) -> Vec<SHAMapDiffItem> {
         self.try_diff(other)
             .expect("SHAMap::diff requires complete maps without unloaded nodes")
+    }
+
+    /// Inspects the node at `(depth, path)` in this [`SHAMap`].
+    pub fn slot_at(&self, depth: u8, path: &[u8; 32]) -> Result<SHAMapSlotView<'_>, SHAMapError> {
+        if depth == 0 {
+            let h = self.root.hash();
+            return Ok(if h == [0u8; 32] {
+                SHAMapSlotView::Empty
+            } else {
+                SHAMapSlotView::Inner { hash: h }
+            });
+        }
+        let mut cur: &InnerNode = &self.root;
+        for d in 0..depth {
+            let b = select_branch(d, path) as usize;
+            match &cur.branches[b] {
+                BranchSlot::Empty => return Ok(SHAMapSlotView::Empty),
+                BranchSlot::Unloaded(_) => {
+                    return Err(SHAMapError::InvalidState("unloaded node in SHAMap"));
+                }
+                BranchSlot::Leaf(leaf) => {
+                    return if d + 1 == depth {
+                        Ok(SHAMapSlotView::Leaf {
+                            key: leaf.key,
+                            hash: leaf.hash,
+                            data: &leaf.data,
+                        })
+                    } else {
+                        Ok(SHAMapSlotView::Empty)
+                    };
+                }
+                BranchSlot::Inner(inner) => {
+                    if d + 1 == depth {
+                        return Ok(SHAMapSlotView::Inner { hash: inner.hash() });
+                    }
+                    cur = inner;
+                }
+            }
+        }
+        Ok(SHAMapSlotView::Empty)
+    }
+
+    /// Visits every leaf `(key, data)` under the subtree at `(depth, path)`.
+    pub fn visit_subtree_leaves(
+        &self,
+        depth: u8,
+        path: &[u8; 32],
+        f: &mut impl FnMut([u8; 32], &[u8]),
+    ) -> Result<(), SHAMapError> {
+        fn walk_inner(
+            node: &InnerNode,
+            f: &mut impl FnMut([u8; 32], &[u8]),
+        ) -> Result<(), SHAMapError> {
+            for slot in &node.branches {
+                match slot {
+                    BranchSlot::Empty => {}
+                    BranchSlot::Unloaded(_) => {
+                        return Err(SHAMapError::InvalidState("unloaded node in SHAMap"));
+                    }
+                    BranchSlot::Leaf(leaf) => f(leaf.key, &leaf.data),
+                    BranchSlot::Inner(child) => walk_inner(child, f)?,
+                }
+            }
+            Ok(())
+        }
+        if depth == 0 {
+            return walk_inner(&self.root, f);
+        }
+        let mut cur: &InnerNode = &self.root;
+        for d in 0..depth {
+            let b = select_branch(d, path) as usize;
+            match &cur.branches[b] {
+                BranchSlot::Empty => return Ok(()),
+                BranchSlot::Unloaded(_) => {
+                    return Err(SHAMapError::InvalidState("unloaded node in SHAMap"));
+                }
+                BranchSlot::Leaf(leaf) => {
+                    if d + 1 == depth {
+                        f(leaf.key, &leaf.data);
+                    }
+                    return Ok(());
+                }
+                BranchSlot::Inner(inner) => {
+                    if d + 1 == depth {
+                        return walk_inner(inner, f);
+                    }
+                    cur = inner;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

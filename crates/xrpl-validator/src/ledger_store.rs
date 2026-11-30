@@ -177,7 +177,7 @@ impl PreparedLedgerStore {
             state_map,
             tx_map,
             base,
-            mut flat_parent,
+            flat_parent,
             needs_write,
             already_validated,
         } = self;
@@ -187,28 +187,6 @@ impl PreparedLedgerStore {
             let started = Instant::now();
             let written = if let Some(ref smap) = state_map {
                 if let Some(flat_lock) = &flat {
-                    // If Bonneville needs the parent state and it wasn't resident in RAM,
-                    // load it here on the off-loop writer thread rather than on the node loop.
-                    if flat_parent.is_none() {
-                        let needs_parent = flat_lock.lock().ok().is_some_and(|f| {
-                            let latest = f.latest_seq();
-                            latest != 0 && header.ledger_seq == latest.saturating_add(1)
-                        });
-                        if needs_parent {
-                            metrics
-                                .load_ledger_from_disk_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            flat_parent = load_snapshot_preferring_flat(
-                                store.as_ref(),
-                                Some(flat_lock.as_ref()),
-                                &header.parent_hash,
-                                None,
-                            )
-                            .ok()
-                            .flatten()
-                            .map(|(s, _)| s.state_map);
-                        }
-                    }
                     flat_retained = commit_flat_locked(
                         flat_lock,
                         &header,
@@ -380,17 +358,14 @@ fn commit_flat_locked(
             .map_err(flat_err)?;
         count
     } else {
-        let Some(p) = parent else {
-            return Ok(false);
+        let changes: Vec<([u8; 32], Option<Vec<u8>>)> = match parent {
+            Some(p) if p.root_hash() == flat.root_hash() => p
+                .diff(state)
+                .into_iter()
+                .map(|item| (item.key, item.new_data))
+                .collect(),
+            _ => flat.diff_to_shamap(state).map_err(flat_err)?,
         };
-        if p.root_hash() != flat.root_hash() {
-            return Ok(false);
-        }
-        let changes: Vec<([u8; 32], Option<Vec<u8>>)> = p
-            .diff(state)
-            .into_iter()
-            .map(|item| (item.key, item.new_data))
-            .collect();
         let count = changes.len();
         match flat.apply_ledger(seq, &header_raw, &changes) {
             Ok(_) => count,
