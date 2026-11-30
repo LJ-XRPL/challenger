@@ -196,7 +196,7 @@ impl PreparedLedgerStore {
                         &metrics,
                     )?;
                 }
-                if (flat_retained || !smap.is_complete())
+                if flat.is_some()
                     && !dual_state_store
                     && !metrics.bonneville_disabled.load(Ordering::Relaxed)
                 {
@@ -240,6 +240,7 @@ fn hydrate_shamap_from_flat(
     if flat.root_at(seq) != Some(expected_root) {
         return Ok(None);
     }
+    tracing::warn!(seq, "hydrating full in-RAM SHAMap from Bonneville FlatState");
     let mut map = SHAMap::new(SHAMapKind::State);
     if expected_root != [0u8; 32] {
         let mut insert_err: Option<ValidatorError> = None;
@@ -2205,8 +2206,7 @@ impl LedgerManager {
         const LEDGER_RETRY_PASSES: usize = 1;
 
         let parent_hash = Hash256(req.parent_header.hash);
-        let use_flat_direct = !self.dual_state_store
-            && self.flat_can_append_after(&req.parent_header)
+        let use_flat_direct = self.uses_bonneville_only_state()
             && self.flat_backing_for(&req.parent_header).is_some();
 
         let (mut view, parent_snap_opt) = if use_flat_direct {
