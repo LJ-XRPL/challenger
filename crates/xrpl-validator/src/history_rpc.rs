@@ -1,6 +1,6 @@
 //! Bounded history RPCs over complete local snapshots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
@@ -11,7 +11,7 @@ use xrpl_codec::{
 };
 use xrpl_crypto::{AccountId, Hash256};
 use xrpl_nodestore::{load_ledger_header_and_tx_map, LedgerSnapshot, NodeStore};
-use xrpl_shamap::{LedgerHeader, SHAMapKind};
+use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 use xrpl_tx_engine::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
     LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
@@ -1823,11 +1823,158 @@ pub(crate) fn try_book_offers_raw_cached(
     Some(Ok(()))
 }
 
+const RECENT_TX_CACHE_CAP: usize = 128;
+
+struct CachedTxLedger {
+    header: LedgerHeader,
+    tx_map: SHAMap,
+    tx_hashes: Vec<[u8; 32]>,
+}
+
+struct RecentTxCacheInner {
+    ledgers: HashMap<Hash256, Arc<CachedTxLedger>>,
+    order: VecDeque<Hash256>,
+    tx_index: HashMap<[u8; 32], Hash256>,
+}
+
+/// Bounded read-through cache of recent validated `(LedgerHeader, tx_map)` pairs and an
+/// O(1) `tx_hash -> ledger_hash` index so `tx` and `ledger(transactions: true)` serve
+/// concurrently in RAM without scanning `txs.log` or hopping to `spawn_blocking` on hits.
+pub(crate) struct RecentTxCache {
+    inner: RwLock<RecentTxCacheInner>,
+}
+
+impl std::fmt::Debug for RecentTxCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecentTxCache").finish_non_exhaustive()
+    }
+}
+
+impl Default for RecentTxCache {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::new(RecentTxCacheInner {
+                ledgers: HashMap::new(),
+                order: VecDeque::new(),
+                tx_index: HashMap::new(),
+            }),
+        }
+    }
+}
+
+impl RecentTxCache {
+    fn get_ledger(&self, ledger_hash: &Hash256) -> Option<Arc<CachedTxLedger>> {
+        self.inner.read().ok()?.ledgers.get(ledger_hash).cloned()
+    }
+
+    fn get_ledger_for_tx(&self, tx_hash: &[u8; 32]) -> Option<Arc<CachedTxLedger>> {
+        let guard = self.inner.read().ok()?;
+        let lgr_hash = guard.tx_index.get(tx_hash)?;
+        guard.ledgers.get(lgr_hash).cloned()
+    }
+
+    fn insert(&self, ledger_hash: Hash256, header: LedgerHeader, tx_map: SHAMap) -> Arc<CachedTxLedger> {
+        let tx_hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
+        let entry = Arc::new(CachedTxLedger {
+            header,
+            tx_map,
+            tx_hashes,
+        });
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some(existing) = guard.ledgers.get(&ledger_hash) {
+                return Arc::clone(existing);
+            }
+            if guard.order.len() >= RECENT_TX_CACHE_CAP {
+                if let Some(old_hash) = guard.order.pop_front() {
+                    if let Some(old_entry) = guard.ledgers.remove(&old_hash) {
+                        for h in &old_entry.tx_hashes {
+                            if guard.tx_index.get(h) == Some(&old_hash) {
+                                guard.tx_index.remove(h);
+                            }
+                        }
+                    }
+                }
+            }
+            for &h in &entry.tx_hashes {
+                guard.tx_index.insert(h, ledger_hash);
+            }
+            guard.order.push_back(ledger_hash);
+            guard.ledgers.insert(ledger_hash, Arc::clone(&entry));
+        }
+        entry
+    }
+}
+
+fn format_tx_from_cached(
+    cached: &CachedTxLedger,
+    tx_hash: &Hash256,
+    binary: bool,
+) -> Result<Option<Value>, RpcError> {
+    let Some(mut bytes) = cached.tx_map.get(&tx_hash.0) else {
+        return Ok(None);
+    };
+    let raw_tx = read_vl(&mut bytes).map_err(syntax)?;
+    let raw_meta = read_vl(&mut bytes).map_err(syntax)?;
+    let hash_str = hex::encode_upper(tx_hash.as_bytes());
+    let seq = cached.header.ledger_seq;
+    if binary {
+        return Ok(Some(json!({
+            "status": "success",
+            "hash": hash_str,
+            "ledger_index": seq,
+            "date": cached.header.close_time,
+            "tx": hex::encode_upper(raw_tx),
+            "meta": hex::encode_upper(raw_meta),
+            "validated": true,
+        })));
+    }
+    let tx_obj = deserialize(raw_tx).map_err(syntax)?;
+    let meta_obj = deserialize(raw_meta).map_err(syntax)?;
+    let mut out = stobject_to_json(&tx_obj).map_err(syntax)?;
+    out["status"] = json!("success");
+    out["hash"] = json!(hash_str);
+    out["ledger_index"] = json!(seq);
+    out["date"] = json!(cached.header.close_time);
+    out["meta"] = stobject_to_json(&meta_obj).map_err(syntax)?;
+    out["validated"] = json!(true);
+    Ok(Some(out))
+}
+
+/// Pure-RAM O(1) `tx` lookup from [`RecentTxCache`]. Returns `None` on cache miss.
+pub(crate) fn try_tx_lookup_cached(
+    cache: &RecentTxCache,
+    params: &Value,
+) -> Option<Result<Value, RpcError>> {
+    let tx_hex = match params.get("transaction").and_then(Value::as_str) {
+        Some(s) => s,
+        None => return Some(Err(RpcError::invalid_params("Missing `transaction` hash"))),
+    };
+    let tx_hash = match tx_hex.parse::<Hash256>() {
+        Ok(h) => h,
+        Err(_) => {
+            return Some(Err(RpcError::invalid_params(
+                "Malformed `transaction` hash",
+            )))
+        }
+    };
+    let binary = match flag(params, "binary") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let cached = cache.get_ledger_for_tx(&tx_hash.0)?;
+    match format_tx_from_cached(&cached, &tx_hash, binary) {
+        Ok(Some(v)) => Some(Ok(v)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// Off-loop `tx` lookup directly against `TxLedgerStore` (`Arc<dyn NodeStore>`),
-/// bypassing the consensus event loop entirely.
+/// populating [`RecentTxCache`] on miss so subsequent lookups hit RAM in O(1).
 pub(crate) fn tx_lookup_from_store(
     store: &dyn NodeStore,
     recent_validated: &[(u32, Hash256)],
+    cache: &RecentTxCache,
     params: &Value,
 ) -> Result<Value, RpcError> {
     let tx_hex = params
@@ -1838,56 +1985,35 @@ pub(crate) fn tx_lookup_from_store(
         .parse::<Hash256>()
         .map_err(|_| RpcError::invalid_params("Malformed `transaction` hash"))?;
     let binary = flag(params, "binary")?;
-    for &(seq, ledger_hash) in recent_validated.iter().rev() {
-        let Some((header, tx_map)) =
-            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-        else {
-            continue;
-        };
-        let Some(mut bytes) = tx_map.get(&tx_hash.0) else {
-            continue;
-        };
-        let raw_tx = read_vl(&mut bytes).map_err(syntax)?;
-        let raw_meta = read_vl(&mut bytes).map_err(syntax)?;
-        let hash_str = hex::encode_upper(tx_hash.as_bytes());
-        if binary {
-            return Ok(json!({
-                "status": "success",
-                "hash": hash_str,
-                "ledger_index": seq,
-                "date": header.close_time,
-                "tx": hex::encode_upper(raw_tx),
-                "meta": hex::encode_upper(raw_meta),
-                "validated": true,
-            }));
+    if let Some(cached) = cache.get_ledger_for_tx(&tx_hash.0) {
+        if let Some(val) = format_tx_from_cached(&cached, &tx_hash, binary)? {
+            return Ok(val);
         }
-        let tx_obj = deserialize(raw_tx).map_err(syntax)?;
-        let meta_obj = deserialize(raw_meta).map_err(syntax)?;
-        let mut out = stobject_to_json(&tx_obj).map_err(syntax)?;
-        out["status"] = json!("success");
-        out["hash"] = json!(hash_str);
-        out["ledger_index"] = json!(seq);
-        out["date"] = json!(header.close_time);
-        out["meta"] = stobject_to_json(&meta_obj).map_err(syntax)?;
-        out["validated"] = json!(true);
-        return Ok(out);
+    }
+    for &(_seq, ledger_hash) in recent_validated.iter().rev() {
+        let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
+            entry
+        } else {
+            let Some((header, tx_map)) =
+                load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+            else {
+                continue;
+            };
+            cache.insert(ledger_hash, header, tx_map)
+        };
+        if let Some(val) = format_tx_from_cached(&cached, &tx_hash, binary)? {
+            return Ok(val);
+        }
     }
     Err(RpcError::txn_not_found("Transaction not found."))
 }
 
-/// Off-loop `ledger` RPC (header + optional `transactions`/`expand`/`binary`) served directly
-/// from `TxLedgerStore` (`load_ledger_header_and_tx_map`) without ever hydrating `state_map`.
-pub(crate) fn ledger_with_txs_from_store(
-    store: &dyn NodeStore,
-    ledger_hash: Hash256,
+fn format_ledger_with_txs(
+    header: &LedgerHeader,
+    tx_map: &SHAMap,
     validated: bool,
     params: &Value,
-) -> Result<Option<Value>, RpcError> {
-    let Some((header, tx_map)) =
-        load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-    else {
-        return Ok(None);
-    };
+) -> Result<Value, RpcError> {
     let transactions = params
         .get("transactions")
         .and_then(Value::as_bool)
@@ -1984,11 +2110,49 @@ pub(crate) fn ledger_with_txs_from_store(
         ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
     }
 
-    Ok(Some(json!({
+    Ok(json!({
         "status": "success",
         "ledger": Value::Object(ledger_map),
         "ledger_hash": hash_hex,
         "ledger_index": seq,
         "validated": validated,
-    })))
+    }))
+}
+
+/// Pure-RAM `ledger(transactions: true)` served from [`RecentTxCache`]. Returns `None` on miss.
+pub(crate) fn try_ledger_with_txs_cached(
+    cache: &RecentTxCache,
+    ledger_hash: &Hash256,
+    validated: bool,
+    params: &Value,
+) -> Option<Result<Value, RpcError>> {
+    let cached = cache.get_ledger(ledger_hash)?;
+    Some(format_ledger_with_txs(
+        &cached.header,
+        &cached.tx_map,
+        validated,
+        params,
+    ))
+}
+
+/// Off-loop `ledger` RPC (header + optional `transactions`/`expand`/`binary`) served directly
+/// from `TxLedgerStore` (`load_ledger_header_and_tx_map`) without ever hydrating `state_map`.
+pub(crate) fn ledger_with_txs_from_store(
+    store: &dyn NodeStore,
+    ledger_hash: Hash256,
+    cache: &RecentTxCache,
+    validated: bool,
+    params: &Value,
+) -> Result<Option<Value>, RpcError> {
+    let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
+        entry
+    } else {
+        let Some((header, tx_map)) =
+            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+        else {
+            return Ok(None);
+        };
+        cache.insert(ledger_hash, header, tx_map)
+    };
+    format_ledger_with_txs(&cached.header, &cached.tx_map, validated, params).map(Some)
 }

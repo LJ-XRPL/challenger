@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 use xrpl_nodestore::crc32::crc32 as crc32_ieee;
 use xrpl_nodestore::{NodeObject, NodeObjectType, NodeStore, NodeStoreError};
@@ -31,16 +32,20 @@ struct ObjectLoc {
 }
 
 struct TxStoreInner {
-    file: File,
     log_end: u64,
     index: HashMap<[u8; 32], ObjectLoc>,
     seq_index: BTreeMap<u32, [u8; 32]>,
 }
 
 /// Lightweight append-only [`NodeStore`] for ledger headers and transaction trees.
+///
+/// Uses an `RwLock` over the in-memory offset index and positional `pread`/`pwrite`
+/// (`FileExt::read_exact_at` / `write_all_at`) so concurrent RPC readers never
+/// serialize against each other or against disk I/O.
 pub struct TxLedgerStore {
     dir: PathBuf,
-    inner: Mutex<TxStoreInner>,
+    file: File,
+    inner: RwLock<TxStoreInner>,
 }
 
 impl std::fmt::Debug for TxLedgerStore {
@@ -184,8 +189,8 @@ impl TxLedgerStore {
 
         Ok(Self {
             dir,
-            inner: Mutex::new(TxStoreInner {
-                file,
+            file,
+            inner: RwLock::new(TxStoreInner {
                 log_end,
                 index,
                 seq_index,
@@ -202,13 +207,13 @@ impl TxLedgerStore {
     /// Number of unique objects indexed in `txs.log`.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.index.len())
+        self.inner.read().map_or(0, |g| g.index.len())
     }
 
     /// Size of `txs.log` on disk in bytes.
     #[must_use]
     pub fn log_bytes(&self) -> u64 {
-        self.inner.lock().map_or(0, |g| g.log_end)
+        self.inner.read().map_or(0, |g| g.log_end)
     }
 
     /// Removes `txs.log` inside `dir` if present (used on `--start`).
@@ -220,7 +225,11 @@ impl TxLedgerStore {
         Ok(())
     }
 
-    fn append_object(inner: &mut TxStoreInner, obj: &NodeObject) -> Result<(), NodeStoreError> {
+    fn append_object(
+        file: &File,
+        inner: &mut TxStoreInner,
+        obj: &NodeObject,
+    ) -> Result<(), NodeStoreError> {
         if inner.index.contains_key(&obj.hash) {
             return Ok(());
         }
@@ -242,8 +251,7 @@ impl TxLedgerStore {
         buf.extend_from_slice(&crc.to_be_bytes());
 
         let start = inner.log_end;
-        inner.file.seek(SeekFrom::Start(start))?;
-        inner.file.write_all(&buf)?;
+        file.write_all_at(&buf, start)?;
         inner.log_end = start + buf.len() as u64;
         inner.index.insert(
             obj.hash,
@@ -259,16 +267,18 @@ impl TxLedgerStore {
 
 impl NodeStore for TxLedgerStore {
     fn fetch(&self, hash: &[u8; 32]) -> Result<Option<NodeObject>, NodeStoreError> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        let Some(&loc) = inner.index.get(hash) else {
-            return Ok(None);
+        let loc = {
+            let inner = self
+                .inner
+                .read()
+                .map_err(|_| NodeStoreError::LockPoisoned)?;
+            let Some(&loc) = inner.index.get(hash) else {
+                return Ok(None);
+            };
+            loc
         };
-        inner.file.seek(SeekFrom::Start(loc.data_offset))?;
         let mut data = vec![0u8; loc.data_len as usize];
-        inner.file.read_exact(&mut data)?;
+        self.file.read_exact_at(&mut data, loc.data_offset)?;
         Ok(Some(NodeObject {
             object_type: loc.object_type,
             hash: *hash,
@@ -279,18 +289,18 @@ impl NodeStore for TxLedgerStore {
     fn store(&self, object: NodeObject) -> Result<(), NodeStoreError> {
         let mut inner = self
             .inner
-            .lock()
+            .write()
             .map_err(|_| NodeStoreError::LockPoisoned)?;
-        Self::append_object(&mut inner, &object)
+        Self::append_object(&self.file, &mut inner, &object)
     }
 
     fn store_batch(&self, objects: &[NodeObject]) -> Result<(), NodeStoreError> {
         let mut inner = self
             .inner
-            .lock()
+            .write()
             .map_err(|_| NodeStoreError::LockPoisoned)?;
         for obj in objects {
-            Self::append_object(&mut inner, obj)?;
+            Self::append_object(&self.file, &mut inner, obj)?;
         }
         Ok(())
     }
@@ -298,7 +308,7 @@ impl NodeStore for TxLedgerStore {
     fn contains(&self, hash: &[u8; 32]) -> Result<bool, NodeStoreError> {
         let inner = self
             .inner
-            .lock()
+            .read()
             .map_err(|_| NodeStoreError::LockPoisoned)?;
         Ok(inner.index.contains_key(hash))
     }
@@ -306,7 +316,7 @@ impl NodeStore for TxLedgerStore {
     fn record_ledger_seq(&self, seq: u32, hash: [u8; 32]) -> Result<(), NodeStoreError> {
         let mut inner = self
             .inner
-            .lock()
+            .write()
             .map_err(|_| NodeStoreError::LockPoisoned)?;
         if inner.seq_index.get(&seq) == Some(&hash) {
             return Ok(());
@@ -319,8 +329,7 @@ impl NodeStore for TxLedgerStore {
         buf[37..41].copy_from_slice(&crc.to_be_bytes());
 
         let start = inner.log_end;
-        inner.file.seek(SeekFrom::Start(start))?;
-        inner.file.write_all(&buf)?;
+        self.file.write_all_at(&buf, start)?;
         inner.log_end = start + 41;
         inner.seq_index.insert(seq, hash);
         Ok(())
@@ -329,17 +338,13 @@ impl NodeStore for TxLedgerStore {
     fn fetch_ledger_hash_by_seq(&self, seq: u32) -> Result<Option<[u8; 32]>, NodeStoreError> {
         let inner = self
             .inner
-            .lock()
+            .read()
             .map_err(|_| NodeStoreError::LockPoisoned)?;
         Ok(inner.seq_index.get(&seq).copied())
     }
 
     fn sync(&self) -> Result<(), NodeStoreError> {
-        let inner = self
-            .inner
-            .lock()
-            .map_err(|_| NodeStoreError::LockPoisoned)?;
-        inner.file.sync_data()?;
+        self.file.sync_data()?;
         Ok(())
     }
 }

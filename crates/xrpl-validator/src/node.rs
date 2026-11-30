@@ -215,6 +215,7 @@ pub struct ValidatorHandle {
     rpc_read_sem: Arc<Semaphore>,
     rpc_write_sem: Arc<Semaphore>,
     account_json_cache: Arc<crate::history_rpc::AccountJsonCache>,
+    recent_tx_cache: Arc<crate::history_rpc::RecentTxCache>,
     local_peer_addr: SocketAddr,
     rpc_addr: Option<SocketAddr>,
     node_public_key: NodePublicKey,
@@ -402,26 +403,39 @@ impl ValidatorHandle {
             is_write,
         };
 
-        // Off-loop `tx` lookup directly against `TxLedgerStore` on the bounded read pool.
+        // Off-loop `tx` lookup directly against `RecentTxCache` (inline hit) and
+        // `TxLedgerStore` (lock-free positional `pread` on bounded read pool).
         if method == "tx" {
             if self.cmd_tx.is_closed() {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            if let Some(res) =
+                crate::history_rpc::try_tx_lookup_cached(&self.recent_tx_cache, &params)
+            {
+                return res;
             }
             let tip = self.validated_tip_rx.borrow().clone();
             if !tip.recent_validated.is_empty() {
                 let store = Arc::clone(&tip.tx_store);
                 let recent = Arc::clone(&tip.recent_validated);
+                let tx_cache = Arc::clone(&self.recent_tx_cache);
                 let params_owned = params;
                 return tokio::task::spawn_blocking(move || {
-                    crate::history_rpc::tx_lookup_from_store(store.as_ref(), &recent, &params_owned)
+                    crate::history_rpc::tx_lookup_from_store(
+                        store.as_ref(),
+                        &recent,
+                        tx_cache.as_ref(),
+                        &params_owned,
+                    )
                 })
                 .await
                 .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
             }
         }
 
-        // Lock-free `ledger` fast path (header-only inline, or `transactions: true` off-loop
-        // via `TxLedgerStore` without ever hydrating the 20M-object state SHAMap).
+        // Lock-free `ledger` fast path (header-only inline, or `transactions: true` via
+        // `RecentTxCache` inline hit / `TxLedgerStore` off-loop without ever hydrating the
+        // 20M-object state SHAMap).
         if method == "ledger" {
             if self.cmd_tx.is_closed() {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
@@ -461,12 +475,22 @@ impl ValidatorHandle {
                     None
                 };
                 if let Some(ledger_hash) = target_hash {
+                    if let Some(res) = crate::history_rpc::try_ledger_with_txs_cached(
+                        &self.recent_tx_cache,
+                        &ledger_hash,
+                        true,
+                        &params,
+                    ) {
+                        return res;
+                    }
                     let store = Arc::clone(&tip.tx_store);
+                    let tx_cache = Arc::clone(&self.recent_tx_cache);
                     let params_owned = params.clone();
                     if let Some(val) = tokio::task::spawn_blocking(move || {
                         crate::history_rpc::ledger_with_txs_from_store(
                             store.as_ref(),
                             ledger_hash,
+                            tx_cache.as_ref(),
                             true,
                             &params_owned,
                         )
@@ -870,6 +894,7 @@ impl ValidatorNode {
             rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
             rpc_write_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_WRITES)),
             account_json_cache: Arc::new(crate::history_rpc::AccountJsonCache::default()),
+            recent_tx_cache: Arc::new(crate::history_rpc::RecentTxCache::default()),
             local_peer_addr,
             rpc_addr: None,
             node_public_key: cfg.node_public_key,
