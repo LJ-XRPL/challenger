@@ -1707,9 +1707,24 @@ async fn five_validator_tls_consensus_tx_submission_and_catchup() {
     }
 
     let handles_4: Vec<_> = running.iter().map(RunningValidator::handle).collect();
-    for h in &handles_4 {
-        let si = h.call_rpc("server_info", json!({})).await.unwrap();
-        assert_eq!(si["info"]["peers"], 3);
+    let peer_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut all_ready = true;
+        for h in &handles_4 {
+            let si = h.call_rpc("server_info", json!({})).await.unwrap();
+            if si["info"]["peers"] != 3 {
+                all_ready = false;
+                break;
+            }
+        }
+        if all_ready {
+            break;
+        }
+        assert!(
+            Instant::now() < peer_deadline,
+            "timed out waiting for all 4 TLS validators to report 3 active peers"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
     // Plaintext OverlayManager must be rejected by the TLS validator peer port.
@@ -1918,7 +1933,7 @@ async fn init_cluster_tls_telemetry_dashboard_and_metrics_end_to_end() {
     assert!(dash_h.starts_with("HTTP/1.1 200 OK"));
     assert!(dash_b.contains("#141414"));
 
-    let (tel_h, tel_b) = http_get(rpc_addr0, "/api/telemetry").await;
+    let (tel_h, tel_b) = http_get(rpc_addr0, "/api/telemetry?live=1").await;
     assert!(tel_h.starts_with("HTTP/1.1 200 OK"));
     assert!(!tel_b.contains("[validation_seed]"));
     let tel: Value = serde_json::from_str(&tel_b).unwrap();

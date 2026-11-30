@@ -230,6 +230,8 @@ pub async fn spawn_rpc_server(
 
 async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, is_admin: bool) {
     let mut buf = Vec::with_capacity(2048);
+    let mut resp_buf = Vec::with_capacity(2048);
+    let mut write_buf = Vec::with_capacity(2048);
     let mut req_count: usize = 0;
     let metrics = handle.rpc_metrics();
 
@@ -458,22 +460,26 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
             .and_then(|r| r.get("error"))
             .and_then(Value::as_str)
             == Some("tooBusy");
-        let resp_bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| {
-            br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#
-                .to_vec()
-        });
+        resp_buf.clear();
+        if serde_json::to_writer(&mut resp_buf, &envelope).is_err() {
+            resp_buf.clear();
+            resp_buf.extend_from_slice(
+                br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#,
+            );
+        }
         let (status, reason) = if is_overloaded {
             (503, "Service Unavailable")
         } else {
             (200, "OK")
         };
-        let write_res = write_http_response(
+        let write_res = write_http_response_into(
             &mut stream,
+            &mut write_buf,
             status,
             reason,
             "application/json",
             None,
-            &resp_bytes,
+            &resp_buf,
             keep_alive && !is_overloaded,
         )
         .await;
@@ -483,6 +489,12 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
         if buf.is_empty() && buf.capacity() > 64 * 1024 {
             buf = Vec::with_capacity(2048);
         }
+        if resp_buf.capacity() > 64 * 1024 {
+            resp_buf = Vec::with_capacity(2048);
+        }
+        if write_buf.capacity() > 64 * 1024 {
+            write_buf = Vec::with_capacity(2048);
+        }
     }
 }
 
@@ -491,56 +503,67 @@ pub async fn process_json_rpc_payload(body: &[u8], handle: &ValidatorHandle) -> 
     process_json_rpc_request(body, handle, false).await
 }
 
+#[derive(serde::Deserialize)]
+struct BorrowedRpcRequest<'a> {
+    method: Option<&'a str>,
+    params: Option<Value>,
+}
+
 async fn process_json_rpc_request(body: &[u8], handle: &ValidatorHandle, is_admin: bool) -> Value {
+    // Fast path: borrow `method` directly from `body` and move `params` without cloning.
+    if let Ok(req) = serde_json::from_slice::<BorrowedRpcRequest<'_>>(body) {
+        let Some(method) = req.method else {
+            return RpcError::command_missing("Missing command entry.").into_envelope();
+        };
+        if method.is_empty() {
+            return RpcError::command_missing("Missing command entry.").into_envelope();
+        }
+        let params = match req.params {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(Value::Array(mut arr)) => {
+                if arr.is_empty() {
+                    Value::Object(serde_json::Map::new())
+                } else if arr.len() == 1 && arr[0].is_object() {
+                    arr.swap_remove(0)
+                } else {
+                    return RpcError::invalid_params(
+                        "Field 'params' must be an array containing a single JSON object.",
+                    )
+                    .into_envelope();
+                }
+            }
+            Some(v @ Value::Object(_)) => v,
+            Some(_) => {
+                return RpcError::invalid_params("Field 'params' must be an array or object.")
+                    .into_envelope();
+            }
+        };
+        if !is_admin && matches!(method, "submit" | "feature" | "consensus_info") {
+            return RpcError::no_permission("RPC admin access required.").into_envelope();
+        }
+        return match handle.call_rpc(method, params).await {
+            Ok(result) => json!({ "result": result }),
+            Err(err) => err.into_envelope(),
+        };
+    }
+
+    // Fallback for malformed JSON, non-object bodies, or non-string `method` fields.
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
             return RpcError::bad_syntax(format!("Invalid JSON: {e}")).into_envelope();
         }
     };
-
     let Some(obj) = parsed.as_object() else {
         return RpcError::bad_syntax("Request body must be a JSON object.").into_envelope();
     };
-
     let Some(method_val) = obj.get("method") else {
         return RpcError::command_missing("Missing command entry.").into_envelope();
     };
-    let Some(method) = method_val.as_str() else {
+    if !method_val.is_string() {
         return RpcError::bad_syntax("Field 'method' must be a string.").into_envelope();
-    };
-    if method.is_empty() {
-        return RpcError::command_missing("Missing command entry.").into_envelope();
     }
-
-    let params = match obj.get("params") {
-        None | Some(Value::Null) => json!({}),
-        Some(Value::Array(arr)) => {
-            if arr.is_empty() {
-                json!({})
-            } else if arr.len() == 1 && arr[0].is_object() {
-                arr[0].clone()
-            } else {
-                return RpcError::invalid_params(
-                    "Field 'params' must be an array containing a single JSON object.",
-                )
-                .into_envelope();
-            }
-        }
-        Some(Value::Object(_)) => obj["params"].clone(),
-        Some(_) => {
-            return RpcError::invalid_params("Field 'params' must be an array or object.")
-                .into_envelope();
-        }
-    };
-
-    if !is_admin && matches!(method, "submit" | "feature" | "consensus_info") {
-        return RpcError::no_permission("RPC admin access required.").into_envelope();
-    }
-    match handle.call_rpc(method, params).await {
-        Ok(result) => json!({ "result": result }),
-        Err(err) => err.into_envelope(),
-    }
+    RpcError::bad_syntax("Invalid JSON-RPC request.").into_envelope()
 }
 
 struct HttpRequest {
@@ -1201,32 +1224,59 @@ async fn write_http_response(
     body: &[u8],
     keep_alive: bool,
 ) -> std::io::Result<()> {
-    use std::fmt::Write as _;
-    let mut head = String::with_capacity(256);
+    let mut scratch = Vec::with_capacity(256 + body.len());
+    write_http_response_into(
+        stream,
+        &mut scratch,
+        status,
+        reason,
+        content_type,
+        csp,
+        body,
+        keep_alive,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_http_response_into(
+    stream: &mut TcpStream,
+    frame: &mut Vec<u8>,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    csp: Option<&str>,
+    body: &[u8],
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    frame.clear();
     let _ = write!(
-        head,
+        frame,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
     );
     if let Some(policy) = csp {
-        head.push_str("Content-Security-Policy: ");
-        head.push_str(policy);
-        head.push_str("\r\n");
+        frame.extend_from_slice(b"Content-Security-Policy: ");
+        frame.extend_from_slice(policy.as_bytes());
+        frame.extend_from_slice(b"\r\n");
     }
     if keep_alive {
         let _ = write!(
-            head,
+            frame,
             "Content-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\n\r\n",
             body.len(),
             RPC_KEEPALIVE_IDLE_TIMEOUT.as_secs(),
             RPC_MAX_REQUESTS_PER_CONN
         );
     } else {
-        let _ = write!(head, "Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let _ = write!(
+            frame,
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
     }
-    let mut frame = Vec::with_capacity(head.len() + body.len());
-    frame.extend_from_slice(head.as_bytes());
     frame.extend_from_slice(body);
-    tokio::time::timeout(RPC_WRITE_TIMEOUT, stream.write_all(&frame))
+    tokio::time::timeout(RPC_WRITE_TIMEOUT, stream.write_all(frame))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "RPC write timeout"))?
 }

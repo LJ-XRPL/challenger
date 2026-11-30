@@ -247,8 +247,28 @@ impl ValidatorHandle {
             is_write,
         };
 
+        // Lock-free header-only `ledger` fast path on the published validated tip.
+        if method == "ledger" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let tip = self.validated_tip_rx.borrow().clone();
+            if targets_published_validated_tip(&params, &tip) {
+                if let Some(header) = tip.validated_header.as_deref() {
+                    if let Some(res) =
+                        crate::history_rpc::try_ledger_header_from_tip(header, true, &params)
+                    {
+                        return res;
+                    }
+                }
+            }
+        }
+
         // Lock-free Bonneville snapshot read path for read-only methods targeting the
         // published validated tip (zero Mutex<FlatState>, zero consensus event loop hop).
+        // Pure-RAM RecordCache hits run inline with zero `spawn_blocking` thread hop;
+        // cold-disk misses automatically fall back to `spawn_blocking` so async workers
+        // never block on disk I/O.
         if matches!(
             method,
             "account_info"
@@ -266,6 +286,24 @@ impl ValidatorHandle {
                 if let (Some(header), Some(snap)) =
                     (tip.validated_header.clone(), tip.validated_snapshot.clone())
                 {
+                    let inline_hit = match method {
+                        "account_info" => crate::history_rpc::try_account_info_cached(
+                            &header, &snap, true, &params,
+                        ),
+                        "ledger_data" => crate::history_rpc::try_ledger_data_cached(
+                            &header, &snap, true, &params,
+                        ),
+                        "book_offers" => crate::history_rpc::try_book_offers_cached(
+                            &header, &snap, true, &params,
+                        ),
+                        "ledger_entry" => crate::history_rpc::try_ledger_entry_cached(
+                            &header, &snap, true, &params,
+                        ),
+                        _ => None,
+                    };
+                    if let Some(res) = inline_hit {
+                        return res;
+                    }
                     let method_owned = method.to_owned();
                     let params_owned = params;
                     return tokio::task::spawn_blocking(move || match method_owned.as_str() {
