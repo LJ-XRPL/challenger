@@ -3,9 +3,8 @@
 //! Matches `rippled`'s `Transactor.h/.cpp` and `applySteps.cpp`.
 
 use xrpl_codec::{
-    multisign_digest, serialize_for_signing, sf, transaction_id, verify_multisigner,
-    verify_transaction_signature, CodecError, LedgerEntryType, SField, STAmount, STObject,
-    TransactionType, K_MAX_NATIVE_N,
+    serialize_for_signing, sf, transaction_id, verify_transaction_signature, CodecError,
+    LedgerEntryType, SField, STAmount, STObject, TransactionType, K_MAX_NATIVE_N,
 };
 use xrpl_crypto::{AccountId, Hash256, HashPrefix, PublicKey};
 
@@ -478,6 +477,9 @@ pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rule
         let Some(tx_acct) = get_initiator(tx) else {
             return TER::TemBadSrcAccount;
         };
+        let Ok(body) = serialize_for_signing(tx) else {
+            return TER::TemInvalid;
+        };
         let mut prev_acct: Option<AccountId> = None;
         for (wrapper, signer) in signers.iter() {
             if *wrapper != sf::SIGNER {
@@ -505,12 +507,8 @@ pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rule
             let Ok(pk) = PublicKey::from_slice(pk_bytes) else {
                 return TER::TemInvalid;
             };
-            if serialize_for_signing(tx).is_err() || multisign_digest(tx, &acct).is_err() {
+            if !pk.verify_prefixed(HashPrefix::TxMultiSign, &[&body, acct.as_bytes()], sig_bytes) {
                 return TER::TemInvalid;
-            }
-            match verify_multisigner(tx, &acct, &pk, sig_bytes) {
-                Ok(true) => {}
-                _ => return TER::TemInvalid,
             }
         }
         TER::TesSuccess
@@ -526,13 +524,14 @@ fn check_sponsor_crypto(tx: &STObject, rules: &Rules) -> bool {
     } else {
         (HashPrefix::TxSign, HashPrefix::TxMultiSign)
     };
-    verify_cosigner(tx, sig, prefixes).unwrap_or(false)
+    verify_cosigner(tx, sig, tx.get_account(&sf::SPONSOR), prefixes).unwrap_or(false)
 }
 
 /// Verifies a detached signature over the transaction, not the signature object.
 pub(crate) fn verify_cosigner(
     tx: &STObject,
     sig: &STObject,
+    cosigner: Option<AccountId>,
     (single, multi): (HashPrefix, HashPrefix),
 ) -> Result<bool, CodecError> {
     let body = serialize_for_signing(tx)?;
@@ -561,6 +560,7 @@ pub(crate) fn verify_cosigner(
             return Ok(false);
         };
         if *wrapper != sf::SIGNER
+            || Some(acct) == cosigner
             || acct <= prev
             || !verify(signer, multi, &[&body, acct.as_bytes()])
         {
@@ -859,7 +859,9 @@ pub fn check_sign(
     }
 
     if let Some(sig) = tx.get_object(&sf::SPONSOR_SIGNATURE) {
-        if !(flags.contains(ApplyFlags::DRY_RUN) && spk.is_empty() && !tx.contains(&sf::SIGNERS)) {
+        let sponsor_unsigned = sig.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]).is_empty()
+            && !sig.contains(&sf::SIGNERS);
+        if !(flags.contains(ApplyFlags::DRY_RUN) && sponsor_unsigned) {
             let Some(sponsor) = tx.get_account(&sf::SPONSOR) else {
                 return Ok(TER::TefInternal);
             };
@@ -1522,12 +1524,17 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     }
 
     // ---- Stage 3: Apply inside Sandbox ----
-    let acct = tx
-        .get_account(&sf::ACCOUNT)
-        .ok_or(TxEngineError::MissingField("Account"))?;
-    let requested_fee = match tx.get_amount(&sf::FEE) {
-        Some(STAmount::Xrp { drops, negative }) if !negative => drops,
-        _ => return Err(TxEngineError::MissingField("Fee")),
+    let (acct, requested_fee) = if pseudo {
+        (AccountId::ZERO, 0)
+    } else {
+        let acct = tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+        let requested_fee = match tx.get_amount(&sf::FEE) {
+            Some(STAmount::Xrp { drops, negative }) if !negative => drops,
+            _ => return Err(TxEngineError::MissingField("Fee")),
+        };
+        (acct, requested_fee)
     };
 
     let mut sandbox = Sandbox::new(open_view, flags);
@@ -2109,6 +2116,60 @@ mod tests {
                 .unwrap()
                 .get_u32(&sf::OWNER_COUNT),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn dry_run_sponsor_auth_checks_sponsor_signature_not_initiator() {
+        let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+        let (init_pk, _) = Seed::from_passphrase("dry_run_init")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (spon_pk, _) = Seed::from_passphrase("dry_run_spon")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (bad_pk, _) = Seed::from_passphrase("dry_run_bad")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let init = init_pk.0.account_id();
+        let spon = spon_pk.0.account_id();
+
+        view.raw_insert(
+            Keylet::account(&init).key,
+            &create_account_root(init, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+        view.raw_insert(
+            Keylet::account(&spon).key,
+            &create_account_root(spon, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+
+        // Case 1: Initiator unsigned, SponsorSignature has unauthorized key -> must fail in DRY_RUN.
+        let mut bad_sig = STObject::new();
+        bad_sig
+            .set_vl(sf::SIGNING_PUB_KEY, bad_pk.0.as_bytes().to_vec())
+            .unwrap();
+        let mut tx1 = STObject::new();
+        tx1.set_account(sf::ACCOUNT, init).unwrap();
+        tx1.set_account(sf::SPONSOR, spon).unwrap();
+        tx1.set_object(sf::SPONSOR_SIGNATURE, bad_sig).unwrap();
+        assert_eq!(
+            check_sign(&view, &tx1, ApplyFlags::DRY_RUN).unwrap(),
+            TER::TefBadAuth
+        );
+
+        // Case 2: Initiator signed, SponsorSignature empty (unsigned) -> allowed in DRY_RUN.
+        let mut tx2 = STObject::new();
+        tx2.set_account(sf::ACCOUNT, init).unwrap();
+        tx2.set_vl(sf::SIGNING_PUB_KEY, init_pk.0.as_bytes().to_vec())
+            .unwrap();
+        tx2.set_account(sf::SPONSOR, spon).unwrap();
+        tx2.set_object(sf::SPONSOR_SIGNATURE, STObject::new())
+            .unwrap();
+        assert_eq!(
+            check_sign(&view, &tx2, ApplyFlags::DRY_RUN).unwrap(),
+            TER::TesSuccess
         );
     }
 }

@@ -85,7 +85,7 @@ pub use transaction_proposal::{TransactionProposalCancel, TransactionProposalCre
 pub use trust_set::TrustSet;
 pub use vault::{VaultClawback, VaultCreate, VaultDelete, VaultDeposit, VaultSet, VaultWithdraw};
 
-use xrpl_codec::{sf, transaction_id, CodecError, STObject, TransactionType};
+use xrpl_codec::{sf, transaction_id, STObject, TransactionType};
 use xrpl_crypto::Hash256;
 
 use crate::amendments::Rules;
@@ -186,6 +186,12 @@ pub fn transactor_for(tt: TransactionType) -> Option<&'static dyn Transactor> {
     }
 }
 
+fn resolve_transactor(tx: &STObject) -> Result<&'static dyn Transactor, TER> {
+    let raw_tt = tx.get_u16(&sf::TRANSACTION_TYPE).ok_or(TER::TemMalformed)?;
+    let tt = TransactionType::from_u16(raw_tt).ok_or(TER::TemUnknown)?;
+    transactor_for(tt).ok_or(TER::TemDisabled)
+}
+
 /// Runs stateless preflight for any wired transaction (used e.g. by `Batch` inner validation).
 #[must_use]
 pub fn preflight_tx(
@@ -198,14 +204,9 @@ pub fn preflight_tx(
     let Ok(tx_id) = transaction_id(tx) else {
         return TER::TemMalformed;
     };
-    let Some(raw_tt) = tx.get_u16(&sf::TRANSACTION_TYPE) else {
-        return TER::TemMalformed;
-    };
-    let Some(tt) = TransactionType::from_u16(raw_tt) else {
-        return TER::TemUnknown;
-    };
-    let Some(transactor) = transactor_for(tt) else {
-        return TER::TemDisabled;
+    let transactor = match resolve_transactor(tx) {
+        Ok(t) => t,
+        Err(ter) => return ter,
     };
     let ctx = PreflightContext {
         tx,
@@ -227,11 +228,7 @@ pub fn calculate_base_fee_tx(
     parent_batch_id: Option<Hash256>,
 ) -> u64 {
     let tx_id = transaction_id(tx).unwrap_or_default();
-    let Some(transactor) = tx
-        .get_u16(&sf::TRANSACTION_TYPE)
-        .and_then(TransactionType::from_u16)
-        .and_then(transactor_for)
-    else {
+    let Ok(transactor) = resolve_transactor(tx) else {
         return default_base_fee(view, tx);
     };
     let ctx = PreclaimContext {
@@ -254,29 +251,16 @@ pub fn apply_inner_batch_tx(
     parent_batch_id: Hash256,
 ) -> Result<ApplyResult, TxEngineError> {
     let tx_id = transaction_id(tx)?;
-    let Some(raw_tt) = tx.get_u16(&sf::TRANSACTION_TYPE) else {
-        return Ok(ApplyResult {
-            ter: TER::TemMalformed,
-            applied: false,
-            meta: None,
-            tx_id,
-        });
-    };
-    let Some(tt) = TransactionType::from_u16(raw_tt) else {
-        return Ok(ApplyResult {
-            ter: TER::TemUnknown,
-            applied: false,
-            meta: None,
-            tx_id,
-        });
-    };
-    let Some(transactor) = transactor_for(tt) else {
-        return Ok(ApplyResult {
-            ter: TER::TemDisabled,
-            applied: false,
-            meta: None,
-            tx_id,
-        });
+    let transactor = match resolve_transactor(tx) {
+        Ok(t) => t,
+        Err(ter) => {
+            return Ok(ApplyResult {
+                ter,
+                applied: false,
+                meta: None,
+                tx_id,
+            });
+        }
     };
     apply_with_transactor_with_batch(
         transactor,
@@ -311,7 +295,7 @@ pub fn apply_batch_transactions(
 fn apply_batch_transactions_with_flags(
     view: &mut OpenView,
     batch_tx: &STObject,
-    _outer_flags: ApplyFlags,
+    outer_flags: ApplyFlags,
     load_fee_track: Option<&LoadFeeTrack>,
     network_id: Option<u32>,
 ) -> Result<bool, TxEngineError> {
@@ -323,6 +307,8 @@ fn apply_batch_transactions_with_flags(
     }
     let parent_batch_id = transaction_id(batch_tx)?;
     let mode = batch_tx.get_u32(&sf::FLAGS).unwrap_or(0);
+    let inner_flags = ApplyFlags::BATCH
+        | (outer_flags & (ApplyFlags::FAIL_HARD | ApplyFlags::RETRY | ApplyFlags::UNLIMITED));
 
     // Clone the full `OpenView` (preserving Bonneville `StateBacking`, `sle_cache`,
     // `dirty_keys`, `tx_count`, `tx_ids`, `read_tracker`, and `lazy_provider`).
@@ -339,7 +325,7 @@ fn apply_batch_transactions_with_flags(
         let result = apply_inner_batch_tx(
             &mut per_tx_view,
             inner_tx,
-            ApplyFlags::BATCH,
+            inner_flags,
             load_fee_track,
             network_id,
             parent_batch_id,
@@ -421,36 +407,20 @@ impl TransactionEngine {
         raw_tx: Option<&[u8]>,
         flags: ApplyFlags,
     ) -> Result<ApplyResult, TxEngineError> {
-        let Some(raw_tt) = tx.get_u16(&sf::TRANSACTION_TYPE) else {
-            return Ok(ApplyResult {
-                ter: TER::TemMalformed,
-                applied: false,
-                meta: None,
-                tx_id,
-            });
+        let transactor = match resolve_transactor(tx) {
+            Ok(t) => t,
+            Err(ter) => {
+                return Ok(ApplyResult {
+                    ter,
+                    applied: false,
+                    meta: None,
+                    tx_id,
+                });
+            }
         };
 
         let track = self.load_fee_track.as_ref();
-
-        let Some(tt) = TransactionType::from_u16(raw_tt) else {
-            return Ok(ApplyResult {
-                ter: TER::TemUnknown,
-                applied: false,
-                meta: None,
-                tx_id,
-            });
-        };
-
-        let Some(transactor) = transactor_for(tt) else {
-            return Ok(ApplyResult {
-                ter: TER::TemDisabled,
-                applied: false,
-                meta: None,
-                tx_id,
-            });
-        };
-
-        let res = crate::transactor::apply_with_transactor_precomputed(
+        let outcome = crate::transactor::apply_with_transactor_precomputed(
             transactor,
             view,
             tx,
@@ -460,30 +430,15 @@ impl TransactionEngine {
             track,
             self.network_id,
             None,
-        );
-        match res {
-            Ok(outcome) => {
-                if outcome.applied && outcome.ter.is_tes_success() && tt == TransactionType::Batch {
-                    let _ = apply_batch_transactions_with_flags(
-                        view,
-                        tx,
-                        flags,
-                        track,
-                        self.network_id,
-                    )?;
-                }
-                Ok(outcome)
-            }
-            Err(TxEngineError::Codec(CodecError::AmountOverflow | CodecError::DivisionByZero)) => {
-                Ok(ApplyResult {
-                    ter: TER::TefException,
-                    applied: false,
-                    meta: None,
-                    tx_id,
-                })
-            }
-            Err(err) => Err(err),
+        )?;
+        if outcome.applied
+            && outcome.ter.is_tes_success()
+            && tx.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Batch as u16)
+        {
+            let _ =
+                apply_batch_transactions_with_flags(view, tx, flags, track, self.network_id)?;
         }
+        Ok(outcome)
     }
 }
 

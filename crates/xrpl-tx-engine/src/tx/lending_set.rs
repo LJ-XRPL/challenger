@@ -345,7 +345,14 @@ impl Transactor for LoanSet {
             } else {
                 (TxSign, TxMultiSign)
             };
-            if !crate::transactor::verify_cosigner(tx, sig, prefixes).unwrap_or(false) {
+            if !crate::transactor::verify_cosigner(
+                tx,
+                sig,
+                tx.get_account(&sf::COUNTERPARTY),
+                prefixes,
+            )
+            .unwrap_or(false)
+            {
                 return TER::TemInvalid;
             }
         }

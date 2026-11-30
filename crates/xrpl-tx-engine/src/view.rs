@@ -109,8 +109,6 @@ pub struct MptIssuerEntry {
     pub credit: u64,
     /// Issuer's available balance (`MaximumAmount - OutstandingAmount`) prior to the first credit/debit.
     pub orig_balance: i64,
-    /// Self-debit on an offer selling MPT owned by the issuer.
-    pub self_debit: u64,
 }
 
 /// Deferred-credit & owner-count table for [`PaymentSandbox`] (`rippled::detail::DeferredCredits`).
@@ -237,7 +235,6 @@ impl DeferredCredits {
                 holders: BTreeMap::new(),
                 credit: 0,
                 orig_balance: pre_credit_balance_issuer,
-                self_debit: 0,
             };
             if is_sender_issuer {
                 v.credit = amt;
@@ -299,7 +296,6 @@ impl DeferredCredits {
         for (k, from_val) in &child.mpt {
             if let Some(to_val) = self.mpt.get_mut(k) {
                 to_val.credit = to_val.credit.saturating_add(from_val.credit);
-                to_val.self_debit = to_val.self_debit.saturating_add(from_val.self_debit);
                 for (holder, hv) in &from_val.holders {
                     to_val
                         .holders
@@ -440,15 +436,20 @@ pub trait LazyStateProvider: Send + Sync + std::fmt::Debug {
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256>;
 }
 
+static EMPTY_STATE_MAP: std::sync::OnceLock<SHAMap> = std::sync::OnceLock::new();
+
+#[derive(Debug, Clone)]
+enum StateStore {
+    InMemory { map: SHAMap, deferred: bool },
+    Backed(Arc<dyn StateBacking>),
+    Lazy(Arc<dyn LazyStateProvider>),
+}
+
 /// Concrete `SHAMap`- or [`StateBacking`]-backed ledger view (`rippled::OpenView` / `Ledger`).
 #[derive(Debug)]
 pub struct OpenView {
     header: LedgerHeader,
-    state_map: SHAMap,
-    /// Optional external state backing (e.g. Bonneville `FlatState`). When `Some`,
-    /// base reads/scans dispatch here instead of `state_map` and mutations stay in
-    /// `sle_cache` / `dirty_keys`.
-    backing: Option<Arc<dyn StateBacking>>,
+    state: StateStore,
     tx_map: SHAMap,
     tx_ids: HashSet<[u8; 32]>,
     tx_count: u32,
@@ -460,21 +461,15 @@ pub struct OpenView {
     sle_cache: HashMap<Hash256, Option<STObject>>,
     /// Per-ledger decoded SLE read-through cache (avoids repeated `SHAMap` decode during preclaim).
     read_cache: Mutex<HashMap<Hash256, Option<STObject>>>,
-    /// When `true`, `raw_insert`/`raw_replace`/`raw_erase` buffer mutations in `sle_cache`
-    /// and flush them into `state_map` in a single pass at `flush_state()` / `close()`.
-    deferred_flush: bool,
-    /// Keys in `sle_cache` not yet flushed into `state_map` (only used when `deferred_flush`).
+    /// Keys in `sle_cache` not yet flushed/exported.
     dirty_keys: BTreeSet<Hash256>,
-    /// Optional lazy witness-backed state provider for 0-DB stateless execution.
-    lazy_provider: Option<Arc<dyn LazyStateProvider>>,
 }
 
 impl Clone for OpenView {
     fn clone(&self) -> Self {
         Self {
             header: self.header.clone(),
-            state_map: self.state_map.clone(),
-            backing: self.backing.clone(),
+            state: self.state.clone(),
             tx_map: self.tx_map.clone(),
             tx_ids: self.tx_ids.clone(),
             tx_count: self.tx_count,
@@ -484,9 +479,7 @@ impl Clone for OpenView {
             read_tracker: self.read_tracker.clone(),
             sle_cache: self.sle_cache.clone(),
             read_cache: Mutex::new(HashMap::new()),
-            deferred_flush: self.deferred_flush,
             dirty_keys: self.dirty_keys.clone(),
-            lazy_provider: self.lazy_provider.clone(),
         }
     }
 }
@@ -517,8 +510,10 @@ impl OpenView {
         };
         Self {
             header,
-            state_map: SHAMap::new(SHAMapKind::State),
-            backing: None,
+            state: StateStore::InMemory {
+                map: SHAMap::new(SHAMapKind::State),
+                deferred: false,
+            },
             tx_map: SHAMap::new(tx_kind),
             tx_ids: HashSet::new(),
             tx_count: 0,
@@ -528,9 +523,7 @@ impl OpenView {
             read_tracker: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
-            deferred_flush: false,
             dirty_keys: BTreeSet::new(),
-            lazy_provider: None,
         }
     }
 
@@ -611,8 +604,7 @@ impl OpenView {
         };
         Self {
             header,
-            state_map: SHAMap::new(SHAMapKind::State),
-            backing: Some(backing),
+            state: StateStore::Backed(backing),
             tx_map: SHAMap::new(tx_kind),
             tx_ids: HashSet::new(),
             tx_count: 0,
@@ -622,9 +614,7 @@ impl OpenView {
             read_tracker: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
-            deferred_flush: true,
             dirty_keys: BTreeSet::new(),
-            lazy_provider: None,
         }
     }
 
@@ -646,8 +636,7 @@ impl OpenView {
         }
         Self {
             header,
-            state_map: SHAMap::new(SHAMapKind::State),
-            backing: Some(backing),
+            state: StateStore::Backed(backing),
             tx_map,
             tx_ids,
             tx_count,
@@ -657,9 +646,7 @@ impl OpenView {
             read_tracker: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
-            deferred_flush: true,
             dirty_keys: BTreeSet::new(),
-            lazy_provider: None,
         }
     }
 
@@ -694,8 +681,10 @@ impl OpenView {
         };
         Self {
             header,
-            state_map,
-            backing: None,
+            state: StateStore::InMemory {
+                map: state_map,
+                deferred: false,
+            },
             tx_map: SHAMap::new(tx_kind),
             tx_ids: HashSet::new(),
             tx_count: 0,
@@ -705,9 +694,7 @@ impl OpenView {
             read_tracker: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
-            deferred_flush: false,
             dirty_keys: BTreeSet::new(),
-            lazy_provider: None,
         }
     }
 
@@ -729,8 +716,10 @@ impl OpenView {
         }
         Self {
             header,
-            state_map,
-            backing: None,
+            state: StateStore::InMemory {
+                map: state_map,
+                deferred: false,
+            },
             tx_map,
             tx_ids,
             tx_count,
@@ -740,17 +729,17 @@ impl OpenView {
             read_tracker: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
-            deferred_flush: false,
             dirty_keys: BTreeSet::new(),
-            lazy_provider: None,
         }
     }
 
     /// Attaches a [`LazyStateProvider`] for 0-DB stateless execution (e.g. `SparseSHAMap` + P2P).
-    /// Automatically enables deferred flushing so writes stay in `sle_cache` / `dirty_keys`.
+    /// Mutations stay buffered in `sle_cache` / `dirty_keys`.
     pub fn set_lazy_provider(&mut self, provider: Arc<dyn LazyStateProvider>) {
-        self.lazy_provider = Some(provider);
-        self.deferred_flush = true;
+        self.state = StateStore::Lazy(provider);
+        if let Ok(mut rc) = self.read_cache.lock() {
+            rc.clear();
+        }
     }
 
     /// Returns all serialized SLE mutations buffered in `dirty_keys` (`Some(bytes)` = upsert,
@@ -784,39 +773,62 @@ impl OpenView {
         self.read_tracker.clone()
     }
 
+    fn is_deferred(&self) -> bool {
+        !matches!(self.state, StateStore::InMemory { deferred: false, .. })
+    }
+
     /// Enables or disables deferred `SHAMap` write-back flushing.
     ///
     /// When enabled, `raw_insert`, `raw_replace`, and `raw_erase` update the in-memory decoded
     /// `sle_cache` without re-serializing or mutating `state_map` on every transaction. All dirty
     /// SLEs are serialized once and written to `state_map` on [`Self::flush_state`] or [`Self::close`].
+    ///
+    /// Disabling deferred flush on an externally-backed or lazy view returns an error.
     pub fn set_deferred_flush(&mut self, deferred: bool) -> Result<(), TxEngineError> {
-        if !deferred && !self.dirty_keys.is_empty() {
-            self.flush_state()?;
+        match &mut self.state {
+            StateStore::InMemory { .. } => {
+                if !deferred && !self.dirty_keys.is_empty() {
+                    self.flush_state()?;
+                }
+                if let StateStore::InMemory { deferred: cur, .. } = &mut self.state {
+                    *cur = deferred;
+                }
+                Ok(())
+            }
+            StateStore::Backed(_) | StateStore::Lazy(_) => {
+                if !deferred {
+                    return Err(TxEngineError::InvalidViewOperation(
+                        "cannot disable deferred flush on backed or lazy OpenView",
+                    ));
+                }
+                Ok(())
+            }
         }
-        self.deferred_flush = deferred;
-        Ok(())
     }
 
     fn base_get(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, TxEngineError> {
-        if let Some(backing) = &self.backing {
-            backing.get(key)
-        } else {
-            Ok(self.state_map.try_get(key)?.map(ToOwned::to_owned))
+        match &self.state {
+            StateStore::InMemory { map, .. } => Ok(map.try_get(key)?.map(ToOwned::to_owned)),
+            StateStore::Backed(backing) => backing.get(key),
+            StateStore::Lazy(provider) => provider.load(&Hash256(*key)),
         }
     }
 
     fn base_succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
-        if let Some(backing) = &self.backing {
-            backing.succ(key, limit)
-        } else {
-            self.state_map.succ(key, limit)
+        match &self.state {
+            StateStore::InMemory { map, .. } => map.succ(key, limit),
+            StateStore::Backed(backing) => backing.succ(key, limit),
+            StateStore::Lazy(provider) => {
+                let lim = limit.map(|l| Hash256(*l));
+                provider.succ(&Hash256(*key), lim.as_ref()).map(|h| h.0)
+            }
         }
     }
 
     /// Returns `true` if this view is backed by an external [`StateBacking`].
     #[must_use]
     pub fn is_externally_backed(&self) -> bool {
-        self.backing.is_some()
+        matches!(self.state, StateStore::Backed(_))
     }
 
     /// Serializes and returns all buffered state mutations `(key, Some(blob) | None)`
@@ -837,18 +849,21 @@ impl OpenView {
 
     /// Flushes any deferred SLE mutations from `sle_cache` into `state_map`.
     pub fn flush_state(&mut self) -> Result<(), TxEngineError> {
-        if self.backing.is_some() || self.dirty_keys.is_empty() {
+        if !matches!(self.state, StateStore::InMemory { .. }) || self.dirty_keys.is_empty() {
             return Ok(());
         }
         let dirty = std::mem::take(&mut self.dirty_keys);
+        let StateStore::InMemory { map, .. } = &mut self.state else {
+            unreachable!()
+        };
         for key in dirty {
             match self.sle_cache.get(&key) {
                 Some(Some(sle)) => {
                     let bytes = serialize(sle)?;
-                    self.state_map.upsert(*key.as_bytes(), bytes)?;
+                    map.upsert(*key.as_bytes(), bytes)?;
                 }
                 Some(None) => {
-                    let _ = self.state_map.try_delete(key.as_bytes())?;
+                    let _ = map.try_delete(key.as_bytes())?;
                 }
                 None => {}
             }
@@ -856,18 +871,28 @@ impl OpenView {
         Ok(())
     }
 
-    /// Inserts or replaces raw canonical SLE bytes directly in the state `SHAMap`.
+    /// Inserts or replaces raw canonical SLE bytes directly in the state view.
     pub fn raw_insert_bytes(&mut self, key: Hash256, bytes: &[u8]) -> Result<(), TxEngineError> {
-        self.sle_cache.remove(&key);
         if let Ok(mut rc) = self.read_cache.lock() {
             rc.remove(&key);
         }
-        self.dirty_keys.remove(&key);
-        self.state_map.upsert(*key.as_bytes(), bytes.to_vec())?;
+        if let StateStore::InMemory {
+            map,
+            deferred: false,
+        } = &mut self.state
+        {
+            self.sle_cache.remove(&key);
+            self.dirty_keys.remove(&key);
+            map.upsert(*key.as_bytes(), bytes.to_vec())?;
+            return Ok(());
+        }
+        let sle = STObject::from_bytes(bytes)?;
+        self.sle_cache.insert(key, Some(sle));
+        self.dirty_keys.insert(key);
         Ok(())
     }
 
-    /// Returns a reference to the [`LedgerHeader`].
+    /// Returns a reference to the header.
     #[must_use]
     pub const fn header(&self) -> &LedgerHeader {
         &self.header
@@ -878,10 +903,15 @@ impl OpenView {
         &mut self.header
     }
 
-    /// Returns a reference to the state `SHAMap`.
+    /// Returns a reference to the state `SHAMap` (or an empty `SHAMap` for backed/lazy views).
     #[must_use]
-    pub const fn state_map(&self) -> &SHAMap {
-        &self.state_map
+    pub fn state_map(&self) -> &SHAMap {
+        match &self.state {
+            StateStore::InMemory { map, .. } => map,
+            StateStore::Backed(_) | StateStore::Lazy(_) => {
+                EMPTY_STATE_MAP.get_or_init(|| SHAMap::new(SHAMapKind::State))
+            }
+        }
     }
 
     /// Returns a reference to the transaction `SHAMap`.
@@ -910,48 +940,86 @@ impl OpenView {
 
     /// Inserts a new SLE directly into the state `SHAMap` (`rawInsert`).
     pub fn raw_insert(&mut self, key: Hash256, sle: &STObject) -> Result<(), TxEngineError> {
-        self.sle_cache.insert(key, Some(sle.clone()));
-        if self.deferred_flush {
-            self.dirty_keys.insert(key);
-            return Ok(());
+        let bytes = match &self.state {
+            StateStore::InMemory {
+                deferred: false, ..
+            } => Some(serialize(sle)?),
+            _ => None,
+        };
+        self.raw_insert_preencoded(key, sle.clone(), bytes)
+    }
+
+    fn raw_insert_preencoded(
+        &mut self,
+        key: Hash256,
+        sle: STObject,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<(), TxEngineError> {
+        self.sle_cache.insert(key, Some(sle));
+        match &mut self.state {
+            StateStore::InMemory {
+                map,
+                deferred: false,
+            } => {
+                map.insert(*key.as_bytes(), bytes.unwrap_or_default())?;
+            }
+            _ => {
+                self.dirty_keys.insert(key);
+            }
         }
-        let bytes = serialize(sle)?;
-        self.state_map.insert(*key.as_bytes(), bytes)?;
         Ok(())
     }
 
     /// Inserts or replaces an SLE directly in the state `SHAMap` (`rawReplace`).
     pub fn raw_replace(&mut self, key: Hash256, sle: &STObject) -> Result<(), TxEngineError> {
-        self.sle_cache.insert(key, Some(sle.clone()));
-        if self.deferred_flush {
-            self.dirty_keys.insert(key);
-            return Ok(());
+        let bytes = match &self.state {
+            StateStore::InMemory {
+                deferred: false, ..
+            } => Some(serialize(sle)?),
+            _ => None,
+        };
+        self.raw_replace_preencoded(key, sle.clone(), bytes)
+    }
+
+    fn raw_replace_preencoded(
+        &mut self,
+        key: Hash256,
+        sle: STObject,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<(), TxEngineError> {
+        self.sle_cache.insert(key, Some(sle));
+        match &mut self.state {
+            StateStore::InMemory {
+                map,
+                deferred: false,
+            } => {
+                map.upsert(*key.as_bytes(), bytes.unwrap_or_default())?;
+            }
+            _ => {
+                self.dirty_keys.insert(key);
+            }
         }
-        let bytes = serialize(sle)?;
-        self.state_map.upsert(*key.as_bytes(), bytes)?;
         Ok(())
     }
 
     /// Deletes an SLE directly from the state `SHAMap` (`rawErase`).
     pub fn raw_erase(&mut self, key: &Hash256) -> Result<bool, TxEngineError> {
-        if self.deferred_flush {
-            let existed = match self.sle_cache.get(key) {
-                Some(Some(_)) => true,
-                Some(None) => false,
-                None => {
-                    if let Some(p) = &self.lazy_provider {
-                        p.load(key)?.is_some()
-                    } else {
-                        self.base_get(key.as_bytes())?.is_some()
-                    }
-                }
-            };
+        if let StateStore::InMemory {
+            map,
+            deferred: false,
+        } = &mut self.state
+        {
             self.sle_cache.insert(*key, None);
-            self.dirty_keys.insert(*key);
-            return Ok(existed);
+            return Ok(map.try_delete(key.as_bytes())?);
         }
+        let existed = match self.sle_cache.get(key) {
+            Some(Some(_)) => true,
+            Some(None) => false,
+            None => self.base_get(key.as_bytes())?.is_some(),
+        };
         self.sle_cache.insert(*key, None);
-        Ok(self.state_map.try_delete(key.as_bytes())?)
+        self.dirty_keys.insert(*key);
+        Ok(existed)
     }
 
     /// Inserts a transaction (and optional metadata) into the transaction `SHAMap`.
@@ -1010,6 +1078,9 @@ impl OpenView {
 
     /// Finalizes `account_hash`, `tx_hash`, `close_time`, `close_flags`, and `hash`,
     /// marks the ledger closed (`open = false`, `accepted = true`), and returns a clone of the header.
+    ///
+    /// On [`StateStore::Backed`] views with buffered mutations, callers should compute the state
+    /// root externally and call [`Self::close_with_account_hash`]; `close` preserves `backing.root_hash()`.
     pub fn close(
         &mut self,
         close_time: u32,
@@ -1017,16 +1088,28 @@ impl OpenView {
         close_flags: u8,
     ) -> LedgerHeader {
         let _ = self.flush_state();
-        self.header.close_time = close_time;
-        self.header.close_time_resolution = close_time_resolution;
-        self.header.close_flags = close_flags;
-        self.header.account_hash = self.state_map.root_hash();
-        self.header.tx_hash = self.tx_map.root_hash();
-        self.header.accepted = true;
-        self.header.update_hash();
-        self.open = false;
-        self.header.clone()
+        let account_hash = match &self.state {
+            StateStore::InMemory { map, .. } => map.root_hash(),
+            StateStore::Backed(backing) => backing.root_hash(),
+            StateStore::Lazy(_) => self.header.account_hash,
+        };
+        self.close_with_account_hash(close_time, close_time_resolution, close_flags, account_hash)
     }
+}
+
+fn check_keylet_type(keylet: &Keylet, sle: &STObject) -> Result<(), TxEngineError> {
+    if keylet.check(sle) {
+        return Ok(());
+    }
+    let actual = sle
+        .get_u16(&sf::LEDGER_ENTRY_TYPE)
+        .and_then(LedgerEntryType::from_u16)
+        .unwrap_or(LedgerEntryType::Any);
+    Err(TxEngineError::LedgerEntryTypeMismatch {
+        key: keylet.key,
+        expected: keylet.entry_type,
+        actual,
+    })
 }
 
 impl ReadView for OpenView {
@@ -1068,17 +1151,7 @@ impl ReadView for OpenView {
             let Some(sle) = cached else {
                 return Ok(None);
             };
-            if !keylet.check(sle) {
-                let actual = sle
-                    .get_u16(&sf::LEDGER_ENTRY_TYPE)
-                    .and_then(LedgerEntryType::from_u16)
-                    .unwrap_or(LedgerEntryType::Any);
-                return Err(TxEngineError::LedgerEntryTypeMismatch {
-                    key: keylet.key,
-                    expected: keylet.entry_type,
-                    actual,
-                });
-            }
+            check_keylet_type(keylet, sle)?;
             return Ok(Some(sle.clone()));
         }
         if let Ok(rc) = self.read_cache.lock() {
@@ -1086,54 +1159,21 @@ impl ReadView for OpenView {
                 let Some(sle) = cached else {
                     return Ok(None);
                 };
-                if !keylet.check(sle) {
-                    let actual = sle
-                        .get_u16(&sf::LEDGER_ENTRY_TYPE)
-                        .and_then(LedgerEntryType::from_u16)
-                        .unwrap_or(LedgerEntryType::Any);
-                    return Err(TxEngineError::LedgerEntryTypeMismatch {
-                        key: keylet.key,
-                        expected: keylet.entry_type,
-                        actual,
-                    });
-                }
+                check_keylet_type(keylet, sle)?;
                 return Ok(Some(sle.clone()));
             }
         }
-        let loaded_owned: Option<Vec<u8>>;
-        let base_opt = self.base_get(keylet.key.as_bytes())?;
-        let bytes: &[u8] = if let Some(ref b) = base_opt {
-            b.as_ref()
-        } else if let Some(provider) = &self.lazy_provider {
-            loaded_owned = provider.load(&keylet.key)?;
-            let Some(ref owned) = loaded_owned else {
-                if let Ok(mut rc) = self.read_cache.lock() {
-                    rc.insert(keylet.key, None);
-                }
-                return Ok(None);
-            };
-            owned.as_slice()
-        } else {
+        let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
             if let Ok(mut rc) = self.read_cache.lock() {
                 rc.insert(keylet.key, None);
             }
             return Ok(None);
         };
-        let sle = STObject::from_bytes(bytes)?;
+        let sle = STObject::from_bytes(&bytes)?;
         if let Ok(mut rc) = self.read_cache.lock() {
             rc.insert(keylet.key, Some(sle.clone()));
         }
-        if !keylet.check(&sle) {
-            let actual = sle
-                .get_u16(&sf::LEDGER_ENTRY_TYPE)
-                .and_then(LedgerEntryType::from_u16)
-                .unwrap_or(LedgerEntryType::Any);
-            return Err(TxEngineError::LedgerEntryTypeMismatch {
-                key: keylet.key,
-                expected: keylet.entry_type,
-                actual,
-            });
-        }
+        check_keylet_type(keylet, &sle)?;
         Ok(Some(sle))
     }
 
@@ -1147,20 +1187,10 @@ impl ReadView for OpenView {
             let Some(sle) = cached else {
                 return Ok(false);
             };
-            if !keylet.check(sle) {
-                let actual = sle
-                    .get_u16(&sf::LEDGER_ENTRY_TYPE)
-                    .and_then(LedgerEntryType::from_u16)
-                    .unwrap_or(LedgerEntryType::Any);
-                return Err(TxEngineError::LedgerEntryTypeMismatch {
-                    key: keylet.key,
-                    expected: keylet.entry_type,
-                    actual,
-                });
-            }
+            check_keylet_type(keylet, sle)?;
             return Ok(true);
         }
-        if self.lazy_provider.is_some() {
+        if matches!(self.state, StateStore::Lazy(_)) {
             return Ok(self.read(keylet)?.is_some());
         }
         let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
@@ -1186,29 +1216,25 @@ impl ReadView for OpenView {
     }
 
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
-        if !self.deferred_flush || (self.dirty_keys.is_empty() && self.lazy_provider.is_none()) {
+        if !self.is_deferred() || self.sle_cache.is_empty() {
             return self
                 .base_succ(key.as_bytes(), limit.map(Hash256::as_bytes))
                 .map(Hash256);
         }
-        let upper = match limit {
-            Some(lim) => Bound::Excluded(*lim),
-            None => Bound::Unbounded,
-        };
-        let dirty_cand = self
-            .dirty_keys
-            .range((Bound::Excluded(*key), upper))
-            .copied()
-            .find(|k| matches!(self.sle_cache.get(k), Some(Some(_))));
+        let cache_cand = self
+            .sle_cache
+            .iter()
+            .filter_map(|(k, v)| {
+                (v.is_some() && k > key && limit.is_none_or(|lim| k < lim)).then_some(*k)
+            })
+            .min();
 
         let mut base_cand = None;
         let mut cursor = *key;
-        while let Some(next) = if let Some(provider) = &self.lazy_provider {
-            provider.succ(&cursor, limit)
-        } else {
-            self.base_succ(cursor.as_bytes(), limit.map(Hash256::as_bytes))
-                .map(Hash256)
-        } {
+        while let Some(next) = self
+            .base_succ(cursor.as_bytes(), limit.map(Hash256::as_bytes))
+            .map(Hash256)
+        {
             if matches!(self.sle_cache.get(&next), Some(None)) {
                 cursor = next;
                 continue;
@@ -1217,7 +1243,7 @@ impl ReadView for OpenView {
             break;
         }
 
-        match (dirty_cand, base_cand) {
+        match (cache_cand, base_cand) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -1253,17 +1279,7 @@ impl ApplyTable {
                 OverlayAction::Cache(sle)
                 | OverlayAction::Insert(sle)
                 | OverlayAction::Modify { cur: sle, .. } => {
-                    if !keylet.check(sle) {
-                        let actual = sle
-                            .get_u16(&sf::LEDGER_ENTRY_TYPE)
-                            .and_then(LedgerEntryType::from_u16)
-                            .unwrap_or(LedgerEntryType::Any);
-                        return Err(TxEngineError::LedgerEntryTypeMismatch {
-                            key: keylet.key,
-                            expected: keylet.entry_type,
-                            actual,
-                        });
-                    }
+                    check_keylet_type(keylet, sle)?;
                     Ok(Some(sle.clone()))
                 }
                 OverlayAction::Erase { .. } => Ok(None),
@@ -1287,17 +1303,7 @@ impl ApplyTable {
                 OverlayAction::Cache(sle)
                 | OverlayAction::Insert(sle)
                 | OverlayAction::Modify { cur: sle, .. } => {
-                    if !keylet.check(sle) {
-                        let actual = sle
-                            .get_u16(&sf::LEDGER_ENTRY_TYPE)
-                            .and_then(LedgerEntryType::from_u16)
-                            .unwrap_or(LedgerEntryType::Any);
-                        return Err(TxEngineError::LedgerEntryTypeMismatch {
-                            key: keylet.key,
-                            expected: keylet.entry_type,
-                            actual,
-                        });
-                    }
+                    check_keylet_type(keylet, sle)?;
                     Ok(Some(sle.clone()))
                 }
                 OverlayAction::Erase { .. } => Ok(None),
@@ -1312,17 +1318,7 @@ impl ApplyTable {
                 OverlayAction::Cache(sle)
                 | OverlayAction::Insert(sle)
                 | OverlayAction::Modify { cur: sle, .. } => {
-                    if !keylet.check(sle) {
-                        let actual = sle
-                            .get_u16(&sf::LEDGER_ENTRY_TYPE)
-                            .and_then(LedgerEntryType::from_u16)
-                            .unwrap_or(LedgerEntryType::Any);
-                        return Err(TxEngineError::LedgerEntryTypeMismatch {
-                            key: keylet.key,
-                            expected: keylet.entry_type,
-                            actual,
-                        });
-                    }
+                    check_keylet_type(keylet, sle)?;
                     Ok(true)
                 }
                 OverlayAction::Erase { .. } => Ok(false),
@@ -1331,9 +1327,19 @@ impl ApplyTable {
         base.exists(keylet)
     }
 
-    fn insert(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
+    fn insert(
+        &mut self,
+        base: &dyn ReadView,
+        key: Hash256,
+        sle: STObject,
+    ) -> Result<(), TxEngineError> {
         match self.entries.remove(&key) {
             None => {
+                if base.exists(&Keylet::unchecked(key))? {
+                    return Err(TxEngineError::InvalidViewOperation(
+                        "insert into existing base key",
+                    ));
+                }
                 self.entries.insert(key, OverlayAction::Insert(sle));
             }
             Some(OverlayAction::Erase { orig, .. }) => {
@@ -1566,22 +1572,51 @@ impl SandboxCommit {
         };
 
         if !is_dry_run {
+            enum PreparedWrite {
+                Insert(Hash256, STObject, Option<Vec<u8>>),
+                Replace(Hash256, STObject, Option<Vec<u8>>),
+                Erase(Hash256),
+            }
+
             let fees_touched = self.table.entries.contains_key(&Keylet::fees().key);
-            let meta_bytes = match &meta {
-                Some(m) => Some(m.to_bytes()?),
-                None => None,
-            };
-            to.raw_tx_insert(tx_id, tx_bytes, meta_bytes.as_deref())?;
+            let meta_bytes = meta
+                .as_ref()
+                .map(TransactionMetaData::to_bytes)
+                .transpose()?;
+            let encode_now = !to.is_deferred();
+            let mut writes = Vec::with_capacity(new_mods.len() + self.table.entries.len());
             for (k, sle) in new_mods {
-                to.raw_replace(k, &sle)?;
+                let bytes = encode_now.then(|| serialize(&sle)).transpose()?;
+                writes.push(PreparedWrite::Replace(k, sle, bytes));
             }
             for (key, action) in self.table.entries {
                 match action {
                     OverlayAction::Cache(_) => {}
-                    OverlayAction::Insert(sle) => to.raw_insert(key, &sle)?,
-                    OverlayAction::Modify { cur, .. } => to.raw_replace(key, &cur)?,
+                    OverlayAction::Insert(sle) => {
+                        let bytes = encode_now.then(|| serialize(&sle)).transpose()?;
+                        writes.push(PreparedWrite::Insert(key, sle, bytes));
+                    }
+                    OverlayAction::Modify { cur, .. } => {
+                        let bytes = encode_now.then(|| serialize(&cur)).transpose()?;
+                        writes.push(PreparedWrite::Replace(key, cur, bytes));
+                    }
                     OverlayAction::Erase { .. } => {
-                        let _ = to.raw_erase(&key)?;
+                        writes.push(PreparedWrite::Erase(key));
+                    }
+                }
+            }
+
+            to.raw_tx_insert(tx_id, tx_bytes, meta_bytes.as_deref())?;
+            for write in writes {
+                match write {
+                    PreparedWrite::Insert(k, sle, bytes) => {
+                        to.raw_insert_preencoded(k, sle, bytes)?;
+                    }
+                    PreparedWrite::Replace(k, sle, bytes) => {
+                        to.raw_replace_preencoded(k, sle, bytes)?;
+                    }
+                    PreparedWrite::Erase(k) => {
+                        let _ = to.raw_erase(&k)?;
                     }
                 }
             }
@@ -1717,7 +1752,7 @@ impl ApplyView for Sandbox<'_> {
         self.table.peek(self.base, keylet)
     }
     fn insert(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
-        self.table.insert(key, sle)
+        self.table.insert(self.base, key, sle)
     }
     fn update(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
         self.table.update(self.base, key, sle)
@@ -1910,11 +1945,11 @@ impl ReadView for PaymentSandbox<'_> {
         for adj in adjustments {
             if account_is_holder {
                 if let Some(hv) = adj.holders.get(account) {
-                    delta = delta.saturating_add(hv.debit as i64);
-                    last_bal = hv.orig_balance as i64;
+                    delta = delta.saturating_add(i64::try_from(hv.debit).unwrap_or(i64::MAX));
+                    last_bal = i64::try_from(hv.orig_balance).unwrap_or(i64::MAX);
                 }
             } else {
-                delta = delta.saturating_add(adj.credit as i64);
+                delta = delta.saturating_add(i64::try_from(adj.credit).unwrap_or(i64::MAX));
                 last_bal = adj.orig_balance;
             }
             min_bal = min_bal.min(last_bal);
@@ -1934,7 +1969,7 @@ impl ApplyView for PaymentSandbox<'_> {
         self.table.peek(self.base.as_read(), keylet)
     }
     fn insert(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
-        self.table.insert(key, sle)
+        self.table.insert(self.base.as_read(), key, sle)
     }
     fn update(&mut self, key: Hash256, sle: STObject) -> Result<(), TxEngineError> {
         self.table.update(self.base.as_read(), key, sle)
@@ -2080,5 +2115,127 @@ impl ApplyView for PaymentSandbox<'_> {
 
     fn merge_deferred_credits(&mut self, credits: &DeferredCredits) {
         self.credits.merge_from(credits);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+
+    #[derive(Debug)]
+    struct MockBacking {
+        entries: BTreeMap<[u8; 32], Vec<u8>>,
+        root: [u8; 32],
+    }
+
+    impl StateBacking for MockBacking {
+        fn get(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, TxEngineError> {
+            Ok(self.entries.get(key).cloned())
+        }
+
+        fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
+            let upper = match limit {
+                Some(lim) => Bound::Excluded(*lim),
+                None => Bound::Unbounded,
+            };
+            self.entries
+                .range((Bound::Excluded(*key), upper))
+                .next()
+                .map(|(k, _)| *k)
+        }
+
+        fn root_hash(&self) -> [u8; 32] {
+            self.root
+        }
+    }
+
+    fn dummy_sle(seq: u32) -> STObject {
+        let mut sle = STObject::new();
+        sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        sle.set_u32(sf::SEQUENCE, seq).unwrap();
+        sle
+    }
+
+    #[test]
+    fn backed_open_view_mutations_succ_and_close() {
+        let k1 = Hash256([0x10; 32]);
+        let k2 = Hash256([0x20; 32]);
+        let k3 = Hash256([0x30; 32]);
+        let root = [0xAB; 32];
+        let mut entries = BTreeMap::new();
+        entries.insert(k1.0, serialize(&dummy_sle(1)).unwrap());
+        entries.insert(k3.0, serialize(&dummy_sle(3)).unwrap());
+
+        let backing = Arc::new(MockBacking { entries, root });
+        let parent = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+        let mut view = OpenView::new_closing_backed(
+            parent.header(),
+            backing,
+            Rules::empty(),
+            FeeSettings::default(),
+        );
+
+        assert!(view.set_deferred_flush(true).is_ok());
+        assert!(matches!(
+            view.set_deferred_flush(false),
+            Err(TxEngineError::InvalidViewOperation(_))
+        ));
+
+        // raw_insert_bytes must populate sle_cache + dirty_keys on Backed views.
+        let bytes2 = serialize(&dummy_sle(2)).unwrap();
+        view.raw_insert_bytes(k2, &bytes2).unwrap();
+        assert_eq!(
+            view.read(&Keylet::unchecked(k2))
+                .unwrap()
+                .unwrap()
+                .get_u32(&sf::SEQUENCE),
+            Some(2)
+        );
+        assert_eq!(view.succ(&k1, None), Some(k2));
+
+        // Erase k3, then drain dirty_keys via take_dirty_changes(): succ() must stay in sync.
+        assert!(view.raw_erase(&k3).unwrap());
+        let changes = view.take_dirty_changes().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(view.succ(&k1, None), Some(k2));
+        assert_eq!(view.succ(&k2, None), None);
+
+        // Sandbox::insert must reject inserting an existing base key.
+        let mut sb = Sandbox::new(&view, ApplyFlags::NONE);
+        assert!(matches!(
+            sb.insert(k1, dummy_sle(99)),
+            Err(TxEngineError::InvalidViewOperation(_))
+        ));
+
+        // close() on a Backed view preserves backing.root_hash().
+        let closed = view.close(100, 10, 0);
+        assert_eq!(closed.account_hash, root);
+    }
+
+    #[test]
+    fn balance_hook_mpt_clamps_u64_overflow() {
+        let view = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+        let mut sb = PaymentSandbox::from_read_view(&view, ApplyFlags::NONE);
+
+        let issuer = AccountId([0x11; 20]);
+        let holder = AccountId([0x22; 20]);
+        let mut mpt_id = [0u8; 24];
+        mpt_id[4..24].copy_from_slice(issuer.as_bytes());
+
+        // Holder debit exceeding i64::MAX must clamp to i64::MAX rather than wrapping negative.
+        sb.credit_hook_mpt(&holder, &issuer, &mpt_id, u64::MAX, u64::MAX, 1_000);
+        let holder_bal = sb.balance_hook_mpt(&holder, &mpt_id, 500);
+        assert_eq!(holder_bal.mantissa(), 0);
+        assert!(!holder_bal.is_negative());
+
+        // Issuer credit exceeding i64::MAX must also clamp cleanly.
+        let mut sb2 = PaymentSandbox::from_read_view(&view, ApplyFlags::NONE);
+        sb2.credit_hook_mpt(&issuer, &holder, &mpt_id, u64::MAX, 0, 1_000);
+        let issuer_bal = sb2.balance_hook_mpt(&issuer, &mpt_id, 1_000);
+        assert_eq!(issuer_bal.mantissa(), 0);
+        assert!(!issuer_bal.is_negative());
     }
 }
