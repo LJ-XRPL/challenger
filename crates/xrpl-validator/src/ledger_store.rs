@@ -766,20 +766,68 @@ impl LedgerManager {
         header.validated = true;
 
         // If Bonneville retains this ledger, boot directly onto Bonneville without
-        // hydrating a 20M-node `SHAMap` into RAM.
+        // hydrating a 20M-node `SHAMap` into RAM. If `validated.dat` points to a
+        // ledger whose state is missing from both Bonneville and `FileNodeStore`
+        // (e.g. a same-seq fork before shutdown), fall back to Bonneville's own
+        // latest retained ledger so startup never brick-loops.
+        let mut max_seq = max_seq;
+        let mut max_hash = max_hash;
+        let mut tx_map = tx_map;
+        let mut seq_to_hash = seq_to_hash;
+        let mut validated_seqs = validated_seqs;
+
         let flat_backing: Option<Arc<dyn StateBacking>> = if !dual_state_store {
             flat.as_ref().and_then(|flat_lock| {
-                let retained = flat_lock
-                    .lock()
-                    .ok()
-                    .is_some_and(|g| g.root_at(header.ledger_seq) == Some(header.account_hash));
-                retained.then(|| {
-                    Arc::new(BonnevilleBacking {
+                let g = flat_lock.lock().ok()?;
+                if g.root_at(header.ledger_seq) == Some(header.account_hash) {
+                    return Some(Arc::new(BonnevilleBacking {
                         flat: Arc::clone(flat_lock),
                         seq: header.ledger_seq,
                         root_hash: header.account_hash,
-                    }) as Arc<dyn StateBacking>
-                })
+                    }) as Arc<dyn StateBacking>);
+                }
+                // Check if FileNodeStore has the state root; if not, boot from Bonneville's latest.
+                if store.contains(&header.account_hash).unwrap_or(false) {
+                    return None;
+                }
+                let flat_seq = g.latest_seq();
+                if flat_seq == 0 {
+                    return None;
+                }
+                let raw_hdr = g.header_at(flat_seq)?;
+                let mut flat_hdr = LedgerHeader::decode_raw(raw_hdr, false).ok()?;
+                if flat_hdr.ledger_seq != flat_seq || g.root_at(flat_seq) != Some(flat_hdr.account_hash) {
+                    return None;
+                }
+                flat_hdr.accepted = true;
+                flat_hdr.validated = true;
+                let flat_hash = flat_hdr.hash256();
+                tracing::warn!(
+                    validated_seq = max_seq,
+                    bonneville_seq = flat_seq,
+                    hash = %flat_hash,
+                    "validated.dat tip state absent from NodeStore/Bonneville; booting from Bonneville latest retained ledger"
+                );
+                let flat_tx_map = load_ledger_header_and_tx_map(store.as_ref(), &flat_hash.0)
+                    .ok()
+                    .flatten()
+                    .map(|(_, tm)| tm)
+                    .unwrap_or_else(|| {
+                        let mut m = SHAMap::new(SHAMapKind::TransactionWithMeta);
+                        m.set_immutable();
+                        m
+                    });
+                header = flat_hdr;
+                tx_map = flat_tx_map;
+                max_seq = flat_seq;
+                max_hash = flat_hash;
+                seq_to_hash.insert(flat_seq, flat_hash);
+                validated_seqs.insert(flat_seq);
+                Some(Arc::new(BonnevilleBacking {
+                    flat: Arc::clone(flat_lock),
+                    seq: header.ledger_seq,
+                    root_hash: header.account_hash,
+                }) as Arc<dyn StateBacking>)
             })
         } else {
             None
