@@ -229,7 +229,9 @@ impl Transactor for MPTokenIssuanceCreate {
             sle.set_u8(sf::ASSET_SCALE, scale)?;
         }
         if let Some(fee) = ctx.tx.get_u16(&sf::TRANSFER_FEE) {
-            sle.set_u16(sf::TRANSFER_FEE, fee)?;
+            if fee != 0 {
+                sle.set_u16(sf::TRANSFER_FEE, fee)?;
+            }
         }
         if let Some(meta) = ctx.tx.get_vl(&sf::MPTOKEN_METADATA) {
             sle.set_vl(sf::MPTOKEN_METADATA, meta.to_vec())?;
