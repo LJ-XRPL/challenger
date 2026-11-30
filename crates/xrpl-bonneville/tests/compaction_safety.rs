@@ -346,3 +346,57 @@ fn compaction_respects_min_reclaim_bytes_and_skips_active_segment() {
     assert!(stats.bytes_reclaimed >= 1024);
     st.verify_all().unwrap();
 }
+
+#[test]
+fn background_compaction_remaps_concurrent_apply_ledger_undo() {
+    let tmp = common::TempDir::new("bg_compact_undo_remap");
+    let mut cfg = test_cfg(tmp.path().to_path_buf());
+    cfg.retention = 4;
+    let mut st = FlatState::create(cfg.clone()).unwrap();
+
+    // Populate ledgers 1..=6; key 0 is written in ledger 1 (segment 1) and kept live.
+    let k0 = make_key(0);
+    let mut roots = Vec::new();
+    for seq in 1..=6u32 {
+        let mut changes: Vec<(Key, Option<Vec<u8>>)> = (1..30u32)
+            .map(|i| (make_key(i), Some(make_blob(seq, i))))
+            .collect();
+        if seq == 1 {
+            changes.push((k0, Some(make_blob(1, 0))));
+        }
+        let r = st.apply_ledger(seq, &seq.to_le_bytes(), &changes).unwrap();
+        roots.push((seq, r));
+    }
+
+    // Start off-lock compaction covering segment 1 (where k0's record lives).
+    let job = st
+        .begin_compaction(CompactOptions {
+            min_dead_ratio: 0.0,
+            force_all: true,
+            ..CompactOptions::default()
+        })
+        .unwrap()
+        .expect("compaction job");
+    let output = job.execute().unwrap();
+
+    // While compaction ran off-lock, commit ledger 7 overwriting k0: its journal undo
+    // pointer references k0's old location in the soon-to-be-retired source segment.
+    let r7 = st
+        .apply_ledger(7, &7u32.to_le_bytes(), &[(k0, Some(make_blob(7, 0)))])
+        .unwrap();
+    let r6 = roots.last().unwrap().1;
+
+    st.commit_compaction(output).unwrap();
+    st.verify_all().unwrap();
+    drop(st);
+
+    // Delete checkpoint.bin so restart must rebuild from the log and walk ledger 7's
+    // remapped undo pointer to restore ledger 6.
+    std::fs::remove_file(tmp.path().join("checkpoint.bin")).unwrap();
+    let reopened = FlatState::open(cfg).unwrap();
+    assert_eq!(reopened.latest_seq(), 7);
+    assert_eq!(reopened.root_hash(), r7);
+    assert_eq!(reopened.root_at(6), Some(r6));
+    assert!(reopened.recovery_report().restored_ledgers >= 1);
+    reopened.verify_all().unwrap();
+}

@@ -148,6 +148,33 @@ impl Output {
     }
 }
 
+/// Collects journal undo locations pointing into `source_set` that must be remapped.
+/// Drops undo only on the first entry at `oldest`, keeping any replacement at `oldest`.
+fn collect_wanted_undo(
+    entries: &[crate::journal::Entry],
+    oldest: u32,
+    source_set: &HashSet<u32>,
+) -> HashSet<Loc> {
+    let mut wanted = HashSet::new();
+    let mut saw_oldest = false;
+    for e in entries {
+        if e.kind == crate::journal::KIND_BULK_START || e.seq < oldest {
+            continue;
+        }
+        if e.seq == oldest && !saw_oldest {
+            saw_oldest = true;
+            continue;
+        }
+        wanted.extend(
+            e.undo
+                .iter()
+                .map(|(_, loc)| *loc)
+                .filter(|loc| !loc.is_none() && source_set.contains(&loc.seg())),
+        );
+    }
+    wanted
+}
+
 impl FlatState {
     /// Reclaims disk space: rewrites segments that are at least 25% dead (see
     /// [`CompactOptions`]), then writes a checkpoint. Never removes a record
@@ -227,17 +254,7 @@ impl FlatState {
         live.sort_unstable();
 
         // Journal undo pointers into the sources must follow their records.
-        let mut wanted: HashSet<Loc> = HashSet::new();
-        for e in self.journal.read_all()? {
-            if e.seq > oldest {
-                wanted.extend(
-                    e.undo
-                        .iter()
-                        .map(|(_, loc)| *loc)
-                        .filter(|loc| !loc.is_none() && source_set.contains(&loc.seg())),
-                );
-            }
-        }
+        let wanted = collect_wanted_undo(&self.journal.read_all()?, oldest, &source_set);
         let mut remap: HashMap<Loc, Loc> = HashMap::with_capacity(wanted.len());
 
         let mut out = Output {
@@ -301,7 +318,7 @@ impl FlatState {
                         })
                     });
                 if live_tail_ok {
-                    self.checkpoint_with(Some(&remap), false)?;
+                    self.checkpoint_with(Some(&remap), false, None)?;
                 }
                 return Err(FlatStateError::corrupt(format!(
                     "segment {id} could not be read in full during compaction"
@@ -313,20 +330,16 @@ impl FlatState {
             self.log.sync_dirty()?;
         }
 
-        // New layout first (checkpoint without the sources), then arm deferred unlink
-        // on the old segment handles so active StateSnapshot readers finish safely.
+        // New layout first (checkpoint without the sources), then forget and arm deferred
+        // unlink on the old segment handles so active StateSnapshot readers finish safely.
+        self.checkpoint_with(Some(&remap), true, Some(&source_set))?;
         self.compaction_gen = self.compaction_gen.wrapping_add(1);
         let dir = self.cfg.dir.clone();
-        let mut retired = Vec::with_capacity(sources.len());
         for &id in &sources {
             if let Some(handle) = self.log.forget_segment(id) {
-                retired.push(handle);
+                handle.mark_unlink_on_drop();
+                drop(handle);
             }
-        }
-        self.checkpoint_with(Some(&remap), true)?;
-        for handle in retired {
-            handle.mark_unlink_on_drop();
-            drop(handle);
         }
         if self.durable() {
             crate::journal::sync_dir(&dir)?;
@@ -406,21 +419,14 @@ impl FlatState {
         }
         live.sort_unstable();
 
-        let mut wanted_undo: HashSet<Loc> = HashSet::new();
-        for e in self.journal.read_all()? {
-            if e.seq > oldest {
-                wanted_undo.extend(
-                    e.undo
-                        .iter()
-                        .map(|(_, loc)| *loc)
-                        .filter(|loc| !loc.is_none() && source_set.contains(&loc.seg())),
-                );
-            }
-        }
-
         // Reserve enough contiguous segment IDs so background output never collides with
         // concurrent `apply_ledger` segment rolls.
-        let reserve_count = (sources.len() as u32).saturating_add(2);
+        let total_source_bytes: u64 = sources.iter().map(|(_, _, len)| *len).sum();
+        let reserve_count = total_source_bytes
+            .div_ceil(self.log.segment_bytes)
+            .max(sources.len() as u64)
+            .saturating_add(2)
+            .min(u64::from(u32::MAX)) as u32;
         let first_out_id = self.log.reserve_segment_ids(reserve_count)?;
 
         Ok(Some(CompactionJob {
@@ -436,7 +442,6 @@ impl FlatState {
             log_bytes_before,
             sources,
             live,
-            wanted_undo,
         }))
     }
 
@@ -461,9 +466,7 @@ impl FlatState {
         }
 
         let before = self.log.total_bytes();
-        let mut live_by_new_seg: HashMap<u32, u64> = HashMap::new();
         for seg in output.new_segments {
-            live_by_new_seg.insert(seg.id, seg.live_bytes);
             self.log.attach_segment(Segment::new_prepared(
                 seg.id,
                 seg.file,
@@ -478,7 +481,7 @@ impl FlatState {
 
         // Atomically repoint still-live leaves; leaves evicted while compaction ran are
         // skipped and their bytes deducted from the new segment's live accounting.
-        for (leaf, old_loc, new_loc, size) in output.leaf_relocations {
+        for &(leaf, old_loc, new_loc, size) in &output.leaf_relocations {
             if self.arena.is_valid_leaf_ref(leaf) && self.arena.leaf_loc(leaf) == old_loc {
                 if let Some(src) = self.log.seg_mut(old_loc.seg()) {
                     src.live_bytes = src.live_bytes.saturating_sub(size);
@@ -489,21 +492,31 @@ impl FlatState {
             }
         }
 
-        self.compaction_gen = self.compaction_gen.wrapping_add(1);
-        let dir = self.cfg.dir.clone();
-        let mut retired = Vec::with_capacity(output.source_ids.len());
-        for id in &output.source_ids {
-            if let Some(handle) = self.log.forget_segment(*id) {
-                retired.push(handle);
+        // Build undo_remap from the current journal (including ledgers committed while
+        // compaction ran off-lock) right before writing the replacement checkpoint.
+        let source_set: HashSet<u32> = output.source_ids.iter().copied().collect();
+        let oldest = self.versions.front().map(|v| v.seq).unwrap_or(0);
+        let wanted_undo = collect_wanted_undo(&self.journal.read_all()?, oldest, &source_set);
+        let mut undo_remap: HashMap<Loc, Loc> = HashMap::with_capacity(wanted_undo.len());
+        if !wanted_undo.is_empty() {
+            for &(_, old_loc, new_loc, _) in &output.leaf_relocations {
+                if wanted_undo.contains(&old_loc) {
+                    undo_remap.insert(old_loc, new_loc);
+                }
             }
         }
+
         if self.durable() {
             self.log.sync_dirty()?;
         }
-        self.checkpoint_with(Some(&output.undo_remap), true)?;
-        for handle in retired {
-            handle.mark_unlink_on_drop();
-            drop(handle);
+        self.checkpoint_with(Some(&undo_remap), true, Some(&source_set))?;
+        self.compaction_gen = self.compaction_gen.wrapping_add(1);
+        let dir = self.cfg.dir.clone();
+        for id in &output.source_ids {
+            if let Some(handle) = self.log.forget_segment(*id) {
+                handle.mark_unlink_on_drop();
+                drop(handle);
+            }
         }
         if self.durable() {
             crate::journal::sync_dir(&dir)?;
@@ -532,7 +545,6 @@ pub struct CompactionJob {
     log_bytes_before: u64,
     sources: Vec<(u32, Arc<SegmentHandle>, u64)>,
     live: Vec<(Loc, u32)>,
-    wanted_undo: HashSet<Loc>,
 }
 
 struct PreparedSegment {
@@ -551,7 +563,6 @@ pub struct CompactionOutput {
     source_ids: Vec<u32>,
     new_segments: Vec<PreparedSegment>,
     leaf_relocations: Vec<(u32, Loc, Loc, u64)>,
-    undo_remap: HashMap<Loc, Loc>,
     stats: CompactStats,
 }
 
@@ -570,7 +581,6 @@ impl CompactionJob {
         let mut buf: Vec<u8> = Vec::with_capacity(OUT_BUF + (1 << 16));
         let mut buf_start = 0u64;
         let mut leaf_relocations: Vec<(u32, Loc, Loc, u64)> = Vec::with_capacity(self.live.len());
-        let mut undo_remap: HashMap<Loc, Loc> = HashMap::with_capacity(self.wanted_undo.len());
 
         let flush_active = |new_segments: &mut Vec<PreparedSegment>,
                             buf: &mut Vec<u8>,
@@ -672,9 +682,6 @@ impl CompactionJob {
                             ));
                             cursor += 1;
                         }
-                        if self.wanted_undo.contains(&old) {
-                            undo_remap.insert(old, new);
-                        }
                         stats.records_moved += 1;
                         stats.bytes_moved += r.padded_len as u64;
                     }
@@ -708,7 +715,6 @@ impl CompactionJob {
             source_ids: self.sources.into_iter().map(|(id, _, _)| id).collect(),
             new_segments,
             leaf_relocations,
-            undo_remap,
             stats,
         })
     }

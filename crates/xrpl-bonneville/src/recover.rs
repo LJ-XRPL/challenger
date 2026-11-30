@@ -233,7 +233,10 @@ impl FlatState {
             }
             let is_kept = match ckpt_idx {
                 Some(ci) => idx <= ci,
-                None => e.seq <= ckpt_seq,
+                None => {
+                    later.is_empty()
+                        && (e.seq < ckpt_seq || (e.seq == ckpt_seq && e.prev_root != ckpt_root))
+                }
             };
             if is_kept {
                 kept.push(e);
@@ -699,7 +702,11 @@ impl FlatState {
                 let Ok(rec) = self.log.read(*prev) else {
                     return Ok(false);
                 };
-                if rec.key != *key || rec.is_tombstone() || rec.seq >= e.seq {
+                if rec.key != *key
+                    || rec.is_tombstone()
+                    || rec.seq > e.seq
+                    || (rec.seq == e.seq && e.prev_seq != e.seq)
+                {
                     return Ok(false);
                 }
                 sizes.push((prev.seg(), rec.padded_len() as u64));

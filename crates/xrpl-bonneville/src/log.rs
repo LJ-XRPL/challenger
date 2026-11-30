@@ -784,18 +784,18 @@ impl Log {
     /// `fdatasync`s every segment written since the last sync, and the
     /// directory if a segment file was created since then.
     pub(crate) fn sync_dirty(&self) -> io::Result<()> {
-        if self.dir_dirty.swap(false, Ordering::AcqRel) {
-            if let Err(e) = File::open(&self.dir).and_then(|d| d.sync_all()) {
-                self.dir_dirty.store(true, Ordering::Release);
-                return Err(e);
-            }
-        }
         for seg in self.iter() {
             if seg.dirty.swap(false, Ordering::AcqRel) {
                 if let Err(e) = seg.file().sync_data() {
                     seg.mark_dirty();
                     return Err(e);
                 }
+            }
+        }
+        if self.dir_dirty.swap(false, Ordering::AcqRel) {
+            if let Err(e) = File::open(&self.dir).and_then(|d| d.sync_all()) {
+                self.dir_dirty.store(true, Ordering::Release);
+                return Err(e);
             }
         }
         Ok(())

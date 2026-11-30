@@ -15,8 +15,7 @@ use crate::checkpoint::CHECKPOINT_FILE;
 use crate::error::FlatStateError;
 use crate::hashindex::{HashIndex, Indexed};
 use crate::journal::{
-    sync_dir, Entry, Journal, JOURNAL_FILE, JOURNAL_HEADER_LEN, KIND_BASE, KIND_BULK_START,
-    KIND_LEDGER,
+    sync_dir, Entry, Journal, JOURNAL_FILE, KIND_BASE, KIND_BULK_START, KIND_LEDGER,
 };
 use crate::log::{
     encode_record, list_segment_files, padded_len, Loc, Log, SegmentTable, FLAG_TOMBSTONE,
@@ -1397,15 +1396,22 @@ impl FlatState {
             if !buf.is_empty() {
                 self.log.write_at(seg, start, &buf)?;
             }
-            self.journal.append(&entry)?;
             if sync_now {
                 self.log.sync_dirty()?;
+            }
+            self.journal.append(&entry)?;
+            if sync_now {
                 self.journal.sync()?;
             }
             Ok(())
         })();
         if let Err(e) = written {
             self.rollback_apply(&out, rolled_seg);
+            if rolled_seg.is_none() && !buf.is_empty() {
+                if let Some(s) = self.log.seg(seg) {
+                    let _ = s.file().set_len(start);
+                }
+            }
             // Cut the entry off again so a later restart cannot adopt a ledger
             // whose commit was reported as failed.
             self.journal.len = journal_mark;
@@ -1459,13 +1465,18 @@ impl FlatState {
             return Err(FlatStateError::invalid("ledger sequence 0 is reserved"));
         }
         let expected_root = check_header(seq, header_raw)?;
-        let journal_mark = self.journal.len;
-        let result = self.bulk_load_inner(seq, header_raw, expected_root, sorted);
-        if result.is_err() {
-            // Best effort: leave an empty, usable store behind.
-            let _ = self.reset_empty(journal_mark);
-        }
-        result
+        let root_hash = match self.bulk_load_inner(seq, header_raw, expected_root, sorted) {
+            Ok(root_hash) => root_hash,
+            Err(err) => {
+                // Best effort: leave an empty, usable store behind.
+                let _ = self.reset_empty();
+                return Err(err);
+            }
+        };
+        // KIND_BASE is already durable and published; a follow-up checkpoint failure
+        // must not wipe the committed base ledger.
+        self.checkpoint()?;
+        Ok(root_hash)
     }
 
     /// Resets any existing store state (for example, a genesis `#1` bootstrap
@@ -1478,7 +1489,7 @@ impl FlatState {
         sorted: I,
     ) -> Result<Hash, FlatStateError> {
         if !self.versions.is_empty() {
-            self.reset_empty(JOURNAL_HEADER_LEN)?;
+            self.reset_empty()?;
         }
         self.bulk_load(seq, header_raw, sorted)
     }
@@ -1628,7 +1639,6 @@ impl FlatState {
         }
 
         self.publish_base(seq, built, root_hash, header_raw.to_vec());
-        self.checkpoint()?;
         Ok(root_hash)
     }
 
@@ -1646,21 +1656,41 @@ impl FlatState {
         arena.for_each_leaf(|l| index.insert_leaf(arena, l));
     }
 
-    /// Throws away all state and log segments, cutting the journal back to `journal_len`.
-    pub(crate) fn reset_empty(&mut self, journal_len: u64) -> Result<(), FlatStateError> {
+    /// Throws away all state, checkpoint, and log segments, leaving an empty store.
+    pub(crate) fn reset_empty(&mut self) -> Result<(), FlatStateError> {
+        let durable = self.durable();
+        // Rewrite the journal with a KIND_BULK_START marker first so a crash after
+        // removing checkpoint.bin or any segment still recovers cleanly as empty.
+        let marker = Entry {
+            kind: KIND_BULK_START,
+            flags: 0,
+            seq: 0,
+            prev_seq: 0,
+            root: ZERO_HASH,
+            prev_root: ZERO_HASH,
+            objects: 0,
+            inner_nodes: 0,
+            start: (0, 0),
+            end: (0, 0),
+            header: Vec::new(),
+            undo: Vec::new(),
+        };
+        self.journal.rewrite(&[marker], durable)?;
         self.arena.clear();
         self.compaction_gen = self.compaction_gen.wrapping_add(1);
         self.versions.clear();
         self.index.clear();
+        remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
         for id in self.log.ids() {
             self.log.remove_segment(id)?;
         }
         self.log.forget_all();
-        remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
+        if durable {
+            sync_dir(&self.cfg.dir)?;
+        }
         self.checkpoint_seq = None;
         self.checkpoint_bytes = 0;
-        self.journal.len = journal_len;
-        self.journal.truncate_to_len()?;
+        self.journal.rewrite(&[], durable)?;
         self.since_checkpoint = 0;
         self.since_sync = 0;
         Ok(())
@@ -1847,6 +1877,171 @@ mod tests {
         assert!(root_prefixed.starts_with(b"MIN\0"));
         let decoded = xrpl_shamap::DecodedNode::from_prefixed_bytes(&root_prefixed).unwrap();
         assert_eq!(decoded.hash(), actual_r2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_ledger_rollback_truncates_existing_segment_on_journal_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-seg-truncate-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        cfg.segment_bytes = 64 * 1024;
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+
+        st.apply_ledger(1, &[], &[([1u8; 32], Some(vec![0x11; 128]))])
+            .unwrap();
+        let active_id = st.log.active;
+        let start_len = st.log.seg(active_id).unwrap().len;
+
+        // Force journal.append to fail with EINVAL after segment write_at succeeds.
+        let orig_journal_len = st.journal.len;
+        st.journal.len = u64::MAX;
+        let err = st
+            .apply_ledger(2, &[], &[([2u8; 32], Some(vec![0x22; 256]))])
+            .unwrap_err();
+        assert!(matches!(err, FlatStateError::Io(_)));
+        let disk_len = st.log.seg(active_id).unwrap().file().metadata().unwrap().len();
+        assert_eq!(disk_len, start_len, "uncommitted bytes must be truncated");
+
+        // Restore journal length and verify normal commits and reopen still succeed.
+        st.journal.len = orig_journal_len;
+        let r2 = st
+            .apply_ledger(2, &[], &[([2u8; 32], Some(vec![0x22; 256]))])
+            .unwrap();
+        drop(st);
+        let reopened = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened.latest_seq(), 2);
+        assert_eq!(reopened.root_hash(), r2);
+        reopened.verify_all().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_empty_and_mid_reset_crash_recover_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-reset-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+
+        st.apply_ledger(1, &[], &[([1u8; 32], Some(vec![0xAA; 64]))])
+            .unwrap();
+        st.checkpoint().unwrap();
+
+        // Simulate a crash mid-reset: journal has KIND_BULK_START, checkpoint.bin is
+        // removed, but a segment file with records is still on disk.
+        let marker = Entry {
+            kind: KIND_BULK_START,
+            flags: 0,
+            seq: 0,
+            prev_seq: 0,
+            root: ZERO_HASH,
+            prev_root: ZERO_HASH,
+            objects: 0,
+            inner_nodes: 0,
+            start: (0, 0),
+            end: (0, 0),
+            header: Vec::new(),
+            undo: Vec::new(),
+        };
+        st.journal.rewrite(&[marker], true).unwrap();
+        remove_if_exists(&dir.join(CHECKPOINT_FILE)).unwrap();
+        assert!(!list_segment_files(&dir).unwrap().is_empty());
+        drop(st);
+
+        let mut recovered = FlatState::open(cfg.clone()).unwrap();
+        assert_eq!(recovered.latest_seq(), 0);
+        assert!(list_segment_files(&dir).unwrap().is_empty());
+
+        // Normal reset_empty leaves a clean empty store that reopens empty.
+        recovered
+            .apply_ledger(1, &[], &[([2u8; 32], Some(vec![0xBB; 64]))])
+            .unwrap();
+        recovered.checkpoint().unwrap();
+        recovered.reset_empty().unwrap();
+        assert_eq!(recovered.latest_seq(), 0);
+        assert!(list_segment_files(&dir).unwrap().is_empty());
+        drop(recovered);
+
+        let reopened = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened.latest_seq(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_latest_ledger_recovery_checkpoint_and_log_rebuild() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-replace-latest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::PerLedger;
+        cfg.retention = 4;
+        cfg.checkpoint_every = 0;
+
+        let k1 = [0x01u8; 32];
+        let k2 = [0x02u8; 32];
+
+        // Part A: replace_latest_ledger at oldest seq, followed by checkpoint, compaction,
+        // and log-rebuild history restoration across the duplicate seq.
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        let _r1a = st
+            .apply_ledger(1, &[], &[(k1, Some(vec![0x10; 64])), (k2, Some(vec![0x20; 64]))])
+            .unwrap();
+        let r1b = st
+            .replace_latest_ledger(1, &[], &[(k1, Some(vec![0x11; 64]))])
+            .unwrap();
+        let r2 = st
+            .apply_ledger(2, &[], &[(k2, Some(vec![0x22; 64]))])
+            .unwrap();
+        st.checkpoint().unwrap();
+        st.compact_with(crate::CompactOptions {
+            force_all: true,
+            ..crate::CompactOptions::default()
+        })
+        .unwrap();
+        drop(st);
+
+        remove_if_exists(&dir.join(CHECKPOINT_FILE)).unwrap();
+        let reopened = FlatState::open(cfg.clone()).unwrap();
+        assert_eq!(reopened.latest_seq(), 2);
+        assert_eq!(reopened.root_hash(), r2);
+        assert_eq!(reopened.root_at(1), Some(r1b));
+        assert_eq!(reopened.recovery_report().restored_ledgers, 2);
+        reopened.verify_all().unwrap();
+        drop(reopened);
+
+        // Part B: checkpoint recovery when ckpt_idx is None and a replacement entry at
+        // ckpt_seq follows in the journal.
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+        let _r1a = st
+            .apply_ledger(1, &[], &[(k1, Some(vec![0x30; 64]))])
+            .unwrap();
+        st.checkpoint().unwrap();
+        // Drop the checkpoint's own entry from the journal so ckpt_idx is None.
+        st.journal.rewrite(&[], true).unwrap();
+        let r1b = st
+            .replace_latest_ledger(1, &[], &[(k1, Some(vec![0x31; 64]))])
+            .unwrap();
+        drop(st);
+
+        let reopened = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened.latest_seq(), 1);
+        assert_eq!(reopened.root_hash(), r1b);
+        assert_eq!(reopened.recovery_report().replayed_ledgers, 1);
+        reopened.verify_all().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

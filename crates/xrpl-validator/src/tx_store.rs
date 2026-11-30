@@ -147,133 +147,161 @@ fn discover_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, NodeStoreError> 
     Ok(found)
 }
 
-fn open_or_create_segment(id: u64, path: PathBuf) -> Result<TxSegment, NodeStoreError> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)?;
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+fn create_segment_atomic(dir: &Path, id: u64) -> Result<TxSegment, NodeStoreError> {
+    let path = segment_path(dir, id);
+    let tmp_path = path.with_extension("log.tmp");
+    let mut hdr = [0u8; TX_LOG_HEADER_LEN as usize];
+    hdr[..8].copy_from_slice(&TX_LOG_MAGIC);
+    hdr[8..12].copy_from_slice(&TX_LOG_VERSION.to_be_bytes());
+    {
+        let mut tmp = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        tmp.write_all(&hdr)?;
+        tmp.sync_data()?;
+    }
+    fs::rename(&tmp_path, &path)?;
+    sync_dir(dir)?;
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    Ok(TxSegment {
+        id,
+        handle: Arc::new(TxSegmentHandle::new(file, path)),
+        log_end: TX_LOG_HEADER_LEN,
+        index: HashMap::new(),
+        seq_index: BTreeMap::new(),
+    })
+}
+
+fn is_aborted_segment(path: &Path) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < TX_LOG_HEADER_LEN {
+        return Ok(true);
+    }
+    let mut hdr = [0u8; TX_LOG_HEADER_LEN as usize];
+    file.read_exact(&mut hdr)?;
+    Ok(hdr == [0u8; TX_LOG_HEADER_LEN as usize])
+}
+
+fn open_existing_segment(id: u64, path: PathBuf) -> Result<TxSegment, NodeStoreError> {
+    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
 
     let file_len = file.metadata()?.len();
     let mut index = HashMap::new();
     let mut seq_index = BTreeMap::new();
 
-    let log_end = if file_len == 0 {
-        let mut hdr = [0u8; TX_LOG_HEADER_LEN as usize];
-        hdr[..8].copy_from_slice(&TX_LOG_MAGIC);
-        hdr[8..12].copy_from_slice(&TX_LOG_VERSION.to_be_bytes());
-        file.write_all(&hdr)?;
-        file.sync_data()?;
-        TX_LOG_HEADER_LEN
-    } else {
-        if file_len < TX_LOG_HEADER_LEN {
-            return Err(NodeStoreError::DataCorrupt(format!(
-                "{} shorter than {TX_LOG_HEADER_LEN}-byte header ({file_len} bytes)",
-                path.display()
-            )));
-        }
-        let mut hdr = [0u8; TX_LOG_HEADER_LEN as usize];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut hdr)?;
-        if hdr[..8] != TX_LOG_MAGIC {
-            return Err(NodeStoreError::DataCorrupt(format!(
-                "{} has invalid magic header",
-                path.display()
-            )));
-        }
-        let version = u32::from_be_bytes(hdr[8..12].try_into().expect("4-byte version"));
-        if version != TX_LOG_VERSION {
-            return Err(NodeStoreError::DataCorrupt(format!(
-                "unsupported {} version {version}",
-                path.display()
-            )));
-        }
+    if file_len < TX_LOG_HEADER_LEN {
+        return Err(NodeStoreError::DataCorrupt(format!(
+            "{} shorter than {TX_LOG_HEADER_LEN}-byte header ({file_len} bytes)",
+            path.display()
+        )));
+    }
+    let mut hdr = [0u8; TX_LOG_HEADER_LEN as usize];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut hdr)?;
+    if hdr[..8] != TX_LOG_MAGIC {
+        return Err(NodeStoreError::DataCorrupt(format!(
+            "{} has invalid magic header",
+            path.display()
+        )));
+    }
+    let version = u32::from_be_bytes(hdr[8..12].try_into().expect("4-byte version"));
+    if version != TX_LOG_VERSION {
+        return Err(NodeStoreError::DataCorrupt(format!(
+            "unsupported {} version {version}",
+            path.display()
+        )));
+    }
 
-        let mut offset = TX_LOG_HEADER_LEN;
-        while offset < file_len {
-            file.seek(SeekFrom::Start(offset))?;
-            let mut kind_buf = [0u8; 1];
-            if file.read_exact(&mut kind_buf).is_err() {
-                break;
-            }
-            match kind_buf[0] {
-                REC_OBJECT => {
-                    // kind(1) + hash(32) + obj_type(1) + len(4) = 38 bytes header
-                    let mut meta = [0u8; 37];
-                    if file.read_exact(&mut meta).is_err() {
-                        break;
-                    }
-                    let hash: [u8; 32] = meta[0..32].try_into().expect("32-byte hash");
-                    let raw_type = meta[32];
-                    let data_len =
-                        u32::from_be_bytes(meta[33..37].try_into().expect("4-byte len"));
-                    let Ok(obj_type) = NodeObjectType::from_u8(raw_type) else {
-                        break;
-                    };
-                    if (data_len as usize) > MAX_RECORD_LEN {
-                        break;
-                    }
-                    let rec_total = 38u64 + u64::from(data_len) + 4;
-                    if offset + rec_total > file_len {
-                        break;
-                    }
-                    let data_offset = offset + 38;
-                    let mut data_and_crc = vec![0u8; data_len as usize + 4];
-                    if file.read_exact(&mut data_and_crc).is_err() {
-                        break;
-                    }
-                    let (data, crc_bytes) = data_and_crc.split_at(data_len as usize);
-                    let stored_crc =
-                        u32::from_be_bytes(crc_bytes.try_into().expect("4-byte crc"));
-                    let mut crc_input = Vec::with_capacity(38 + data.len());
-                    crc_input.push(REC_OBJECT);
-                    crc_input.extend_from_slice(&meta);
-                    crc_input.extend_from_slice(data);
-                    if crc32_ieee(&crc_input) != stored_crc {
-                        break;
-                    }
-                    index.insert(
-                        hash,
-                        ObjectLoc {
-                            data_offset,
-                            data_len,
-                            object_type: obj_type,
-                        },
-                    );
-                    offset += rec_total;
-                }
-                REC_SEQ => {
-                    // kind(1) + seq(4) + hash(32) + crc(4) = 41 bytes
-                    if offset + 41 > file_len {
-                        break;
-                    }
-                    let mut body = [0u8; 40];
-                    if file.read_exact(&mut body).is_err() {
-                        break;
-                    }
-                    let stored_crc =
-                        u32::from_be_bytes(body[36..40].try_into().expect("4-byte crc"));
-                    let mut crc_input = [0u8; 37];
-                    crc_input[0] = REC_SEQ;
-                    crc_input[1..37].copy_from_slice(&body[0..36]);
-                    if crc32_ieee(&crc_input) != stored_crc {
-                        break;
-                    }
-                    let seq = u32::from_be_bytes(body[0..4].try_into().expect("4-byte seq"));
-                    let hash: [u8; 32] = body[4..36].try_into().expect("32-byte hash");
-                    seq_index.insert(seq, hash);
-                    offset += 41;
-                }
-                _ => break,
-            }
+    let mut offset = TX_LOG_HEADER_LEN;
+    while offset < file_len {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut kind_buf = [0u8; 1];
+        if file.read_exact(&mut kind_buf).is_err() {
+            break;
         }
-        if offset < file_len {
-            file.set_len(offset)?;
-            file.sync_data()?;
+        match kind_buf[0] {
+            REC_OBJECT => {
+                // kind(1) + hash(32) + obj_type(1) + len(4) = 38 bytes header
+                let mut meta = [0u8; 37];
+                if file.read_exact(&mut meta).is_err() {
+                    break;
+                }
+                let hash: [u8; 32] = meta[0..32].try_into().expect("32-byte hash");
+                let raw_type = meta[32];
+                let data_len =
+                    u32::from_be_bytes(meta[33..37].try_into().expect("4-byte len"));
+                let Ok(obj_type) = NodeObjectType::from_u8(raw_type) else {
+                    break;
+                };
+                if (data_len as usize) > MAX_RECORD_LEN {
+                    break;
+                }
+                let rec_total = 38u64 + u64::from(data_len) + 4;
+                if offset + rec_total > file_len {
+                    break;
+                }
+                let data_offset = offset + 38;
+                let mut data_and_crc = vec![0u8; data_len as usize + 4];
+                if file.read_exact(&mut data_and_crc).is_err() {
+                    break;
+                }
+                let (data, crc_bytes) = data_and_crc.split_at(data_len as usize);
+                let stored_crc =
+                    u32::from_be_bytes(crc_bytes.try_into().expect("4-byte crc"));
+                let mut crc_input = Vec::with_capacity(38 + data.len());
+                crc_input.push(REC_OBJECT);
+                crc_input.extend_from_slice(&meta);
+                crc_input.extend_from_slice(data);
+                if crc32_ieee(&crc_input) != stored_crc {
+                    break;
+                }
+                index.insert(
+                    hash,
+                    ObjectLoc {
+                        data_offset,
+                        data_len,
+                        object_type: obj_type,
+                    },
+                );
+                offset += rec_total;
+            }
+            REC_SEQ => {
+                // kind(1) + seq(4) + hash(32) + crc(4) = 41 bytes
+                if offset + 41 > file_len {
+                    break;
+                }
+                let mut body = [0u8; 40];
+                if file.read_exact(&mut body).is_err() {
+                    break;
+                }
+                let stored_crc =
+                    u32::from_be_bytes(body[36..40].try_into().expect("4-byte crc"));
+                let mut crc_input = [0u8; 37];
+                crc_input[0] = REC_SEQ;
+                crc_input[1..37].copy_from_slice(&body[0..36]);
+                if crc32_ieee(&crc_input) != stored_crc {
+                    break;
+                }
+                let seq = u32::from_be_bytes(body[0..4].try_into().expect("4-byte seq"));
+                let hash: [u8; 32] = body[4..36].try_into().expect("32-byte hash");
+                seq_index.insert(seq, hash);
+                offset += 41;
+            }
+            _ => break,
         }
-        offset
-    };
+    }
+    if offset < file_len {
+        file.set_len(offset)?;
+        file.sync_data()?;
+    }
+    let log_end = offset;
 
     Ok(TxSegment {
         id,
@@ -302,27 +330,40 @@ impl TxLedgerStore {
         fs::create_dir_all(&dir)?;
         let online_delete = online_delete.filter(|&n| n > 0);
 
-        let mut discovered = discover_segments(&dir)?;
+        let discovered = discover_segments(&dir)?;
 
-        // When pruning is enabled, immediately unlink any leftover segments beyond the
-        // newest two before scanning so restarts never waste time reading stale history.
-        if online_delete.is_some() && discovered.len() > 2 {
-            let excess = discovered.len() - 2;
-            for (_, old_path) in discovered.drain(..excess) {
-                let _ = fs::remove_file(old_path);
+        // Open and validate segments newest-to-oldest, removing a trailing aborted
+        // rotation file (`< 16` bytes or zeroed header) before unlinking any excess
+        // older segments.
+        let mut segments = VecDeque::new();
+        let mut excess_paths = Vec::new();
+        let mut max_id = 0u64;
+        for (id, path) in discovered.into_iter().rev() {
+            if online_delete.is_some() && segments.len() >= 2 {
+                excess_paths.push(path);
+                continue;
             }
+            if segments.is_empty() && is_aborted_segment(&path)? {
+                tracing::warn!(
+                    segment_id = id,
+                    path = %path.display(),
+                    "removing aborted TxLedgerStore rotation segment"
+                );
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let seg = open_existing_segment(id, path)?;
+            max_id = max_id.max(id);
+            segments.push_front(seg);
         }
 
-        let mut segments = VecDeque::new();
-        let mut max_id = 0u64;
-        for (id, path) in discovered {
-            max_id = max_id.max(id);
-            segments.push_back(open_or_create_segment(id, path)?);
+        for old_path in excess_paths {
+            let _ = fs::remove_file(old_path);
         }
 
         if segments.is_empty() {
             let first_id = if online_delete.is_some() { 1 } else { 0 };
-            let seg = open_or_create_segment(first_id, segment_path(&dir, first_id))?;
+            let seg = create_segment_atomic(&dir, first_id)?;
             max_id = first_id;
             segments.push_back(seg);
         }
@@ -337,9 +378,12 @@ impl TxLedgerStore {
                 .back()
                 .is_some_and(|s| s.seq_index.len() >= limit as usize)
             {
+                if let Some(active) = segments.back() {
+                    active.handle.file.sync_data()?;
+                }
                 let new_id = next_segment_id;
-                next_segment_id = next_segment_id.saturating_add(1);
-                let new_seg = open_or_create_segment(new_id, segment_path(&dir, new_id))?;
+                let new_seg = create_segment_atomic(&dir, new_id)?;
+                next_segment_id = new_id.saturating_add(1);
                 segments.push_back(new_seg);
                 while segments.len() > 2 {
                     if let Some(old) = segments.pop_front() {
@@ -420,9 +464,8 @@ impl TxLedgerStore {
     fn append_object(inner: &mut TxStoreInner, obj: &NodeObject) -> Result<(), NodeStoreError> {
         if inner
             .segments
-            .iter()
-            .rev()
-            .any(|seg| seg.index.contains_key(&obj.hash))
+            .back()
+            .is_some_and(|seg| seg.index.contains_key(&obj.hash))
         {
             return Ok(());
         }
@@ -476,9 +519,12 @@ impl TxLedgerStore {
             return Ok(Vec::new());
         }
 
+        if let Some(active) = inner.segments.back() {
+            active.handle.file.sync_data()?;
+        }
         let new_id = inner.next_segment_id;
-        inner.next_segment_id = inner.next_segment_id.saturating_add(1);
-        let new_seg = open_or_create_segment(new_id, segment_path(&self.dir, new_id))?;
+        let new_seg = create_segment_atomic(&self.dir, new_id)?;
+        inner.next_segment_id = new_id.saturating_add(1);
         inner.segments.push_back(new_seg);
 
         let mut retired = Vec::new();
@@ -559,9 +605,8 @@ impl NodeStore for TxLedgerStore {
                 .map_err(|_| NodeStoreError::LockPoisoned)?;
             if inner
                 .segments
-                .iter()
-                .rev()
-                .any(|seg| seg.seq_index.get(&seq) == Some(&hash))
+                .back()
+                .is_some_and(|seg| seg.seq_index.get(&seq) == Some(&hash))
             {
                 return Ok(());
             }
@@ -717,6 +762,72 @@ mod tests {
         assert!(store.fetch_ledger_hash_by_seq(1).unwrap().is_none());
         for seq in 7..=9u32 {
             assert!(store.fetch_ledger_hash_by_seq(seq).unwrap().is_some());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_segment_dedup_retains_objects_and_seqs_after_rotation() {
+        let dir = temp_dir("cross_seg_dedup");
+        let store = TxLedgerStore::open_with_retention(&dir, Some(2)).unwrap();
+        let shared = obj(99);
+
+        // Segment 1: seq 1..=2 with `shared`, rotates to segment 2.
+        for seq in 1..=2u32 {
+            let o = obj(seq);
+            store.store(shared.clone()).unwrap();
+            store.store(o.clone()).unwrap();
+            store.record_ledger_seq(seq, o.hash).unwrap();
+        }
+        // Segment 2: re-store `shared` and re-record seq 2, then fill segment 2 so segment 1 is pruned.
+        store.store(shared.clone()).unwrap();
+        store.record_ledger_seq(2, obj(2).hash).unwrap();
+        let o3 = obj(3);
+        store.store(o3.clone()).unwrap();
+        store.record_ledger_seq(3, o3.hash).unwrap();
+
+        assert!(!segment_path(&dir, 1).exists());
+        assert!(store.fetch(&shared.hash).unwrap().is_some());
+        assert_eq!(store.fetch_ledger_hash_by_seq(2).unwrap(), Some(obj(2).hash));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aborted_rotation_segment_is_recovered_without_losing_older_segments() {
+        let dir = temp_dir("aborted_rotation");
+        {
+            let store = TxLedgerStore::open_with_retention(&dir, Some(2)).unwrap();
+            for seq in 1..=3u32 {
+                let o = obj(seq);
+                store.store(o.clone()).unwrap();
+                store.record_ledger_seq(seq, o.hash).unwrap();
+            }
+            store.sync().unwrap();
+            // Now seg 1 (seq 1..=2) and seg 2 (seq 3) exist.
+            assert!(segment_path(&dir, 1).exists());
+            assert!(segment_path(&dir, 2).exists());
+        }
+
+        // Case 1: trailing truncated (< 16 bytes) newest segment 3.
+        fs::write(segment_path(&dir, 3), b"XRPL").unwrap();
+        {
+            let reopened = TxLedgerStore::open_with_retention(&dir, Some(2)).unwrap();
+            assert!(!segment_path(&dir, 3).exists());
+            assert!(segment_path(&dir, 1).exists());
+            assert!(segment_path(&dir, 2).exists());
+            for seq in 1..=3u32 {
+                assert!(reopened.fetch_ledger_hash_by_seq(seq).unwrap().is_some());
+            }
+        }
+
+        // Case 2: trailing 16-byte zeroed-header newest segment 3.
+        fs::write(segment_path(&dir, 3), [0u8; 16]).unwrap();
+        {
+            let reopened = TxLedgerStore::open_with_retention(&dir, Some(2)).unwrap();
+            assert!(!segment_path(&dir, 3).exists());
+            for seq in 1..=3u32 {
+                assert!(reopened.fetch_ledger_hash_by_seq(seq).unwrap().is_some());
+            }
         }
         let _ = fs::remove_dir_all(&dir);
     }

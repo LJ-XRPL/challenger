@@ -14,7 +14,7 @@
 //! back after a restart. The file is written to a temporary name and renamed
 //! into place, so a crash mid-write leaves the previous checkpoint intact.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -52,7 +52,7 @@ pub(crate) struct Loaded {
     pub file_bytes: u64,
 }
 
-fn encode_meta(st: &FlatState) -> Vec<u8> {
+fn encode_meta(st: &FlatState, exclude_segs: Option<&HashSet<u32>>) -> Vec<u8> {
     let mut e = Enc::default();
     e.u32(FORMAT);
     e.u32(st.latest_seq());
@@ -66,9 +66,18 @@ fn encode_meta(st: &FlatState) -> Vec<u8> {
     for s in &st.arena.inner {
         slab(s.meta());
     }
-    e.u32(st.log.active);
+    let active = if exclude_segs.is_some_and(|ex| ex.contains(&st.log.active)) {
+        0
+    } else {
+        st.log.active
+    };
+    e.u32(active);
     e.u32(st.log.next_id);
-    let segs: Vec<_> = st.log.iter().collect();
+    let segs: Vec<_> = st
+        .log
+        .iter()
+        .filter(|s| exclude_segs.is_none_or(|ex| !ex.contains(&s.id)))
+        .collect();
     e.u32(segs.len() as u32);
     for s in segs {
         e.u32(s.id);
@@ -264,15 +273,18 @@ impl FlatState {
     /// `bulk_load` and after `compact`; call it before a planned shutdown to
     /// make the next [`FlatState::open`] replay nothing.
     pub fn checkpoint(&mut self) -> Result<(), FlatStateError> {
-        self.checkpoint_with(None, false)
+        self.checkpoint_with(None, false, None)
     }
 
     /// `remap`: old -> new locations of records moved by compaction (applied to
     /// journal undo pointers). `ranges_stale`: mark journal log ranges unusable.
+    /// `exclude_segs`: segment IDs omitted from checkpoint metadata (retired after
+    /// the checkpoint succeeds).
     pub(crate) fn checkpoint_with(
         &mut self,
-        remap: Option<&std::collections::HashMap<Loc, Loc>>,
+        remap: Option<&HashMap<Loc, Loc>>,
         ranges_stale: bool,
+        exclude_segs: Option<&HashSet<u32>>,
     ) -> Result<(), FlatStateError> {
         if self.versions.is_empty() {
             return Ok(());
@@ -291,7 +303,7 @@ impl FlatState {
             .open(&tmp)?;
         // Small buffer: chunk-sized writes go straight to the file.
         let mut w = BufWriter::with_capacity(64 << 10, file);
-        let meta = encode_meta(self);
+        let meta = encode_meta(self, exclude_segs);
         w.write_all(MAGIC)?;
         w.write_all(&(meta.len() as u64).to_le_bytes())?;
         w.write_all(&meta)?;
@@ -331,7 +343,7 @@ impl FlatState {
     /// before the window, whose records compaction is free to drop.
     fn prune_journal(
         &mut self,
-        remap: Option<&std::collections::HashMap<Loc, Loc>>,
+        remap: Option<&HashMap<Loc, Loc>>,
         ranges_stale: bool,
     ) -> Result<(), FlatStateError> {
         let Some(oldest) = self.versions.front().map(|v| v.seq) else {
@@ -339,10 +351,14 @@ impl FlatState {
         };
         let mut entries = self.journal.read_all()?;
         entries.retain(|e| e.seq >= oldest && e.kind != KIND_BULK_START);
+        let mut saw_oldest = false;
         for e in &mut entries {
-            if e.seq == oldest && !e.undo.is_empty() {
-                e.undo = Vec::new();
-                e.flags |= FLAG_UNDO_DROPPED;
+            if e.seq == oldest && !saw_oldest {
+                saw_oldest = true;
+                if !e.undo.is_empty() {
+                    e.undo = Vec::new();
+                    e.flags |= FLAG_UNDO_DROPPED;
+                }
             }
             if ranges_stale {
                 e.flags |= FLAG_RANGE_DROPPED;
