@@ -35,6 +35,12 @@ pub enum NodeEncoding {
 /// Looks up a node this process already holds, by hash, as `NodeStore`-prefixed bytes.
 pub type LocalNodes<'a> = &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>;
 
+/// External base predicate `(depth, path, hash) -> bool` that returns `true` when an
+/// external state store (e.g. Bonneville `FlatState`) already holds the exact subtree
+/// `hash` at `(depth, path)`, allowing `SyncShard` to prune that subtree in `O(1)`
+/// without expanding it into an in-RAM `SHAMap`.
+pub type ExternalBase = Arc<dyn Fn(u8, &[u8; 32], &[u8; 32]) -> bool + Send + Sync>;
+
 /// What one batch did to a shard.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ShardApply {
@@ -63,7 +69,6 @@ pub struct ShardFrontier {
 }
 
 /// One root child, exclusively owned.
-#[derive(Debug)]
 pub struct SyncShard {
     kind: SHAMapKind,
     branch: u8,
@@ -72,9 +77,22 @@ pub struct SyncShard {
     slot: BranchSlot,
     /// The base map's child at this branch. Shared, never written.
     base: Option<BranchSlot>,
+    /// Optional external base predicate (e.g. Bonneville `FlatState::slot_hash_at`)
+    /// used to prune unchanged subtrees in `O(1)` without an in-RAM `SHAMap`.
+    external_base: Option<ExternalBase>,
     /// Hashes on the current frontier that the local source did not have.
     local_misses: HashSet<[u8; 32]>,
     failed: bool,
+}
+
+impl std::fmt::Debug for SyncShard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncShard")
+            .field("kind", &self.kind)
+            .field("branch", &self.branch)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
 }
 
 enum Located {
@@ -122,6 +140,12 @@ impl SyncShard {
             BranchSlot::Unloaded(_) => false,
             BranchSlot::Inner(inner) => !inner.has_unloaded,
         }
+    }
+
+    /// Installs an external base predicate (e.g. Bonneville `FlatState`) used to
+    /// prune unchanged subtrees in `O(1)` during `frontier()` and `seal()`.
+    pub fn set_external_base(&mut self, external_base: Option<ExternalBase>) {
+        self.external_base = external_base;
     }
 
     /// `true` once this shard has refused a node whose hash did not match.
@@ -281,9 +305,11 @@ impl SyncShard {
             kind: self.kind,
             max,
             local,
+            external_base: self.external_base.as_ref(),
             missing: Vec::new(),
             grafted: 0,
             loaded_local: 0,
+            has_unresolved: false,
             known_misses: std::mem::take(&mut self.local_misses),
             misses: HashSet::new(),
         };
@@ -293,11 +319,16 @@ impl SyncShard {
             }
         }
         self.local_misses = walk.misses;
+        let complete = if self.external_base.is_some() {
+            !self.failed && !walk.has_unresolved
+        } else {
+            self.is_complete()
+        };
         ShardFrontier {
             missing: walk.missing,
             grafted: walk.grafted,
             loaded_local: walk.loaded_local,
-            complete: self.is_complete(),
+            complete,
         }
     }
 
@@ -324,7 +355,13 @@ impl SyncShard {
         let Ok(id) = SHAMapNodeID::root().child(self.branch) else {
             return Err(SealError::Corrupt(SHAMapError::InvalidNodeId));
         };
-        match verify_slot(&self.slot, &id, self.base.as_ref(), self.kind) {
+        match verify_slot(
+            &self.slot,
+            &id,
+            self.base.as_ref(),
+            self.external_base.as_ref(),
+            self.kind,
+        ) {
             Ok(hash) if hash == self.expected => Ok(SealedBranch {
                 branch: self.branch,
                 hash,
@@ -376,9 +413,11 @@ struct FrontierWalk<'a> {
     kind: SHAMapKind,
     max: usize,
     local: Option<LocalNodes<'a>>,
+    external_base: Option<&'a ExternalBase>,
     missing: Vec<(SHAMapNodeID, [u8; 32])>,
     grafted: usize,
     loaded_local: usize,
+    has_unresolved: bool,
     known_misses: HashSet<[u8; 32]>,
     misses: HashSet<[u8; 32]>,
 }
@@ -389,7 +428,12 @@ impl FrontierWalk<'_> {
             BranchSlot::Empty | BranchSlot::Leaf(_) => {}
             BranchSlot::Unloaded(hash) => {
                 let hash = **hash;
-                if let Some(shared) = graftable(base, &hash) {
+                if self
+                    .external_base
+                    .is_some_and(|ext| ext(id.depth(), id.node_id(), &hash))
+                {
+                    self.grafted += 1;
+                } else if let Some(shared) = graftable(base, &hash) {
                     *slot = shared;
                     self.grafted += 1;
                 } else if let Some(loaded) = self.load_local(&id, &hash) {
@@ -397,8 +441,11 @@ impl FrontierWalk<'_> {
                     self.loaded_local += 1;
                     // A stored inner node names children that may be stored too.
                     self.visit(slot, id, base);
-                } else if self.missing.len() < self.max {
-                    self.missing.push((id, hash));
+                } else {
+                    self.has_unresolved = true;
+                    if self.missing.len() < self.max {
+                        self.missing.push((id, hash));
+                    }
                 }
             }
             BranchSlot::Inner(node) => {
@@ -417,6 +464,7 @@ impl FrontierWalk<'_> {
                 let inner = InnerNode::make_mut_preserve_hash(node);
                 for branch in 0..BRANCH_FACTOR {
                     if self.missing.len() >= self.max {
+                        self.has_unresolved = true;
                         break;
                     }
                     let Ok(child_id) = id.child(branch as u8) else {
@@ -470,11 +518,18 @@ fn verify_slot(
     slot: &BranchSlot,
     id: &SHAMapNodeID,
     base: Option<&BranchSlot>,
+    external_base: Option<&ExternalBase>,
     kind: SHAMapKind,
 ) -> Result<[u8; 32], Unverified> {
     match slot {
         BranchSlot::Empty => Ok([0u8; 32]),
-        BranchSlot::Unloaded(hash) => Err(Unverified::Incomplete(**hash)),
+        BranchSlot::Unloaded(hash) => {
+            if external_base.is_some_and(|ext| ext(id.depth(), id.node_id(), hash)) {
+                Ok(**hash)
+            } else {
+                Err(Unverified::Incomplete(**hash))
+            }
+        }
         BranchSlot::Leaf(leaf) => {
             if leaf.kind != kind {
                 return Err(Unverified::Corrupt(SHAMapError::InvalidState(
@@ -507,7 +562,8 @@ fn verify_slot(
                     .child(branch as u8)
                     .map_err(|_| Unverified::Corrupt(SHAMapError::DepthExceeded))?;
                 let base_child = base_inner.map(|b| &b.branches[branch]);
-                child_hashes[branch] = verify_slot(child, &child_id, base_child, kind)?;
+                child_hashes[branch] =
+                    verify_slot(child, &child_id, base_child, external_base, kind)?;
             }
             let actual = compute_inner_hash(&child_hashes);
             if actual == [0u8; 32] {
@@ -606,6 +662,20 @@ impl DetachedRoot {
     /// is not the hash the verified root held for it, or if the rebuilt root
     /// does not hash to the commitment.
     pub fn attach(self, branches: Vec<SealedBranch>) -> Result<SHAMap, SHAMapError> {
+        self.attach_inner(branches, false)
+    }
+
+    /// Like [`Self::attach`], but allows `BranchSlot::Unloaded` subtrees that were
+    /// verified against an [`ExternalBase`] (e.g. Bonneville `FlatState`).
+    pub fn attach_allow_pruned(self, branches: Vec<SealedBranch>) -> Result<SHAMap, SHAMapError> {
+        self.attach_inner(branches, true)
+    }
+
+    fn attach_inner(
+        self,
+        branches: Vec<SealedBranch>,
+        allow_pruned: bool,
+    ) -> Result<SHAMap, SHAMapError> {
         if branches.len() != BRANCH_FACTOR {
             return Err(SHAMapError::InvalidState(
                 "attach requires sixteen sealed branches",
@@ -629,7 +699,7 @@ impl DetachedRoot {
             root.branches[idx] = sealed.slot;
         }
         root.refresh_has_unloaded();
-        if root.has_unloaded {
+        if !allow_pruned && root.has_unloaded {
             return Err(SHAMapError::InvalidState(
                 "attached branches are not complete",
             ));
@@ -727,6 +797,7 @@ impl SHAMap {
                 base: base_slot
                     .filter(|b| matches!(b, BranchSlot::Inner(_)))
                     .cloned(),
+                external_base: None,
                 local_misses: HashSet::new(),
                 failed: false,
             }));
@@ -755,7 +826,7 @@ impl SHAMap {
         for (branch, slot) in self.root.branches.iter().enumerate() {
             let id = root_id.child(branch as u8)?;
             child_hashes[branch] =
-                verify_slot(slot, &id, None, self.kind).map_err(|e| match e {
+                verify_slot(slot, &id, None, None, self.kind).map_err(|e| match e {
                     Unverified::Incomplete(hash) => SHAMapError::MissingNode { hash },
                     Unverified::Corrupt(e) => e,
                 })?;

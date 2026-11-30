@@ -31,6 +31,6 @@ pub use node_id::{
 pub use proof::{verify_proof, verify_proof_extract, SHAMapProof, SHAMapProofOutcome};
 pub use sparse::SparseSHAMap;
 pub use sync::shard::{
-    DetachedBranch, DetachedRoot, DetachedSync, LocalNodes, NodeEncoding, SealError, SealedBranch,
-    ShardApply, ShardFrontier, SyncShard,
+    DetachedBranch, DetachedRoot, DetachedSync, ExternalBase, LocalNodes, NodeEncoding, SealError,
+    SealedBranch, ShardApply, ShardFrontier, SyncShard,
 };

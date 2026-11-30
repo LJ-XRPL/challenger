@@ -28,6 +28,11 @@ pub enum SHAMapSlotView<'a> {
         /// Raw leaf payload bytes.
         data: &'a [u8],
     },
+    /// Pruned/unloaded subtree matched against an external base with its 32-byte hash.
+    Unloaded {
+        /// 32-byte subtree hash.
+        hash: [u8; 32],
+    },
 }
 
 /// Classification of a key-level difference between two SHAMaps.
@@ -101,8 +106,12 @@ impl SHAMap {
             let b = select_branch(d, path) as usize;
             match &cur.branches[b] {
                 BranchSlot::Empty => return Ok(SHAMapSlotView::Empty),
-                BranchSlot::Unloaded(_) => {
-                    return Err(SHAMapError::InvalidState("unloaded node in SHAMap"));
+                BranchSlot::Unloaded(hash) => {
+                    return if d + 1 == depth {
+                        Ok(SHAMapSlotView::Unloaded { hash: **hash })
+                    } else {
+                        Err(SHAMapError::InvalidState("unloaded node in SHAMap"))
+                    };
                 }
                 BranchSlot::Leaf(leaf) => {
                     return if d + 1 == depth {

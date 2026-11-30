@@ -1172,6 +1172,11 @@ impl SyncEngine {
         let base = ledger_mgr
             .resident_base_state(header.ledger_seq)
             .map(|(_, map)| map);
+        let external_base = if base.is_none() {
+            ledger_mgr.external_state_base(header.ledger_seq)
+        } else {
+            None
+        };
         let local = (!ledger_mgr.is_store_empty()).then(|| ledger_mgr.local_node_source());
         let window = overlay.peers().await.len().max(1);
         if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
@@ -1190,6 +1195,7 @@ impl SyncEngine {
             hash,
             header,
             base,
+            external_base,
             state_root,
             tx_root,
             local,

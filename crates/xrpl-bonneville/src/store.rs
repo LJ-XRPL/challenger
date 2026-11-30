@@ -374,6 +374,21 @@ impl FlatState {
         }
     }
 
+    /// Returns the 32-byte Merkle hash of the node at `(depth, path)` in retained
+    /// ledger `seq` purely from the in-RAM arena (zero disk I/O), or `None` if `seq`
+    /// is not retained or the slot is empty.
+    pub fn slot_hash_at(&self, seq: u32, depth: u8, path: &[u8; 32]) -> Option<Hash> {
+        let v = self.version(seq)?;
+        if usize::from(depth) > 64 {
+            return None;
+        }
+        match self.arena.node_at(v.root, usize::from(depth), path) {
+            Slot::Empty => None,
+            Slot::Inner(n) => Some(self.arena.inner(n).hash()),
+            Slot::Leaf(l) => Some(self.arena.leaf_hash(l)),
+        }
+    }
+
     /// Serves a tree node by its hash, in the same wire format as
     /// [`FlatState::node_by_id`]. Which nodes can be found depends on
     /// [`HashIndexMode`]; unknown hashes return `Ok(None)`.
@@ -620,6 +635,19 @@ impl FlatState {
                 .map_err(|e| FlatStateError::invalid(e.to_string()))?;
             match (flat_slot, t_slot) {
                 (Slot::Empty, SHAMapSlotView::Empty) => Ok(()),
+                (Slot::Inner(n), SHAMapSlotView::Unloaded { hash })
+                    if st.arena.inner(n).hash() == hash =>
+                {
+                    Ok(())
+                }
+                (Slot::Leaf(l), SHAMapSlotView::Unloaded { hash })
+                    if st.arena.leaf_hash(l) == hash =>
+                {
+                    Ok(())
+                }
+                (_, SHAMapSlotView::Unloaded { .. }) => Err(FlatStateError::invalid(
+                    "pruned SHAMap subtree hash does not match Bonneville tip",
+                )),
                 (Slot::Empty, _) => target
                     .visit_subtree_leaves(depth, &path, &mut |k, data| {
                         out.insert(k, Some(data.to_vec()));

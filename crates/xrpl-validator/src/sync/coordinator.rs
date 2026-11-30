@@ -100,6 +100,9 @@ pub(crate) struct BeginFetch {
     pub header: LedgerHeader,
     /// A complete local state tree to share unchanged nodes from.
     pub base: Option<SHAMap>,
+    /// External state base predicate (Bonneville `FlatState::slot_hash_at`) used to
+    /// prune unchanged subtrees in `O(1)` when `base` is `None`.
+    pub external_base: Option<xrpl_shamap::ExternalBase>,
     /// State root node from the header reply, if it came with one.
     pub state_root: Option<Vec<u8>>,
     /// Transaction root node from the header reply, if it came with one.
@@ -689,6 +692,7 @@ struct Acquisition {
     hash: Hash256,
     header: LedgerHeader,
     base: Option<SHAMap>,
+    external_base: Option<xrpl_shamap::ExternalBase>,
     local: Option<LocalSource>,
     maps: [MapState; 2],
     replies: HashMap<u64, PendingReply>,
@@ -757,7 +761,10 @@ impl Acquisition {
         for entry in branches {
             match entry {
                 DetachedBranch::Settled(sealed) => states.push(BranchState::Settled(sealed)),
-                DetachedBranch::Owned(shard) => {
+                DetachedBranch::Owned(mut shard) => {
+                    if map == MapKind::State {
+                        shard.set_external_base(self.external_base.clone());
+                    }
                     let worker = worker_for(map, shard.branch(), workers.len());
                     workers[worker].send(WorkerCmd::Adopt {
                         acq: self.acq,
@@ -1035,7 +1042,12 @@ impl Acquisition {
                     BranchState::Owned(_) => None,
                 })
                 .collect();
-            match root.attach(sealed) {
+            let attached = if map == MapKind::State && self.external_base.is_some() {
+                root.attach_allow_pruned(sealed)
+            } else {
+                root.attach(sealed)
+            };
+            match attached {
                 Ok(tree) => self.maps[idx] = MapState::Attached(tree),
                 Err(e) => {
                     return Pump::Failed(format!(
@@ -1210,6 +1222,7 @@ impl Coordinator {
             hash,
             header,
             base,
+            external_base,
             state_root,
             tx_root,
             local,
@@ -1224,6 +1237,7 @@ impl Coordinator {
             hash,
             header,
             base,
+            external_base,
             local,
             maps: [MapState::Gone, MapState::Gone],
             replies: HashMap::new(),
