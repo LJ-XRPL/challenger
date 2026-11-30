@@ -1131,15 +1131,17 @@ impl VaultDeposit {
             return Ok(TER::TefInternal);
         }
         if ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_3_0) {
-            if is_asset_frozen(ctx.view, &account, &asset)? {
+            // `checkDepositFreeze(view, account, vaultAccount, vaultAsset)`:
+            // blocks deposit if asset is globally frozen or individually frozen for either
+            // the depositor or the vault pseudo-account (`TokenHelpers.cpp:223-263`).
+            if is_asset_frozen(ctx.view, &account, &asset)?
+                || is_asset_frozen(ctx.view, &pseudo, &asset)?
+            {
                 return Ok(if matches!(asset, Issue::Iou { .. }) {
                     TER::TecFrozen
                 } else {
                     TER::TecLocked
                 });
-            }
-            if is_mpt_frozen(ctx.view, &account, &share_id)? {
-                return Ok(TER::TecLocked);
             }
         } else if is_asset_frozen(ctx.view, &account, &asset)? {
             return Ok(if matches!(asset, Issue::Iou { .. }) {
