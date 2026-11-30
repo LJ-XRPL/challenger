@@ -888,6 +888,59 @@ fn domain_allows(
     })
 }
 
+/// Apply-time domain authorization (`CredentialHelpers.cpp::verifyValidDomain`):
+/// deletes any expired matching credentials on `subject` before checking for an
+/// accepted credential, returning `tecEXPIRED` if expired credentials were removed
+/// and no valid accepted credential remains.
+fn verify_valid_domain_apply(
+    view: &mut dyn ApplyView,
+    issuance: &STObject,
+    subject: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let Some(domain_id) = issuance.get_h256(&sf::DOMAIN_ID) else {
+        return Ok(TER::TecNoAuth);
+    };
+    if domain_id.is_zero() {
+        return Ok(TER::TecNoAuth);
+    }
+    let Some(domain) = view.read(&domain_keylet(domain_id))? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    let Some(accepted) = domain.get_array(&sf::ACCEPTED_CREDENTIALS) else {
+        return Ok(TER::TecNoAuth);
+    };
+    let mut cred_ids = Vec::new();
+    for (_, cred) in accepted.iter() {
+        let Some(issuer) = cred.get_account(&sf::ISSUER) else {
+            continue;
+        };
+        let Some(kind) = cred.get_vl(&sf::CREDENTIAL_TYPE) else {
+            continue;
+        };
+        let k = Keylet::credential(subject, &issuer, kind);
+        if view.exists(&k)? {
+            cred_ids.push(k.key);
+        }
+    }
+    let found_expired = match crate::helpers::remove_expired_credentials_list(view, &cred_ids)? {
+        Ok(expired) => expired,
+        Err(ter) => return Ok(ter),
+    };
+    for id in &cred_ids {
+        let Some(sle) = view.read(&Keylet::new(*id, LedgerEntryType::Credential))? else {
+            continue;
+        };
+        if sle.is_flag(lsf_credential::LSF_ACCEPTED) {
+            return Ok(TER::TesSuccess);
+        }
+    }
+    Ok(if found_expired {
+        TER::TecExpired
+    } else {
+        TER::TecNoAuth
+    })
+}
+
 fn depositor_can_cover(
     view: &dyn ReadView,
     account: &AccountId,
@@ -1153,8 +1206,10 @@ impl VaultDeposit {
             return Ok(TER::TecLocked);
         }
         if vault.is_flag(LSF_VAULT_PRIVATE) && Some(account) != vault.get_account(&sf::OWNER) {
+            // Expired credentials are tolerated in preclaim because `do_apply`
+            // deletes them (`VaultDeposit.cpp:163`, `SuppressExpired::Yes`).
             let ter = domain_allows(ctx.view, &issuance, &account)?;
-            if !ter.is_tes_success() {
+            if !ter.is_tes_success() && ter != TER::TecExpired {
                 return Ok(ter);
             }
         }
@@ -1244,7 +1299,11 @@ impl Transactor for VaultDeposit {
         if vault.is_flag(LSF_VAULT_PRIVATE) && Some(account) != owner {
             if issuance.contains(&sf::DOMAIN_ID) {
                 // Authorized by PermissionedDomain (`enforceMPTokenAuthorization`):
-                // create the MPToken if absent, without setting `lsfMPTAuthorized`.
+                // remove any expired credentials first, then create the MPToken if absent.
+                let dom_ter = verify_valid_domain_apply(ctx.view, &issuance, &account)?;
+                if !dom_ter.is_tes_success() {
+                    return Ok(dom_ter);
+                }
                 if ctx.view.read(&tok_k)?.is_none() {
                     let ter =
                         mptoken_holder_create(ctx.view, ctx.pre_fee_balance, &share_id, &account)?;
