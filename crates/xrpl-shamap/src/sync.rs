@@ -263,6 +263,55 @@ impl SHAMap {
         Ok(())
     }
 
+    /// Grafts complete matching subtrees (inner or leaf nodes whose hash matches an
+    /// `Unloaded` slot at the exact same position) from `donor` into this syncing map.
+    /// Returns the number of slots filled locally without network I/O.
+    pub fn graft_missing_from(&mut self, donor: &SHAMap) -> usize {
+        if self.is_immutable()
+            || !self.is_syncing()
+            || self.root.is_empty()
+            || self.kind != donor.kind
+            || donor.is_syncing()
+            || donor.root.is_empty()
+        {
+            return 0;
+        }
+        fn graft_inner(dst: &mut InnerNode, src: &InnerNode) -> usize {
+            if !dst.has_unloaded {
+                return 0;
+            }
+            let mut grafted = 0usize;
+            for i in 0..16 {
+                match (&mut dst.branches[i], &src.branches[i]) {
+                    (BranchSlot::Unloaded(h), BranchSlot::Inner(s))
+                        if !s.has_unloaded && s.hash() == **h =>
+                    {
+                        dst.branches[i] = BranchSlot::Inner(Arc::clone(s));
+                        grafted += 1;
+                    }
+                    (BranchSlot::Unloaded(h), BranchSlot::Leaf(s)) if s.hash == **h => {
+                        dst.branches[i] = BranchSlot::Leaf(Arc::clone(s));
+                        grafted += 1;
+                    }
+                    (BranchSlot::Inner(d), BranchSlot::Inner(s)) if d.has_unloaded => {
+                        let d_mut = Arc::make_mut(d);
+                        grafted += graft_inner(d_mut, s);
+                    }
+                    _ => {}
+                }
+            }
+            if grafted > 0 {
+                dst.refresh_has_unloaded();
+            }
+            grafted
+        }
+        let grafted = graft_inner(Arc::make_mut(&mut self.root), &donor.root);
+        if grafted > 0 {
+            self.maybe_finish_sync();
+        }
+        grafted
+    }
+
     fn maybe_finish_sync(&mut self) {
         if self.is_syncing() && self.is_complete() {
             self.state = SHAMapState::Modifying;

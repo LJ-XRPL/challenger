@@ -1978,6 +1978,19 @@ impl LedgerManager {
         self.tx_sets_cache.get(hash).cloned()
     }
 
+    /// Grafts matching subtrees from our locally cached `TxSet`s (including our open-ledger
+    /// `TxSet`) into a syncing candidate `TxSet` `SHAMap` so we only fetch missing transactions.
+    pub fn graft_tx_set(&self, target: &mut SHAMap) -> usize {
+        let mut total = 0usize;
+        for ts in self.tx_sets_cache.values() {
+            if target.is_complete() {
+                break;
+            }
+            total += target.graft_missing_from(ts.shamap());
+        }
+        total
+    }
+
     /// Returns the `(first_seq, last_seq)` bounds of validated ledgers.
     #[must_use]
     pub fn validated_seq_bounds(&self) -> (u32, u32) {

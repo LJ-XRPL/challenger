@@ -1284,7 +1284,12 @@ impl SyncEngine {
             return Ok(None);
         }
         let applied = ldata.apply_to_shamap(&mut entry.map).unwrap_or(0);
-        if applied > 0 {
+        let grafted = if !entry.map.is_complete() {
+            ledger_mgr.graft_tx_set(&mut entry.map)
+        } else {
+            0
+        };
+        if applied > 0 || grafted > 0 {
             self.stalled_peers.remove(&peer_id);
             entry.last_request_ms = now_ms;
             entry.attempts = 0;

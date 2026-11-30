@@ -1256,19 +1256,33 @@ impl TMLedgerData {
     ///
     /// Returns the number of nodes applied.
     pub fn apply_to_shamap(&self, map: &mut SHAMap) -> Result<usize, OverlayError> {
-        let mut applied = 0usize;
+        let mut resolved = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let id = node.resolve_node_id()?.ok_or_else(|| {
                 OverlayError::InvalidRequest(
                     "SHAMap node missing nodeid/id/depth reference".to_owned(),
                 )
             })?;
-            if id.is_root() {
-                map.add_root_node_wire(&node.nodedata)?;
+            resolved.push((id, node.nodedata.as_slice()));
+        }
+        // Sort ascending by depth so root (0) and parent inner nodes always install
+        // before their children, and skip already-installed/duplicate nodes so hedged
+        // replies from multiple peers merge cleanly instead of aborting the packet.
+        resolved.sort_by_key(|(id, _)| id.depth());
+        let mut applied = 0usize;
+        for (id, data) in resolved {
+            let res = if id.is_root() {
+                if map.is_empty() {
+                    map.add_root_node_wire(data)
+                } else {
+                    continue;
+                }
             } else {
-                map.add_known_node_wire(&id, &node.nodedata)?;
+                map.add_known_node_wire(&id, data)
+            };
+            if res.is_ok() {
+                applied += 1;
             }
-            applied += 1;
         }
         Ok(applied)
     }
