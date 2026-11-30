@@ -35,8 +35,8 @@ Verify live **XRPL Mainnet** UNL manifests (`MNF\0`), validator signatures (`VAL
 # Laptop / Desktop: install & run zero-trust local JSON-RPC on 127.0.0.1:5005 (no relay, no DB)
 cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
 challenger-light
-# Or enable on-device stateless consensus proposing (direct P2P mempool + PRP\0, zero third-party hub):
-challenger-light --stateless-propose
+# Or enable on-device stateless proposing / 0-DB shadow validation (zero third-party hub):
+challenger-light --stateless-propose --stateless-verify
 curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'
 
 # Phone PWA + 1-Command Self-Hosted Relay (deploy/relay/)

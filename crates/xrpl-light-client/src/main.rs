@@ -5,11 +5,12 @@
 //! ledger headers, and 16-way SHAMap Merkle proofs locally in [`xrpl_light_core::LightVerifier`].
 
 mod stateless;
+mod stateless_exec;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -114,6 +115,7 @@ struct CliConfig {
     publisher_key: String,
     max_peers: usize,
     stateless_propose: bool,
+    stateless_verify: bool,
     proposer_seed: Option<String>,
 }
 
@@ -125,6 +127,7 @@ fn parse_args() -> Result<CliConfig, String> {
     let mut publisher_key: Option<String> = None;
     let mut max_peers: usize = 4;
     let mut stateless_propose = false;
+    let mut stateless_verify = false;
     let mut proposer_seed: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
@@ -146,6 +149,7 @@ OPTIONS:
   --publisher-key <HEX>    Override pinned UNL publisher master public key
   --max-peers <N>          Maximum direct XRPL hub connections (default: 4)
   --stateless-propose      Build candidate tx_sets & broadcast PRP\\0 proposals directly from this device (no third-party hub)
+  --stateless-verify       Shadow stateless validator: execute closed ledgers via xrpl-tx-engine + SparseSHAMap and verify LWR\\0 hash against UNL quorum
   --proposer-seed <HEX>    Optional 32-byte hex Ed25519 seed for --stateless-propose (ephemeral if omitted)
   -h, --help               Show this help"
                 );
@@ -177,6 +181,9 @@ OPTIONS:
             "--stateless-propose" => {
                 stateless_propose = true;
             }
+            "--stateless-verify" => {
+                stateless_verify = true;
+            }
             "--proposer-seed" => {
                 proposer_seed = Some(args.next().ok_or("--proposer-seed requires 64 hex chars")?);
             }
@@ -200,19 +207,68 @@ OPTIONS:
         publisher_key: publisher_key.unwrap_or_else(|| network.publisher_key().to_owned()),
         max_peers,
         stateless_propose,
+        stateless_verify,
         proposer_seed,
     })
 }
 
 type ProofKey = (Hash256, Hash256, TMLedgerMapType);
 
+struct StatelessVerifyStats {
+    enabled: bool,
+    in_flight: AtomicBool,
+    ledgers_verified: AtomicU64,
+    ledgers_matched: AtomicU64,
+    ledgers_mismatched: AtomicU64,
+    ledgers_failed: AtomicU64,
+    last_verified_seq: AtomicU32,
+    last_elapsed_ms: AtomicU64,
+    last_witness_fetches: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl StatelessVerifyStats {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            in_flight: AtomicBool::new(false),
+            ledgers_verified: AtomicU64::new(0),
+            ledgers_matched: AtomicU64::new(0),
+            ledgers_mismatched: AtomicU64::new(0),
+            ledgers_failed: AtomicU64::new(0),
+            last_verified_seq: AtomicU32::new(0),
+            last_elapsed_ms: AtomicU64::new(0),
+            last_witness_fetches: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    async fn status_json(&self) -> Value {
+        let last_err = self.last_error.lock().await.clone();
+        json!({
+            "enabled": self.enabled,
+            "mode": "shadow-stateless-0db",
+            "ledgers_verified": self.ledgers_verified.load(Ordering::Relaxed),
+            "ledgers_matched": self.ledgers_matched.load(Ordering::Relaxed),
+            "ledgers_mismatched": self.ledgers_mismatched.load(Ordering::Relaxed),
+            "ledgers_failed": self.ledgers_failed.load(Ordering::Relaxed),
+            "last_verified_seq": self.last_verified_seq.load(Ordering::Relaxed),
+            "last_elapsed_ms": self.last_elapsed_ms.load(Ordering::Relaxed),
+            "last_witness_fetches": self.last_witness_fetches.load(Ordering::Relaxed),
+            "last_error": last_err,
+        })
+    }
+}
+
 struct ClientState {
     config: CliConfig,
     overlay: OverlayHandle,
     verifier: RwLock<LightVerifier>,
     proposer: Mutex<stateless::StatelessProposer>,
+    verify_stats: StatelessVerifyStats,
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
     cookie_to_proof: Mutex<HashMap<u32, ProofKey>>,
+    pending_raw_ledger_data: Mutex<HashMap<u32, oneshot::Sender<TMLedgerData>>>,
     next_cookie: AtomicU64,
     proof_rr: AtomicUsize,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
@@ -285,8 +341,10 @@ async fn main() {
         overlay,
         verifier: RwLock::new(verifier),
         proposer: Mutex::new(proposer),
+        verify_stats: StatelessVerifyStats::new(config.stateless_verify),
         pending_proofs: Mutex::new(HashMap::new()),
         cookie_to_proof: Mutex::new(HashMap::new()),
+        pending_raw_ledger_data: Mutex::new(HashMap::new()),
         next_cookie: AtomicU64::new(1),
         proof_rr: AtomicUsize::new(0),
         discovered_peers: Mutex::new(VecDeque::with_capacity(64)),
@@ -354,10 +412,16 @@ async fn main() {
              Proposer:   {pk}\n"
         );
     }
+    if config.stateless_verify {
+        println!(
+            "  ShadowVal:  ENABLED (--stateless-verify: 0-DB xrpl-tx-engine + SparseSHAMap LWR\\0 verification)\n"
+        );
+    }
     info!(
         rpc_url = %rpc_url,
         network = config.network.as_str(),
         stateless_propose = config.stateless_propose,
+        stateless_verify = config.stateless_verify,
         "challenger-light zero-trust local JSON-RPC ready"
     );
 
@@ -504,6 +568,8 @@ async fn run_overlay_loop(
                                     state.verifier.read().await.header_by_hash(&arr).is_none();
                                 if need_header && (requested_headers.insert(lh) || vr.quorum_met) {
                                     request_ledger_header(&state.overlay, peer_id, lh).await;
+                                } else if vr.quorum_met && state.config.stateless_verify {
+                                    maybe_spawn_stateless_verify(&state).await;
                                 }
                                 if vr.quorum_met && state.config.stateless_propose {
                                     let prop_res = state
@@ -567,11 +633,15 @@ async fn run_overlay_loop(
                     if data.info_type == TMLedgerInfoType::LiBase {
                         if let Some(first) = data.nodes.first() {
                             if let Some(raw_118) = extract_raw_header(&first.nodedata) {
-                                let _ = state
+                                let verified_hdr = state
                                     .verifier
                                     .write()
                                     .await
-                                    .verify_ledger_header_bytes(raw_118);
+                                    .verify_ledger_header_bytes(raw_118)
+                                    .ok();
+                                if state.config.stateless_verify && verified_hdr.is_some() {
+                                    maybe_spawn_stateless_verify(&state).await;
+                                }
                             }
                         }
                     } else if matches!(
@@ -579,7 +649,11 @@ async fn run_overlay_loop(
                         TMLedgerInfoType::LiAsNode | TMLedgerInfoType::LiTxNode
                     ) {
                         if let Some(cookie) = data.request_cookie {
-                            if let Some(proof_key) =
+                            if let Some(raw_tx) =
+                                state.pending_raw_ledger_data.lock().await.remove(&cookie)
+                            {
+                                let _ = raw_tx.send(data);
+                            } else if let Some(proof_key) =
                                 state.cookie_to_proof.lock().await.remove(&cookie)
                             {
                                 let resp = ledger_data_to_proof_response(proof_key, data);
@@ -617,6 +691,321 @@ fn extract_raw_header(raw: &[u8]) -> Option<&[u8]> {
         Some(&raw[..LEDGER_HEADER_RAW_LEN])
     } else {
         None
+    }
+}
+
+async fn maybe_spawn_stateless_verify(state: &Arc<ClientState>) {
+    let pair = {
+        let v = state.verifier.read().await;
+        let Some(target) = v.latest_quorum_header().cloned() else {
+            return;
+        };
+        if target.ledger_seq <= state.verify_stats.last_verified_seq.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(parent) = v.header_by_hash(&target.parent_hash).cloned() else {
+            return;
+        };
+        (parent, target)
+    };
+    if state
+        .verify_stats
+        .in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        verify_closed_ledger_stateless(Arc::clone(&st), pair.0, pair.1).await;
+        st.verify_stats.in_flight.store(false, Ordering::Release);
+    });
+}
+
+async fn fetch_raw_ledger_data(
+    state: &Arc<ClientState>,
+    ledger_hash: [u8; 32],
+    itype: TMLedgerInfoType,
+    node_ids: Vec<[u8; 33]>,
+) -> Result<TMLedgerData, String> {
+    let peers = state.overlay.peers().await;
+    if peers.is_empty() {
+        return Err("no connected XRPL peers".to_owned());
+    }
+    let cookie = ((state.next_cookie.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) as u32).max(1);
+    let (tx, mut rx) = oneshot::channel();
+    state
+        .pending_raw_ledger_data
+        .lock()
+        .await
+        .insert(cookie, tx);
+
+    let req = PeerMessage::GetLedger(TMGetLedger {
+        itype,
+        ltype: Some(TMLedgerType::LtClosed),
+        ledger_hash: Some(Hash256(ledger_hash)),
+        ledger_seq: None,
+        node_ids,
+        request_cookie: Some(u64::from(cookie)),
+        query_type: None,
+        query_depth: Some(1),
+    });
+    let idx = state.proof_rr.fetch_add(1, Ordering::Relaxed) % peers.len();
+    let _ = state.overlay.send_to(peers[idx].id, &req).await;
+    if peers.len() > 1 {
+        if let Ok(Ok(resp)) = tokio::time::timeout(PROOF_FIRST_TRY, &mut rx).await {
+            return Ok(resp);
+        }
+        for (i, p) in peers.iter().enumerate() {
+            if i != idx {
+                let _ = state.overlay.send_to(p.id, &req).await;
+            }
+        }
+    }
+    match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(_)) => Err("ledger data request cancelled".to_owned()),
+        Err(_) => {
+            state.pending_raw_ledger_data.lock().await.remove(&cookie);
+            Err("timed out waiting for peer ledger data".to_owned())
+        }
+    }
+}
+
+async fn fetch_ledger_txs_from_peers(
+    state: &Arc<ClientState>,
+    target: &LedgerHeader,
+) -> Result<Vec<Vec<u8>>, String> {
+    if target.tx_hash == [0u8; 32] {
+        return Ok(Vec::new());
+    }
+    let mut queue: VecDeque<SHAMapNodeID> = VecDeque::new();
+    queue.push_back(SHAMapNodeID::root());
+    let mut seen: HashSet<SHAMapNodeID> = HashSet::new();
+    seen.insert(SHAMapNodeID::root());
+    let mut indexed_txs: Vec<(u32, Vec<u8>)> = Vec::new();
+
+    for _ in 0..32 {
+        if queue.is_empty() {
+            break;
+        }
+        let mut batch = Vec::with_capacity(queue.len().min(64));
+        while batch.len() < 64 {
+            let Some(nid) = queue.pop_front() else {
+                break;
+            };
+            batch.push(nid.to_bytes());
+        }
+        let data =
+            fetch_raw_ledger_data(state, target.hash, TMLedgerInfoType::LiTxNode, batch).await?;
+        if let Some(err) = data.error {
+            return Err(format!("peer LiTxNode error: {err:?}"));
+        }
+        for node in data.nodes {
+            let Ok(decoded) = DecodedNode::from_wire_bytes(&node.nodedata) else {
+                continue;
+            };
+            let nid_opt = node
+                .id
+                .as_deref()
+                .or(node.nodeid.as_deref())
+                .and_then(|b| SHAMapNodeID::from_bytes(b).ok());
+            match decoded {
+                DecodedNode::Inner { child_hashes, .. } => {
+                    let parent_id = nid_opt.unwrap_or_else(SHAMapNodeID::root);
+                    for (branch, h) in child_hashes.iter().enumerate() {
+                        if *h != [0u8; 32] {
+                            if let Ok(child_id) = parent_id.child(branch as u8) {
+                                if seen.insert(child_id) {
+                                    queue.push_back(child_id);
+                                }
+                            }
+                        }
+                    }
+                }
+                DecodedNode::Leaf { data: payload, .. } => {
+                    if let Some(pair) =
+                        stateless_exec::extract_tx_and_index_from_tx_meta_leaf(&payload)
+                    {
+                        indexed_txs.push(pair);
+                    }
+                }
+            }
+        }
+    }
+
+    indexed_txs.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed_txs.into_iter().map(|(_, raw)| raw).collect())
+}
+
+#[derive(Clone)]
+struct P2pWitnessFetcher {
+    state: Arc<ClientState>,
+    parent_hash: [u8; 32],
+    rt: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for P2pWitnessFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P2pWitnessFetcher")
+            .field("parent_hash", &hex::encode(self.parent_hash))
+            .finish()
+    }
+}
+
+impl stateless_exec::WitnessFetcher for P2pWitnessFetcher {
+    fn fetch_proof(&self, key: &[u8; 32]) -> Result<Vec<Vec<u8>>, String> {
+        let resp = self.rt.block_on(fetch_proof_from_peers(
+            &self.state,
+            self.parent_hash,
+            *key,
+            TMLedgerMapType::LmAccountState,
+        ))?;
+        if let Some(err) = resp.error {
+            return Err(format!("peer proof error: {err:?}"));
+        }
+        Ok(resp.path)
+    }
+
+    fn fetch_node(&self, node_id: SHAMapNodeID) -> Result<DecodedNode, String> {
+        let data = self.rt.block_on(fetch_raw_ledger_data(
+            &self.state,
+            self.parent_hash,
+            TMLedgerInfoType::LiAsNode,
+            vec![node_id.to_bytes()],
+        ))?;
+        if let Some(err) = data.error {
+            return Err(format!("peer node error: {err:?}"));
+        }
+        let target_bytes = node_id.to_bytes();
+        for node in &data.nodes {
+            let matches_id = node
+                .id
+                .as_deref()
+                .or(node.nodeid.as_deref())
+                .map(|b| b == target_bytes)
+                .unwrap_or(false);
+            if matches_id {
+                return DecodedNode::from_wire_bytes(&node.nodedata).map_err(|e| e.to_string());
+            }
+        }
+        data.nodes
+            .first()
+            .ok_or_else(|| "peer returned empty LiAsNode response".to_owned())
+            .and_then(|n| DecodedNode::from_wire_bytes(&n.nodedata).map_err(|e| e.to_string()))
+    }
+}
+
+async fn verify_closed_ledger_stateless(
+    state: Arc<ClientState>,
+    parent: LedgerHeader,
+    target: LedgerHeader,
+) {
+    let seq = target.ledger_seq;
+    let txs = match fetch_ledger_txs_from_peers(&state, &target).await {
+        Ok(t) => t,
+        Err(e) => {
+            state
+                .verify_stats
+                .ledgers_failed
+                .fetch_add(1, Ordering::Relaxed);
+            *state.verify_stats.last_error.lock().await = Some(format!("seq {seq} tx fetch: {e}"));
+            warn!(seq, error = %e, "stateless-verify: failed to fetch tx_set");
+            return;
+        }
+    };
+
+    let fetcher = P2pWitnessFetcher {
+        state: Arc::clone(&state),
+        parent_hash: parent.hash,
+        rt: tokio::runtime::Handle::current(),
+    };
+    let target_clone = target.clone();
+    let exec_res = tokio::task::spawn_blocking(move || {
+        stateless_exec::execute_stateless_ledger(
+            &parent,
+            target_clone.close_time,
+            target_clone.close_time_resolution,
+            target_clone.close_flags,
+            &txs,
+            fetcher,
+        )
+    })
+    .await;
+
+    match exec_res {
+        Ok(Ok(report)) => {
+            state
+                .verify_stats
+                .ledgers_verified
+                .fetch_add(1, Ordering::Relaxed);
+            state
+                .verify_stats
+                .last_verified_seq
+                .store(seq, Ordering::Relaxed);
+            state
+                .verify_stats
+                .last_elapsed_ms
+                .store(report.elapsed_ms, Ordering::Relaxed);
+            state
+                .verify_stats
+                .last_witness_fetches
+                .store(report.witness_fetches, Ordering::Relaxed);
+
+            if report.computed_header.hash == target.hash {
+                state
+                    .verify_stats
+                    .ledgers_matched
+                    .fetch_add(1, Ordering::Relaxed);
+                *state.verify_stats.last_error.lock().await = None;
+                info!(
+                    seq,
+                    tx_applied = report.tx_applied,
+                    tx_failed = report.tx_failed,
+                    witness_fetches = report.witness_fetches,
+                    elapsed_ms = report.elapsed_ms,
+                    ledger_hash = %hex::encode(report.computed_header.hash).to_uppercase(),
+                    "stateless-verify: EXACT LWR\\0 LEDGER HASH MATCH (0-DB shadow validation)"
+                );
+            } else {
+                state
+                    .verify_stats
+                    .ledgers_mismatched
+                    .fetch_add(1, Ordering::Relaxed);
+                let msg = format!(
+                    "seq {seq} hash mismatch: computed {} != quorum {}",
+                    hex::encode(report.computed_header.hash),
+                    hex::encode(target.hash)
+                );
+                *state.verify_stats.last_error.lock().await = Some(msg.clone());
+                warn!(
+                    seq,
+                    computed_account = %hex::encode(report.computed_header.account_hash),
+                    quorum_account = %hex::encode(target.account_hash),
+                    computed_tx = %hex::encode(report.computed_header.tx_hash),
+                    quorum_tx = %hex::encode(target.tx_hash),
+                    witness_fetches = report.witness_fetches,
+                    elapsed_ms = report.elapsed_ms,
+                    "{msg}"
+                );
+            }
+        }
+        Ok(Err(e)) => {
+            state
+                .verify_stats
+                .ledgers_failed
+                .fetch_add(1, Ordering::Relaxed);
+            *state.verify_stats.last_error.lock().await = Some(format!("seq {seq}: {e}"));
+            warn!(seq, error = %e, "stateless-verify: execution failed");
+        }
+        Err(e) => {
+            state
+                .verify_stats
+                .ledgers_failed
+                .fetch_add(1, Ordering::Relaxed);
+            *state.verify_stats.last_error.lock().await = Some(format!("seq {seq} join: {e}"));
+        }
     }
 }
 
@@ -761,6 +1150,7 @@ fn ledger_data_to_proof_response(proof_key: ProofKey, data: TMLedgerData) -> TMP
 async fn health_handler(State(state): State<Arc<ClientState>>) -> Response {
     let peers = state.overlay.peers().await.len();
     let proposer_status = state.proposer.lock().await.status_json();
+    let verifier_status = state.verify_stats.status_json().await;
     let v = state.verifier.read().await;
     let tip = v.latest_quorum_header().map(|h| {
         json!({
@@ -782,6 +1172,7 @@ async fn health_handler(State(state): State<Arc<ClientState>>) -> Response {
             "verified_proposals": v.total_verified_proposals(),
             "consensus_round": v.latest_proposal_round(),
             "stateless_proposer": proposer_status,
+            "stateless_verifier": verifier_status,
             "validated_ledger": tip,
             "uptime_secs": state.started_at.elapsed().as_secs(),
         }),
@@ -926,6 +1317,7 @@ async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Respo
 async fn handle_server_info(state: &Arc<ClientState>) -> Response {
     let peers = state.overlay.peers().await.len();
     let proposer_status = state.proposer.lock().await.status_json();
+    let verifier_status = state.verify_stats.status_json().await;
     let v = state.verifier.read().await;
     let validated_ledger = v.latest_quorum_header().map(|h| {
         json!({
@@ -951,6 +1343,7 @@ async fn handle_server_info(state: &Arc<ClientState>) -> Response {
                     "verified_proposals": v.total_verified_proposals(),
                     "consensus_round": v.latest_proposal_round(),
                     "stateless_proposer": proposer_status,
+                    "stateless_verifier": verifier_status,
                     "validated_ledger": validated_ledger,
                 }
             }

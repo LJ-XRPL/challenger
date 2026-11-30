@@ -29,15 +29,18 @@ curl -s http://127.0.0.1:5005/ \
 - `submit` — broadcast a pre-signed `tx_blob` directly to connected XRPL P2P hubs (`TMTransaction`)
 - `verify_witness` — verify a stateless state transition (`base_account_hash`, `LiAsNode` `proofs`, `mutations`, `expected_post_account_hash`) in memory via `xrpl_shamap::SparseSHAMap`
 
-## On-Device Stateless Consensus Participation (Zero Third-Party Hub)
+## On-Device Stateless Proposing & Shadow Validation (Zero Third-Party Hub, 0 GB DB)
 
 ```bash
+# Propose candidate tx_sets (PRP\0) directly from your device's P2P mempool:
 challenger-light --stateless-propose
 # Optional deterministic 32-byte Ed25519 proposer seed:
 challenger-light --stateless-propose --proposer-seed <64-hex-chars>
+
+# Shadow stateless validator (execute closed ledgers via xrpl-tx-engine + SparseSHAMap):
+challenger-light --stateless-verify
 ```
 
-When `--stateless-propose` is enabled:
-- Live `TMTransaction`s are collected directly from connected XRPL P2P peers into a bounded on-device mempool (zero third-party hub or relay).
-- On each 80% UNL quorum ledger close, `challenger-light` constructs a canonical `SHAMapKind::TransactionNoMeta` candidate `tx_set`, signs a `TMProposeSet` (`PRP\0`) on-device, and broadcasts it directly to connected peers.
-- `challenger-light` never blind-signs `STValidation` (`VAL\0`) votes without verified deterministic execution over pre-state witnesses.
+- **`--stateless-propose`**: Collects live `TMTransaction`s directly from connected XRPL P2P peers into a bounded on-device mempool, builds a canonical `SHAMapKind::TransactionNoMeta` candidate `tx_set` on each 80% UNL quorum close, signs a `TMProposeSet` (`PRP\0`) on-device, and broadcasts it directly to peers.
+- **`--stateless-verify`**: Fetches closed ledger `tx_set`s (`TMGetLedger(LiTxNode)`), executes transactions through `xrpl-tx-engine` backed by a lazy `SparseSHAMap` `ReadView` (`LiAsNode` proofs + `succ` witness traversal), and verifies the computed `LWR\0` `ledger_hash` bit-for-bit against the 80% UNL quorum hash.
+- `challenger-light` never blind-signs `STValidation` (`VAL\0`) votes.

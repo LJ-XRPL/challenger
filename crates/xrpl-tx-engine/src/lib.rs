@@ -79,6 +79,6 @@ pub use tx::{
     ConfidentialMPTHolderKeyUpdate, ConfidentialMPTMergeInbox, ConfidentialMPTMirrorUpdate,
 };
 pub use view::{
-    ApplyResult, ApplyView, DeferredCredits, IouAdjustment, IouCreditEntry, OpenView,
-    PaymentSandbox, PaymentSandboxCommit, ReadView, Sandbox, SandboxCommit, StateBacking,
+    ApplyResult, ApplyView, DeferredCredits, IouAdjustment, IouCreditEntry, LazyStateProvider,
+    OpenView, PaymentSandbox, PaymentSandboxCommit, ReadView, Sandbox, SandboxCommit, StateBacking,
 };

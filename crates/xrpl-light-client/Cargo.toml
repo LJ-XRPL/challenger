@@ -27,3 +27,4 @@ xrpl-crypto.workspace = true
 xrpl-light-core.workspace = true
 xrpl-overlay.workspace = true
 xrpl-shamap.workspace = true
+xrpl-tx-engine.workspace = true

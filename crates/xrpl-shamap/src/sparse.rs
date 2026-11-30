@@ -11,7 +11,7 @@
 
 use crate::error::SHAMapError;
 use crate::node::{compute_inner_hash, compute_leaf_hash, DecodedNode, SHAMapKind};
-use crate::node_id::{select_branch, BRANCH_FACTOR, MAX_DEPTH};
+use crate::node_id::{select_branch, SHAMapNodeID, BRANCH_FACTOR, MAX_DEPTH};
 use crate::proof::{SHAMapProof, SHAMapProofOutcome};
 
 #[derive(Debug, Clone)]
@@ -249,12 +249,214 @@ impl SparseSHAMap {
     /// structure. Returns `Ok(true)` if the leaf existed and was removed.
     pub fn remove(&mut self, key: &[u8; 32]) -> Result<bool, SHAMapError> {
         let mut candidate = self.root.clone();
-        let removed = remove_rec(&mut candidate, key, 0)?;
+        let removed = remove_rec(&mut candidate, key, 0, SHAMapNodeID::root()).map_err(|e| match e {
+            RemoveErr::SHAMap(err) => err,
+            RemoveErr::MissingSibling(_) => SHAMapError::InvalidProof(
+                "sibling witness required to determine inner-node collapse on delete".to_owned(),
+            ),
+        })?;
         self.root = candidate;
         if removed {
             self.ingested_leaves = self.ingested_leaves.saturating_sub(1);
         }
         Ok(removed)
+    }
+
+    /// Like [`Self::remove`], but if collapsing an inner node requires expanding a sibling
+    /// `Stub`, returns `Ok(Err(sibling_node_id))` so the caller can fetch that exact node
+    /// via `TMGetLedger(LiAsNode)` and retry.
+    pub fn remove_or_need_sibling(
+        &mut self,
+        key: &[u8; 32],
+    ) -> Result<Result<bool, SHAMapNodeID>, SHAMapError> {
+        let mut candidate = self.root.clone();
+        match remove_rec(&mut candidate, key, 0, SHAMapNodeID::root()) {
+            Ok(removed) => {
+                self.root = candidate;
+                if removed {
+                    self.ingested_leaves = self.ingested_leaves.saturating_sub(1);
+                }
+                Ok(Ok(removed))
+            }
+            Err(RemoveErr::MissingSibling(nid)) => Ok(Err(nid)),
+            Err(RemoveErr::SHAMap(err)) => Err(err),
+        }
+    }
+
+    /// Expands a single `Stub` node at `node_id` using raw `XRPL/2.3` wire bytes, verifying
+    /// that the decoded node's canonical hash matches the `Stub`'s expected 32-byte hash.
+    pub fn ingest_node_at(
+        &mut self,
+        node_id: SHAMapNodeID,
+        wire_bytes: &[u8],
+    ) -> Result<(), SHAMapError> {
+        let decoded = DecodedNode::from_wire_bytes(wire_bytes)?;
+        self.ingest_decoded_node_at(node_id, decoded)
+    }
+
+    /// Expands a single `Stub` node at `node_id` from an already-decoded [`DecodedNode`],
+    /// verifying that its canonical hash matches the `Stub`'s expected 32-byte hash.
+    pub fn ingest_decoded_node_at(
+        &mut self,
+        node_id: SHAMapNodeID,
+        decoded: DecodedNode,
+    ) -> Result<(), SHAMapError> {
+        let node_hash = match &decoded {
+            DecodedNode::Inner { child_hashes, .. } => compute_inner_hash(child_hashes),
+            DecodedNode::Leaf { key, data, .. } => compute_leaf_hash(self.kind, key, data),
+        };
+        let target = navigate_mut(&mut self.root, node_id)?;
+        match target {
+            SparseNode::Stub(expected) => {
+                if *expected != node_hash {
+                    return Err(SHAMapError::HashMismatch {
+                        expected: *expected,
+                        actual: node_hash,
+                    });
+                }
+                match decoded {
+                    DecodedNode::Inner { child_hashes, .. } => {
+                        let mut children = Box::new(std::array::from_fn(|_| SparseNode::Empty));
+                        for (i, h) in child_hashes.iter().enumerate() {
+                            if *h != [0u8; 32] {
+                                children[i] = SparseNode::Stub(*h);
+                            }
+                        }
+                        *target = SparseNode::Inner(children);
+                    }
+                    DecodedNode::Leaf { key, data, .. } => {
+                        *target = SparseNode::Leaf { key, data };
+                        self.ingested_leaves = self.ingested_leaves.saturating_add(1);
+                    }
+                }
+                Ok(())
+            }
+            SparseNode::Inner(_) | SparseNode::Leaf { .. } => {
+                // Already expanded; verify hash matches.
+                let actual = target.hash(self.kind);
+                if actual != node_hash {
+                    return Err(SHAMapError::HashMismatch {
+                        expected: actual,
+                        actual: node_hash,
+                    });
+                }
+                Ok(())
+            }
+            SparseNode::Empty => Err(SHAMapError::InvalidProof(
+                "cannot ingest node into empty branch".to_owned(),
+            )),
+        }
+    }
+
+    /// Finds the smallest leaf key strictly greater than `key` (and strictly less than `limit`
+    /// if `Some`).
+    ///
+    /// If traversal encounters an unexpanded `Stub` subtree that may contain the successor,
+    /// returns `Err(stub_node_id)` so the caller can fetch and ingest it via
+    /// [`Self::ingest_node_at`] and retry.
+    pub fn succ(
+        &self,
+        key: &[u8; 32],
+        limit: Option<&[u8; 32]>,
+    ) -> Result<Option<[u8; 32]>, SHAMapNodeID> {
+        if let Some(lim) = limit {
+            if lim <= key {
+                return Ok(None);
+            }
+        }
+        let candidate = succ_rec(&self.root, 0, SHAMapNodeID::root(), key)?;
+        if let (Some(cand), Some(lim)) = (candidate, limit) {
+            if cand >= *lim {
+                return Ok(None);
+            }
+        }
+        Ok(candidate)
+    }
+}
+
+enum RemoveErr {
+    SHAMap(SHAMapError),
+    MissingSibling(SHAMapNodeID),
+}
+
+fn navigate_mut(
+    root: &mut SparseNode,
+    node_id: SHAMapNodeID,
+) -> Result<&mut SparseNode, SHAMapError> {
+    let mut cur = root;
+    let raw = node_id.to_bytes();
+    let mut path_key = [0u8; 32];
+    path_key.copy_from_slice(&raw[..32]);
+    let target_depth = node_id.depth();
+    for d in 0..target_depth {
+        let b = usize::from(select_branch(d, &path_key));
+        match cur {
+            SparseNode::Inner(children) => {
+                cur = &mut children[b];
+            }
+            _ => {
+                return Err(SHAMapError::InvalidProof(format!(
+                    "parent at depth {d} is not expanded for node_id depth {target_depth}"
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn min_leaf_rec(
+    node: &SparseNode,
+    node_id: SHAMapNodeID,
+) -> Result<Option<[u8; 32]>, SHAMapNodeID> {
+    match node {
+        SparseNode::Empty => Ok(None),
+        SparseNode::Stub(_) => Err(node_id),
+        SparseNode::Leaf { key, .. } => Ok(Some(*key)),
+        SparseNode::Inner(children) => {
+            for (b, ch) in children.iter().enumerate() {
+                if !matches!(ch, SparseNode::Empty) {
+                    let child_id = node_id.child(b as u8).unwrap_or(node_id);
+                    if let Some(k) = min_leaf_rec(ch, child_id)? {
+                        return Ok(Some(k));
+                    }
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn succ_rec(
+    node: &SparseNode,
+    depth: u8,
+    node_id: SHAMapNodeID,
+    key: &[u8; 32],
+) -> Result<Option<[u8; 32]>, SHAMapNodeID> {
+    match node {
+        SparseNode::Empty => Ok(None),
+        SparseNode::Stub(_) => Err(node_id),
+        SparseNode::Leaf { key: k, .. } => Ok(if k > key { Some(*k) } else { None }),
+        SparseNode::Inner(children) => {
+            if depth >= MAX_DEPTH {
+                return Ok(None);
+            }
+            let start = usize::from(select_branch(depth, key));
+            // 1. Search the matching branch first.
+            let child_id = node_id.child(start as u8).unwrap_or(node_id);
+            if let Some(found) = succ_rec(&children[start], depth + 1, child_id, key)? {
+                return Ok(Some(found));
+            }
+            // 2. Otherwise take the minimum leaf in the first non-empty branch > start.
+            for (b, ch) in children.iter().enumerate().skip(start + 1) {
+                if !matches!(ch, SparseNode::Empty) {
+                    let next_id = node_id.child(b as u8).unwrap_or(node_id);
+                    if let Some(found) = min_leaf_rec(ch, next_id)? {
+                        return Ok(Some(found));
+                    }
+                }
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -314,15 +516,20 @@ fn upsert_rec(
     }
 }
 
-fn remove_rec(node: &mut SparseNode, key: &[u8; 32], depth: u8) -> Result<bool, SHAMapError> {
+fn remove_rec(
+    node: &mut SparseNode,
+    key: &[u8; 32],
+    depth: u8,
+    node_id: SHAMapNodeID,
+) -> Result<bool, RemoveErr> {
     if depth >= MAX_DEPTH {
         return Ok(false);
     }
     match node {
         SparseNode::Empty => Ok(false),
-        SparseNode::Stub(_) => Err(SHAMapError::InvalidProof(
+        SparseNode::Stub(_) => Err(RemoveErr::SHAMap(SHAMapError::InvalidProof(
             "cannot remove inside unexpanded sparse subtree (ingest proof first)".to_owned(),
-        )),
+        ))),
         SparseNode::Leaf { key: existing, .. } => {
             if existing == key {
                 *node = SparseNode::Empty;
@@ -333,34 +540,34 @@ fn remove_rec(node: &mut SparseNode, key: &[u8; 32], depth: u8) -> Result<bool, 
         }
         SparseNode::Inner(children) => {
             let b = usize::from(select_branch(depth, key));
-            let removed = remove_rec(&mut children[b], key, depth + 1)?;
+            let child_id = node_id.child(b as u8).unwrap_or(node_id);
+            let removed = remove_rec(&mut children[b], key, depth + 1, child_id)?;
             if !removed {
                 return Ok(false);
             }
             // Collapse if 0 non-empty children, or exactly 1 Leaf child (matching `SHAMap::delete`).
             // If exactly 1 Stub child remains (at depth > 0), we cannot know whether that Stub is
-            // a Leaf (which must be lifted) or an Inner node (which stays), so require its witness
-            // rather than silently producing a divergent root hash.
+            // a Leaf (which must be lifted) or an Inner node (which stays), so return its NodeID.
             let mut non_empty = 0usize;
             let mut single_leaf_idx = None;
-            let mut single_stub = false;
+            let mut single_stub_idx = None;
             for (i, ch) in children.iter().enumerate() {
                 match ch {
                     SparseNode::Empty => {}
                     SparseNode::Leaf { .. } => {
                         non_empty += 1;
                         single_leaf_idx = Some(i);
-                        single_stub = false;
+                        single_stub_idx = None;
                     }
                     SparseNode::Stub(_) => {
                         non_empty += 1;
                         single_leaf_idx = None;
-                        single_stub = non_empty == 1;
+                        single_stub_idx = if non_empty == 1 { Some(i) } else { None };
                     }
                     SparseNode::Inner(_) => {
                         non_empty += 1;
                         single_leaf_idx = None;
-                        single_stub = false;
+                        single_stub_idx = None;
                     }
                 }
             }
@@ -370,11 +577,9 @@ fn remove_rec(node: &mut SparseNode, key: &[u8; 32], depth: u8) -> Result<bool, 
                 if let Some(idx) = single_leaf_idx {
                     let lifted = std::mem::replace(&mut children[idx], SparseNode::Empty);
                     *node = lifted;
-                } else if single_stub {
-                    return Err(SHAMapError::InvalidProof(
-                        "sibling witness required to determine inner-node collapse on delete"
-                            .to_owned(),
-                    ));
+                } else if let Some(stub_idx) = single_stub_idx {
+                    let sib_id = node_id.child(stub_idx as u8).unwrap_or(node_id);
+                    return Err(RemoveErr::MissingSibling(sib_id));
                 }
             }
             Ok(true)
@@ -451,6 +656,64 @@ mod tests {
                 }
                 other => panic!("unexpected remove result: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn sparse_shamap_succ_and_sibling_delete_match_full_shamap() {
+        use std::collections::HashMap;
+        let mut full = SHAMap::new(SHAMapKind::State);
+        for i in 0u32..120 {
+            let k = make_key(i);
+            full.upsert(k, format!("val-{i:04}").into_bytes()).unwrap();
+        }
+        // Index every node by SHAMapNodeID (simulating a P2P peer answering LiAsNode).
+        let mut peer_nodes: HashMap<SHAMapNodeID, Vec<u8>> = HashMap::new();
+        full.visit_nodes(|info| {
+            peer_nodes.insert(info.id, info.prefixed_bytes);
+            true
+        })
+        .unwrap();
+
+        let mut sparse = SparseSHAMap::new(SHAMapKind::State, full.root_hash());
+
+        // 1. Walk `succ` lazily from [0; 32] through 25 consecutive entries, comparing against full.
+        let mut cursor = [0u8; 32];
+        for _ in 0..25 {
+            let expected = full.succ(&cursor, None);
+            let actual = loop {
+                match sparse.succ(&cursor, None) {
+                    Ok(res) => break res,
+                    Err(missing_id) => {
+                        let prefixed = peer_nodes.get(&missing_id).expect("peer has missing node");
+                        let decoded = DecodedNode::from_prefixed_bytes(prefixed).unwrap();
+                        sparse.ingest_decoded_node_at(missing_id, decoded).unwrap();
+                    }
+                }
+            };
+            assert_eq!(actual, expected);
+            let Some(next_k) = actual else { break };
+            cursor = next_k;
+        }
+
+        // 2. Delete 10 keys, automatically fetching sibling witnesses when needed -> 100% exact root!
+        for i in 0u32..10 {
+            let k = make_key(i);
+            let proof = full.get_proof_path(&k).unwrap();
+            sparse.ingest_verified_proof(&k, &proof).unwrap();
+            loop {
+                match sparse.remove_or_need_sibling(&k).unwrap() {
+                    Ok(true) => break,
+                    Ok(false) => panic!("key should exist"),
+                    Err(sib_id) => {
+                        let prefixed = peer_nodes.get(&sib_id).expect("peer has sibling node");
+                        let decoded = DecodedNode::from_prefixed_bytes(prefixed).unwrap();
+                        sparse.ingest_decoded_node_at(sib_id, decoded).unwrap();
+                    }
+                }
+            }
+            assert!(full.delete(&k));
+            assert_eq!(sparse.root_hash(), full.root_hash());
         }
     }
 }

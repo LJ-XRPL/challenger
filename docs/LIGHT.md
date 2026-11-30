@@ -176,17 +176,21 @@ cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
 challenger-light   # defaults to --network mainnet --rpc 127.0.0.1:5005
 ```
 
-To participate in XRPL consensus directly from your own device with **zero third-party hub**:
+To participate in XRPL consensus or shadow-validate closed ledgers directly from your own device with **zero third-party hub and 0 GB disk state**:
 
 ```bash
+# On-device stateless proposer (direct P2P mempool + PRP\0 proposals)
 challenger-light --stateless-propose
+
+# Shadow stateless validator (0-DB xrpl-tx-engine + SparseSHAMap LWR\0 hash verification)
+challenger-light --stateless-verify
 ```
 
-In `--stateless-propose` mode, `challenger-light`:
-- Collects live `TMTransaction`s directly from XRPL P2P peers into a bounded on-device mempool.
-- On each 80% UNL quorum ledger close, builds a canonical `SHAMapKind::TransactionNoMeta` candidate `tx_set` locally, signs a `TMProposeSet` (`PRP\0`) with its own Ed25519 keypair (ephemeral by default, or deterministic via `--proposer-seed <64-hex>`), and broadcasts it directly to connected XRPL peers.
-- Exposes `verify_witness` over local JSON-RPC backed by [`xrpl_shamap::SparseSHAMap`](../crates/xrpl-shamap/src/sparse.rs) to verify `LiAsNode` pre-state proofs, apply state mutations, and recompute the exact post-state `account_hash` bit-for-bit without storing a full ledger database on disk.
-- **Safety boundary:** Never blind-signs `STValidation` (`VAL\0`) votes without verified deterministic execution over pre-state witnesses.
+In `--stateless-propose` / `--stateless-verify` modes, `challenger-light`:
+- **`--stateless-propose`**: Collects live `TMTransaction`s directly from XRPL P2P peers into a bounded on-device mempool, builds a canonical `SHAMapKind::TransactionNoMeta` candidate `tx_set` on each 80% UNL quorum close, signs a `TMProposeSet` (`PRP\0`) with its own Ed25519 keypair (ephemeral by default, or deterministic via `--proposer-seed <64-hex>`), and broadcasts it directly to connected XRPL peers.
+- **`--stateless-verify`**: Acquires each closed ledger's `tx_set` over P2P (`TMGetLedger(LiTxNode)`), executes every transaction through the full [`xrpl-tx-engine`](../crates/xrpl-tx-engine) on top of a lazy [`SparseSHAMap`](../crates/xrpl-shamap/src/sparse.rs) `ReadView` (fetching & verifying `LiAsNode` proofs and `succ` subtrees on demand), recomputes the canonical `account_hash`, `transaction_hash`, `drops`, and `LWR\0` `ledger_hash`, and checks exact bit-for-bit parity against the 80% UNL quorum hash. Verified live on XRPL Devnet (`#113,063`, 12 txs, 15 on-demand `LiAsNode` witness fetches → exact `LWR\0` match `F462802033D14E2F05EC24F5CB640B9940F473FFB4A5A5F6F46EF1314E2EC81D`).
+- Exposes `verify_witness` over local JSON-RPC and live `stateless_proposer` / `stateless_verifier` metrics in `server_info` and `/health`.
+- **Safety boundary:** Never blind-signs `STValidation` (`VAL\0`) votes.
 
 ### 4. Rebuild WASM from source
 

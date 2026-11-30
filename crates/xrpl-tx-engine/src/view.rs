@@ -429,6 +429,17 @@ pub trait StateBacking: Send + Sync + std::fmt::Debug {
     fn root_hash(&self) -> [u8; 32];
 }
 
+/// Serialized SLE mutation (`Some(bytes)` = insert/update, `None` = erase).
+pub type StateMutationEntry = (Hash256, Option<Vec<u8>>);
+
+/// Optional lazy state loader for stateless execution (e.g. `SparseSHAMap` + P2P `LiAsNode` proofs).
+pub trait LazyStateProvider: Send + Sync + std::fmt::Debug {
+    /// Loads the verified raw SLE bytes for `key` from the parent ledger state (or `None` if absent).
+    fn load(&self, key: &Hash256) -> Result<Option<Vec<u8>>, TxEngineError>;
+    /// Finds the smallest parent-state key strictly greater than `key` (and `< limit` if `Some`).
+    fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256>;
+}
+
 /// Concrete `SHAMap`- or [`StateBacking`]-backed ledger view (`rippled::OpenView` / `Ledger`).
 #[derive(Debug)]
 pub struct OpenView {
@@ -454,6 +465,8 @@ pub struct OpenView {
     deferred_flush: bool,
     /// Keys in `sle_cache` not yet flushed into `state_map` (only used when `deferred_flush`).
     dirty_keys: BTreeSet<Hash256>,
+    /// Optional lazy witness-backed state provider for 0-DB stateless execution.
+    lazy_provider: Option<Arc<dyn LazyStateProvider>>,
 }
 
 impl Clone for OpenView {
@@ -473,6 +486,7 @@ impl Clone for OpenView {
             read_cache: Mutex::new(HashMap::new()),
             deferred_flush: self.deferred_flush,
             dirty_keys: self.dirty_keys.clone(),
+            lazy_provider: self.lazy_provider.clone(),
         }
     }
 }
@@ -516,6 +530,7 @@ impl OpenView {
             read_cache: Mutex::new(HashMap::new()),
             deferred_flush: false,
             dirty_keys: BTreeSet::new(),
+            lazy_provider: None,
         }
     }
 
@@ -609,6 +624,7 @@ impl OpenView {
             read_cache: Mutex::new(HashMap::new()),
             deferred_flush: true,
             dirty_keys: BTreeSet::new(),
+            lazy_provider: None,
         }
     }
 
@@ -643,6 +659,7 @@ impl OpenView {
             read_cache: Mutex::new(HashMap::new()),
             deferred_flush: true,
             dirty_keys: BTreeSet::new(),
+            lazy_provider: None,
         }
     }
 
@@ -690,6 +707,7 @@ impl OpenView {
             read_cache: Mutex::new(HashMap::new()),
             deferred_flush: false,
             dirty_keys: BTreeSet::new(),
+            lazy_provider: None,
         }
     }
 
@@ -724,7 +742,29 @@ impl OpenView {
             read_cache: Mutex::new(HashMap::new()),
             deferred_flush: false,
             dirty_keys: BTreeSet::new(),
+            lazy_provider: None,
         }
+    }
+
+    /// Attaches a [`LazyStateProvider`] for 0-DB stateless execution (e.g. `SparseSHAMap` + P2P).
+    /// Automatically enables deferred flushing so writes stay in `sle_cache` / `dirty_keys`.
+    pub fn set_lazy_provider(&mut self, provider: Arc<dyn LazyStateProvider>) {
+        self.lazy_provider = Some(provider);
+        self.deferred_flush = true;
+    }
+
+    /// Returns all serialized SLE mutations buffered in `dirty_keys` (`Some(bytes)` = upsert,
+    /// `None` = erase), for applying into a [`xrpl_shamap::SparseSHAMap`].
+    pub fn dirty_mutations(&self) -> Result<Vec<StateMutationEntry>, TxEngineError> {
+        let mut out = Vec::with_capacity(self.dirty_keys.len());
+        for key in &self.dirty_keys {
+            match self.sle_cache.get(key) {
+                Some(Some(sle)) => out.push((*key, Some(serialize(sle)?))),
+                Some(None) => out.push((*key, None)),
+                None => {}
+            }
+        }
+        Ok(out)
     }
 
     /// Sets the `tx_count` (`TransactionIndex` counter for the next applied transaction).
@@ -781,6 +821,7 @@ impl OpenView {
 
     /// Serializes and returns all buffered state mutations `(key, Some(blob) | None)`
     /// accumulated in this view, sorted ascending by key.
+    #[allow(clippy::type_complexity)]
     pub fn take_dirty_changes(&mut self) -> Result<Vec<([u8; 32], Option<Vec<u8>>)>, TxEngineError> {
         let dirty = std::mem::take(&mut self.dirty_keys);
         let mut out = Vec::with_capacity(dirty.len());
@@ -897,7 +938,13 @@ impl OpenView {
             let existed = match self.sle_cache.get(key) {
                 Some(Some(_)) => true,
                 Some(None) => false,
-                None => self.base_get(key.as_bytes())?.is_some(),
+                None => {
+                    if let Some(p) = &self.lazy_provider {
+                        p.load(key)?.is_some()
+                    } else {
+                        self.base_get(key.as_bytes())?.is_some()
+                    }
+                }
             };
             self.sle_cache.insert(*key, None);
             self.dirty_keys.insert(*key);
@@ -1053,13 +1100,26 @@ impl ReadView for OpenView {
                 return Ok(Some(sle.clone()));
             }
         }
-        let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
+        let loaded_owned: Option<Vec<u8>>;
+        let base_opt = self.base_get(keylet.key.as_bytes())?;
+        let bytes: &[u8] = if let Some(ref b) = base_opt {
+            b.as_ref()
+        } else if let Some(provider) = &self.lazy_provider {
+            loaded_owned = provider.load(&keylet.key)?;
+            let Some(ref owned) = loaded_owned else {
+                if let Ok(mut rc) = self.read_cache.lock() {
+                    rc.insert(keylet.key, None);
+                }
+                return Ok(None);
+            };
+            owned.as_slice()
+        } else {
             if let Ok(mut rc) = self.read_cache.lock() {
                 rc.insert(keylet.key, None);
             }
             return Ok(None);
         };
-        let sle = STObject::from_bytes(&bytes)?;
+        let sle = STObject::from_bytes(bytes)?;
         if let Ok(mut rc) = self.read_cache.lock() {
             rc.insert(keylet.key, Some(sle.clone()));
         }
@@ -1100,6 +1160,9 @@ impl ReadView for OpenView {
             }
             return Ok(true);
         }
+        if self.lazy_provider.is_some() {
+            return Ok(self.read(keylet)?.is_some());
+        }
         let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
             return Ok(false);
         };
@@ -1123,7 +1186,7 @@ impl ReadView for OpenView {
     }
 
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
-        if !self.deferred_flush || self.dirty_keys.is_empty() {
+        if !self.deferred_flush || (self.dirty_keys.is_empty() && self.lazy_provider.is_none()) {
             return self
                 .base_succ(key.as_bytes(), limit.map(Hash256::as_bytes))
                 .map(Hash256);
@@ -1140,8 +1203,12 @@ impl ReadView for OpenView {
 
         let mut base_cand = None;
         let mut cursor = *key;
-        while let Some(next_raw) = self.base_succ(cursor.as_bytes(), limit.map(Hash256::as_bytes)) {
-            let next = Hash256(next_raw);
+        while let Some(next) = if let Some(provider) = &self.lazy_provider {
+            provider.succ(&cursor, limit)
+        } else {
+            self.base_succ(cursor.as_bytes(), limit.map(Hash256::as_bytes))
+                .map(Hash256)
+        } {
             if matches!(self.sle_cache.get(&next), Some(None)) {
                 cursor = next;
                 continue;
