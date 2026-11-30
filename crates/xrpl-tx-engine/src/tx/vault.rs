@@ -1126,7 +1126,13 @@ fn assets_from_shares(
 
 fn credit_vault_cash(vault: &mut STObject, delta: &STAmount) -> Result<TER, TxEngineError> {
     if vault_version(vault) == VaultVersion::FixedPrecision {
-        return Ok(TER::TecPathDry);
+        return rails::adjust_vault_balances(
+            vault,
+            &rails::VaultBalanceChange {
+                cash: Some(*delta),
+                ..Default::default()
+            },
+        );
     }
     let add = Number::from_amount(delta);
     for field in [sf::ASSETS_TOTAL, sf::ASSETS_AVAILABLE] {
@@ -1206,11 +1212,18 @@ impl VaultDeposit {
             return Ok(TER::TecLocked);
         }
         if vault.is_flag(LSF_VAULT_PRIVATE) && Some(account) != vault.get_account(&sf::OWNER) {
-            // Expired credentials are tolerated in preclaim because `do_apply`
-            // deletes them (`VaultDeposit.cpp:163`, `SuppressExpired::Yes`).
-            let ter = domain_allows(ctx.view, &issuance, &account)?;
-            if !ter.is_tes_success() && ter != TER::TecExpired {
-                return Ok(ter);
+            if issuance.contains(&sf::DOMAIN_ID) {
+                // Expired credentials are tolerated in preclaim because `do_apply`
+                // deletes them (`VaultDeposit.cpp:163`, `SuppressExpired::Yes`).
+                let ter = domain_allows(ctx.view, &issuance, &account)?;
+                if !ter.is_tes_success() && ter != TER::TecExpired {
+                    return Ok(ter);
+                }
+            } else {
+                let ter = is_mpt_authorized(ctx.view, &account, &share_id, false)?;
+                if !ter.is_tes_success() {
+                    return Ok(ter);
+                }
             }
         }
         if let Issue::Mpt { mpt_id } = asset {
@@ -1999,7 +2012,10 @@ fn debit_vault_cash(
         let value = if clear {
             Number::ZERO
         } else {
-            vault_number(vault, &field)?.sub_round(Number::from_amount(debit), NEAREST)?
+            match vault_number(vault, &field)?.sub_round(Number::from_amount(debit), NEAREST) {
+                Ok(v) => v,
+                Err(_) => return Ok(TER::TecPathDry),
+            }
         };
         rails::set_number_field(vault, field, value)?;
     }
@@ -2257,7 +2273,10 @@ impl Transactor for VaultWithdraw {
             if !vault_number(&vault, &sf::LOSS_UNREALIZED)?.is_zero() {
                 return Ok(TER::TefInternal);
             }
-            assets = available.to_stamount(asset, NEAREST)?;
+            assets = match available.to_stamount(asset, NEAREST) {
+                Ok(a) => a,
+                Err(_) => return Ok(TER::TecPathDry),
+            };
         }
         let delivered = vault_math!(withdrawal_fee(&assets, rate, false));
         if amount_positive(&assets) && delivered.is_zero() {

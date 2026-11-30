@@ -1561,7 +1561,13 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
             pre_fee_balance,
             flags,
         };
-        transactor.do_apply(&mut apply_ctx)?
+        match transactor.do_apply(&mut apply_ctx) {
+            Ok(ter) => ter,
+            Err(TxEngineError::Codec(
+                xrpl_codec::CodecError::AmountOverflow | xrpl_codec::CodecError::InvalidAmount(_),
+            )) => TER::TefException,
+            Err(e) => return Err(e),
+        }
     } else {
         preclaim_ter
     };

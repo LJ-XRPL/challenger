@@ -378,8 +378,9 @@ pub fn dir_for_each<F>(view: &dyn ReadView, root: &Keylet, mut f: F) -> Result<(
 where
     F: FnMut(&Hash256, &STObject) -> Result<bool, TxEngineError>,
 {
+    let mut visited = std::collections::HashSet::new();
     let mut page = ROOT_PAGE;
-    loop {
+    while visited.insert(page) {
         let page_keylet = Keylet::page(root.key, page);
         let Some(node) = view.read(&page_keylet)? else {
             break;
@@ -411,8 +412,9 @@ pub fn dir_for_each_key<F>(
 where
     F: FnMut(&Hash256) -> Result<bool, TxEngineError>,
 {
+    let mut visited = std::collections::HashSet::new();
     let mut page = ROOT_PAGE;
-    loop {
+    while visited.insert(page) {
         let page_keylet = Keylet::page(root.key, page);
         let Some(node) = view.read(&page_keylet)? else {
             break;

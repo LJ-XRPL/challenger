@@ -1216,3 +1216,51 @@ fn vault_delete_memo_data_needs_lending_v1_1() {
         TER::TemDisabled
     );
 }
+
+#[test]
+fn vault_deposit_private_without_domain_checks_mpt_authorization() {
+    let owner = acct(3);
+    let depositor = acct(4);
+    let mut view = ledger(
+        vault_rules(true),
+        &[(owner.id, 1000 * XRP, 0), (depositor.id, 1000 * XRP, 0)],
+    );
+    let key = Keylet::vault(&owner.id, 1);
+    let mut create = create_tx(&owner, 1, Issue::Xrp);
+    create.set_u32(sf::FLAGS, TF_VAULT_PRIVATE).unwrap();
+    assert_eq!(run(&mut view, create, &owner), TER::TesSuccess);
+
+    // Unauthorized non-owner cannot deposit into a private vault without DomainID.
+    let dep1 = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &depositor,
+        1,
+        key.key,
+        STAmount::xrp(10 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, dep1, &depositor), TER::TecNoAuth);
+
+    // Depositor creates share MPToken and vault owner authorizes it -> deposit succeeds.
+    let vault = view.read(&key).unwrap().unwrap();
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap().0;
+    let mut opt_in = base_tx(TransactionType::MPTokenAuthorize, &depositor, 2, 0);
+    opt_in
+        .set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(share_id))
+        .unwrap();
+    assert_eq!(run(&mut view, opt_in, &depositor), TER::TesSuccess);
+
+    let tok_k = Keylet::mptoken(&Keylet::mptoken_issuance(&share_id).key, &depositor.id);
+    let mut tok = view.read(&tok_k).unwrap().unwrap();
+    tok.set_u32(sf::FLAGS, xrpl_tx_engine::flags::LSF_MPT_AUTHORIZED)
+        .unwrap();
+    view.raw_replace(tok_k.key, &tok).unwrap();
+
+    let dep2 = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &depositor,
+        3,
+        key.key,
+        STAmount::xrp(10 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, dep2, &depositor), TER::TesSuccess);
+}

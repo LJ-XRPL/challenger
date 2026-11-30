@@ -10,27 +10,26 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use xrpl_codec::{
-    sf, Currency, Hash192, Issue, LedgerEntryType, Path, PathSet, PathStep, RoundingMode, STAmount,
+    sf, Currency, Issue, LedgerEntryType, Path, PathSet, PathStep, RoundingMode, STAmount,
     STObject, K_MAX_MP_TOKEN_AMOUNT,
 };
 use xrpl_crypto::{AccountId, Hash256};
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add};
 use crate::error::TxEngineError;
 use crate::flags::{
     LSF_GLOBAL_FREEZE, LSF_HIGH_AUTH, LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_HIGH_NO_RIPPLE,
     LSF_HYBRID, LSF_LOW_AUTH, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE, LSF_LOW_NO_RIPPLE,
-    LSF_MPT_REQUIRE_AUTH, LSF_REQUIRE_AUTH,
+    LSF_REQUIRE_AUTH,
 };
 
 const LSF_ACCEPTED: u32 = 0x0001_0000;
 use crate::helpers::{
     account_funds, account_holds, account_holds_mpt, can_mpt_trade, can_mpt_transfer,
-    credit_balance, credit_limit, divide_rate, is_deep_frozen, is_mpt_authorized, is_mpt_frozen,
-    is_mpt_global_frozen, is_mpt_individual_frozen, mpt_transfer_rate, multiply_rate, offer_delete,
-    read_account, ripple_credit, transfer_rate, xrp_liquid_apply, FreezeHandling,
-    SpendableHandling, QUALITY_ONE,
+    credit_balance, credit_limit, direct_send_no_fee, divide_rate, is_deep_frozen,
+    is_mpt_authorized, is_mpt_frozen, is_mpt_global_frozen, is_mpt_individual_frozen,
+    mpt_send_with_opts, mpt_transfer_rate, multiply_rate, offer_delete, read_account,
+    ripple_credit, transfer_rate, xrp_liquid_apply, FreezeHandling, SpendableHandling, QUALITY_ONE,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -694,9 +693,13 @@ impl DirectStep {
             let send_amt = with_issue(src_to_dst, iss);
             let ter = ripple_credit(sb, &self.src, &self.dst, &send_amt)?;
             if !ter.is_tes_success() {
-                return Err(TxEngineError::CorruptLedgerState(format!(
-                    "DirectStep rev ripple_credit failed: {ter}"
-                )));
+                self.cache = Some(DirectStepCache {
+                    in_amt: zero,
+                    src_to_dst: zero,
+                    out_amt: zero,
+                    src_debt_dir,
+                });
+                return Ok((zero, zero));
             }
             Ok((in_amt, out))
         } else {
@@ -711,9 +714,13 @@ impl DirectStep {
             let send_amt = with_issue(max_src_to_dst, iss);
             let ter = ripple_credit(sb, &self.src, &self.dst, &send_amt)?;
             if !ter.is_tes_success() {
-                return Err(TxEngineError::CorruptLedgerState(format!(
-                    "DirectStep rev ripple_credit failed: {ter}"
-                )));
+                self.cache = Some(DirectStepCache {
+                    in_amt: zero,
+                    src_to_dst: zero,
+                    out_amt: zero,
+                    src_debt_dir,
+                });
+                return Ok((zero, zero));
             }
             Ok((in_amt, actual_out))
         }
@@ -741,7 +748,8 @@ impl DirectStep {
                     if diff > small_diff {
                         let ratio_over = c.in_amt.mantissa() == 0
                             || fwd_in.exponent() != c.in_amt.exponent()
-                            || (fwd_in.mantissa() as f64 / c.in_amt.mantissa() as f64) > 1.01;
+                            || u128::from(fwd_in.mantissa()) * 100
+                                > u128::from(c.in_amt.mantissa()) * 101;
                         if ratio_over {
                             *c = DirectStepCache {
                                 in_amt: fwd_in,
@@ -817,9 +825,13 @@ impl DirectStep {
         let send_amt = with_issue(c.src_to_dst, iss);
         let ter = ripple_credit(sb, &self.src, &self.dst, &send_amt)?;
         if !ter.is_tes_success() {
-            return Err(TxEngineError::CorruptLedgerState(format!(
-                "DirectStep fwd ripple_credit failed: {ter}"
-            )));
+            self.cache = Some(DirectStepCache {
+                in_amt: zero,
+                src_to_dst: zero,
+                out_amt: zero,
+                src_debt_dir,
+            });
+            return Ok((zero, zero));
         }
         Ok((c.in_amt, c.out_amt))
     }
@@ -892,8 +904,9 @@ fn dir_first(
     view: &dyn ReadView,
     root_key: Hash256,
 ) -> Result<Option<(u64, Hash256)>, TxEngineError> {
+    let mut visited = std::collections::HashSet::new();
     let mut page = 0u64;
-    loop {
+    while visited.insert(page) {
         let page_keylet = Keylet::page(root_key, page);
         let Some(dir_sle) = view.read(&page_keylet)? else {
             return Ok(None);
@@ -910,6 +923,7 @@ fn dir_first(
         }
         page = next_page;
     }
+    Ok(None)
 }
 
 // ============================================================================
@@ -933,131 +947,6 @@ fn mul_ratio_mpt(val: u64, num: u32, den: u32, round_up: bool) -> Result<u64, Tx
     let r = prod % d;
     let res = if round_up && r != 0 { q + 1 } else { q };
     u64::try_from(res).map_err(|_| TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow))
-}
-
-fn check_create_mpt(
-    view: &mut dyn ApplyView,
-    mpt_id: &[u8; 24],
-    holder: &AccountId,
-) -> Result<TER, TxEngineError> {
-    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
-    if *holder == issuer {
-        return Ok(TER::TesSuccess);
-    }
-    let iss_k = Keylet::mptoken_issuance(mpt_id);
-    let Some(sle_issuance) = view.read(&iss_k)? else {
-        return Ok(TER::TecObjectNotFound);
-    };
-    let tok_k = Keylet::mptoken(&iss_k.key, holder);
-    if view.exists(&tok_k)? {
-        return Ok(TER::TesSuccess);
-    }
-    if sle_issuance.is_flag(LSF_MPT_REQUIRE_AUTH) {
-        return Ok(TER::TecNoAuth);
-    }
-    let Some(owner_node) = owner_dir_add(view, holder, tok_k.key)? else {
-        return Ok(TER::TecDirFull);
-    };
-    let mut sle = STObject::new();
-    sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())?;
-    sle.set_u32(sf::FLAGS, 0)?;
-    sle.set_account(sf::ACCOUNT, *holder)?;
-    sle.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(*mpt_id))?;
-    // `sfMPTAmount` is `soeDEFAULT` (default 0) on `ltMPTOKEN` — omit when zero.
-    sle.set_u64(sf::OWNER_NODE, owner_node)?;
-    view.insert(tok_k.key, sle)?;
-    let _ = adjust_owner_count(view, holder, 1)?;
-    Ok(TER::TesSuccess)
-}
-
-fn flow_mpt_send(
-    sb: &mut PaymentSandbox<'_>,
-    sender: &AccountId,
-    receiver: &AccountId,
-    mpt_id: &[u8; 24],
-    amt: u64,
-    allow_overflow: bool,
-    create_if_missing: bool,
-) -> Result<TER, TxEngineError> {
-    if sender == receiver || amt == 0 {
-        return Ok(TER::TesSuccess);
-    }
-    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
-    if create_if_missing && *receiver != issuer {
-        let ter = check_create_mpt(sb, mpt_id, receiver)?;
-        if !ter.is_tes_success() {
-            return Ok(ter);
-        }
-    }
-
-    let iss_k = Keylet::mptoken_issuance(mpt_id);
-    let Some(mut sle_issuance) = sb.peek(&iss_k)? else {
-        return Ok(TER::TecObjectNotFound);
-    };
-    let max_amount = sle_issuance
-        .get_u64(&sf::MAXIMUM_AMOUNT)
-        .unwrap_or(K_MAX_MP_TOKEN_AMOUNT);
-    let mut outstanding = sle_issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
-    let available = (max_amount as i64).saturating_sub(outstanding as i64);
-
-    if *sender == issuer {
-        if !allow_overflow {
-            let mpt_v2 = sb.rules().enabled(&feature_ids::MP_TOKENS_V2);
-            let limit = if mpt_v2 { u64::MAX } else { max_amount };
-            if amt > max_amount || outstanding > limit.saturating_sub(amt) {
-                return Ok(TER::TecPathDry);
-            }
-        }
-        let Some(new_out) = outstanding.checked_add(amt) else {
-            return Ok(TER::TecInternal);
-        };
-        outstanding = new_out;
-        sle_issuance.set_u64(sf::OUTSTANDING_AMOUNT, outstanding)?;
-    } else {
-        let tok_k = Keylet::mptoken(&iss_k.key, sender);
-        let Some(mut sle_tok) = sb.peek(&tok_k)? else {
-            return Ok(TER::TecNoAuth);
-        };
-        let bal = sle_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
-        if bal < amt {
-            return Ok(TER::TecInsufficientFunds);
-        }
-        sb.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
-        let next_bal = bal - amt;
-        if next_bal == 0 {
-            sle_tok.remove(&sf::MPT_AMOUNT);
-        } else {
-            sle_tok.set_u64(sf::MPT_AMOUNT, next_bal)?;
-        }
-        sb.update(tok_k.key, sle_tok)?;
-    }
-
-    if *receiver == issuer {
-        if outstanding < amt {
-            return Ok(TER::TecInternal);
-        }
-        sle_issuance.set_u64(sf::OUTSTANDING_AMOUNT, outstanding - amt)?;
-    } else {
-        let tok_k = Keylet::mptoken(&iss_k.key, receiver);
-        let Some(mut sle_tok) = sb.peek(&tok_k)? else {
-            return Ok(TER::TecNoAuth);
-        };
-        let bal = sle_tok.get_u64(&sf::MPT_AMOUNT).unwrap_or(0);
-        let Some(new_bal) = bal.checked_add(amt) else {
-            return Ok(TER::TecInternal);
-        };
-        if new_bal > K_MAX_MP_TOKEN_AMOUNT && !sb.rules().enabled(&feature_ids::MP_TOKENS_V2) {
-            return Ok(TER::TecInternal);
-        }
-        if *sender == issuer {
-            sb.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
-        }
-        sle_tok.set_u64(sf::MPT_AMOUNT, new_bal)?;
-        sb.update(tok_k.key, sle_tok)?;
-    }
-
-    sb.update(iss_k.key, sle_issuance)?;
-    Ok(TER::TesSuccess)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1233,7 +1122,7 @@ impl MptEndpointStep {
             src_debt_dir,
         });
 
-        let ter = flow_mpt_send(
+        let ter = mpt_send_with_opts(
             sb,
             &self.src,
             &self.dst,
@@ -1335,7 +1224,7 @@ impl MptEndpointStep {
             .ok_or(TxEngineError::InvalidViewOperation(
                 "flow step cache not populated",
             ))?;
-        let ter = flow_mpt_send(
+        let ter = mpt_send_with_opts(
             sb,
             &self.src,
             &self.dst,
@@ -2085,55 +1974,12 @@ impl BookStep {
             return Ok(TER::TesSuccess);
         }
         match issue {
-            Issue::Xrp => {
-                let drops = match *amount {
-                    STAmount::Xrp { drops, negative } if !negative => drops,
-                    _ => return Ok(TER::TemBadAmount),
-                };
-                if !from.is_zero() {
-                    let fk = Keylet::account(from);
-                    let Some(mut sle) = sb.peek(&fk)? else {
-                        return Ok(TER::TerNoAccount);
-                    };
-                    let cur = match sle.get_amount(&sf::BALANCE) {
-                        Some(STAmount::Xrp {
-                            drops: d,
-                            negative: false,
-                        }) => d,
-                        _ => return Ok(TER::TecUnfunded),
-                    };
-                    if cur < drops {
-                        return Ok(TER::TecUnfunded);
-                    }
-                    let cur_amt = STAmount::xrp(cur)?;
-                    sb.credit_hook_iou(from, &AccountId::ZERO, amount, &cur_amt);
-                    sle.set_amount(sf::BALANCE, STAmount::xrp(cur - drops)?)?;
-                    sb.update(fk.key, sle)?;
-                }
-                if !to.is_zero() {
-                    let tk = Keylet::account(to);
-                    let Some(mut sle) = sb.peek(&tk)? else {
-                        return Ok(TER::TecNoDst);
-                    };
-                    let cur = match sle.get_amount(&sf::BALANCE) {
-                        Some(STAmount::Xrp {
-                            drops: d,
-                            negative: false,
-                        }) => d,
-                        _ => return Ok(TER::TecInternal),
-                    };
-                    let cur_amt = STAmount::xrp(cur)?;
-                    sle.set_amount(sf::BALANCE, STAmount::xrp(cur.saturating_add(drops))?)?;
-                    sb.credit_hook_iou(&AccountId::ZERO, to, amount, &cur_amt.neg());
-                    sb.update(tk.key, sle)?;
-                }
-                Ok(TER::TesSuccess)
-            }
+            Issue::Xrp => direct_send_no_fee(sb, from, to, amount),
             Issue::Iou { .. } => {
                 let amt = with_issue(*amount, *issue);
                 ripple_credit(sb, from, to, &amt)
             }
-            Issue::Mpt { mpt_id } => flow_mpt_send(
+            Issue::Mpt { mpt_id } => mpt_send_with_opts(
                 sb,
                 from,
                 to,
@@ -2650,6 +2496,7 @@ impl BookStep {
                 }
             }
 
+            let mut offer_capped = false;
             if is_mpt_in {
                 if let Issue::Mpt { mpt_id } = self.book_in {
                     let issuer = AccountId::from_slice(&mpt_id[4..24])?;
@@ -2682,6 +2529,7 @@ impl BookStep {
                                 stp_in = lim.2;
                                 stp_out = lim.3;
                                 owner_gives = lim.4;
+                                offer_capped = true;
                             }
                         } else if let Some(max_in_u64) = self.max_in {
                             if adj_ofr_in.mantissa() > max_in_u64 {
@@ -2698,14 +2546,19 @@ impl BookStep {
                                 owner_gives =
                                     multiply_rate(&adj_ofr_out, ofr_out_rate, is_mpt_out)?;
                                 stp_in = multiply_rate(&adj_ofr_in, ofr_in_rate, true)?;
+                                offer_capped = true;
                             }
                         }
                     }
                 }
             }
 
+            if adj_ofr_out.is_zero() || adj_ofr_out.is_negative() {
+                return Ok(false);
+            }
+
             offer_attempted = true;
-            let (continue_stepping, fully_consumed) = callback(
+            let (mut continue_stepping, fully_consumed) = callback(
                 sb,
                 &mut offer,
                 tip_q,
@@ -2727,6 +2580,8 @@ impl BookStep {
                 {
                     *pending_delete = Some((offer_key, offer_sle));
                 }
+            } else if offer_capped {
+                continue_stepping = false;
             }
             Ok(continue_stepping)
         };
@@ -2802,23 +2657,17 @@ impl BookStep {
 
         if let ActiveOffer::Amm(ref amm) = offer {
             if !amm.check_invariant(&consumed_in, &consumed_out)? {
-                return Err(TxEngineError::CorruptLedgerState(
-                    "AMM offer invariant check failed".into(),
-                ));
+                return Ok(false);
             }
         }
 
         let dr = self.send_asset(sb, &issuer_in, &owner, &self.book_in, &consumed_in)?;
         if !dr.is_tes_success() {
-            return Err(TxEngineError::CorruptLedgerState(format!(
-                "BookStep in send failed: {dr}"
-            )));
+            return Ok(false);
         }
         let cr = self.send_asset(sb, &owner, &issuer_out, &self.book_out, &owner_gives)?;
         if !cr.is_tes_success() {
-            return Err(TxEngineError::CorruptLedgerState(format!(
-                "BookStep out send failed: {cr}"
-            )));
+            return Ok(false);
         }
 
         match offer {
@@ -4677,7 +4526,15 @@ pub fn flow(
                     removable_offers: ofrs_to_rm_on_fail,
                 });
             };
-            remaining_out = deliver.sub(&sum_out)?;
+            let Ok(rem_out) = deliver.sub(&sum_out) else {
+                return Ok(FlowOutput {
+                    ter: TER::TecPathDry,
+                    actual_in: zero_in,
+                    actual_out: zero_out,
+                    removable_offers: ofrs_to_rm_on_fail,
+                });
+            };
+            remaining_out = rem_out;
             if let Some(sm) = send_max {
                 let Ok(sum_in) = sum_amounts(&saved_ins, zero_in) else {
                     return Ok(FlowOutput {
@@ -4687,7 +4544,15 @@ pub fn flow(
                         removable_offers: ofrs_to_rm_on_fail,
                     });
                 };
-                remaining_in = Some(sm.sub(&sum_in)?);
+                let Ok(rem_in) = sm.sub(&sum_in) else {
+                    return Ok(FlowOutput {
+                        ter: TER::TecPathDry,
+                        actual_in: zero_in,
+                        actual_out: zero_out,
+                        removable_offers: ofrs_to_rm_on_fail,
+                    });
+                };
+                remaining_in = Some(rem_in);
             }
             commit.apply_to_parent(&mut work_sb)?;
             amm_ctx.update();

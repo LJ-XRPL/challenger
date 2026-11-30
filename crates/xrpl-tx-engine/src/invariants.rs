@@ -1423,8 +1423,17 @@ impl ValidMPTBalanceChanges {
     }
 }
 
+fn live_after<'a>(is_delete: bool, after: Option<&'a STObject>) -> Option<&'a STObject> {
+    (!is_delete).then_some(after).flatten()
+}
+
 impl InvariantCheck for ValidMPTBalanceChanges {
-    fn visit_entry(&mut self, _: bool, before: Option<&STObject>, after: Option<&STObject>) {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
         if self.overflow {
             return;
         }
@@ -1432,7 +1441,7 @@ impl InvariantCheck for ValidMPTBalanceChanges {
             self.record(b, true);
         }
         if !self.overflow {
-            if let Some(a) = after {
+            if let Some(a) = live_after(is_delete, after) {
                 self.record(a, false);
             }
         }
@@ -1513,13 +1522,10 @@ impl InvariantCheck for ValidMPTTransfer {
                     b.get_h192(&sf::MPTOKEN_ISSUANCE_ID).map(|h| h.0),
                     b.get_account(&sf::ACCOUNT),
                 ) {
-                    self.amounts
-                        .entry(id)
-                        .or_default()
-                        .entry(acct)
-                        .or_default()
-                        .before = Some(b.get_u64(&sf::MPT_AMOUNT).unwrap_or(0));
+                    let entry = self.amounts.entry(id).or_default().entry(acct).or_default();
+                    entry.before = Some(b.get_u64(&sf::MPT_AMOUNT).unwrap_or(0));
                     if is_delete {
+                        entry.after = Some(0);
                         self.deleted_auth.insert(key, b.is_flag(LSF_MPT_AUTHORIZED));
                     }
                 }
@@ -1529,7 +1535,7 @@ impl InvariantCheck for ValidMPTTransfer {
                 }
             }
         }
-        if let Some(a) = after {
+        if let Some(a) = live_after(is_delete, after) {
             if sle_type(a) == Some(LedgerEntryType::MPToken) {
                 if let (Some(id), Some(acct)) = (
                     a.get_h192(&sf::MPTOKEN_ISSUANCE_ID).map(|h| h.0),
@@ -1973,9 +1979,21 @@ impl InvariantCheck for ValidAMM {
     ) {
         if is_delete {
             if let Some(b) = before {
-                if sle_type(b) == Some(LedgerEntryType::Amm) {
-                    self.amm_deleted = true;
-                    self.lpt_before_delete = b.get_amount(&sf::LP_TOKEN_BALANCE);
+                match sle_type(b) {
+                    Some(LedgerEntryType::Amm) => {
+                        self.amm_deleted = true;
+                        self.lpt_before_delete = b.get_amount(&sf::LP_TOKEN_BALANCE);
+                    }
+                    Some(LedgerEntryType::RippleState) if b.is_flag(LSF_AMM_NODE) => {
+                        self.amm_pool_changed = true;
+                    }
+                    Some(LedgerEntryType::AccountRoot) if b.contains(&sf::AMMID) => {
+                        self.amm_pool_changed = true;
+                    }
+                    Some(LedgerEntryType::MPToken) if b.is_flag(LSF_MPT_AMM) => {
+                        self.amm_pool_changed = true;
+                    }
+                    _ => {}
                 }
             }
             return;
@@ -2448,7 +2466,7 @@ impl InvariantCheck for TransfersNotFrozen {
                 }
             };
         let (Some(b_bal), Some(a_bal)) = (
-            get_bal(before, a, false),
+            get_bal(before, a, before.is_none()),
             get_bal(Some(a), before.unwrap_or(a), is_delete),
         ) else {
             return;
@@ -2869,6 +2887,94 @@ mod tests {
         assert_eq!(
             enforce_invariants(&sb3, &tx, TER::TesSuccess, 0, InvariantScope::Full, None,),
             TER::TecInvariantFailed
+        );
+    }
+
+    #[test]
+    fn transfers_not_frozen_catches_new_trustline_transfer() {
+        let issuer = AccountId([1u8; 20]);
+        let alice = AccountId([2u8; 20]);
+        let bob = AccountId([3u8; 20]);
+        let usd = xrpl_codec::Currency::from_iso("USD").unwrap();
+        let mut view = OpenView::genesis(
+            Rules::from_ids([feature_ids::ENFORCE_INVARIANTS, feature_ids::DEEP_FREEZE]),
+            FeeSettings::default(),
+            true,
+        );
+        let mut iss_sle = create_account_root(issuer, 100_000_000, 1).unwrap();
+        iss_sle.set_u32(sf::FLAGS, LSF_GLOBAL_FREEZE).unwrap();
+        view.raw_insert(Keylet::account(&issuer).key, &iss_sle)
+            .unwrap();
+
+        let make_line = |low: AccountId, high: AccountId, bal: i64| {
+            let mut s = STObject::new();
+            s.set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::RippleState.as_u16(),
+            )
+            .unwrap();
+            s.set_amount(sf::LOW_LIMIT, STAmount::iou_from_u64(1000, 0, false, usd, low).unwrap())
+                .unwrap();
+            s.set_amount(sf::HIGH_LIMIT, STAmount::iou_from_u64(1000, 0, false, usd, high).unwrap())
+                .unwrap();
+            s.set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(bal.unsigned_abs(), 0, bal < 0, usd, AccountId::NO_ACCOUNT)
+                    .unwrap(),
+            )
+            .unwrap();
+            s
+        };
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, alice).unwrap();
+
+        // Alice (high) sends 10 USD to Bob (high) on a newly created trustline (`before = None`).
+        let mut inv = TransfersNotFrozen::default();
+        let alice_before = make_line(issuer, alice, -50);
+        let alice_after = make_line(issuer, alice, -40);
+        let bob_after = make_line(issuer, bob, -10);
+        inv.visit_entry(false, Some(&alice_before), Some(&alice_after));
+        inv.visit_entry(false, None, Some(&bob_after));
+        assert!(
+            !inv.finalize(&tx, TER::TesSuccess, 0, &view),
+            "TransfersNotFrozen must catch transfer into a newly created trustline"
+        );
+    }
+
+    #[test]
+    fn valid_mpt_balance_changes_respects_is_delete() {
+        let issuer = AccountId([1u8; 20]);
+        let holder = AccountId([2u8; 20]);
+        let mut mpt_id = [0u8; 24];
+        mpt_id[4..24].copy_from_slice(&issuer.0);
+
+        let view = OpenView::genesis(
+            Rules::from_ids([feature_ids::ENFORCE_INVARIANTS, feature_ids::MP_TOKENS_V2]),
+            FeeSettings::default(),
+            true,
+        );
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, holder).unwrap();
+
+        let mut tok = STObject::new();
+        tok.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())
+            .unwrap();
+        tok.set_account(sf::ACCOUNT, holder).unwrap();
+        tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(mpt_id))
+            .unwrap();
+        tok.set_u64(sf::MPT_AMOUNT, 50).unwrap();
+
+        // Deleting an MPToken with non-zero balance without updating OutstandingAmount must fail.
+        let mut inv = ValidMPTBalanceChanges::default();
+        inv.visit_entry(true, Some(&tok), Some(&tok));
+        assert!(
+            !inv.finalize(&tx, TER::TesSuccess, 0, &view),
+            "ValidMPTBalanceChanges must ignore `after` when `is_delete` is true"
         );
     }
 }

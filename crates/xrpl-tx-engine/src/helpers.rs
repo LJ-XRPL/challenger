@@ -1123,28 +1123,64 @@ pub fn account_holds_mpt(
     Ok(STAmount::mpt(bal, false, *mpt_id)?)
 }
 
-/// Transfers `amount` (non-negative MPT) directly from `sender` to `receiver` without transfer fee
-/// (`TokenHelpers::directSendNoFeeMPT`).
-pub fn mpt_send(
+fn check_create_mpt(
+    view: &mut dyn ApplyView,
+    mpt_id: &[u8; 24],
+    holder: &AccountId,
+) -> Result<TER, TxEngineError> {
+    let issuer = AccountId::from_slice(&mpt_id[4..24])?;
+    if *holder == issuer {
+        return Ok(TER::TesSuccess);
+    }
+    let iss_k = Keylet::mptoken_issuance(mpt_id);
+    let Some(sle_issuance) = view.read(&iss_k)? else {
+        return Ok(TER::TecObjectNotFound);
+    };
+    let tok_k = Keylet::mptoken(&iss_k.key, holder);
+    if view.exists(&tok_k)? {
+        return Ok(TER::TesSuccess);
+    }
+    if sle_issuance.is_flag(LSF_MPT_REQUIRE_AUTH) {
+        return Ok(TER::TecNoAuth);
+    }
+    let Some(owner_node) = owner_dir_add(view, holder, tok_k.key)? else {
+        return Ok(TER::TecDirFull);
+    };
+    let mut sle = STObject::new();
+    sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::MPToken.as_u16())?;
+    sle.set_u32(sf::FLAGS, 0)?;
+    sle.set_account(sf::ACCOUNT, *holder)?;
+    sle.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(*mpt_id))?;
+    // `sfMPTAmount` is `soeDEFAULT` (default 0) on `ltMPTOKEN` — omit when zero.
+    sle.set_u64(sf::OWNER_NODE, owner_node)?;
+    view.insert(tok_k.key, sle)?;
+    let _ = adjust_owner_count(view, holder, 1)?;
+    Ok(TER::TesSuccess)
+}
+
+/// Transfers `amt` units of `mpt_id` directly from `sender` to `receiver` without transfer fee,
+/// optionally allowing issuer overflow and/or auto-creating the receiver's `MPToken` if missing.
+pub fn mpt_send_with_opts(
     view: &mut dyn ApplyView,
     sender: &AccountId,
     receiver: &AccountId,
-    amount: &STAmount,
+    mpt_id: &[u8; 24],
+    amt: u64,
+    allow_overflow: bool,
+    create_if_missing: bool,
 ) -> Result<TER, TxEngineError> {
-    let STAmount::Mpt {
-        value: amt,
-        negative: false,
-        mpt_id,
-    } = *amount
-    else {
-        return Ok(TER::TemBadAmount);
-    };
     if sender == receiver || amt == 0 {
         return Ok(TER::TesSuccess);
     }
-
     let issuer = AccountId::from_slice(&mpt_id[4..24])?;
-    let issuance_k = Keylet::mptoken_issuance(&mpt_id);
+    if create_if_missing && *receiver != issuer {
+        let ter = check_create_mpt(view, mpt_id, receiver)?;
+        if !ter.is_tes_success() {
+            return Ok(ter);
+        }
+    }
+
+    let issuance_k = Keylet::mptoken_issuance(mpt_id);
     let Some(mut sle_issuance) = view.peek(&issuance_k)? else {
         return Ok(TER::TecObjectNotFound);
     };
@@ -1155,12 +1191,17 @@ pub fn mpt_send(
     let available = (max_amount as i64).saturating_sub(outstanding as i64);
 
     if *sender == issuer {
-        let mpt_v2 = view.rules().enabled(&feature_ids::MP_TOKENS_V2);
-        let limit = if mpt_v2 { u64::MAX } else { max_amount };
-        if amt > max_amount || outstanding > limit.saturating_sub(amt) {
-            return Ok(TER::TecPathDry);
+        if !allow_overflow {
+            let mpt_v2 = view.rules().enabled(&feature_ids::MP_TOKENS_V2);
+            let limit = if mpt_v2 { u64::MAX } else { max_amount };
+            if amt > max_amount || outstanding > limit.saturating_sub(amt) {
+                return Ok(TER::TecPathDry);
+            }
         }
-        outstanding += amt;
+        let Some(new_out) = outstanding.checked_add(amt) else {
+            return Ok(TER::TecInternal);
+        };
+        outstanding = new_out;
         sle_issuance.set_u64(sf::OUTSTANDING_AMOUNT, outstanding)?;
     } else {
         let tok_k = Keylet::mptoken(&issuance_k.key, sender);
@@ -1171,7 +1212,7 @@ pub fn mpt_send(
         if bal < amt {
             return Ok(TER::TecInsufficientFunds);
         }
-        view.credit_hook_mpt(sender, receiver, &mpt_id, amt, bal, available);
+        view.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
         let next_bal = bal - amt;
         if next_bal == 0 {
             sle_tok.remove(&sf::MPT_AMOUNT);
@@ -1199,7 +1240,7 @@ pub fn mpt_send(
             return Ok(TER::TecInternal);
         }
         if *sender == issuer {
-            view.credit_hook_mpt(sender, receiver, &mpt_id, amt, bal, available);
+            view.credit_hook_mpt(sender, receiver, mpt_id, amt, bal, available);
         }
         sle_tok.set_u64(sf::MPT_AMOUNT, new_bal)?;
         view.update(tok_k.key, sle_tok)?;
@@ -1207,6 +1248,25 @@ pub fn mpt_send(
 
     view.update(issuance_k.key, sle_issuance)?;
     Ok(TER::TesSuccess)
+}
+
+/// Transfers `amount` (non-negative MPT) directly from `sender` to `receiver` without transfer fee
+/// (`TokenHelpers::directSendNoFeeMPT`).
+pub fn mpt_send(
+    view: &mut dyn ApplyView,
+    sender: &AccountId,
+    receiver: &AccountId,
+    amount: &STAmount,
+) -> Result<TER, TxEngineError> {
+    let STAmount::Mpt {
+        value: amt,
+        negative: false,
+        mpt_id,
+    } = *amount
+    else {
+        return Ok(TER::TemBadAmount);
+    };
+    mpt_send_with_opts(view, sender, receiver, &mpt_id, amt, false, false)
 }
 
 /// Transfers `amount` (XRP, IOU, or MPT) directly from `sender` to `receiver` without charging a
@@ -1541,7 +1601,7 @@ pub fn ticket_delete(
     }
     view.update(acct_keylet.key, sle_acct)?;
 
-    let _ = adjust_owner_count(view, account, -1)?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, account, &sle_ticket, 1)?;
     view.erase(ticket_key, sle_ticket)?;
     Ok(TER::TesSuccess)
 }
@@ -1592,7 +1652,7 @@ pub fn offer_delete(
         }
     }
 
-    let _ = adjust_owner_count(view, &owner, -1)?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, &owner, &offer_sle, 1)?;
     view.erase(offer_key, offer_sle)?;
     Ok(TER::TesSuccess)
 }
@@ -1750,7 +1810,7 @@ pub fn nftoken_offer_delete(
     if !dir_remove(view, &token_dir, offer_node, &offer_key, false)? {
         return Ok(TER::TefBadLedger);
     }
-    let _ = adjust_owner_count(view, &owner, -1)?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, &owner, &offer_sle, 1)?;
     view.erase(offer_key, offer_sle)?;
     Ok(TER::TesSuccess)
 }
@@ -1766,7 +1826,7 @@ pub fn did_delete_sle(
     if !owner_dir_remove(view, account, page, &key, true)? {
         return Ok(TER::TefBadLedger);
     }
-    let _ = adjust_owner_count(view, account, -1)?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, account, &sle, 1)?;
     view.erase(key, sle)?;
     Ok(TER::TesSuccess)
 }
@@ -1796,7 +1856,7 @@ pub fn oracle_delete_sle(
         return Ok(TER::TefBadLedger);
     }
     let count = calculate_oracle_reserve(&sle) as i32;
-    let _ = adjust_owner_count(view, account, -count)?;
+    crate::tx::sponsor::decrease_owner_count_for_object(view, account, &sle, count)?;
     view.erase(key, sle)?;
     Ok(TER::TesSuccess)
 }

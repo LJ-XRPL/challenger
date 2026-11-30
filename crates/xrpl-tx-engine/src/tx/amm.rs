@@ -680,28 +680,24 @@ pub fn is_only_liquidity_provider(
     };
     let mut lp_lines = 0usize;
     let mut found_self = false;
-    dir_for_each(view, &Keylet::owner_dir(amm_acct), |k, _| {
-        if let Some(sle) = view.read(&Keylet::new(*k, LedgerEntryType::Any))? {
-            if LedgerEntryType::from_u16(sle.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0))
-                == Some(LedgerEntryType::RippleState)
-            {
-                let bal = sle.get_amount(&sf::BALANCE);
-                if bal.and_then(|a| a.currency()) == Some(*lp_cur)
-                    && bal.is_some_and(|a| !a.is_zero())
-                {
-                    lp_lines += 1;
-                    let low = sle
-                        .get_amount(&sf::LOW_LIMIT)
-                        .and_then(|a| issue_issuer(&a.issue()));
-                    let high = sle
-                        .get_amount(&sf::HIGH_LIMIT)
-                        .and_then(|a| issue_issuer(&a.issue()));
-                    if low == Some(*lp_account) || high == Some(*lp_account) {
-                        found_self = true;
-                    }
-                    if lp_lines > 1 {
-                        return Ok(false);
-                    }
+    dir_for_each(view, &Keylet::owner_dir(amm_acct), |_, sle| {
+        if LedgerEntryType::from_u16(sle.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0))
+            == Some(LedgerEntryType::RippleState)
+        {
+            let bal = sle.get_amount(&sf::BALANCE);
+            if bal.and_then(|a| a.currency()) == Some(*lp_cur) && bal.is_some_and(|a| !a.is_zero()) {
+                lp_lines += 1;
+                let low = sle
+                    .get_amount(&sf::LOW_LIMIT)
+                    .and_then(|a| issue_issuer(&a.issue()));
+                let high = sle
+                    .get_amount(&sf::HIGH_LIMIT)
+                    .and_then(|a| issue_issuer(&a.issue()));
+                if low == Some(*lp_account) || high == Some(*lp_account) {
+                    found_self = true;
+                }
+                if lp_lines > 1 {
+                    return Ok(false);
                 }
             }
         }
@@ -788,39 +784,36 @@ fn delete_amm_account(
     let amm_owner_dir = Keylet::owner_dir(&amm_acct);
 
     // Collect RippleState and MPToken entries in AMM's owner directory
-    let mut keys = Vec::new();
-    dir_for_each(view, &amm_owner_dir, |k, _| {
-        keys.push(*k);
-        Ok(true)
-    })?;
-
     let mut lp_lines = Vec::new();
     let mut pool_lines = Vec::new();
     let mut mptokens = Vec::new();
-    for k in &keys {
+    let mut more_than_limit = false;
+    dir_for_each(view, &amm_owner_dir, |k, sle| {
         if *k == amm_keylet.key {
-            continue;
+            return Ok(true);
         }
-        let kl = Keylet::new(*k, LedgerEntryType::Any);
-        if let Some(sle) = view.peek(&kl)? {
-            match LedgerEntryType::from_u16(sle.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0)) {
-                Some(LedgerEntryType::RippleState) => {
-                    if sle.is_flag(LSF_AMM_NODE) {
-                        pool_lines.push((*k, sle));
-                    } else {
-                        lp_lines.push((*k, sle));
+        match LedgerEntryType::from_u16(sle.get_u16(&sf::LEDGER_ENTRY_TYPE).unwrap_or(0)) {
+            Some(LedgerEntryType::RippleState) => {
+                if sle.is_flag(LSF_AMM_NODE) {
+                    pool_lines.push((*k, sle.clone()));
+                } else {
+                    lp_lines.push((*k, sle.clone()));
+                    if lp_lines.len() > MAX_DELETABLE_AMM_TRUSTLINES {
+                        more_than_limit = true;
+                        return Ok(false);
                     }
                 }
-                Some(LedgerEntryType::MPToken) => mptokens.push((*k, sle)),
-                _ => {}
             }
+            Some(LedgerEntryType::MPToken) => mptokens.push((*k, sle.clone())),
+            _ => {}
         }
-    }
+        Ok(true)
+    })?;
 
     // Delete LP trustlines first so >512 TecIncomplete replay only sees standard LP lines
     let mut ripple_states = lp_lines;
     ripple_states.extend(pool_lines);
-    let more_than_limit = ripple_states.len() > MAX_DELETABLE_AMM_TRUSTLINES;
+    let more_than_limit = more_than_limit || ripple_states.len() > MAX_DELETABLE_AMM_TRUSTLINES;
     let to_delete_rs = ripple_states.into_iter().take(MAX_DELETABLE_AMM_TRUSTLINES);
 
     for (_k, sle_rs) in to_delete_rs {
@@ -2426,7 +2419,7 @@ impl Transactor for AMMWithdraw {
                 let f = get_fee(tfee);
                 let ae = b_num * ep_num;
                 let denom = lpt_num * f - ae;
-                if rules.enabled(&feature_ids::FIX_CLEANUP3_3_0) && denom.is_zero() {
+                if denom.is_zero() {
                     return Ok(TER::TecAmmFailed);
                 }
                 let num_factor = lpt_num + ae * (f - Number::TWO);
@@ -3389,12 +3382,25 @@ impl Transactor for AMMClawback {
             return Ok(r_lp);
         }
 
-        // Send withdrawn pool assets AMM -> holder (ignoring freeze/auth/reserve)
-        let r1 = account_send(ctx.view, &amm_acct, &holder, &w1, &amm_acct, WaiveFee::Yes)?;
+        let claw_two = (ctx.tx.flags() & TF_CLAW_TWO_ASSETS) != 0;
+        let direct_mpt1 = matches!(w1.issue(), Issue::Mpt { .. });
+        let direct_mpt2 = claw_two && matches!(w2.issue(), Issue::Mpt { .. });
+
+        // Send withdrawn pool assets (directly AMM -> issuer for clawed-back MPTs to avoid
+        // creating an empty MPToken on holder; otherwise AMM -> holder).
+        let r1 = if direct_mpt1 {
+            direct_send_no_fee(ctx.view, &amm_acct, &issuer, &w1)?
+        } else {
+            account_send(ctx.view, &amm_acct, &holder, &w1, &amm_acct, WaiveFee::Yes)?
+        };
         if r1 != TER::TesSuccess {
             return Ok(r1);
         }
-        let r2 = account_send(ctx.view, &amm_acct, &holder, &w2, &amm_acct, WaiveFee::Yes)?;
+        let r2 = if direct_mpt2 {
+            direct_send_no_fee(ctx.view, &amm_acct, &issuer, &w2)?
+        } else {
+            account_send(ctx.view, &amm_acct, &holder, &w2, &amm_acct, WaiveFee::Yes)?
+        };
         if r2 != TER::TesSuccess {
             return Ok(r2);
         }
@@ -3414,11 +3420,13 @@ impl Transactor for AMMClawback {
         }
 
         // Claw back asset1 (and asset2 if tfClawTwoAssets) from holder -> issuer via direct_send_no_fee
-        let c1 = direct_send_no_fee(ctx.view, &holder, &issuer, &w1)?;
-        if c1 != TER::TesSuccess {
-            return Ok(c1);
+        if !direct_mpt1 {
+            let c1 = direct_send_no_fee(ctx.view, &holder, &issuer, &w1)?;
+            if c1 != TER::TesSuccess {
+                return Ok(c1);
+            }
         }
-        if (ctx.tx.flags() & TF_CLAW_TWO_ASSETS) != 0 {
+        if claw_two && !direct_mpt2 {
             let c2 = direct_send_no_fee(ctx.view, &holder, &issuer, &w2)?;
             if c2 != TER::TesSuccess {
                 return Ok(c2);
