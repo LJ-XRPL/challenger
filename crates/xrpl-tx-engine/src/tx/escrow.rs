@@ -693,7 +693,9 @@ impl Transactor for EscrowCreate {
                     return Ok(TER::TecNoLine);
                 }
                 if acct != issuer {
-                    if is_frozen(ctx.view, &acct, &currency, &issuer)? {
+                    if is_frozen(ctx.view, &acct, &currency, &issuer)?
+                        || is_frozen(ctx.view, &dest, &currency, &issuer)?
+                    {
                         return Ok(TER::TecFrozen);
                     }
                     let held = account_holds(
@@ -730,7 +732,9 @@ impl Transactor for EscrowCreate {
                 if !iss_sle.is_flag(LSF_MPT_CAN_ESCROW) {
                     return Ok(TER::TecNoPermission);
                 }
-                if acct != issuer && is_mpt_frozen(ctx.view, &acct, &mpt_id)? {
+                if is_mpt_frozen(ctx.view, &acct, &mpt_id)?
+                    || is_mpt_frozen(ctx.view, &dest, &mpt_id)?
+                {
                     return Ok(TER::TecLocked);
                 }
                 let locked_iss = iss_sle.get_u64(&sf::LOCKED_AMOUNT).unwrap_or(0);
