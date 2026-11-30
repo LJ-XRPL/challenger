@@ -289,8 +289,10 @@ impl ValidatorNode {
         } else {
             None
         };
-        let lcl_snap = if bootstrap.is_none() {
-            Some(ledger_mgr.lcl_snapshot()?)
+        let lcl_header = if bootstrap.is_none() {
+            Some(ledger_mgr.get_header(&lcl_hash).ok_or_else(|| {
+                ValidatorError::Database("current LCL header missing from store".to_owned())
+            })?)
         } else {
             None
         };
@@ -304,9 +306,9 @@ impl ValidatorNode {
         overlay_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
         overlay_cfg.transport_mode = cfg.peer_transport;
         overlay_cfg.network_id = cfg.network_id;
-        if let Some(snapshot) = &lcl_snap {
+        if let Some(header) = &lcl_header {
             overlay_cfg.closed_ledger = Some(lcl_hash);
-            overlay_cfg.previous_ledger = Some(Hash256(snapshot.header.parent_hash));
+            overlay_cfg.previous_ledger = Some(Hash256(header.parent_hash));
             overlay_cfg.closed_ledger_seq = Some(lcl_seq);
         }
 
@@ -351,10 +353,7 @@ impl ValidatorNode {
 
         let boot_instant = Instant::now();
         let now_s = ripple_epoch_now_u32();
-        let initial_header = lcl_snap
-            .as_ref()
-            .map(|s| s.header.clone())
-            .unwrap_or_default();
+        let initial_header = lcl_header.clone().unwrap_or_default();
         let mut engine = ConsensusEngine::new(consensus_cfg, initial_header, now_s, 0);
         if proposing {
             engine.set_fee_vote(
@@ -363,10 +362,10 @@ impl ValidatorNode {
                 Some(u64::from(cfg.fees.reserve_increment_drops)),
             );
         }
-        let open_view = if let Some(snapshot) = &lcl_snap {
+        let open_view = if let Some(header) = &lcl_header {
             engine
                 .validation_tracker_mut()
-                .set_negative_unl(LedgerManager::negative_unl(snapshot)?);
+                .set_negative_unl(ledger_mgr.negative_unl_for(header)?);
             ledger_mgr.new_open_view()?
         } else {
             // Never used for transactions or advertised while the checkpoint is pending.
@@ -422,8 +421,8 @@ impl ValidatorNode {
 
         let validator_list = ValidatorList::new(cfg.validator_list.as_ref().map(|(_, key)| *key));
         let mut tx_queue = TxQueue::new(cfg.standalone);
-        if let Some(snapshot) = &lcl_snap {
-            tx_queue.set_last_closed_count(snapshot.tx_map.iter().count());
+        if let Some(tx_map) = ledger_mgr.get_resident_tx_map(&lcl_hash) {
+            tx_queue.set_last_closed_count(tx_map.iter().count());
         }
         let (store_tx, store_work_rx) = std::sync::mpsc::sync_channel::<PreparedLedgerStore>(8);
         let (store_done_tx, store_rx) = mpsc::channel::<(
