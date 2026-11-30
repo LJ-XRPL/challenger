@@ -1737,16 +1737,30 @@ impl Transactor for AMMDeposit {
                 } else {
                     bal2
                 };
-                let dep_amt = amm_asset_in(&bal, &lpt_bal, &lp_out, tfee, &rules)?;
-                if dep_amt > amt || dep_amt.is_zero() {
-                    return Ok(TER::TecAmmFailed);
+                if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+                    // Match `AMMDeposit::singleDepositTokens` (`AMMDeposit.cpp:920-926`):
+                    // adjust `lp_out` via `adjustLPTokensOut` first under `fixAMMv1_3`.
+                    let tokens_adj = adjust_lp_tokens(&lpt_bal, &lp_out, IsDeposit::Yes)?;
+                    if tokens_adj.is_zero() {
+                        return Ok(TER::TecAmmInvalidTokens);
+                    }
+                    let dep_amt = amm_asset_in(&bal, &lpt_bal, &tokens_adj, tfee, &rules)?;
+                    if dep_amt > amt || dep_amt.is_zero() {
+                        return Ok(TER::TecAmmFailed);
+                    }
+                    (dep_amt, None, tokens_adj, false)
+                } else {
+                    let dep_amt = amm_asset_in(&bal, &lpt_bal, &lp_out, tfee, &rules)?;
+                    if dep_amt > amt || dep_amt.is_zero() {
+                        return Ok(TER::TecAmmFailed);
+                    }
+                    let (tokens_adj, amt_adj) =
+                        adjust_asset_in_by_tokens(&rules, &bal, &amt, &lpt_bal, &lp_out, tfee)?;
+                    if tokens_adj.is_zero() || amt_adj > amt {
+                        return Ok(TER::TecAmmFailed);
+                    }
+                    (amt_adj, None, tokens_adj, false)
                 }
-                let (tokens_adj, amt_adj) =
-                    adjust_asset_in_by_tokens(&rules, &bal, &amt, &lpt_bal, &lp_out, tfee)?;
-                if tokens_adj.is_zero() || amt_adj > amt {
-                    return Ok(TER::TecAmmFailed);
-                }
-                (amt_adj, None, tokens_adj, false)
             }
             TF_LIMIT_LP_TOKEN => {
                 let amt = ctx
