@@ -39,6 +39,12 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum number of distinct error strings kept per tally.
 const MAX_ERROR_SAMPLES: usize = 5;
 
+/// Maximum number of distinct validation signing keys tracked in memory.
+const MAX_TRACKED_SIGNERS: usize = 4096;
+
+/// Maximum time to wait for `PeerConnected` after `overlay.connect` returns.
+const PEER_CONNECTED_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Parsed arguments for `xrpl-validator peer-probe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerProbeArgs {
@@ -402,13 +408,18 @@ impl Probe {
                 PingType::PtPong => self.report.pongs_received += 1,
             },
             PeerMessage::Validation(val) => {
+                let mut sig_ok = false;
                 let obj = self.report.validations.check(&val.validation, |obj| {
-                    verify_validation_signature(obj)
-                        .map(Some)
-                        .map_err(|e| e.to_string())
+                    let ok = verify_validation_signature(obj).map_err(|e| e.to_string())?;
+                    sig_ok = ok;
+                    Ok(Some(ok))
                 });
-                if let Some(key) = obj.as_ref().and_then(|o| o.get_vl(&sf::SIGNING_PUB_KEY)) {
-                    self.signers.insert(key.to_vec());
+                if sig_ok {
+                    if let Some(key) = obj.as_ref().and_then(|o| o.get_vl(&sf::SIGNING_PUB_KEY)) {
+                        if self.signers.len() < MAX_TRACKED_SIGNERS {
+                            self.signers.insert(key.to_vec());
+                        }
+                    }
                 }
                 if let Some(seq) = obj.as_ref().and_then(|o| o.get_u32(&sf::LEDGER_SEQUENCE)) {
                     let range = &mut self.report.validation_ledger_seq_range;
@@ -568,9 +579,17 @@ impl Probe {
                 Ok(Some(event)) => event,
             };
             match event {
-                OverlayEvent::Message { message, .. } => self.on_message(&message),
-                OverlayEvent::PeerDisconnected { reason, .. } => return reason,
-                OverlayEvent::PeerConnected(_) => {}
+                OverlayEvent::Message {
+                    peer_id: id,
+                    message,
+                    ..
+                } if id == peer_id => self.on_message(&message),
+                OverlayEvent::PeerDisconnected {
+                    peer_id: id,
+                    reason,
+                    ..
+                } if id == peer_id => return reason,
+                _ => {}
             }
         }
     }
@@ -672,16 +691,38 @@ pub async fn run_peer_probe(args: &PeerProbeArgs) -> Result<PeerProbeReport, Val
         let deadline = *deadline.get_or_insert(connected_at + window);
 
         // PeerConnected is always the first event for a new peer.
+        let wait_until = Instant::now() + PEER_CONNECTED_TIMEOUT;
+        let mut channel_closed = false;
         let info = loop {
-            match events.recv().await {
-                Some(OverlayEvent::PeerConnected(info)) if info.id == peer_id => break Some(info),
-                Some(_) => {}
-                None => break None,
+            match tokio::time::timeout_at(wait_until.into(), events.recv()).await {
+                Ok(Some(OverlayEvent::PeerConnected(info))) if info.id == peer_id => {
+                    break Some(info);
+                }
+                Ok(Some(OverlayEvent::PeerDisconnected {
+                    peer_id: id,
+                    reason,
+                    ..
+                })) if id == peer_id => {
+                    probe.log(format!("peer {addr} disconnected before PeerConnected: {reason}"));
+                    break None;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    channel_closed = true;
+                    break None;
+                }
+                Err(_) => {
+                    probe.log(format!("timed out waiting for PeerConnected from {addr}"));
+                    break None;
+                }
             }
         };
         let Some(info) = info else {
-            probe.log("overlay event channel closed before PeerConnected");
-            break;
+            if channel_closed {
+                probe.log("overlay event channel closed before PeerConnected");
+                break;
+            }
+            continue;
         };
         let mut connection = describe_connection(&info);
         probe.log(format!(

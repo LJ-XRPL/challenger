@@ -1,6 +1,6 @@
 //! Bounded history RPCs over complete local snapshots.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
@@ -448,6 +448,34 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
     Err(RpcError::txn_not_found("Transaction not found."))
 }
 
+const MAX_BOOK_DIRS: usize = 256;
+
+fn parse_type_filter(params: &Value) -> Result<Option<LedgerEntryType>, RpcError> {
+    match params.get("type") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("`type` must be a string"))?;
+            entry_type_filter(s).map(Some)
+        }
+    }
+}
+
+fn parse_domain(params: &Value) -> Result<Option<Hash256>, RpcError> {
+    match params.get("domain") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("domain must be a 256-bit hex hash"))?;
+            s.parse::<Hash256>()
+                .map(Some)
+                .map_err(|_| RpcError::invalid_params("domain must be a 256-bit hex hash"))
+        }
+    }
+}
+
 fn walk_owner_directory(
     snapshot: &LedgerSnapshot,
     account: AccountId,
@@ -455,8 +483,12 @@ fn walk_owner_directory(
 ) -> Result<Vec<(Hash256, STObject)>, RpcError> {
     let root_key = Keylet::owner_dir(&account).key;
     let mut page_idx = 0u64;
+    let mut visited = HashSet::new();
     let mut out = Vec::new();
     for _ in 0..256 {
+        if !visited.insert(page_idx) {
+            break;
+        }
         let page_key = if page_idx == 0 {
             root_key
         } else {
@@ -522,11 +554,7 @@ pub(crate) fn account_objects(
     {
         return Err(RpcError::act_not_found("Account not found."));
     }
-    let filter = params
-        .get("type")
-        .and_then(Value::as_str)
-        .map(entry_type_filter)
-        .transpose()?;
+    let filter = parse_type_filter(params)?;
     let lim = limit(params, 400)?;
     let owned = walk_owner_directory(snapshot, account, lim.saturating_mul(2).max(400))?;
     let mut objects = Vec::new();
@@ -705,26 +733,21 @@ pub(crate) fn book_offers(snapshot: &LedgerSnapshot, params: &Value) -> Result<V
             .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))?,
         "taker_pays",
     )?;
-    let domain = params
-        .get("domain")
-        .and_then(Value::as_str)
-        .map(|s| {
-            s.parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("domain must be a 256-bit hex hash"))
-        })
-        .transpose()?;
+    let domain = parse_domain(params)?;
     let lim = limit(params, 400)?;
     let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
     let book_end = Keylet::next(&book_base);
 
     let mut offers = Vec::new();
+    let mut dirs_scanned = 0usize;
     for (dir_key, raw_dir) in snapshot.state_map.iter() {
         if *dir_key < book_base.key.0 {
             continue;
         }
-        if *dir_key >= book_end.key.0 {
+        if *dir_key >= book_end.key.0 || dirs_scanned >= MAX_BOOK_DIRS {
             break;
         }
+        dirs_scanned += 1;
         let dir = deserialize(raw_dir).map_err(syntax)?;
         if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
             continue;
@@ -910,8 +933,12 @@ fn walk_owner_directory_snapshot(
 ) -> Result<Vec<(Hash256, STObject)>, RpcError> {
     let root_key = Keylet::owner_dir(&account).key;
     let mut page_idx = 0u64;
+    let mut visited = HashSet::new();
     let mut out = Vec::new();
     for _ in 0..256 {
+        if !visited.insert(page_idx) {
+            break;
+        }
         let page_key = if page_idx == 0 {
             root_key
         } else {
@@ -955,11 +982,7 @@ pub(crate) fn account_objects_from_snapshot(
     {
         return Err(RpcError::act_not_found("Account not found."));
     }
-    let filter = params
-        .get("type")
-        .and_then(Value::as_str)
-        .map(entry_type_filter)
-        .transpose()?;
+    let filter = parse_type_filter(params)?;
     let lim = limit(params, 400)?;
     let owned = walk_owner_directory_snapshot(snap, account, lim.saturating_mul(2).max(400))?;
     let mut objects = Vec::new();
@@ -1131,14 +1154,7 @@ pub(crate) fn book_offers_from_snapshot(
             .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))?,
         "taker_pays",
     )?;
-    let domain = params
-        .get("domain")
-        .and_then(Value::as_str)
-        .map(|s| {
-            s.parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("domain must be a 256-bit hex hash"))
-        })
-        .transpose()?;
+    let domain = parse_domain(params)?;
     let lim = limit(params, 400)?;
     let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
     let book_end = Keylet::next(&book_base);
@@ -1150,10 +1166,12 @@ pub(crate) fn book_offers_from_snapshot(
         snap.succ(&book_base.key.0, Some(&book_end.key.0))
             .map_err(syntax)?
     };
+    let mut dirs_scanned = 0usize;
     while let Some(dir_key) = next_key {
-        if dir_key >= book_end.key.0 || offers.len() >= lim {
+        if dir_key >= book_end.key.0 || offers.len() >= lim || dirs_scanned >= MAX_BOOK_DIRS {
             break;
         }
+        dirs_scanned += 1;
         if let Some(raw_dir) = snap.get(&dir_key).map_err(syntax)? {
             let dir = deserialize(&raw_dir).map_err(syntax)?;
             if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode.as_u16())
@@ -1395,15 +1413,7 @@ pub(crate) fn try_book_offers_cached(
         Ok(i) => i,
         Err(e) => return Some(Err(e)),
     };
-    let domain = match params
-        .get("domain")
-        .and_then(Value::as_str)
-        .map(|s| {
-            s.parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("domain must be a 256-bit hex hash"))
-        })
-        .transpose()
-    {
+    let domain = match parse_domain(params) {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
@@ -1423,10 +1433,12 @@ pub(crate) fn try_book_offers_cached(
         },
         Err(e) => return Some(Err(syntax(e))),
     };
+    let mut dirs_scanned = 0usize;
     while let Some(dir_key) = next_key {
-        if dir_key >= book_end.key.0 || offers.len() >= lim {
+        if dir_key >= book_end.key.0 || offers.len() >= lim || dirs_scanned >= MAX_BOOK_DIRS {
             break;
         }
+        dirs_scanned += 1;
         let raw_dir = match snap.get_cached(&dir_key)? {
             Ok(opt) => opt,
             Err(e) => return Some(Err(syntax(e))),
@@ -1786,15 +1798,7 @@ pub(crate) fn try_book_offers_raw_cached(
         Ok(i) => i,
         Err(e) => return Some(Err(e)),
     };
-    let domain = match params
-        .get("domain")
-        .and_then(Value::as_str)
-        .map(|s| {
-            s.parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("domain must be a 256-bit hex hash"))
-        })
-        .transpose()
-    {
+    let domain = match parse_domain(params) {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
@@ -1990,19 +1994,32 @@ pub(crate) fn tx_lookup_from_store(
             return Ok(val);
         }
     }
-    for &(_seq, ledger_hash) in recent_validated.iter().rev() {
-        let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
-            entry
-        } else {
-            let Some((header, tx_map)) =
-                load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
-            else {
-                continue;
-            };
-            cache.insert(ledger_hash, header, tx_map)
+    for (offset, &(_seq, ledger_hash)) in recent_validated.iter().rev().enumerate() {
+        if let Some(entry) = cache.get_ledger(&ledger_hash) {
+            if let Some(val) = format_tx_from_cached(&entry, &tx_hash, binary)? {
+                return Ok(val);
+            }
+            continue;
+        }
+        let Some((header, tx_map)) =
+            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+        else {
+            continue;
         };
-        if let Some(val) = format_tx_from_cached(&cached, &tx_hash, binary)? {
-            return Ok(val);
+        if offset < RECENT_TX_CACHE_CAP {
+            let cached = cache.insert(ledger_hash, header, tx_map);
+            if let Some(val) = format_tx_from_cached(&cached, &tx_hash, binary)? {
+                return Ok(val);
+            }
+        } else {
+            let tmp = CachedTxLedger {
+                header,
+                tx_map,
+                tx_hashes: Vec::new(),
+            };
+            if let Some(val) = format_tx_from_cached(&tmp, &tx_hash, binary)? {
+                return Ok(val);
+            }
         }
     }
     Err(RpcError::txn_not_found("Transaction not found."))

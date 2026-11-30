@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::error::ValidatorError;
-use crate::ops::{http_request, json_rpc_call};
+use crate::ops::{flag_u64, flag_val, http_request, json_rpc_call};
 
 pub fn help_text() -> &'static str {
     "challenger watch — Proactive XRPL validator alerting watchdog\n\n\
@@ -22,12 +22,6 @@ ALERTS ON:\n  \
   - Automatic recovery notices when an alert clears\n"
 }
 
-fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
-}
-
 pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{}", help_text());
@@ -36,16 +30,9 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
     let rpc_url = flag_val(args, "--rpc")
         .ok_or_else(|| ValidatorError::Config("--rpc <URL> is required".to_owned()))?;
     let webhook = flag_val(args, "--webhook");
-    let interval_s: u64 = flag_val(args, "--interval")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10)
-        .max(2);
-    let min_peers: u64 = flag_val(args, "--min-peers")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(3);
-    let max_age: u64 = flag_val(args, "--max-age")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20);
+    let interval_s: u64 = flag_u64(args, "--interval")?.unwrap_or(10).max(2);
+    let min_peers: u64 = flag_u64(args, "--min-peers")?.unwrap_or(3);
+    let max_age: u64 = flag_u64(args, "--max-age")?.unwrap_or(20);
     let once = args.iter().any(|a| a == "--once");
 
     let mut active_alerts: HashSet<String> = HashSet::new();
@@ -56,8 +43,10 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
 
     loop {
         let mut current: Vec<(String, String)> = Vec::new();
+        let mut rpc_ok = false;
         match json_rpc_call(rpc_url, "server_info", json!({})).await {
             Ok(res) => {
+                rpc_ok = true;
                 let info = &res["info"];
                 let state = info["server_state"].as_str().unwrap_or("unknown");
                 let peers = info["peers"].as_u64().unwrap_or(0);
@@ -100,13 +89,15 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                 emit_alert(webhook, "FIRING", key, msg).await;
             }
         }
-        let resolved: Vec<String> = active_alerts
-            .difference(&current_keys)
-            .cloned()
-            .collect();
-        for key in resolved {
-            active_alerts.remove(&key);
-            emit_alert(webhook, "RESOLVED", &key, &format!("Alert `{key}` cleared.")).await;
+        if rpc_ok {
+            let resolved: Vec<String> = active_alerts
+                .difference(&current_keys)
+                .cloned()
+                .collect();
+            for key in resolved {
+                active_alerts.remove(&key);
+                emit_alert(webhook, "RESOLVED", &key, &format!("Alert `{key}` cleared.")).await;
+            }
         }
 
         if once {
@@ -133,14 +124,23 @@ async fn emit_alert(webhook: Option<&str>, severity: &str, key: &str, message: &
             "message": message,
         });
         if let Ok(bytes) = serde_json::to_vec(&payload) {
-            let _ = http_request(
+            match http_request(
                 "POST",
                 url,
                 Some(&bytes),
                 &[("Content-Type", "application/json")],
                 Duration::from_secs(5),
             )
-            .await;
+            .await
+            {
+                Ok((status, _)) if (200..300).contains(&status) => {}
+                Ok((status, _)) => {
+                    eprintln!("[WARN] webhook delivery to {url} returned HTTP {status}");
+                }
+                Err(e) => {
+                    eprintln!("[WARN] webhook delivery to {url} failed: {e}");
+                }
+            }
         }
     }
 }

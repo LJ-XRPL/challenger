@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::error::ValidatorError;
-use crate::ops::{http_request, json_rpc_call};
+use crate::ops::{flag_val, http_request, json_rpc_call};
 
 pub fn help_text() -> &'static str {
     "challenger upgrade — Release version check & ledger-boundary restart helper\n\n\
@@ -18,10 +18,18 @@ Waits for a clean newly-validated ledger close boundary before running `--restar
 the node rejoins consensus.\n"
 }
 
-fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
+fn valid_github_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    ok(owner) && ok(name)
 }
 
 pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
@@ -33,6 +41,11 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
     let current_ver = env!("CARGO_PKG_VERSION");
     if args.iter().any(|a| a == "--check") {
         let repo = flag_val(args, "--repo").unwrap_or("LJ-XRPL/challenger");
+        if !valid_github_repo(repo) {
+            return Err(ValidatorError::Config(format!(
+                "invalid --repo `{repo}` (expected OWNER/REPO)"
+            )));
+        }
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let (status, body) = http_request(
             "GET",
@@ -66,17 +79,29 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
             .await?["ledger_index"]
             .as_u64()
             .unwrap_or(0);
+        if start_seq == 0 {
+            return Err(ValidatorError::Startup(
+                "node has no closed ledger yet (ledger_index == 0)".to_owned(),
+            ));
+        }
         println!("Waiting for clean ledger boundary after #{start_seq}…");
         let mut boundary_seq = start_seq;
+        let mut reached = false;
         for _ in 0..30 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             if let Ok(res) = json_rpc_call(rpc_url, "ledger_closed", json!({})).await {
                 let seq = res["ledger_index"].as_u64().unwrap_or(0);
                 if seq > start_seq {
                     boundary_seq = seq;
+                    reached = true;
                     break;
                 }
             }
+        }
+        if !reached {
+            return Err(ValidatorError::Startup(format!(
+                "timed out waiting for ledger close boundary after #{start_seq}"
+            )));
         }
         println!("Clean ledger close boundary reached at #{boundary_seq}.");
 
@@ -94,7 +119,7 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                 if let Ok(info) = json_rpc_call(rpc_url, "server_info", json!({})).await {
                     let state = info["info"]["server_state"].as_str().unwrap_or("unknown");
                     let seq = info["info"]["validated_ledger"]["seq"].as_u64().unwrap_or(0);
-                    if seq >= boundary_seq {
+                    if seq >= boundary_seq && matches!(state, "full" | "proposing" | "validating") {
                         println!("Upgrade complete: node rejoined at state={state} validated=#{seq} ✓");
                         return Ok(ExitCode::SUCCESS);
                     }

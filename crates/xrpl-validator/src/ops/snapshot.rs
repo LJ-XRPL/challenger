@@ -15,6 +15,7 @@ use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind, LEDGER_HEADER_HASHED_LEN};
 use crate::config::ValidatorConfig;
 use crate::error::ValidatorError;
 use crate::ledger_store::LedgerManager;
+use crate::ops::flag_val;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"CHSNAP01";
 
@@ -24,12 +25,6 @@ USAGE:\n  \
   challenger snapshot export --db <DIR> --out <FILE>\n  \
   challenger snapshot verify --file <FILE>\n  \
   challenger snapshot import --file <FILE> --db <DIR>\n"
-}
-
-fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
 }
 
 pub fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
@@ -132,10 +127,20 @@ pub fn export_snapshot(snap: &LedgerSnapshot, out_path: &Path) -> Result<usize, 
     }
     let checksum = sha512_half(&payload);
 
-    let mut writer = BufWriter::new(File::create(out_path)?);
-    writer.write_all(&payload)?;
-    writer.write_all(&checksum)?;
-    writer.flush()?;
+    let mut tmp_os = out_path.as_os_str().to_os_string();
+    tmp_os.push(".chsnap.tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    {
+        let mut writer = BufWriter::new(File::create(&tmp_path)?);
+        writer.write_all(&payload)?;
+        writer.write_all(&checksum)?;
+        writer.flush()?;
+        writer
+            .into_inner()
+            .map_err(|e| ValidatorError::Io(e.into_error()))?
+            .sync_all()?;
+    }
+    fs::rename(&tmp_path, out_path)?;
     Ok(entries.len())
 }
 
@@ -165,20 +170,22 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
     let mut pos = 8usize;
     let hdr_len = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
-    if pos + hdr_len + 8 > body.len() {
-        return Err(ValidatorError::Database("corrupt snapshot header length".to_owned()));
-    }
-    let mut header = LedgerHeader::decode_raw(&body[pos..pos + hdr_len], false)?;
+    let hdr_end = pos
+        .checked_add(hdr_len)
+        .filter(|&end| end.checked_add(8).is_some_and(|n| n <= body.len()))
+        .ok_or_else(|| ValidatorError::Database("corrupt snapshot header length".to_owned()))?;
+    let mut header = LedgerHeader::decode_raw(&body[pos..hdr_end], false)?;
     header.validated = true;
     header.accepted = true;
-    pos += hdr_len;
+    pos = hdr_end;
 
-    let count = u64::from_be_bytes(body[pos..pos + 8].try_into().unwrap()) as usize;
+    let count = usize::try_from(u64::from_be_bytes(body[pos..pos + 8].try_into().unwrap()))
+        .map_err(|_| ValidatorError::Database("corrupt snapshot entry count".to_owned()))?;
     pos += 8;
 
     let mut state_map = SHAMap::new(SHAMapKind::State);
     for _ in 0..count {
-        if pos + 36 > body.len() {
+        if body.len().saturating_sub(pos) < 36 {
             return Err(ValidatorError::Database("truncated snapshot entry".to_owned()));
         }
         let mut key = [0u8; 32];
@@ -186,11 +193,17 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
         pos += 32;
         let vlen = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        if pos + vlen > body.len() {
-            return Err(ValidatorError::Database("truncated snapshot value".to_owned()));
-        }
-        state_map.upsert(key, body[pos..pos + vlen].to_vec())?;
-        pos += vlen;
+        let val_end = pos
+            .checked_add(vlen)
+            .filter(|&end| end <= body.len())
+            .ok_or_else(|| ValidatorError::Database("truncated snapshot value".to_owned()))?;
+        state_map.upsert(key, body[pos..val_end].to_vec())?;
+        pos = val_end;
+    }
+    if pos != body.len() {
+        return Err(ValidatorError::Database(
+            "trailing unparsed bytes in snapshot".to_owned(),
+        ));
     }
 
     let recomputed_root = state_map.root_hash();

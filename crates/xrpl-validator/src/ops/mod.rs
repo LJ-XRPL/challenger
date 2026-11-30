@@ -45,6 +45,35 @@ pub async fn run_ops_subcommand(sub: &str, args: &[String]) -> ExitCode {
     }
 }
 
+const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Returns the value immediately following `flag` in `args`, if present.
+pub(crate) fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
+/// Parses an optional `u64` CLI flag value, returning `ValidatorError::Config` if malformed.
+pub(crate) fn flag_u64(args: &[String], flag: &str) -> Result<Option<u64>, ValidatorError> {
+    match flag_val(args, flag) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| ValidatorError::Config(format!("invalid {flag} value `{raw}`"))),
+    }
+}
+
+fn reject_crlf(label: &str, value: &str) -> Result<(), ValidatorError> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(ValidatorError::Config(format!(
+            "{label} must not contain CR or LF"
+        )));
+    }
+    Ok(())
+}
+
 /// Minimal zero-external-HTTP-client async HTTP/HTTPS request helper shared by operator tools.
 pub(crate) async fn http_request(
     method: &str,
@@ -53,6 +82,7 @@ pub(crate) async fn http_request(
     extra_headers: &[(&str, &str)],
     req_timeout: Duration,
 ) -> Result<(u16, Vec<u8>), ValidatorError> {
+    reject_crlf("HTTP method", method)?;
     let (use_tls, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -67,20 +97,48 @@ pub(crate) async fn http_request(
         None => (rest, "/"),
     };
     let default_port = if use_tls { 443 } else { 80 };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (
-            h.to_owned(),
-            p.parse::<u16>()
+    let (host, port) = if let Some(rest_v6) = authority.strip_prefix('[') {
+        let (h, after) = rest_v6
+            .split_once(']')
+            .ok_or_else(|| ValidatorError::Config(format!("invalid IPv6 host in URL: {url}")))?;
+        let port = match after {
+            "" => default_port,
+            s if s.starts_with(':') => s[1..]
+                .parse::<u16>()
                 .map_err(|_| ValidatorError::Config(format!("invalid port in URL: {url}")))?,
-        ),
-        None => (authority.to_owned(), default_port),
-    };
-    let host_header =
-        if (use_tls && port == 443) || (!use_tls && port == 80) {
-            host.clone()
-        } else {
-            format!("{host}:{port}")
+            _ => {
+                return Err(ValidatorError::Config(format!(
+                    "invalid IPv6 authority in URL: {url}"
+                )))
+            }
         };
+        (h.to_owned(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_owned(),
+                p.parse::<u16>()
+                    .map_err(|_| ValidatorError::Config(format!("invalid port in URL: {url}")))?,
+            ),
+            None => (authority.to_owned(), default_port),
+        }
+    };
+    let host_for_header = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let host_header = if (use_tls && port == 443) || (!use_tls && port == 80) {
+        host_for_header
+    } else {
+        format!("{host_for_header}:{port}")
+    };
+    reject_crlf("URL path", path)?;
+    reject_crlf("Host header", &host_header)?;
+    for (k, v) in extra_headers {
+        reject_crlf("header name", k)?;
+        reject_crlf("header value", v)?;
+    }
 
     let payload = body.unwrap_or(&[]);
     let mut head = format!(
@@ -156,10 +214,23 @@ pub(crate) async fn json_rpc_call(
         )));
     }
     let parsed: Value = serde_json::from_slice(&resp_body)?;
-    parsed
+    let result = parsed
         .get("result")
         .cloned()
-        .ok_or_else(|| ValidatorError::Startup(format!("missing `result` in RPC {method}")))
+        .ok_or_else(|| ValidatorError::Startup(format!("missing `result` in RPC {method}")))?;
+    if result.get("status").and_then(Value::as_str) == Some("error")
+        || result.get("error").is_some()
+    {
+        let err = result
+            .get("error_message")
+            .or_else(|| result.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown RPC error");
+        return Err(ValidatorError::Startup(format!(
+            "RPC {method} error: {err}"
+        )));
+    }
+    Ok(result)
 }
 
 async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
@@ -173,7 +244,15 @@ async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
     }
     stream.flush().await?;
     let mut out = Vec::with_capacity(8192);
-    stream.read_to_end(&mut out).await?;
+    stream
+        .take(MAX_HTTP_RESPONSE_BYTES + 1)
+        .read_to_end(&mut out)
+        .await?;
+    if out.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+        return Err(ValidatorError::Startup(
+            "HTTP response exceeds 16 MiB limit".to_owned(),
+        ));
+    }
     Ok(out)
 }
 
@@ -216,7 +295,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), ValidatorError> {
         if len == 0 {
             break;
         }
-        if pos + len > body.len() {
+        if body.len().saturating_sub(pos) < len {
             return Err(ValidatorError::Startup("truncated HTTP chunk".to_owned()));
         }
         out.extend_from_slice(&body[pos..pos + len]);

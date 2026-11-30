@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::error::ValidatorError;
-use crate::ops::json_rpc_call;
+use crate::ops::{flag_u64, flag_val, json_rpc_call};
 
 pub fn help_text() -> &'static str {
     "challenger shadow — Side-by-side ledger parity monitor against rippled\n\n\
@@ -15,12 +15,6 @@ USAGE:\n  \
                     [--count <N>] [--poll-ms <MS>]\n\n\
 Compares ledger_hash, account_hash, transaction_hash, total_coins, and close_time\n\
 for every newly validated ledger so operators can verify 100% parity before cutting over.\n"
-}
-
-fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,21 +33,24 @@ fn parse_fingerprint(res: &serde_json::Value) -> Option<LedgerFingerprint> {
         .get("ledger_index")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .or_else(|| res.get("ledger_index")?.as_u64())? as u32;
-    let get_str = |k: &str| {
-        lgr.get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase()
+    let get_nonempty = |k: &str| {
+        let s = lgr.get(k)?.as_str()?.trim();
+        (!s.is_empty()).then(|| s.to_ascii_uppercase())
     };
+    let total_coins = lgr
+        .get("total_coins")
+        .map(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| v.to_string())
+        })
+        .filter(|s| !s.is_empty())?;
     Some(LedgerFingerprint {
         seq,
-        ledger_hash: get_str("ledger_hash"),
-        account_hash: get_str("account_hash"),
-        transaction_hash: get_str("transaction_hash"),
-        total_coins: lgr
-            .get("total_coins")
-            .map(|v| v.as_str().map(ToOwned::to_owned).unwrap_or_else(|| v.to_string()))
-            .unwrap_or_default(),
+        ledger_hash: get_nonempty("ledger_hash")?,
+        account_hash: get_nonempty("account_hash")?,
+        transaction_hash: get_nonempty("transaction_hash")?,
+        total_coins,
         close_time: lgr.get("close_time").and_then(|v| v.as_u64()).unwrap_or(0),
     })
 }
@@ -105,11 +102,8 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
         .ok_or_else(|| ValidatorError::Config("--challenger-rpc <URL> is required".to_owned()))?;
     let rp_rpc = flag_val(args, "--rippled-rpc")
         .ok_or_else(|| ValidatorError::Config("--rippled-rpc <URL> is required".to_owned()))?;
-    let max_count: Option<u64> = flag_val(args, "--count").and_then(|s| s.parse().ok());
-    let poll_ms: u64 = flag_val(args, "--poll-ms")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2000)
-        .max(250);
+    let max_count: Option<u64> = flag_u64(args, "--count")?;
+    let poll_ms: u64 = flag_u64(args, "--poll-ms")?.unwrap_or(2000).max(250);
 
     println!("challenger shadow: comparing {ch_rpc} vs {rp_rpc}");
     let mut last_checked: u32 = 0;
@@ -136,7 +130,7 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                             let pct = (matched as f64) * 100.0 / (checked as f64);
                             println!(
                                 "[MATCH] ledger #{seq} hash={} parity={matched}/{checked} ({pct:.2}%)",
-                                &ch_fp.ledger_hash[..12.min(ch_fp.ledger_hash.len())]
+                                ch_fp.ledger_hash.chars().take(12).collect::<String>()
                             );
                         } else {
                             let pct = (matched as f64) * 100.0 / (checked as f64);
@@ -189,5 +183,28 @@ mod tests {
         let diffs = compare_fingerprints(&a, &b);
         assert_eq!(diffs.len(), 1);
         assert!(diffs[0].contains("account_hash"));
+    }
+
+    #[test]
+    fn parse_fingerprint_rejects_empty_hashes() {
+        let base = json!({
+            "ledger": {
+                "ledger_index": 42,
+                "ledger_hash": "AAAA",
+                "account_hash": "BBBB",
+                "transaction_hash": "CCCC",
+                "total_coins": "100000000000000000",
+                "close_time": 123
+            }
+        });
+        assert!(parse_fingerprint(&base).is_some());
+        for field in ["ledger_hash", "account_hash", "transaction_hash", "total_coins"] {
+            let mut missing = base.clone();
+            missing["ledger"][field] = json!("");
+            assert!(
+                parse_fingerprint(&missing).is_none(),
+                "empty {field} should be rejected"
+            );
+        }
     }
 }
