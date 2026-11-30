@@ -18,8 +18,8 @@ use xrpl_consensus::{
 use xrpl_crypto::{AccountId, Hash256, KeyType, Seed};
 use xrpl_nodestore::{
     load_ledger_header_and_tx_map, load_shamap_leaf, load_shamap_with_base, save_ledger,
-    save_ledger_header_and_tx_map, save_ledger_with_base, FileNodeStore, LedgerSnapshot,
-    MemoryNodeStore, NodeObjectType, NodeStore,
+    save_ledger_header_and_tx_map, save_ledger_with_base, LedgerSnapshot, MemoryNodeStore,
+    NodeObjectType, NodeStore,
 };
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind, LCF_NO_CONSENSUS_TIME};
 use xrpl_tx_engine::{
@@ -32,6 +32,7 @@ use xrpl_tx_engine::{
 use crate::config::ValidatorConfig;
 use crate::error::ValidatorError;
 use crate::telemetry::{LedgerHistoryEntry, NodeStoreTelemetry};
+use crate::tx_store::TxLedgerStore;
 
 /// Ledgers that keep their trees in memory: the LCL, the validated ledger, and one
 /// more, which during catch-up is the ledger that was just fetched. A ledger read
@@ -416,8 +417,8 @@ pub fn genesis_account_id() -> AccountId {
 /// and `FeeSettings`, implementing `LedgerExecutor` and `ConsensusAdaptor`.
 pub struct LedgerManager {
     store: Arc<dyn NodeStore>,
-    file_store: Option<Arc<FileNodeStore>>,
-    /// State objects when `[node_db] type` is `bonneville`. The tx tree still uses `store`.
+    tx_store: Option<Arc<TxLedgerStore>>,
+    /// Primary account-state engine (`xrpl-bonneville::FlatState`).
     flat: Option<Arc<Mutex<FlatState>>>,
     /// When `true` (`[node_db] state_store = dual`), also write `state_map` nodes into `store`.
     dual_state_store: bool,
@@ -485,11 +486,11 @@ impl LedgerManager {
         let dual_state_store = cfg.node_db.state_store.eq_ignore_ascii_case("dual");
         if cfg.start_fresh {
             reset_node_db_dir(db_dir)?;
-            let fs_handle = Arc::new(FileNodeStore::open(db_dir)?);
-            let store: Arc<dyn NodeStore> = Arc::clone(&fs_handle) as Arc<dyn NodeStore>;
+            let tx_handle = Arc::new(TxLedgerStore::open(db_dir)?);
+            let store: Arc<dyn NodeStore> = Arc::clone(&tx_handle) as Arc<dyn NodeStore>;
             Self::init_genesis_with_store(
                 store,
-                Some(fs_handle),
+                Some(tx_handle),
                 Some(open_flat(db_dir)?),
                 dual_state_store,
                 None,
@@ -499,24 +500,28 @@ impl LedgerManager {
                 validated_meta_path,
             )
         } else {
-            let log_path = db_dir.join("nodes.log");
-            let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-            if log_len == 0 && cfg.bootstrap_ledger.is_none() {
+            let has_db = db_dir.join("txs.log").exists()
+                || db_dir.join("journal.log").exists()
+                || db_dir.join("checkpoint.bin").exists();
+            if !has_db && cfg.bootstrap_ledger.is_none() {
                 return Err(ValidatorError::Database(format!(
-                    "no existing ledger database at `{}`; pass --start to initialize genesis",
+                    "no existing Bonneville ledger database at `{}`; pass --start to initialize genesis",
                     db_dir.display()
                 )));
             }
-            let fs_handle = Arc::new(FileNodeStore::open(db_dir)?);
-            let store: Arc<dyn NodeStore> = Arc::clone(&fs_handle) as Arc<dyn NodeStore>;
+            let tx_handle = Arc::new(TxLedgerStore::open(db_dir)?);
+            let store: Arc<dyn NodeStore> = Arc::clone(&tx_handle) as Arc<dyn NodeStore>;
+            let flat = open_flat(db_dir)?;
+            let flat_empty = flat.lock().ok().is_none_or(|g| g.latest_seq() == 0);
             if cfg.bootstrap_ledger.is_some()
+                && flat_empty
                 && read_validated_tip(&db_dir.join(VALIDATED_TIP_FILENAME))?.is_none()
                 && store.fetch_ledger_hash_by_seq(1)?.is_none()
             {
                 return Ok(Self {
                     store,
-                    file_store: Some(fs_handle),
-                    flat: Some(open_flat(db_dir)?),
+                    tx_store: Some(tx_handle),
+                    flat: Some(flat),
                     dual_state_store,
                     memory_store: None,
                     snapshots_by_hash: HashMap::new(),
@@ -542,8 +547,8 @@ impl LedgerManager {
             }
             Self::load_existing_from_store(
                 store,
-                Some(fs_handle),
-                Some(open_flat(db_dir)?),
+                Some(tx_handle),
+                Some(flat),
                 dual_state_store,
                 None,
                 &mut amendment_table,
@@ -580,7 +585,7 @@ impl LedgerManager {
     #[allow(clippy::too_many_arguments)]
     fn init_genesis_with_store(
         store: Arc<dyn NodeStore>,
-        file_store: Option<Arc<FileNodeStore>>,
+        tx_store: Option<Arc<TxLedgerStore>>,
         flat: Option<Arc<Mutex<FlatState>>>,
         dual_state_store: bool,
         memory_store: Option<Arc<MemoryNodeStore>>,
@@ -633,7 +638,7 @@ impl LedgerManager {
         let lcl_hash = header.hash256();
         let mut mgr = Self {
             store,
-            file_store,
+            tx_store,
             flat,
             dual_state_store,
             memory_store,
@@ -676,7 +681,7 @@ impl LedgerManager {
     #[allow(clippy::too_many_arguments)]
     fn load_existing_from_store(
         store: Arc<dyn NodeStore>,
-        file_store: Option<Arc<FileNodeStore>>,
+        tx_store: Option<Arc<TxLedgerStore>>,
         flat: Option<Arc<Mutex<FlatState>>>,
         dual_state_store: bool,
         memory_store: Option<Arc<MemoryNodeStore>>,
@@ -779,6 +784,45 @@ impl LedgerManager {
                 }
 
                 (val_seq, val_hash, hdr, tx_map, seq_to_hash, validated_seqs)
+            } else if let Some((flat_seq, flat_hash, mut flat_hdr, flat_tx_map)) =
+                flat.as_ref().and_then(|flat_lock| {
+                    let g = flat_lock.lock().ok()?;
+                    let flat_seq = g.latest_seq();
+                    if flat_seq == 0 {
+                        return None;
+                    }
+                    let flat_hdr_bytes = g.header_at(flat_seq)?;
+                    let flat_hdr = LedgerHeader::decode_raw(flat_hdr_bytes, false).ok()?;
+                    if flat_hdr.ledger_seq != flat_seq
+                        || g.root_at(flat_seq) != Some(flat_hdr.account_hash)
+                    {
+                        return None;
+                    }
+                    let flat_hash = Hash256(flat_hdr.hash);
+                    let flat_tx_map = load_ledger_header_and_tx_map(store.as_ref(), &flat_hash.0)
+                        .ok()
+                        .flatten()
+                        .map(|(_, tm)| tm)
+                        .unwrap_or_else(|| {
+                            let mut m = SHAMap::new(SHAMapKind::TransactionWithMeta);
+                            m.set_immutable();
+                            m
+                        });
+                    Some((flat_seq, flat_hash, flat_hdr, flat_tx_map))
+                })
+            {
+                tracing::info!(
+                    flat_seq,
+                    flat_hash = %flat_hash,
+                    "no validated.dat; booting directly from latest Bonneville ledger"
+                );
+                flat_hdr.accepted = true;
+                flat_hdr.validated = true;
+                let mut seq_to_hash = BTreeMap::new();
+                let mut validated_seqs = BTreeSet::new();
+                seq_to_hash.insert(flat_seq, flat_hash);
+                validated_seqs.insert(flat_seq);
+                (flat_seq, flat_hash, flat_hdr, flat_tx_map, seq_to_hash, validated_seqs)
             } else {
                 let Some(raw_hash) = store.fetch_ledger_hash_by_seq(1)? else {
                     return Err(ValidatorError::Database(
@@ -929,7 +973,7 @@ impl LedgerManager {
         }
         let mut mgr = Self {
             store,
-            file_store,
+            tx_store,
             flat,
             dual_state_store,
             memory_store,
@@ -1048,6 +1092,15 @@ impl LedgerManager {
             return None;
         }
         guard.node_by_id(header.ledger_seq, id).ok().flatten()
+    }
+
+    /// Returns `true` if Bonneville is the sole owner of account state (no `state_map`
+    /// persistence to `store`).
+    #[must_use]
+    pub fn uses_bonneville_only_state(&self) -> bool {
+        self.flat.is_some()
+            && !self.dual_state_store
+            && !self.store_metrics.bonneville_disabled.load(Ordering::Relaxed)
     }
 
     /// Returns `true` if Bonneville retains `(header.ledger_seq, header.account_hash)`.
@@ -1240,7 +1293,7 @@ impl LedgerManager {
         Some(header)
     }
 
-    /// Returns `true` if neither `NodeStore` nor Bonneville contains any persisted state.
+    /// Returns `true` if neither `TxLedgerStore`/`NodeStore` nor Bonneville contains any persisted state.
     #[must_use]
     pub fn is_store_empty(&self) -> bool {
         let flat_empty = self
@@ -1248,8 +1301,8 @@ impl LedgerManager {
             .as_ref()
             .and_then(|f| f.lock().ok())
             .is_none_or(|g| g.latest_seq() == 0);
-        let ns_empty = if let Some(fs) = &self.file_store {
-            fs.len().unwrap_or(0) == 0
+        let ns_empty = if let Some(txs) = &self.tx_store {
+            txs.len() == 0
         } else if let Some(mem) = &self.memory_store {
             mem.len().unwrap_or(0) == 0
         } else {
@@ -2003,32 +2056,29 @@ impl LedgerManager {
             .bonneville_last_diff_entries
             .load(Ordering::Relaxed);
 
-        if let Some(fs_store) = &self.file_store {
-            let dir = fs_store.dir();
-            let stats = fs_store.cache_stats().unwrap_or_default();
-            let total_lookups = stats.hits.saturating_add(stats.misses);
-            let cache_hit_ratio = if total_lookups > 0 {
-                (stats.hits as f64) / (total_lookups as f64)
-            } else {
-                0.0
-            };
-            let log_bytes = fs::metadata(dir.join("nodes.log"))
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let idx_bytes = fs::metadata(dir.join("nodes.idx"))
-                .map(|m| m.len())
-                .unwrap_or(0);
+        if let Some(tx_store) = &self.tx_store {
+            let dir = tx_store.dir();
+            let (bonn_objects, bonn_disk_bytes) = self
+                .flat
+                .as_ref()
+                .and_then(|f| f.lock().ok())
+                .map(|g| {
+                    let s = g.stats();
+                    (s.objects as usize, s.disk_bytes)
+                })
+                .unwrap_or((0, 0));
+            let tx_log_bytes = tx_store.log_bytes();
             NodeStoreTelemetry {
-                backend: "FileNodeStore".to_owned(),
+                backend: "Bonneville".to_owned(),
                 path: Some(dir.display().to_string()),
-                object_count: fs_store.len().unwrap_or(0),
-                cache_hits: stats.hits,
-                cache_misses: stats.misses,
-                cache_hit_ratio,
-                cache_len: stats.len,
-                cache_capacity: stats.capacity,
-                log_bytes,
-                idx_bytes,
+                object_count: bonn_objects.max(tx_store.len()),
+                cache_hits: 0,
+                cache_misses: 0,
+                cache_hit_ratio: 1.0,
+                cache_len: self.flat_tx_cache.len(),
+                cache_capacity: MAX_FLAT_TX_CACHE,
+                log_bytes: bonn_disk_bytes,
+                idx_bytes: tx_log_bytes,
                 in_memory_snapshots: self.snapshots_by_hash.len(),
                 cached_tx_sets: self.tx_sets_cache.len(),
                 load_ledger_from_disk_total,
@@ -2588,6 +2638,8 @@ fn build_amendment_table(cfg: &ValidatorConfig) -> AmendmentTable {
 fn reset_node_db_dir(db_dir: &Path) -> Result<(), ValidatorError> {
     fs::create_dir_all(db_dir)?;
     for fname in [
+        "txs.log",
+        "txs.log.tmp",
         "nodes.log",
         "nodes.idx",
         "nodes.log.tmp",

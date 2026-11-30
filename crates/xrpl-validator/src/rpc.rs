@@ -1250,7 +1250,7 @@ mod tests {
         assert_eq!(tel["amendments"]["summary"]["mainnet_96_enabled"], 96);
         assert_eq!(tel["amendments"]["flag_ledger"]["next_flag_seq"], 256);
         assert_eq!(tel["amendments"]["flag_ledger"]["ledgers_until_flag"], 255);
-        assert_eq!(tel["nodestore"]["backend"], "FileNodeStore");
+        assert_eq!(tel["nodestore"]["backend"], "Bonneville");
         assert!(tel["nodestore"]["object_count"].as_u64().unwrap() > 0);
         assert!(tel["overlay"]["message_counters"]["rx"]
             .get("mtPING")

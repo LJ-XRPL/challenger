@@ -1252,7 +1252,8 @@ impl NodeRuntime {
 
         let hash = finished.hash;
         let header = finished.header;
-        let trees_valid = finished.state_map.is_complete()
+        let trees_valid = (finished.state_map.is_complete()
+            || self.ledger_mgr.uses_bonneville_only_state())
             && finished.tx_map.is_complete()
             && finished.state_map.root_hash() == header.account_hash
             && finished.tx_map.root_hash() == header.tx_hash;

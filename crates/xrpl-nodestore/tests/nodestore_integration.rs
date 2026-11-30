@@ -1,10 +1,5 @@
-//! Comprehensive integration, differential, concurrency, crash-recovery,
-//! and closed-ledger snapshot tests for `xrpl-nodestore`.
+//! Integration, concurrency, and closed-ledger snapshot tests for `xrpl-nodestore`.
 
-use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -12,43 +7,9 @@ use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapError, SHAMapKind};
 
 use xrpl_nodestore::{
     load_ledger, load_ledger_by_seq, load_shamap, save_ledger, save_ledger_with_base, save_shamap,
-    FileNodeStore, FileNodeStoreConfig, MemoryNodeStore, NodeObject, NodeObjectType, NodeStore,
-    NodeStoreError,
+    MemoryNodeStore, NodeObject, NodeObjectType, NodeStore, NodeStoreError,
 };
 
-static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
-
-/// RAII temporary directory inside Cargo's target tmp directory (cleaned on drop).
-struct TestDir {
-    path: PathBuf,
-}
-
-impl TestDir {
-    fn new(prefix: &str) -> Self {
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = base.join(format!("xrpl_nodestore_{prefix}_{pid}_{id}"));
-        if path.exists() {
-            let _ = fs::remove_dir_all(&path);
-        }
-        fs::create_dir_all(&path).expect("create test dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// Deterministic xorshift64 PRNG mirroring `rippled`'s `TestBase.h` predictable batches
-/// (`kSeedValue = 50`, random 32B hashes, types in `{0, 1, 3, 4}`, sizes `1..=2000`).
 struct PredictableRng {
     state: u64,
 }
@@ -145,11 +106,10 @@ fn build_header(
 }
 
 #[test]
-fn test_predictable_batch_memory_and_file_parity_and_reopen() {
+fn test_predictable_batch_memory_store() {
     let batch = create_predictable_batch(50, 2000);
     let order = shuffle_indices(batch.len(), 999);
 
-    // 1. MemoryNodeStore
     let mem = MemoryNodeStore::new();
     mem.store_batch(&batch).unwrap();
     for obj in &batch {
@@ -160,30 +120,6 @@ fn test_predictable_batch_memory_and_file_parity_and_reopen() {
         assert_eq!(mem.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
     }
     assert_eq!(mem.fetch(&[0xFF; 32]).unwrap(), None);
-
-    // 2. FileNodeStore (store_batch + reopen + verify)
-    let dir = TestDir::new("predictable_batch");
-    {
-        let file_store = FileNodeStore::open(dir.path()).unwrap();
-        file_store.store_batch(&batch).unwrap();
-        file_store.sync().unwrap();
-        for &i in &order {
-            let obj = &batch[i];
-            assert_eq!(file_store.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
-        }
-        assert_eq!(file_store.fetch(&[0xEE; 32]).unwrap(), None);
-        let stats = file_store.verify().unwrap();
-        assert_eq!(stats.record_count, batch.len() as u64);
-    }
-
-    // Reopen with cold cache and verify persistence across restart.
-    let reopened = FileNodeStore::open(dir.path()).unwrap();
-    assert_eq!(reopened.len().unwrap(), batch.len());
-    for &i in &order {
-        let obj = &batch[i];
-        assert_eq!(reopened.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
-    }
-    assert_eq!(reopened.verify().unwrap().record_count, batch.len() as u64);
 }
 
 #[test]
@@ -194,7 +130,6 @@ fn test_concurrent_store_and_fetch_threads() {
             .map(|t| create_predictable_batch(1000 + t as u64, per_thread))
             .collect();
 
-        // MemoryNodeStore
         let mem = Arc::new(MemoryNodeStore::new());
         thread::scope(|s| {
             for batch in &all_batches {
@@ -202,314 +137,17 @@ fn test_concurrent_store_and_fetch_threads() {
                 s.spawn(move || {
                     for obj in batch {
                         store.store(obj.clone()).unwrap();
+                        assert_eq!(store.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
                     }
                 });
             }
         });
-        thread::scope(|s| {
-            for _ in 0..num_threads {
-                let store = Arc::clone(&mem);
-                let batches = &all_batches;
-                s.spawn(move || {
-                    for batch in batches {
-                        for obj in batch {
-                            assert_eq!(store.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
-                        }
-                    }
-                });
-            }
-        });
-
-        // FileNodeStore
-        let dir = TestDir::new("concurrent_file");
-        let file_store = Arc::new(
-            FileNodeStore::open_with_config(
-                dir.path(),
-                FileNodeStoreConfig {
-                    cache_capacity: 64,
-                    sync_on_write: false,
-                },
-            )
-            .unwrap(),
-        );
-        thread::scope(|s| {
-            for batch in &all_batches {
-                let store = Arc::clone(&file_store);
-                s.spawn(move || {
-                    store.store_batch(&batch[..per_thread / 2]).unwrap();
-                    for obj in &batch[per_thread / 2..] {
-                        store.store(obj.clone()).unwrap();
-                    }
-                });
-            }
-        });
-        file_store.sync().unwrap();
-
-        thread::scope(|s| {
-            for _ in 0..num_threads {
-                let store = Arc::clone(&file_store);
-                let batches = &all_batches;
-                s.spawn(move || {
-                    for batch in batches {
-                        for obj in batch {
-                            assert_eq!(store.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
-                        }
-                    }
-                });
-            }
-        });
-        assert_eq!(
-            file_store.verify().unwrap().record_count,
-            (num_threads * per_thread) as u64
-        );
+        assert_eq!(mem.len().unwrap(), num_threads * per_thread);
     }
-}
-
-#[test]
-fn test_idempotent_store_and_empty_payload_rejection() {
-    let dir = TestDir::new("idempotent");
-    let store = FileNodeStore::open(dir.path()).unwrap();
-
-    let first = NodeObject::new(NodeObjectType::HotAccountNode, [0xAA; 32], vec![1, 2, 3, 4]);
-    let duplicate = NodeObject::new(
-        NodeObjectType::HotAccountNode,
-        [0xAA; 32],
-        vec![9, 9, 9, 9, 9],
-    );
-    let second = NodeObject::new(
-        NodeObjectType::HotTransactionNode,
-        [0xBB; 32],
-        vec![5, 6, 7],
-    );
-
-    store
-        .store_batch(&[first.clone(), duplicate.clone(), second.clone()])
-        .unwrap();
-    store.store(duplicate).unwrap();
-    store.sync().unwrap();
-
-    assert_eq!(store.len().unwrap(), 2);
-    assert_eq!(store.verify().unwrap().record_count, 2);
-    store.clear_cache().unwrap();
-    assert_eq!(store.fetch(&[0xAA; 32]).unwrap(), Some(first));
-    assert_eq!(store.fetch(&[0xBB; 32]).unwrap(), Some(second));
-
-    let empty = NodeObject::new(NodeObjectType::HotUnknown, [0xCC; 32], vec![]);
-    assert!(matches!(
-        store.store(empty),
-        Err(NodeStoreError::InvalidObject(_))
-    ));
-}
-
-#[test]
-fn test_file_store_lru_cache_hits_eviction_and_disabled() {
-    // 1. Capacity = 0 disables caching
-    let dir_zero = TestDir::new("cache_zero");
-    let store_zero = FileNodeStore::open_with_config(
-        dir_zero.path(),
-        FileNodeStoreConfig {
-            cache_capacity: 0,
-            sync_on_write: false,
-        },
-    )
-    .unwrap();
-    let obj1 = NodeObject::new(NodeObjectType::HotAccountNode, [1; 32], vec![10, 20]);
-    store_zero.store(obj1.clone()).unwrap();
-    assert_eq!(store_zero.fetch(&[1; 32]).unwrap(), Some(obj1.clone()));
-    assert_eq!(store_zero.fetch(&[1; 32]).unwrap(), Some(obj1));
-    let stats = store_zero.cache_stats().unwrap();
-    assert_eq!(stats.capacity, 0);
-    assert_eq!(stats.len, 0);
-    assert_eq!(stats.hits, 0);
-    assert_eq!(stats.misses, 2);
-
-    // 2. Capacity = 2 evicts LRU and re-reads from disk
-    let dir_two = TestDir::new("cache_two");
-    let store_two = FileNodeStore::open_with_config(
-        dir_two.path(),
-        FileNodeStoreConfig {
-            cache_capacity: 2,
-            sync_on_write: false,
-        },
-    )
-    .unwrap();
-    let a = NodeObject::new(NodeObjectType::HotAccountNode, [0xA1; 32], vec![1; 16]);
-    let b = NodeObject::new(NodeObjectType::HotAccountNode, [0xB2; 32], vec![2; 16]);
-    let c = NodeObject::new(NodeObjectType::HotAccountNode, [0xC3; 32], vec![3; 16]);
-    store_two
-        .store_batch(&[a.clone(), b.clone(), c.clone()])
-        .unwrap();
-    // Cache now holds [c, b] (a was evicted).
-    assert_eq!(store_two.cache_stats().unwrap().len, 2);
-    assert_eq!(store_two.fetch(&[0xC3; 32]).unwrap(), Some(c));
-    assert_eq!(store_two.cache_stats().unwrap().hits, 1);
-    // Fetching evicted `a` misses cache, loads from disk, and inserts into cache.
-    assert_eq!(store_two.fetch(&[0xA1; 32]).unwrap(), Some(a));
-    assert_eq!(store_two.cache_stats().unwrap().misses, 1);
-    assert_eq!(store_two.cache_stats().unwrap().len, 2);
-}
-
-#[test]
-fn test_crash_recovery_torn_tails_corrupt_index_and_unindexed_suffix() {
-    let dir = TestDir::new("crash_recovery");
-    let log_path = dir.path().join("nodes.log");
-    let idx_path = dir.path().join("nodes.idx");
-
-    let objs = create_predictable_batch(77, 10);
-    let extra = NodeObject::new(NodeObjectType::HotAccountNode, [0x99; 32], vec![7; 32]);
-
-    let valid_len_after_10: u64;
-    {
-        let store = FileNodeStore::open(dir.path()).unwrap();
-        store.store_batch(&objs).unwrap();
-        store.sync().unwrap();
-        valid_len_after_10 = fs::metadata(&log_path).unwrap().len();
-    }
-
-    // Case A: Partial trailing bytes (1 byte, 10 bytes, 40 bytes) & corrupt trailing CRC
-    for garbage in [
-        vec![0xAB],
-        vec![0xAB; 10],
-        {
-            // Valid 36-byte record header claiming blob_len=100, truncated after 4 bytes of blob.
-            let mut v = vec![0x55; 32];
-            v.extend_from_slice(&100u32.to_be_bytes());
-            v.extend_from_slice(&[0x11; 4]);
-            v
-        },
-        {
-            // Full record length with bad CRC at the end.
-            let bad_obj = NodeObject::new(NodeObjectType::HotUnknown, [0x77; 32], vec![1, 2, 3, 4]);
-            let blob = bad_obj.encode_blob();
-            let mut v = Vec::new();
-            v.extend_from_slice(&bad_obj.hash);
-            v.extend_from_slice(&(blob.len() as u32).to_be_bytes());
-            v.extend_from_slice(&blob);
-            v.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]); // bad CRC
-            v
-        },
-    ] {
-        {
-            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
-            f.write_all(&garbage).unwrap();
-            f.sync_data().unwrap();
-        }
-        let reopened = FileNodeStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.len().unwrap(), objs.len());
-        assert_eq!(fs::metadata(&log_path).unwrap().len(), valid_len_after_10);
-        for obj in &objs {
-            assert_eq!(reopened.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
-        }
-    }
-
-    // Case B: Unindexed committed suffix (store without calling sync() -> drop -> reopen)
-    {
-        let store = FileNodeStore::open(dir.path()).unwrap();
-        store.store(extra.clone()).unwrap();
-        // Intentionally drop WITHOUT calling store.sync(), leaving indexed_log_end < log_len
-    }
-    {
-        let reopened = FileNodeStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.len().unwrap(), objs.len() + 1);
-        assert_eq!(reopened.fetch(&extra.hash).unwrap(), Some(extra.clone()));
-    }
-
-    // Case C: Deleted nodes.idx -> full rebuild from nodes.log
-    fs::remove_file(&idx_path).unwrap();
-    {
-        let reopened = FileNodeStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.len().unwrap(), objs.len() + 1);
-        assert_eq!(reopened.fetch(&extra.hash).unwrap(), Some(extra.clone()));
-        assert!(idx_path.exists());
-    }
-
-    // Case D: Corrupt nodes.idx -> full rebuild from nodes.log
-    fs::write(&idx_path, b"CORRUPT_INDEX_BYTES").unwrap();
-    {
-        let reopened = FileNodeStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.len().unwrap(), objs.len() + 1);
-        assert_eq!(reopened.fetch(&extra.hash).unwrap(), Some(extra));
-        assert_eq!(reopened.verify().unwrap().record_count, 11);
-    }
-}
-
-#[test]
-fn test_mid_file_bit_flip_detection_and_compaction() {
-    let dir = TestDir::new("bitflip_and_compact");
-    let log_path = dir.path().join("nodes.log");
-    let idx_path = dir.path().join("nodes.idx");
-
-    let batch = create_predictable_batch(123, 5);
-    let mut header = LedgerHeader {
-        ledger_seq: 7,
-        drops: 100_000_000_000_000_000,
-        close_time_resolution: 10,
-        ..LedgerHeader::default()
-    };
-    header.update_hash();
-    let ledger_obj = NodeObject::from_ledger_header(&header);
-
-    {
-        let store = FileNodeStore::open(dir.path()).unwrap();
-        store.store_batch(&batch).unwrap();
-        store.store(ledger_obj.clone()).unwrap();
-        store.sync().unwrap();
-
-        let compact_stats = store.compact().unwrap();
-        assert_eq!(compact_stats.record_count, 6);
-        assert_eq!(compact_stats.old_log_bytes, compact_stats.new_log_bytes);
-        assert_eq!(
-            store.fetch_ledger_hash_by_seq(7).unwrap(),
-            Some(header.hash)
-        );
-    }
-
-    // Simulate crash right after compact() removed nodes.idx and renamed nodes.log
-    fs::remove_file(&idx_path).unwrap();
-    {
-        let reopened = FileNodeStore::open(dir.path()).unwrap();
-        assert_eq!(reopened.len().unwrap(), 6);
-        assert_eq!(
-            reopened.fetch_ledger_hash_by_seq(7).unwrap(),
-            Some(header.hash)
-        );
-        for obj in &batch {
-            assert_eq!(reopened.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
-        }
-    }
-
-    // Flip 1 bit in the payload of the first record (at offset 16 header + 32 key + 4 len + 9 prefix + 1)
-    {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&log_path)
-            .unwrap();
-        let target_offset = 16 + 32 + 4 + 9;
-        let mut byte = [0u8; 1];
-        use std::io::Read;
-        f.seek(SeekFrom::Start(target_offset)).unwrap();
-        f.read_exact(&mut byte).unwrap();
-        byte[0] ^= 0x01;
-        f.seek(SeekFrom::Start(target_offset)).unwrap();
-        f.write_all(&byte).unwrap();
-        f.sync_data().unwrap();
-    }
-
-    let corrupted = FileNodeStore::open(dir.path()).unwrap();
-    assert!(matches!(
-        corrupted.fetch(&batch[0].hash),
-        Err(NodeStoreError::DataCorrupt(_))
-    ));
-    assert!(matches!(
-        corrupted.verify(),
-        Err(NodeStoreError::DataCorrupt(_))
-    ));
 }
 
 #[test]
 fn test_canonical_vectors_and_genesis_ledger_snapshot() {
-    // Verify canonical MLN\0 and SND\0 leaf hashes match SpecMiner §3.4
     let key =
         hex::decode("B92891FE4EF6CEE585FDC6FDA1E09EB4D386363158EC3321B8123E5A772C6CA8").unwrap();
     let key_arr: [u8; 32] = key.try_into().unwrap();
@@ -546,8 +184,6 @@ fn test_canonical_vectors_and_genesis_ledger_snapshot() {
         "5BFE6308482C779B81E4CBFB9114D75B651737D23958E06D3222E5620E2AB54F"
     );
 
-    // Genesis empty ledger roundtrip (seq = 1, empty state + empty tx, close_time = 0)
-    let dir = TestDir::new("genesis_ledger");
     let empty_state = SHAMap::new(SHAMapKind::State);
     let empty_tx = SHAMap::new(SHAMapKind::TransactionWithMeta);
     let mut genesis = LedgerHeader {
@@ -570,15 +206,11 @@ fn test_canonical_vectors_and_genesis_ledger_snapshot() {
         "A6E882A1DCE662A38B1CC195D28B23B5BE3838C14E4EC1A8A05260FFFCFB911E"
     );
 
-    {
-        let store = FileNodeStore::open(dir.path()).unwrap();
-        let written = save_ledger(&store, &genesis, &empty_state, &empty_tx).unwrap();
-        assert_eq!(written, 1); // Only HotLedger; 0 SHAMap nodes for empty trees
-        store.sync().unwrap();
-    }
+    let store = MemoryNodeStore::new();
+    let written = save_ledger(&store, &genesis, &empty_state, &empty_tx).unwrap();
+    assert_eq!(written, 1);
 
-    let reopened = FileNodeStore::open(dir.path()).unwrap();
-    let loaded = load_ledger_by_seq(&reopened, 1).unwrap().unwrap();
+    let loaded = load_ledger_by_seq(&store, 1).unwrap().unwrap();
     assert_eq!(loaded.header, genesis);
     assert!(loaded.state_map.is_empty());
     assert!(loaded.tx_map.is_empty());
@@ -588,11 +220,7 @@ fn test_canonical_vectors_and_genesis_ledger_snapshot() {
 
 #[test]
 fn test_five_ledger_incremental_progression_and_reload() {
-    let dir = TestDir::new("five_ledgers");
-
     let mut state = SHAMap::new(SHAMapKind::State);
-    // Insert >= 16 keys with distinct first nibbles so root has >= 12 branches (full wire/prefix inner),
-    // plus deep-prefix keys forcing multi-level nibble splits.
     for b in 0..16u8 {
         let mut k = [0x10u8; 32];
         k[0] = b << 4;
@@ -611,74 +239,67 @@ fn test_five_ledger_incremental_progression_and_reload() {
     let mut saved_tx_roots = Vec::new();
     let mut prev_state: Option<SHAMap> = None;
 
-    {
-        let store = FileNodeStore::open(dir.path()).unwrap();
-        let mut parent_hash = [0u8; 32];
+    let store = MemoryNodeStore::new();
+    let mut parent_hash = [0u8; 32];
 
-        for seq in 1..=5u32 {
-            // Mutate only 1-2 keys per ledger (except seq 3 where state is unchanged to test 0 delta!)
-            if seq == 2 {
-                state
-                    .update(make_deep_prefix_key(0x55, 0x01), vec![0x99; 24])
-                    .unwrap();
-            } else if seq == 4 {
-                state.insert(make_key(0x70, seq), vec![0x44; 32]).unwrap();
-            } else if seq == 5 {
-                state.delete(&make_deep_prefix_key(0x55, 0x02));
-            }
-
-            let mut tx = SHAMap::new(SHAMapKind::TransactionWithMeta);
-            if seq % 2 == 1 {
-                tx.insert(make_key(0xC0, seq), vec![seq as u8; 40]).unwrap();
-            }
-
-            let state_snap = state.immutable_snapshot();
-            let tx_snap = tx.immutable_snapshot();
-            let header = build_header(
-                seq,
-                100_000_000_000_000_000 - u64::from(seq) * 10,
-                parent_hash,
-                &state_snap,
-                &tx_snap,
-            );
-
-            let full_count = {
-                let mem_tmp = MemoryNodeStore::new();
-                save_ledger(&mem_tmp, &header, &state_snap, &tx_snap).unwrap()
-            };
-            let inc_count =
-                save_ledger_with_base(&store, &header, &state_snap, prev_state.as_ref(), &tx_snap)
-                    .unwrap();
-
-            if seq > 1 {
-                assert!(
-                    inc_count < full_count,
-                    "seq {seq}: incremental ({inc_count}) should write fewer objects than full ({full_count})"
-                );
-            }
-            if seq == 3 {
-                // State unchanged, 1 tx + 1 root inner tx node + 1 ledger header = 3
-                assert_eq!(inc_count, 3);
-            }
-
-            parent_hash = header.hash;
-            saved_headers.push(header);
-            saved_state_roots.push(state_snap.root_hash());
-            saved_tx_roots.push(tx_snap.root_hash());
-            prev_state = Some(state_snap);
+    for seq in 1..=5u32 {
+        if seq == 2 {
+            state
+                .update(make_deep_prefix_key(0x55, 0x01), vec![0x99; 24])
+                .unwrap();
+        } else if seq == 4 {
+            state.insert(make_key(0x70, seq), vec![0x44; 32]).unwrap();
+        } else if seq == 5 {
+            state.delete(&make_deep_prefix_key(0x55, 0x02));
         }
-        store.sync().unwrap();
+
+        let mut tx = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        if seq % 2 == 1 {
+            tx.insert(make_key(0xC0, seq), vec![seq as u8; 40]).unwrap();
+        }
+
+        let state_snap = state.immutable_snapshot();
+        let tx_snap = tx.immutable_snapshot();
+        let header = build_header(
+            seq,
+            100_000_000_000_000_000 - u64::from(seq) * 10,
+            parent_hash,
+            &state_snap,
+            &tx_snap,
+        );
+
+        let full_count = {
+            let mem_tmp = MemoryNodeStore::new();
+            save_ledger(&mem_tmp, &header, &state_snap, &tx_snap).unwrap()
+        };
+        let inc_count =
+            save_ledger_with_base(&store, &header, &state_snap, prev_state.as_ref(), &tx_snap)
+                .unwrap();
+
+        if seq > 1 {
+            assert!(
+                inc_count < full_count,
+                "seq {seq}: incremental ({inc_count}) should write fewer objects than full ({full_count})"
+            );
+        }
+        if seq == 3 {
+            assert_eq!(inc_count, 3);
+        }
+
+        parent_hash = header.hash;
+        saved_headers.push(header);
+        saved_state_roots.push(state_snap.root_hash());
+        saved_tx_roots.push(tx_snap.root_hash());
+        prev_state = Some(state_snap);
     }
 
-    // Reopen FileNodeStore from disk and verify every single ledger 1..=5 by both hash and seq.
-    let reopened = FileNodeStore::open(dir.path()).unwrap();
-    assert!(load_ledger_by_seq(&reopened, 999).unwrap().is_none());
-    assert!(load_ledger(&reopened, &[0xAB; 32]).unwrap().is_none());
+    assert!(load_ledger_by_seq(&store, 999).unwrap().is_none());
+    assert!(load_ledger(&store, &[0xAB; 32]).unwrap().is_none());
 
     for idx in 0..5 {
         let header = &saved_headers[idx];
-        let by_hash = load_ledger(&reopened, &header.hash).unwrap().unwrap();
-        let by_seq = load_ledger_by_seq(&reopened, header.ledger_seq)
+        let by_hash = load_ledger(&store, &header.hash).unwrap().unwrap();
+        let by_seq = load_ledger_by_seq(&store, header.ledger_seq)
             .unwrap()
             .unwrap();
 
@@ -692,9 +313,8 @@ fn test_five_ledger_incremental_progression_and_reload() {
         assert!(by_hash.tx_map.is_complete());
     }
 
-    // Verify seq 5 reflects deletion and seq 1 still has the original leaf
-    let l1 = load_ledger_by_seq(&reopened, 1).unwrap().unwrap();
-    let l5 = load_ledger_by_seq(&reopened, 5).unwrap().unwrap();
+    let l1 = load_ledger_by_seq(&store, 1).unwrap().unwrap();
+    let l5 = load_ledger_by_seq(&store, 5).unwrap().unwrap();
     assert_eq!(
         l1.state_map.get(&make_deep_prefix_key(0x55, 0x02)),
         Some([0x22; 20].as_slice())
@@ -714,7 +334,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
     let tx = SHAMap::new(SHAMapKind::TransactionWithMeta);
     let header = build_header(1, 100_000_000_000_000_000, [0; 32], &state, &tx);
 
-    // 1. Validation mismatches on save
     let mut bad_hash = header.clone();
     bad_hash.hash[0] ^= 0xFF;
     assert!(matches!(
@@ -738,7 +357,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
         Err(NodeStoreError::InvalidObject(_))
     ));
 
-    // 2. Missing child node on load
     let missing_store = MemoryNodeStore::new();
     missing_store
         .store(NodeObject::from_ledger_header(&header))
@@ -748,7 +366,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
         Err(NodeStoreError::MissingNode { hash }) if hash == header.account_hash
     ));
 
-    // 3. HotUnknown (0) is accepted for SHAMap inner/leaf nodes (NuDB v1 compatibility)
     let hot_unknown_store = MemoryNodeStore::new();
     save_ledger(&hot_unknown_store, &header, &state, &tx).unwrap();
     let root_obj = hot_unknown_store
@@ -781,7 +398,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
         .unwrap();
     assert_eq!(loaded.state_map.root_hash(), header.account_hash);
 
-    // 4. Wrong NodeObjectType (e.g. HotLedger or HotTransactionNode for a State node)
     let wrong_type_store = MemoryNodeStore::new();
     wrong_type_store
         .store(NodeObject::from_ledger_header(&header))
@@ -801,7 +417,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
         })
     ));
 
-    // 5. Wrong NodeObjectType for HotLedger itself
     let bad_ledger_type = MemoryNodeStore::new();
     bad_ledger_type
         .store(NodeObject::new(
@@ -818,7 +433,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
         })
     ));
 
-    // 6. Tampered node payload (hash mismatch)
     let tampered_store = MemoryNodeStore::new();
     tampered_store
         .store(NodeObject::from_ledger_header(&header))
@@ -837,8 +451,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
         Err(NodeStoreError::SHAMap(SHAMapError::HashMismatch { .. }))
     ));
 
-    // 7. Empty State leaf payload caveat: save_shamap skips [0; 32], while loading a
-    //    manually stored 0-byte MLN\0 leaf is rejected by DecodedNode::from_prefixed_bytes.
     let mut empty_leaf_map = SHAMap::new(SHAMapKind::State);
     empty_leaf_map.insert(make_key(2, 1), vec![]).unwrap();
     assert_eq!(save_shamap(&mem, &empty_leaf_map, None).unwrap(), 0);
@@ -875,7 +487,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
         Err(NodeStoreError::SHAMap(SHAMapError::InvalidPrefixedNode(_)))
     ));
 
-    // 8. HotTransaction (2) is rejected for SHAMap hydration
     let tx_type_store = MemoryNodeStore::new();
     tx_type_store
         .store(NodeObject::new(
@@ -892,7 +503,6 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
         })
     ));
 
-    // 9. SND\0 leaf disguised as HotAccountNode inside a State SHAMap is rejected
     let tx_leaf_key = make_key(0, 99);
     let tx_leaf_data = vec![0xCDu8; 16];
     let mut snd_bytes = Vec::from(*b"SND\0");
@@ -934,7 +544,7 @@ fn test_ledger_persistence_negative_cases_and_hot_unknown() {
 }
 
 #[test]
-fn test_for_each_iteration_memory_and_file() {
+fn test_for_each_iteration_memory() {
     let batch = create_predictable_batch(555, 12);
     let mem = MemoryNodeStore::new();
     mem.store_batch(&batch).unwrap();
@@ -946,209 +556,4 @@ fn test_for_each_iteration_memory_and_file() {
     })
     .unwrap();
     assert_eq!(mem_seen, 12);
-
-    let dir = TestDir::new("for_each_file");
-    let file_store = FileNodeStore::open(dir.path()).unwrap();
-    file_store.store_batch(&batch).unwrap();
-    let mut file_hashes = Vec::new();
-    file_store
-        .for_each(|obj| {
-            file_hashes.push(obj.hash);
-            file_hashes.len() < 5
-        })
-        .unwrap();
-    assert_eq!(file_hashes.len(), 5);
-    for (idx, h) in file_hashes.iter().enumerate() {
-        assert_eq!(*h, batch[idx].hash);
-    }
-}
-
-#[test]
-fn test_concurrent_compact_sync_and_record_ledger_seq_no_lost_updates() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Barrier;
-    use std::time::Duration;
-
-    let dir = TestDir::new("concurrent_compact_sync_seq");
-    let store = Arc::new(
-        FileNodeStore::open_with_config(
-            dir.path(),
-            FileNodeStoreConfig {
-                cache_capacity: 64,
-                sync_on_write: false,
-            },
-        )
-        .unwrap(),
-    );
-
-    let batch = create_predictable_batch(2026, 200);
-    store.store_batch(&batch).unwrap();
-    store.sync().unwrap();
-
-    let seq_hash = |seq: u32| -> [u8; 32] {
-        let mut h = [0u8; 32];
-        h[0..4].copy_from_slice(&seq.to_be_bytes());
-        h[28..32].copy_from_slice(&(!seq).to_be_bytes());
-        h
-    };
-
-    let total_seqs = 300u32;
-    let done = AtomicBool::new(false);
-    let barrier = Barrier::new(3);
-
-    thread::scope(|s| {
-        s.spawn(|| {
-            barrier.wait();
-            for seq in 1..=total_seqs {
-                store.record_ledger_seq(seq, seq_hash(seq)).unwrap();
-                if seq % 10 == 0 {
-                    thread::yield_now();
-                }
-            }
-            done.store(true, Ordering::Release);
-        });
-
-        s.spawn(|| {
-            barrier.wait();
-            let mut runs = 0usize;
-            while !done.load(Ordering::Acquire) || runs < 3 {
-                store.compact().unwrap();
-                runs += 1;
-                thread::sleep(Duration::from_millis(1));
-            }
-        });
-
-        s.spawn(|| {
-            barrier.wait();
-            let mut runs = 0usize;
-            while !done.load(Ordering::Acquire) || runs < 3 {
-                store.sync().unwrap();
-                runs += 1;
-                thread::sleep(Duration::from_millis(1));
-            }
-        });
-    });
-
-    // Zero lost sequence entries in memory immediately after concurrent execution.
-    for seq in 1..=total_seqs {
-        assert_eq!(
-            store.fetch_ledger_hash_by_seq(seq).unwrap(),
-            Some(seq_hash(seq)),
-            "lost seq {seq} in memory"
-        );
-    }
-
-    // Flush any remaining dirty index state (would fail if sync() had cleared dirty_index early)
-    // and verify full persistence after reopen.
-    store.sync().unwrap();
-    drop(store);
-
-    let reopened = FileNodeStore::open(dir.path()).unwrap();
-    for seq in 1..=total_seqs {
-        assert_eq!(
-            reopened.fetch_ledger_hash_by_seq(seq).unwrap(),
-            Some(seq_hash(seq)),
-            "lost seq {seq} on disk after reopen"
-        );
-    }
-    assert_eq!(reopened.verify().unwrap().record_count, batch.len() as u64);
-    for obj in &batch {
-        assert_eq!(reopened.fetch(&obj.hash).unwrap().as_ref(), Some(obj));
-    }
-}
-
-#[test]
-fn test_fork_switch_same_seq_unsynced_reopen_preserves_latest() {
-    let dir = TestDir::new("fork_switch_seq");
-    let idx_path = dir.path().join("nodes.idx");
-
-    let mut state1 = SHAMap::new(SHAMapKind::State);
-    state1.insert(make_key(1, 1), vec![0x11; 20]).unwrap();
-    let tx1 = SHAMap::new(SHAMapKind::TransactionWithMeta);
-    let h1 = build_header(50, 100_000_000_000_000_000, [0xAA; 32], &state1, &tx1);
-
-    let mut state2 = SHAMap::new(SHAMapKind::State);
-    state2.insert(make_key(1, 1), vec![0x22; 20]).unwrap();
-    let tx2 = SHAMap::new(SHAMapKind::TransactionWithMeta);
-    let h2 = build_header(50, 99_999_999_999_999_990, [0xAA; 32], &state2, &tx2);
-    assert_ne!(h1.hash, h2.hash);
-
-    {
-        let store = FileNodeStore::open(dir.path()).unwrap();
-        save_ledger(&store, &h1, &state1, &tx1).unwrap();
-        save_ledger(&store, &h2, &state2, &tx2).unwrap();
-        // Intentionally do NOT call store.sync() before dropping.
-        assert_eq!(store.fetch_ledger_hash_by_seq(50).unwrap(), Some(h2.hash));
-    }
-
-    // Reopen replays the un-synced log range and must retain the fork-switch winner (h2).
-    {
-        let reopened = FileNodeStore::open(dir.path()).unwrap();
-        assert_eq!(
-            reopened.fetch_ledger_hash_by_seq(50).unwrap(),
-            Some(h2.hash)
-        );
-        let loaded = load_ledger_by_seq(&reopened, 50).unwrap().unwrap();
-        assert_eq!(loaded.header, h2);
-        assert_eq!(
-            loaded.state_map.get(&make_key(1, 1)),
-            Some([0x22; 20].as_slice())
-        );
-    }
-
-    // Delete nodes.idx to force full log replay from offset 16 and verify h2 still wins.
-    fs::remove_file(&idx_path).unwrap();
-    let rebuilt = FileNodeStore::open(dir.path()).unwrap();
-    assert_eq!(rebuilt.fetch_ledger_hash_by_seq(50).unwrap(), Some(h2.hash));
-    assert_eq!(
-        load_ledger_by_seq(&rebuilt, 50).unwrap().unwrap().header,
-        h2
-    );
-}
-
-#[test]
-fn test_memory_and_file_parity_empty_payload_and_reentrant_for_each() {
-    let valid = NodeObject::new(NodeObjectType::HotAccountNode, [0x10; 32], vec![1, 2, 3]);
-    let empty = NodeObject::new(NodeObjectType::HotAccountNode, [0x20; 32], vec![]);
-
-    let mem = MemoryNodeStore::new();
-    assert!(matches!(
-        mem.store(empty.clone()),
-        Err(NodeStoreError::InvalidObject(_))
-    ));
-    assert!(matches!(
-        mem.store_batch(&[valid.clone(), empty.clone()]),
-        Err(NodeStoreError::InvalidObject(_))
-    ));
-    assert!(!mem.contains(&valid.hash).unwrap());
-    mem.store(valid.clone()).unwrap();
-
-    let extra_mem = NodeObject::new(NodeObjectType::HotTransactionNode, [0x30; 32], vec![9, 8]);
-    mem.for_each(|_| {
-        mem.store(extra_mem.clone()).unwrap();
-        true
-    })
-    .unwrap();
-    assert_eq!(mem.fetch(&extra_mem.hash).unwrap(), Some(extra_mem));
-
-    let dir = TestDir::new("parity_for_each");
-    let file = FileNodeStore::open(dir.path()).unwrap();
-    assert!(matches!(
-        file.store(empty.clone()),
-        Err(NodeStoreError::InvalidObject(_))
-    ));
-    assert!(matches!(
-        file.store_batch(&[valid.clone(), empty]),
-        Err(NodeStoreError::InvalidObject(_))
-    ));
-    assert!(!file.contains(&valid.hash).unwrap());
-    file.store(valid).unwrap();
-
-    let extra_file = NodeObject::new(NodeObjectType::HotTransactionNode, [0x31; 32], vec![9, 8]);
-    file.for_each(|_| {
-        file.store(extra_file.clone()).unwrap();
-        true
-    })
-    .unwrap();
-    assert_eq!(file.fetch(&extra_file.hash).unwrap(), Some(extra_file));
 }

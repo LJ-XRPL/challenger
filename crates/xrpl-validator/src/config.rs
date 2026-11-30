@@ -455,10 +455,10 @@ impl PortConfig {
 pub struct NodeDbConfig {
     /// Backend type. `bonneville` is the store this node opens. `NuDB` and `RocksDB` are not opened.
     pub db_type: String,
-    /// State persistence mode (`bonneville` = Bonneville owns state_map and FileNodeStore stores
-    /// only headers + tx_map; `dual` = write state_map to both Bonneville and FileNodeStore).
+    /// State persistence mode (`bonneville` = Bonneville owns state_map and `txs.log` stores
+    /// only headers + tx_map; `dual` = write state_map to both Bonneville and `txs.log`).
     pub state_store: String,
-    /// Directory path for node objects (`nodes.log`, `nodes.idx`).
+    /// Directory path for Bonneville FlatState and `txs.log`.
     pub path: Option<PathBuf>,
     /// Online deletion retention count.
     pub online_delete: Option<u32>,
@@ -526,7 +526,7 @@ pub struct ValidatorConfig {
     pub node_db: NodeDbConfig,
     /// `[database_path]` directory.
     pub database_path: PathBuf,
-    /// Resolved directory where `FileNodeStore` files are persisted.
+    /// Resolved directory where Bonneville FlatState and `txs.log` are persisted.
     pub resolved_node_db_path: PathBuf,
     /// Optional `[debug_logfile]`.
     pub debug_logfile: Option<PathBuf>,

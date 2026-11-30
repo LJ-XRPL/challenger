@@ -373,7 +373,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 
         <div class="wf-panel" id="challengerWaterfallPanel">
           <div class="wf-head">
-            <div class="wf-title" data-tip-title="Challenger Pipeline Waterfall" data-tip="End-to-end live flow from TLS peer ingress and open transaction pool through the priority event loop, sharded SHAMap sync, RCPA consensus, in-RAM CloseLedger, and off-loop FileNodeStore + Bonneville persistence. Hover any stage or tile for details.">
+            <div class="wf-title" data-tip-title="Challenger Pipeline Waterfall" data-tip="End-to-end live flow from TLS peer ingress and open transaction pool through the priority event loop, sharded SHAMap sync, RCPA consensus, CloseLedger, Bonneville FlatState, and off-loop TxLog persistence. Hover any stage or tile for details.">
               <h3 class="h3">Challenger Pipeline Waterfall<span class="info-dot">?</span></h3>
               <span class="chip chip--soft mono" id="wfSummaryBadge">live pipeline</span>
             </div>
@@ -469,11 +469,11 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
                 <text x="745" y="232" class="wf-node-lbl" text-anchor="middle">CloseLedger (RAM)</text>
                 <text x="745" y="248" id="wfValClose" class="wf-node-val wf-node-val--ok" text-anchor="middle">0ms</text>
               </g>
-              <g data-tip-title="FileNodeStore (Off-Loop)" data-tip="Dedicated ledger-writer OS thread persisting dirty SHAMap nodes and ledger headers to FileNodeStore without blocking consensus.">
-                <text x="975" y="78" class="wf-node-lbl">FileNodeStore</text>
+              <g data-tip-title="TxLog (Off-Loop)" data-tip="Dedicated ledger-writer OS thread persisting ledger headers and tx_map trees to the lightweight TxLog (txs.log) without blocking consensus.">
+                <text x="975" y="78" class="wf-node-lbl">TxLog (Headers+Tx)</text>
                 <text x="975" y="94" id="wfValStore" class="wf-node-val wf-node-val--ok">0ms</text>
               </g>
-              <g data-tip-title="Bonneville FlatState" data-tip="Flat key-value state engine updated incrementally via SHAMap diffs (and fast-forwarding across catch-up gaps) on the off-loop ledger-writer thread.">
+              <g data-tip-title="Bonneville FlatState" data-tip="Primary flat key-value state engine owning 100% of account state, serving OpenView reads, peer sync pruning, and incremental ledger commits.">
                 <text x="975" y="182" class="wf-node-lbl">Bonneville FlatState</text>
                 <text x="975" y="198" id="wfValBonn" class="wf-node-val wf-node-val--ok">0ms</text>
               </g>
@@ -505,7 +505,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
             </div>
             <canvas id="chartThroughput"></canvas>
           </div>
-          <div class="rt-chart" data-tip-title="Critical-Path Latency Chart" data-tip="Rolling 60-sample history of in-RAM CloseLedger execution (green), off-loop FileNodeStore write (blue), and Bonneville FlatState diff apply (lilac) in milliseconds.">
+          <div class="rt-chart" data-tip-title="Critical-Path Latency Chart" data-tip="Rolling 60-sample history of CloseLedger execution (green), off-loop TxLog write (blue), and Bonneville FlatState commit (lilac) in milliseconds.">
             <div class="rt-chart__head">
               <span class="rt-chart__title">Critical-Path Latency<span class="info-dot">?</span></span>
               <div class="rt-chart__legend">
@@ -1303,7 +1303,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       ["Path", ns.path || "(in-memory)", true],
       ["Indexed Objects", String(ns.object_count || 0), false],
       ["LRU Cache", "hits=" + (ns.cache_hits || 0) + " misses=" + (ns.cache_misses || 0) + " ratio=" + (((ns.cache_hit_ratio || 0) * 100).toFixed(1)) + "% (" + (ns.cache_len || 0) + "/" + (ns.cache_capacity || 0) + ")", false],
-      ["Disk Files", "nodes.log=" + (ns.log_bytes || 0) + " B | nodes.idx=" + (ns.idx_bytes || 0) + " B", false],
+      ["Tx Log", "txs.log=" + (ns.log_bytes || 0) + " B | Bonneville seq=" + (ns.bonneville_latest_seq || 0), false],
       ["In-Memory Caches", "snapshots=" + (ns.in_memory_snapshots || 0) + " | tx_sets=" + (ns.cached_tx_sets || 0), false]
     ]);
     renderOperator(snap);
@@ -1530,7 +1530,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
         { name: "consensus", meta: cons.phase || "—", val: (cons.prev_round_ms || 0) + "ms", color: "#A98BFF", data: hist.roundMs, tip: "RCPA consensus phase and duration of the previous closed consensus round in milliseconds." },
         { name: "tx pool", meta: "held " + (open.held_tx_count || 0), val: String(open.candidate_tx_count || 0) + " tx", color: "#E1DB26", data: hist.txPool, tip: "Candidate transactions applied to the open ledger plus held/deferred retry transactions waiting for next close." },
         { name: "close", meta: "RAM CoW", val: (rt.last_close_ledger_ms || 0) + "ms", color: "#21E46B", data: hist.closeMs, tip: "Wall-clock time to execute transactions and seal immutable Copy-on-Write SHAMaps in RAM (disk writes are offloaded)." },
-        { name: "writer", meta: "off-loop", val: (rt.last_store_persist_ms || 0) + "ms", color: "#7AA8FF", data: hist.persistMs, tip: "Background ledger-writer OS thread time to persist dirty SHAMap nodes to FileNodeStore." },
+        { name: "writer", meta: "off-loop", val: (rt.last_store_persist_ms || 0) + "ms", color: "#7AA8FF", data: hist.persistMs, tip: "Background ledger-writer OS thread time to persist ledger headers and tx_map to TxLog." },
         { name: "bonneville", meta: "#" + (ns.bonneville_latest_seq || 0), val: (ns.bonneville_last_apply_ms || 0) + "ms", color: "#70EE97", data: hist.bonnMs, tip: "Bonneville FlatState incremental diff-apply time and latest committed ledger sequence." },
         { name: "tail", meta: "rel " + reloads, val: (rt.event_loop_max_stall_ms || 0) + "ms", color: "#FF7A52", data: hist.stallMs, tip: "Worst-case main event-loop handler stall (ms) and cumulative full-ledger disk reloads (target: 0)." },
         { name: "memory", meta: "snaps " + (ns.in_memory_snapshots || 0), val: rssMb.toFixed(0) + " MB", color: "#E1DB26", data: hist.rssMb, tip: "Process Resident Set Size (RSS) in MB and number of CoW-shared ledger snapshots held in RAM (cap: 8)." }

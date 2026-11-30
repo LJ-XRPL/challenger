@@ -12,6 +12,7 @@ pub mod rpc;
 pub mod sync;
 pub mod telemetry;
 mod tx_queue;
+pub mod tx_store;
 mod validator_list;
 
 pub use config::{

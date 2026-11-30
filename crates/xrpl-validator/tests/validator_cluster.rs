@@ -1950,7 +1950,7 @@ async fn init_cluster_tls_telemetry_dashboard_and_metrics_end_to_end() {
     assert!(tel["ledger"]["total_burned_drops"].as_u64().unwrap() >= 10);
     assert_eq!(tel["ledger"]["drops_conserved"], Value::Bool(true));
     assert_eq!(tel["amendments"]["summary"]["mainnet_96_enabled"], 96);
-    assert_eq!(tel["nodestore"]["backend"], "FileNodeStore");
+    assert_eq!(tel["nodestore"]["backend"], "Bonneville");
     assert!(tel["nodestore"]["object_count"].as_u64().unwrap() > 0);
 
     let (met_h, met_b) = http_get(rpc_addr0, "/metrics").await;

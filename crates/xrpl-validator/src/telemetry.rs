@@ -671,11 +671,11 @@ pub struct AmendmentItem {
 /// NodeStore persistence and cache telemetry.
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeStoreTelemetry {
-    /// Backend name (`FileNodeStore` or `MemoryNodeStore`).
+    /// Backend name (`Bonneville` or `MemoryNodeStore`).
     pub backend: String,
-    /// Directory path on disk, if `FileNodeStore`.
+    /// Directory path on disk, if persistent.
     pub path: Option<String>,
-    /// Number of indexed objects in the store.
+    /// Number of indexed objects in the tx/header log.
     pub object_count: usize,
     /// LRU cache hits.
     pub cache_hits: u64,
@@ -687,9 +687,9 @@ pub struct NodeStoreTelemetry {
     pub cache_len: usize,
     /// Configured cache capacity.
     pub cache_capacity: usize,
-    /// Size of `nodes.log` in bytes.
+    /// Size of `txs.log` in bytes.
     pub log_bytes: u64,
-    /// Size of `nodes.idx` in bytes.
+    /// Legacy index size in bytes (always `0` under Bonneville + `TxLedgerStore`).
     pub idx_bytes: u64,
     /// Number of in-memory ledger snapshots cached by `LedgerManager`.
     pub in_memory_snapshots: usize,
@@ -861,14 +861,14 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
     write_metric_u64(
         &mut out,
         "xrpl_nodestore_log_bytes",
-        "NodeStore nodes.log file size in bytes.",
+        "Tx/header log (txs.log) file size in bytes.",
         "gauge",
         snap.nodestore.log_bytes,
     );
     write_metric_u64(
         &mut out,
         "xrpl_nodestore_idx_bytes",
-        "NodeStore nodes.idx file size in bytes.",
+        "Legacy index file size in bytes (0 under Bonneville).",
         "gauge",
         snap.nodestore.idx_bytes,
     );
