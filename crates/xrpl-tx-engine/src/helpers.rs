@@ -41,6 +41,181 @@ pub fn rate_to_amount(rate: u32) -> Result<STAmount, TxEngineError> {
     )?)
 }
 
+/// Multiplies `amount` by `num / den` matching `rippled`'s `mulRatio`
+/// (`IOUAmount.cpp:93-218`, `XRPAmount.h:270-291`, `MPTAmount.h:155-176`).
+///
+/// Used in `DirectStep` and `BookStep` (`flow.rs`) where `rippled` applies transfer rates
+/// via `mulRatio` rather than `STAmount::mulRound`/`divRound`.
+pub fn mul_ratio(
+    amount: &STAmount,
+    num: u32,
+    den: u32,
+    round_up: bool,
+) -> Result<STAmount, TxEngineError> {
+    if den == 0 {
+        return Err(TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow));
+    }
+    if num == den || amount.is_zero() {
+        return Ok(*amount);
+    }
+    match *amount {
+        STAmount::Xrp { drops, negative } => {
+            if num == 0 {
+                return Ok(STAmount::xrp(0)?);
+            }
+            let mul = u128::from(drops) * u128::from(num);
+            let den128 = u128::from(den);
+            let mut low = mul / den128;
+            let rem = mul - low * den128;
+            if rem != 0 {
+                if round_up && !negative {
+                    low += 1;
+                } else if !round_up && negative {
+                    low += 1;
+                }
+            }
+            let val = i64::try_from(low)
+                .map_err(|_| TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow))?;
+            Ok(STAmount::xrp_signed(if negative { -val } else { val })?)
+        }
+        STAmount::Mpt {
+            value,
+            negative,
+            mpt_id,
+        } => {
+            if num == 0 {
+                return Ok(STAmount::mpt(0, false, mpt_id)?);
+            }
+            let mul = u128::from(value) * u128::from(num);
+            let den128 = u128::from(den);
+            let mut low = mul / den128;
+            let rem = mul - low * den128;
+            if rem != 0 {
+                if round_up && !negative {
+                    low += 1;
+                } else if !round_up && negative {
+                    low += 1;
+                }
+            }
+            let abs = u64::try_from(low)
+                .map_err(|_| TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow))?;
+            Ok(STAmount::mpt(abs, negative, mpt_id)?)
+        }
+        STAmount::Iou {
+            value,
+            currency,
+            issuer,
+        } => {
+            if num == 0 {
+                return Ok(STAmount::zero_iou(currency, issuer)?);
+            }
+            // Powers of 10 from 10^0 to 10^29 (`kPowerTable` in `IOUAmount.cpp:103-113`).
+            const POW10: [u128; 30] = {
+                let mut t = [1u128; 30];
+                let mut i = 1;
+                while i < 30 {
+                    t[i] = t[i - 1] * 10;
+                    i += 1;
+                }
+                t
+            };
+            // `kLoG10Ceil(v)`: smallest index `i` such that `POW10[i] >= v`.
+            let log10_ceil = |v: u128| -> usize { POW10.partition_point(|&p| p < v) };
+            // `kFl64 = floor(log10(i64::MAX)) = 18`.
+            const K_FL64: usize = 18;
+
+            let neg = value.negative;
+            let den128 = u128::from(den);
+            let mul = u128::from(value.mantissa) * u128::from(num);
+            let mut low = mul / den128;
+            let mut rem = mul - low * den128;
+            let mut exponent = i32::from(value.exponent);
+
+            if rem != 0 {
+                let ceil_low = log10_ceil(low);
+                if K_FL64 > ceil_low {
+                    let room_to_grow = K_FL64 - ceil_low;
+                    exponent -= room_to_grow as i32;
+                    low *= POW10[room_to_grow];
+                    rem *= POW10[room_to_grow];
+                }
+                let add_rem = rem / den128;
+                low += add_rem;
+                rem -= add_rem * den128;
+            }
+
+            let mut has_rem = rem != 0;
+            let ceil_low = log10_ceil(low);
+            if ceil_low > K_FL64 {
+                let must_shrink = ceil_low - K_FL64;
+                let sav = low;
+                exponent += must_shrink as i32;
+                low /= POW10[must_shrink];
+                if !has_rem {
+                    has_rem = sav != low * POW10[must_shrink];
+                }
+            }
+
+            let mut mantissa = i64::try_from(low)
+                .map_err(|_| TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow))?;
+            if neg {
+                mantissa = -mantissa;
+            }
+
+            let issue = Issue::Iou { currency, issuer };
+            let result = crate::tx::amm_math::Number::new(mantissa, exponent)?
+                .to_stamount(issue, xrpl_codec::RoundingMode::ToNearest)?;
+
+            if has_rem {
+                const K_MIN_MANTISSA: u64 = 1_000_000_000_000_000;
+                const K_MIN_EXPONENT: i32 = -96;
+                if round_up && !neg {
+                    if result.is_zero() {
+                        return Ok(STAmount::iou_from_u64(
+                            K_MIN_MANTISSA,
+                            K_MIN_EXPONENT,
+                            false,
+                            currency,
+                            issuer,
+                        )?);
+                    }
+                    if let STAmount::Iou { value: rv, .. } = result {
+                        return Ok(STAmount::iou_from_u64(
+                            rv.mantissa + 1,
+                            i32::from(rv.exponent),
+                            false,
+                            currency,
+                            issuer,
+                        )?);
+                    }
+                }
+                if !round_up && neg {
+                    if result.is_zero() {
+                        return Ok(STAmount::iou_from_u64(
+                            K_MIN_MANTISSA,
+                            K_MIN_EXPONENT,
+                            true,
+                            currency,
+                            issuer,
+                        )?);
+                    }
+                    if let STAmount::Iou { value: rv, .. } = result {
+                        return Ok(STAmount::iou_from_u64(
+                            rv.mantissa + 1,
+                            i32::from(rv.exponent),
+                            true,
+                            currency,
+                            issuer,
+                        )?);
+                    }
+                }
+            }
+
+            Ok(result)
+        }
+    }
+}
+
 /// Multiplies `amount` by a billionths `rate` (`QUALITY_ONE = 1_000_000_000`),
 /// short-circuiting on `QUALITY_ONE` or `0`.
 pub fn multiply_rate(

@@ -27,11 +27,35 @@ use crate::flags::{
 const LSF_ACCEPTED: u32 = 0x0001_0000;
 use crate::helpers::{
     account_funds, account_holds, account_holds_mpt, can_mpt_trade, can_mpt_transfer,
-    credit_balance, credit_limit, divide_rate, is_deep_frozen, is_mpt_authorized, is_mpt_frozen,
-    is_mpt_global_frozen, is_mpt_individual_frozen, mpt_transfer_rate, multiply_rate, offer_delete,
+    credit_balance, credit_limit, is_deep_frozen, is_mpt_authorized, is_mpt_frozen,
+    is_mpt_global_frozen, is_mpt_individual_frozen, mpt_transfer_rate, mul_ratio, offer_delete,
     read_account, ripple_credit, transfer_rate, xrp_liquid_apply, FreezeHandling,
     SpendableHandling, QUALITY_ONE,
 };
+
+#[inline]
+fn multiply_rate(
+    amount: &STAmount,
+    rate: u32,
+    round_up: bool,
+) -> Result<STAmount, TxEngineError> {
+    if rate == 0 || rate == QUALITY_ONE || amount.is_zero() {
+        return Ok(*amount);
+    }
+    mul_ratio(amount, rate, QUALITY_ONE, round_up)
+}
+
+#[inline]
+fn divide_rate(
+    amount: &STAmount,
+    rate: u32,
+    round_up: bool,
+) -> Result<STAmount, TxEngineError> {
+    if rate == 0 || rate == QUALITY_ONE || amount.is_zero() {
+        return Ok(*amount);
+    }
+    mul_ratio(amount, QUALITY_ONE, rate, round_up)
+}
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::tx::amm::{amm_pool_holds, get_trading_fee, is_issue_frozen_for_acct};
