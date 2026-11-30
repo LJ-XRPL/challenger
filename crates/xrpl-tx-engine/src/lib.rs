@@ -80,5 +80,5 @@ pub use tx::{
 };
 pub use view::{
     ApplyResult, ApplyView, DeferredCredits, IouAdjustment, IouCreditEntry, OpenView,
-    PaymentSandbox, PaymentSandboxCommit, ReadView, Sandbox, SandboxCommit,
+    PaymentSandbox, PaymentSandboxCommit, ReadView, Sandbox, SandboxCommit, StateBacking,
 };

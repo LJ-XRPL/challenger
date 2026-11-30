@@ -417,11 +417,27 @@ pub struct ApplyResult {
     pub tx_id: Hash256,
 }
 
-/// Concrete `SHAMap`-backed ledger view (`rippled::OpenView` / `Ledger`).
+/// Read-only external backing store for an [`OpenView`] state tree (for example,
+/// Bonneville `FlatState`), eliminating the need to hold a full in-RAM `SHAMap`.
+pub trait StateBacking: Send + Sync + std::fmt::Debug {
+    /// Reads the raw serialized SLE bytes stored at `key`, or `Ok(None)` if absent.
+    fn get(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, TxEngineError>;
+    /// Returns the smallest state key strictly greater than `key` (and strictly less
+    /// than `limit`, if `Some`).
+    fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Option<[u8; 32]>;
+    /// Returns the 32-byte state tree root hash of this backing snapshot.
+    fn root_hash(&self) -> [u8; 32];
+}
+
+/// Concrete `SHAMap`- or [`StateBacking`]-backed ledger view (`rippled::OpenView` / `Ledger`).
 #[derive(Debug)]
 pub struct OpenView {
     header: LedgerHeader,
     state_map: SHAMap,
+    /// Optional external state backing (e.g. Bonneville `FlatState`). When `Some`,
+    /// base reads/scans dispatch here instead of `state_map` and mutations stay in
+    /// `sle_cache` / `dirty_keys`.
+    backing: Option<Arc<dyn StateBacking>>,
     tx_map: SHAMap,
     tx_ids: HashSet<[u8; 32]>,
     tx_count: u32,
@@ -445,6 +461,7 @@ impl Clone for OpenView {
         Self {
             header: self.header.clone(),
             state_map: self.state_map.clone(),
+            backing: self.backing.clone(),
             tx_map: self.tx_map.clone(),
             tx_ids: self.tx_ids.clone(),
             tx_count: self.tx_count,
@@ -487,6 +504,7 @@ impl OpenView {
         Self {
             header,
             state_map: SHAMap::new(SHAMapKind::State),
+            backing: None,
             tx_map: SHAMap::new(tx_kind),
             tx_ids: HashSet::new(),
             tx_count: 0,
@@ -524,6 +542,110 @@ impl OpenView {
         Self::new_child(parent_header, parent_state_map, rules, fees, false)
     }
 
+    /// Creates a new open child ledger backed directly by an external [`StateBacking`]
+    /// (such as Bonneville `FlatState`) without holding an in-RAM state `SHAMap`.
+    #[must_use]
+    pub fn new_open_backed(
+        parent_header: &LedgerHeader,
+        backing: Arc<dyn StateBacking>,
+        rules: Rules,
+        fees: FeeSettings,
+    ) -> Self {
+        Self::new_child_backed(parent_header, backing, rules, fees, true)
+    }
+
+    /// Creates a new closing ledger backed directly by an external [`StateBacking`]
+    /// (such as Bonneville `FlatState`) without holding an in-RAM state `SHAMap`.
+    #[must_use]
+    pub fn new_closing_backed(
+        parent_header: &LedgerHeader,
+        backing: Arc<dyn StateBacking>,
+        rules: Rules,
+        fees: FeeSettings,
+    ) -> Self {
+        Self::new_child_backed(parent_header, backing, rules, fees, false)
+    }
+
+    fn new_child_backed(
+        parent_header: &LedgerHeader,
+        backing: Arc<dyn StateBacking>,
+        rules: Rules,
+        fees: FeeSettings,
+        open: bool,
+    ) -> Self {
+        let header = LedgerHeader {
+            ledger_seq: parent_header.ledger_seq.saturating_add(1),
+            drops: parent_header.drops,
+            parent_hash: parent_header.hash,
+            tx_hash: [0u8; 32],
+            account_hash: backing.root_hash(),
+            parent_close_time: parent_header.close_time,
+            close_time: parent_header
+                .close_time
+                .saturating_add(u32::from(parent_header.close_time_resolution)),
+            close_time_resolution: parent_header.close_time_resolution,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: false,
+        };
+        let tx_kind = if open {
+            SHAMapKind::TransactionNoMeta
+        } else {
+            SHAMapKind::TransactionWithMeta
+        };
+        Self {
+            header,
+            state_map: SHAMap::new(SHAMapKind::State),
+            backing: Some(backing),
+            tx_map: SHAMap::new(tx_kind),
+            tx_ids: HashSet::new(),
+            tx_count: 0,
+            rules,
+            fees,
+            open,
+            read_tracker: None,
+            sle_cache: HashMap::new(),
+            read_cache: Mutex::new(HashMap::new()),
+            deferred_flush: true,
+            dirty_keys: BTreeSet::new(),
+        }
+    }
+
+    /// Wraps an external [`StateBacking`] and `tx_map` into an `OpenView`.
+    #[must_use]
+    pub fn from_backing(
+        header: LedgerHeader,
+        backing: Arc<dyn StateBacking>,
+        tx_map: SHAMap,
+        rules: Rules,
+        fees: FeeSettings,
+        open: bool,
+    ) -> Self {
+        let mut tx_ids = HashSet::new();
+        let mut tx_count = 0u32;
+        for (k, _) in tx_map.iter() {
+            tx_ids.insert(*k);
+            tx_count = tx_count.saturating_add(1);
+        }
+        Self {
+            header,
+            state_map: SHAMap::new(SHAMapKind::State),
+            backing: Some(backing),
+            tx_map,
+            tx_ids,
+            tx_count,
+            rules,
+            fees,
+            open,
+            read_tracker: None,
+            sle_cache: HashMap::new(),
+            read_cache: Mutex::new(HashMap::new()),
+            deferred_flush: true,
+            dirty_keys: BTreeSet::new(),
+        }
+    }
+
     fn new_child(
         parent_header: &LedgerHeader,
         parent_state_map: &SHAMap,
@@ -556,6 +678,7 @@ impl OpenView {
         Self {
             header,
             state_map,
+            backing: None,
             tx_map: SHAMap::new(tx_kind),
             tx_ids: HashSet::new(),
             tx_count: 0,
@@ -589,6 +712,7 @@ impl OpenView {
         Self {
             header,
             state_map,
+            backing: None,
             tx_map,
             tx_ids,
             tx_count,
@@ -633,9 +757,46 @@ impl OpenView {
         Ok(())
     }
 
+    fn base_get(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, TxEngineError> {
+        if let Some(backing) = &self.backing {
+            backing.get(key)
+        } else {
+            Ok(self.state_map.try_get(key)?.map(ToOwned::to_owned))
+        }
+    }
+
+    fn base_succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
+        if let Some(backing) = &self.backing {
+            backing.succ(key, limit)
+        } else {
+            self.state_map.succ(key, limit)
+        }
+    }
+
+    /// Returns `true` if this view is backed by an external [`StateBacking`].
+    #[must_use]
+    pub fn is_externally_backed(&self) -> bool {
+        self.backing.is_some()
+    }
+
+    /// Serializes and returns all buffered state mutations `(key, Some(blob) | None)`
+    /// accumulated in this view, sorted ascending by key.
+    pub fn take_dirty_changes(&mut self) -> Result<Vec<([u8; 32], Option<Vec<u8>>)>, TxEngineError> {
+        let dirty = std::mem::take(&mut self.dirty_keys);
+        let mut out = Vec::with_capacity(dirty.len());
+        for key in dirty {
+            match self.sle_cache.get(&key) {
+                Some(Some(sle)) => out.push((key.0, Some(serialize(sle)?))),
+                Some(None) => out.push((key.0, None)),
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
     /// Flushes any deferred SLE mutations from `sle_cache` into `state_map`.
     pub fn flush_state(&mut self) -> Result<(), TxEngineError> {
-        if self.dirty_keys.is_empty() {
+        if self.backing.is_some() || self.dirty_keys.is_empty() {
             return Ok(());
         }
         let dirty = std::mem::take(&mut self.dirty_keys);
@@ -736,7 +897,7 @@ impl OpenView {
             let existed = match self.sle_cache.get(key) {
                 Some(Some(_)) => true,
                 Some(None) => false,
-                None => self.state_map.try_get(key.as_bytes())?.is_some(),
+                None => self.base_get(key.as_bytes())?.is_some(),
             };
             self.sle_cache.insert(*key, None);
             self.dirty_keys.insert(*key);
@@ -778,6 +939,26 @@ impl OpenView {
     /// Burns `drops` from `LedgerHeader.drops`.
     pub fn raw_destroy_xrp(&mut self, drops: u64) {
         self.header.drops = self.header.drops.saturating_sub(drops);
+    }
+
+    /// Finalizes the header using an externally computed `account_hash` (e.g. from
+    /// Bonneville `FlatState::preview_root_at`) without touching `self.state_map`.
+    pub fn close_with_account_hash(
+        &mut self,
+        close_time: u32,
+        close_time_resolution: u8,
+        close_flags: u8,
+        account_hash: [u8; 32],
+    ) -> LedgerHeader {
+        self.header.close_time = close_time;
+        self.header.close_time_resolution = close_time_resolution;
+        self.header.close_flags = close_flags;
+        self.header.account_hash = account_hash;
+        self.header.tx_hash = self.tx_map.root_hash();
+        self.header.accepted = true;
+        self.header.update_hash();
+        self.open = false;
+        self.header.clone()
     }
 
     /// Finalizes `account_hash`, `tx_hash`, `close_time`, `close_flags`, and `hash`,
@@ -872,13 +1053,13 @@ impl ReadView for OpenView {
                 return Ok(Some(sle.clone()));
             }
         }
-        let Some(bytes) = self.state_map.try_get(keylet.key.as_bytes())? else {
+        let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
             if let Ok(mut rc) = self.read_cache.lock() {
                 rc.insert(keylet.key, None);
             }
             return Ok(None);
         };
-        let sle = STObject::from_bytes(bytes)?;
+        let sle = STObject::from_bytes(&bytes)?;
         if let Ok(mut rc) = self.read_cache.lock() {
             rc.insert(keylet.key, Some(sle.clone()));
         }
@@ -919,7 +1100,7 @@ impl ReadView for OpenView {
             }
             return Ok(true);
         }
-        let Some(bytes) = self.state_map.try_get(keylet.key.as_bytes())? else {
+        let Some(bytes) = self.base_get(keylet.key.as_bytes())? else {
             return Ok(false);
         };
         if keylet.entry_type == LedgerEntryType::Any {
@@ -944,8 +1125,7 @@ impl ReadView for OpenView {
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
         if !self.deferred_flush || self.dirty_keys.is_empty() {
             return self
-                .state_map
-                .succ(key.as_bytes(), limit.map(Hash256::as_bytes))
+                .base_succ(key.as_bytes(), limit.map(Hash256::as_bytes))
                 .map(Hash256);
         }
         let upper = match limit {
@@ -960,10 +1140,7 @@ impl ReadView for OpenView {
 
         let mut base_cand = None;
         let mut cursor = *key;
-        while let Some(next_raw) = self
-            .state_map
-            .succ(cursor.as_bytes(), limit.map(Hash256::as_bytes))
-        {
+        while let Some(next_raw) = self.base_succ(cursor.as_bytes(), limit.map(Hash256::as_bytes)) {
             let next = Hash256(next_raw);
             if matches!(self.sle_cache.get(&next), Some(None)) {
                 cursor = next;

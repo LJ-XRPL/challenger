@@ -388,6 +388,163 @@ impl FlatState {
         }
     }
 
+    /// Serves a tree node by its hash in `NodeStore`-prefixed format
+    /// (`MIN\0` + 512 bytes for inner nodes, `MLN\0` + `blob || key` for state leaves).
+    /// Which nodes can be found depends on [`HashIndexMode`]; unknown hashes return `Ok(None)`.
+    pub fn node_by_hash_prefixed(&self, hash: &Hash) -> Result<Option<Vec<u8>>, FlatStateError> {
+        if self.cfg.hash_index == HashIndexMode::Off || *hash == ZERO_HASH {
+            return Ok(None);
+        }
+        match self.index.find(&self.arena, hash) {
+            None => Ok(None),
+            Some(Indexed::Inner(n)) => {
+                let children = self.arena.child_hashes(n);
+                let mut out = Vec::with_capacity(4 + 16 * 32);
+                out.extend_from_slice(b"MIN\0");
+                for h in &children {
+                    out.extend_from_slice(h);
+                }
+                Ok(Some(out))
+            }
+            Some(Indexed::Leaf(l)) => {
+                let rec = self.log.read(self.arena.leaf_loc(l))?;
+                if rec.is_tombstone() {
+                    return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                }
+                let key = rec.key;
+                let blob = rec.into_blob();
+                let mut out = Vec::with_capacity(4 + blob.len() + 32);
+                out.extend_from_slice(b"MLN\0");
+                out.extend_from_slice(&blob);
+                out.extend_from_slice(&key);
+                Ok(Some(out))
+            }
+        }
+    }
+
+    /// Visits every state leaf `(key, blob)` in retained ledger `seq` in ascending
+    /// key order. Returns `Ok(true)` if `seq` is retained, or `Ok(false)` if not.
+    pub fn visit_leaves_at<F>(&self, seq: u32, mut f: F) -> Result<bool, FlatStateError>
+    where
+        F: FnMut(Key, Vec<u8>) -> Result<(), FlatStateError>,
+    {
+        let Some(v) = self.version(seq) else {
+            return Ok(false);
+        };
+        if v.root == NIL {
+            return Ok(true);
+        }
+        let mut stack: Vec<(u32, usize)> = Vec::with_capacity(64);
+        stack.push((v.root, 0));
+        while let Some((node, branch)) = stack.last_mut() {
+            if *branch >= 16 {
+                stack.pop();
+                continue;
+            }
+            let b = *branch;
+            *branch += 1;
+            match self.arena.inner(*node).branch(b) {
+                Slot::Empty => {}
+                Slot::Inner(child) => stack.push((child, 0)),
+                Slot::Leaf(l) => {
+                    let rec = self.log.read(self.arena.leaf_loc(l))?;
+                    if rec.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    f(rec.key, rec.into_blob())?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Computes the exact state root hash that would result from applying `changes`
+    /// on top of retained ledger `parent_seq`, without writing to disk or mutating
+    /// any retained version. Returns `Ok(None)` if `parent_seq` is not retained.
+    pub fn preview_root_at(
+        &mut self,
+        parent_seq: u32,
+        changes: &[(Key, Option<Vec<u8>>)],
+    ) -> Result<Option<Hash>, FlatStateError> {
+        let Some(parent_root) = self.version(parent_seq).map(|v| v.root) else {
+            return Ok(None);
+        };
+        if changes.is_empty() {
+            return Ok(Some(self.hash_of_root(parent_root)));
+        }
+
+        let mut order: Vec<usize> = (0..changes.len()).collect();
+        order.sort_unstable_by(|a, b| changes[*a].0.cmp(&changes[*b].0));
+        for w in order.windows(2) {
+            if changes[w[0]].0 == changes[w[1]].0 {
+                return Err(FlatStateError::invalid("duplicate key in ledger changes"));
+            }
+        }
+        for (_, value) in changes {
+            if let Some(blob) = value {
+                if blob.is_empty() || blob.len() > MAX_BLOB_LEN {
+                    return Err(FlatStateError::invalid(format!(
+                        "object blob of {} bytes is not storable",
+                        blob.len()
+                    )));
+                }
+            }
+        }
+
+        let keys: Vec<Key> = order.iter().map(|&i| changes[i].0).collect();
+        let hits = self.resolve_hits(parent_root, &keys)?;
+        let hash_one = |&i: &usize| -> Option<Hash> {
+            let (key, value) = &changes[i];
+            value
+                .as_ref()
+                .map(|blob| compute_leaf_hash(SHAMapKind::State, key, blob))
+        };
+        let hashes: Vec<Option<Hash>> = if order.len() >= PAR_MIN_OPS {
+            order.par_iter().with_min_len(16).map(hash_one).collect()
+        } else {
+            order.iter().map(hash_one).collect()
+        };
+
+        // Dummy non-zero location for temporary preview leaves (freed immediately below).
+        let dummy_loc = Loc::new(1, SEG_HEADER_LEN, padded_len(0));
+        let mut ops: Vec<LeafOp> = Vec::with_capacity(order.len());
+        for ((&i, hit), hash) in order.iter().zip(&hits).zip(&hashes) {
+            let (key, value) = &changes[i];
+            let prev = match hit {
+                Some((_, k, loc)) if k == key => Some(*loc),
+                _ => None,
+            };
+            let op_hit = hit.map(|(l, k, _)| (l, k));
+            match value {
+                Some(_) => {
+                    ops.push(LeafOp {
+                        key: *key,
+                        new: Some((hash.expect("hash for put"), dummy_loc)),
+                        hit: op_hit,
+                    });
+                }
+                None => {
+                    if prev.is_none() {
+                        continue;
+                    }
+                    ops.push(LeafOp {
+                        key: *key,
+                        new: None,
+                        hit: op_hit,
+                    });
+                }
+            }
+        }
+        if ops.is_empty() {
+            return Ok(Some(self.hash_of_root(parent_root)));
+        }
+
+        let out = self.arena.apply(parent_root, &ops);
+        let root_hash = self.hash_of_root(out.root);
+        self.rollback_apply(&out, None);
+        Ok(Some(root_hash))
+    }
+
     // ---- stats / sync -------------------------------------------------------
 
     /// Current size and memory figures.
@@ -1179,6 +1336,58 @@ mod tests {
         assert_eq!(st.log.active, active_before);
         assert_eq!(st.log.ids().len(), 1);
         assert_eq!(list_segment_files(&dir).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_root_visit_leaves_and_node_by_hash_prefixed() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-preview-visit-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::Never;
+        cfg.hash_index = HashIndexMode::Full;
+        let mut st = FlatState::create(cfg).unwrap();
+
+        let k1 = [0x10u8; 32];
+        let k2 = [0x20u8; 32];
+        let k3 = [0x30u8; 32];
+        let v1 = vec![0xAA; 40];
+        let v2 = vec![0xBB; 48];
+        let v3 = vec![0xCC; 36];
+
+        let r1 = st
+            .apply_ledger(1, &[], &[(k1, Some(v1.clone())), (k2, Some(v2.clone()))])
+            .unwrap();
+
+        // Preview ledger 2 (modify k2, insert k3, delete k1) without mutating seq 1.
+        let changes = vec![(k1, None), (k2, Some(v3.clone())), (k3, Some(v1.clone()))];
+        let preview_r2 = st.preview_root_at(1, &changes).unwrap().unwrap();
+        assert_eq!(st.latest_seq(), 1);
+        assert_eq!(st.root_hash(), r1);
+
+        // Committing the exact same changes produces the exact previewed root.
+        let actual_r2 = st.apply_ledger(2, &[], &changes).unwrap();
+        assert_eq!(actual_r2, preview_r2);
+
+        // visit_leaves_at yields leaves in strictly ascending key order.
+        let mut leaves = Vec::new();
+        assert!(st
+            .visit_leaves_at(2, |k, v| {
+                leaves.push((k, v));
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(leaves, vec![(k2, v3), (k3, v1)]);
+
+        // node_by_hash_prefixed returns a valid MIN\0 root node that decodes cleanly.
+        let root_prefixed = st.node_by_hash_prefixed(&actual_r2).unwrap().unwrap();
+        assert!(root_prefixed.starts_with(b"MIN\0"));
+        let decoded = xrpl_shamap::DecodedNode::from_prefixed_bytes(&root_prefixed).unwrap();
+        assert_eq!(decoded.hash(), actual_r2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

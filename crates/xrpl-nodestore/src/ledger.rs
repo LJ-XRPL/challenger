@@ -124,6 +124,83 @@ pub fn save_ledger_with_base(
     Ok(written)
 }
 
+/// Persists only a closed ledger's `tx_map`, `HotLedger` header, and `seq -> hash`
+/// mapping into `store` (skipping `state_map` nodes when account state is owned by
+/// Bonneville `FlatState`), returning the number of [`NodeObject`]s written.
+pub fn save_ledger_header_and_tx_map(
+    store: &dyn NodeStore,
+    header: &LedgerHeader,
+    tx_map: &SHAMap,
+) -> Result<usize, NodeStoreError> {
+    let computed_hash = compute_ledger_header_hash(header);
+    if header.hash != computed_hash {
+        return Err(NodeStoreError::InvalidObject(format!(
+            "LedgerHeader hash mismatch: header has {}, computed {}",
+            hex::encode_upper(header.hash),
+            hex::encode_upper(computed_hash)
+        )));
+    }
+    if tx_map.kind() != SHAMapKind::TransactionWithMeta {
+        return Err(NodeStoreError::InvalidObject(format!(
+            "expected SHAMapKind::TransactionWithMeta for tx_map, got {:?}",
+            tx_map.kind()
+        )));
+    }
+    if !tx_map.is_complete() {
+        return Err(NodeStoreError::InvalidObject(
+            "cannot save incomplete tx_map".to_owned(),
+        ));
+    }
+    let tx_root = tx_map.root_hash();
+    if header.tx_hash != tx_root {
+        return Err(NodeStoreError::InvalidObject(format!(
+            "header tx_hash {} does not match tx_map root {}",
+            hex::encode_upper(header.tx_hash),
+            hex::encode_upper(tx_root)
+        )));
+    }
+
+    let mut batch = Vec::with_capacity(SAVE_BATCH_SIZE);
+    let mut written = 0usize;
+    store_shamap_objects_chunked(store, tx_map, None, &mut batch, &mut written)?;
+    batch.push(NodeObject::from_ledger_header(header));
+    store.store_batch(&batch)?;
+    written += batch.len();
+    batch.clear();
+
+    store.record_ledger_seq(header.ledger_seq, header.hash)?;
+
+    Ok(written)
+}
+
+/// Loads only the verified `LedgerHeader` and `tx_map` for `ledger_hash` from `store`,
+/// without touching `state_map` nodes (used when account state is loaded from Bonneville).
+pub fn load_ledger_header_and_tx_map(
+    store: &dyn NodeStore,
+    ledger_hash: &[u8; 32],
+) -> Result<Option<(LedgerHeader, SHAMap)>, NodeStoreError> {
+    let Some(obj) = store.fetch(ledger_hash)? else {
+        return Ok(None);
+    };
+    if obj.object_type != NodeObjectType::HotLedger {
+        return Err(NodeStoreError::UnexpectedObjectType {
+            expected: "HotLedger",
+            actual: obj.object_type,
+        });
+    }
+
+    let header = LedgerHeader::decode_prefixed(&obj.data, false)?;
+    if header.hash != *ledger_hash {
+        return Err(NodeStoreError::SHAMap(SHAMapError::HashMismatch {
+            expected: *ledger_hash,
+            actual: header.hash,
+        }));
+    }
+
+    let tx_map = load_shamap(store, SHAMapKind::TransactionWithMeta, header.tx_hash)?;
+    Ok(Some((header, tx_map)))
+}
+
 /// Loads a closed [`LedgerSnapshot`] by `ledger_hash`, returning `Ok(None)` if
 /// the `HotLedger` object is not present in `store`.
 ///

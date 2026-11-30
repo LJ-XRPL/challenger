@@ -629,7 +629,7 @@ impl SyncEngine {
             );
         }
 
-        if req.parsed_node_ids().is_err() {
+        let Ok(node_ids) = req.parsed_node_ids() else {
             return GetLedgerReply::Ready(TMLedgerData {
                 ledger_hash: hash,
                 ledger_seq: header.ledger_seq,
@@ -638,6 +638,62 @@ impl SyncEngine {
                 request_cookie: cookie,
                 error: Some(TMReplyError::ReBadRequest),
             });
+        };
+
+        // Fast path: serve `LiAsNode` directly from Bonneville `FlatState` in RAM/log
+        // without hydrating a 20M-node `SHAMap` or offloading to a worker thread.
+        if req.itype == TMLedgerInfoType::LiAsNode && ledger_mgr.flat_retains_header(&header) {
+            let mut nodes = Vec::with_capacity(node_ids.len());
+            for nid in &node_ids {
+                let raw = nid.to_bytes();
+                let mut path = [0u8; 32];
+                path.copy_from_slice(&raw[..32]);
+                let b_id = xrpl_bonneville::NodeId {
+                    depth: raw[32],
+                    path,
+                };
+                if let Some(nodedata) = ledger_mgr.flat_node_by_id(&header, &b_id) {
+                    nodes.push(xrpl_overlay::TMLedgerNode::from_shamap_node(
+                        nid, nodedata, use_v2_3,
+                    ));
+                }
+            }
+            return GetLedgerReply::Ready(TMLedgerData {
+                ledger_hash: hash,
+                ledger_seq: header.ledger_seq,
+                info_type: req.itype,
+                error: nodes.is_empty().then_some(TMReplyError::ReNoNode),
+                nodes,
+                request_cookie: cookie,
+            });
+        }
+
+        // Fast path: serve `LiTxNode` from the lightweight resident `flat_tx_cache`.
+        if req.itype == TMLedgerInfoType::LiTxNode {
+            if let Some(tx_map) = ledger_mgr.get_resident_tx_map(&hash) {
+                let depth = req.query_depth.unwrap_or(0);
+                return GetLedgerReply::Ready(
+                    match TMLedgerData::from_shamap_nodes(
+                        hash,
+                        header.ledger_seq,
+                        req.itype,
+                        &tx_map,
+                        &node_ids,
+                        depth,
+                        use_v2_3,
+                    ) {
+                        Ok(data) => data.with_request_cookie(cookie),
+                        Err(_) => TMLedgerData {
+                            ledger_hash: hash,
+                            ledger_seq: header.ledger_seq,
+                            info_type: req.itype,
+                            nodes: Vec::new(),
+                            request_cookie: cookie,
+                            error: Some(TMReplyError::ReNoNode),
+                        },
+                    },
+                );
+            }
         }
 
         GetLedgerReply::Offload {

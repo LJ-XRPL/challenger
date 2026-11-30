@@ -455,6 +455,9 @@ impl PortConfig {
 pub struct NodeDbConfig {
     /// Backend type. `bonneville` is the store this node opens. `NuDB` and `RocksDB` are not opened.
     pub db_type: String,
+    /// State persistence mode (`bonneville` = Bonneville owns state_map and FileNodeStore stores
+    /// only headers + tx_map; `dual` = write state_map to both Bonneville and FileNodeStore).
+    pub state_store: String,
     /// Directory path for node objects (`nodes.log`, `nodes.idx`).
     pub path: Option<PathBuf>,
     /// Online deletion retention count.
@@ -469,6 +472,7 @@ impl Default for NodeDbConfig {
     fn default() -> Self {
         Self {
             db_type: "bonneville".to_owned(),
+            state_store: "bonneville".to_owned(),
             path: None,
             online_delete: None,
             advisory_delete: false,
@@ -1092,6 +1096,15 @@ fn parse_node_db(lines: &[String], base_dir: &Path) -> Result<NodeDbConfig, Vali
         let (key, val) = parse_kv_line("node_db", line)?;
         match key {
             "type" => cfg.db_type = val.to_owned(),
+            "state_store" => {
+                let lower = val.trim().to_ascii_lowercase();
+                if lower != "bonneville" && lower != "dual" {
+                    return Err(ValidatorError::Config(format!(
+                        "[node_db] invalid state_store `{val}` (expected bonneville or dual)"
+                    )));
+                }
+                cfg.state_store = lower;
+            }
             "path" => {
                 if val.is_empty() {
                     return Err(ValidatorError::Config(
