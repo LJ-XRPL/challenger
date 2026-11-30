@@ -56,6 +56,10 @@ use crate::tx_queue::TxQueue;
 use crate::validator_list::{fetch_periodically, ValidatorList};
 
 const CONSENSUS_TICK_MS: u64 = 50;
+/// Canonical RCPA `timer_entry` granularity (`rippled::ConsensusParms::ledgerGRANULARITY = 1s`).
+/// Sync/hedge retries still run on the 50ms event-loop tick while avalanche round counters
+/// advance once per second so `av_min_rounds` (2s) and `av_stalled_rounds` (4s) match `rippled`.
+const CONSENSUS_TIMER_GRANULARITY_MS: u64 = 1_000;
 const STANDALONE_TX_BATCH_MS: u64 = 250;
 const STANDALONE_IDLE_CLOSE_MS: u64 = 2_000;
 const PEER_RECONNECT_INTERVAL_MS: u64 = 1_500;
@@ -1012,6 +1016,7 @@ impl ValidatorNode {
             event_loop_max_stall_ms: 0,
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
+            last_consensus_tick_ms: None,
             wrong_ledger_switches_total: 0,
         };
 
@@ -1083,6 +1088,7 @@ struct NodeRuntime {
     event_loop_max_stall_ms: u64,
     event_loop_stalls: BTreeMap<String, u64>,
     last_close_ledger_ms: u64,
+    last_consensus_tick_ms: Option<u64>,
     wrong_ledger_switches_total: u64,
 }
 
@@ -1460,9 +1466,15 @@ impl NodeRuntime {
             }
             return;
         }
-        self.refresh_flag_pseudo_txs();
-        let actions = self.engine.timer_entry(now_s, now_ms);
-        self.process_actions(actions).await;
+        let consensus_due = self
+            .last_consensus_tick_ms
+            .is_none_or(|prev| now_ms.saturating_sub(prev) >= CONSENSUS_TIMER_GRANULARITY_MS);
+        if consensus_due {
+            self.last_consensus_tick_ms = Some(now_ms);
+            self.refresh_flag_pseudo_txs();
+            let actions = self.engine.timer_entry(now_s, now_ms);
+            self.process_actions(actions).await;
+        }
         self.sync
             .poll_retries(now_ms, &self.ledger_mgr, &self.overlay)
             .await;
@@ -4211,6 +4223,7 @@ mod tests {
             event_loop_max_stall_ms: 0,
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
+            last_consensus_tick_ms: None,
             wrong_ledger_switches_total: 0,
         }
     }
