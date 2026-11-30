@@ -195,7 +195,7 @@ impl PreparedLedgerStore {
                         &metrics,
                     )?;
                 }
-                if flat_retained
+                if (flat_retained || !smap.is_complete())
                     && !dual_state_store
                     && !metrics.bonneville_disabled.load(Ordering::Relaxed)
                 {
@@ -1203,13 +1203,13 @@ impl LedgerManager {
     /// purely from Bonneville's in-RAM arena (zero disk I/O, zero `SHAMap` build),
     /// fetching only the ~200–2,000 changed nodes from peers in < 500 ms.
     #[must_use]
-    pub fn external_state_base(&self, target_seq: u32) -> Option<xrpl_shamap::ExternalBase> {
+    pub fn external_state_base(&self, _target_seq: u32) -> Option<xrpl_shamap::ExternalBase> {
         if self.dual_state_store || self.store_metrics.bonneville_disabled.load(Ordering::Relaxed) {
             return None;
         }
         let flat_lock = self.flat.as_ref()?;
         let tip_seq = flat_lock.lock().ok()?.latest_seq();
-        if tip_seq <= 1 || target_seq <= tip_seq {
+        if tip_seq <= 1 {
             return None;
         }
         let flat = Arc::clone(flat_lock);
