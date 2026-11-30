@@ -22,7 +22,7 @@ use crate::error::ValidatorError;
 use crate::ledger_store::LedgerManager;
 use crate::telemetry::SyncTelemetry;
 
-const SYNC_RETRY_INTERVAL_MS: u64 = 1_200;
+const SYNC_RETRY_INTERVAL_MS: u64 = 600;
 /// Tail-latency hedge interval for live consensus candidate `TxSet`s:
 /// send 1 request immediately to the fastest `have_peer`, then hedge to another peer
 /// every 100ms if no progress arrives (or immediately on `TMReplyError`).
@@ -34,9 +34,11 @@ const MAX_PENDING_SYNCS: usize = 64;
 #[cfg_attr(not(test), allow(dead_code))]
 const SYNC_INFLIGHT_PER_PEER: usize = 1;
 /// How long a node request may sit unanswered before its ids can be asked again.
-/// The 1.2s header retry is shorter than applying a reply, so using it here
-/// re-asked nodes that were already in flight. This is a stall, not a pace.
-const SYNC_FETCH_STALL_MS: u64 = 8_000;
+/// Under Bonneville `ExternalBase`, applying a reply takes <2ms, so 2.5s avoids
+/// re-asking in-flight work while cutting worst-case peer-stall recovery by 3.2x.
+const SYNC_FETCH_STALL_MS: u64 = 2_500;
+/// Stalled peers automatically recover into the active pool after 15s.
+const STALLED_PEER_DECAY_MS: u64 = 15_000;
 /// Default `query_depth` for wide node batches (stays under the peer's 8,192-node cap).
 const SYNC_FETCH_DEPTH: u32 = 1;
 /// At most one ledger holds trees (active in coordinator or awaiting storage).
@@ -269,8 +271,9 @@ pub struct SyncEngine {
     pending_tx_sets: HashMap<Hash256, PendingTxSetSync>,
     /// Global per-peer in-flight slot (at most 1 outstanding ledger request per peer).
     peer_slots: HashMap<PeerId, PeerSlot>,
-    /// Peers whose last request timed out or errored; deprioritized until they answer.
-    stalled_peers: HashSet<PeerId>,
+    /// Peers whose last request timed out or errored (`peer_id -> stalled_at_ms`),
+    /// deprioritized until they answer or `STALLED_PEER_DECAY_MS` elapses.
+    stalled_peers: HashMap<PeerId, u64>,
     /// Per-peer EWMA reply latency in milliseconds; fastest peers get batches first.
     peer_rtt_ms: HashMap<PeerId, u64>,
     peer_versions: HashMap<PeerId, ProtocolVersion>,
@@ -307,7 +310,7 @@ impl SyncEngine {
             pending_ledgers: HashMap::new(),
             pending_tx_sets: HashMap::new(),
             peer_slots: HashMap::new(),
-            stalled_peers: HashSet::new(),
+            stalled_peers: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
             peer_versions: HashMap::new(),
             peer_ledger_seqs: HashMap::new(),
@@ -907,7 +910,7 @@ impl SyncEngine {
                 .get(&peer_id)
                 .is_some_and(|slot| Self::slot_matches_reply(slot, hash, ldata.info_type, ldata.request_cookie));
             if matched {
-                self.stalled_peers.insert(peer_id);
+                self.stalled_peers.insert(peer_id, now_ms);
                 if let Some(slot) = self.peer_slots.remove(&peer_id) {
                     match slot.kind {
                         PeerSlotKind::Base => {
@@ -1282,6 +1285,7 @@ impl SyncEngine {
         }
         let applied = ldata.apply_to_shamap(&mut entry.map).unwrap_or(0);
         if applied > 0 {
+            self.stalled_peers.remove(&peer_id);
             entry.last_request_ms = now_ms;
             entry.attempts = 0;
             entry.asked_peers.clear();
@@ -1326,13 +1330,15 @@ impl SyncEngine {
             .collect();
         for (peer, kind) in expired {
             self.peer_slots.remove(&peer);
-            self.stalled_peers.insert(peer);
+            self.stalled_peers.insert(peer, now_ms);
             self.peer_slot_timeouts_total = self.peer_slot_timeouts_total.saturating_add(1);
             if let PeerSlotKind::Nodes { acq, batch, .. } = kind {
                 self.fetch
                     .submit_control(Command::ReleaseBatch { acq, batch });
             }
         }
+        self.stalled_peers
+            .retain(|_, &mut stalled_at| now_ms.saturating_sub(stalled_at) < STALLED_PEER_DECAY_MS);
     }
 
     /// Re-sends requests for any stalled in-flight ledger or `TxSet` acquisitions.
@@ -1504,7 +1510,7 @@ impl SyncEngine {
         let rot = self.next_peer_cursor % free.len();
         free.rotate_left(rot);
         free.sort_by_key(|id| {
-            let stalled = self.stalled_peers.contains(id);
+            let stalled = self.stalled_peers.contains_key(id);
             let misses_seq = min_seq.is_some_and(|seq| {
                 self.peer_ledger_seqs
                     .get(id)

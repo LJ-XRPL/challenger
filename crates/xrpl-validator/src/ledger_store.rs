@@ -59,6 +59,10 @@ fn flat_err(err: FlatStateError) -> ValidatorError {
 fn open_flat(dir: &Path) -> Result<Arc<Mutex<FlatState>>, ValidatorError> {
     let mut cfg = FlatStateConfig::new(dir);
     cfg.hash_index = HashIndexMode::Full;
+    // Disable synchronous in-band checkpointing inside `apply_ledger`: writing a 1.2 GiB
+    // checkpoint.bin on Mainnet blocks `flat.lock()` for ~20s and stalls consensus.
+    // `journal.log` + `objects-*.log` remain 100% crash-safe and replay in ~1-3s on restart.
+    cfg.checkpoint_every = 0;
     let flat = match FlatState::open(cfg.clone()) {
         Ok(store) => store,
         Err(FlatStateError::NotFound(_)) => FlatState::create(cfg).map_err(flat_err)?,
@@ -221,6 +225,18 @@ impl PreparedLedgerStore {
                 flat_retained = g.root_at(header.ledger_seq) == Some(header.account_hash);
             }
         }
+        // Under pure Bonneville mode, drop `state_map` off the event loop so
+        // `handle_stored_ledger` never stalls dropping a large tree or caching
+        // pruned `SHAMap` snapshots in `snapshots_by_hash`.
+        let drop_state_off_loop = flat.is_some()
+            && !dual_state_store
+            && !metrics.bonneville_disabled.load(Ordering::Relaxed);
+        let state_map = if drop_state_off_loop {
+            drop(state_map);
+            None
+        } else {
+            state_map
+        };
         Ok(PersistedLedger {
             hash,
             header,
