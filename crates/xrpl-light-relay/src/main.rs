@@ -332,7 +332,7 @@ struct AppState {
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
-    cookie_to_proof: Mutex<HashMap<u32, ProofKey>>,
+    cookie_to_proof: Mutex<HashMap<u32, (ProofKey, bool)>>,
     next_cookie: AtomicU64,
     proof_cache: RwLock<HashMap<ProofKey, (Instant, TMProofPathResponse)>>,
     proof_rr: AtomicUsize,
@@ -353,34 +353,17 @@ struct AppState {
 
 impl AppState {
     async fn check_proof_rate_limit(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let cutoff = now - Duration::from_secs(60);
-        let mut map = self.rate_limits.lock().await;
-        let bucket = map.entry(ip).or_default();
-        while bucket.front().is_some_and(|&t| t < cutoff) {
-            bucket.pop_front();
-        }
-        if bucket.len() >= self.config.max_proofs_per_min {
-            return false;
-        }
-        bucket.push_back(now);
-        true
+        check_rate_limit(
+            &self.rate_limits,
+            ip,
+            self.config.max_proofs_per_min,
+            Duration::from_secs(60),
+        )
+        .await
     }
 
     async fn check_submit_rate_limit(&self, ip: IpAddr) -> bool {
-        const MAX_SUBMITS_PER_MIN: usize = 10;
-        let now = Instant::now();
-        let cutoff = now - Duration::from_secs(60);
-        let mut map = self.submit_rate_limits.lock().await;
-        let bucket = map.entry(ip).or_default();
-        while bucket.front().is_some_and(|&t| t < cutoff) {
-            bucket.pop_front();
-        }
-        if bucket.len() >= MAX_SUBMITS_PER_MIN {
-            return false;
-        }
-        bucket.push_back(now);
-        true
+        check_rate_limit(&self.submit_rate_limits, ip, 10, Duration::from_secs(60)).await
     }
 
     async fn record_header(&self, hash: Hash256, seq: u32, frame: Arc<Vec<u8>>) {
@@ -439,6 +422,62 @@ impl AppState {
         }
         guard.push_back(addr);
     }
+}
+
+async fn check_rate_limit(
+    map: &Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    ip: IpAddr,
+    max: usize,
+    window: Duration,
+) -> bool {
+    check_rate_limit_at(&mut *map.lock().await, ip, max, window, Instant::now())
+}
+
+fn check_rate_limit_at(
+    map: &mut HashMap<IpAddr, VecDeque<Instant>>,
+    ip: IpAddr,
+    max: usize,
+    window: Duration,
+    now: Instant,
+) -> bool {
+    let cutoff = now.checked_sub(window).unwrap_or(now);
+    if map.len() > 8192 {
+        map.retain(|_, q| {
+            while q.front().is_some_and(|&t| t < cutoff) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+    }
+    let bucket = map.entry(ip).or_default();
+    while bucket.front().is_some_and(|&t| t < cutoff) {
+        bucket.pop_front();
+    }
+    if bucket.len() >= max {
+        return false;
+    }
+    bucket.push_back(now);
+    true
+}
+
+fn should_request_header(requested: &mut HashMap<Hash256, Instant>, hash: Hash256) -> bool {
+    const COOLDOWN: Duration = Duration::from_secs(5);
+    const CAP: usize = 512;
+    let now = Instant::now();
+    if requested
+        .get(&hash)
+        .is_some_and(|t| now.duration_since(*t) < COOLDOWN)
+    {
+        return false;
+    }
+    if requested.len() >= CAP {
+        requested.retain(|_, t| now.duration_since(*t) < COOLDOWN);
+        if requested.len() >= CAP {
+            requested.clear();
+        }
+    }
+    requested.insert(hash, now);
+    true
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
@@ -667,7 +706,7 @@ async fn run_overlay_loop(
 ) {
     let mut seen_validations: VecDeque<Hash256> = VecDeque::with_capacity(DEDUP_CAPACITY);
     let mut seen_set: HashSet<Hash256> = HashSet::with_capacity(DEDUP_CAPACITY);
-    let mut requested_headers: HashSet<Hash256> = HashSet::new();
+    let mut requested_headers: HashMap<Hash256, Instant> = HashMap::new();
 
     while let Some(event) = event_rx.recv().await {
         match event {
@@ -729,10 +768,7 @@ async fn run_overlay_loop(
                         // Peek at the ledger hash in the validation so we can fetch its raw header.
                         if let Ok(obj) = deserialize_with_options(&val.validation, false) {
                             if let Some(lh) = obj.get_h256(&sf::LEDGER_HASH) {
-                                if requested_headers.len() > 512 {
-                                    requested_headers.clear();
-                                }
-                                if requested_headers.insert(lh) {
+                                if should_request_header(&mut requested_headers, lh) {
                                     request_ledger_header(&state.overlay, peer_id, lh).await;
                                 }
                             }
@@ -773,14 +809,19 @@ async fn run_overlay_loop(
                         TMLedgerInfoType::LiAsNode | TMLedgerInfoType::LiTxNode
                     ) {
                         if let Some(cookie) = data.request_cookie {
-                            let maybe_key = state.cookie_to_proof.lock().await.remove(&cookie);
-                            if let Some(proof_key) = maybe_key {
+                            let entry = state.cookie_to_proof.lock().await.get(&cookie).copied();
+                            if let Some((proof_key, has_fallback)) = entry {
                                 let mut resp = ledger_data_to_proof_response(proof_key, data);
+                                let is_usable = resp.error.is_none() && !resp.path.is_empty();
+                                if !is_usable && has_fallback {
+                                    continue;
+                                }
+                                state.cookie_to_proof.lock().await.remove(&cookie);
                                 if resp.ledger_header.is_none() {
                                     resp.ledger_header =
                                         state.get_cached_header_raw(&proof_key.0).await;
                                 }
-                                if resp.error.is_none() && !resp.path.is_empty() {
+                                if is_usable {
                                     state.put_cached_proof(proof_key, resp.clone()).await;
                                 }
                                 if let Some(waiters) =
@@ -796,7 +837,7 @@ async fn run_overlay_loop(
                 }
                 PeerMessage::StatusChange(st) => {
                     if let Some(lh) = st.ledger_hash {
-                        if requested_headers.insert(lh) {
+                        if should_request_header(&mut requested_headers, lh) {
                             request_ledger_header(&state.overlay, peer_id, lh).await;
                         }
                     }
@@ -914,23 +955,60 @@ async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+struct ClientSlotGuard {
+    state: Arc<AppState>,
+    active: usize,
+}
+
+impl ClientSlotGuard {
+    fn try_acquire(state: Arc<AppState>) -> Option<Self> {
+        let max = state.config.max_clients;
+        let prev = state
+            .active_clients
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < max).then_some(cur + 1)
+            })
+            .ok()?;
+        let active = prev + 1;
+        if let Ok(json) = serde_json::to_string(&ServerMsg::Clients { active }) {
+            let _ = state.broadcast_tx.send(BroadcastItem::Text(Arc::new(json)));
+        }
+        Some(Self { state, active })
+    }
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        let remaining = self
+            .state
+            .active_clients
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        if let Ok(json) = serde_json::to_string(&ServerMsg::Clients { active: remaining }) {
+            let _ = self
+                .state
+                .broadcast_tx
+                .send(BroadcastItem::Text(Arc::new(json)));
+        }
+    }
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let current = state.active_clients.load(Ordering::Relaxed);
-    if current >= state.config.max_clients {
+    let Some(slot) = ClientSlotGuard::try_acquire(Arc::clone(&state)) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "relay at max client capacity",
         )
             .into_response();
-    }
+    };
     let client_ip = extract_client_ip(&headers, addr.ip());
     ws.max_message_size(64 * 1024)
-        .on_upgrade(move |socket| handle_ws_client(socket, client_ip, state))
+        .on_upgrade(move |socket| handle_ws_client(socket, client_ip, state, slot))
 }
 
 /// Extracts the real client IP from `CF-Connecting-IP` or `X-Forwarded-For` when
@@ -949,7 +1027,7 @@ fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
     if let Some(ip) = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.rsplit(',').next())
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
     {
         return ip;
@@ -957,11 +1035,13 @@ fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
     peer_ip
 }
 
-async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
-    let active = state.active_clients.fetch_add(1, Ordering::Relaxed) + 1;
-    if let Ok(json) = serde_json::to_string(&ServerMsg::Clients { active }) {
-        let _ = state.broadcast_tx.send(BroadcastItem::Text(Arc::new(json)));
-    }
+async fn handle_ws_client(
+    socket: WebSocket,
+    ip: IpAddr,
+    state: Arc<AppState>,
+    slot: ClientSlotGuard,
+) {
+    let active = slot.active;
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = state.broadcast_tx.subscribe();
 
@@ -982,15 +1062,6 @@ async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
     };
     if let Ok(json) = serde_json::to_string(&hello) {
         if ws_tx.send(Message::Text(json)).await.is_err() {
-            let remaining = state
-                .active_clients
-                .fetch_sub(1, Ordering::Relaxed)
-                .saturating_sub(1);
-            if let Ok(cjson) = serde_json::to_string(&ServerMsg::Clients { active: remaining }) {
-                let _ = state
-                    .broadcast_tx
-                    .send(BroadcastItem::Text(Arc::new(cjson)));
-            }
             return;
         }
     }
@@ -1107,14 +1178,7 @@ async fn handle_ws_client(socket: WebSocket, ip: IpAddr, state: Arc<AppState>) {
             }
         }
     }
-
-    let remaining = state
-        .active_clients
-        .fetch_sub(1, Ordering::Relaxed)
-        .saturating_sub(1);
-    if let Ok(json) = serde_json::to_string(&ServerMsg::Clients { active: remaining }) {
-        let _ = state.broadcast_tx.send(BroadcastItem::Text(Arc::new(json)));
-    }
+    drop(slot);
 }
 
 async fn handle_submit_tx(state: &Arc<AppState>, id: String, tx_blob_hex: String) -> ServerMsg {
@@ -1246,7 +1310,11 @@ async fn handle_proof_request(
         }
     }
     let cookie = ((state.next_cookie.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) as u32).max(1);
-    state.cookie_to_proof.lock().await.insert(cookie, proof_key);
+    state
+        .cookie_to_proof
+        .lock()
+        .await
+        .insert(cookie, (proof_key, peers.len() > 1));
 
     let msg = PeerMessage::GetLedger(TMGetLedger {
         itype,
@@ -1262,59 +1330,56 @@ async fn handle_proof_request(
     let idx = state.proof_rr.fetch_add(1, Ordering::Relaxed) % peers.len();
     let primary = peers[idx].id;
 
-    if state.overlay.send_to(primary, &msg).await.is_err() {
-        if peers.len() > 1 {
-            let fallback = peers[(idx + 1) % peers.len()].id;
-            if state.overlay.send_to(fallback, &msg).await.is_err() {
-                state.cookie_to_proof.lock().await.remove(&cookie);
-                state.pending_proofs.lock().await.remove(&proof_key);
-                return make_err("failed to send proof request to peers".to_owned());
+    let outcome: Result<TMProofPathResponse, String> = async {
+        if state.overlay.send_to(primary, &msg).await.is_err() {
+            if peers.len() > 1 {
+                let fallback = peers[(idx + 1) % peers.len()].id;
+                if state.overlay.send_to(fallback, &msg).await.is_err() {
+                    return Err("failed to send proof request to peers".to_owned());
+                }
+            } else {
+                return Err("failed to send proof request to peer".to_owned());
             }
+        }
+
+        let first_wait = if peers.len() > 1 {
+            PROOF_FIRST_TRY_TIMEOUT
         } else {
-            state.cookie_to_proof.lock().await.remove(&cookie);
-            state.pending_proofs.lock().await.remove(&proof_key);
-            return make_err("failed to send proof request to peer".to_owned());
-        }
-    }
+            PROOF_TIMEOUT
+        };
 
-    let first_wait = if peers.len() > 1 {
-        PROOF_FIRST_TRY_TIMEOUT
-    } else {
-        PROOF_TIMEOUT
-    };
-
-    match tokio::time::timeout(first_wait, &mut rx).await {
-        Ok(Ok(resp)) => {
-            state.proofs_served.fetch_add(1, Ordering::Relaxed);
-            return format_proof_res(id, ledger_hash_hex, key_hex, map_type_str, resp);
-        }
-        Ok(Err(_)) => return make_err("proof request cancelled".to_owned()),
-        Err(_) if peers.len() > 1 => {
-            // Fan out to all remaining connected peers on fallback.
-            for (i, p) in peers.iter().enumerate() {
-                if i != idx {
-                    let _ = state.overlay.send_to(p.id, &msg).await;
+        match tokio::time::timeout(first_wait, &mut rx).await {
+            Ok(Ok(resp)) => return Ok(resp),
+            Ok(Err(_)) => return Err("proof request cancelled".to_owned()),
+            Err(_) if peers.len() > 1 => {
+                // Fan out to all remaining connected peers on fallback.
+                for (i, p) in peers.iter().enumerate() {
+                    if i != idx {
+                        let _ = state.overlay.send_to(p.id, &msg).await;
+                    }
                 }
             }
+            Err(_) => return Err("timed out waiting for peer proof response".to_owned()),
         }
-        Err(_) => {
-            state.cookie_to_proof.lock().await.remove(&cookie);
-            state.pending_proofs.lock().await.remove(&proof_key);
-            return make_err("timed out waiting for peer proof response".to_owned());
+
+        let remaining = PROOF_TIMEOUT.saturating_sub(PROOF_FIRST_TRY_TIMEOUT);
+        match tokio::time::timeout(remaining, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err("proof request cancelled".to_owned()),
+            Err(_) => Err("timed out waiting for peer proof response".to_owned()),
         }
     }
+    .await;
 
-    let remaining = PROOF_TIMEOUT.saturating_sub(PROOF_FIRST_TRY_TIMEOUT);
-    match tokio::time::timeout(remaining, rx).await {
-        Ok(Ok(resp)) => {
+    state.cookie_to_proof.lock().await.remove(&cookie);
+    match outcome {
+        Ok(resp) => {
             state.proofs_served.fetch_add(1, Ordering::Relaxed);
             format_proof_res(id, ledger_hash_hex, key_hex, map_type_str, resp)
         }
-        Ok(Err(_)) => make_err("proof request cancelled".to_owned()),
-        Err(_) => {
-            state.cookie_to_proof.lock().await.remove(&cookie);
+        Err(err) => {
             state.pending_proofs.lock().await.remove(&proof_key);
-            make_err("timed out waiting for peer proof response".to_owned())
+            make_err(err)
         }
     }
 }
@@ -1512,11 +1577,16 @@ async fn fetch_https_body(url: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("HTTPS write failed: {e}"))?;
 
+    const MAX_HTTPS_RESPONSE: u64 = 2 * 1024 * 1024;
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut raw))
+    let mut limited = (&mut stream).take(MAX_HTTPS_RESPONSE + 1);
+    tokio::time::timeout(Duration::from_secs(15), limited.read_to_end(&mut raw))
         .await
         .map_err(|_| "HTTPS read timeout".to_owned())?
         .map_err(|e| format!("HTTPS read failed: {e}"))?;
+    if raw.len() as u64 > MAX_HTTPS_RESPONSE {
+        return Err("HTTPS response exceeds 2 MiB limit".to_owned());
+    }
 
     let split = raw
         .windows(4)
@@ -1540,7 +1610,11 @@ async fn fetch_https_body(url: &str) -> Result<String, String> {
         body_bytes.to_vec()
     };
 
-    String::from_utf8(decoded).map_err(|e| format!("non-UTF8 UNL body: {e}"))
+    let body = String::from_utf8(decoded).map_err(|e| format!("non-UTF8 UNL body: {e}"))?;
+    if serde_json::from_str::<serde_json::Value>(&body).is_err() {
+        return Err("UNL response is not valid JSON".to_owned());
+    }
+    Ok(body)
 }
 
 fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
@@ -1615,5 +1689,39 @@ mod tests {
             "203.0.113.42".parse::<IpAddr>().unwrap()
         );
         assert_eq!(extract_client_ip(&headers, pub_ip), pub_ip);
+    }
+
+    #[test]
+    fn extract_client_ip_uses_rightmost_xff_on_loopback() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "1.2.3.4, 198.51.100.9, 203.0.113.77".parse().unwrap(),
+        );
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let pub_ip: IpAddr = "198.51.100.7".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, lo),
+            "203.0.113.77".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(extract_client_ip(&headers, pub_ip), pub_ip);
+    }
+
+    #[test]
+    fn rate_limit_sweeps_expired_buckets_above_cap() {
+        let mut map: HashMap<IpAddr, VecDeque<Instant>> = HashMap::new();
+        let start = Instant::now();
+        let window = Duration::from_secs(60);
+        for i in 0..8193u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            assert!(check_rate_limit_at(&mut map, ip, 5, window, start));
+        }
+        assert_eq!(map.len(), 8193);
+
+        // Advance past window: next call triggers sweep and drops all 8193 stale buckets.
+        let later = start + Duration::from_secs(61);
+        let fresh_ip: IpAddr = "203.0.113.1".parse().unwrap();
+        assert!(check_rate_limit_at(&mut map, fresh_ip, 5, window, later));
+        assert_eq!(map.len(), 1);
     }
 }

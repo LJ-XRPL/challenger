@@ -6,14 +6,14 @@
 //! 3. Canonical 118-byte `LedgerHeader` `LWR\0` hashes and `parent_hash` chain linkage.
 //! 4. 16-way SHAMap Merkle inclusion & exclusion proofs against `header.account_hash`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use xrpl_codec::{
     deserialize_with_options, read_vl, serialize_for_signing, sf, stobject_to_json,
-    verify_validation_signature, STAmount, STObject,
+    verify_validation_signature, STAmount, STObject, VF_FULL_VALIDATION,
 };
 use xrpl_crypto::{sha512_half_chunks, AccountId, HashPrefix, NodePublicKey};
 use xrpl_shamap::{
@@ -355,17 +355,23 @@ type ProposalRoundMap = HashMap<NodePublicKey, (u32, [u8; 32], u32)>;
 pub struct LightVerifier {
     pinned_publisher: NodePublicKey,
     publisher_manifest: Option<Manifest>,
+    publisher_revoked: bool,
     unl_sequence: Option<u32>,
+    unl_expiration: Option<u32>,
     unl_validators: HashSet<NodePublicKey>,
     manifests: HashMap<NodePublicKey, Manifest>,
     ephemeral_to_master: HashMap<NodePublicKey, NodePublicKey>,
     validations_by_ledger: HashMap<[u8; 32], HashSet<NodePublicKey>>,
+    validations_order: VecDeque<[u8; 32]>,
     quorum_ledgers: HashSet<[u8; 32]>,
+    quorum_order: VecDeque<[u8; 32]>,
     headers: HashMap<[u8; 32], LedgerHeader>,
+    headers_order: VecDeque<[u8; 32]>,
     latest_quorum_hash: Option<[u8; 32]>,
     latest_quorum_seq: u32,
     total_verified_sigs: u64,
     proposals_by_prev: HashMap<[u8; 32], ProposalRoundMap>,
+    proposals_order: VecDeque<[u8; 32]>,
     latest_proposal_round: Option<ProposalResult>,
     total_verified_proposals: u64,
 }
@@ -380,20 +386,32 @@ impl LightVerifier {
         Ok(Self {
             pinned_publisher,
             publisher_manifest: None,
+            publisher_revoked: false,
             unl_sequence: None,
+            unl_expiration: None,
             unl_validators: HashSet::new(),
             manifests: HashMap::new(),
             ephemeral_to_master: HashMap::new(),
             validations_by_ledger: HashMap::new(),
+            validations_order: VecDeque::new(),
             quorum_ledgers: HashSet::new(),
+            quorum_order: VecDeque::new(),
             headers: HashMap::new(),
+            headers_order: VecDeque::new(),
             latest_quorum_hash: None,
             latest_quorum_seq: 0,
             total_verified_sigs: 0,
             proposals_by_prev: HashMap::new(),
+            proposals_order: VecDeque::new(),
             latest_proposal_round: None,
             total_verified_proposals: 0,
         })
+    }
+
+    /// Returns `true` if the publisher is revoked or the loaded UNL has expired at `now_ripple_epoch`.
+    #[must_use]
+    pub fn is_unl_expired(&self, now_ripple_epoch: u32) -> bool {
+        self.publisher_revoked || self.unl_expiration.is_some_and(|exp| now_ripple_epoch >= exp)
     }
 
     /// Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
@@ -402,6 +420,11 @@ impl LightVerifier {
         unl_json: &str,
         now_ripple_epoch: u32,
     ) -> Result<UnlSummary, LightError> {
+        if self.publisher_revoked {
+            return Err(LightError::Verification(
+                "publisher key has been revoked".to_owned(),
+            ));
+        }
         let env: UnlEnvelope = serde_json::from_str(unl_json)
             .map_err(|e| LightError::Encoding(format!("invalid UNL JSON: {e}")))?;
         let global = Manifest::from_base64(&env.manifest).ok_or_else(|| {
@@ -413,8 +436,17 @@ impl LightVerifier {
             ));
         }
         if global.signing.is_none() {
+            self.revoke_publisher();
             return Err(LightError::Verification(
                 "publisher key has been revoked".to_owned(),
+            ));
+        }
+        if self
+            .publisher_manifest
+            .is_some_and(|prev| global.sequence < prev.sequence)
+        {
+            return Err(LightError::Verification(
+                "publisher manifest sequence rollback rejected".to_owned(),
             ));
         }
 
@@ -436,11 +468,23 @@ impl LightVerifier {
         for entry in blobs {
             let manifest = match entry.manifest {
                 Some(raw) => match Manifest::from_base64(&raw) {
-                    Some(m) if m.master == global.master && m.signing.is_some() => m,
+                    Some(m) if m.master == global.master && m.signing.is_none() => {
+                        self.revoke_publisher();
+                        return Err(LightError::Verification(
+                            "publisher key has been revoked".to_owned(),
+                        ));
+                    }
+                    Some(m) if m.master == global.master => m,
                     _ => continue,
                 },
                 None => global,
             };
+            if self
+                .publisher_manifest
+                .is_some_and(|prev| manifest.sequence < prev.sequence)
+            {
+                continue;
+            }
             let Ok(raw_blob) = base64::engine::general_purpose::STANDARD.decode(entry.blob.trim())
             else {
                 continue;
@@ -467,6 +511,19 @@ impl LightVerifier {
         let (list, manifest) = best.ok_or_else(|| {
             LightError::Verification("no valid active UNL blob found".to_owned())
         })?;
+        if self
+            .publisher_manifest
+            .is_some_and(|prev| manifest.sequence < prev.sequence)
+        {
+            return Err(LightError::Verification(
+                "publisher manifest sequence rollback rejected".to_owned(),
+            ));
+        }
+        if self.unl_sequence.is_some_and(|prev| list.sequence < prev) {
+            return Err(LightError::Verification(
+                "UNL sequence rollback rejected".to_owned(),
+            ));
+        }
 
         let mut listed = HashSet::with_capacity(list.validators.len());
         let mut manifests_verified = 0usize;
@@ -488,8 +545,18 @@ impl LightVerifier {
             }
         }
 
+        if self.unl_validators != listed {
+            for vals in self.validations_by_ledger.values_mut() {
+                vals.retain(|k| listed.contains(k));
+            }
+            for round in self.proposals_by_prev.values_mut() {
+                round.retain(|k, _| listed.contains(k));
+            }
+        }
+
         self.publisher_manifest = Some(manifest);
         self.unl_sequence = Some(list.sequence);
+        self.unl_expiration = Some(list.expiration);
         self.unl_validators = listed;
 
         Ok(UnlSummary {
@@ -506,6 +573,9 @@ impl LightVerifier {
         let Some(m) = Manifest::decode(bytes) else {
             return false;
         };
+        if !self.unl_validators.contains(&m.master) {
+            return false;
+        }
         self.record_manifest(m)
     }
 
@@ -560,21 +630,28 @@ impl LightVerifier {
             }
         };
 
-        let master_pk = self
-            .ephemeral_to_master
-            .get(&signing_pk)
-            .copied()
-            .unwrap_or(signing_pk);
-        let in_unl = valid_sig && self.unl_validators.contains(&master_pk);
+        let resolved = self.resolve_active_unl_master(signing_pk);
+        let master_pk = resolved.unwrap_or_else(|| {
+            self.ephemeral_to_master
+                .get(&signing_pk)
+                .copied()
+                .unwrap_or(signing_pk)
+        });
+        let unl_expired = close_time > 0 && self.is_unl_expired(close_time);
+        let in_unl = valid_sig && resolved.is_some() && !unl_expired;
         if valid_sig {
             self.total_verified_proposals += 1;
         }
 
         if in_unl {
-            if self.proposals_by_prev.len() > 16
-                && !self.proposals_by_prev.contains_key(&previous_ledger)
-            {
-                self.proposals_by_prev.clear();
+            if !self.proposals_by_prev.contains_key(&previous_ledger) {
+                evict_fifo_map(
+                    &mut self.proposals_by_prev,
+                    &mut self.proposals_order,
+                    16,
+                    None,
+                );
+                self.proposals_order.push_back(previous_ledger);
             }
             let round = self.proposals_by_prev.entry(previous_ledger).or_default();
             let replace = round
@@ -644,12 +721,18 @@ impl LightVerifier {
             .ok_or_else(|| LightError::Encoding("validation missing LedgerHash".to_owned()))?;
         let ledger_seq = obj.get_u32(&sf::LEDGER_SEQUENCE).unwrap_or(0);
 
-        let master_key = self
-            .ephemeral_to_master
-            .get(&signing_key)
-            .copied()
-            .unwrap_or(signing_key);
-        let on_unl = self.unl_validators.contains(&master_key);
+        let resolved = self.resolve_active_unl_master(signing_key);
+        let master_key = resolved.unwrap_or_else(|| {
+            self.ephemeral_to_master
+                .get(&signing_key)
+                .copied()
+                .unwrap_or(signing_key)
+        });
+        let unl_expired = obj
+            .get_u32(&sf::SIGNING_TIME)
+            .is_some_and(|t| self.is_unl_expired(t));
+        let is_full_validation = obj.get_u32(&sf::FLAGS).unwrap_or(0) & VF_FULL_VALIDATION != 0;
+        let on_unl = resolved.is_some() && !unl_expired;
 
         if valid_sig {
             self.total_verified_sigs += 1;
@@ -657,15 +740,30 @@ impl LightVerifier {
 
         let lh = *ledger_hash.as_bytes();
         let quorum_required = self.quorum_required();
-        let quorum_count = if valid_sig && on_unl {
-            if self.validations_by_ledger.len() > 128 {
-                self.validations_by_ledger.clear();
+        let quorum_count = if valid_sig && on_unl && is_full_validation {
+            if !self.validations_by_ledger.contains_key(&lh) {
+                evict_fifo_map(
+                    &mut self.validations_by_ledger,
+                    &mut self.validations_order,
+                    128,
+                    self.latest_quorum_hash,
+                );
+                self.validations_order.push_back(lh);
             }
             let set = self.validations_by_ledger.entry(lh).or_default();
             set.insert(master_key);
             let c = set.len();
             if quorum_required > 0 && c >= quorum_required {
-                self.quorum_ledgers.insert(lh);
+                if !self.quorum_ledgers.contains(&lh) {
+                    evict_fifo_set(
+                        &mut self.quorum_ledgers,
+                        &mut self.quorum_order,
+                        256,
+                        self.latest_quorum_hash,
+                    );
+                    self.quorum_ledgers.insert(lh);
+                    self.quorum_order.push_back(lh);
+                }
                 if ledger_seq >= self.latest_quorum_seq {
                     self.latest_quorum_seq = ledger_seq;
                     self.latest_quorum_hash = Some(lh);
@@ -697,8 +795,14 @@ impl LightVerifier {
         let parent_linked = self.headers.contains_key(&header.parent_hash);
         let quorum_validated = self.quorum_ledgers.contains(&header.hash);
 
-        if self.headers.len() > 256 {
-            self.headers.clear();
+        if !self.headers.contains_key(&header.hash) {
+            evict_fifo_map(
+                &mut self.headers,
+                &mut self.headers_order,
+                256,
+                self.latest_quorum_hash,
+            );
+            self.headers_order.push_back(header.hash);
         }
         self.headers.insert(header.hash, header.clone());
 
@@ -724,70 +828,8 @@ impl LightVerifier {
         key: &[u8; 32],
         path: &[Vec<u8>],
     ) -> Result<StateEntryProof, LightError> {
-        let header = if let Some(raw) = ledger_header_bytes {
-            let h = decode_header_bytes(raw)?;
-            if h.hash != *ledger_hash {
-                return Err(LightError::Verification(
-                    "ledger header hash does not match requested ledger_hash".to_owned(),
-                ));
-            }
-            h
-        } else {
-            self.headers.get(ledger_hash).cloned().ok_or_else(|| {
-                LightError::NotReady("ledger header not yet verified".to_owned())
-            })?
-        };
-
-        let inclusion_proof = SHAMapProof {
-            kind: SHAMapKind::State,
-            key: *key,
-            path: path.to_vec(),
-            outcome: SHAMapProofOutcome::Included,
-        };
-
-        let leaf_data = match inclusion_proof.verify(&header.account_hash) {
-            Ok(Some(data)) => Some(data),
-            _ => {
-                let empty_proof = SHAMapProof {
-                    kind: SHAMapKind::State,
-                    key: *key,
-                    path: path.to_vec(),
-                    outcome: SHAMapProofOutcome::ExcludedEmptyBranch,
-                };
-                if empty_proof.verify(&header.account_hash).is_ok() {
-                    None
-                } else {
-                    // Check divergent-leaf exclusion proof (terminal node is a leaf with a different key).
-                    let divergent_ok = path.first().and_then(|blob| {
-                        match xrpl_shamap::DecodedNode::from_wire_bytes(blob).ok()? {
-                            xrpl_shamap::DecodedNode::Leaf { key: found_key, .. }
-                                if found_key != *key =>
-                            {
-                                let div = SHAMapProof {
-                                    kind: SHAMapKind::State,
-                                    key: *key,
-                                    path: path.to_vec(),
-                                    outcome: SHAMapProofOutcome::ExcludedDivergentLeaf {
-                                        found_key,
-                                    },
-                                };
-                                div.verify(&header.account_hash).ok()
-                            }
-                            _ => None,
-                        }
-                    });
-                    if divergent_ok.is_some() {
-                        None
-                    } else {
-                        return Err(LightError::Verification(
-                            "SHAMap Merkle proof verification failed against account_hash"
-                                .to_owned(),
-                        ));
-                    }
-                }
-            }
-        };
-
+        let header = self.resolve_header(ledger_hash, ledger_header_bytes)?;
+        let leaf_data = verify_shamap_path(&header.account_hash, SHAMapKind::State, key, path)?;
         let entry = match leaf_data {
             Some(raw_sle) => Some(
                 deserialize_with_options(&raw_sle, false).map_err(|e| {
@@ -827,81 +869,13 @@ impl LightVerifier {
         tx_hash: &[u8; 32],
         path: &[Vec<u8>],
     ) -> Result<TxEntryProof, LightError> {
-        let header = if let Some(raw) = ledger_header_bytes {
-            let h = decode_header_bytes(raw)?;
-            if h.hash != *ledger_hash {
-                return Err(LightError::Verification(
-                    "ledger header hash does not match requested ledger_hash".to_owned(),
-                ));
-            }
-            h
-        } else {
-            self.headers.get(ledger_hash).cloned().ok_or_else(|| {
-                LightError::NotReady("ledger header not yet verified".to_owned())
-            })?
-        };
-
-        // Empty transaction tree (zero tx_hash): proven absent with empty path.
-        if header.tx_hash == [0u8; 32] {
-            return Ok(TxEntryProof {
-                quorum_validated: self.quorum_ledgers.contains(&header.hash),
-                header,
-                tx: None,
-                meta: None,
-                raw_tx: None,
-                raw_meta: None,
-                path_depth: path.len(),
-            });
-        }
-
-        let inclusion_proof = SHAMapProof {
-            kind: SHAMapKind::TransactionWithMeta,
-            key: *tx_hash,
-            path: path.to_vec(),
-            outcome: SHAMapProofOutcome::Included,
-        };
-
-        let leaf_data = match inclusion_proof.verify(&header.tx_hash) {
-            Ok(Some(data)) => Some(data),
-            _ => {
-                let empty_proof = SHAMapProof {
-                    kind: SHAMapKind::TransactionWithMeta,
-                    key: *tx_hash,
-                    path: path.to_vec(),
-                    outcome: SHAMapProofOutcome::ExcludedEmptyBranch,
-                };
-                if empty_proof.verify(&header.tx_hash).is_ok() {
-                    None
-                } else {
-                    let divergent_ok = path.first().and_then(|blob| {
-                        match xrpl_shamap::DecodedNode::from_wire_bytes(blob).ok()? {
-                            xrpl_shamap::DecodedNode::Leaf { key: found_key, .. }
-                                if found_key != *tx_hash =>
-                            {
-                                let div = SHAMapProof {
-                                    kind: SHAMapKind::TransactionWithMeta,
-                                    key: *tx_hash,
-                                    path: path.to_vec(),
-                                    outcome: SHAMapProofOutcome::ExcludedDivergentLeaf {
-                                        found_key,
-                                    },
-                                };
-                                div.verify(&header.tx_hash).ok()
-                            }
-                            _ => None,
-                        }
-                    });
-                    if divergent_ok.is_some() {
-                        None
-                    } else {
-                        return Err(LightError::Verification(
-                            "SHAMap Merkle proof verification failed against transaction_hash"
-                                .to_owned(),
-                        ));
-                    }
-                }
-            }
-        };
+        let header = self.resolve_header(ledger_hash, ledger_header_bytes)?;
+        let leaf_data = verify_shamap_path(
+            &header.tx_hash,
+            SHAMapKind::TransactionWithMeta,
+            tx_hash,
+            path,
+        )?;
 
         let (tx, meta, raw_tx, raw_meta) = match leaf_data {
             Some(blob) => {
@@ -1097,6 +1071,53 @@ impl LightVerifier {
         self.total_verified_sigs
     }
 
+    fn revoke_publisher(&mut self) {
+        self.publisher_revoked = true;
+        self.unl_validators.clear();
+        self.validations_by_ledger.clear();
+        self.validations_order.clear();
+        self.proposals_by_prev.clear();
+        self.proposals_order.clear();
+    }
+
+    fn resolve_active_unl_master(&self, signing_key: NodePublicKey) -> Option<NodePublicKey> {
+        let master = self
+            .ephemeral_to_master
+            .get(&signing_key)
+            .copied()
+            .unwrap_or(signing_key);
+        if !self.unl_validators.contains(&master) {
+            return None;
+        }
+        if let Some(m) = self.manifests.get(&master) {
+            if m.signing != Some(signing_key) {
+                return None;
+            }
+        }
+        Some(master)
+    }
+
+    fn resolve_header(
+        &self,
+        ledger_hash: &[u8; 32],
+        ledger_header_bytes: Option<&[u8]>,
+    ) -> Result<LedgerHeader, LightError> {
+        if let Some(raw) = ledger_header_bytes {
+            let h = decode_header_bytes(raw)?;
+            if h.hash != *ledger_hash {
+                return Err(LightError::Verification(
+                    "ledger header hash does not match requested ledger_hash".to_owned(),
+                ));
+            }
+            Ok(h)
+        } else {
+            self.headers
+                .get(ledger_hash)
+                .cloned()
+                .ok_or_else(|| LightError::NotReady("ledger header not yet verified".to_owned()))
+        }
+    }
+
     fn record_manifest(&mut self, m: Manifest) -> bool {
         if let Some(prev) = self.manifests.get(&m.master) {
             if m.sequence <= prev.sequence {
@@ -1112,6 +1133,87 @@ impl LightVerifier {
         self.manifests.insert(m.master, m);
         true
     }
+}
+
+fn evict_fifo_map<V>(
+    map: &mut HashMap<[u8; 32], V>,
+    order: &mut VecDeque<[u8; 32]>,
+    cap: usize,
+    keep: Option<[u8; 32]>,
+) {
+    while map.len() >= cap {
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        if keep == Some(oldest) {
+            order.push_back(oldest);
+            if order.len() <= 1 {
+                break;
+            }
+            continue;
+        }
+        map.remove(&oldest);
+    }
+}
+
+fn evict_fifo_set(
+    set: &mut HashSet<[u8; 32]>,
+    order: &mut VecDeque<[u8; 32]>,
+    cap: usize,
+    keep: Option<[u8; 32]>,
+) {
+    while set.len() >= cap {
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        if keep == Some(oldest) {
+            order.push_back(oldest);
+            if order.len() <= 1 {
+                break;
+            }
+            continue;
+        }
+        set.remove(&oldest);
+    }
+}
+
+fn verify_shamap_path(
+    root: &[u8; 32],
+    kind: SHAMapKind,
+    key: &[u8; 32],
+    path: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, LightError> {
+    if *root == [0u8; 32] {
+        return if path.is_empty() {
+            Ok(None)
+        } else {
+            Err(LightError::Verification(
+                "non-empty proof path for zero SHAMap root".to_owned(),
+            ))
+        };
+    }
+    let first = path.first().ok_or_else(|| {
+        LightError::Verification("empty SHAMap proof path for non-zero root".to_owned())
+    })?;
+    let outcome = match xrpl_shamap::DecodedNode::from_wire_bytes(first)
+        .map_err(|e| LightError::Verification(format!("invalid SHAMap terminal node: {e}")))?
+    {
+        xrpl_shamap::DecodedNode::Inner { .. } => SHAMapProofOutcome::ExcludedEmptyBranch,
+        xrpl_shamap::DecodedNode::Leaf { key: found_key, .. } if found_key == *key => {
+            SHAMapProofOutcome::Included
+        }
+        xrpl_shamap::DecodedNode::Leaf { key: found_key, .. } => {
+            SHAMapProofOutcome::ExcludedDivergentLeaf { found_key }
+        }
+    };
+    SHAMapProof {
+        kind,
+        key: *key,
+        path: path.to_vec(),
+        outcome,
+    }
+    .verify(root)
+    .map_err(|e| LightError::Verification(format!("SHAMap Merkle proof verification failed: {e}")))
 }
 
 /// Converts a classic `r...` XRPL address into its 32-byte `AccountRoot` SHAMap keylet.
@@ -1162,6 +1264,111 @@ pub fn format_xrp_drops(drops: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xrpl_codec::{serialize, sign_validation, STValue};
+    use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
+
+    fn make_keypair(seed: u8) -> (NodePrivateKey, NodePublicKey) {
+        let priv_key = NodePrivateKey::from_secret_key(SecretKey::from_bytes([seed; 32]));
+        let pub_key = priv_key.derive_public_key(KeyType::Ed25519).unwrap();
+        (priv_key, pub_key)
+    }
+
+    fn make_manifest_bytes(
+        master_sk: &NodePrivateKey,
+        master_pk: &NodePublicKey,
+        signing: Option<(&NodePrivateKey, &NodePublicKey)>,
+        sequence: u32,
+    ) -> Vec<u8> {
+        let mut obj = STObject::new();
+        obj.insert(sf::SEQUENCE, STValue::UInt32(sequence)).unwrap();
+        obj.insert(sf::PUBLIC_KEY, STValue::Vl(master_pk.as_bytes().to_vec()))
+            .unwrap();
+        if let Some((_, spk)) = signing {
+            obj.insert(sf::SIGNING_PUB_KEY, STValue::Vl(spk.as_bytes().to_vec()))
+                .unwrap();
+        }
+        let payload = serialize_for_signing(&obj).unwrap();
+        let master_sig = master_sk
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&payload])
+            .unwrap();
+        obj.insert(sf::MASTER_SIGNATURE, STValue::Vl(master_sig.0))
+            .unwrap();
+        if let Some((ssk, _)) = signing {
+            let sig = ssk
+                .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&payload])
+                .unwrap();
+            obj.insert(sf::SIGNATURE, STValue::Vl(sig.0)).unwrap();
+        }
+        serialize(&obj).unwrap()
+    }
+
+    fn make_unl_json(
+        pub_master: (&NodePrivateKey, &NodePublicKey),
+        pub_ephem: Option<(&NodePrivateKey, &NodePublicKey)>,
+        manifest_seq: u32,
+        unl_seq: u32,
+        expiration: u32,
+        validators: &[(&NodePublicKey, Option<Vec<u8>>)],
+    ) -> String {
+        let manifest_b64 = base64::engine::general_purpose::STANDARD.encode(make_manifest_bytes(
+            pub_master.0,
+            pub_master.1,
+            pub_ephem,
+            manifest_seq,
+        ));
+        let vals: Vec<serde_json::Value> = validators
+            .iter()
+            .map(|(pk, m)| {
+                let mut v = serde_json::json!({
+                    "validation_public_key": hex::encode(pk.as_bytes()).to_uppercase()
+                });
+                if let Some(mb) = m {
+                    v["manifest"] = serde_json::Value::String(
+                        base64::engine::general_purpose::STANDARD.encode(mb),
+                    );
+                }
+                v
+            })
+            .collect();
+        let blob_json = serde_json::json!({
+            "sequence": unl_seq,
+            "effective": 100,
+            "expiration": expiration,
+            "validators": vals,
+        })
+        .to_string();
+        let sig_hex = match pub_ephem {
+            Some((ssk, _)) => hex::encode(ssk.sign(KeyType::Ed25519, blob_json.as_bytes()).unwrap().0),
+            None => String::new(),
+        };
+        serde_json::json!({
+            "version": 1,
+            "manifest": manifest_b64,
+            "blob": base64::engine::general_purpose::STANDARD.encode(blob_json.as_bytes()),
+            "signature": sig_hex,
+        })
+        .to_string()
+    }
+
+    fn make_validation_bytes(
+        sk: &NodePrivateKey,
+        pk: &NodePublicKey,
+        ledger_hash: [u8; 32],
+        ledger_seq: u32,
+        flags: u32,
+        signing_time: u32,
+    ) -> Vec<u8> {
+        let mut obj = STObject::new();
+        obj.insert(sf::FLAGS, STValue::UInt32(flags)).unwrap();
+        obj.insert(sf::LEDGER_SEQUENCE, STValue::UInt32(ledger_seq))
+            .unwrap();
+        obj.insert(sf::SIGNING_TIME, STValue::UInt32(signing_time))
+            .unwrap();
+        obj.insert(sf::LEDGER_HASH, STValue::Hash256(Hash256(ledger_hash)))
+            .unwrap();
+        sign_validation(&mut obj, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        serialize(&obj).unwrap()
+    }
 
     #[test]
     fn genesis_account_keylet_matches_rippled() {
@@ -1177,5 +1384,141 @@ mod tests {
         assert_eq!(format_xrp_drops(100_000_000), "100");
         assert_eq!(format_xrp_drops(12_345_678), "12.345678");
         assert_eq!(format_xrp_drops(500_000), "0.5");
+    }
+
+    #[test]
+    fn unl_rollback_expiration_and_publisher_revocation() {
+        let pub_m = make_keypair(1);
+        let pub_e = make_keypair(2);
+        let val_m = make_keypair(3);
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let unl2 = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            2,
+            10,
+            500,
+            &[(&val_m.1, None)],
+        );
+        verifier.ingest_unl(&unl2, 200).unwrap();
+        assert!(!verifier.is_unl_expired(499));
+        assert!(verifier.is_unl_expired(500));
+
+        // UNL sequence rollback rejected.
+        let unl_old = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            2,
+            9,
+            600,
+            &[(&val_m.1, None)],
+        );
+        assert!(verifier.ingest_unl(&unl_old, 200).is_err());
+
+        // Publisher manifest sequence rollback rejected.
+        let pub_old = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            11,
+            600,
+            &[(&val_m.1, None)],
+        );
+        assert!(verifier.ingest_unl(&pub_old, 200).is_err());
+
+        // Publisher revocation clears UNL and permanently blocks subsequent UNLs.
+        let revoke = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            None,
+            u32::MAX,
+            12,
+            600,
+            &[(&val_m.1, None)],
+        );
+        assert!(verifier.ingest_unl(&revoke, 200).is_err());
+        assert_eq!(verifier.unl_count(), 0);
+        assert!(verifier.is_unl_expired(200));
+        let unl_after = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            3,
+            12,
+            700,
+            &[(&val_m.1, None)],
+        );
+        assert!(verifier.ingest_unl(&unl_after, 200).is_err());
+    }
+
+    #[test]
+    fn revoked_master_key_bypass_and_full_validation_flag() {
+        let pub_m = make_keypair(10);
+        let pub_e = make_keypair(11);
+        let val_m = make_keypair(12);
+        let val_e = make_keypair(13);
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let val_manifest = make_manifest_bytes(&val_m.0, &val_m.1, Some((&val_e.0, &val_e.1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            1000,
+            &[(&val_m.1, Some(val_manifest))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        let lh = [0x42u8; 32];
+        // Master key cannot bypass active ephemeral manifest.
+        let master_val = make_validation_bytes(&val_m.0, &val_m.1, lh, 100, VF_FULL_VALIDATION, 200);
+        let res = verifier.verify_validation_bytes(&master_val).unwrap();
+        assert!(res.valid_sig);
+        assert!(!res.on_unl);
+        assert_eq!(res.quorum_count, 0);
+
+        // Partial validation (without VF_FULL_VALIDATION) does not count toward quorum.
+        let partial_val = make_validation_bytes(&val_e.0, &val_e.1, lh, 100, 0, 200);
+        let res = verifier.verify_validation_bytes(&partial_val).unwrap();
+        assert!(res.valid_sig);
+        assert!(res.on_unl);
+        assert_eq!(res.quorum_count, 0);
+        assert!(!res.quorum_met);
+
+        // Full validation from active ephemeral key reaches quorum.
+        let full_val = make_validation_bytes(&val_e.0, &val_e.1, lh, 100, VF_FULL_VALIDATION, 200);
+        let res = verifier.verify_validation_bytes(&full_val).unwrap();
+        assert!(res.valid_sig);
+        assert!(res.on_unl);
+        assert_eq!(res.quorum_count, 1);
+        assert!(res.quorum_met);
+
+        // Revoking the validator blocks both master and old ephemeral keys.
+        let revoke_val = make_manifest_bytes(&val_m.0, &val_m.1, None, u32::MAX);
+        assert!(verifier.ingest_manifest_bytes(&revoke_val));
+        let lh2 = [0x43u8; 32];
+        let after_master =
+            make_validation_bytes(&val_m.0, &val_m.1, lh2, 101, VF_FULL_VALIDATION, 201);
+        let after_ephem =
+            make_validation_bytes(&val_e.0, &val_e.1, lh2, 101, VF_FULL_VALIDATION, 201);
+        assert!(!verifier.verify_validation_bytes(&after_master).unwrap().on_unl);
+        assert!(!verifier.verify_validation_bytes(&after_ephem).unwrap().on_unl);
+    }
+
+    #[test]
+    fn zero_root_rejects_non_empty_shamap_path() {
+        let zero_root = [0u8; 32];
+        let key = [0x11u8; 32];
+        assert_eq!(
+            verify_shamap_path(&zero_root, SHAMapKind::TransactionWithMeta, &key, &[]).unwrap(),
+            None
+        );
+        assert!(verify_shamap_path(
+            &zero_root,
+            SHAMapKind::TransactionWithMeta,
+            &key,
+            &[vec![0x01, 0x02]]
+        )
+        .is_err());
     }
 }
