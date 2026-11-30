@@ -187,6 +187,9 @@ async fn node_fetches_signed_list_discovers_peer_and_bootstraps_published_hash()
     })
     .await
     .expect("did not acquire the published hash from the discovered peer");
+    let closed = handle.call_rpc("ledger_closed", Value::Null).await.unwrap();
+    assert_eq!(closed["ledger_index"], checkpoint.ledger_seq);
+    assert_eq!(closed["ledger_hash"], hash.to_string());
     node.shutdown().await.unwrap();
     let mut reopened = LedgerManager::open_or_init(&cfg).unwrap();
     assert_eq!(reopened.validated(), (checkpoint.ledger_seq, hash));

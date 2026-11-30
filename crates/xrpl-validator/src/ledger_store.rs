@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use xrpl_bonneville::{FlatState, FlatStateConfig, FlatStateError, HashIndexMode, NodeId};
+use xrpl_bonneville::{
+    CompactOptions, CompactStats, CompactionJob, CompactionOutput, FlatState, FlatStateConfig,
+    FlatStateError, HashIndexMode, NodeId,
+};
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     CloseLedgerRequest, CloseLedgerResult, ConsensusAdaptor, ConsensusError, LedgerExecutor,
@@ -489,6 +492,8 @@ pub struct LedgerManager {
     lcl_seq: u32,
     validated_hash: Hash256,
     validated_seq: u32,
+    durable_validated_hash: Hash256,
+    durable_validated_seq: u32,
     amendment_table: AmendmentTable,
     fees: FeeSettings,
     network_id: Option<u32>,
@@ -584,6 +589,8 @@ impl LedgerManager {
                     lcl_seq: 0,
                     validated_hash: Hash256::ZERO,
                     validated_seq: 0,
+                    durable_validated_hash: Hash256::ZERO,
+                    durable_validated_seq: 0,
                     amendment_table,
                     fees: cfg.fees,
                     network_id: cfg.network_id,
@@ -704,6 +711,8 @@ impl LedgerManager {
             lcl_seq: 1,
             validated_hash: lcl_hash,
             validated_seq: 1,
+            durable_validated_hash: lcl_hash,
+            durable_validated_seq: 1,
             amendment_table,
             fees,
             network_id,
@@ -1041,6 +1050,8 @@ impl LedgerManager {
             lcl_seq: max_seq,
             validated_hash: max_hash,
             validated_seq: max_seq,
+            durable_validated_hash: max_hash,
+            durable_validated_seq: max_seq,
             amendment_table: amendment_table.clone(),
             fees,
             network_id,
@@ -1210,6 +1221,73 @@ impl LedgerManager {
     #[must_use]
     pub const fn validated(&self) -> (u32, Hash256) {
         (self.validated_seq, self.validated_hash)
+    }
+
+    /// Returns `(durable_validated_seq, durable_validated_hash)` — the highest validated tip
+    /// whose backing ledger and `validated.dat` metadata have completed synchronous persistence.
+    #[must_use]
+    pub const fn durable_validated(&self) -> (u32, Hash256) {
+        (self.durable_validated_seq, self.durable_validated_hash)
+    }
+
+    /// Captures an immutable, lock-free Bonneville [`xrpl_bonneville::StateSnapshot`] for the
+    /// current validated tip if Bonneville retains it and its root matches the validated header.
+    #[must_use]
+    pub fn validated_state_snapshot(&self) -> Option<(LedgerHeader, Arc<xrpl_bonneville::StateSnapshot>)> {
+        let header = self.get_header(&self.validated_hash)?;
+        if header.ledger_seq != self.validated_seq {
+            return None;
+        }
+        let flat_lock = self.flat.as_ref()?;
+        let guard = flat_lock.lock().ok()?;
+        let snap = guard.snapshot_at(header.ledger_seq)?;
+        if snap.root_hash() != header.account_hash {
+            return None;
+        }
+        Some((header, snap))
+    }
+
+    /// Returns `true` if Bonneville flat state storage is enabled on this manager.
+    #[must_use]
+    pub(crate) fn has_bonneville(&self) -> bool {
+        self.flat.is_some()
+            && !self
+                .store_metrics
+                .bonneville_disabled
+                .load(Ordering::Relaxed)
+    }
+
+    /// Begins a two-phase background Bonneville compaction pass if any segment meets `opts`.
+    pub(crate) fn begin_bonneville_compaction(
+        &self,
+        opts: CompactOptions,
+    ) -> Result<Option<CompactionJob>, ValidatorError> {
+        if !self.has_bonneville() {
+            return Ok(None);
+        }
+        let Some(flat_lock) = &self.flat else {
+            return Ok(None);
+        };
+        let mut guard = flat_lock
+            .lock()
+            .map_err(|_| ValidatorError::Database("bonneville flat state lock poisoned".into()))?;
+        guard.begin_compaction(opts).map_err(flat_err)
+    }
+
+    /// Commits a completed off-lock Bonneville compaction output after verifying its generation.
+    pub(crate) fn commit_bonneville_compaction(
+        &self,
+        output: CompactionOutput,
+    ) -> Result<CompactStats, ValidatorError> {
+        let Some(flat_lock) = &self.flat else {
+            return Err(ValidatorError::Database(
+                "bonneville flat state not configured".into(),
+            ));
+        };
+        let mut guard = flat_lock
+            .lock()
+            .map_err(|_| ValidatorError::Database("bonneville flat state lock poisoned".into()))?;
+        guard.commit_compaction(output).map_err(flat_err)
     }
 
     fn is_hash_validated(&self, seq: u32, hash: &Hash256) -> bool {
@@ -1682,6 +1760,8 @@ impl LedgerManager {
                     if let Some(path) = &self.validated_meta_path {
                         write_validated_tip(path, ledger_seq, ledger_hash)?;
                     }
+                    self.durable_validated_seq = ledger_seq;
+                    self.durable_validated_hash = ledger_hash;
                     self.deferred_validated_tip = None;
                 }
                 self.validated_seq = ledger_seq;
@@ -1852,6 +1932,8 @@ impl LedgerManager {
                 if let Some(path) = &self.validated_meta_path {
                     write_validated_tip(path, seq, tip_hash)?;
                 }
+                self.durable_validated_seq = seq;
+                self.durable_validated_hash = tip_hash;
                 self.deferred_validated_tip = None;
             }
         }
@@ -3721,5 +3803,62 @@ mod tests {
             "1000-TX BENCH: serial={serial_ms:.2}ms ({serial_tps:.0} TPS) | close_only={close_only_ms:.2}ms ({close_only_tps:.0} TPS) | with_persist={par_ms:.2}ms ({par_tps:.0} TPS) | speedup={:.2}x",
             serial_ms / close_only_ms
         );
+    }
+
+    #[test]
+    fn bonneville_background_compaction_preserves_active_snapshot_and_root() {
+        let dir = temp_dir("bonneville_bg_compact");
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+        cfg.start_fresh = true;
+        let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert!(mgr.has_bonneville());
+
+        let (hdr_before, snap_before) = mgr
+            .validated_state_snapshot()
+            .expect("bonneville snapshot available");
+        let acct_key = Keylet::account(&genesis_account_id()).key.0;
+        let raw_before = snap_before
+            .get(&acct_key)
+            .unwrap()
+            .expect("genesis account present");
+
+        let job = mgr
+            .begin_bonneville_compaction(CompactOptions {
+                min_dead_ratio: 0.0,
+                force_all: true,
+            })
+            .unwrap()
+            .expect("forced compaction job");
+        let output = std::thread::spawn(move || job.execute())
+            .join()
+            .unwrap()
+            .unwrap();
+        let stats = mgr.commit_bonneville_compaction(output).unwrap();
+        assert!(stats.segments_compacted >= 1);
+
+        // Pre-compaction snapshot remains readable with identical bytes and root.
+        assert_eq!(
+            snap_before.get(&acct_key).unwrap().as_deref(),
+            Some(raw_before.as_slice())
+        );
+        assert_eq!(snap_before.root_hash(), hdr_before.account_hash);
+        drop(snap_before);
+
+        // Post-compaction snapshot matches exact account root and bytes.
+        let (hdr_after, snap_after) = mgr
+            .validated_state_snapshot()
+            .expect("post-compaction snapshot");
+        assert_eq!(hdr_after.account_hash, hdr_before.account_hash);
+        assert_eq!(snap_after.root_hash(), hdr_before.account_hash);
+        assert_eq!(
+            snap_after.get(&acct_key).unwrap().as_deref(),
+            Some(raw_before.as_slice())
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

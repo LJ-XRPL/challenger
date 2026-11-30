@@ -1,7 +1,9 @@
 //! Zero-dependency Tokio HTTP/1.1 JSON-RPC, Telemetry, Prometheus Metrics, and Web Dashboard server (`[port_rpc_admin_local]`).
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -18,11 +20,101 @@ use crate::telemetry::render_prometheus_metrics;
 
 const MAX_RPC_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RPC_CONNECTIONS: usize = 64;
+const MAX_RPC_CONNECTIONS: usize = 128;
+const MAX_RPC_CONNECTIONS_PER_IP: usize = 32;
+const RPC_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const RPC_MAX_REQUESTS_PER_CONN: usize = 1000;
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DASHBOARD_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';";
+
+/// Shared lock-free counters for HTTP/RPC connection, keep-alive, queue, and overload telemetry.
+#[derive(Debug, Default)]
+pub(crate) struct RpcRuntimeMetrics {
+    pub http_connections_accepted_total: AtomicU64,
+    pub http_connections_active: AtomicU64,
+    pub http_connections_rejected_total: AtomicU64,
+    pub http_keepalive_requests_total: AtomicU64,
+    pub rpc_requests_total: AtomicU64,
+    pub rpc_requests_rejected_overload_total: AtomicU64,
+    pub rpc_inflight_reads: AtomicU64,
+    pub rpc_inflight_writes: AtomicU64,
+    pub rpc_queue_wait_us_max: AtomicU64,
+    pub overlay_bulk_dropped_total: AtomicU64,
+}
+
+impl RpcRuntimeMetrics {
+    pub(crate) fn record_queue_wait_us(&self, wait_us: u64) {
+        self.rpc_queue_wait_us_max
+            .fetch_max(wait_us, Ordering::Relaxed);
+    }
+}
+
+struct IpConnectionTracker {
+    max_per_ip: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct IpConnectionPermit {
+    tracker: Arc<IpConnectionTracker>,
+    ip: IpAddr,
+}
+
+impl IpConnectionTracker {
+    fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip,
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr, global_cap: usize) -> Option<IpConnectionPermit> {
+        let canonical = ip.to_canonical();
+        // Loopback clients share one IP during local benchmarks and admin tooling;
+        // enforce the global cap on loopback while capping each remote IP strictly.
+        let limit = if canonical.is_loopback() {
+            global_cap
+        } else {
+            self.max_per_ip
+        };
+        let mut guard = self.counts.lock().ok()?;
+        let entry = guard.entry(canonical).or_insert(0);
+        if *entry >= limit {
+            return None;
+        }
+        *entry += 1;
+        Some(IpConnectionPermit {
+            tracker: Arc::clone(self),
+            ip: canonical,
+        })
+    }
+}
+
+impl Drop for IpConnectionPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tracker.counts.lock() {
+            if let Some(count) = guard.get_mut(&self.ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+struct ActiveConnGuard {
+    metrics: Arc<RpcRuntimeMetrics>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .http_connections_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 // Parse once at bind time. A bare address is a single host, including 0.0.0.0.
 fn parse_admin_network(entry: &str) -> Result<(IpAddr, u8), ValidatorError> {
@@ -71,6 +163,7 @@ pub async fn spawn_rpc_server(
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let connections = Arc::new(Semaphore::new(MAX_RPC_CONNECTIONS));
+    let per_ip = Arc::new(IpConnectionTracker::new(MAX_RPC_CONNECTIONS_PER_IP));
 
     let task = tokio::spawn(async move {
         loop {
@@ -87,14 +180,34 @@ pub async fn spawn_rpc_server(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            let metrics = handle.rpc_metrics();
                             let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                                metrics
+                                    .http_connections_rejected_total
+                                    .fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
+                            let Some(ip_permit) = per_ip.try_acquire(peer.ip(), MAX_RPC_CONNECTIONS) else {
+                                metrics
+                                    .http_connections_rejected_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let _ = stream.set_nodelay(true);
+                            metrics
+                                .http_connections_accepted_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            metrics
+                                .http_connections_active
+                                .fetch_add(1, Ordering::Relaxed);
+                            let active_guard = ActiveConnGuard { metrics };
                             let is_admin = is_rpc_admin(peer.ip(), &admin);
                             let h = handle.clone();
                             let mut conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
+                                let _ip_permit = ip_permit;
+                                let _active_guard = active_guard;
                                 tokio::select! {
                                     biased;
                                     _ = conn_shutdown.changed() => {}
@@ -116,179 +229,261 @@ pub async fn spawn_rpc_server(
 }
 
 async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, is_admin: bool) {
-    let req = match tokio::time::timeout(RPC_READ_TIMEOUT, read_http_request(&mut stream)).await {
-        Ok(Ok(r)) => r,
-        Err(_) => return,
-        Ok(Err((status, reason, msg))) => {
-            let _ = write_http_response(
-                &mut stream,
-                status,
-                reason,
-                "application/json; charset=utf-8",
-                None,
-                msg.as_bytes(),
-            )
-            .await;
-            return;
-        }
-    };
+    let mut buf = Vec::with_capacity(2048);
+    let mut req_count: usize = 0;
+    let metrics = handle.rpc_metrics();
 
-    if req.method.eq_ignore_ascii_case("GET") {
-        let path = req.path.split('?').next().unwrap_or("/");
-        if let Some(ws_key) = req.ws_key.as_deref() {
-            if matches!(path, "/" | "/ws") {
-                serve_websocket_rpc(&mut stream, &handle, is_admin, ws_key).await;
-                return;
-            }
-        }
-        match path {
-            "/" | "/dashboard" => {
+    loop {
+        let is_keepalive_next = req_count > 0;
+        let req = match read_http_request(&mut stream, &mut buf, is_keepalive_next).await {
+            Ok(r) => r,
+            Err(HttpReadError::Closed) => return,
+            Err(HttpReadError::Protocol(status, reason, msg)) => {
                 let _ = write_http_response(
                     &mut stream,
-                    200,
-                    "OK",
-                    "text/html; charset=utf-8",
-                    Some(DASHBOARD_CSP),
-                    DASHBOARD_HTML.as_bytes(),
+                    status,
+                    reason,
+                    "application/json; charset=utf-8",
+                    None,
+                    msg.as_bytes(),
+                    false,
                 )
                 .await;
+                return;
             }
-            "/api/events" => {
-                serve_telemetry_sse(&mut stream, &handle).await;
-            }
-            "/api/telemetry" => {
-                let force_live = req.path.contains("live=1") || req.path.contains("verbose=1");
-                if !force_live {
-                    if let Some(cached) = handle.cached_telemetry() {
-                        let _ = write_http_response(
-                            &mut stream,
-                            200,
-                            "OK",
-                            "application/json; charset=utf-8",
-                            None,
-                            &cached.json_bytes,
-                        )
-                        .await;
-                        return;
-                    }
-                }
-                match handle.telemetry().await {
-                    Ok(snap) => {
-                        let bytes = serde_json::to_vec(&snap).unwrap_or_else(|_| {
-                            br#"{"error":"telemetry serialization failed"}"#.to_vec()
-                        });
-                        let _ = write_http_response(
-                            &mut stream,
-                            200,
-                            "OK",
-                            "application/json; charset=utf-8",
-                            None,
-                            &bytes,
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        let bytes = serde_json::to_vec(&err.into_envelope()).unwrap_or_default();
-                        let _ = write_http_response(
-                            &mut stream,
-                            503,
-                            "Service Unavailable",
-                            "application/json; charset=utf-8",
-                            None,
-                            &bytes,
-                        )
-                        .await;
-                    }
+        };
+
+        req_count += 1;
+        if req_count > 1 {
+            metrics
+                .http_keepalive_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let keep_alive = req.keep_alive && req_count < RPC_MAX_REQUESTS_PER_CONN;
+
+        if req.method.eq_ignore_ascii_case("GET") {
+            let path = req.path.split('?').next().unwrap_or("/");
+            if let Some(ws_key) = req.ws_key.as_deref() {
+                if matches!(path, "/" | "/ws") {
+                    serve_websocket_rpc(&mut stream, &handle, is_admin, ws_key).await;
+                    return;
                 }
             }
-            "/metrics" => {
-                if let Some(cached) = handle.cached_telemetry() {
-                    let _ = write_http_response(
+            let write_res = match path {
+                "/" | "/dashboard" => {
+                    write_http_response(
                         &mut stream,
                         200,
                         "OK",
-                        "text/plain; version=0.0.4; charset=utf-8",
-                        None,
-                        &cached.prometheus_bytes,
+                        "text/html; charset=utf-8",
+                        Some(DASHBOARD_CSP),
+                        DASHBOARD_HTML.as_bytes(),
+                        keep_alive,
                     )
-                    .await;
+                    .await
+                }
+                "/api/events" => {
+                    serve_telemetry_sse(&mut stream, &handle).await;
                     return;
                 }
-                match handle.telemetry().await {
-                    Ok(snap) => {
-                        let text = render_prometheus_metrics(&snap);
-                        let _ = write_http_response(
+                "/api/telemetry" => {
+                    let force_live = req.path.contains("live=1") || req.path.contains("verbose=1");
+                    if !force_live {
+                        if let Some(cached) = handle.cached_telemetry() {
+                            write_http_response(
+                                &mut stream,
+                                200,
+                                "OK",
+                                "application/json; charset=utf-8",
+                                None,
+                                &cached.json_bytes,
+                                keep_alive,
+                            )
+                            .await
+                        } else {
+                            match handle.telemetry().await {
+                                Ok(snap) => {
+                                    let bytes = serde_json::to_vec(&snap).unwrap_or_else(|_| {
+                                        br#"{"error":"telemetry serialization failed"}"#.to_vec()
+                                    });
+                                    write_http_response(
+                                        &mut stream,
+                                        200,
+                                        "OK",
+                                        "application/json; charset=utf-8",
+                                        None,
+                                        &bytes,
+                                        keep_alive,
+                                    )
+                                    .await
+                                }
+                                Err(err) => {
+                                    let bytes =
+                                        serde_json::to_vec(&err.into_envelope()).unwrap_or_default();
+                                    write_http_response(
+                                        &mut stream,
+                                        503,
+                                        "Service Unavailable",
+                                        "application/json; charset=utf-8",
+                                        None,
+                                        &bytes,
+                                        false,
+                                    )
+                                    .await
+                                }
+                            }
+                        }
+                    } else {
+                        match handle.telemetry().await {
+                            Ok(snap) => {
+                                let bytes = serde_json::to_vec(&snap).unwrap_or_else(|_| {
+                                    br#"{"error":"telemetry serialization failed"}"#.to_vec()
+                                });
+                                write_http_response(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    "application/json; charset=utf-8",
+                                    None,
+                                    &bytes,
+                                    keep_alive,
+                                )
+                                .await
+                            }
+                            Err(err) => {
+                                let bytes =
+                                    serde_json::to_vec(&err.into_envelope()).unwrap_or_default();
+                                write_http_response(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    "application/json; charset=utf-8",
+                                    None,
+                                    &bytes,
+                                    false,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                }
+                "/metrics" => {
+                    if let Some(cached) = handle.cached_telemetry() {
+                        write_http_response(
                             &mut stream,
                             200,
                             "OK",
                             "text/plain; version=0.0.4; charset=utf-8",
                             None,
-                            text.as_bytes(),
+                            &cached.prometheus_bytes,
+                            keep_alive,
                         )
-                        .await;
-                    }
-                    Err(err) => {
-                        let _ = write_http_response(
-                            &mut stream,
-                            503,
-                            "Service Unavailable",
-                            "text/plain; charset=utf-8",
-                            None,
-                            err.message.as_bytes(),
-                        )
-                        .await;
+                        .await
+                    } else {
+                        match handle.telemetry().await {
+                            Ok(snap) => {
+                                let text = render_prometheus_metrics(&snap);
+                                write_http_response(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    "text/plain; version=0.0.4; charset=utf-8",
+                                    None,
+                                    text.as_bytes(),
+                                    keep_alive,
+                                )
+                                .await
+                            }
+                            Err(err) => {
+                                write_http_response(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    "text/plain; charset=utf-8",
+                                    None,
+                                    err.message.as_bytes(),
+                                    false,
+                                )
+                                .await
+                            }
+                        }
                     }
                 }
+                _ => {
+                    let bytes = serde_json::to_vec(&json!({
+                        "error": "not_found",
+                        "path": path,
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "application/json; charset=utf-8",
+                        None,
+                        &bytes,
+                        keep_alive,
+                    )
+                    .await
+                }
+            };
+            if !keep_alive || write_res.is_err() {
+                return;
             }
-            _ => {
-                let bytes = serde_json::to_vec(&json!({
-                    "error": "not_found",
-                    "path": path,
-                }))
-                .unwrap_or_default();
-                let _ = write_http_response(
-                    &mut stream,
-                    404,
-                    "Not Found",
-                    "application/json; charset=utf-8",
-                    None,
-                    &bytes,
-                )
-                .await;
+            if buf.is_empty() && buf.capacity() > 64 * 1024 {
+                buf = Vec::with_capacity(2048);
             }
+            continue;
         }
-        return;
-    }
 
-    if !req.method.eq_ignore_ascii_case("POST") {
-        let env = RpcError::bad_syntax("Only HTTP GET and POST are supported.").into_envelope();
-        let bytes = serde_json::to_vec(&env).unwrap_or_default();
-        let _ = write_http_response(
+        if !req.method.eq_ignore_ascii_case("POST") {
+            let env = RpcError::bad_syntax("Only HTTP GET and POST are supported.").into_envelope();
+            let bytes = serde_json::to_vec(&env).unwrap_or_default();
+            let _ = write_http_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "application/json; charset=utf-8",
+                None,
+                &bytes,
+                false,
+            )
+            .await;
+            return;
+        }
+
+        let envelope = process_json_rpc_request(&req.body, &handle, is_admin).await;
+        let is_overloaded = envelope
+            .get("result")
+            .and_then(|r| r.get("error"))
+            .and_then(Value::as_str)
+            == Some("tooBusy");
+        let resp_bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| {
+            br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#
+                .to_vec()
+        });
+        let (status, reason) = if is_overloaded {
+            (503, "Service Unavailable")
+        } else {
+            (200, "OK")
+        };
+        let write_res = write_http_response(
             &mut stream,
-            405,
-            "Method Not Allowed",
-            "application/json; charset=utf-8",
+            status,
+            reason,
+            "application/json",
             None,
-            &bytes,
+            &resp_bytes,
+            keep_alive && !is_overloaded,
         )
         .await;
-        return;
+        if !keep_alive || is_overloaded || write_res.is_err() {
+            return;
+        }
+        if buf.is_empty() && buf.capacity() > 64 * 1024 {
+            buf = Vec::with_capacity(2048);
+        }
     }
-
-    let envelope = process_json_rpc_request(&req.body, &handle, is_admin).await;
-    let resp_bytes = serde_json::to_vec(&envelope).unwrap_or_else(|_| {
-        br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#
-            .to_vec()
-    });
-    let _ = write_http_response(
-        &mut stream,
-        200,
-        "OK",
-        "application/json",
-        None,
-        &resp_bytes,
-    )
-    .await;
 }
 
 /// Parses and dispatches an unprivileged JSON-RPC payload.
@@ -353,99 +548,163 @@ struct HttpRequest {
     path: String,
     body: Vec<u8>,
     ws_key: Option<String>,
+    keep_alive: bool,
+}
+
+enum HttpReadError {
+    Closed,
+    Protocol(u16, &'static str, String),
 }
 
 async fn read_http_request(
     stream: &mut TcpStream,
-) -> Result<HttpRequest, (u16, &'static str, String)> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 2048];
-    let header_end;
+    buf: &mut Vec<u8>,
+    is_keepalive_next: bool,
+) -> Result<HttpRequest, HttpReadError> {
+    let mut chunk = [0u8; 4096];
 
-    loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
-            break;
+    // If waiting for the next request on an idle keep-alive connection and no pipelined
+    // bytes are buffered yet, wait up to RPC_KEEPALIVE_IDLE_TIMEOUT for the first byte.
+    if buf.is_empty() && is_keepalive_next {
+        match tokio::time::timeout(RPC_KEEPALIVE_IDLE_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) => return Err(HttpReadError::Closed),
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) => return Err(HttpReadError::Closed),
         }
-        if buf.len() >= MAX_RPC_HEADER_BYTES {
-            return Err((
-                431,
-                "Request Header Fields Too Large",
-                "headers too large".to_owned(),
-            ));
-        }
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|e| (400, "Bad Request", e.to_string()))?;
-        if n == 0 {
-            return Err((400, "Bad Request", "unexpected EOF".to_owned()));
-        }
-        buf.extend_from_slice(&chunk[..n]);
     }
 
-    let header_text = std::str::from_utf8(&buf[..header_end])
-        .map_err(|_| (400, "Bad Request", "invalid UTF-8 headers".to_owned()))?;
-    let mut lines = header_text.split("\r\n");
-    let req_line = lines
-        .next()
-        .ok_or_else(|| (400, "Bad Request", "empty request".to_owned()))?;
-    let mut req_parts = req_line.split_whitespace();
-    let method = req_parts
-        .next()
-        .ok_or_else(|| (400, "Bad Request", "missing HTTP method".to_owned()))?
-        .to_owned();
-    let path = req_parts.next().unwrap_or("/").to_owned();
-
-    let mut content_len: usize = 0;
-    let mut is_ws_upgrade = false;
-    let mut ws_key: Option<String> = None;
-    for line in lines {
-        if line.is_empty() {
-            continue;
+    tokio::time::timeout(RPC_READ_TIMEOUT, async {
+        let header_end;
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+            if buf.len() >= MAX_RPC_HEADER_BYTES {
+                return Err(HttpReadError::Protocol(
+                    431,
+                    "Request Header Fields Too Large",
+                    "headers too large".to_owned(),
+                ));
+            }
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| HttpReadError::Protocol(400, "Bad Request", e.to_string()))?;
+            if n == 0 {
+                if buf.is_empty() {
+                    return Err(HttpReadError::Closed);
+                }
+                return Err(HttpReadError::Protocol(
+                    400,
+                    "Bad Request",
+                    "unexpected EOF".to_owned(),
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_len = val
-                    .parse::<usize>()
-                    .map_err(|_| (400, "Bad Request", "invalid Content-Length".to_owned()))?;
-            } else if key.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
-                is_ws_upgrade = true;
-            } else if key.eq_ignore_ascii_case("sec-websocket-key") {
-                ws_key = Some(val.to_owned());
+
+        let header_text = std::str::from_utf8(&buf[..header_end]).map_err(|_| {
+            HttpReadError::Protocol(400, "Bad Request", "invalid UTF-8 headers".to_owned())
+        })?;
+        let mut lines = header_text.split("\r\n");
+        let req_line = lines.next().ok_or_else(|| {
+            HttpReadError::Protocol(400, "Bad Request", "empty request".to_owned())
+        })?;
+        let mut req_parts = req_line.split_whitespace();
+        let method = req_parts
+            .next()
+            .ok_or_else(|| {
+                HttpReadError::Protocol(400, "Bad Request", "missing HTTP method".to_owned())
+            })?
+            .to_owned();
+        let path = req_parts.next().unwrap_or("/").to_owned();
+        let version = req_parts.next().unwrap_or("HTTP/1.1");
+        let is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
+
+        let mut content_len: usize = 0;
+        let mut is_ws_upgrade = false;
+        let mut ws_key: Option<String> = None;
+        let mut conn_close = false;
+        let mut conn_keep_alive = false;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_len = val.parse::<usize>().map_err(|_| {
+                        HttpReadError::Protocol(
+                            400,
+                            "Bad Request",
+                            "invalid Content-Length".to_owned(),
+                        )
+                    })?;
+                } else if key.eq_ignore_ascii_case("upgrade")
+                    && val.eq_ignore_ascii_case("websocket")
+                {
+                    is_ws_upgrade = true;
+                } else if key.eq_ignore_ascii_case("sec-websocket-key") {
+                    ws_key = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("connection") {
+                    for token in val.split(',').map(str::trim) {
+                        if token.eq_ignore_ascii_case("close") {
+                            conn_close = true;
+                        } else if token.eq_ignore_ascii_case("keep-alive") {
+                            conn_keep_alive = true;
+                        }
+                    }
+                }
             }
         }
-    }
-    if !is_ws_upgrade {
-        ws_key = None;
-    }
-
-    if content_len > MAX_RPC_BODY_BYTES {
-        return Err((413, "Payload Too Large", "body too large".to_owned()));
-    }
-
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_len {
-        let need = (content_len - body.len()).min(chunk.len());
-        let n = stream
-            .read(&mut chunk[..need])
-            .await
-            .map_err(|e| (400, "Bad Request", e.to_string()))?;
-        if n == 0 {
-            return Err((400, "Bad Request", "truncated HTTP body".to_owned()));
+        if !is_ws_upgrade {
+            ws_key = None;
         }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(content_len);
+        let keep_alive = if is_http_10 {
+            conn_keep_alive && !conn_close
+        } else {
+            !conn_close
+        };
 
-    Ok(HttpRequest {
-        method,
-        path,
-        body,
-        ws_key,
+        if content_len > MAX_RPC_BODY_BYTES {
+            return Err(HttpReadError::Protocol(
+                413,
+                "Payload Too Large",
+                "body too large".to_owned(),
+            ));
+        }
+
+        let total_needed = header_end + content_len;
+        while buf.len() < total_needed {
+            let need = (total_needed - buf.len()).min(chunk.len());
+            let n = stream
+                .read(&mut chunk[..need])
+                .await
+                .map_err(|e| HttpReadError::Protocol(400, "Bad Request", e.to_string()))?;
+            if n == 0 {
+                return Err(HttpReadError::Protocol(
+                    400,
+                    "Bad Request",
+                    "truncated HTTP body".to_owned(),
+                ));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = buf[header_end..total_needed].to_vec();
+        buf.drain(..total_needed);
+
+        Ok(HttpRequest {
+            method,
+            path,
+            body,
+            ws_key,
+            keep_alive,
+        })
     })
+    .await
+    .unwrap_or(Err(HttpReadError::Closed))
 }
 
 async fn serve_telemetry_sse(stream: &mut TcpStream, handle: &ValidatorHandle) {
@@ -940,8 +1199,12 @@ async fn write_http_response(
     content_type: &str,
     csp: Option<&str>,
     body: &[u8],
+    keep_alive: bool,
 ) -> std::io::Result<()> {
-    let mut head = format!(
+    use std::fmt::Write as _;
+    let mut head = String::with_capacity(256);
+    let _ = write!(
+        head,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
     );
     if let Some(policy) = csp {
@@ -949,17 +1212,23 @@ async fn write_http_response(
         head.push_str(policy);
         head.push_str("\r\n");
     }
-    head.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    ));
-    tokio::time::timeout(RPC_WRITE_TIMEOUT, async {
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(body).await?;
-        stream.flush().await
-    })
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "RPC write timeout"))?
+    if keep_alive {
+        let _ = write!(
+            head,
+            "Content-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\n\r\n",
+            body.len(),
+            RPC_KEEPALIVE_IDLE_TIMEOUT.as_secs(),
+            RPC_MAX_REQUESTS_PER_CONN
+        );
+    } else {
+        let _ = write!(head, "Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    }
+    let mut frame = Vec::with_capacity(head.len() + body.len());
+    frame.extend_from_slice(head.as_bytes());
+    frame.extend_from_slice(body);
+    tokio::time::timeout(RPC_WRITE_TIMEOUT, stream.write_all(&frame))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "RPC write timeout"))?
 }
 
 #[cfg(test)]
@@ -1062,15 +1331,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    async fn read_one_http_response(stream: &mut TcpStream) -> (String, String) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP headers");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = std::str::from_utf8(&buf[..header_end - 4]).unwrap().to_owned();
+        let content_len = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let total = header_end + content_len;
+        while buf.len() < total {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8(buf[header_end..total].to_vec()).unwrap();
+        (head, body)
+    }
+
     async fn raw_http_call(addr: SocketAddr, req_str: &str) -> (String, String) {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream.write_all(req_str.as_bytes()).await.unwrap();
         stream.flush().await.unwrap();
-        let mut resp = Vec::new();
-        stream.read_to_end(&mut resp).await.unwrap();
-        let text = String::from_utf8(resp).unwrap();
-        let (head, body) = text.split_once("\r\n\r\n").unwrap();
-        (head.to_owned(), body.to_owned())
+        read_one_http_response(&mut stream).await
     }
 
     #[tokio::test]
@@ -1096,7 +1392,7 @@ mod tests {
         );
         // A connection within the cap must still be usable.
         held[0]
-            .write_all(b"GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /dashboard HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut response = Vec::new();
@@ -1104,6 +1400,63 @@ mod tests {
         assert!(response.starts_with(b"HTTP/1.1 200 OK"));
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_keep_alive_reuses_connection_and_tracks_metrics() {
+        let dir = temp_dir("rpc_keepalive");
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.rpc_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.peer_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.resolved_node_db_path = dir.clone();
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let handle = running.handle();
+        let addr = handle.rpc_addr().unwrap();
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let body = r#"{"method":"ledger_closed","params":[{}]}"#;
+        for i in 0..5 {
+            let conn_hdr = if i == 4 { "close" } else { "keep-alive" };
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let (head, resp_body) = read_one_http_response(&mut stream).await;
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+            if i == 4 {
+                assert!(head.contains("Connection: close"), "{head}");
+            } else {
+                assert!(head.contains("Connection: keep-alive"), "{head}");
+            }
+            let val: Value = serde_json::from_str(&resp_body).unwrap();
+            assert_eq!(val["result"]["status"], "success");
+            assert_eq!(val["result"]["ledger_index"], 1);
+        }
+        // After Connection: close, server must close the socket.
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+
+        let metrics = handle.rpc_metrics();
+        assert_eq!(metrics.http_connections_accepted_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.http_keepalive_requests_total.load(Ordering::Relaxed), 4);
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn per_ip_connection_tracker_enforces_remote_cap_and_releases_on_drop() {
+        let tracker = Arc::new(IpConnectionTracker::new(2));
+        let remote: IpAddr = "203.0.113.10".parse().unwrap();
+        let p1 = tracker.try_acquire(remote, 128).expect("first");
+        let p2 = tracker.try_acquire(remote, 128).expect("second");
+        assert!(tracker.try_acquire(remote, 128).is_none(), "third remote should be rejected");
+        drop(p1);
+        let p3 = tracker.try_acquire(remote, 128).expect("slot freed");
+        drop(p2);
+        drop(p3);
+        assert!(tracker.counts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

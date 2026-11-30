@@ -92,6 +92,28 @@ pub struct RuntimeTelemetry {
     pub validated_tip_lag_ledgers: u32,
     /// Number of disjoint gaps in `complete_ledgers` (`ranges.len() - 1`, `0` when contiguous or empty).
     pub complete_ledgers_gaps: usize,
+    /// Validated tip lag ahead of the durable tip (`validated_seq - durable_seq`).
+    pub validated_durable_lag_ledgers: u32,
+    /// Cumulative HTTP/RPC TCP connections accepted.
+    pub http_connections_accepted_total: u64,
+    /// Currently open HTTP/RPC TCP connections.
+    pub http_connections_active: u64,
+    /// Cumulative HTTP/RPC TCP connections rejected by global or per-IP caps.
+    pub http_connections_rejected_total: u64,
+    /// Cumulative HTTP requests served on reused keep-alive connections.
+    pub http_keepalive_requests_total: u64,
+    /// Cumulative JSON-RPC requests dispatched.
+    pub rpc_requests_total: u64,
+    /// Cumulative JSON-RPC requests rejected due to bounded queue/pool overload.
+    pub rpc_requests_rejected_overload_total: u64,
+    /// Currently in-flight RPC read requests.
+    pub rpc_inflight_reads: u64,
+    /// Currently in-flight RPC write/admin requests.
+    pub rpc_inflight_writes: u64,
+    /// Maximum observed RPC command queue wait latency in microseconds.
+    pub rpc_queue_wait_us_max: u64,
+    /// Cumulative non-consensus bulk overlay messages dropped under queue saturation.
+    pub overlay_bulk_dropped_total: u64,
 }
 
 /// Reads `(rss_bytes, vsz_bytes)` from `/proc/self/statm` on Linux (`(0, 0)` elsewhere).
@@ -955,6 +977,83 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
         "Number of disjoint gaps in complete_ledgers.",
         "gauge",
         snap.runtime.complete_ledgers_gaps as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_validated_durable_lag_ledgers",
+        "Ledgers validated ahead of the durable persisted tip.",
+        "gauge",
+        u64::from(snap.runtime.validated_durable_lag_ledgers),
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_http_connections_accepted_total",
+        "Cumulative HTTP/RPC TCP connections accepted.",
+        "counter",
+        snap.runtime.http_connections_accepted_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_http_connections_active",
+        "Currently active HTTP/RPC TCP connections.",
+        "gauge",
+        snap.runtime.http_connections_active,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_http_connections_rejected_total",
+        "Cumulative HTTP/RPC TCP connections rejected by global or per-IP caps.",
+        "counter",
+        snap.runtime.http_connections_rejected_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_http_keepalive_requests_total",
+        "Cumulative HTTP requests served on reused keep-alive connections.",
+        "counter",
+        snap.runtime.http_keepalive_requests_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_rpc_requests_total",
+        "Cumulative JSON-RPC requests dispatched.",
+        "counter",
+        snap.runtime.rpc_requests_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_rpc_requests_rejected_overload_total",
+        "Cumulative JSON-RPC requests shed due to overload.",
+        "counter",
+        snap.runtime.rpc_requests_rejected_overload_total,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_rpc_inflight_reads",
+        "Currently in-flight RPC read requests.",
+        "gauge",
+        snap.runtime.rpc_inflight_reads,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_rpc_inflight_writes",
+        "Currently in-flight RPC write/admin requests.",
+        "gauge",
+        snap.runtime.rpc_inflight_writes,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_rpc_queue_wait_us_max",
+        "Maximum observed RPC command queue wait in microseconds.",
+        "gauge",
+        snap.runtime.rpc_queue_wait_us_max,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_overlay_bulk_dropped_total",
+        "Cumulative bulk overlay messages dropped under queue saturation.",
+        "counter",
+        snap.runtime.overlay_bulk_dropped_total,
     );
     write_metric_u64(
         &mut out,

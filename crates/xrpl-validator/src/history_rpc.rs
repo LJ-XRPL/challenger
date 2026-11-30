@@ -1,12 +1,18 @@
 //! Bounded history RPCs over complete local snapshots.
 
 use serde_json::{json, Value};
+use xrpl_bonneville::StateSnapshot;
 use xrpl_codec::{
     deserialize, read_vl, sf, stobject_to_json, Currency, Issue, LedgerEntryType, STAmount,
     STObject, STValue,
 };
 use xrpl_crypto::{AccountId, Hash256};
 use xrpl_nodestore::LedgerSnapshot;
+use xrpl_shamap::LedgerHeader;
+use xrpl_tx_engine::flags::{
+    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
+    LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
+};
 use xrpl_tx_engine::Keylet;
 
 use crate::{LedgerManager, RpcError};
@@ -744,5 +750,436 @@ pub(crate) fn book_offers(snapshot: &LedgerSnapshot, params: &Value) -> Result<V
         "ledger_index": header.ledger_seq,
         "offers": offers,
         "validated": header.validated,
+    }))
+}
+
+/// Lock-free `account_info` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn account_info_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let acct_str = params
+        .get("account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::act_malformed("Missing field 'account'."))?;
+    if acct_str.is_empty() {
+        return Err(RpcError::act_malformed("Malformed account."));
+    }
+    let account_id = AccountId::from_base58(acct_str)
+        .map_err(|_| RpcError::act_malformed("Account malformed."))?;
+    let keylet = Keylet::account(&account_id);
+    let raw = snap
+        .get(&keylet.key.0)
+        .map_err(syntax)?
+        .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+    let sle = deserialize(&raw).map_err(syntax)?;
+    let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+    let mut acct_data = stobject_to_json(&sle).map_err(syntax)?;
+    if let Some(m) = acct_data.as_object_mut() {
+        m.insert("index".to_owned(), Value::String(keylet.key.to_string()));
+    }
+    let account_flags = json!({
+        "defaultRipple": (flags & LSF_DEFAULT_RIPPLE) != 0,
+        "depositAuth": (flags & LSF_DEPOSIT_AUTH) != 0,
+        "disableMasterKey": (flags & LSF_DISABLE_MASTER) != 0,
+        "disallowIncomingXRP": (flags & LSF_DISALLOW_XRP) != 0,
+        "globalFreeze": (flags & LSF_GLOBAL_FREEZE) != 0,
+        "noFreeze": (flags & LSF_NO_FREEZE) != 0,
+        "passwordSpent": (flags & LSF_PASSWORD_SPENT) != 0,
+        "requireAuthorization": (flags & LSF_REQUIRE_AUTH) != 0,
+        "requireDestinationTag": (flags & LSF_REQUIRE_DEST_TAG) != 0,
+    });
+    Ok(json!({
+        "status": "success",
+        "account_data": acct_data,
+        "account_flags": account_flags,
+        "validated": validated,
+        "ledger_index": header.ledger_seq,
+        "ledger_hash": hex::encode_upper(header.hash),
+    }))
+}
+
+/// Lock-free `ledger_data` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn ledger_data_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    if params.get("type").is_some() {
+        return Err(RpcError::invalid_params(
+            "ledger_data type filters are not supported",
+        ));
+    }
+    let binary = flag(params, "binary")?;
+    let lim = limit(params, if binary { 256 } else { 128 })?;
+    let marker = params
+        .get("marker")
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<Hash256>().ok())
+                .ok_or_else(|| RpcError::invalid_params("marker must be a 256-bit hex key"))
+        })
+        .transpose()?;
+    let (items, has_more) = snap
+        .iter_leaves_after(marker.as_ref().map(|m| &m.0), lim)
+        .map_err(syntax)?;
+    let mut state = Vec::with_capacity(items.len());
+    let mut last = None;
+    for (key, raw) in items {
+        let index = hex::encode_upper(key);
+        let entry = if binary {
+            json!({"index": index, "data": hex::encode_upper(raw)})
+        } else {
+            let mut entry = stobject_to_json(&deserialize(&raw).map_err(syntax)?).map_err(syntax)?;
+            entry["index"] = json!(index);
+            entry
+        };
+        last = Some(index);
+        state.push(entry);
+    }
+    let mut result = json!({
+        "status": "success",
+        "ledger_hash": header.hash256().to_string(),
+        "ledger_index": header.ledger_seq,
+        "validated": validated,
+        "state": state,
+    });
+    if marker.is_none() {
+        result["ledger"] = if binary {
+            json!({"ledger_data": hex::encode_upper(header.encode_raw(false))})
+        } else {
+            json!({
+                "ledger_hash": header.hash256().to_string(),
+                "ledger_index": header.ledger_seq,
+                "account_hash": hex::encode_upper(header.account_hash),
+                "parent_hash": hex::encode_upper(header.parent_hash),
+                "transaction_hash": hex::encode_upper(header.tx_hash),
+                "close_time": header.close_time,
+                "closed": true,
+            })
+        };
+    }
+    if has_more {
+        result["marker"] = json!(last);
+    }
+    Ok(result)
+}
+
+/// Lock-free `ledger_entry` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn ledger_entry_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let key = resolve_ledger_entry_key(params)?;
+    let binary = flag(params, "binary")?;
+    let raw = snap
+        .get(&key.0)
+        .map_err(syntax)?
+        .ok_or_else(|| RpcError::entry_not_found("Entry not found."))?;
+    let index_hex = hex::encode_upper(key.as_bytes());
+    let mut result = json!({
+        "status": "success",
+        "index": index_hex,
+        "ledger_hash": header.hash256().to_string(),
+        "ledger_index": header.ledger_seq,
+        "validated": validated,
+    });
+    if binary {
+        result["node_binary"] = json!(hex::encode_upper(raw));
+    } else {
+        let sle = deserialize(&raw).map_err(syntax)?;
+        let mut node = stobject_to_json(&sle).map_err(syntax)?;
+        node["index"] = json!(index_hex);
+        result["node"] = node;
+    }
+    Ok(result)
+}
+
+fn walk_owner_directory_snapshot(
+    snap: &StateSnapshot,
+    account: AccountId,
+    max_items: usize,
+) -> Result<Vec<(Hash256, STObject)>, RpcError> {
+    let root_key = Keylet::owner_dir(&account).key;
+    let mut page_idx = 0u64;
+    let mut out = Vec::new();
+    for _ in 0..256 {
+        let page_key = if page_idx == 0 {
+            root_key
+        } else {
+            Keylet::page(root_key, page_idx).key
+        };
+        let Some(raw_dir) = snap.get(&page_key.0).map_err(syntax)? else {
+            break;
+        };
+        let dir = deserialize(&raw_dir).map_err(syntax)?;
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            for key in indexes {
+                if out.len() >= max_items {
+                    return Ok(out);
+                }
+                if let Some(raw_sle) = snap.get(&key.0).map_err(syntax)? {
+                    let sle = deserialize(&raw_sle).map_err(syntax)?;
+                    out.push((*key, sle));
+                }
+            }
+        }
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => page_idx = next,
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Lock-free `account_objects` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn account_objects_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let account = parse_account(params.get("account"), "account")?;
+    if snap
+        .get(&Keylet::account(&account).key.0)
+        .map_err(syntax)?
+        .is_none()
+    {
+        return Err(RpcError::act_not_found("Account not found."));
+    }
+    let filter = params
+        .get("type")
+        .and_then(Value::as_str)
+        .map(entry_type_filter)
+        .transpose()?;
+    let lim = limit(params, 400)?;
+    let owned = walk_owner_directory_snapshot(snap, account, lim.saturating_mul(2).max(400))?;
+    let mut objects = Vec::new();
+    for (key, sle) in owned {
+        if let Some(expected_type) = filter {
+            if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(expected_type.as_u16()) {
+                continue;
+            }
+        }
+        let mut obj = stobject_to_json(&sle).map_err(syntax)?;
+        obj["index"] = json!(hex::encode_upper(key.as_bytes()));
+        objects.push(obj);
+        if objects.len() >= lim {
+            break;
+        }
+    }
+    Ok(json!({
+        "status": "success",
+        "account": account.to_base58(),
+        "account_objects": objects,
+        "ledger_hash": header.hash256().to_string(),
+        "ledger_index": header.ledger_seq,
+        "validated": validated,
+    }))
+}
+
+/// Lock-free `account_lines` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn account_lines_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let account = parse_account(params.get("account"), "account")?;
+    if snap
+        .get(&Keylet::account(&account).key.0)
+        .map_err(syntax)?
+        .is_none()
+    {
+        return Err(RpcError::act_not_found("Account not found."));
+    }
+    let peer_filter = params
+        .get("peer")
+        .map(|v| parse_account(Some(v), "peer"))
+        .transpose()?;
+    let lim = limit(params, 400)?;
+    let owned = walk_owner_directory_snapshot(snap, account, 2048)?;
+    let mut lines = Vec::new();
+    for (_key, sle) in owned {
+        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::RippleState.as_u16()) {
+            continue;
+        }
+        let Some(STAmount::Iou {
+            issuer: low_acct,
+            currency,
+            ..
+        }) = sle.get_amount(&sf::LOW_LIMIT)
+        else {
+            continue;
+        };
+        let Some(STAmount::Iou {
+            issuer: high_acct, ..
+        }) = sle.get_amount(&sf::HIGH_LIMIT)
+        else {
+            continue;
+        };
+        let is_low = low_acct == account;
+        let peer = if is_low { high_acct } else { low_acct };
+        if peer_filter.is_some_and(|p| p != peer) {
+            continue;
+        }
+        let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+        let balance_amt = sle.get_amount(&sf::BALANCE);
+        let balance_str = match balance_amt {
+            Some(amt) => {
+                let raw = amt.to_string();
+                if is_low || raw == "0" {
+                    raw
+                } else if let Some(stripped) = raw.strip_prefix('-') {
+                    stripped.to_owned()
+                } else {
+                    format!("-{raw}")
+                }
+            }
+            None => "0".to_owned(),
+        };
+        let limit_str = if is_low {
+            sle.get_amount(&sf::LOW_LIMIT)
+        } else {
+            sle.get_amount(&sf::HIGH_LIMIT)
+        }
+        .map_or_else(|| "0".to_owned(), |a| a.to_string());
+        let limit_peer_str = if is_low {
+            sle.get_amount(&sf::HIGH_LIMIT)
+        } else {
+            sle.get_amount(&sf::LOW_LIMIT)
+        }
+        .map_or_else(|| "0".to_owned(), |a| a.to_string());
+        let quality_in = sle
+            .get_u32(if is_low {
+                &sf::LOW_QUALITY_IN
+            } else {
+                &sf::HIGH_QUALITY_IN
+            })
+            .unwrap_or(0);
+        let quality_out = sle
+            .get_u32(if is_low {
+                &sf::LOW_QUALITY_OUT
+            } else {
+                &sf::HIGH_QUALITY_OUT
+            })
+            .unwrap_or(0);
+        let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
+        let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
+        let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
+        let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
+        let mut entry = json!({
+            "account": peer.to_base58(),
+            "balance": balance_str,
+            "currency": format_currency(&currency),
+            "limit": limit_str,
+            "limit_peer": limit_peer_str,
+            "quality_in": quality_in,
+            "quality_out": quality_out,
+        });
+        if no_ripple {
+            entry["no_ripple"] = json!(true);
+        }
+        if no_ripple_peer {
+            entry["no_ripple_peer"] = json!(true);
+        }
+        if freeze {
+            entry["freeze"] = json!(true);
+        }
+        if freeze_peer {
+            entry["freeze_peer"] = json!(true);
+        }
+        lines.push(entry);
+        if lines.len() >= lim {
+            break;
+        }
+    }
+    Ok(json!({
+        "status": "success",
+        "account": account.to_base58(),
+        "lines": lines,
+        "ledger_hash": header.hash256().to_string(),
+        "ledger_index": header.ledger_seq,
+        "validated": validated,
+    }))
+}
+
+/// Lock-free `book_offers` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn book_offers_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let taker_gets = parse_issue(
+        params
+            .get("taker_gets")
+            .ok_or_else(|| RpcError::invalid_params("`taker_gets` is required"))?,
+        "taker_gets",
+    )?;
+    let taker_pays = parse_issue(
+        params
+            .get("taker_pays")
+            .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))?,
+        "taker_pays",
+    )?;
+    let domain = params
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.parse::<Hash256>()
+                .map_err(|_| RpcError::invalid_params("domain must be a 256-bit hex hash"))
+        })
+        .transpose()?;
+    let lim = limit(params, 400)?;
+    let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
+    let book_end = Keylet::next(&book_base);
+
+    let mut offers = Vec::new();
+    let mut next_key = if snap.get(&book_base.key.0).map_err(syntax)?.is_some() {
+        Some(book_base.key.0)
+    } else {
+        snap.succ(&book_base.key.0, Some(&book_end.key.0))
+            .map_err(syntax)?
+    };
+    while let Some(dir_key) = next_key {
+        if dir_key >= book_end.key.0 || offers.len() >= lim {
+            break;
+        }
+        if let Some(raw_dir) = snap.get(&dir_key).map_err(syntax)? {
+            let dir = deserialize(&raw_dir).map_err(syntax)?;
+            if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode.as_u16())
+            {
+                if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+                    for offer_key in indexes {
+                        if offers.len() >= lim {
+                            break;
+                        }
+                        if let Some(raw_offer) = snap.get(&offer_key.0).map_err(syntax)? {
+                            let offer = deserialize(&raw_offer).map_err(syntax)?;
+                            let mut obj = stobject_to_json(&offer).map_err(syntax)?;
+                            obj["index"] = json!(hex::encode_upper(offer_key.as_bytes()));
+                            offers.push(obj);
+                        }
+                    }
+                }
+            }
+        }
+        if offers.len() >= lim {
+            break;
+        }
+        next_key = snap.succ(&dir_key, Some(&book_end.key.0)).map_err(syntax)?;
+    }
+    Ok(json!({
+        "status": "success",
+        "ledger_hash": header.hash256().to_string(),
+        "ledger_index": header.ledger_seq,
+        "offers": offers,
+        "validated": validated,
     }))
 }

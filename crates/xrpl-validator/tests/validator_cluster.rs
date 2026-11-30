@@ -1813,6 +1813,7 @@ async fn init_cluster_tls_telemetry_dashboard_and_metrics_end_to_end() {
         peer_tls: TransportMode::Tls,
         cluster: 3,
         standalone: false,
+        topology: None,
         force: true,
         help: false,
     };

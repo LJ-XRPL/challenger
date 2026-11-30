@@ -37,9 +37,10 @@ use xrpl_tx_engine::{
 };
 
 use crate::config::ValidatorConfig;
+use std::sync::atomic::Ordering;
 use crate::error::{RpcError, ValidatorError};
 use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind};
-use crate::rpc::spawn_rpc_server;
+use crate::rpc::{spawn_rpc_server, RpcRuntimeMetrics};
 use crate::sync::{
     serve_get_ledger_from_store, CompletedSync, FetchEvent, GetLedgerReply, SyncEngine,
 };
@@ -61,6 +62,14 @@ const PEER_RECONNECT_INTERVAL_MS: u64 = 1_500;
 const MAX_SEEN_CACHE: usize = 16_384;
 /// Refresh interval for the lock-free `watch` telemetry cache served to `/api/telemetry` & `/metrics`.
 const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
+/// Maximum concurrent in-flight read-only JSON-RPC requests admitted by the RPC runtime.
+const MAX_INFLIGHT_RPC_READS: usize = 64;
+/// Maximum concurrent in-flight write/admin JSON-RPC requests admitted by the RPC runtime.
+const MAX_INFLIGHT_RPC_WRITES: usize = 32;
+/// Maximum queued non-consensus bulk overlay events before shedding excess gossip.
+const MAX_BULK_OVERLAY_QUEUE: usize = 1024;
+/// Maximum consecutive bulk overlay events processed before re-checking consensus ticks/messages.
+const MAX_BULK_OVERLAY_BURST: usize = 8;
 
 /// Pre-serialized telemetry payload published off the validator loop onto a lock-free `watch`
 /// channel so unlimited HTTP dashboard / Prometheus readers incur zero consensus-loop load.
@@ -70,12 +79,96 @@ pub(crate) struct CachedTelemetry {
     pub prometheus_bytes: Arc<Vec<u8>>,
 }
 
+struct InflightGuard {
+    counter: Arc<RpcRuntimeMetrics>,
+    is_write: bool,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.is_write {
+            self.counter
+                .rpc_inflight_writes
+                .fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.counter
+                .rpc_inflight_reads
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Cohesive atomic publication of the validated tip, its immutable Bonneville snapshot,
+/// and the durable persisted tip.
+///
+/// Keeping validated sequence, hash, header, snapshot, and durable tip in one `Arc`
+/// publication guarantees lock-free RPC readers never observe torn state across a ledger
+/// boundary.
+#[derive(Debug, Clone)]
+pub(crate) struct PublishedTip {
+    pub validated_seq: u32,
+    pub validated_hash: Hash256,
+    pub lcl_seq: u32,
+    pub lcl_hash: Hash256,
+    pub validated_header: Option<Arc<LedgerHeader>>,
+    pub validated_snapshot: Option<Arc<xrpl_bonneville::StateSnapshot>>,
+    pub durable_seq: u32,
+    pub durable_hash: Hash256,
+}
+
+fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTip> {
+    let (validated_seq, validated_hash) = ledger_mgr.validated();
+    let (lcl_seq, lcl_hash) = ledger_mgr.lcl();
+    let (durable_seq, durable_hash) = ledger_mgr.durable_validated();
+    let (validated_header, validated_snapshot) = match ledger_mgr.validated_state_snapshot() {
+        Some((hdr, snap)) => (Some(Arc::new(hdr)), Some(snap)),
+        None => (
+            ledger_mgr.get_header(&validated_hash).map(Arc::new),
+            None,
+        ),
+    };
+    Arc::new(PublishedTip {
+        validated_seq,
+        validated_hash,
+        lcl_seq,
+        lcl_hash,
+        validated_header,
+        validated_snapshot,
+        durable_seq,
+        durable_hash,
+    })
+}
+
+fn targets_published_validated_tip(params: &Value, tip: &PublishedTip) -> bool {
+    if let Some(hash_val) = params.get("ledger_hash") {
+        return hash_val
+            .as_str()
+            .and_then(|s| s.parse::<Hash256>().ok())
+            .is_some_and(|h| h == tip.validated_hash);
+    }
+    match params.get("ledger_index") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => {
+            s == "validated"
+                || (s == "closed"
+                    && tip.lcl_seq == tip.validated_seq
+                    && tip.lcl_hash == tip.validated_hash)
+        }
+        Some(Value::Number(n)) => n.as_u64() == Some(u64::from(tip.validated_seq)),
+        Some(_) => false,
+    }
+}
+
 /// Cloneable handle for querying and controlling a running [`ValidatorNode`].
 #[derive(Debug, Clone)]
 pub struct ValidatorHandle {
-    cmd_tx: mpsc::Sender<NodeCommand>,
+    cmd_tx: mpsc::Sender<QueuedCommand>,
     shutdown_tx: watch::Sender<bool>,
     telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
+    validated_tip_rx: watch::Receiver<Arc<PublishedTip>>,
+    rpc_metrics: Arc<RpcRuntimeMetrics>,
+    rpc_read_sem: Arc<Semaphore>,
+    rpc_write_sem: Arc<Semaphore>,
     local_peer_addr: SocketAddr,
     rpc_addr: Option<SocketAddr>,
     node_public_key: NodePublicKey,
@@ -109,8 +202,115 @@ impl ValidatorHandle {
 
     /// Executes a JSON-RPC method against the running node.
     pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.rpc_metrics
+            .rpc_requests_total
+            .fetch_add(1, Ordering::Relaxed);
         if method == "ping" {
             return Ok(json!({ "status": "success" }));
+        }
+        if method == "ledger_closed" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let tip = self.validated_tip_rx.borrow().clone();
+            return Ok(json!({
+                "status": "success",
+                "ledger_hash": tip.validated_hash.to_string(),
+                "ledger_index": tip.validated_seq,
+            }));
+        }
+        let is_write = matches!(method, "submit" | "feature");
+        let sem = if is_write {
+            &self.rpc_write_sem
+        } else {
+            &self.rpc_read_sem
+        };
+        let Ok(_permit) = sem.try_acquire() else {
+            self.rpc_metrics
+                .rpc_requests_rejected_overload_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(RpcError::too_busy(
+                "RPC concurrency limit reached; try again shortly.",
+            ));
+        };
+        if is_write {
+            self.rpc_metrics
+                .rpc_inflight_writes
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.rpc_metrics
+                .rpc_inflight_reads
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let _inflight_guard = InflightGuard {
+            counter: Arc::clone(&self.rpc_metrics),
+            is_write,
+        };
+
+        // Lock-free Bonneville snapshot read path for read-only methods targeting the
+        // published validated tip (zero Mutex<FlatState>, zero consensus event loop hop).
+        if matches!(
+            method,
+            "account_info"
+                | "ledger_data"
+                | "book_offers"
+                | "ledger_entry"
+                | "account_objects"
+                | "account_lines"
+        ) {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let tip = self.validated_tip_rx.borrow().clone();
+            if targets_published_validated_tip(&params, &tip) {
+                if let (Some(header), Some(snap)) =
+                    (tip.validated_header.clone(), tip.validated_snapshot.clone())
+                {
+                    let method_owned = method.to_owned();
+                    let params_owned = params;
+                    return tokio::task::spawn_blocking(move || match method_owned.as_str() {
+                        "account_info" => crate::history_rpc::account_info_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "ledger_data" => crate::history_rpc::ledger_data_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "book_offers" => crate::history_rpc::book_offers_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "ledger_entry" => crate::history_rpc::ledger_entry_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "account_objects" => crate::history_rpc::account_objects_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        "account_lines" => crate::history_rpc::account_lines_from_snapshot(
+                            &header,
+                            &snap,
+                            true,
+                            &params_owned,
+                        ),
+                        _ => unreachable!(),
+                    })
+                    .await
+                    .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
+                }
+            }
         }
         let (tx, rx) = oneshot::channel();
         let cmd = match method {
@@ -119,7 +319,6 @@ impl ValidatorHandle {
             "consensus_info" => NodeCommand::ConsensusInfo(tx),
             "fee" => NodeCommand::Fee(tx),
             "ledger" => NodeCommand::Ledger { params, reply: tx },
-            "ledger_closed" => NodeCommand::LedgerClosed(tx),
             "ledger_current" => NodeCommand::LedgerCurrent(tx),
             "ledger_data" => NodeCommand::LedgerData { params, reply: tx },
             "ledger_entry" => NodeCommand::LedgerEntry { params, reply: tx },
@@ -135,10 +334,23 @@ impl ValidatorHandle {
                 return Err(RpcError::unknown_cmd(format!("Unknown method `{method}`.")));
             }
         };
-        self.cmd_tx
-            .send(cmd)
-            .await
-            .map_err(|_| RpcError::bad_syntax("validator node has shut down"))?;
+        match self.cmd_tx.try_send(QueuedCommand {
+            enqueued_at: Instant::now(),
+            cmd,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.rpc_metrics
+                    .rpc_requests_rejected_overload_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(RpcError::too_busy(
+                    "Node command queue is saturated; try again shortly.",
+                ));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+        }
         rx.await
             .map_err(|_| RpcError::bad_syntax("validator node dropped RPC reply"))?
     }
@@ -147,11 +359,20 @@ impl ValidatorHandle {
     pub async fn telemetry(&self) -> Result<TelemetrySnapshot, RpcError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(NodeCommand::Telemetry(tx))
+            .send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                cmd: NodeCommand::Telemetry(tx),
+            })
             .await
             .map_err(|_| RpcError::bad_syntax("validator node has shut down"))?;
         rx.await
             .map_err(|_| RpcError::bad_syntax("validator node dropped telemetry reply"))
+    }
+
+    /// Returns the shared HTTP/RPC runtime metrics handle.
+    #[must_use]
+    pub(crate) fn rpc_metrics(&self) -> Arc<RpcRuntimeMetrics> {
+        Arc::clone(&self.rpc_metrics)
     }
 
     /// Returns the latest pre-serialized telemetry snapshot without touching the validator loop.
@@ -172,7 +393,10 @@ impl ValidatorHandle {
     pub async fn connect_peer(&self, addr: SocketAddr) -> Result<PeerId, ValidatorError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(NodeCommand::ConnectPeer { addr, reply: tx })
+            .send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                cmd: NodeCommand::ConnectPeer { addr, reply: tx },
+            })
             .await
             .map_err(|_| ValidatorError::Startup("node shut down".to_owned()))?;
         rx.await
@@ -217,6 +441,11 @@ impl RunningValidator {
     }
 }
 
+struct QueuedCommand {
+    enqueued_at: Instant,
+    cmd: NodeCommand,
+}
+
 enum NodeCommand {
     ServerInfo(oneshot::Sender<Result<Value, RpcError>>),
     ServerState(oneshot::Sender<Result<Value, RpcError>>),
@@ -227,7 +456,6 @@ enum NodeCommand {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
-    LedgerClosed(oneshot::Sender<Result<Value, RpcError>>),
     LedgerCurrent(oneshot::Sender<Result<Value, RpcError>>),
     LedgerData {
         params: Value,
@@ -375,11 +603,18 @@ impl ValidatorNode {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
+        let (validated_tip_tx, validated_tip_rx) =
+            watch::channel(build_published_tip(&ledger_mgr));
+        let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
 
         let mut handle = ValidatorHandle {
             cmd_tx,
             shutdown_tx: shutdown_tx.clone(),
             telemetry_rx,
+            validated_tip_rx,
+            rpc_metrics: Arc::clone(&rpc_metrics),
+            rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
+            rpc_write_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_WRITES)),
             local_peer_addr,
             rpc_addr: None,
             node_public_key: cfg.node_public_key,
@@ -448,6 +683,10 @@ impl ValidatorNode {
             })
             .expect("spawn ledger-writer thread");
 
+        let (compact_tx, compact_rx) = mpsc::channel::<
+            Result<xrpl_bonneville::CompactionOutput, xrpl_bonneville::FlatStateError>,
+        >(1);
+
         let state = NodeRuntime {
             tx_queue,
             cfg,
@@ -465,6 +704,10 @@ impl ValidatorNode {
             store_rx,
             store_thread: Some(store_thread),
             pending_store_hash: None,
+            compact_tx,
+            compact_rx,
+            last_compaction_check: Instant::now(),
+            compaction_in_flight: false,
             overlay,
             overlay_rx,
             consensus_overlay_queue: VecDeque::new(),
@@ -473,6 +716,8 @@ impl ValidatorNode {
             cmd_rx,
             shutdown_rx,
             telemetry_tx,
+            validated_tip_tx,
+            rpc_metrics,
             last_telemetry_publish: Instant::now() - Duration::from_secs(10),
             last_endpoints_gossip: Instant::now(),
             open_started: Instant::now(),
@@ -529,14 +774,22 @@ struct NodeRuntime {
     )>,
     store_thread: Option<std::thread::JoinHandle<()>>,
     pending_store_hash: Option<(Hash256, u32)>,
+    compact_tx:
+        mpsc::Sender<Result<xrpl_bonneville::CompactionOutput, xrpl_bonneville::FlatStateError>>,
+    compact_rx:
+        mpsc::Receiver<Result<xrpl_bonneville::CompactionOutput, xrpl_bonneville::FlatStateError>>,
+    last_compaction_check: Instant,
+    compaction_in_flight: bool,
     overlay: OverlayHandle,
     overlay_rx: mpsc::Receiver<OverlayEvent>,
     consensus_overlay_queue: VecDeque<OverlayEvent>,
     bulk_overlay_queue: VecDeque<OverlayEvent>,
     get_ledger_semaphore: Arc<Semaphore>,
-    cmd_rx: mpsc::Receiver<NodeCommand>,
+    cmd_rx: mpsc::Receiver<QueuedCommand>,
     shutdown_rx: watch::Receiver<bool>,
     telemetry_tx: watch::Sender<Option<Arc<CachedTelemetry>>>,
+    validated_tip_tx: watch::Sender<Arc<PublishedTip>>,
+    rpc_metrics: Arc<RpcRuntimeMetrics>,
     last_telemetry_publish: Instant,
     last_endpoints_gossip: Instant,
     open_started: Instant,
@@ -558,6 +811,8 @@ struct NodeRuntime {
 
 /// Periodic `mtENDPOINTS` v2 self/peer gossip interval (matches `rippled` PeerFinder).
 const ENDPOINTS_GOSSIP_INTERVAL_S: u64 = 60;
+/// Periodic check interval for automatic background Bonneville segment compaction.
+const BONNEVILLE_COMPACTION_CHECK_INTERVAL_S: u64 = 60;
 /// Max concurrent off-loop `TMGetLedger` historical disk reads so peer floods cannot
 /// exhaust blocking threads or stall consensus.
 const MAX_CONCURRENT_GET_LEDGER_READS: usize = 4;
@@ -588,8 +843,12 @@ impl NodeRuntime {
     fn classify_overlay_event(&mut self, ev: OverlayEvent) {
         if is_consensus_priority_event(&ev) {
             self.consensus_overlay_queue.push_back(ev);
-        } else {
+        } else if self.bulk_overlay_queue.len() < MAX_BULK_OVERLAY_QUEUE {
             self.bulk_overlay_queue.push_back(ev);
+        } else {
+            self.rpc_metrics
+                .overlay_bulk_dropped_total
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -691,6 +950,7 @@ impl NodeRuntime {
         }
         let tick_period = Duration::from_millis(CONSENSUS_TICK_MS);
         let mut next_tick = tokio::time::Instant::now();
+        let mut bulk_burst: usize = 0;
         loop {
             if *self.shutdown_rx.borrow() {
                 break;
@@ -699,6 +959,7 @@ impl NodeRuntime {
             // 1. Consensus timer tick always runs first. Skip missed ticks.
             if now >= next_tick {
                 next_tick = now + tick_period;
+                bulk_burst = 0;
                 let started = Instant::now();
                 self.on_tick().await;
                 self.record_handler_elapsed("tick", started);
@@ -707,17 +968,22 @@ impl NodeRuntime {
             //    bulk traffic (transactions, GetLedger, LedgerData) and RPC commands.
             self.drain_ready_overlay_events();
             if let Some(ev) = self.consensus_overlay_queue.pop_front() {
+                bulk_burst = 0;
                 let started = Instant::now();
                 self.handle_overlay_event(ev).await;
                 self.record_handler_elapsed("overlay_consensus", started);
                 continue;
             }
-            if let Some(ev) = self.bulk_overlay_queue.pop_front() {
-                let started = Instant::now();
-                self.handle_overlay_event(ev).await;
-                self.record_handler_elapsed("overlay_bulk", started);
-                continue;
+            if bulk_burst < MAX_BULK_OVERLAY_BURST {
+                if let Some(ev) = self.bulk_overlay_queue.pop_front() {
+                    bulk_burst += 1;
+                    let started = Instant::now();
+                    self.handle_overlay_event(ev).await;
+                    self.record_handler_elapsed("overlay_bulk", started);
+                    continue;
+                }
             }
+            bulk_burst = 0;
             // 3. Wait for the next event in strict priority order (consensus/timer >
             //    overlay > off-loop store/fetch > validator list > RPC).
             tokio::select! {
@@ -736,6 +1002,26 @@ impl NodeRuntime {
                     self.handle_stored_ledger(done).await;
                     self.record_handler_elapsed("store", started);
                 }
+                Some(compact_res) = self.compact_rx.recv() => {
+                    self.compaction_in_flight = false;
+                    let started = Instant::now();
+                    match compact_res {
+                        Ok(output) => match self.ledger_mgr.commit_bonneville_compaction(output) {
+                            Ok(stats) => {
+                                self.publish_validated_tip();
+                                info!(
+                                    segments = stats.segments_compacted,
+                                    bytes_reclaimed = stats.bytes_reclaimed,
+                                    log_bytes_after = stats.log_bytes_after,
+                                    "Bonneville background compaction committed"
+                                );
+                            }
+                            Err(e) => warn!(error = %e, "Bonneville compaction commit failed"),
+                        },
+                        Err(e) => warn!(error = %e, "Bonneville background compaction failed"),
+                    }
+                    self.record_handler_elapsed("compact", started);
+                }
                 Some(ev) = self.sync.next_fetch_event() => {
                     let started = Instant::now();
                     self.handle_fetch_event(ev).await;
@@ -747,9 +1033,12 @@ impl NodeRuntime {
                     }
                     self.refresh_validator_list();
                 }
-                Some(cmd) = self.cmd_rx.recv() => {
+                Some(queued) = self.cmd_rx.recv() => {
+                    let wait_us = u64::try_from(queued.enqueued_at.elapsed().as_micros())
+                        .unwrap_or(u64::MAX);
+                    self.rpc_metrics.record_queue_wait_us(wait_us);
                     let started = Instant::now();
-                    self.handle_command(cmd).await;
+                    self.handle_command(queued.cmd).await;
                     self.record_handler_elapsed("rpc", started);
                 }
             }
@@ -797,6 +1086,28 @@ impl NodeRuntime {
             >= Duration::from_millis(TELEMETRY_PUBLISH_INTERVAL_MS)
         {
             self.publish_telemetry_cache().await;
+        }
+        if self.ledger_mgr.has_bonneville()
+            && !self.compaction_in_flight
+            && self.last_compaction_check.elapsed()
+                >= Duration::from_secs(BONNEVILLE_COMPACTION_CHECK_INTERVAL_S)
+        {
+            self.last_compaction_check = Instant::now();
+            match self
+                .ledger_mgr
+                .begin_bonneville_compaction(xrpl_bonneville::CompactOptions::default())
+            {
+                Ok(Some(job)) => {
+                    self.compaction_in_flight = true;
+                    let tx = self.compact_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let res = job.execute();
+                        let _ = tx.blocking_send(res);
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => warn!(error = %e, "failed to start Bonneville background compaction"),
+            }
         }
         if !self.cfg.standalone
             && self.last_endpoints_gossip.elapsed()
@@ -858,6 +1169,24 @@ impl NodeRuntime {
             .await;
     }
 
+    fn publish_validated_tip(&self) {
+        let next = build_published_tip(&self.ledger_mgr);
+        self.validated_tip_tx.send_if_modified(|published| {
+            let same = published.validated_seq == next.validated_seq
+                && published.validated_hash == next.validated_hash
+                && published.lcl_seq == next.lcl_seq
+                && published.lcl_hash == next.lcl_hash
+                && published.durable_seq == next.durable_seq
+                && published.durable_hash == next.durable_hash
+                && published.validated_snapshot.is_some() == next.validated_snapshot.is_some();
+            if same {
+                return false;
+            }
+            *published = next;
+            true
+        });
+    }
+
     async fn finish_bootstrap(&mut self, header: LedgerHeader) -> Result<(), ValidatorError> {
         let hash = header.hash256();
         let seq = header.ledger_seq;
@@ -872,6 +1201,7 @@ impl NodeRuntime {
             self.now_mono_ms(),
         );
         self.bootstrap = None;
+        self.publish_validated_tip();
         self.open_started = Instant::now();
         self.overlay
             .update_local_ledger(Some(hash), Some(Hash256(header.parent_hash)), Some(seq))
@@ -1311,6 +1641,8 @@ impl NodeRuntime {
                 Ok(persisted) => {
                     if let Err(e) = self.ledger_mgr.mark_closed_persisted(persisted.hash) {
                         warn!(hash = %persisted.hash, seq = persisted.header.ledger_seq, error = %e, "failed to finalize closed ledger persistence");
+                    } else {
+                        self.publish_validated_tip();
                     }
                 }
                 Err(e) => {
@@ -1709,6 +2041,7 @@ impl NodeRuntime {
                         warn!(error = %e, %ledger_hash, ledger_seq, "mark_validated failed");
                         continue;
                     }
+                    self.publish_validated_tip();
                     if let Some(header) = self.ledger_mgr.get_header(&ledger_hash) {
                         self.sync
                             .backfill_missing_ancestors(
@@ -1972,14 +2305,6 @@ impl NodeRuntime {
             }
             NodeCommand::Ledger { params, reply } => {
                 let _ = reply.send(self.handle_ledger_rpc(&params));
-            }
-            NodeCommand::LedgerClosed(reply) => {
-                let (seq, hash) = self.ledger_mgr.validated();
-                let _ = reply.send(Ok(json!({
-                    "status": "success",
-                    "ledger_hash": hash.to_string(),
-                    "ledger_index": seq,
-                })));
             }
             NodeCommand::LedgerCurrent(reply) => {
                 let _ = reply.send(Ok(json!({
@@ -3154,7 +3479,9 @@ impl NodeRuntime {
 
         let (rss_bytes, vsz_bytes) = read_process_memory_bytes();
         let validated_seq = self.ledger_mgr.validated().0;
+        let durable_seq = self.ledger_mgr.durable_validated().0;
         let max_peer_seq = self.sync.max_peer_seq();
+        let m = &self.rpc_metrics;
         let runtime = RuntimeTelemetry {
             rss_bytes,
             vsz_bytes,
@@ -3166,6 +3493,25 @@ impl NodeRuntime {
             wrong_ledger_switches_total: self.wrong_ledger_switches_total,
             validated_tip_lag_ledgers: max_peer_seq.saturating_sub(validated_seq),
             complete_ledgers_gaps: self.ledger_mgr.complete_ledgers_gaps(),
+            validated_durable_lag_ledgers: validated_seq.saturating_sub(durable_seq),
+            http_connections_accepted_total: m
+                .http_connections_accepted_total
+                .load(Ordering::Relaxed),
+            http_connections_active: m.http_connections_active.load(Ordering::Relaxed),
+            http_connections_rejected_total: m
+                .http_connections_rejected_total
+                .load(Ordering::Relaxed),
+            http_keepalive_requests_total: m
+                .http_keepalive_requests_total
+                .load(Ordering::Relaxed),
+            rpc_requests_total: m.rpc_requests_total.load(Ordering::Relaxed),
+            rpc_requests_rejected_overload_total: m
+                .rpc_requests_rejected_overload_total
+                .load(Ordering::Relaxed),
+            rpc_inflight_reads: m.rpc_inflight_reads.load(Ordering::Relaxed),
+            rpc_inflight_writes: m.rpc_inflight_writes.load(Ordering::Relaxed),
+            rpc_queue_wait_us_max: m.rpc_queue_wait_us_max.load(Ordering::Relaxed),
+            overlay_bulk_dropped_total: m.overlay_bulk_dropped_total.load(Ordering::Relaxed),
         };
 
         TelemetrySnapshot {
@@ -3516,6 +3862,10 @@ mod tests {
         let (_cmd_tx, cmd_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, _telemetry_rx) = watch::channel(None);
+        let (validated_tip_tx, _validated_tip_rx) =
+            watch::channel(build_published_tip(&ledger_mgr));
+        let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
+        let (compact_tx, compact_rx) = mpsc::channel(1);
         NodeRuntime {
             tx_queue: TxQueue::new(standalone),
             static_unl: cfg.validators.clone(),
@@ -3533,6 +3883,10 @@ mod tests {
             store_rx: mpsc::channel(1).1,
             store_thread: None,
             pending_store_hash: None,
+            compact_tx,
+            compact_rx,
+            last_compaction_check: Instant::now(),
+            compaction_in_flight: false,
             overlay,
             overlay_rx,
             consensus_overlay_queue: VecDeque::new(),
@@ -3541,6 +3895,8 @@ mod tests {
             cmd_rx,
             shutdown_rx,
             telemetry_tx,
+            validated_tip_tx,
+            rpc_metrics,
             last_telemetry_publish: Instant::now() - Duration::from_secs(10),
             last_endpoints_gossip: Instant::now(),
             open_started: Instant::now(),
@@ -3714,7 +4070,13 @@ mod tests {
         rt.shutdown_rx = shutdown_rx;
         rt.open_started -= Duration::from_millis(STANDALONE_IDLE_CLOSE_MS);
         let (reply, result) = oneshot::channel();
-        cmd_tx.send(NodeCommand::ServerInfo(reply)).await.unwrap();
+        cmd_tx
+            .send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                cmd: NodeCommand::ServerInfo(reply),
+            })
+            .await
+            .unwrap();
         let node = tokio::spawn(rt.run());
         let info = tokio::time::timeout(Duration::from_secs(2), result)
             .await

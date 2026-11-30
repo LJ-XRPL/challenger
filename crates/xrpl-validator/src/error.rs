@@ -91,6 +91,16 @@ impl RpcError {
         }
     }
 
+    /// `rpcTOO_BUSY` (`9`).
+    #[must_use]
+    pub fn too_busy(message: impl Into<String>) -> Self {
+        Self {
+            error: "tooBusy",
+            code: Some(9),
+            message: message.into(),
+        }
+    }
+
     /// `rpcACT_NOT_FOUND` (`19`).
     #[must_use]
     pub fn act_not_found(message: impl Into<String>) -> Self {
