@@ -1059,7 +1059,7 @@ impl Acquisition {
         }
 
         if let [MapState::Attached(state), MapState::Attached(tx)] = &self.maps {
-            if !state.is_complete()
+            if (!state.is_complete() && self.external_base.is_none())
                 || !tx.is_complete()
                 || state.root_hash() != self.header.account_hash
                 || tx.root_hash() != self.header.tx_hash
