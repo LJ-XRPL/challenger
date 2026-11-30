@@ -202,8 +202,10 @@ impl FlatState {
     }
 
     pub(crate) fn version(&self, seq: u32) -> Option<&Version> {
-        let i = self.versions.partition_point(|v| v.seq < seq);
-        self.versions.get(i).filter(|v| v.seq == seq)
+        let i = self.versions.partition_point(|v| v.seq <= seq);
+        i.checked_sub(1)
+            .and_then(|j| self.versions.get(j))
+            .filter(|v| v.seq == seq)
     }
 
     pub(crate) fn current_root(&self) -> u32 {
@@ -956,8 +958,35 @@ impl FlatState {
         header_raw: &[u8],
         changes: &[(Key, Option<Vec<u8>>)],
     ) -> Result<Hash, FlatStateError> {
+        self.apply_ledger_inner(seq, header_raw, changes, false)
+    }
+
+    /// Replaces the latest committed ledger at `seq == latest_seq()` with an
+    /// alternate state (same-sequence fork recovery). `changes` must be the diff
+    /// from the current tip at `seq` to the replacement state at `seq`.
+    pub fn replace_latest_ledger(
+        &mut self,
+        seq: u32,
+        header_raw: &[u8],
+        changes: &[(Key, Option<Vec<u8>>)],
+    ) -> Result<Hash, FlatStateError> {
+        self.apply_ledger_inner(seq, header_raw, changes, true)
+    }
+
+    fn apply_ledger_inner(
+        &mut self,
+        seq: u32,
+        header_raw: &[u8],
+        changes: &[(Key, Option<Vec<u8>>)],
+        allow_same_seq: bool,
+    ) -> Result<Hash, FlatStateError> {
         let prev_seq = self.latest_seq();
-        if seq == 0 || (!self.versions.is_empty() && seq <= prev_seq) {
+        let bad_seq = if allow_same_seq {
+            seq == 0 || (!self.versions.is_empty() && seq < prev_seq)
+        } else {
+            seq == 0 || (!self.versions.is_empty() && seq <= prev_seq)
+        };
+        if bad_seq {
             return Err(FlatStateError::invalid(format!(
                 "ledger sequence {seq} is not above the latest committed sequence {prev_seq}"
             )));

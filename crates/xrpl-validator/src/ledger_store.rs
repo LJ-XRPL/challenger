@@ -333,8 +333,36 @@ fn commit_flat_locked(
         .map_err(|_| ValidatorError::Database("bonneville flat state lock poisoned".into()))?;
     let seq = header.ledger_seq;
     let current_seq = flat.latest_seq();
-    if current_seq != 0 && seq <= current_seq {
+    if current_seq != 0 && seq < current_seq {
         return Ok(flat.root_at(seq) == Some(header.account_hash));
+    }
+    if current_seq != 0 && seq == current_seq {
+        if flat.root_at(seq) == Some(header.account_hash) {
+            return Ok(true);
+        }
+        let started = Instant::now();
+        let header_raw = header.encode_raw(false);
+        let changes = flat.diff_to_shamap(state).map_err(flat_err)?;
+        let count = changes.len();
+        flat.replace_latest_ledger(seq, &header_raw, &changes)
+            .map_err(flat_err)?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        metrics
+            .bonneville_latest_seq
+            .store(seq, Ordering::Relaxed);
+        metrics
+            .bonneville_last_apply_ms
+            .store(elapsed_ms, Ordering::Relaxed);
+        metrics
+            .bonneville_last_diff_entries
+            .store(count, Ordering::Relaxed);
+        tracing::info!(
+            seq,
+            diff_entries = count,
+            elapsed_ms,
+            "replaced Bonneville latest ledger on same-seq fork recovery"
+        );
+        return Ok(true);
     }
     let started = Instant::now();
     let header_raw = header.encode_raw(false);
@@ -1066,20 +1094,6 @@ impl LedgerManager {
                 seq: header.ledger_seq,
                 root_hash: header.account_hash,
             }) as Arc<dyn StateBacking>
-        })
-    }
-
-    /// Returns `true` if Bonneville's current tip is exactly `parent_header`, so the
-    /// next ledger (`parent_header.ledger_seq + 1`) can be committed directly to Bonneville.
-    fn flat_can_append_after(&self, parent_header: &LedgerHeader) -> bool {
-        let Some(flat_lock) = self.flat.as_ref() else {
-            return false;
-        };
-        if self.store_metrics.bonneville_disabled.load(Ordering::Relaxed) {
-            return false;
-        }
-        flat_lock.lock().ok().is_some_and(|g| {
-            g.latest_seq() == parent_header.ledger_seq && g.root_hash() == parent_header.account_hash
         })
     }
 
