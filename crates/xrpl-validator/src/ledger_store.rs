@@ -198,45 +198,67 @@ fn commit_flat_locked(
         .lock()
         .map_err(|_| ValidatorError::Database("bonneville flat state lock poisoned".into()))?;
     let seq = header.ledger_seq;
-    if flat.latest_seq() != 0 {
-        if seq <= flat.latest_seq() {
-            return Ok(());
-        }
+    let current_seq = flat.latest_seq();
+    if current_seq != 0 && seq <= current_seq {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let header_raw = header.encode_raw(false);
+
+    let needs_bulk_reseed = current_seq == 0
+        || (current_seq == 1 && seq > 2)
+        || (current_seq > 1
+            && parent.is_none_or(|p| p.root_hash() != flat.root_hash())
+            && seq.saturating_sub(current_seq) > 256);
+
+    let diff_count = if needs_bulk_reseed {
+        let mut count = 0usize;
+        let iter = state.iter().map(|(k, v)| {
+            count += 1;
+            (*k, v.to_vec())
+        });
+        tracing::info!(
+            seq,
+            prev_seq = current_seq,
+            "streaming full ledger snapshot into Bonneville FlatState via multi-segment bulk_load"
+        );
+        flat.reseed_bulk_load(seq, &header_raw, iter)
+            .map_err(flat_err)?;
+        count
+    } else {
         let Some(p) = parent else {
             return Ok(());
         };
         if p.root_hash() != flat.root_hash() {
             return Ok(());
         }
-    }
-    let started = Instant::now();
-    let empty;
-    let base = if let Some(parent) = parent {
-        parent
-    } else {
-        empty = SHAMap::new(SHAMapKind::State);
-        &empty
-    };
-    let changes: Vec<([u8; 32], Option<Vec<u8>>)> = base
-        .diff(state)
-        .into_iter()
-        .map(|item| (item.key, item.new_data))
-        .collect();
-    let diff_count = changes.len();
-    match flat.apply_ledger(seq, &header.encode_raw(false), &changes) {
-        Ok(_) => {}
-        Err(xrpl_bonneville::FlatStateError::Limit(msg)) => {
-            metrics.bonneville_disabled.store(true, Ordering::Relaxed);
-            tracing::warn!(
-                seq,
-                diff_count,
-                error = %msg,
-                "disabling bonneville flat-state for this process after oversized initial ledger batch"
-            );
-            return Ok(());
+        let changes: Vec<([u8; 32], Option<Vec<u8>>)> = p
+            .diff(state)
+            .into_iter()
+            .map(|item| (item.key, item.new_data))
+            .collect();
+        let count = changes.len();
+        match flat.apply_ledger(seq, &header_raw, &changes) {
+            Ok(_) => count,
+            Err(xrpl_bonneville::FlatStateError::Limit(msg)) => {
+                tracing::info!(
+                    seq,
+                    diff_count = count,
+                    error = %msg,
+                    "single-ledger Bonneville batch exceeded segment limit; reseeding via multi-segment bulk_load"
+                );
+                let mut reseed_count = 0usize;
+                let iter = state.iter().map(|(k, v)| {
+                    reseed_count += 1;
+                    (*k, v.to_vec())
+                });
+                flat.reseed_bulk_load(seq, &header_raw, iter)
+                    .map_err(flat_err)?;
+                reseed_count
+            }
+            Err(e) => return Err(flat_err(e)),
         }
-        Err(e) => return Err(flat_err(e)),
-    }
+    };
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     metrics
         .bonneville_latest_seq

@@ -14,7 +14,8 @@ use crate::checkpoint::CHECKPOINT_FILE;
 use crate::error::FlatStateError;
 use crate::hashindex::{HashIndex, Indexed};
 use crate::journal::{
-    sync_dir, Entry, Journal, JOURNAL_FILE, KIND_BASE, KIND_BULK_START, KIND_LEDGER,
+    sync_dir, Entry, Journal, JOURNAL_FILE, JOURNAL_HEADER_LEN, KIND_BASE, KIND_BULK_START,
+    KIND_LEDGER,
 };
 use crate::log::{
     encode_record, list_segment_files, padded_len, Loc, Log, FLAG_TOMBSTONE, MAX_BLOB_LEN,
@@ -850,6 +851,21 @@ impl FlatState {
             let _ = self.reset_empty(journal_mark);
         }
         result
+    }
+
+    /// Resets any existing store state (for example, a genesis `#1` bootstrap
+    /// ledger or a stale pre-gap tip) and streams a full sorted ledger snapshot
+    /// across as many segments as needed via [`Self::bulk_load`].
+    pub fn reseed_bulk_load<I: Iterator<Item = (Key, Vec<u8>)>>(
+        &mut self,
+        seq: u32,
+        header_raw: &[u8],
+        sorted: I,
+    ) -> Result<Hash, FlatStateError> {
+        if !self.versions.is_empty() {
+            self.reset_empty(JOURNAL_HEADER_LEN)?;
+        }
+        self.bulk_load(seq, header_raw, sorted)
     }
 
     fn bulk_load_inner<I: Iterator<Item = (Key, Vec<u8>)>>(

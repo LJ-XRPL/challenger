@@ -28,7 +28,7 @@ use crate::util::{le_u32, Dec, Enc};
 use crate::{Hash, Key};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"XFSJNL01";
-const JOURNAL_HEADER_LEN: u64 = 16;
+pub(crate) const JOURNAL_HEADER_LEN: u64 = 16;
 const ENTRY_MAGIC: &[u8; 4] = b"XFJE";
 /// Sanity bound on one entry (a ledger changing ~50M keys would exceed it).
 const MAX_ENTRY_BODY: usize = 1 << 31;
