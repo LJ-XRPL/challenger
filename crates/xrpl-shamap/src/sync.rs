@@ -16,19 +16,26 @@ mod graft_tests;
 #[cfg(test)]
 mod shard_tests;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CacheKey {
+    Inner(SHAMapNodeID, [u8; 32]),
+    Leaf([u8; 32]),
+}
+
 /// Bounded `O(1)` content-addressed cache of complete `SHAMap` subtrees (`Inner` and `Leaf`
-/// `Arc`s) keyed by their 32-byte node hash. Used to graft matching subtrees into a syncing
-/// candidate `TxSet` `SHAMap` in `O(unloaded_slots)` instead of scanning donor trees.
+/// `Arc`s) keyed by `(SHAMapNodeID, hash)` for inner nodes and node hash for leaves. Used to
+/// graft matching subtrees into a syncing candidate `TxSet` `SHAMap` in `O(unloaded_slots)`
+/// instead of scanning donor trees.
 #[derive(Debug)]
 pub struct SHAMapNodeCache {
     kind: SHAMapKind,
     max_entries: usize,
-    nodes: HashMap<[u8; 32], BranchSlot>,
-    order: VecDeque<[u8; 32]>,
+    nodes: HashMap<CacheKey, BranchSlot>,
+    order: VecDeque<CacheKey>,
 }
 
 impl SHAMapNodeCache {
-    /// Creates an empty cache for maps of `kind`, holding at most `max_entries` node hashes.
+    /// Creates an empty cache for maps of `kind`, holding at most `max_entries` node entries.
     #[must_use]
     pub fn new(kind: SHAMapKind, max_entries: usize) -> Self {
         Self {
@@ -39,7 +46,7 @@ impl SHAMapNodeCache {
         }
     }
 
-    /// Number of distinct node hashes currently indexed.
+    /// Number of distinct node entries currently indexed.
     #[must_use]
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -56,11 +63,11 @@ impl SHAMapNodeCache {
         if map.kind != self.kind || map.is_syncing() || map.root.is_empty() {
             return;
         }
-        self.index_inner(&map.root);
+        self.index_inner(SHAMapNodeID::root(), &map.root);
     }
 
-    fn insert_slot(&mut self, hash: [u8; 32], slot: BranchSlot) {
-        if self.nodes.contains_key(&hash) {
+    fn insert_slot(&mut self, key: CacheKey, slot: BranchSlot) {
+        if self.nodes.contains_key(&key) {
             return;
         }
         while self.nodes.len() >= self.max_entries {
@@ -69,20 +76,28 @@ impl SHAMapNodeCache {
             };
             self.nodes.remove(&oldest);
         }
-        self.nodes.insert(hash, slot);
-        self.order.push_back(hash);
+        self.nodes.insert(key, slot);
+        self.order.push_back(key);
     }
 
-    fn index_inner(&mut self, inner: &InnerNode) {
-        for slot in &inner.branches {
+    fn index_inner(&mut self, id: SHAMapNodeID, inner: &InnerNode) {
+        for (branch, slot) in inner.branches.iter().enumerate() {
             match slot {
                 BranchSlot::Inner(child) if !child.has_unloaded => {
-                    let h = child.hash();
-                    self.insert_slot(h, BranchSlot::Inner(Arc::clone(child)));
-                    self.index_inner(child);
+                    let Ok(child_id) = id.child(branch as u8) else {
+                        continue;
+                    };
+                    self.insert_slot(
+                        CacheKey::Inner(child_id, child.hash()),
+                        BranchSlot::Inner(Arc::clone(child)),
+                    );
+                    self.index_inner(child_id, child);
                 }
                 BranchSlot::Leaf(leaf) => {
-                    self.insert_slot(leaf.hash, BranchSlot::Leaf(Arc::clone(leaf)));
+                    self.insert_slot(
+                        CacheKey::Leaf(leaf.hash),
+                        BranchSlot::Leaf(Arc::clone(leaf)),
+                    );
                 }
                 _ => {}
             }
@@ -398,26 +413,37 @@ impl SHAMap {
         {
             return 0;
         }
-        fn graft_inner(dst: &mut InnerNode, nodes: &HashMap<[u8; 32], BranchSlot>) -> usize {
+        fn graft_inner(
+            id: SHAMapNodeID,
+            dst: &mut InnerNode,
+            nodes: &HashMap<CacheKey, BranchSlot>,
+        ) -> usize {
             if !dst.has_unloaded {
                 return 0;
             }
             let mut grafted = 0usize;
             for i in 0..16 {
+                let Ok(child_id) = id.child(i as u8) else {
+                    continue;
+                };
                 match &mut dst.branches[i] {
                     BranchSlot::Unloaded(h) => {
-                        if let Some(cached) = nodes.get(h.as_ref()) {
-                            dst.branches[i] = match cached {
-                                BranchSlot::Inner(s) => BranchSlot::Inner(Arc::clone(s)),
-                                BranchSlot::Leaf(s) => BranchSlot::Leaf(Arc::clone(s)),
-                                _ => continue,
-                            };
+                        let h = **h;
+                        if let Some(BranchSlot::Inner(s)) =
+                            nodes.get(&CacheKey::Inner(child_id, h))
+                        {
+                            dst.branches[i] = BranchSlot::Inner(Arc::clone(s));
                             grafted += 1;
+                        } else if let Some(BranchSlot::Leaf(s)) = nodes.get(&CacheKey::Leaf(h)) {
+                            if child_id.is_prefix_of(&s.key) {
+                                dst.branches[i] = BranchSlot::Leaf(Arc::clone(s));
+                                grafted += 1;
+                            }
                         }
                     }
                     BranchSlot::Inner(d) if d.has_unloaded => {
                         let d_mut = Arc::make_mut(d);
-                        grafted += graft_inner(d_mut, nodes);
+                        grafted += graft_inner(child_id, d_mut, nodes);
                     }
                     _ => {}
                 }
@@ -427,7 +453,11 @@ impl SHAMap {
             }
             grafted
         }
-        let grafted = graft_inner(Arc::make_mut(&mut self.root), &cache.nodes);
+        let grafted = graft_inner(
+            SHAMapNodeID::root(),
+            Arc::make_mut(&mut self.root),
+            &cache.nodes,
+        );
         if grafted > 0 {
             self.maybe_finish_sync();
         }
@@ -630,31 +660,7 @@ where
     }
 
     match decoded {
-        DecodedNode::Leaf {
-            kind: leaf_kind,
-            key,
-            data,
-            hash,
-        } => {
-            if leaf_kind != kind {
-                return Err(SHAMapError::InvalidState(
-                    "synced leaf kind does not match SHAMap kind",
-                )
-                .into());
-            }
-            if !node_id.is_prefix_of(&key) {
-                return Err(SHAMapError::InvalidState(
-                    "synced leaf key does not match target SHAMapNodeID prefix",
-                )
-                .into());
-            }
-            Ok(BranchSlot::Leaf(Arc::new(LeafNode {
-                kind: leaf_kind,
-                key,
-                data,
-                hash,
-            })))
-        }
+        DecodedNode::Leaf { .. } => synced_slot(decoded, &node_id, kind).map_err(E::from),
         DecodedNode::Inner { child_hashes, hash } => {
             if node_id.depth() >= MAX_DEPTH {
                 return Err(SHAMapError::InvalidState("SHAMap depth exceeds MAX_DEPTH").into());

@@ -152,14 +152,18 @@ impl PathSet {
             let i_type = *input.first().ok_or(CodecError::UnexpectedEof)?;
             *input = &input[1..];
 
-            if i_type == TYPE_NONE || i_type == TYPE_BOUNDARY {
+            if i_type == TYPE_NONE {
+                if !current.is_empty() {
+                    paths.push(core::mem::take(&mut current));
+                } else if !paths.is_empty() {
+                    return Err(CodecError::InvalidPathSet("empty path"));
+                }
+                return Ok(Self(paths));
+            } else if i_type == TYPE_BOUNDARY {
                 if current.is_empty() {
                     return Err(CodecError::InvalidPathSet("empty path"));
                 }
                 paths.push(core::mem::take(&mut current));
-                if i_type == TYPE_NONE {
-                    return Ok(Self(paths));
-                }
             } else if (i_type & !TYPE_ALL) != 0 {
                 return Err(CodecError::InvalidPathSet("unknown path element type bits"));
             } else {
@@ -252,9 +256,23 @@ mod tests {
         assert!(slice.is_empty());
         assert_eq!(decoded, ps);
 
-        // Reject empty path (`0x00` or `0xFF`)
-        assert!(PathSet::decode(&mut [0x00u8].as_slice()).is_err());
+        // Empty PathSet (`0x00`) roundtrips cleanly (matching `rippled`).
+        let mut empty_buf = Vec::new();
+        PathSet::new().encode(&mut empty_buf).unwrap();
+        assert_eq!(empty_buf, [0x00u8]);
+        let mut empty_slice = empty_buf.as_slice();
+        assert_eq!(PathSet::decode(&mut empty_slice).unwrap(), PathSet::new());
+        assert!(empty_slice.is_empty());
+
+        // Reject empty path at boundary (`0xFF`) or trailing boundary (`... 0xFF 0x00`)
         assert!(PathSet::decode(&mut [0xFFu8].as_slice()).is_err());
+        let mut trailing_boundary = Vec::new();
+        PathSet(vec![vec![PathStep::account(acc)]])
+            .encode(&mut trailing_boundary)
+            .unwrap();
+        trailing_boundary.pop(); // remove TYPE_NONE
+        trailing_boundary.extend_from_slice(&[TYPE_BOUNDARY, TYPE_NONE]);
+        assert!(PathSet::decode(&mut trailing_boundary.as_slice()).is_err());
 
         // Reject Currency | MPT (`0x50`)
         assert!(PathSet::decode(&mut [0x50u8; 64].as_slice()).is_err());

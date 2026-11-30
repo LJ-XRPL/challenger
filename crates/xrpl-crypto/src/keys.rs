@@ -511,6 +511,9 @@ impl<'de> Deserialize<'de> for PublicKey {
                             .next_element()?
                             .ok_or_else(|| de::Error::invalid_length(i, &self))?;
                     }
+                    if seq.next_element::<u8>()?.is_some() {
+                        return Err(de::Error::invalid_length(34, &self));
+                    }
                     PublicKey::from_bytes(bytes).map_err(de::Error::custom)
                 }
             }

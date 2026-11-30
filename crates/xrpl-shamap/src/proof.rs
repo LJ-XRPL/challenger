@@ -60,9 +60,22 @@ fn verify_proof_path(
     expected_kind: Option<SHAMapKind>,
     outcome: &SHAMapProofOutcome,
 ) -> Result<Option<Vec<u8>>, SHAMapError> {
+    verify_and_decode_proof_path(root_hash, key, path, expected_kind, Some(outcome))
+        .map(|(data, _)| data)
+}
+
+pub(crate) fn verify_and_decode_proof_path(
+    root_hash: &[u8; 32],
+    key: &[u8; 32],
+    path: &[Vec<u8>],
+    expected_kind: Option<SHAMapKind>,
+    expected_outcome: Option<&SHAMapProofOutcome>,
+) -> Result<(Option<Vec<u8>>, Vec<DecodedNode>), SHAMapError> {
     if *root_hash == [0u8; 32] {
-        if *outcome == SHAMapProofOutcome::ExcludedEmptyBranch && path.is_empty() {
-            return Ok(None);
+        if path.is_empty()
+            && expected_outcome.is_none_or(|o| *o == SHAMapProofOutcome::ExcludedEmptyBranch)
+        {
+            return Ok((None, Vec::new()));
         }
         return Err(SHAMapError::InvalidProof(
             "non-empty path or non-empty outcome for zero root hash".to_owned(),
@@ -79,6 +92,7 @@ fn verify_proof_path(
     let mut expected_hash = *root_hash;
     let mut depth: u8 = 0;
     let total = path.len();
+    let mut decoded_nodes = Vec::with_capacity(total);
 
     for (idx, blob) in path.iter().rev().enumerate() {
         let is_last = idx + 1 == total;
@@ -91,7 +105,7 @@ fn verify_proof_path(
             ));
         }
 
-        match decoded {
+        match &decoded {
             DecodedNode::Inner { child_hashes, .. } => {
                 if depth >= MAX_DEPTH {
                     return Err(SHAMapError::InvalidProof(
@@ -101,9 +115,12 @@ fn verify_proof_path(
                 let branch = select_branch(depth, key) as usize;
                 let next_hash = child_hashes[branch];
                 if is_last {
-                    if *outcome == SHAMapProofOutcome::ExcludedEmptyBranch && next_hash == [0u8; 32]
+                    if next_hash == [0u8; 32]
+                        && expected_outcome
+                            .is_none_or(|o| *o == SHAMapProofOutcome::ExcludedEmptyBranch)
                     {
-                        return Ok(None);
+                        decoded_nodes.push(decoded);
+                        return Ok((None, decoded_nodes));
                     }
                     return Err(SHAMapError::InvalidProof(
                         "proof terminated at inner node without matching empty-branch exclusion"
@@ -117,6 +134,7 @@ fn verify_proof_path(
                 }
                 expected_hash = next_hash;
                 depth += 1;
+                decoded_nodes.push(decoded);
             }
             DecodedNode::Leaf {
                 kind,
@@ -129,7 +147,7 @@ fn verify_proof_path(
                         "root node cannot be a leaf".to_owned(),
                     ));
                 }
-                if expected_kind.is_some_and(|k| k != kind) {
+                if expected_kind.is_some_and(|k| k != *kind) {
                     return Err(SHAMapError::InvalidProof(
                         "proof leaf kind mismatch".to_owned(),
                     ));
@@ -139,35 +157,50 @@ fn verify_proof_path(
                         "trailing proof blobs after leaf node".to_owned(),
                     ));
                 }
-                match outcome {
-                    SHAMapProofOutcome::Included => {
-                        if leaf_key != *key {
+                let leaf_data = match expected_outcome {
+                    Some(SHAMapProofOutcome::Included) => {
+                        if *leaf_key != *key {
                             return Err(SHAMapError::InvalidProof(
                                 "leaf key does not match target key".to_owned(),
                             ));
                         }
-                        return Ok(Some(data));
+                        Some(data.clone())
                     }
-                    SHAMapProofOutcome::ExcludedDivergentLeaf { found_key } => {
-                        if leaf_key != *found_key || leaf_key == *key {
+                    Some(SHAMapProofOutcome::ExcludedDivergentLeaf { found_key }) => {
+                        if *leaf_key != *found_key || *leaf_key == *key {
                             return Err(SHAMapError::InvalidProof(
                                 "divergent leaf exclusion key mismatch".to_owned(),
                             ));
                         }
                         let prefix = SHAMapNodeID::new(depth, *key)?;
-                        if !prefix.is_prefix_of(&leaf_key) {
+                        if !prefix.is_prefix_of(leaf_key) {
                             return Err(SHAMapError::InvalidProof(
                                 "divergent leaf does not share traversed prefix".to_owned(),
                             ));
                         }
-                        return Ok(None);
+                        None
                     }
-                    SHAMapProofOutcome::ExcludedEmptyBranch => {
+                    Some(SHAMapProofOutcome::ExcludedEmptyBranch) => {
                         return Err(SHAMapError::InvalidProof(
                             "expected empty-branch exclusion but proof ended at leaf".to_owned(),
                         ));
                     }
-                }
+                    None => {
+                        if *leaf_key == *key {
+                            Some(data.clone())
+                        } else {
+                            let prefix = SHAMapNodeID::new(depth, *key)?;
+                            if !prefix.is_prefix_of(leaf_key) {
+                                return Err(SHAMapError::InvalidProof(
+                                    "divergent leaf does not share traversed prefix".to_owned(),
+                                ));
+                            }
+                            None
+                        }
+                    }
+                };
+                decoded_nodes.push(decoded);
+                return Ok((leaf_data, decoded_nodes));
             }
         }
     }

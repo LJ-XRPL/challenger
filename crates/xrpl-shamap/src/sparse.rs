@@ -12,7 +12,7 @@
 use crate::error::SHAMapError;
 use crate::node::{compute_inner_hash, compute_leaf_hash, DecodedNode, SHAMapKind};
 use crate::node_id::{select_branch, SHAMapNodeID, BRANCH_FACTOR, MAX_DEPTH};
-use crate::proof::{SHAMapProof, SHAMapProofOutcome};
+use crate::proof::verify_and_decode_proof_path;
 
 #[derive(Debug, Clone)]
 enum SparseNode {
@@ -95,7 +95,8 @@ impl SparseSHAMap {
     /// `Err(SHAMapError::InvalidProof)` if `key` falls inside an unexpanded `Stub` subtree.
     pub fn get(&self, key: &[u8; 32]) -> Result<Option<&[u8]>, SHAMapError> {
         let mut cur = &self.root;
-        for depth in 0..MAX_DEPTH {
+        let mut depth: u8 = 0;
+        loop {
             match cur {
                 SparseNode::Empty => return Ok(None),
                 SparseNode::Stub(_) => {
@@ -104,18 +105,17 @@ impl SparseSHAMap {
                     ));
                 }
                 SparseNode::Leaf { key: k, data } => {
-                    return Ok(if k == key {
-                        Some(data.as_slice())
-                    } else {
-                        None
-                    });
+                    return Ok((k == key).then_some(data.as_slice()));
                 }
                 SparseNode::Inner(children) => {
+                    if depth >= MAX_DEPTH {
+                        return Ok(None);
+                    }
                     cur = &children[usize::from(select_branch(depth, key))];
+                    depth += 1;
                 }
             }
         }
-        Ok(None)
     }
 
     /// Cryptographically verifies a leaf-to-root wire proof path for `key` against the current
@@ -128,61 +128,8 @@ impl SparseSHAMap {
         path: &[Vec<u8>],
     ) -> Result<Option<Vec<u8>>, SHAMapError> {
         let expected_root = self.root_hash();
-        if expected_root == [0u8; 32] && path.is_empty() {
-            return Ok(None);
-        }
-
-        // 1. Verify inclusion or either exclusion proof against `expected_root`.
-        let inc = SHAMapProof {
-            kind: self.kind,
-            key: *key,
-            path: path.to_vec(),
-            outcome: SHAMapProofOutcome::Included,
-        };
-        let leaf_data = match inc.verify(&expected_root) {
-            Ok(Some(data)) => Some(data),
-            _ => {
-                let empty_ex = SHAMapProof {
-                    kind: self.kind,
-                    key: *key,
-                    path: path.to_vec(),
-                    outcome: SHAMapProofOutcome::ExcludedEmptyBranch,
-                };
-                if empty_ex.verify(&expected_root).is_ok() {
-                    None
-                } else {
-                    let div_ok = path
-                        .first()
-                        .and_then(|blob| match DecodedNode::from_wire_bytes(blob).ok()? {
-                            DecodedNode::Leaf { key: found_key, .. } if found_key != *key => {
-                                let div = SHAMapProof {
-                                    kind: self.kind,
-                                    key: *key,
-                                    path: path.to_vec(),
-                                    outcome: SHAMapProofOutcome::ExcludedDivergentLeaf {
-                                        found_key,
-                                    },
-                                };
-                                div.verify(&expected_root).ok()
-                            }
-                            _ => None,
-                        });
-                    if div_ok.is_some() {
-                        None
-                    } else {
-                        return Err(SHAMapError::InvalidProof(
-                            "proof path failed verification against sparse root_hash".to_owned(),
-                        ));
-                    }
-                }
-            }
-        };
-
-        // 2. Decode path from root (last element) down to terminal node (first element) and merge.
-        let mut decoded_root_to_leaf = Vec::with_capacity(path.len());
-        for blob in path.iter().rev() {
-            decoded_root_to_leaf.push(DecodedNode::from_wire_bytes(blob)?);
-        }
+        let (leaf_data, decoded_root_to_leaf) =
+            verify_and_decode_proof_path(&expected_root, key, path, Some(self.kind), None)?;
 
         let mut cur = &mut self.root;
         for (depth, node) in decoded_root_to_leaf.into_iter().enumerate() {
@@ -302,8 +249,25 @@ impl SparseSHAMap {
         decoded: DecodedNode,
     ) -> Result<(), SHAMapError> {
         let node_hash = match &decoded {
-            DecodedNode::Inner { child_hashes, .. } => compute_inner_hash(child_hashes),
-            DecodedNode::Leaf { key, data, .. } => compute_leaf_hash(self.kind, key, data),
+            DecodedNode::Inner { child_hashes, .. } => {
+                if node_id.depth() >= MAX_DEPTH {
+                    return Err(SHAMapError::DepthExceeded);
+                }
+                compute_inner_hash(child_hashes)
+            }
+            DecodedNode::Leaf {
+                kind: leaf_kind,
+                key,
+                data,
+                ..
+            } => {
+                if node_id.is_root() || *leaf_kind != self.kind || !node_id.is_prefix_of(key) {
+                    return Err(SHAMapError::InvalidProof(
+                        "decoded leaf invalid for target node_id or map kind".to_owned(),
+                    ));
+                }
+                compute_leaf_hash(self.kind, key, data)
+            }
         };
         let target = navigate_mut(&mut self.root, node_id)?;
         match target {
@@ -466,12 +430,17 @@ fn upsert_rec(
     data: Vec<u8>,
     depth: u8,
 ) -> Result<bool, SHAMapError> {
-    if depth >= MAX_DEPTH {
-        return Err(SHAMapError::DepthExceeded);
-    }
     match node {
         SparseNode::Empty => {
-            *node = SparseNode::Leaf { key, data };
+            if depth == 0 {
+                *node = SparseNode::empty_inner();
+                let SparseNode::Inner(children) = node else {
+                    unreachable!()
+                };
+                children[usize::from(select_branch(0, &key))] = SparseNode::Leaf { key, data };
+            } else {
+                *node = SparseNode::Leaf { key, data };
+            }
             Ok(true)
         }
         SparseNode::Stub(_) => Err(SHAMapError::InvalidProof(
@@ -484,6 +453,9 @@ fn upsert_rec(
             if *existing_key == key {
                 *existing_data = data;
                 return Ok(false);
+            }
+            if depth >= MAX_DEPTH {
+                return Err(SHAMapError::DepthExceeded);
             }
             // Split leaf into inner node(s) until branches diverge.
             let old_key = *existing_key;
@@ -510,6 +482,9 @@ fn upsert_rec(
             }
         }
         SparseNode::Inner(children) => {
+            if depth >= MAX_DEPTH {
+                return Err(SHAMapError::DepthExceeded);
+            }
             let b = usize::from(select_branch(depth, &key));
             upsert_rec(&mut children[b], key, data, depth + 1)
         }
@@ -522,9 +497,6 @@ fn remove_rec(
     depth: u8,
     node_id: SHAMapNodeID,
 ) -> Result<bool, RemoveErr> {
-    if depth >= MAX_DEPTH {
-        return Ok(false);
-    }
     match node {
         SparseNode::Empty => Ok(false),
         SparseNode::Stub(_) => Err(RemoveErr::SHAMap(SHAMapError::InvalidProof(
@@ -539,6 +511,9 @@ fn remove_rec(
             }
         }
         SparseNode::Inner(children) => {
+            if depth >= MAX_DEPTH {
+                return Ok(false);
+            }
             let b = usize::from(select_branch(depth, key));
             let child_id = node_id.child(b as u8).unwrap_or(node_id);
             let removed = remove_rec(&mut children[b], key, depth + 1, child_id)?;
@@ -715,5 +690,37 @@ mod tests {
             assert!(full.delete(&k));
             assert_eq!(sparse.root_hash(), full.root_hash());
         }
+    }
+
+    #[test]
+    fn sparse_shamap_depth_64_and_empty_root_min0() {
+        // 1. Empty root + single insert must hash as MIN\0, matching full SHAMap.
+        let mut full = SHAMap::new(SHAMapKind::State);
+        let mut sparse = SparseSHAMap::new(SHAMapKind::State, [0u8; 32]);
+        let k1 = [0xAAu8; 32];
+        full.upsert(k1, b"v1".to_vec()).unwrap();
+        sparse.upsert(k1, b"v1".to_vec()).unwrap();
+        assert_eq!(sparse.root_hash(), full.root_hash());
+
+        // 2. Two keys differing only in the 64th nibble place leaves at depth == MAX_DEPTH (64).
+        let mut k2 = k1;
+        k2[31] = 0xAB;
+        full.upsert(k2, b"v2".to_vec()).unwrap();
+        sparse.upsert(k2, b"v2".to_vec()).unwrap();
+        assert_eq!(sparse.root_hash(), full.root_hash());
+        assert_eq!(sparse.get(&k1).unwrap(), Some(&b"v1"[..]));
+        assert_eq!(sparse.get(&k2).unwrap(), Some(&b"v2"[..]));
+
+        // Update and remove at depth 64.
+        full.upsert(k1, b"v1-new".to_vec()).unwrap();
+        sparse.upsert(k1, b"v1-new".to_vec()).unwrap();
+        assert_eq!(sparse.root_hash(), full.root_hash());
+        assert_eq!(sparse.get(&k1).unwrap(), Some(&b"v1-new"[..]));
+
+        assert!(full.delete(&k1));
+        assert!(sparse.remove(&k1).unwrap());
+        assert_eq!(sparse.root_hash(), full.root_hash());
+        assert_eq!(sparse.get(&k1).unwrap(), None);
+        assert_eq!(sparse.get(&k2).unwrap(), Some(&b"v2"[..]));
     }
 }

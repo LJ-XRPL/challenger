@@ -455,6 +455,11 @@ fn decode_prefixed_bytes(bytes: &[u8], strict: bool) -> Result<DecodedNode, SHAM
         for (idx, slot) in child_hashes.iter_mut().enumerate() {
             if (mask & (1u16 << idx)) != 0 {
                 slot.copy_from_slice(&body[offset..offset + 32]);
+                if *slot == [0u8; 32] {
+                    return Err(SHAMapError::InvalidPrefixedNode(
+                        "INR\\0 node contains zero child hash for set mask bit".to_owned(),
+                    ));
+                }
                 offset += 32;
             }
         }

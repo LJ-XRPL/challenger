@@ -1186,6 +1186,13 @@ impl STAmount {
                 let header: u64 = if value.is_zero() {
                     K_ISSUED_CURRENCY
                 } else {
+                    if !(MIN_IOU_MANTISSA..=MAX_IOU_MANTISSA).contains(&value.mantissa)
+                        || !(MIN_IOU_EXP..=MAX_IOU_EXP).contains(&value.exponent)
+                    {
+                        return Err(CodecError::InvalidAmount(
+                            "IOU mantissa or exponent out of canonical bounds",
+                        ));
+                    }
                     let biased = (i64::from(value.exponent) + 97) as u64;
                     let sign_bit = if value.negative { 0u64 } else { 256u64 };
                     let top10 = 512u64 | sign_bit | biased;
@@ -1200,6 +1207,11 @@ impl STAmount {
                 negative,
                 mpt_id,
             } => {
+                if *value > K_MAX_MP_TOKEN_AMOUNT {
+                    return Err(CodecError::InvalidAmount(
+                        "MPT amount exceeds K_MAX_MP_TOKEN_AMOUNT",
+                    ));
+                }
                 let mut tag = (K_MP_TOKEN >> 56) as u8;
                 if *value == 0 || !*negative {
                     tag |= (K_POSITIVE >> 56) as u8;

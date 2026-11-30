@@ -481,7 +481,7 @@ impl FrontierWalk<'_> {
                         any_unresolved = true;
                     }
                 }
-                inner.has_unloaded = any_unresolved;
+                inner.refresh_has_unloaded();
                 any_unresolved
             }
         }

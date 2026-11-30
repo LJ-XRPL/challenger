@@ -19,9 +19,19 @@ use crate::value::{STArray, STObject, STValue, MAX_DEPTH};
 
 /// Converts an `STObject` into its canonical `rippled` `serde_json::Value` object.
 pub fn stobject_to_json(obj: &STObject) -> Result<Value, CodecError> {
+    stobject_to_json_inner(obj, 0)
+}
+
+fn stobject_to_json_inner(obj: &STObject, depth: usize) -> Result<Value, CodecError> {
+    if depth > MAX_DEPTH {
+        return Err(CodecError::MaxDepthExceeded);
+    }
     let mut map = Map::new();
     for (field, val) in obj.iter() {
-        map.insert(field.name.to_string(), stvalue_to_json(field, val)?);
+        map.insert(
+            field.name.to_string(),
+            stvalue_to_json(field, val, depth + 1)?,
+        );
     }
     Ok(Value::Object(map))
 }
@@ -48,7 +58,10 @@ fn stobject_from_json_inner(val: &Value, depth: usize) -> Result<STObject, Codec
     Ok(obj)
 }
 
-fn stvalue_to_json(field: &SField, val: &STValue) -> Result<Value, CodecError> {
+fn stvalue_to_json(field: &SField, val: &STValue, depth: usize) -> Result<Value, CodecError> {
+    if depth > MAX_DEPTH {
+        return Err(CodecError::MaxDepthExceeded);
+    }
     match val {
         STValue::UInt8(v) => {
             if *field == sf::TRANSACTION_RESULT {
@@ -98,12 +111,15 @@ fn stvalue_to_json(field: &SField, val: &STValue) -> Result<Value, CodecError> {
                 Ok(Value::String(format!("{}e{}", num.mantissa, num.exponent)))
             }
         }
-        STValue::Object(inner) => stobject_to_json(inner),
+        STValue::Object(inner) => stobject_to_json_inner(inner, depth),
         STValue::Array(arr) => {
             let mut items = Vec::with_capacity(arr.len());
             for (elem_field, elem_obj) in arr.iter() {
                 let mut wrapper = Map::new();
-                wrapper.insert(elem_field.name.to_string(), stobject_to_json(elem_obj)?);
+                wrapper.insert(
+                    elem_field.name.to_string(),
+                    stobject_to_json_inner(elem_obj, depth + 1)?,
+                );
                 items.push(Value::Object(wrapper));
             }
             Ok(Value::Array(items))
@@ -279,15 +295,20 @@ fn stvalue_from_json(field: &SField, val: &Value, depth: usize) -> Result<STValu
             if parsed.mantissa == 0 {
                 return Ok(STValue::Number(STNumber::new(0, 0)));
             }
-            if parsed.mantissa > i64::MAX as u128 {
-                return Err(CodecError::AmountOverflow);
-            }
-            let exp = i32::try_from(parsed.exponent).map_err(|_| CodecError::AmountOverflow)?;
             let signed_m = if parsed.negative {
-                -(parsed.mantissa as i64)
-            } else {
+                if parsed.mantissa == u128::from(i64::MIN.unsigned_abs()) {
+                    i64::MIN
+                } else if parsed.mantissa <= i64::MAX as u128 {
+                    -(parsed.mantissa as i64)
+                } else {
+                    return Err(CodecError::AmountOverflow);
+                }
+            } else if parsed.mantissa <= i64::MAX as u128 {
                 parsed.mantissa as i64
+            } else {
+                return Err(CodecError::AmountOverflow);
             };
+            let exp = i32::try_from(parsed.exponent).map_err(|_| CodecError::AmountOverflow)?;
             Ok(STValue::Number(STNumber::new(signed_m, exp)))
         }
         STType::Object => Ok(STValue::Object(stobject_from_json_inner(val, depth)?)),
@@ -560,6 +581,31 @@ fn issue_from_json(val: &Value) -> Result<Issue, CodecError> {
 fn json_str<'a>(val: &'a Value, field: &str) -> Result<&'a str, CodecError> {
     val.as_str()
         .ok_or_else(|| CodecError::InvalidJson(format!("expected string for '{field}'")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stnumber_json_i64_min_roundtrip() {
+        let j = json!({ "Number": "-9223372036854775808" });
+        let obj = stobject_from_json(&j).unwrap();
+        assert_eq!(obj.get_number(&sf::NUMBER), Some(STNumber::new(i64::MIN, 0)));
+        assert_eq!(stobject_to_json(&obj).unwrap(), j);
+    }
+
+    #[test]
+    fn stobject_to_json_enforces_max_depth() {
+        let mut obj = STObject::new();
+        for _ in 0..=MAX_DEPTH {
+            let mut outer = STObject::new();
+            outer.insert_unique(sf::MEMO, STValue::Object(obj)).unwrap();
+            obj = outer;
+        }
+        assert_eq!(stobject_to_json(&obj), Err(CodecError::MaxDepthExceeded));
+    }
 }
 
 fn json_to_u64(val: &Value) -> Result<u64, CodecError> {

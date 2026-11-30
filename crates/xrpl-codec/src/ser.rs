@@ -175,7 +175,7 @@ fn deserialize_object_body(
         }
         prev_sort_key = Some(sort_key);
 
-        let val = deserialize_value(field, input, depth + 1)?;
+        let val = deserialize_value(field, input, depth + 1, require_canonical_order)?;
         obj.insert_unique(*field, val)?;
     }
 
@@ -190,6 +190,7 @@ fn deserialize_value(
     field: &SField,
     input: &mut &[u8],
     depth: usize,
+    require_canonical_order: bool,
 ) -> Result<STValue, CodecError> {
     if depth > MAX_DEPTH {
         return Err(CodecError::MaxDepthExceeded);
@@ -225,14 +226,15 @@ fn deserialize_value(
             Ok(STValue::Number(STNumber::new(mantissa, exponent)))
         }
         STType::Object => {
-            let (inner, reached_end) = deserialize_object_body(input, true, depth, false)?;
+            let (inner, reached_end) =
+                deserialize_object_body(input, true, depth, require_canonical_order)?;
             if !reached_end {
                 return Err(CodecError::MissingTerminator);
             }
             Ok(STValue::Object(inner))
         }
         STType::Array => {
-            let arr = deserialize_array(input, depth)?;
+            let arr = deserialize_array(input, depth, require_canonical_order)?;
             Ok(STValue::Array(arr))
         }
         STType::PathSet => Ok(STValue::PathSet(PathSet::decode(input)?)),
@@ -254,7 +256,11 @@ fn deserialize_value(
     }
 }
 
-fn deserialize_array(input: &mut &[u8], depth: usize) -> Result<STArray, CodecError> {
+fn deserialize_array(
+    input: &mut &[u8],
+    depth: usize,
+    require_canonical_order: bool,
+) -> Result<STArray, CodecError> {
     let mut arr = STArray::new();
     while !input.is_empty() {
         let (type_code, field_code) = decode_header(input)?;
@@ -280,7 +286,8 @@ fn deserialize_array(input: &mut &[u8], depth: usize) -> Result<STArray, CodecEr
         if depth + 1 > MAX_DEPTH {
             return Err(CodecError::MaxDepthExceeded);
         }
-        let (elem_obj, reached_end) = deserialize_object_body(input, true, depth + 1, false)?;
+        let (elem_obj, reached_end) =
+            deserialize_object_body(input, true, depth + 1, require_canonical_order)?;
         if !reached_end {
             return Err(CodecError::MissingTerminator);
         }

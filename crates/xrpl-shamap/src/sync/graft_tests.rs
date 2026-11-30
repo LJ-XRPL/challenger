@@ -307,3 +307,77 @@ fn graft_from_cache_resolves_shared_tx_set_subtrees_in_o1() {
     // Only the 2 branches containing key(999) and key(1000) should remain unloaded.
     assert!(missing_after <= 2, "expected at most 2 missing branches, got {missing_after}");
 }
+
+#[test]
+fn external_base_pruned_tree_keeps_is_complete_false() {
+    use super::shard::ExternalBase;
+
+    let full = filled(64);
+    let detached = syncing_with_root(&full).detach_for_sync(None).unwrap();
+    let DetachedSync { root, branches } = detached;
+
+    let prune_deep: ExternalBase = Arc::new(|depth, _, _| depth >= 2);
+    let mut sealed = Vec::new();
+    let mut pruned_any = false;
+    for entry in branches {
+        match entry {
+            DetachedBranch::Settled(s) => sealed.push(s),
+            DetachedBranch::Owned(mut shard) => {
+                shard.set_external_base(Some(Arc::clone(&prune_deep)));
+                let first = shard.frontier(64, None);
+                if !first.missing.is_empty() {
+                    let mut batch = Vec::new();
+                    for (id, _) in first.missing {
+                        let fat = full.get_node_fat(&id, 0, true).unwrap();
+                        batch.push((id, fat[0].1.clone()));
+                    }
+                    shard.apply(batch, NodeEncoding::Wire).unwrap();
+                    let second = shard.frontier(64, None);
+                    if second.grafted > 0 {
+                        pruned_any = true;
+                    }
+                    assert!(second.missing.is_empty());
+                }
+                sealed.push(shard.seal().unwrap());
+            }
+        }
+    }
+    assert!(pruned_any, "expected at least one depth>=2 slot pruned");
+    let map = root.attach_allow_pruned(sealed).unwrap();
+    assert!(
+        !map.is_complete(),
+        "ExternalBase-pruned tree must not report is_complete() == true"
+    );
+}
+
+#[test]
+fn graft_from_cache_rejects_wrong_prefix_leaf() {
+    use super::SHAMapNodeCache;
+    use crate::node::{compute_inner_hash, LeafNode};
+
+    // Index a leaf under branch 0x0.
+    let mut donor = SHAMap::new(SHAMapKind::TransactionNoMeta);
+    let leaf_key = [0x01u8; 32];
+    let payload = vec![0xCC; 32];
+    donor.insert(leaf_key, payload.clone()).unwrap();
+
+    let mut cache = SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 64);
+    cache.index_map(&donor);
+
+    // Build a forged root that places that leaf's hash under branch 0x1 (wrong prefix).
+    let leaf = LeafNode::new(SHAMapKind::TransactionNoMeta, leaf_key, payload);
+    let mut children = [[0u8; 32]; 16];
+    children[1] = leaf.hash;
+    let forged_root_hash = compute_inner_hash(&children);
+    let mut wire = Vec::with_capacity(513);
+    for h in &children {
+        wire.extend_from_slice(h);
+    }
+    wire.push(crate::node::WIRE_TYPE_INNER);
+
+    let mut syncing = SHAMap::new_syncing(SHAMapKind::TransactionNoMeta, forged_root_hash);
+    syncing.add_root_node_wire(&wire).unwrap();
+
+    assert_eq!(syncing.graft_from_cache(&cache), 0);
+    assert!(!syncing.is_complete());
+}

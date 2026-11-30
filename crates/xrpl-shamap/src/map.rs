@@ -440,13 +440,12 @@ fn insert_into_inner(
             InnerNode::make_mut(inner).branches[branch] = BranchSlot::Inner(split_subtree);
             Ok(())
         }
-        BranchSlot::Inner(_) => {
-            let inner_mut = InnerNode::make_mut(inner);
-            let BranchSlot::Inner(child_inner) = &mut inner_mut.branches[branch] else {
-                unreachable!("checked Inner");
-            };
-            insert_into_inner(child_inner, depth + 1, leaf)
-        }
+        BranchSlot::Inner(_) => mutate_child_inner(
+            inner,
+            branch,
+            |child_inner| insert_into_inner(child_inner, depth + 1, leaf),
+            |()| true,
+        ),
     }
 }
 
