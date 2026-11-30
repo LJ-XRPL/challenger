@@ -272,3 +272,38 @@ fn local_nodes_are_loaded_before_they_are_asked() {
         }
     }
 }
+
+#[test]
+fn graft_from_cache_resolves_shared_tx_set_subtrees_in_o1() {
+    use super::SHAMapNodeCache;
+
+    let mut donor = SHAMap::new(SHAMapKind::TransactionNoMeta);
+    for i in 0..80u32 {
+        donor.insert(key(i), vec![i as u8; 40]).unwrap();
+    }
+    let mut target_full = donor.snapshot();
+    // Target has 2 extra transactions that donor does not have.
+    target_full.insert(key(999), vec![0xAA; 40]).unwrap();
+    target_full.insert(key(1000), vec![0xBB; 40]).unwrap();
+
+    let mut cache = SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 4_096);
+    cache.index_map(&donor);
+    assert!(!cache.is_empty());
+
+    let root_wire = target_full
+        .get_node_fat(&SHAMapNodeID::root(), 0, false)
+        .unwrap();
+    let mut syncing = SHAMap::new_syncing(SHAMapKind::TransactionNoMeta, target_full.root_hash());
+    syncing.add_root_node_wire(&root_wire[0].1).unwrap();
+
+    let missing_before = syncing.missing_nodes(64).len();
+    let grafted = syncing.graft_from_cache(&cache);
+    assert!(grafted > 0, "expected shared subtrees to graft from cache");
+    let missing_after = syncing.missing_nodes(64).len();
+    assert!(
+        missing_after < missing_before,
+        "missing count should shrink after cache graft ({missing_after} vs {missing_before})"
+    );
+    // Only the 2 branches containing key(999) and key(1000) should remain unloaded.
+    assert!(missing_after <= 2, "expected at most 2 missing branches, got {missing_after}");
+}

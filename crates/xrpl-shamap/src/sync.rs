@@ -1,7 +1,7 @@
 //! Partial tree synchronization and `get_node_fat` wire helpers for `xrpl-nodestore`
 //! and `xrpl-overlay`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use crate::error::SHAMapError;
@@ -15,6 +15,80 @@ pub mod shard;
 mod graft_tests;
 #[cfg(test)]
 mod shard_tests;
+
+/// Bounded `O(1)` content-addressed cache of complete `SHAMap` subtrees (`Inner` and `Leaf`
+/// `Arc`s) keyed by their 32-byte node hash. Used to graft matching subtrees into a syncing
+/// candidate `TxSet` `SHAMap` in `O(unloaded_slots)` instead of scanning donor trees.
+#[derive(Debug)]
+pub struct SHAMapNodeCache {
+    kind: SHAMapKind,
+    max_entries: usize,
+    nodes: HashMap<[u8; 32], BranchSlot>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl SHAMapNodeCache {
+    /// Creates an empty cache for maps of `kind`, holding at most `max_entries` node hashes.
+    #[must_use]
+    pub fn new(kind: SHAMapKind, max_entries: usize) -> Self {
+        Self {
+            kind,
+            max_entries: max_entries.max(1),
+            nodes: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Number of distinct node hashes currently indexed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` when no nodes are indexed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Indexes every complete non-empty inner and leaf node of `map` into the cache.
+    pub fn index_map(&mut self, map: &SHAMap) {
+        if map.kind != self.kind || map.is_syncing() || map.root.is_empty() {
+            return;
+        }
+        self.index_inner(&map.root);
+    }
+
+    fn insert_slot(&mut self, hash: [u8; 32], slot: BranchSlot) {
+        if self.nodes.contains_key(&hash) {
+            return;
+        }
+        while self.nodes.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.nodes.remove(&oldest);
+        }
+        self.nodes.insert(hash, slot);
+        self.order.push_back(hash);
+    }
+
+    fn index_inner(&mut self, inner: &InnerNode) {
+        for slot in &inner.branches {
+            match slot {
+                BranchSlot::Inner(child) if !child.has_unloaded => {
+                    let h = child.hash();
+                    self.insert_slot(h, BranchSlot::Inner(Arc::clone(child)));
+                    self.index_inner(child);
+                }
+                BranchSlot::Leaf(leaf) => {
+                    self.insert_slot(leaf.hash, BranchSlot::Leaf(Arc::clone(leaf)));
+                }
+                _ => {}
+            }
+        }
+    }
+}
 
 impl SHAMap {
     /// Returns `true` when this map has no missing/unloaded nodes (including an empty
@@ -306,6 +380,54 @@ impl SHAMap {
             grafted
         }
         let grafted = graft_inner(Arc::make_mut(&mut self.root), &donor.root);
+        if grafted > 0 {
+            self.maybe_finish_sync();
+        }
+        grafted
+    }
+
+    /// Grafts complete matching subtrees from a bounded `O(1)` content-addressed
+    /// [`SHAMapNodeCache`] into this syncing map.
+    /// Returns the number of unloaded slots filled locally without network I/O.
+    pub fn graft_from_cache(&mut self, cache: &SHAMapNodeCache) -> usize {
+        if self.is_immutable()
+            || !self.is_syncing()
+            || self.root.is_empty()
+            || self.kind != cache.kind
+            || cache.nodes.is_empty()
+        {
+            return 0;
+        }
+        fn graft_inner(dst: &mut InnerNode, nodes: &HashMap<[u8; 32], BranchSlot>) -> usize {
+            if !dst.has_unloaded {
+                return 0;
+            }
+            let mut grafted = 0usize;
+            for i in 0..16 {
+                match &mut dst.branches[i] {
+                    BranchSlot::Unloaded(h) => {
+                        if let Some(cached) = nodes.get(h.as_ref()) {
+                            dst.branches[i] = match cached {
+                                BranchSlot::Inner(s) => BranchSlot::Inner(Arc::clone(s)),
+                                BranchSlot::Leaf(s) => BranchSlot::Leaf(Arc::clone(s)),
+                                _ => continue,
+                            };
+                            grafted += 1;
+                        }
+                    }
+                    BranchSlot::Inner(d) if d.has_unloaded => {
+                        let d_mut = Arc::make_mut(d);
+                        grafted += graft_inner(d_mut, nodes);
+                    }
+                    _ => {}
+                }
+            }
+            if grafted > 0 {
+                dst.refresh_has_unloaded();
+            }
+            grafted
+        }
+        let grafted = graft_inner(Arc::make_mut(&mut self.root), &cache.nodes);
         if grafted > 0 {
             self.maybe_finish_sync();
         }

@@ -21,7 +21,7 @@ use xrpl_nodestore::{
     save_ledger_header_and_tx_map, save_ledger_with_base, LedgerSnapshot, MemoryNodeStore,
     NodeObjectType, NodeStore,
 };
-use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind, LCF_NO_CONSENSUS_TIME};
+use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind, SHAMapNodeCache, LCF_NO_CONSENSUS_TIME};
 use xrpl_tx_engine::{
     build_amendments_sle, build_enable_amendment_pseudo_tx, create_account_root, feature_ids,
     is_flag_ledger, read_enabled_amendments, read_majorities, update_negative_unl, AmendmentTable,
@@ -493,6 +493,8 @@ pub struct LedgerManager {
     fees: FeeSettings,
     network_id: Option<u32>,
     tx_sets_cache: HashMap<Hash256, TxSet>,
+    tx_sets_order: VecDeque<Hash256>,
+    tx_set_node_cache: SHAMapNodeCache,
     validated_meta_path: Option<PathBuf>,
     store_metrics: Arc<StorageMetrics>,
 }
@@ -586,6 +588,8 @@ impl LedgerManager {
                     fees: cfg.fees,
                     network_id: cfg.network_id,
                     tx_sets_cache: HashMap::new(),
+                    tx_sets_order: VecDeque::new(),
+                    tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
                     validated_meta_path,
                     store_metrics: Arc::new(StorageMetrics::default()),
                 });
@@ -704,6 +708,8 @@ impl LedgerManager {
             fees,
             network_id,
             tx_sets_cache: HashMap::new(),
+            tx_sets_order: VecDeque::new(),
+            tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
             validated_meta_path,
             store_metrics,
         };
@@ -1039,6 +1045,8 @@ impl LedgerManager {
             fees,
             network_id,
             tx_sets_cache: HashMap::new(),
+            tx_sets_order: VecDeque::new(),
+            tx_set_node_cache: SHAMapNodeCache::new(SHAMapKind::TransactionNoMeta, 8_192),
             validated_meta_path,
             store_metrics,
         };
@@ -1960,16 +1968,22 @@ impl LedgerManager {
         }
     }
 
-    /// Caches a candidate `TxSet` for serving `TMGetLedger(LiTsCandidate)`.
+    /// Caches a candidate `TxSet` for serving `TMGetLedger(LiTsCandidate)` and indexes its
+    /// subtrees into the `O(1)` content-addressed node cache for local grafting.
     pub fn insert_tx_set(&mut self, tx_set: TxSet) {
-        if self.tx_sets_cache.len() >= MAX_TX_SET_CACHE
-            && !self.tx_sets_cache.contains_key(&tx_set.id())
-        {
-            if let Some(&evict_key) = self.tx_sets_cache.keys().next() {
-                self.tx_sets_cache.remove(&evict_key);
-            }
+        let id = tx_set.id();
+        self.tx_set_node_cache.index_map(tx_set.shamap());
+        if self.tx_sets_cache.contains_key(&id) {
+            return;
         }
-        self.tx_sets_cache.insert(tx_set.id(), tx_set);
+        while self.tx_sets_cache.len() >= MAX_TX_SET_CACHE {
+            let Some(evict_key) = self.tx_sets_order.pop_front() else {
+                break;
+            };
+            self.tx_sets_cache.remove(&evict_key);
+        }
+        self.tx_sets_cache.insert(id, tx_set);
+        self.tx_sets_order.push_back(id);
     }
 
     /// Looks up a cached candidate `TxSet`.
@@ -1978,17 +1992,11 @@ impl LedgerManager {
         self.tx_sets_cache.get(hash).cloned()
     }
 
-    /// Grafts matching subtrees from our locally cached `TxSet`s (including our open-ledger
-    /// `TxSet`) into a syncing candidate `TxSet` `SHAMap` so we only fetch missing transactions.
+    /// Grafts matching subtrees from our `O(1)` content-addressed `TxSet` node cache
+    /// (indexed from our open-ledger `TxSet` and recently acquired candidate sets) into a
+    /// syncing candidate `TxSet` `SHAMap` so we only fetch missing transactions.
     pub fn graft_tx_set(&self, target: &mut SHAMap) -> usize {
-        let mut total = 0usize;
-        for ts in self.tx_sets_cache.values() {
-            if target.is_complete() {
-                break;
-            }
-            total += target.graft_missing_from(ts.shamap());
-        }
-        total
+        target.graft_from_cache(&self.tx_set_node_cache)
     }
 
     /// Returns the `(first_seq, last_seq)` bounds of validated ledgers.

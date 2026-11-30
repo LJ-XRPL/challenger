@@ -258,6 +258,8 @@ struct PendingTxSetSync {
     asked_peers: HashSet<PeerId>,
     /// Peers that replied with an error (`ReNoLedger`/`ReNoNode`) or 0 useful nodes.
     failed_peers: HashSet<PeerId>,
+    /// Last request send timestamp per peer, used to measure `TxSet` reply RTT.
+    sent_by_peer: HashMap<PeerId, u64>,
 }
 
 /// Coordinates inbound `TMGetLedger` serving and outbound `TxSet` / `LedgerSnapshot` syncing.
@@ -466,6 +468,19 @@ impl SyncEngine {
                 *ewma = (*ewma * 3 + sample_ms) / 4;
             })
             .or_insert(sample_ms);
+    }
+
+    /// Returns the best available RTT estimate for `peer` in milliseconds:
+    /// EWMA of real sync replies if measured, otherwise `TMPing` latency, otherwise 120 ms.
+    fn effective_peer_rtt_ms(&self, peer: &xrpl_overlay::PeerInfo) -> u64 {
+        self.peer_rtt_ms
+            .get(&peer.id)
+            .copied()
+            .or_else(|| {
+                peer.latency
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            })
+            .unwrap_or(120)
     }
 
     /// Dispatches any pending active asks or base header requests right after a peer connects.
@@ -759,6 +774,7 @@ impl SyncEngine {
                 hint_peers,
                 asked_peers: HashSet::new(),
                 failed_peers: HashSet::new(),
+                sent_by_peer: HashMap::new(),
             },
         );
         self.send_tx_set_requests(tx_set_hash, now_ms, overlay)
@@ -1289,7 +1305,15 @@ impl SyncEngine {
         } else {
             0
         };
-        if applied > 0 || grafted > 0 {
+        let (is_complete, rtt_sample) = if applied > 0 || grafted > 0 {
+            let rtt_sample = if applied > 0 {
+                entry
+                    .sent_by_peer
+                    .remove(&peer_id)
+                    .map(|sent_ms| now_ms.saturating_sub(sent_ms))
+            } else {
+                None
+            };
             self.stalled_peers.remove(&peer_id);
             entry.last_request_ms = now_ms;
             entry.attempts = 0;
@@ -1298,12 +1322,18 @@ impl SyncEngine {
             if !entry.hint_peers.contains(&peer_id) {
                 entry.hint_peers.insert(0, peer_id);
             }
+            (entry.map.is_complete(), rtt_sample)
         } else {
+            entry.sent_by_peer.remove(&peer_id);
             entry.failed_peers.insert(peer_id);
             entry.asked_peers.insert(peer_id);
+            (entry.map.is_complete(), None)
+        };
+        if let Some(rtt_ms) = rtt_sample {
+            self.record_peer_rtt(peer_id, rtt_ms);
         }
 
-        if entry.map.is_complete() {
+        if is_complete {
             let mut completed = self.pending_tx_sets.remove(&hash).expect("checked");
             completed.map.set_immutable();
             if completed.map.root_hash256() != hash {
@@ -1425,6 +1455,18 @@ impl SyncEngine {
             return;
         }
         let connected: HashSet<PeerId> = peers.iter().map(|p| p.id).collect();
+        let peer_rtts: HashMap<PeerId, (bool, u64)> = peers
+            .iter()
+            .map(|p| {
+                (
+                    p.id,
+                    (
+                        self.stalled_peers.contains_key(&p.id),
+                        self.effective_peer_rtt_ms(p),
+                    ),
+                )
+            })
+            .collect();
         let cookie = self.alloc_cookie();
         let (node_ids, target_peer) = {
             let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
@@ -1442,13 +1484,13 @@ impl SyncEngine {
             entry.hint_peers.retain(|p| connected.contains(p));
 
             // Hedged peer selection:
-            // 1. Lowest-RTT unasked `hint_peer` (not in `failed_peers`)
-            // 2. Lowest-RTT unasked connected peer (not in `failed_peers`)
+            // 1. Lowest-RTT non-stalled unasked `hint_peer` (not in `failed_peers`)
+            // 2. Lowest-RTT non-stalled unasked connected peer (not in `failed_peers`)
             // 3. Fallback: cycle across non-failed peers (or all connected peers if exhausted)
             let mut hints_by_rtt = entry.hint_peers.clone();
-            hints_by_rtt.sort_by_key(|id| self.peer_rtt_ms.get(id).copied().unwrap_or(120));
+            hints_by_rtt.sort_by_key(|id| peer_rtts.get(id).copied().unwrap_or((false, 120)));
             let mut all_by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
-            all_by_rtt.sort_by_key(|id| self.peer_rtt_ms.get(id).copied().unwrap_or(120));
+            all_by_rtt.sort_by_key(|id| peer_rtts.get(id).copied().unwrap_or((false, 120)));
 
             let chosen = hints_by_rtt
                 .iter()
@@ -1478,6 +1520,7 @@ impl SyncEngine {
                 return;
             };
             entry.asked_peers.insert(target);
+            entry.sent_by_peer.insert(target, now_ms);
             (node_ids, target)
         };
 
@@ -1502,6 +1545,10 @@ impl SyncEngine {
         peers: &[xrpl_overlay::PeerInfo],
         min_seq: Option<u32>,
     ) -> Vec<PeerId> {
+        let peer_rtts: HashMap<PeerId, u64> = peers
+            .iter()
+            .map(|p| (p.id, self.effective_peer_rtt_ms(p)))
+            .collect();
         let mut free: Vec<PeerId> = peers
             .iter()
             .map(|p| p.id)
@@ -1511,7 +1558,7 @@ impl SyncEngine {
             return free;
         }
         // Rotate first to break ties fairly among peers with unknown/equal RTT, then sort by
-        // (stalled, !covers_seq, ewma_rtt_ms) so the fastest peers always get asks first.
+        // (stalled, !covers_seq, effective_rtt_ms) so the fastest peers always get asks first.
         let rot = self.next_peer_cursor % free.len();
         free.rotate_left(rot);
         free.sort_by_key(|id| {
@@ -1521,9 +1568,7 @@ impl SyncEngine {
                     .get(id)
                     .is_some_and(|&s| s < seq)
             });
-            // Unmeasured peers get a modest default (120ms) so we probe them early without
-            // displacing proven sub-50ms peers.
-            let rtt = self.peer_rtt_ms.get(id).copied().unwrap_or(120);
+            let rtt = peer_rtts.get(id).copied().unwrap_or(120);
             (stalled, misses_seq, rtt)
         });
         free
