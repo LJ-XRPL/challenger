@@ -420,7 +420,8 @@ impl ValidatorHandle {
             }
         }
 
-        // Lock-free header-only `ledger` fast path on the published validated tip.
+        // Lock-free `ledger` fast path (header-only inline, or `transactions: true` off-loop
+        // via `TxLedgerStore` without ever hydrating the 20M-object state SHAMap).
         if method == "ledger" {
             if self.cmd_tx.is_closed() {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
@@ -432,6 +433,48 @@ impl ValidatorHandle {
                         crate::history_rpc::try_ledger_header_from_tip(header, true, &params)
                     {
                         return res;
+                    }
+                }
+            }
+            let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
+            let accounts = params
+                .get("accounts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !full && !accounts {
+                let target_hash = if targets_published_validated_tip(&params, &tip) {
+                    Some(tip.validated_hash)
+                } else if let Some(h_str) = params.get("ledger_hash").and_then(Value::as_str) {
+                    h_str.parse::<Hash256>().ok().filter(|h| {
+                        tip.recent_validated.iter().any(|(_, rh)| rh == h)
+                    })
+                } else if let Some(seq) = params
+                    .get("ledger_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                {
+                    tip.recent_validated
+                        .iter()
+                        .find(|(s, _)| *s == seq)
+                        .map(|(_, h)| *h)
+                } else {
+                    None
+                };
+                if let Some(ledger_hash) = target_hash {
+                    let store = Arc::clone(&tip.tx_store);
+                    let params_owned = params.clone();
+                    if let Some(val) = tokio::task::spawn_blocking(move || {
+                        crate::history_rpc::ledger_with_txs_from_store(
+                            store.as_ref(),
+                            ledger_hash,
+                            true,
+                            &params_owned,
+                        )
+                    })
+                    .await
+                    .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))??
+                    {
+                        return Ok(val);
                     }
                 }
             }

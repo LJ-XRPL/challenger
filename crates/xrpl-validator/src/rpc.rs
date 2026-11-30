@@ -69,11 +69,17 @@ impl IpConnectionTracker {
         }
     }
 
-    fn try_acquire(self: &Arc<Self>, ip: IpAddr, global_cap: usize) -> Option<IpConnectionPermit> {
+    fn try_acquire(
+        self: &Arc<Self>,
+        ip: IpAddr,
+        is_admin: bool,
+        global_cap: usize,
+    ) -> Option<IpConnectionPermit> {
         let canonical = ip.to_canonical();
-        // Loopback clients share one IP during local benchmarks and admin tooling;
-        // enforce the global cap on loopback while capping each remote IP strictly.
-        let limit = if canonical.is_loopback() {
+        // Loopback and configured RPC admin peers (e.g. Docker bridge or local proxy)
+        // share one source IP; enforce the global cap on them while strictly capping
+        // each public remote IP.
+        let limit = if canonical.is_loopback() || is_admin {
             global_cap
         } else {
             self.max_per_ip
@@ -187,7 +193,8 @@ pub async fn spawn_rpc_server(
                                     .fetch_add(1, Ordering::Relaxed);
                                 continue;
                             };
-                            let Some(ip_permit) = per_ip.try_acquire(peer.ip(), MAX_RPC_CONNECTIONS) else {
+                            let is_admin = is_rpc_admin(peer.ip(), &admin);
+                            let Some(ip_permit) = per_ip.try_acquire(peer.ip(), is_admin, MAX_RPC_CONNECTIONS) else {
                                 metrics
                                     .http_connections_rejected_total
                                     .fetch_add(1, Ordering::Relaxed);
@@ -201,7 +208,6 @@ pub async fn spawn_rpc_server(
                                 .http_connections_active
                                 .fetch_add(1, Ordering::Relaxed);
                             let active_guard = ActiveConnGuard { metrics };
-                            let is_admin = is_rpc_admin(peer.ip(), &admin);
                             let h = handle.clone();
                             let mut conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
@@ -1600,11 +1606,14 @@ mod tests {
     fn per_ip_connection_tracker_enforces_remote_cap_and_releases_on_drop() {
         let tracker = Arc::new(IpConnectionTracker::new(2));
         let remote: IpAddr = "203.0.113.10".parse().unwrap();
-        let p1 = tracker.try_acquire(remote, 128).expect("first");
-        let p2 = tracker.try_acquire(remote, 128).expect("second");
-        assert!(tracker.try_acquire(remote, 128).is_none(), "third remote should be rejected");
+        let p1 = tracker.try_acquire(remote, false, 128).expect("first");
+        let p2 = tracker.try_acquire(remote, false, 128).expect("second");
+        assert!(
+            tracker.try_acquire(remote, false, 128).is_none(),
+            "third remote should be rejected"
+        );
         drop(p1);
-        let p3 = tracker.try_acquire(remote, 128).expect("slot freed");
+        let p3 = tracker.try_acquire(remote, false, 128).expect("slot freed");
         drop(p2);
         drop(p3);
         assert!(tracker.counts.lock().unwrap().is_empty());

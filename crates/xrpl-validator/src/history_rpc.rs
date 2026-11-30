@@ -11,7 +11,7 @@ use xrpl_codec::{
 };
 use xrpl_crypto::{AccountId, Hash256};
 use xrpl_nodestore::{load_ledger_header_and_tx_map, LedgerSnapshot, NodeStore};
-use xrpl_shamap::LedgerHeader;
+use xrpl_shamap::{LedgerHeader, SHAMapKind};
 use xrpl_tx_engine::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
     LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
@@ -1873,4 +1873,122 @@ pub(crate) fn tx_lookup_from_store(
         return Ok(out);
     }
     Err(RpcError::txn_not_found("Transaction not found."))
+}
+
+/// Off-loop `ledger` RPC (header + optional `transactions`/`expand`/`binary`) served directly
+/// from `TxLedgerStore` (`load_ledger_header_and_tx_map`) without ever hydrating `state_map`.
+pub(crate) fn ledger_with_txs_from_store(
+    store: &dyn NodeStore,
+    ledger_hash: Hash256,
+    validated: bool,
+    params: &Value,
+) -> Result<Option<Value>, RpcError> {
+    let Some((header, tx_map)) =
+        load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+    else {
+        return Ok(None);
+    };
+    let transactions = params
+        .get("transactions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let expand = params
+        .get("expand")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let binary = params
+        .get("binary")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let seq = header.ledger_seq;
+    let hash_hex = hex::encode_upper(header.hash);
+    let mut ledger_map = serde_json::Map::new();
+    ledger_map.insert(
+        "account_hash".to_owned(),
+        Value::String(hex::encode_upper(header.account_hash)),
+    );
+    ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
+    ledger_map.insert("close_time".to_owned(), json!(header.close_time));
+    ledger_map.insert(
+        "close_time_resolution".to_owned(),
+        json!(header.close_time_resolution),
+    );
+    ledger_map.insert("closed".to_owned(), Value::Bool(true));
+    ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
+    ledger_map.insert("ledger_index".to_owned(), json!(seq));
+    ledger_map.insert(
+        "parent_close_time".to_owned(),
+        json!(header.parent_close_time),
+    );
+    ledger_map.insert(
+        "parent_hash".to_owned(),
+        Value::String(hex::encode_upper(header.parent_hash)),
+    );
+    ledger_map.insert(
+        "total_coins".to_owned(),
+        Value::String(header.drops.to_string()),
+    );
+    ledger_map.insert(
+        "transaction_hash".to_owned(),
+        Value::String(hex::encode_upper(header.tx_hash)),
+    );
+
+    if transactions {
+        let mut txs_json = Vec::new();
+        for (key, payload) in tx_map.iter() {
+            let tx_hash_hex = hex::encode_upper(key);
+            if !expand {
+                txs_json.push(Value::String(tx_hash_hex));
+                continue;
+            }
+            let (tx_bytes, meta_bytes_opt) = if tx_map.kind() == SHAMapKind::TransactionWithMeta {
+                let mut slice = payload;
+                let txb = read_vl(&mut slice).map_err(syntax)?;
+                let metab = read_vl(&mut slice).map_err(syntax)?;
+                (txb, Some(metab))
+            } else {
+                (payload, None)
+            };
+            if binary {
+                let mut item = serde_json::Map::new();
+                item.insert("hash".to_owned(), Value::String(tx_hash_hex));
+                item.insert("ledger_index".to_owned(), json!(seq));
+                item.insert("validated".to_owned(), Value::Bool(validated));
+                item.insert(
+                    "tx_blob".to_owned(),
+                    Value::String(hex::encode_upper(tx_bytes)),
+                );
+                if let Some(mb) = meta_bytes_opt {
+                    item.insert("meta".to_owned(), Value::String(hex::encode_upper(mb)));
+                }
+                txs_json.push(Value::Object(item));
+            } else {
+                let tx_obj = deserialize(tx_bytes).map_err(syntax)?;
+                let mut tx_json = stobject_to_json(&tx_obj).map_err(syntax)?;
+                if let Some(m) = tx_json.as_object_mut() {
+                    m.insert("hash".to_owned(), Value::String(tx_hash_hex));
+                    m.insert("ledger_index".to_owned(), json!(seq));
+                    m.insert("validated".to_owned(), Value::Bool(validated));
+                    if let Some(mb) = meta_bytes_opt {
+                        let meta_obj = deserialize(mb).map_err(syntax)?;
+                        m.insert(
+                            "metaData".to_owned(),
+                            stobject_to_json(&meta_obj).map_err(syntax)?,
+                        );
+                    }
+                }
+                txs_json.push(tx_json);
+            }
+        }
+        ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
+    }
+
+    Ok(Some(json!({
+        "status": "success",
+        "ledger": Value::Object(ledger_map),
+        "ledger_hash": hash_hex,
+        "ledger_index": seq,
+        "validated": validated,
+    })))
 }
