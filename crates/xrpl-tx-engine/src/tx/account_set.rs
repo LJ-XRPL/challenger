@@ -3,7 +3,7 @@
 //! Matches `rippled`'s `AccountSet.h/.cpp`.
 
 use xrpl_codec::sf;
-use xrpl_crypto::{Hash256, PublicKey};
+use xrpl_crypto::Hash256;
 
 use crate::amendments::feature_ids;
 use crate::directory::dir_is_empty;
@@ -84,7 +84,10 @@ impl Transactor for AccountSet {
         }
 
         if let Some(mk) = tx.get_vl(&sf::MESSAGE_KEY) {
-            if !mk.is_empty() && PublicKey::from_slice(mk).is_err() {
+            // `rippled`'s `AccountSet::preflight` checks `publicKeyType(slice)` (33 bytes
+            // with prefix 0x02, 0x03, or 0xED), without secp256k1 curve-point validation.
+            let valid_pk_type = mk.len() == 33 && matches!(mk[0], 0x02 | 0x03 | 0xED);
+            if !mk.is_empty() && !valid_pk_type {
                 return TER::TelBadPublicKey;
             }
         }
