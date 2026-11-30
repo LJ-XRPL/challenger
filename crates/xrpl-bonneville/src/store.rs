@@ -105,27 +105,72 @@ impl StateSnapshot {
         &self.header
     }
 
-    /// Lock-free point lookup of `key` in this immutable snapshot.
+    /// Lock-free point lookup of `key` in this immutable snapshot (served from the
+    /// sharded hot-record cache on hit, or `pread` + CRC32C on miss).
     pub fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, FlatStateError> {
         let Some(leaf) = self.arena.find_leaf(self.root, key) else {
             return Ok(None);
         };
-        let rec = self.segments.read(self.arena.leaf_loc(leaf))?;
+        let rec = self
+            .segments
+            .read_cached_or_disk(self.arena.leaf_loc(leaf))?;
         if rec.key != *key {
             return Ok(None);
         }
         if rec.is_tombstone() {
             return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
         }
-        Ok(Some(rec.into_blob()))
+        Ok(Some(rec.blob.to_vec()))
+    }
+
+    /// Pure-RAM cache-only lookup of `key`.
+    ///
+    /// Returns `Some(Ok(Some(blob)))` on cache hit, `Some(Ok(None))` when `key` is
+    /// absent (without touching disk), or `None` when the leaf's record is not cached
+    /// and requires a blocking `pread` via [`StateSnapshot::get`].
+    pub fn get_cached(&self, key: &Key) -> Option<Result<Option<Arc<[u8]>>, FlatStateError>> {
+        let Some(leaf) = self.arena.find_leaf(self.root, key) else {
+            return Some(Ok(None));
+        };
+        let rec = self.segments.get_cached(self.arena.leaf_loc(leaf))?;
+        if rec.key != *key {
+            return Some(Ok(None));
+        }
+        if rec.is_tombstone() {
+            return Some(Err(FlatStateError::corrupt(
+                "tree leaf points at a tombstone",
+            )));
+        }
+        Some(Ok(Some(Arc::clone(&rec.blob))))
     }
 
     /// Lock-free successor lookup (`ReadView::succ`): smallest key strictly greater than
     /// `key` and (when `limit` is given) strictly less than `limit`.
     pub fn succ(&self, key: &Key, limit: Option<&Key>) -> Result<Option<Key>, FlatStateError> {
         self.arena.succ(self.root, key, limit, |leaf| {
-            Ok(self.segments.read(self.arena.leaf_loc(leaf))?.key)
+            Ok(self
+                .segments
+                .read_cached_or_disk(self.arena.leaf_loc(leaf))?
+                .key)
         })
+    }
+
+    /// Pure-RAM cache-only successor lookup. Returns `None` if any leaf key required to
+    /// answer the query is not yet in the hot-record cache.
+    pub fn succ_cached(
+        &self,
+        key: &Key,
+        limit: Option<&Key>,
+    ) -> Option<Result<Option<Key>, FlatStateError>> {
+        match self.arena.succ(self.root, key, limit, |leaf| {
+            self.segments
+                .get_cached(self.arena.leaf_loc(leaf))
+                .map(|r| r.key)
+                .ok_or(())
+        }) {
+            Ok(res) => Some(Ok(res)),
+            Err(()) => None,
+        }
     }
 
     /// Visits every leaf `(key, blob)` in ascending key order.
@@ -179,6 +224,65 @@ impl StateSnapshot {
             cursor = self.succ(&key, None)?;
         }
         Ok((entries, false))
+    }
+
+    /// Pure-RAM cache-only variant of [`StateSnapshot::iter_leaves_after`].
+    /// Returns `None` on the first cache miss so the caller can fall back to a blocking pool.
+    pub fn iter_leaves_after_cached(
+        &self,
+        marker: Option<&Key>,
+        limit: usize,
+    ) -> Option<Result<(Vec<(Key, Arc<[u8]>)>, bool), FlatStateError>> {
+        if self.root == NIL || limit == 0 {
+            return Some(Ok((Vec::new(), false)));
+        }
+        let mut entries = Vec::with_capacity(limit.min(256));
+        let mut cursor = if let Some(m) = marker {
+            match self.succ_cached(m, None)? {
+                Ok(k) => k,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            let zero = [0u8; 32];
+            match self.get_cached(&zero)? {
+                Ok(Some(blob)) => {
+                    entries.push((zero, blob));
+                    if entries.len() == limit {
+                        let has_more = match self.succ_cached(&zero, None)? {
+                            Ok(opt) => opt.is_some(),
+                            Err(e) => return Some(Err(e)),
+                        };
+                        return Some(Ok((entries, has_more)));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
+            }
+            match self.succ_cached(&zero, None)? {
+                Ok(k) => k,
+                Err(e) => return Some(Err(e)),
+            }
+        };
+        while let Some(key) = cursor {
+            if entries.len() == limit {
+                return Some(Ok((entries, true)));
+            }
+            let blob = match self.get_cached(&key)? {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    return Some(Err(FlatStateError::corrupt(
+                        "succ_cached returned missing leaf",
+                    )));
+                }
+                Err(e) => return Some(Err(e)),
+            };
+            entries.push((key, blob));
+            cursor = match self.succ_cached(&key, None)? {
+                Ok(k) => k,
+                Err(e) => return Some(Err(e)),
+            };
+        }
+        Some(Ok((entries, false)))
     }
 }
 

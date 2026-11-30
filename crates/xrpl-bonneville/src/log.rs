@@ -13,11 +13,45 @@
 //! to hold no record that was superseded at a ledger `<= X` (see `compact.rs`).
 
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+use hashbrown::HashMap;
+
+#[derive(Default, Clone, Copy)]
+struct LocBuildHasher;
+
+#[derive(Default)]
+struct LocHasher(u64);
+
+impl Hasher for LocHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl BuildHasher for LocBuildHasher {
+    type Hasher = LocHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        LocHasher(0)
+    }
+}
 
 use crate::error::FlatStateError;
 use crate::util::le_u32;
@@ -302,14 +336,124 @@ fn read_record_from_file(
     }
 }
 
+/// Number of lock shards in [`RecordCache`] (power of two).
+const RECORD_CACHE_SHARDS: usize = 64;
+/// Maximum cached records per shard (`64 * 512 = 32,768` hot records total).
+const RECORD_CACHE_SHARD_CAP: usize = 512;
+/// Maximum blob size admitted into [`RecordCache`] to keep RAM strictly bounded.
+const RECORD_CACHE_MAX_BLOB_BYTES: usize = 64 * 1024;
+
+/// Immutable cached log record keyed by its immutable [`Loc`].
+pub(crate) struct CachedRecord {
+    pub flags: u8,
+    pub key: Key,
+    pub blob: Arc<[u8]>,
+}
+
+impl CachedRecord {
+    #[inline]
+    pub(crate) fn is_tombstone(&self) -> bool {
+        self.flags & FLAG_TOMBSTONE != 0
+    }
+}
+
+struct CacheShard {
+    map: HashMap<Loc, Arc<CachedRecord>, LocBuildHasher>,
+    ring: Vec<Loc>,
+    cursor: usize,
+}
+
+impl CacheShard {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_hasher(LocBuildHasher),
+            ring: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    fn insert(&mut self, loc: Loc, rec: Arc<CachedRecord>) {
+        if self.map.contains_key(&loc) {
+            return;
+        }
+        if self.ring.len() < RECORD_CACHE_SHARD_CAP {
+            self.ring.push(loc);
+            self.map.insert(loc, rec);
+        } else {
+            let victim = self.ring[self.cursor];
+            self.map.remove(&victim);
+            self.ring[self.cursor] = loc;
+            self.cursor = (self.cursor + 1) % RECORD_CACHE_SHARD_CAP;
+            self.map.insert(loc, rec);
+        }
+    }
+}
+
+/// Sharded, bounded read-through cache for immutable log records keyed by [`Loc`].
+///
+/// Because Bonneville log records at a given [`Loc`] are never mutated in place, cached
+/// entries never require invalidation; reads on cache hit take only a shared shard read
+/// lock with zero syscalls and zero CRC recomputation.
+pub(crate) struct RecordCache {
+    shards: [RwLock<CacheShard>; RECORD_CACHE_SHARDS],
+}
+
+impl RecordCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(CacheShard::new())),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(loc: Loc) -> usize {
+        (loc.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, loc: Loc) -> Option<Arc<CachedRecord>> {
+        let shard = self.shards[Self::shard_idx(loc)].read().ok()?;
+        shard.map.get(&loc).cloned()
+    }
+
+    pub(crate) fn put(&self, loc: Loc, rec: Arc<CachedRecord>) {
+        if rec.blob.len() > RECORD_CACHE_MAX_BLOB_BYTES {
+            return;
+        }
+        if let Ok(mut shard) = self.shards[Self::shard_idx(loc)].write() {
+            shard.insert(loc, rec);
+        }
+    }
+}
+
 /// Immutable point-in-time table of open segment handles and their committed lengths.
 pub(crate) struct SegmentTable {
     first_id: u32,
     segs: Vec<Option<(Arc<SegmentHandle>, u64)>>,
+    cache: Arc<RecordCache>,
 }
 
 impl SegmentTable {
-    pub(crate) fn read(&self, loc: Loc) -> Result<OwnedRecord, FlatStateError> {
+    #[inline]
+    pub(crate) fn get_cached(&self, loc: Loc) -> Option<Arc<CachedRecord>> {
+        self.cache.get(loc)
+    }
+
+    pub(crate) fn read_cached_or_disk(&self, loc: Loc) -> Result<Arc<CachedRecord>, FlatStateError> {
+        if let Some(rec) = self.cache.get(loc) {
+            return Ok(rec);
+        }
+        let owned = self.read_from_disk(loc)?;
+        let rec = Arc::new(CachedRecord {
+            flags: owned.flags,
+            key: owned.key,
+            blob: Arc::from(owned.blob()),
+        });
+        self.cache.put(loc, Arc::clone(&rec));
+        Ok(rec)
+    }
+
+    fn read_from_disk(&self, loc: Loc) -> Result<OwnedRecord, FlatStateError> {
         let idx = loc.seg().checked_sub(self.first_id).map(|i| i as usize);
         let (handle, len) = idx
             .and_then(|i| self.segs.get(i))
@@ -318,6 +462,10 @@ impl SegmentTable {
                 FlatStateError::corrupt(format!("location points at missing segment {}", loc.seg()))
             })?;
         read_record_from_file(handle.id, &handle.file, *len, loc)
+    }
+
+    pub(crate) fn read(&self, loc: Loc) -> Result<OwnedRecord, FlatStateError> {
+        self.read_from_disk(loc)
     }
 }
 
@@ -427,6 +575,8 @@ pub(crate) struct Log {
     pub(crate) segment_bytes: u64,
     /// A segment file was created since the directory was last synced.
     dir_dirty: AtomicBool,
+    /// Shared hot-record cache reused across all snapshots of this store.
+    record_cache: Arc<RecordCache>,
 }
 
 impl Log {
@@ -439,6 +589,7 @@ impl Log {
             next_id: 1,
             segment_bytes: segment_bytes.clamp(4096, MAX_SEGMENT_BYTES - 4096),
             dir_dirty: AtomicBool::new(false),
+            record_cache: Arc::new(RecordCache::new()),
         }
     }
 
@@ -618,6 +769,7 @@ impl Log {
                 .iter()
                 .map(|slot| slot.as_ref().map(|s| (Arc::clone(&s.handle), s.len)))
                 .collect(),
+            cache: Arc::clone(&self.record_cache),
         })
     }
 
