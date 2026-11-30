@@ -324,32 +324,18 @@ fn apply_batch_transactions_with_flags(
     let parent_batch_id = transaction_id(batch_tx)?;
     let mode = batch_tx.get_u32(&sf::FLAGS).unwrap_or(0);
 
-    let read_tracker = view.read_tracker();
-    view.flush_state()?;
-    let mut whole_batch_view = OpenView::from_maps(
-        view.header().clone(),
-        view.state_map().snapshot(),
-        view.tx_map().snapshot(),
-        view.rules().clone(),
-        *view.fees(),
-        view.is_open(),
-    );
-    whole_batch_view.set_read_tracker(read_tracker.clone());
+    // Clone the full `OpenView` (preserving Bonneville `StateBacking`, `sle_cache`,
+    // `dirty_keys`, `tx_count`, `tx_ids`, `read_tracker`, and `lazy_provider`).
+    // Previously `OpenView::from_maps` dropped `backing` and reset `tx_count` to 0,
+    // causing every `Batch` inner tx under Bonneville to see an empty ledger.
+    let mut whole_batch_view = view.clone();
 
     let mut applied: usize = 0;
     for (wrapper, inner_tx) in raw_txs.iter() {
         if *wrapper != sf::RAW_TRANSACTION {
             continue;
         }
-        let mut per_tx_view = OpenView::from_maps(
-            whole_batch_view.header().clone(),
-            whole_batch_view.state_map().snapshot(),
-            whole_batch_view.tx_map().snapshot(),
-            whole_batch_view.rules().clone(),
-            *whole_batch_view.fees(),
-            whole_batch_view.is_open(),
-        );
-        per_tx_view.set_read_tracker(read_tracker.clone());
+        let mut per_tx_view = whole_batch_view.clone();
         let result = apply_inner_batch_tx(
             &mut per_tx_view,
             inner_tx,
