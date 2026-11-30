@@ -18,7 +18,7 @@ Canonical binary codec, `SField` registry, variable-length prefixes, `STAmount` 
 
 ### `xrpl-shamap`
 
-16-way radix SHAMap, copy-on-write snapshots, tree diff, inclusion and exclusion proofs, partial-sync wire codecs, and `LedgerHeader` hashing (`LWR\0`). Depends only on `xrpl-crypto`. See `crates/xrpl-shamap/src/lib.rs`.
+16-way radix SHAMap, copy-on-write snapshots, tree diff, inclusion and exclusion proofs, **`SparseSHAMap`** (in-memory sparse witness tree with exact bit-for-bit root hash parity across `upsert`/`remove` mutations), partial-sync wire codecs, and `LedgerHeader` hashing (`LWR\0`). Depends only on `xrpl-crypto`. See `crates/xrpl-shamap/src/lib.rs`.
 
 ### `xrpl-nodestore`
 

@@ -29,20 +29,22 @@ The HTTP port has no password. `submit`, `feature`, and `consensus_info` require
 
 ![Challenger Light](docs/assets/challenger-light-hero.jpg)
 
-Verify live **XRPL Mainnet** UNL manifests (`MNF\0`), validator signatures (`VAL\0`), 80% quorum, `LWR\0` ledger headers, and 16-way SHAMap Merkle proofs (`AccountRoot` inclusion & exclusion) locally with **zero database and zero trust in any server**—either as an **installable phone/tablet/desktop PWA** (295 KB of Rust compiled to WebAssembly) or as a **standalone laptop local JSON-RPC server (`127.0.0.1:5005`)** that peers directly with `rippled` hubs via 1-RTT `TMGetLedger(LiAsNode)`.
+Verify live **XRPL Mainnet** UNL manifests (`MNF\0`), validator signatures (`VAL\0`), live consensus proposals (`PRP\0`), 80% quorum, `LWR\0` ledger headers, and 16-way SHAMap Merkle proofs (`AccountRoot` & `tx` finality) locally with **zero database and zero trust in any server**—either as an **installable phone/tablet/desktop PWA** (295 KB of Rust compiled to WebAssembly, with multi-relay failover & anti-censorship broadcast fan-out), via the drop-in **`xrpl.js` adapter** ([`sdk/challenger-light-xrpl`](sdk/challenger-light-xrpl)), or as a **standalone laptop local JSON-RPC server (`127.0.0.1:5005`)** that peers directly with `rippled` hubs via 1-RTT `TMGetLedger(LiAsNode)` and supports on-device stateless proposing (`--stateless-propose`, zero third-party hub).
 
 ```bash
 # Laptop / Desktop: install & run zero-trust local JSON-RPC on 127.0.0.1:5005 (no relay, no DB)
 cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
 challenger-light
+# Or enable on-device stateless consensus proposing (direct P2P mempool + PRP\0, zero third-party hub):
+challenger-light --stateless-propose
 curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'
 
-# Phone PWA + Open-Source Stateless Relay
+# Phone PWA + 1-Command Self-Hosted Relay (deploy/relay/)
 cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-relay
 xrpl-light-relay --network mainnet --listen 0.0.0.0:8080
 ```
 
-Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, why 1-RTT `TMGetLedger(LiAsNode)` works on 100% of `rippled` hubs, the 100k-user scaling architecture, the drop-in JS SDK, and iOS/Android UniFFI bindings.
+Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, on-device `--stateless-propose` & `SparseSHAMap` witness verification, Live Consensus Observer (`PRP\0`), multi-relay failover, the 1-command [`deploy/relay/`](deploy/relay/README.md) bundle, the drop-in [`sdk/challenger-light-xrpl`](sdk/challenger-light-xrpl/README.md) package, and iOS/Android UniFFI bindings.
 
 ## What is in the box
 
@@ -50,7 +52,7 @@ Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, 
 |---|---|
 | [`xrpl-crypto`](crates/xrpl-crypto) | SHA-512Half, hash prefixes, Base58Check, secp256k1 and Ed25519 keys and signatures |
 | [`xrpl-codec`](crates/xrpl-codec) | Canonical binary serialization, field registry, `STAmount` arithmetic, signing digests |
-| [`xrpl-shamap`](crates/xrpl-shamap) | The 16-way Merkle radix tree, snapshots, diffs, proofs, ledger header hashing |
+| [`xrpl-shamap`](crates/xrpl-shamap) | The 16-way Merkle radix tree, snapshots, diffs, proofs, `SparseSHAMap` witness tree, ledger header hashing |
 | [`xrpl-nodestore`](crates/xrpl-nodestore) | Content-addressed object store (memory and append-only file) and ledger persistence |
 | [`xrpl-overlay`](crates/xrpl-overlay) | Peer framing, protobuf wire codec, `XRPL/2.2` and `XRPL/2.3` handshake, TLS 1.2/1.3 transport, peer manager |
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
@@ -60,7 +62,7 @@ Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, 
 | [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
 | [`xrpl-light-core`](crates/xrpl-light-core) | Pure-Rust zero-trust verifier shared by WASM, laptop local RPC, and mobile UniFFI |
 | [`xrpl-light-relay`](crates/xrpl-light-relay) | Stateless, untrusted `XRPL/2.3` peer-to-WebSocket relay for Challenger Light |
-| [`xrpl-light-client`](crates/xrpl-light-client) | `challenger-light` zero-trust local JSON-RPC server (`127.0.0.1:5005`) |
+| [`xrpl-light-client`](crates/xrpl-light-client) | `challenger-light` zero-trust local JSON-RPC (`127.0.0.1:5005`) + on-device `--stateless-propose` |
 | [`xrpl-light-wasm`](crates/xrpl-light-wasm) | 290 KB WebAssembly verifier + drop-in JS SDK (`light/challenger-light.js`) |
 | [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI Swift (iOS) and Kotlin (Android) bindings around `xrpl-light-core` |
 

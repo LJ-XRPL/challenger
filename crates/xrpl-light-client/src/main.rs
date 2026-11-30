@@ -4,6 +4,8 @@
 //! verifies the signed UNL, live `VAL\0` validator signatures, 80% UNL quorum, `LWR\0`
 //! ledger headers, and 16-way SHAMap Merkle proofs locally in [`xrpl_light_core::LightVerifier`].
 
+mod stateless;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -111,6 +113,8 @@ struct CliConfig {
     unl_url: String,
     publisher_key: String,
     max_peers: usize,
+    stateless_propose: bool,
+    proposer_seed: Option<String>,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -120,6 +124,8 @@ fn parse_args() -> Result<CliConfig, String> {
     let mut unl_url: Option<String> = None;
     let mut publisher_key: Option<String> = None;
     let mut max_peers: usize = 4;
+    let mut stateless_propose = false;
+    let mut proposer_seed: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -139,6 +145,8 @@ OPTIONS:
   --unl-url <URL>          Override signed UNL publisher URL
   --publisher-key <HEX>    Override pinned UNL publisher master public key
   --max-peers <N>          Maximum direct XRPL hub connections (default: 4)
+  --stateless-propose      Build candidate tx_sets & broadcast PRP\\0 proposals directly from this device (no third-party hub)
+  --proposer-seed <HEX>    Optional 32-byte hex Ed25519 seed for --stateless-propose (ephemeral if omitted)
   -h, --help               Show this help"
                 );
                 std::process::exit(0);
@@ -166,6 +174,12 @@ OPTIONS:
                     .parse()
                     .map_err(|e| format!("invalid --max-peers '{v}': {e}"))?;
             }
+            "--stateless-propose" => {
+                stateless_propose = true;
+            }
+            "--proposer-seed" => {
+                proposer_seed = Some(args.next().ok_or("--proposer-seed requires 64 hex chars")?);
+            }
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
     }
@@ -185,6 +199,8 @@ OPTIONS:
         unl_url: unl_url.unwrap_or_else(|| network.default_unl_url().to_owned()),
         publisher_key: publisher_key.unwrap_or_else(|| network.publisher_key().to_owned()),
         max_peers,
+        stateless_propose,
+        proposer_seed,
     })
 }
 
@@ -194,6 +210,7 @@ struct ClientState {
     config: CliConfig,
     overlay: OverlayHandle,
     verifier: RwLock<LightVerifier>,
+    proposer: Mutex<stateless::StatelessProposer>,
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
     cookie_to_proof: Mutex<HashMap<u32, ProofKey>>,
     next_cookie: AtomicU64,
@@ -226,8 +243,8 @@ async fn main() {
         }
     };
 
-    let verifier = LightVerifier::new(&config.publisher_key)
-        .expect("invalid pinned UNL publisher public key");
+    let verifier =
+        LightVerifier::new(&config.publisher_key).expect("invalid pinned UNL publisher public key");
 
     let priv_key = NodePrivateKey::from_secret_key(SecretKey::random());
     let pub_key = priv_key
@@ -247,10 +264,27 @@ async fn main() {
         .await
         .expect("failed to start XRPL overlay");
 
+    let proposer = match stateless::StatelessProposer::new(
+        config.stateless_propose,
+        config.proposer_seed.as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let proposer_pubkey_banner = if proposer.is_enabled() {
+        Some(proposer.public_key_hex().to_owned())
+    } else {
+        None
+    };
+
     let state = Arc::new(ClientState {
         config: config.clone(),
         overlay,
         verifier: RwLock::new(verifier),
+        proposer: Mutex::new(proposer),
         pending_proofs: Mutex::new(HashMap::new()),
         cookie_to_proof: Mutex::new(HashMap::new()),
         next_cookie: AtomicU64::new(1),
@@ -310,13 +344,20 @@ async fn main() {
         "\nChallenger Light — Zero-Trust XRPL Light Node ({})\n  \
          JSON-RPC:   {rpc_url}  (POST / or /rpc)\n  \
          Health:     {rpc_url}/health\n  \
-         Methods:    server_info, ledger, account_info, ledger_entry, submit, tx\n  \
+         Methods:    server_info, ledger, account_info, ledger_entry, submit, tx, verify_witness\n  \
          Quick test: curl -s {rpc_url} -H 'Content-Type: application/json' -d '{{\"method\":\"server_info\",\"params\":[{{}}]}}'\n",
         config.network.as_str(),
     );
+    if let Some(pk) = proposer_pubkey_banner {
+        println!(
+            "  Stateless:  ENABLED (on-device P2P proposer, zero third-party hub)\n  \
+             Proposer:   {pk}\n"
+        );
+    }
     info!(
         rpc_url = %rpc_url,
         network = config.network.as_str(),
+        stateless_propose = config.stateless_propose,
         "challenger-light zero-trust local JSON-RPC ready"
     );
 
@@ -340,15 +381,24 @@ async fn run_peer_connector(state: Arc<ClientState>) {
         if current.len() < state.config.max_peers {
             if current.len() < state.config.peers.len().min(state.config.max_peers) {
                 for target in &state.config.peers {
-                    let connected: HashSet<SocketAddr> =
-                        state.overlay.peers().await.into_iter().map(|p| p.addr).collect();
+                    let connected: HashSet<SocketAddr> = state
+                        .overlay
+                        .peers()
+                        .await
+                        .into_iter()
+                        .map(|p| p.addr)
+                        .collect();
                     if let Ok(addrs) = lookup_host(target).await {
                         for addr in addrs {
                             if connected.contains(&addr) {
                                 continue;
                             }
                             info!(target = %target, addr = %addr, "dialing XRPL hub");
-                            match state.overlay.connect_with_mode(addr, TransportMode::Tls).await {
+                            match state
+                                .overlay
+                                .connect_with_mode(addr, TransportMode::Tls)
+                                .await
+                            {
                                 Ok(id) => {
                                     info!(peer_id = %id, addr = %addr, "connected to hub");
                                     break;
@@ -362,12 +412,21 @@ async fn run_peer_connector(state: Arc<ClientState>) {
             while state.overlay.peers().await.len() < state.config.max_peers {
                 let next = { state.discovered_peers.lock().await.pop_front() };
                 let Some(addr) = next else { break };
-                let connected: HashSet<SocketAddr> =
-                    state.overlay.peers().await.into_iter().map(|p| p.addr).collect();
+                let connected: HashSet<SocketAddr> = state
+                    .overlay
+                    .peers()
+                    .await
+                    .into_iter()
+                    .map(|p| p.addr)
+                    .collect();
                 if connected.contains(&addr) {
                     continue;
                 }
-                if let Ok(id) = state.overlay.connect_with_mode(addr, TransportMode::Tls).await {
+                if let Ok(id) = state
+                    .overlay
+                    .connect_with_mode(addr, TransportMode::Tls)
+                    .await
+                {
                     info!(peer_id = %id, addr = %addr, "connected to discovered peer");
                 }
             }
@@ -399,6 +458,15 @@ async fn run_overlay_loop(
             OverlayEvent::Message {
                 peer_id, message, ..
             } => match message {
+                PeerMessage::Transaction(tx) => {
+                    if state.config.stateless_propose {
+                        let _ = state
+                            .proposer
+                            .lock()
+                            .await
+                            .ingest_p2p_transaction(&tx.raw_transaction);
+                    }
+                }
                 PeerMessage::ProposeSet(prop) => {
                     let wire = pack_proposal_wire(
                         prop.propose_seq,
@@ -432,9 +500,37 @@ async fn run_overlay_loop(
                                 if requested_headers.len() > 512 {
                                     requested_headers.clear();
                                 }
-                                let need_header = state.verifier.read().await.header_by_hash(&arr).is_none();
+                                let need_header =
+                                    state.verifier.read().await.header_by_hash(&arr).is_none();
                                 if need_header && (requested_headers.insert(lh) || vr.quorum_met) {
                                     request_ledger_header(&state.overlay, peer_id, lh).await;
+                                }
+                                if vr.quorum_met && state.config.stateless_propose {
+                                    let prop_res = state
+                                        .proposer
+                                        .lock()
+                                        .await
+                                        .build_and_sign_proposal(arr, ripple_epoch_now());
+                                    match prop_res {
+                                        Ok(Some(prop)) => {
+                                            let tx_hash =
+                                                hex::encode(prop.current_tx_hash.as_bytes());
+                                            let sent = state
+                                                .overlay
+                                                .broadcast(&PeerMessage::ProposeSet(prop))
+                                                .await;
+                                            info!(
+                                                parent_seq = vr.ledger_seq,
+                                                tx_set = %tx_hash,
+                                                peers_sent = sent,
+                                                "broadcast on-device stateless PRP\\0 proposal directly to P2P peers"
+                                            );
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            warn!(error = %e, "stateless proposal build failed")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -483,9 +579,13 @@ async fn run_overlay_loop(
                         TMLedgerInfoType::LiAsNode | TMLedgerInfoType::LiTxNode
                     ) {
                         if let Some(cookie) = data.request_cookie {
-                            if let Some(proof_key) = state.cookie_to_proof.lock().await.remove(&cookie) {
+                            if let Some(proof_key) =
+                                state.cookie_to_proof.lock().await.remove(&cookie)
+                            {
                                 let resp = ledger_data_to_proof_response(proof_key, data);
-                                if let Some(waiters) = state.pending_proofs.lock().await.remove(&proof_key) {
+                                if let Some(waiters) =
+                                    state.pending_proofs.lock().await.remove(&proof_key)
+                                {
                                     for tx in waiters {
                                         let _ = tx.send(resp.clone());
                                     }
@@ -568,7 +668,8 @@ async fn fetch_proof_from_peers(
                 node_ids.push(nid.to_bytes());
             }
         }
-        let cookie = ((state.next_cookie.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) as u32).max(1);
+        let cookie =
+            ((state.next_cookie.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) as u32).max(1);
         state.cookie_to_proof.lock().await.insert(cookie, proof_key);
         cookie_opt = Some(cookie);
 
@@ -659,6 +760,7 @@ fn ledger_data_to_proof_response(proof_key: ProofKey, data: TMLedgerData) -> TMP
 
 async fn health_handler(State(state): State<Arc<ClientState>>) -> Response {
     let peers = state.overlay.peers().await.len();
+    let proposer_status = state.proposer.lock().await.status_json();
     let v = state.verifier.read().await;
     let tip = v.latest_quorum_header().map(|h| {
         json!({
@@ -679,6 +781,7 @@ async fn health_handler(State(state): State<Arc<ClientState>>) -> Response {
             "verified_sigs": v.total_verified_sigs(),
             "verified_proposals": v.total_verified_proposals(),
             "consensus_round": v.latest_proposal_round(),
+            "stateless_proposer": proposer_status,
             "validated_ledger": tip,
             "uptime_secs": state.started_at.elapsed().as_secs(),
         }),
@@ -699,17 +802,130 @@ async fn rpc_handler(State(state): State<Arc<ClientState>>, body: String) -> Res
         "ledger_entry" => handle_ledger_entry(&state, &param).await,
         "submit" => handle_submit(&state, &param).await,
         "tx" => handle_tx(&state, &param).await,
+        "verify_witness" => handle_verify_witness(&state, &param).await,
         other => rpc_err(
             "unknownCmd",
             &format!(
-                "unsupported method '{other}' (supported: server_info, ledger, account_info, ledger_entry, submit, tx)"
+                "unsupported method '{other}' (supported: server_info, ledger, account_info, ledger_entry, submit, tx, verify_witness)"
             ),
         ),
     }
 }
 
+async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Response {
+    let parse_h256 = |field: &str| -> Result<[u8; 32], String> {
+        let s = param
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing '{field}' hex string"))?;
+        let raw = hex::decode(s).map_err(|e| format!("invalid hex in '{field}': {e}"))?;
+        raw.try_into()
+            .map_err(|_| format!("'{field}' must be 32 bytes (64 hex chars)"))
+    };
+
+    let base_account_hash = match parse_h256("base_account_hash") {
+        Ok(h) => h,
+        Err(e) => return rpc_err("invalidParams", &e),
+    };
+    let expected_post_account_hash = match parse_h256("expected_post_account_hash") {
+        Ok(h) => h,
+        Err(e) => return rpc_err("invalidParams", &e),
+    };
+
+    let mut proofs: Vec<([u8; 32], Vec<Vec<u8>>)> = Vec::new();
+    if let Some(arr) = param.get("proofs").and_then(Value::as_array) {
+        for item in arr {
+            let Some(key_hex) = item.get("key").and_then(Value::as_str) else {
+                return rpc_err("invalidParams", "each proof requires 'key' hex");
+            };
+            let Ok(key_bytes) = hex::decode(key_hex) else {
+                return rpc_err("invalidParams", "invalid hex in proof 'key'");
+            };
+            let Ok(key) = <[u8; 32]>::try_from(key_bytes) else {
+                return rpc_err("invalidParams", "proof 'key' must be 32 bytes");
+            };
+            let Some(path_arr) = item.get("path").and_then(Value::as_array) else {
+                return rpc_err(
+                    "invalidParams",
+                    "each proof requires 'path' array of hex nodes",
+                );
+            };
+            let mut path = Vec::with_capacity(path_arr.len());
+            for node_val in path_arr {
+                let Some(hex_node) = node_val.as_str() else {
+                    return rpc_err("invalidParams", "proof path elements must be hex strings");
+                };
+                match hex::decode(hex_node) {
+                    Ok(bytes) => path.push(bytes),
+                    Err(e) => return rpc_err("invalidParams", &format!("invalid path hex: {e}")),
+                }
+            }
+            proofs.push((key, path));
+        }
+    }
+
+    let mut mutations: Vec<stateless::StateMutation> = Vec::new();
+    if let Some(arr) = param.get("mutations").and_then(Value::as_array) {
+        for item in arr {
+            let Some(key_hex) = item.get("key").and_then(Value::as_str) else {
+                return rpc_err("invalidParams", "each mutation requires 'key' hex");
+            };
+            let Ok(key_bytes) = hex::decode(key_hex) else {
+                return rpc_err("invalidParams", "invalid hex in mutation 'key'");
+            };
+            let Ok(key) = <[u8; 32]>::try_from(key_bytes) else {
+                return rpc_err("invalidParams", "mutation 'key' must be 32 bytes");
+            };
+            let op = item.get("op").and_then(Value::as_str).unwrap_or("upsert");
+            match op {
+                "upsert" => {
+                    let Some(data_hex) = item.get("data").and_then(Value::as_str) else {
+                        return rpc_err("invalidParams", "upsert mutation requires 'data' hex");
+                    };
+                    match hex::decode(data_hex) {
+                        Ok(bytes) => mutations.push(stateless::StateMutation::Upsert(key, bytes)),
+                        Err(e) => {
+                            return rpc_err("invalidParams", &format!("invalid data hex: {e}"));
+                        }
+                    }
+                }
+                "remove" => mutations.push(stateless::StateMutation::Remove(key)),
+                other => {
+                    return rpc_err(
+                        "invalidParams",
+                        &format!("unknown mutation op '{other}' (expected 'upsert' or 'remove')"),
+                    );
+                }
+            }
+        }
+    }
+
+    let res = state.proposer.lock().await.verify_state_transition_witness(
+        base_account_hash,
+        &proofs,
+        &mutations,
+        expected_post_account_hash,
+    );
+    match res {
+        Ok(post_root) => json_response(
+            StatusCode::OK,
+            json!({
+                "result": {
+                    "status": "success",
+                    "verified": true,
+                    "post_account_hash": hex::encode(post_root).to_uppercase(),
+                    "proofs_ingested": proofs.len(),
+                    "mutations_applied": mutations.len(),
+                }
+            }),
+        ),
+        Err(e) => rpc_err("verificationFailed", &e),
+    }
+}
+
 async fn handle_server_info(state: &Arc<ClientState>) -> Response {
     let peers = state.overlay.peers().await.len();
+    let proposer_status = state.proposer.lock().await.status_json();
     let v = state.verifier.read().await;
     let validated_ledger = v.latest_quorum_header().map(|h| {
         json!({
@@ -734,6 +950,7 @@ async fn handle_server_info(state: &Arc<ClientState>) -> Response {
                     "verified_sigs": v.total_verified_sigs(),
                     "verified_proposals": v.total_verified_proposals(),
                     "consensus_round": v.latest_proposal_round(),
+                    "stateless_proposer": proposer_status,
                     "validated_ledger": validated_ledger,
                 }
             }
@@ -743,16 +960,17 @@ async fn handle_server_info(state: &Arc<ClientState>) -> Response {
 
 async fn handle_ledger(state: &Arc<ClientState>, param: &Value) -> Response {
     let v = state.verifier.read().await;
-    let header: Option<&LedgerHeader> = if let Some(seq) = param.get("ledger_index").and_then(Value::as_u64) {
-        v.header_by_seq(seq as u32)
-    } else if let Some(hash_hex) = param.get("ledger_hash").and_then(Value::as_str) {
-        hex::decode(hash_hex)
-            .ok()
-            .and_then(|b| <[u8; 32]>::try_from(b).ok())
-            .and_then(|h| v.header_by_hash(&h))
-    } else {
-        v.latest_quorum_header()
-    };
+    let header: Option<&LedgerHeader> =
+        if let Some(seq) = param.get("ledger_index").and_then(Value::as_u64) {
+            v.header_by_seq(seq as u32)
+        } else if let Some(hash_hex) = param.get("ledger_hash").and_then(Value::as_str) {
+            hex::decode(hash_hex)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .and_then(|h| v.header_by_hash(&h))
+        } else {
+            v.latest_quorum_header()
+        };
 
     let Some(h) = header else {
         return rpc_err("lgrNotFound", "verified ledger header not available yet");
@@ -798,7 +1016,14 @@ async fn handle_account_info(state: &Arc<ClientState>, param: &Value) -> Respons
         }
     };
 
-    let resp = match fetch_proof_from_peers(state, target_hash, key, TMLedgerMapType::LmAccountState).await {
+    let resp = match fetch_proof_from_peers(
+        state,
+        target_hash,
+        key,
+        TMLedgerMapType::LmAccountState,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return rpc_err("internal", &e),
     };
@@ -808,15 +1033,28 @@ async fn handle_account_info(state: &Arc<ClientState>, param: &Value) -> Respons
 
     let verified = {
         let v = state.verifier.read().await;
-        v.verify_account_proof_bytes(&target_hash, resp.ledger_header.as_deref(), account, &resp.path)
+        v.verify_account_proof_bytes(
+            &target_hash,
+            resp.ledger_header.as_deref(),
+            account,
+            &resp.path,
+        )
     };
     let proof = match verified {
         Ok(p) => p,
-        Err(e) => return rpc_err("verificationFailed", &format!("local SHAMap proof failed: {e}")),
+        Err(e) => {
+            return rpc_err(
+                "verificationFailed",
+                &format!("local SHAMap proof failed: {e}"),
+            )
+        }
     };
 
     if !proof.included {
-        return rpc_err("actNotFound", "Account not found (cryptographically proven absent)");
+        return rpc_err(
+            "actNotFound",
+            "Account not found (cryptographically proven absent)",
+        );
     }
 
     json_response(
@@ -849,7 +1087,10 @@ async fn handle_account_info(state: &Arc<ClientState>, param: &Value) -> Respons
 
 async fn handle_ledger_entry(state: &Arc<ClientState>, param: &Value) -> Response {
     let Some(index_hex) = param.get("index").and_then(Value::as_str) else {
-        return rpc_err("invalidParams", "missing 'index' (64-char hex SHAMap keylet)");
+        return rpc_err(
+            "invalidParams",
+            "missing 'index' (64-char hex SHAMap keylet)",
+        );
     };
     let key: [u8; 32] = match hex::decode(index_hex).ok().and_then(|b| b.try_into().ok()) {
         Some(k) => k,
@@ -864,7 +1105,14 @@ async fn handle_ledger_entry(state: &Arc<ClientState>, param: &Value) -> Respons
         }
     };
 
-    let resp = match fetch_proof_from_peers(state, target_hash, key, TMLedgerMapType::LmAccountState).await {
+    let resp = match fetch_proof_from_peers(
+        state,
+        target_hash,
+        key,
+        TMLedgerMapType::LmAccountState,
+    )
+    .await
+    {
         Ok(r) => r,
         Err(e) => return rpc_err("internal", &e),
     };
@@ -874,15 +1122,28 @@ async fn handle_ledger_entry(state: &Arc<ClientState>, param: &Value) -> Respons
 
     let verified = {
         let v = state.verifier.read().await;
-        v.verify_state_proof_bytes(&target_hash, resp.ledger_header.as_deref(), &key, &resp.path)
+        v.verify_state_proof_bytes(
+            &target_hash,
+            resp.ledger_header.as_deref(),
+            &key,
+            &resp.path,
+        )
     };
     let proof = match verified {
         Ok(p) => p,
-        Err(e) => return rpc_err("verificationFailed", &format!("local SHAMap proof failed: {e}")),
+        Err(e) => {
+            return rpc_err(
+                "verificationFailed",
+                &format!("local SHAMap proof failed: {e}"),
+            )
+        }
     };
 
     let Some(entry) = proof.entry else {
-        return rpc_err("entryNotFound", "Ledger entry not found (cryptographically proven absent)");
+        return rpc_err(
+            "entryNotFound",
+            "Ledger entry not found (cryptographically proven absent)",
+        );
     };
 
     json_response(
@@ -972,13 +1233,22 @@ async fn handle_submit(state: &Arc<ClientState>, param: &Value) -> Response {
 
 async fn handle_tx(state: &Arc<ClientState>, param: &Value) -> Response {
     let Some(tx_hex) = param.get("transaction").and_then(Value::as_str) else {
-        return rpc_err("invalidParams", "missing 'transaction' (64-char hex tx hash)");
+        return rpc_err(
+            "invalidParams",
+            "missing 'transaction' (64-char hex tx hash)",
+        );
     };
-    let tx_hash: [u8; 32] = match hex::decode(tx_hex.trim()).ok().and_then(|b| b.try_into().ok()) {
+    let tx_hash: [u8; 32] = match hex::decode(tx_hex.trim())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+    {
         Some(k) => k,
         None => return rpc_err("invalidParams", "'transaction' must be a 32-byte hex hash"),
     };
-    let binary = param.get("binary").and_then(Value::as_bool).unwrap_or(false);
+    let binary = param
+        .get("binary")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     // Determine candidate ledger hashes to prove against:
     // 1. Explicit `ledger_hash` or `ledger_index` if provided by the caller.
@@ -986,14 +1256,24 @@ async fn handle_tx(state: &Arc<ClientState>, param: &Value) -> Response {
     let targets: Vec<[u8; 32]> = {
         let v = state.verifier.read().await;
         if let Some(lh_hex) = param.get("ledger_hash").and_then(Value::as_str) {
-            match hex::decode(lh_hex.trim()).ok().and_then(|b| b.try_into().ok()) {
+            match hex::decode(lh_hex.trim())
+                .ok()
+                .and_then(|b| b.try_into().ok())
+            {
                 Some(h) => vec![h],
-                None => return rpc_err("invalidParams", "'ledger_hash' must be a 32-byte hex hash"),
+                None => {
+                    return rpc_err("invalidParams", "'ledger_hash' must be a 32-byte hex hash")
+                }
             }
         } else if let Some(seq) = param.get("ledger_index").and_then(Value::as_u64) {
             match v.header_by_seq(seq as u32) {
                 Some(h) => vec![h.hash],
-                None => return rpc_err("lgrNotFound", "requested ledger_index not yet verified locally"),
+                None => {
+                    return rpc_err(
+                        "lgrNotFound",
+                        "requested ledger_index not yet verified locally",
+                    )
+                }
             }
         } else {
             let recent: Vec<[u8; 32]> = v

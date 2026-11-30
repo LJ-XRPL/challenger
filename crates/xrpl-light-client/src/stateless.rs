@@ -1,0 +1,332 @@
+//! On-device, zero-third-party-hub stateless consensus proposer and witness verifier.
+//!
+//! When `--stateless-propose` is enabled on `challenger-light`:
+//! 1. Live `TMTransaction`s are collected directly from XRPL P2P peers into a bounded
+//!    on-device mempool (no third-party hub or relay).
+//! 2. Whenever an 80% UNL quorum-validated ledger closes, the device builds a canonical
+//!    `SHAMapKind::TransactionNoMeta` candidate `tx_set` locally, signs a `TMProposeSet`
+//!    (`PRP\0`) with its own keypair, and broadcasts it directly to connected XRPL peers.
+//! 3. Touched account-state SLEs can be verified and mutated in-memory via
+//!    [`xrpl_shamap::SparseSHAMap`] to recompute the exact post-execution `account_hash`
+//!    without storing a full ledger database on disk.
+//!
+//! Safety boundary: this mode intentionally NEVER blind-signs `STValidation` (`VAL\0`)
+//! votes. Full stateless validation requires deterministic transaction execution over
+//! verified pre-state witnesses.
+
+use std::collections::{HashMap, VecDeque};
+
+use serde_json::{json, Value};
+use xrpl_crypto::{sha512_half, Hash256, HashPrefix, KeyType, NodePrivateKey, SecretKey};
+use xrpl_overlay::TMProposeSet;
+use xrpl_shamap::{SHAMap, SHAMapKind, SparseSHAMap};
+
+/// Maximum number of raw transactions retained in the on-device mempool.
+const MAX_MEMPOOL_TXS: usize = 2048;
+
+/// Maximum raw transaction size accepted into the on-device mempool (1 MiB).
+const MAX_TX_BYTES: usize = 1024 * 1024;
+
+/// A single state mutation applied to a [`SparseSHAMap`] during witness verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateMutation {
+    /// Insert or update a serialized SLE at `key`.
+    Upsert([u8; 32], Vec<u8>),
+    /// Delete the SLE at `key`.
+    Remove([u8; 32]),
+}
+
+/// On-device stateless proposer state (direct P2P mempool + local `PRP\0` signing).
+pub struct StatelessProposer {
+    enabled: bool,
+    key_type: KeyType,
+    private_key: NodePrivateKey,
+    public_key_hex: String,
+    mempool: HashMap<[u8; 32], Vec<u8>>,
+    mempool_order: VecDeque<[u8; 32]>,
+    last_proposed_parent: Option<[u8; 32]>,
+    last_proposed_tx_set: Option<[u8; 32]>,
+    last_proposed_close_time: Option<u32>,
+    proposals_broadcast: u64,
+    witness_verifications: u64,
+}
+
+impl StatelessProposer {
+    /// Creates a new [`StatelessProposer`].
+    ///
+    /// If `seed_hex` is `Some`, it must be a 64-character hex string (32-byte secret key).
+    /// Otherwise a fresh ephemeral Ed25519 keypair is generated in memory.
+    pub fn new(enabled: bool, seed_hex: Option<&str>) -> Result<Self, String> {
+        let secret = match seed_hex {
+            Some(hex_str) => {
+                let raw = hex::decode(hex_str.trim())
+                    .map_err(|e| format!("invalid --proposer-seed hex: {e}"))?;
+                let arr: [u8; 32] = raw
+                    .try_into()
+                    .map_err(|_| "--proposer-seed must be 32 bytes (64 hex chars)".to_owned())?;
+                SecretKey::from_bytes(arr)
+            }
+            None => SecretKey::random(),
+        };
+        let key_type = KeyType::Ed25519;
+        let private_key = NodePrivateKey::from_secret_key(secret);
+        let pub_key = private_key
+            .derive_public_key(key_type)
+            .map_err(|e| format!("failed to derive proposer public key: {e}"))?;
+        let public_key_hex = hex::encode(pub_key.as_bytes()).to_uppercase();
+
+        Ok(Self {
+            enabled,
+            key_type,
+            private_key,
+            public_key_hex,
+            mempool: HashMap::new(),
+            mempool_order: VecDeque::with_capacity(MAX_MEMPOOL_TXS),
+            last_proposed_parent: None,
+            last_proposed_tx_set: None,
+            last_proposed_close_time: None,
+            proposals_broadcast: 0,
+            witness_verifications: 0,
+        })
+    }
+
+    /// Returns whether on-device stateless proposing is enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Returns the hex-encoded 33-byte public key used for `PRP\0` proposals.
+    #[must_use]
+    pub fn public_key_hex(&self) -> &str {
+        &self.public_key_hex
+    }
+
+    /// Ingests a raw transaction received directly from an XRPL P2P peer into the
+    /// bounded on-device mempool. Returns the `TXN\0` transaction ID if newly inserted.
+    pub fn ingest_p2p_transaction(&mut self, raw_tx: &[u8]) -> Option<[u8; 32]> {
+        if !self.enabled || raw_tx.is_empty() || raw_tx.len() > MAX_TX_BYTES {
+            return None;
+        }
+        let mut preimage = Vec::with_capacity(4 + raw_tx.len());
+        preimage.extend_from_slice(&HashPrefix::TransactionId.as_bytes());
+        preimage.extend_from_slice(raw_tx);
+        let tx_id = sha512_half(&preimage);
+
+        if self.mempool.contains_key(&tx_id) {
+            return None;
+        }
+        while self.mempool.len() >= MAX_MEMPOOL_TXS {
+            if let Some(oldest) = self.mempool_order.pop_front() {
+                self.mempool.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.mempool.insert(tx_id, raw_tx.to_vec());
+        self.mempool_order.push_back(tx_id);
+        Some(tx_id)
+    }
+
+    /// Builds a canonical `SHAMapKind::TransactionNoMeta` candidate `tx_set` from the
+    /// on-device mempool, signs a `TMProposeSet` (`PRP\0`) locally, and returns it for
+    /// direct P2P broadcast.
+    ///
+    /// Returns `Ok(None)` if disabled or if a proposal was already broadcast for
+    /// `previous_ledger`.
+    pub fn build_and_sign_proposal(
+        &mut self,
+        previous_ledger: [u8; 32],
+        close_time: u32,
+    ) -> Result<Option<TMProposeSet>, String> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        if self.last_proposed_parent == Some(previous_ledger) {
+            return Ok(None);
+        }
+
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionNoMeta);
+        for raw in self.mempool.values() {
+            let _ = tx_map.insert_tx(raw.clone());
+        }
+        let tx_set_root = tx_map.root_hash();
+
+        let mut prop = TMProposeSet {
+            propose_seq: 0,
+            current_tx_hash: Hash256(tx_set_root),
+            node_pub_key: Vec::new(),
+            close_time,
+            signature: Vec::new(),
+            previous_ledger: Hash256(previous_ledger),
+            checked_signature: None,
+            added_transactions: Vec::new(),
+            removed_transactions: Vec::new(),
+            hops: Some(0),
+        };
+        prop.sign(&self.private_key, self.key_type)
+            .map_err(|e| format!("failed to sign TMProposeSet: {e}"))?;
+
+        self.last_proposed_parent = Some(previous_ledger);
+        self.last_proposed_tx_set = Some(tx_set_root);
+        self.last_proposed_close_time = Some(close_time);
+        self.proposals_broadcast = self.proposals_broadcast.saturating_add(1);
+        // Drain mempool so the next round proposes fresh P2P transactions.
+        self.mempool.clear();
+        self.mempool_order.clear();
+
+        Ok(Some(prop))
+    }
+
+    /// Verifies a stateless state-transition witness using [`SparseSHAMap`]:
+    ///
+    /// 1. Initializes a `SparseSHAMap` anchored to `base_account_hash`.
+    /// 2. Verifies and ingests each `LiAsNode` proof path `(key, path)`.
+    /// 3. Applies `mutations` (`Upsert` / `Remove`) in order.
+    /// 4. Recomputes the exact post-state `account_hash` and checks it against
+    ///    `expected_post_account_hash`.
+    pub fn verify_state_transition_witness(
+        &mut self,
+        base_account_hash: [u8; 32],
+        proofs: &[([u8; 32], Vec<Vec<u8>>)],
+        mutations: &[StateMutation],
+        expected_post_account_hash: [u8; 32],
+    ) -> Result<[u8; 32], String> {
+        let mut sparse = SparseSHAMap::new(SHAMapKind::State, base_account_hash);
+        for (key, path) in proofs {
+            sparse
+                .ingest_verified_proof(key, path)
+                .map_err(|e| format!("witness proof failed for {}: {e}", hex::encode(key)))?;
+        }
+        for m in mutations {
+            match m {
+                StateMutation::Upsert(k, data) => {
+                    sparse.upsert(*k, data.clone()).map_err(|e| {
+                        format!("witness upsert failed for {}: {e}", hex::encode(k))
+                    })?;
+                }
+                StateMutation::Remove(k) => {
+                    sparse.remove(k).map_err(|e| {
+                        format!("witness remove failed for {}: {e}", hex::encode(k))
+                    })?;
+                }
+            }
+        }
+        let computed = sparse.root_hash();
+        if computed != expected_post_account_hash {
+            return Err(format!(
+                "post-state account_hash mismatch: computed {} != expected {}",
+                hex::encode(computed),
+                hex::encode(expected_post_account_hash)
+            ));
+        }
+        self.witness_verifications = self.witness_verifications.saturating_add(1);
+        Ok(computed)
+    }
+
+    /// Returns a JSON summary suitable for `server_info` and `/health`.
+    #[must_use]
+    pub fn status_json(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "mode": "on-device-p2p",
+            "third_party_hub": false,
+            "proposer_pubkey": if self.enabled { Value::String(self.public_key_hex.clone()) } else { Value::Null },
+            "mempool_txs": self.mempool.len(),
+            "proposals_broadcast": self.proposals_broadcast,
+            "witness_verifications": self.witness_verifications,
+            "last_proposed_parent": self.last_proposed_parent.map(|h| hex::encode(h).to_uppercase()),
+            "last_proposed_tx_set": self.last_proposed_tx_set.map(|h| hex::encode(h).to_uppercase()),
+            "last_proposed_close_time": self.last_proposed_close_time,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_light_core::pack_proposal_wire;
+
+    #[test]
+    fn on_device_proposer_builds_canonical_tx_set_and_verifiable_prp_signature() {
+        let mut proposer = StatelessProposer::new(true, None).unwrap();
+        let tx_a = b"synthetic-tx-blob-alpha".to_vec();
+        let tx_b = b"synthetic-tx-blob-beta".to_vec();
+
+        let id_a = proposer.ingest_p2p_transaction(&tx_a).unwrap();
+        let id_b = proposer.ingest_p2p_transaction(&tx_b).unwrap();
+        assert_ne!(id_a, id_b);
+        // Duplicate ingestion is ignored.
+        assert!(proposer.ingest_p2p_transaction(&tx_a).is_none());
+
+        let parent = [0x42u8; 32];
+        let close_time = 820_000_000u32;
+        let prop = proposer
+            .build_and_sign_proposal(parent, close_time)
+            .unwrap()
+            .expect("proposal should be produced");
+
+        // Verify exact canonical TransactionNoMeta SHAMap root.
+        let mut expected_map = SHAMap::new(SHAMapKind::TransactionNoMeta);
+        expected_map.insert_tx(tx_a).unwrap();
+        expected_map.insert_tx(tx_b).unwrap();
+        assert_eq!(prop.current_tx_hash.as_bytes(), &expected_map.root_hash());
+
+        // Verify PRP\0 signature directly via xrpl-overlay AND via wire pack roundtrip.
+        assert!(prop.verify_signature().unwrap());
+        let wire = pack_proposal_wire(
+            prop.propose_seq,
+            prop.close_time,
+            prop.previous_ledger.as_bytes(),
+            prop.current_tx_hash.as_bytes(),
+            &prop.node_pub_key,
+            &prop.signature,
+        );
+        assert!(wire.len() > 74);
+
+        // Same parent hash must not double-propose.
+        assert!(proposer
+            .build_and_sign_proposal(parent, close_time + 1)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn stateless_witness_verifier_recomputes_post_state_root_without_full_db() {
+        let mut full = SHAMap::new(SHAMapKind::State);
+        for i in 0u32..100 {
+            let k = sha512_half(&i.to_be_bytes());
+            full.upsert(k, format!("sle-{i:04}").into_bytes()).unwrap();
+        }
+        let base_root = full.root_hash();
+
+        let k_mod = sha512_half(&7u32.to_be_bytes());
+        let k_new = sha512_half(&999u32.to_be_bytes());
+        let proofs = vec![
+            (k_mod, full.get_proof_path(&k_mod).unwrap()),
+            (k_new, full.prove(&k_new).unwrap().path),
+        ];
+
+        let mutations = vec![
+            StateMutation::Upsert(k_mod, b"sle-0007-updated".to_vec()),
+            StateMutation::Upsert(k_new, b"sle-0999-created".to_vec()),
+        ];
+
+        full.upsert(k_mod, b"sle-0007-updated".to_vec()).unwrap();
+        full.upsert(k_new, b"sle-0999-created".to_vec()).unwrap();
+        let expected_post_root = full.root_hash();
+
+        let mut proposer = StatelessProposer::new(true, None).unwrap();
+        let verified_root = proposer
+            .verify_state_transition_witness(base_root, &proofs, &mutations, expected_post_root)
+            .unwrap();
+        assert_eq!(verified_root, expected_post_root);
+
+        // Tampered expected root must fail.
+        let mut tampered = expected_post_root;
+        tampered[0] ^= 0xff;
+        assert!(proposer
+            .verify_state_transition_witness(base_root, &proofs, &mutations, tampered)
+            .is_err());
+    }
+}

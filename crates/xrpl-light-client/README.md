@@ -21,7 +21,23 @@ curl -s http://127.0.0.1:5005/ \
 ```
 
 ## Supported JSON-RPC methods
-- `server_info` — quorum-validated ledger tip, connected hubs, verified signature count
+- `server_info` — quorum-validated ledger tip, connected hubs, verified `VAL\0` / `PRP\0` signature counts, live consensus round, and `stateless_proposer` status
 - `ledger` — quorum-verified `LedgerHeader` (`ledger_index`, `ledger_hash`, `account_hash`, `transaction_hash`, `total_coins`)
 - `account_info` — locally verified 16-way SHAMap Merkle proof for `AccountRoot` (`Balance`, `Sequence`, `OwnerCount`, `Flags`)
 - `ledger_entry` — locally verified 16-way SHAMap Merkle proof for any 32-byte `index` keylet
+- `tx` — locally verified 16-way SHAMap `transaction_hash` inclusion proof for transaction finality
+- `submit` — broadcast a pre-signed `tx_blob` directly to connected XRPL P2P hubs (`TMTransaction`)
+- `verify_witness` — verify a stateless state transition (`base_account_hash`, `LiAsNode` `proofs`, `mutations`, `expected_post_account_hash`) in memory via `xrpl_shamap::SparseSHAMap`
+
+## On-Device Stateless Consensus Participation (Zero Third-Party Hub)
+
+```bash
+challenger-light --stateless-propose
+# Optional deterministic 32-byte Ed25519 proposer seed:
+challenger-light --stateless-propose --proposer-seed <64-hex-chars>
+```
+
+When `--stateless-propose` is enabled:
+- Live `TMTransaction`s are collected directly from connected XRPL P2P peers into a bounded on-device mempool (zero third-party hub or relay).
+- On each 80% UNL quorum ledger close, `challenger-light` constructs a canonical `SHAMapKind::TransactionNoMeta` candidate `tx_set`, signs a `TMProposeSet` (`PRP\0`) on-device, and broadcasts it directly to connected peers.
+- `challenger-light` never blind-signs `STValidation` (`VAL\0`) votes without verified deterministic execution over pre-state witnesses.

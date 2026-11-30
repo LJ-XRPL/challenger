@@ -151,7 +151,16 @@ cargo run --release -p xrpl-light-relay -- \
 
 Open `http://<your-host>:8080/` on your phone, tablet, or laptop (or put it behind Caddy/Tailscale/Cloudflare for `https://` + `wss://` and tap **Install App**).
 
-### 2. Self-Host with Docker
+### 2. Self-Host with Docker (1-Command Relay Bundle)
+
+Use the ready-to-run [`deploy/relay/`](../deploy/relay/README.md) bundle (Docker Compose + automatic HTTPS Caddy + 1-command installer):
+
+```bash
+cd deploy/relay
+./install-relay.sh relay.yourdomain.com
+```
+
+Or run the raw container directly:
 
 ```bash
 docker build -f crates/xrpl-light-relay/Dockerfile -t challenger-light-relay .
@@ -160,12 +169,24 @@ docker run --rm -p 8080:8080 challenger-light-relay \
   --static-dir /srv/light
 ```
 
-### 3. Laptop / Desktop Zero-Trust Local RPC (Zero Relay)
+### 3. Laptop / Desktop Zero-Trust Local RPC & On-Device Stateless Proposer (Zero Relay)
 
 ```bash
 cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
 challenger-light   # defaults to --network mainnet --rpc 127.0.0.1:5005
 ```
+
+To participate in XRPL consensus directly from your own device with **zero third-party hub**:
+
+```bash
+challenger-light --stateless-propose
+```
+
+In `--stateless-propose` mode, `challenger-light`:
+- Collects live `TMTransaction`s directly from XRPL P2P peers into a bounded on-device mempool.
+- On each 80% UNL quorum ledger close, builds a canonical `SHAMapKind::TransactionNoMeta` candidate `tx_set` locally, signs a `TMProposeSet` (`PRP\0`) with its own Ed25519 keypair (ephemeral by default, or deterministic via `--proposer-seed <64-hex>`), and broadcasts it directly to connected XRPL peers.
+- Exposes `verify_witness` over local JSON-RPC backed by [`xrpl_shamap::SparseSHAMap`](../crates/xrpl-shamap/src/sparse.rs) to verify `LiAsNode` pre-state proofs, apply state mutations, and recompute the exact post-state `account_hash` bit-for-bit without storing a full ledger database on disk.
+- **Safety boundary:** Never blind-signs `STValidation` (`VAL\0`) votes without verified deterministic execution over pre-state witnesses.
 
 ### 4. Rebuild WASM from source
 
@@ -178,11 +199,12 @@ rm -f ../../light/pkg/.gitignore
 
 ---
 
-## Bring Your Own Relay & Scaling to 100,000+ Phones
+## Bring Your Own Relay, Multi-Relay Failover & Scaling to 100,000+ Phones
 
-Challenger Light never locks users to one server (`?relay=wss://...` or **Settings → Transport Relay**).
+Challenger Light never locks users to one server (`?relay=wss://...` or **Settings → Transport Relays**). The browser SDK supports **multi-relay failover** (comma-separated relay list with automatic rotation on disconnect) and **anti-censorship broadcast fan-out** (pre-signed `tx_blob`s are sent across all configured relays).
 
-- **Binary WebSocket hot path (~3.5–4 KB/s per phone)**: `TMValidation` (`0x01`), `TMManifest` (`0x02`), and 118-byte `LedgerHeader` (`0x03`) are fanned out as zero-copy `Arc<Vec<u8>>` binary frames (>50% smaller than hex JSON).
+- **Binary WebSocket hot path (~4–5 KB/s per phone)**: `TMValidation` (`0x01`), `TMManifest` (`0x02`), 118-byte `LedgerHeader` (`0x03`), and live `TMProposeSet` (`0x04`, `PRP\0` consensus proposals) are fanned out as zero-copy `Arc<Vec<u8>>` binary frames (>50% smaller than hex JSON).
+- **Live Consensus Round Observer (`PRP\0`)**: Every phone and laptop verifies live UNL validator `PRP\0` proposals on-device, showing real-time consensus convergence (`tx_set` agreement %) before the ledger even closes.
 - **Proof caching + coalescing + single-peer routing**: Identical `(ledger_hash, key)` proofs are cached for 30s (`4,096` entries), concurrent requests coalesce into 1 hub call, and cache misses route round-robin to 1 peer with automatic fallback.
 - **`mtENDPOINTS` peer discovery**: Relays automatically learn and dial public XRPL peers (filtering out private/loopback IPs) so self-hosted relays spread across the mesh.
 - **100k+ concurrent phones**: One tuned 10 Gbps Linux box (`ulimit -n 65536`, `--max-clients 35000`) handles ~30,000–35,000 concurrent phones (~140 MB/s outbound, ~1.2 GB RAM, near-zero CPU since phones verify signatures locally). **3–4 stateless edge relays** behind GeoDNS/Cloudflare serve **100,000+ concurrent phones** using only ~12–20 total XRPL hub peer slots worldwide.
@@ -198,29 +220,38 @@ Challenger Light never locks users to one server (`?relay=wss://...` or **Settin
 | `0x01` | Raw `STValidation` bytes | ~350 B | Live validator signature (`TMValidation`) |
 | `0x02` | Raw `TMManifest` bytes | ~200 B | Live ephemeral key manifest |
 | `0x03` | Raw 118-byte `LedgerHeader` | 119 B | New closed ledger header (`LWR\0` verified in WASM) |
+| `0x04` | Compact `TMProposeSet` (`propose_seq \|\| close_time \|\| prev_ledger \|\| tx_hash \|\| pubkey \|\| sig`) | ~175 B | Live consensus proposal (`PRP\0` verified in WASM) |
 
 ### Server → Client (JSON Control Frames)
 
 | `type` | Fields | Purpose |
 |---|---|---|
-| `hello` | `network`, `publisher_key`, `unl_url`, `peers`, `latest_ledger_seq` | Sent on connect |
-| `peers` | `count`, `endpoints` | Hub connection updates |
+| `hello` | `network`, `publisher_key`, `unl_url`, `peers`, `latest_ledger_seq`, `active_clients` | Sent on connect |
+| `peers` | `count`, `endpoints`, `active_clients` | Hub connection & live client count updates |
 | `proof_res` | `id`, `ledger_hash`, `key`, `map_type`, `ledger_header_hex?`, `path_hex[]`, `error?` | Raw SHAMap proof nodes (cached & coalesced) |
+| `submit_res` | `id`, `tx_hash`, `peers_sent`, `error?` | Broadcast result for pre-signed `tx_blob` (rate-limited 10/min/IP) |
 
 ### Client → Server
 
 ```json
 {"type":"proof_req","id":"p-1","ledger_hash":"<64-hex>","key":"<64-hex>","map_type":"state"}
+{"type":"submit_tx","id":"s-1","tx_blob":"<signed-hex>"}
 ```
 
 ---
 
-## Embedding (Browser SDK & Mobile UniFFI)
+## Embedding (`xrpl.js` Adapter, Browser SDK & Mobile UniFFI)
 
+- **Drop-in `xrpl.js` Adapter** ([`sdk/challenger-light-xrpl`](../sdk/challenger-light-xrpl/README.md)):
+  ```js
+  import { createVerifiedClient } from "challenger-light-xrpl";
+  const client = await createVerifiedClient({ localRpc: "http://127.0.0.1:5005" });
+  const info = await client.request({ command: "account_info", account: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" });
+  ```
 - **Browser / PWA Drop-In SDK** ([`light/challenger-light.js`](../light/challenger-light.js)):
   ```js
   import { ChallengerLightClient } from "./challenger-light.js";
-  const client = new ChallengerLightClient({ relays: ["https://your-relay.example.com"] });
+  const client = new ChallengerLightClient({ relays: ["https://relay1.example.com", "https://relay2.example.com"] });
   await client.connect();
   const info = await client.request({ command: "account_info", account: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh" });
   ```
@@ -233,8 +264,9 @@ Challenger Light never locks users to one server (`?relay=wss://...` or **Settin
 
 | Attack / Failure | Impact on Challenger Light |
 |---|---|
-| **Malicious relay forges an account balance** | **Blocked.** `SHAMapProof::verify` rejects any leaf or branch that does not hash to `header.account_hash`. |
-| **Malicious relay forges a ledger header** | **Blocked.** `LWR\0` hash will not match the hash signed by ≥80% of the verified UNL. |
+| **Malicious relay forges an account balance or tx finality** | **Blocked.** `SHAMapProof::verify` rejects any `AccountRoot` or `Transaction` leaf/branch that does not hash to `header.account_hash` / `header.tx_hash`. |
+| **Malicious relay forges a ledger header or consensus proposal** | **Blocked.** `LWR\0` header hashes must be signed by ≥80% of the verified UNL; `PRP\0` proposals are signature-verified against the UNL on-device. |
 | **Malicious relay sends fake validations or tampers with `/unl`** | **Blocked.** `VAL\0` signatures, `MNF\0` manifests, and UNL publisher signatures are verified against the pinned master key on-device. |
-| **Malicious relay withholds data or goes offline** | **Liveness only.** Mitigated by switching relays (`?relay=wss://...`), running your own Docker relay, or using `challenger-light` direct P2P mode. |
-| **Transaction submission / private keys** | **Out of scope by design.** Read-only verification only; never holds signing keys. |
+| **Malicious relay withholds data or censors a broadcast** | **Liveness only.** Mitigated by multi-relay failover/fan-out (`?relay=wss://...`), self-hosting via [`deploy/relay/`](../deploy/relay/README.md), or using `challenger-light` direct P2P mode. |
+| **Wallet private keys** | **Never held.** Transaction broadcast (`submit_tx` / `submit`) accepts only already-signed `tx_blob` hex signed offline or in a hardware wallet. |
+| **Stateless consensus (`--stateless-propose`)** | **Zero third-party hub.** Proposes `PRP\0` directly from the device's P2P mempool and verifies `SparseSHAMap` witnesses locally; intentionally never blind-signs `STValidation` (`VAL\0`). |
