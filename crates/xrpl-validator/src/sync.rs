@@ -1455,16 +1455,13 @@ impl SyncEngine {
             return;
         }
         let connected: HashSet<PeerId> = peers.iter().map(|p| p.id).collect();
-        let peer_rtts: HashMap<PeerId, (bool, u64)> = peers
+        let peer_ranks: HashMap<PeerId, (bool, bool, u64)> = peers
             .iter()
             .map(|p| {
-                (
-                    p.id,
-                    (
-                        self.stalled_peers.contains_key(&p.id),
-                        self.effective_peer_rtt_ms(p),
-                    ),
-                )
+                let stalled = self.stalled_peers.contains_key(&p.id);
+                let unknown_seq =
+                    self.peer_ledger_seqs.get(&p.id).is_none() && p.ledger_seq.is_none();
+                (p.id, (stalled, unknown_seq, self.effective_peer_rtt_ms(p)))
             })
             .collect();
         let cookie = self.alloc_cookie();
@@ -1484,13 +1481,13 @@ impl SyncEngine {
             entry.hint_peers.retain(|p| connected.contains(p));
 
             // Hedged peer selection:
-            // 1. Lowest-RTT non-stalled unasked `hint_peer` (not in `failed_peers`)
-            // 2. Lowest-RTT non-stalled unasked connected peer (not in `failed_peers`)
+            // 1. Lowest-RTT non-stalled converged unasked `hint_peer` (not in `failed_peers`)
+            // 2. Lowest-RTT non-stalled converged unasked connected peer (not in `failed_peers`)
             // 3. Fallback: cycle across non-failed peers (or all connected peers if exhausted)
             let mut hints_by_rtt = entry.hint_peers.clone();
-            hints_by_rtt.sort_by_key(|id| peer_rtts.get(id).copied().unwrap_or((false, 120)));
+            hints_by_rtt.sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
             let mut all_by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
-            all_by_rtt.sort_by_key(|id| peer_rtts.get(id).copied().unwrap_or((false, 120)));
+            all_by_rtt.sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
 
             let chosen = hints_by_rtt
                 .iter()
@@ -1545,9 +1542,12 @@ impl SyncEngine {
         peers: &[xrpl_overlay::PeerInfo],
         min_seq: Option<u32>,
     ) -> Vec<PeerId> {
-        let peer_rtts: HashMap<PeerId, u64> = peers
+        let peer_meta: HashMap<PeerId, (Option<u32>, u64)> = peers
             .iter()
-            .map(|p| (p.id, self.effective_peer_rtt_ms(p)))
+            .map(|p| {
+                let seq = self.peer_ledger_seqs.get(&p.id).copied().or(p.ledger_seq);
+                (p.id, (seq, self.effective_peer_rtt_ms(p)))
+            })
             .collect();
         let mut free: Vec<PeerId> = peers
             .iter()
@@ -1558,18 +1558,20 @@ impl SyncEngine {
             return free;
         }
         // Rotate first to break ties fairly among peers with unknown/equal RTT, then sort by
-        // (stalled, !covers_seq, effective_rtt_ms) so the fastest peers always get asks first.
+        // (stalled, seq_rank, effective_rtt_ms) so proven converged low-RTT peers always go
+        // first and unknown/unconverged inbound peers never preempt them.
         let rot = self.next_peer_cursor % free.len();
         free.rotate_left(rot);
         free.sort_by_key(|id| {
             let stalled = self.stalled_peers.contains_key(id);
-            let misses_seq = min_seq.is_some_and(|seq| {
-                self.peer_ledger_seqs
-                    .get(id)
-                    .is_some_and(|&s| s < seq)
-            });
-            let rtt = peer_rtts.get(id).copied().unwrap_or(120);
-            (stalled, misses_seq, rtt)
+            let (peer_seq, rtt) = peer_meta.get(id).copied().unwrap_or((None, 120));
+            let seq_rank: u8 = match (min_seq, peer_seq) {
+                (Some(req), Some(have)) if have >= req => 0,
+                (None, Some(_)) => 0,
+                (_, None) => 1,
+                (Some(_), Some(_)) => 2,
+            };
+            (stalled, seq_rank, rtt)
         });
         free
     }
