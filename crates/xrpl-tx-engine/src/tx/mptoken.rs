@@ -392,7 +392,7 @@ impl Transactor for MPTokenIssuanceSet {
         if (ctx.rules.enabled(&feature_ids::SINGLE_ASSET_VAULT)
             || ctx.rules.enabled(&feature_ids::DYNAMIC_MPT)
             || ctx.rules.enabled(&feature_ids::CONFIDENTIAL_TRANSFER))
-            && (tx_flags & !TF_UNIVERSAL) == 0
+            && tx_flags == 0
             && !has_domain
             && !has_issuer_key
             && !has_auditor_key
