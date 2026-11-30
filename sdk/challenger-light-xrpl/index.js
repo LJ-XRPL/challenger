@@ -16,6 +16,21 @@ export const VERIFIED_COMMANDS = new Set([
   "submit",
 ]);
 
+const VALIDATED_READ_COMMANDS = new Set(["ledger", "account_info", "ledger_entry", "tx"]);
+const RPC_TIMEOUT_MS = 15_000;
+
+function isVerifiedResult(cmd, result) {
+  if (!result || typeof result !== "object" || result.status !== "success") return false;
+  if (VALIDATED_READ_COMMANDS.has(cmd)) return result.validated === true;
+  return true;
+}
+
+function timeoutSignal() {
+  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+    ? AbortSignal.timeout(RPC_TIMEOUT_MS)
+    : undefined;
+}
+
 /**
  * Local JSON-RPC transport talking to a desktop/server `challenger-light` daemon
  * (`http://127.0.0.1:5005` by default). Zero relay, direct XRPL/2.3 P2P verification.
@@ -28,7 +43,7 @@ export class LocalLightRpcTransport {
   }
 
   async connect() {
-    const res = await this._fetch(`${this.url}/health`);
+    const res = await this._fetch(`${this.url}/health`, { signal: timeoutSignal() });
     if (!res.ok) {
       throw new Error(`challenger-light health check failed: HTTP ${res.status}`);
     }
@@ -56,13 +71,14 @@ export class LocalLightRpcTransport {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ method: command, params: [params] }),
+      signal: timeoutSignal(),
     });
     if (!res.ok) {
       throw new Error(`challenger-light RPC HTTP ${res.status}`);
     }
     const json = await res.json();
     if (json && json.result && typeof json.result === "object") {
-      json.result._challenger_verified = true;
+      json.result._challenger_verified = isVerifiedResult(command, json.result);
     }
     return json;
   }
@@ -111,7 +127,7 @@ export function createVerifiedClient(options = {}) {
       if (VERIFIED_COMMANDS.has(cmd)) {
         const res = await transport.request(req);
         if (res && res.result && typeof res.result === "object") {
-          res.result._challenger_verified = true;
+          res.result._challenger_verified = isVerifiedResult(cmd, res.result);
         }
         return res;
       }
@@ -164,6 +180,7 @@ export function wrapXrplClient(xrplClient, options = {}) {
       if (prop === "request") return verified.request.bind(verified);
       if (prop === "connect") return verified.connect.bind(verified);
       if (prop === "disconnect") return verified.disconnect.bind(verified);
+      if (prop === "isConnected") return verified.isConnected.bind(verified);
       if (prop === "getXrpBalance") return verified.getXrpBalance.bind(verified);
       if (prop === "submit") return verified.submit.bind(verified);
       if (prop === "relaysStatus") return verified.relaysStatus.bind(verified);

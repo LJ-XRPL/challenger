@@ -367,6 +367,8 @@ pub struct LightVerifier {
     quorum_order: VecDeque<[u8; 32]>,
     headers: HashMap<[u8; 32], LedgerHeader>,
     headers_order: VecDeque<[u8; 32]>,
+    unvalidated_headers: HashMap<[u8; 32], LedgerHeader>,
+    unvalidated_headers_order: VecDeque<[u8; 32]>,
     latest_quorum_hash: Option<[u8; 32]>,
     latest_quorum_seq: u32,
     total_verified_sigs: u64,
@@ -398,6 +400,8 @@ impl LightVerifier {
             quorum_order: VecDeque::new(),
             headers: HashMap::new(),
             headers_order: VecDeque::new(),
+            unvalidated_headers: HashMap::new(),
+            unvalidated_headers_order: VecDeque::new(),
             latest_quorum_hash: None,
             latest_quorum_seq: 0,
             total_verified_sigs: 0,
@@ -728,9 +732,10 @@ impl LightVerifier {
                 .copied()
                 .unwrap_or(signing_key)
         });
-        let unl_expired = obj
-            .get_u32(&sf::SIGNING_TIME)
-            .is_some_and(|t| self.is_unl_expired(t));
+        let unl_expired = match obj.get_u32(&sf::SIGNING_TIME) {
+            Some(t) => self.is_unl_expired(t),
+            None => self.publisher_revoked || self.unl_expiration.is_some(),
+        };
         let is_full_validation = obj.get_u32(&sf::FLAGS).unwrap_or(0) & VF_FULL_VALIDATION != 0;
         let on_unl = resolved.is_some() && !unl_expired;
 
@@ -764,6 +769,18 @@ impl LightVerifier {
                     self.quorum_ledgers.insert(lh);
                     self.quorum_order.push_back(lh);
                 }
+                if let Some(hdr) = self.unvalidated_headers.remove(&lh) {
+                    if !self.headers.contains_key(&lh) {
+                        evict_fifo_map(
+                            &mut self.headers,
+                            &mut self.headers_order,
+                            256,
+                            self.latest_quorum_hash,
+                        );
+                        self.headers_order.push_back(lh);
+                    }
+                    self.headers.insert(lh, hdr);
+                }
                 if ledger_seq >= self.latest_quorum_seq {
                     self.latest_quorum_seq = ledger_seq;
                     self.latest_quorum_hash = Some(lh);
@@ -792,19 +809,34 @@ impl LightVerifier {
     /// checks whether it matches a quorum-validated ledger hash and links to its parent.
     pub fn verify_ledger_header_bytes(&mut self, bytes: &[u8]) -> Result<HeaderResult, LightError> {
         let header = decode_header_bytes(bytes)?;
-        let parent_linked = self.headers.contains_key(&header.parent_hash);
+        let parent_linked = self.headers.contains_key(&header.parent_hash)
+            || self.unvalidated_headers.contains_key(&header.parent_hash);
         let quorum_validated = self.quorum_ledgers.contains(&header.hash);
 
-        if !self.headers.contains_key(&header.hash) {
-            evict_fifo_map(
-                &mut self.headers,
-                &mut self.headers_order,
-                256,
-                self.latest_quorum_hash,
-            );
-            self.headers_order.push_back(header.hash);
+        if quorum_validated {
+            self.unvalidated_headers.remove(&header.hash);
+            if !self.headers.contains_key(&header.hash) {
+                evict_fifo_map(
+                    &mut self.headers,
+                    &mut self.headers_order,
+                    256,
+                    self.latest_quorum_hash,
+                );
+                self.headers_order.push_back(header.hash);
+            }
+            self.headers.insert(header.hash, header.clone());
+        } else if !self.headers.contains_key(&header.hash) {
+            if !self.unvalidated_headers.contains_key(&header.hash) {
+                evict_fifo_map(
+                    &mut self.unvalidated_headers,
+                    &mut self.unvalidated_headers_order,
+                    64,
+                    None,
+                );
+                self.unvalidated_headers_order.push_back(header.hash);
+            }
+            self.unvalidated_headers.insert(header.hash, header.clone());
         }
-        self.headers.insert(header.hash, header.clone());
 
         Ok(HeaderResult {
             ledger_seq: header.ledger_seq,
@@ -1024,16 +1056,21 @@ impl LightVerifier {
         self.latest_quorum_hash.map(|h| (h, self.latest_quorum_seq))
     }
 
-    /// Looks up a previously verified header by ledger sequence.
+    /// Looks up a previously verified header by ledger sequence (preferring quorum-validated headers).
     #[must_use]
     pub fn header_by_seq(&self, seq: u32) -> Option<&LedgerHeader> {
-        self.headers.values().find(|h| h.ledger_seq == seq)
+        self.headers
+            .values()
+            .find(|h| h.ledger_seq == seq)
+            .or_else(|| self.unvalidated_headers.values().find(|h| h.ledger_seq == seq))
     }
 
     /// Looks up a previously verified header by 32-byte ledger hash.
     #[must_use]
     pub fn header_by_hash(&self, hash: &[u8; 32]) -> Option<&LedgerHeader> {
-        self.headers.get(hash)
+        self.headers
+            .get(hash)
+            .or_else(|| self.unvalidated_headers.get(hash))
     }
 
     /// Returns whether `hash` has reached >= 80% UNL quorum.
@@ -1111,8 +1148,7 @@ impl LightVerifier {
             }
             Ok(h)
         } else {
-            self.headers
-                .get(ledger_hash)
+            self.header_by_hash(ledger_hash)
                 .cloned()
                 .ok_or_else(|| LightError::NotReady("ledger header not yet verified".to_owned()))
         }

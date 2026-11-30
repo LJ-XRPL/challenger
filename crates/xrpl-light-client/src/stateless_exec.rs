@@ -29,12 +29,16 @@ pub trait WitnessFetcher: Send + Sync + std::fmt::Debug {
     fn fetch_node(&self, node_id: SHAMapNodeID) -> Result<DecodedNode, String>;
 }
 
+/// Maximum on-demand witness fetches permitted per stateless ledger execution.
+const MAX_WITNESS_FETCHES: u64 = 4096;
+
 /// [`LazyStateProvider`] backed by [`SparseSHAMap`] + a [`WitnessFetcher`].
 #[derive(Debug)]
 pub struct SparseStateProvider<F: WitnessFetcher> {
     sparse: Mutex<SparseSHAMap>,
     fetcher: F,
     witness_fetches: AtomicU64,
+    sticky_error: Mutex<Option<String>>,
 }
 
 impl<F: WitnessFetcher> SparseStateProvider<F> {
@@ -45,6 +49,7 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
             sparse: Mutex::new(SparseSHAMap::new(SHAMapKind::State, parent_account_hash)),
             fetcher,
             witness_fetches: AtomicU64::new(0),
+            sticky_error: Mutex::new(None),
         }
     }
 
@@ -54,6 +59,32 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
         self.witness_fetches.load(Ordering::Relaxed)
     }
 
+    fn record_witness_fetch(&self) -> Result<(), String> {
+        let prev = self.witness_fetches.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_WITNESS_FETCHES {
+            let msg = format!("stateless witness fetch budget exceeded ({MAX_WITNESS_FETCHES})");
+            self.set_sticky_error(msg.clone());
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    fn set_sticky_error(&self, msg: String) {
+        let mut slot = self.sticky_error.lock().expect("sticky_error lock poisoned");
+        if slot.is_none() {
+            *slot = Some(msg);
+        }
+    }
+
+    /// Returns the first sticky witness error recorded during lazy traversal, if any.
+    #[must_use]
+    pub fn sticky_error(&self) -> Option<String> {
+        self.sticky_error
+            .lock()
+            .expect("sticky_error lock poisoned")
+            .clone()
+    }
+
     /// Applies all post-execution SLE mutations (`Some(bytes)` = upsert, `None` = erase)
     /// into the underlying [`SparseSHAMap`] (fetching sibling witnesses if a delete requires
     /// inner-node collapse disambiguation) and returns the exact post-state `account_hash`.
@@ -61,21 +92,25 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
         &self,
         mutations: &[(Hash256, Option<Vec<u8>>)],
     ) -> Result<[u8; 32], String> {
-        for (key, val_opt) in mutations {
-            // Ensure key path is expanded before mutating.
+        // Phase 1: fetch and ingest all missing pre-state proofs while root_hash() still equals
+        // parent_header.account_hash.
+        for (key, _) in mutations {
             let need_proof = {
                 let guard = self.sparse.lock().expect("sparse lock poisoned");
                 guard.get(key.as_bytes()).is_err()
             };
             if need_proof {
+                self.record_witness_fetch()?;
                 let path = self.fetcher.fetch_proof(key.as_bytes())?;
-                self.witness_fetches.fetch_add(1, Ordering::Relaxed);
                 let mut guard = self.sparse.lock().expect("sparse lock poisoned");
                 guard
                     .ingest_verified_proof(key.as_bytes(), &path)
                     .map_err(|e| format!("proof ingest failed for {key}: {e}"))?;
             }
+        }
 
+        // Phase 2: apply all upserts and deletes now that pre-state paths are expanded.
+        for (key, val_opt) in mutations {
             match val_opt {
                 Some(bytes) => {
                     let mut guard = self.sparse.lock().expect("sparse lock poisoned");
@@ -83,25 +118,36 @@ impl<F: WitnessFetcher> SparseStateProvider<F> {
                         .upsert(*key.as_bytes(), bytes.clone())
                         .map_err(|e| format!("sparse upsert failed for {key}: {e}"))?;
                 }
-                None => loop {
-                    let res = {
-                        let mut guard = self.sparse.lock().expect("sparse lock poisoned");
-                        guard
-                            .remove_or_need_sibling(key.as_bytes())
-                            .map_err(|e| format!("sparse remove failed for {key}: {e}"))?
-                    };
-                    match res {
-                        Ok(_) => break,
-                        Err(sib_id) => {
-                            let decoded = self.fetcher.fetch_node(sib_id)?;
-                            self.witness_fetches.fetch_add(1, Ordering::Relaxed);
+                None => {
+                    let mut removed = false;
+                    for _ in 0..64 {
+                        let res = {
                             let mut guard = self.sparse.lock().expect("sparse lock poisoned");
                             guard
-                                .ingest_decoded_node_at(sib_id, decoded)
-                                .map_err(|e| format!("sibling witness ingest failed: {e}"))?;
+                                .remove_or_need_sibling(key.as_bytes())
+                                .map_err(|e| format!("sparse remove failed for {key}: {e}"))?
+                        };
+                        match res {
+                            Ok(_) => {
+                                removed = true;
+                                break;
+                            }
+                            Err(sib_id) => {
+                                self.record_witness_fetch()?;
+                                let decoded = self.fetcher.fetch_node(sib_id)?;
+                                let mut guard = self.sparse.lock().expect("sparse lock poisoned");
+                                guard
+                                    .ingest_decoded_node_at(sib_id, decoded)
+                                    .map_err(|e| format!("sibling witness ingest failed: {e}"))?;
+                            }
                         }
                     }
-                },
+                    if !removed {
+                        return Err(format!(
+                            "sparse remove exceeded 64 sibling witness iterations for {key}"
+                        ));
+                    }
+                }
             }
         }
         let guard = self.sparse.lock().expect("sparse lock poisoned");
@@ -117,14 +163,18 @@ impl<F: WitnessFetcher> LazyStateProvider for SparseStateProvider<F> {
                 return Ok(opt.map(<[u8]>::to_vec));
             }
         }
-        let path = self.fetcher.fetch_proof(key.as_bytes()).map_err(|_| {
+        self.record_witness_fetch().map_err(|_| {
+            TxEngineError::InvalidViewOperation("stateless witness fetch budget exceeded")
+        })?;
+        let path = self.fetcher.fetch_proof(key.as_bytes()).map_err(|e| {
+            self.set_sticky_error(format!("witness proof fetch failed for {key}: {e}"));
             TxEngineError::InvalidViewOperation("stateless witness proof fetch failed")
         })?;
-        self.witness_fetches.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.sparse.lock().expect("sparse lock poisoned");
         guard
             .ingest_verified_proof(key.as_bytes(), &path)
-            .map_err(|_| {
+            .map_err(|e| {
+                self.set_sticky_error(format!("witness proof verification failed for {key}: {e}"));
                 TxEngineError::InvalidViewOperation("stateless witness proof verification failed")
             })
     }
@@ -138,13 +188,25 @@ impl<F: WitnessFetcher> LazyStateProvider for SparseStateProvider<F> {
             match step {
                 Ok(found) => return found.map(Hash256),
                 Err(missing_id) => {
-                    let decoded = self.fetcher.fetch_node(missing_id).ok()?;
-                    self.witness_fetches.fetch_add(1, Ordering::Relaxed);
+                    if self.record_witness_fetch().is_err() {
+                        return None;
+                    }
+                    let decoded = match self.fetcher.fetch_node(missing_id) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            self.set_sticky_error(format!("succ witness fetch failed: {e}"));
+                            return None;
+                        }
+                    };
                     let mut guard = self.sparse.lock().expect("sparse lock poisoned");
-                    guard.ingest_decoded_node_at(missing_id, decoded).ok()?;
+                    if let Err(e) = guard.ingest_decoded_node_at(missing_id, decoded) {
+                        self.set_sticky_error(format!("succ witness verify failed: {e}"));
+                        return None;
+                    }
                 }
             }
         }
+        self.set_sticky_error("succ witness traversal exceeded 64 iterations".to_owned());
         None
     }
 }
@@ -228,6 +290,13 @@ pub fn execute_stateless_ledger<F: WitnessFetcher + 'static>(
         } else {
             tx_failed += 1;
         }
+        if let Some(err) = provider.sticky_error() {
+            return Err(err);
+        }
+    }
+
+    if let Some(err) = provider.sticky_error() {
+        return Err(err);
     }
 
     let mutations = view

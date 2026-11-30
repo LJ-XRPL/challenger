@@ -199,6 +199,12 @@ OPTIONS:
             .collect();
     }
 
+    let proposer_seed = proposer_seed.or_else(|| {
+        std::env::var("CHALLENGER_PROPOSER_SEED")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+
     Ok(CliConfig {
         rpc_listen,
         network,
@@ -670,6 +676,11 @@ async fn run_overlay_loop(
                 }
                 PeerMessage::ProofPathResponse(resp) => {
                     let key = (resp.ledger_hash, resp.key, resp.map_type);
+                    state
+                        .cookie_to_proof
+                        .lock()
+                        .await
+                        .retain(|_, v| *v != key);
                     let waiters = state.pending_proofs.lock().await.remove(&key);
                     if let Some(waiters) = waiters {
                         for tx in waiters {
@@ -782,20 +793,24 @@ async fn fetch_ledger_txs_from_peers(
     }
     let mut queue: VecDeque<SHAMapNodeID> = VecDeque::new();
     queue.push_back(SHAMapNodeID::root());
-    let mut seen: HashSet<SHAMapNodeID> = HashSet::new();
-    seen.insert(SHAMapNodeID::root());
+    let mut expected: HashMap<SHAMapNodeID, [u8; 32]> = HashMap::new();
+    expected.insert(SHAMapNodeID::root(), target.tx_hash);
+    let mut resolved: HashSet<SHAMapNodeID> = HashSet::new();
+    let mut seen_leaves: HashSet<[u8; 32]> = HashSet::new();
     let mut indexed_txs: Vec<(u32, Vec<u8>)> = Vec::new();
 
     for _ in 0..32 {
         if queue.is_empty() {
             break;
         }
+        let mut batch_ids = Vec::with_capacity(queue.len().min(64));
         let mut batch = Vec::with_capacity(queue.len().min(64));
         while batch.len() < 64 {
             let Some(nid) = queue.pop_front() else {
                 break;
             };
             batch.push(nid.to_bytes());
+            batch_ids.push(nid);
         }
         let data =
             fetch_raw_ledger_data(state, target.hash, TMLedgerInfoType::LiTxNode, batch).await?;
@@ -806,33 +821,60 @@ async fn fetch_ledger_txs_from_peers(
             let Ok(decoded) = DecodedNode::from_wire_bytes(&node.nodedata) else {
                 continue;
             };
-            let nid_opt = node
+            let Some(nid) = node
                 .id
                 .as_deref()
                 .or(node.nodeid.as_deref())
-                .and_then(|b| SHAMapNodeID::from_bytes(b).ok());
+                .and_then(|b| SHAMapNodeID::from_bytes(b).ok())
+            else {
+                continue;
+            };
+            let Some(&exp_hash) = expected.get(&nid) else {
+                continue;
+            };
+            if decoded.hash() != exp_hash || !resolved.insert(nid) {
+                continue;
+            }
             match decoded {
                 DecodedNode::Inner { child_hashes, .. } => {
-                    let parent_id = nid_opt.unwrap_or_else(SHAMapNodeID::root);
                     for (branch, h) in child_hashes.iter().enumerate() {
                         if *h != [0u8; 32] {
-                            if let Ok(child_id) = parent_id.child(branch as u8) {
-                                if seen.insert(child_id) {
+                            if let Ok(child_id) = nid.child(branch as u8) {
+                                if !expected.contains_key(&child_id) {
+                                    expected.insert(child_id, *h);
                                     queue.push_back(child_id);
                                 }
                             }
                         }
                     }
                 }
-                DecodedNode::Leaf { data: payload, .. } => {
-                    if let Some(pair) =
-                        stateless_exec::extract_tx_and_index_from_tx_meta_leaf(&payload)
-                    {
-                        indexed_txs.push(pair);
+                DecodedNode::Leaf {
+                    key,
+                    data: payload,
+                    ..
+                } => {
+                    if seen_leaves.insert(key) {
+                        if let Some(pair) =
+                            stateless_exec::extract_tx_and_index_from_tx_meta_leaf(&payload)
+                        {
+                            indexed_txs.push(pair);
+                        }
                     }
                 }
             }
         }
+        for nid in batch_ids {
+            if !resolved.contains(&nid) {
+                queue.push_back(nid);
+            }
+        }
+    }
+
+    if !queue.is_empty() {
+        return Err(format!(
+            "incomplete LiTxNode traversal: {} unverified node(s) remaining",
+            queue.len()
+        ));
     }
 
     indexed_txs.sort_by_key(|(idx, _)| *idx);
@@ -1090,10 +1132,12 @@ async fn fetch_proof_from_peers(
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(_)) => Err("proof request cancelled".to_owned()),
         Err(_) => {
-            if let Some(c) = cookie_opt {
-                state.cookie_to_proof.lock().await.remove(&c);
+            if is_first {
+                if let Some(c) = cookie_opt {
+                    state.cookie_to_proof.lock().await.remove(&c);
+                }
+                state.pending_proofs.lock().await.remove(&proof_key);
             }
-            state.pending_proofs.lock().await.remove(&proof_key);
             Err("timed out waiting for peer proof".to_owned())
         }
     }
@@ -1784,7 +1828,6 @@ fn rpc_err(code: &str, message: &str) -> Response {
 fn json_response(status: StatusCode, body: Value) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
     (status, headers, body.to_string()).into_response()
 }
 
@@ -1860,11 +1903,20 @@ async fn fetch_https_body(url: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("HTTPS write failed: {e}"))?;
 
+    const MAX_UNL_HTTP_BYTES: u64 = 2 * 1024 * 1024;
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(15), stream.read_to_end(&mut raw))
-        .await
-        .map_err(|_| "HTTPS read timeout".to_owned())?
-        .map_err(|e| format!("HTTPS read failed: {e}"))?;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        (&mut stream).take(MAX_UNL_HTTP_BYTES + 1).read_to_end(&mut raw),
+    )
+    .await
+    .map_err(|_| "HTTPS read timeout".to_owned())?
+    .map_err(|e| format!("HTTPS read failed: {e}"))?;
+    if raw.len() as u64 > MAX_UNL_HTTP_BYTES {
+        return Err(format!(
+            "HTTPS response exceeded {MAX_UNL_HTTP_BYTES} byte limit"
+        ));
+    }
 
     let split = raw
         .windows(4)
@@ -1906,11 +1958,14 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if input.len() < size + 2 {
+        let Some(need) = size.checked_add(2) else {
+            return Err("chunk size overflow".to_owned());
+        };
+        if input.len() < need {
             return Err("chunk exceeds remaining bytes".to_owned());
         }
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[need..];
     }
     Ok(out)
 }

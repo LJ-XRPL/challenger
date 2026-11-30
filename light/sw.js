@@ -1,10 +1,12 @@
-const CACHE = "challenger-light-v15";
+const CACHE = "challenger-light-v17";
 const SHELL = [
   "./",
   "./index.html",
   "./app.js",
   "./worker.js",
   "./challenger-light.js",
+  "./pkg/xrpl_light_wasm.js",
+  "./pkg/xrpl_light_wasm_bg.wasm",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png",
@@ -30,6 +32,8 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (
+    event.request.method !== "GET" ||
+    url.origin !== self.location.origin ||
     url.pathname.endsWith("/ws") ||
     url.pathname.endsWith("/unl") ||
     url.pathname.endsWith("/health")

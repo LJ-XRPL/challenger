@@ -1,17 +1,14 @@
 import init, { LightVerifier, account_to_keylet } from "./pkg/xrpl_light_wasm.js";
 
-let ready = false;
+let initP = null;
 let verifier = null;
+let msgQueue = Promise.resolve();
 
-async function ensureInit() {
-  if (!ready) {
-    await init();
-    ready = true;
-  }
+function ensureInit() {
+  return (initP ??= init());
 }
 
-self.onmessage = async (event) => {
-  const msg = event.data;
+async function handleMessage(msg) {
   try {
     await ensureInit();
     switch (msg.type) {
@@ -126,4 +123,9 @@ self.onmessage = async (event) => {
       error: String(err),
     });
   }
+}
+
+self.onmessage = (event) => {
+  const msg = event.data;
+  msgQueue = msgQueue.then(() => handleMessage(msg));
 };

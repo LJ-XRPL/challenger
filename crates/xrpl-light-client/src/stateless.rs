@@ -27,6 +27,9 @@ const MAX_MEMPOOL_TXS: usize = 2048;
 /// Maximum raw transaction size accepted into the on-device mempool (1 MiB).
 const MAX_TX_BYTES: usize = 1024 * 1024;
 
+/// Maximum total byte footprint of the on-device mempool (16 MiB).
+const MAX_MEMPOOL_BYTES: usize = 16 * 1024 * 1024;
+
 /// A single state mutation applied to a [`SparseSHAMap`] during witness verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateMutation {
@@ -44,6 +47,7 @@ pub struct StatelessProposer {
     public_key_hex: String,
     mempool: HashMap<[u8; 32], Vec<u8>>,
     mempool_order: VecDeque<[u8; 32]>,
+    mempool_bytes: usize,
     last_proposed_parent: Option<[u8; 32]>,
     last_proposed_tx_set: Option<[u8; 32]>,
     last_proposed_close_time: Option<u32>,
@@ -82,6 +86,7 @@ impl StatelessProposer {
             public_key_hex,
             mempool: HashMap::new(),
             mempool_order: VecDeque::with_capacity(MAX_MEMPOOL_TXS),
+            mempool_bytes: 0,
             last_proposed_parent: None,
             last_proposed_tx_set: None,
             last_proposed_close_time: None,
@@ -108,6 +113,9 @@ impl StatelessProposer {
         if !self.enabled || raw_tx.is_empty() || raw_tx.len() > MAX_TX_BYTES {
             return None;
         }
+        if xrpl_codec::deserialize(raw_tx).is_err() {
+            return None;
+        }
         let mut preimage = Vec::with_capacity(4 + raw_tx.len());
         preimage.extend_from_slice(&HashPrefix::TransactionId.as_bytes());
         preimage.extend_from_slice(raw_tx);
@@ -116,13 +124,18 @@ impl StatelessProposer {
         if self.mempool.contains_key(&tx_id) {
             return None;
         }
-        while self.mempool.len() >= MAX_MEMPOOL_TXS {
+        while self.mempool.len() >= MAX_MEMPOOL_TXS
+            || self.mempool_bytes.saturating_add(raw_tx.len()) > MAX_MEMPOOL_BYTES
+        {
             if let Some(oldest) = self.mempool_order.pop_front() {
-                self.mempool.remove(&oldest);
+                if let Some(removed) = self.mempool.remove(&oldest) {
+                    self.mempool_bytes = self.mempool_bytes.saturating_sub(removed.len());
+                }
             } else {
                 break;
             }
         }
+        self.mempool_bytes = self.mempool_bytes.saturating_add(raw_tx.len());
         self.mempool.insert(tx_id, raw_tx.to_vec());
         self.mempool_order.push_back(tx_id);
         Some(tx_id)
@@ -174,6 +187,7 @@ impl StatelessProposer {
         // Drain mempool so the next round proposes fresh P2P transactions.
         self.mempool.clear();
         self.mempool_order.clear();
+        self.mempool_bytes = 0;
 
         Ok(Some(prop))
     }
@@ -250,8 +264,18 @@ mod tests {
     #[test]
     fn on_device_proposer_builds_canonical_tx_set_and_verifiable_prp_signature() {
         let mut proposer = StatelessProposer::new(true, None).unwrap();
-        let tx_a = b"synthetic-tx-blob-alpha".to_vec();
-        let tx_b = b"synthetic-tx-blob-beta".to_vec();
+        // Garbage non-STObject bytes are rejected.
+        assert!(proposer.ingest_p2p_transaction(b"not-a-valid-tx").is_none());
+
+        let mut obj_a = xrpl_codec::STObject::new();
+        obj_a.set_u16(xrpl_codec::sf::TRANSACTION_TYPE, 0).unwrap();
+        obj_a.set_u32(xrpl_codec::sf::SEQUENCE, 1).unwrap();
+        let tx_a = xrpl_codec::serialize(&obj_a).unwrap();
+
+        let mut obj_b = xrpl_codec::STObject::new();
+        obj_b.set_u16(xrpl_codec::sf::TRANSACTION_TYPE, 0).unwrap();
+        obj_b.set_u32(xrpl_codec::sf::SEQUENCE, 2).unwrap();
+        let tx_b = xrpl_codec::serialize(&obj_b).unwrap();
 
         let id_a = proposer.ingest_p2p_transaction(&tx_a).unwrap();
         let id_b = proposer.ingest_p2p_transaction(&tx_b).unwrap();

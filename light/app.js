@@ -1,5 +1,22 @@
 const el = (id) => document.getElementById(id);
 
+const MAX_HEADERS = 256;
+const UNL_REFRESH_MS = 30 * 60 * 1000;
+const PINNED_PUBLISHER_KEYS = {
+  mainnet: "ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734",
+  testnet: "ED264807102805220DA0F312E71FC2C69E1552C9C5790F6C25E3729DEB573D5860",
+  devnet: "EDBB54B0D9AEE071BB37784AF5A9E7CC49AC7A0EFCE868C54532BCB966B9CFC13B",
+};
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 const state = {
   relayHttp: "",
   relayWs: "",
@@ -7,6 +24,7 @@ const state = {
   extraSockets: [],
   relayConfigs: [],
   reconnectTimer: 0,
+  unlRefreshTimer: 0,
   network: "—",
   peers: 0,
   activeClients: 1,
@@ -216,17 +234,29 @@ el("install-sheet").addEventListener("click", (e) => {
 updateInstallUI();
 
 /* ---------- Relay URL Helpers ---------- */
-function defaultRelayBase() {
+function defaultRelayList() {
   const q = new URLSearchParams(location.search).get("relay");
   const saved = localStorage.getItem("challenger_relay_url");
   const raw = (q || saved || "").trim();
-  if (raw) return normalizeRelayBase(raw);
+  if (raw) {
+    const parts = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length) return parts.map((u) => normalizeRelayBase(u));
+  }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  return {
-    httpBase: `${location.protocol}//${location.host}`,
-    wsBase: `${proto}//${location.host}/ws`,
-    display: location.host,
-  };
+  return [
+    {
+      httpBase: `${location.protocol}//${location.host}`,
+      wsBase: `${proto}//${location.host}/ws`,
+      display: location.host,
+    },
+  ];
+}
+
+function defaultRelayBase() {
+  return defaultRelayList()[0];
 }
 
 function normalizeRelayBase(input) {
@@ -302,8 +332,8 @@ function renderRecentLedgers() {
     .map(
       (l) => `
       <div class="list-row mono" style="font-size:0.71rem;">
-        <span><strong>#${l.seq.toLocaleString()}</strong> · ${shortHex(l.hash)}</span>
-        <span style="color:var(--ok-bright);">${l.quorum}</span>
+        <span><strong>#${l.seq.toLocaleString()}</strong> · ${esc(shortHex(l.hash))}</span>
+        <span style="color:var(--ok-bright);">${esc(l.quorum)}</span>
       </div>`
     )
     .join("");
@@ -314,8 +344,8 @@ function renderRecentLedgers() {
       .map(
         (l) => `
         <div class="list-row mono" style="font-size:0.71rem;">
-          <span><strong>#${l.seq.toLocaleString()}</strong> · ${shortHex(l.hash)}</span>
-          <span style="color:var(--ok-bright);">${l.quorum}</span>
+          <span><strong>#${l.seq.toLocaleString()}</strong> · ${esc(shortHex(l.hash))}</span>
+          <span style="color:var(--ok-bright);">${esc(l.quorum)}</span>
         </div>`
       )
       .join("");
@@ -388,6 +418,9 @@ worker.onmessage = (event) => {
 
     case "unl_verified":
       state.unl = msg.summary;
+      if (!state.unlRefreshTimer) {
+        state.unlRefreshTimer = setInterval(fetchAndVerifyUnl, UNL_REFRESH_MS);
+      }
       markBootStep("unl", `${msg.summary.validator_count} UNL ✓`);
       renderDotMatrix(msg.summary.validator_count, 0);
       el("unl-status").textContent =
@@ -440,13 +473,22 @@ worker.onmessage = (event) => {
     case "header_verified": {
       const h = msg.res;
       state.headersByHash.set(h.hash, h);
-      if (h.ledger_seq >= state.latestQuorumSeq) {
+      while (state.headersByHash.size > MAX_HEADERS) {
+        const oldest = state.headersByHash.keys().next().value;
+        if (oldest === state.latestQuorumHash) {
+          const kept = state.headersByHash.get(oldest);
+          state.headersByHash.delete(oldest);
+          state.headersByHash.set(oldest, kept);
+          if (state.headersByHash.size <= 1) break;
+          continue;
+        }
+        state.headersByHash.delete(oldest);
+      }
+      if (h.quorum_validated && h.ledger_seq >= state.latestQuorumSeq) {
         el("account-root").textContent = shortHex(h.account_hash);
         enableVerifyButtons();
-        if (!state.latestQuorumHash) {
-          state.latestQuorumHash = h.hash;
-          state.latestQuorumSeq = h.ledger_seq;
-        }
+        state.latestQuorumHash = h.hash;
+        state.latestQuorumSeq = h.ledger_seq;
       }
       pushFeed(`HEADER #${h.ledger_seq} LWR\\0 ok (${msg.us} µs)${h.parent_linked ? " · parent_hash linked" : ""}`);
       if (state.watchingTxHash && h.quorum_validated) {
@@ -460,6 +502,12 @@ worker.onmessage = (event) => {
       state.pendingTxLookups.delete(msg.id);
       if (!pending) return;
       const res = msg.res;
+      if (res.quorum_validated !== true) {
+        if (!pending.silent) {
+          renderTxProofError("Rejected transaction proof: ledger header is not quorum-validated.");
+        }
+        break;
+      }
       if (res.included) {
         state.watchingTxHash = null;
         renderTxProofSuccess(res, msg.ms);
@@ -486,18 +534,19 @@ worker.onmessage = (event) => {
       if (!targetHash && state.headersByHash.size > 0) {
         let best = null;
         for (const h of state.headersByHash.values()) {
-          if (!best || (h.quorum_validated && !best.quorum_validated) || h.ledger_seq > best.ledger_seq) {
+          if (h.quorum_validated && (!best || h.ledger_seq > best.ledger_seq)) {
             best = h;
           }
         }
         if (best) targetHash = best.hash;
       }
       if (!targetHash) {
-        renderProofError("Waiting for first verified ledger header…");
+        renderProofError("Waiting for first quorum-validated ledger header…");
         state.pendingLookups.delete(msg.id);
         return;
       }
-      el("proof-out").innerHTML = `<div class="card"><span class="mono muted" style="font-size:0.75rem;">Requesting 16-way SHAMap proof for ${shortHex(msg.keylet)}…</span></div>`;
+      pending.ledgerHash = targetHash;
+      el("proof-out").innerHTML = `<div class="card"><span class="mono muted" style="font-size:0.75rem;">Requesting 16-way SHAMap proof for ${esc(shortHex(msg.keylet))}…</span></div>`;
       state.ws.send(
         JSON.stringify({
           type: "proof_req",
@@ -512,6 +561,10 @@ worker.onmessage = (event) => {
 
     case "proof_verified": {
       state.pendingLookups.delete(msg.id);
+      if (msg.res?.quorum_validated !== true) {
+        renderProofError("Rejected proof: ledger header is not quorum-validated.");
+        break;
+      }
       renderProofSuccess(msg.res, msg.ms);
       addVerifiedHistory(msg.res);
       pushFeed(`SHAMAP OK ${msg.res.address.slice(0, 10)}… depth=${msg.res.path_depth} (${msg.ms} ms local WASM)`);
@@ -522,6 +575,11 @@ worker.onmessage = (event) => {
       if (msg.id && state.pendingLookups.has(msg.id)) {
         state.pendingLookups.delete(msg.id);
         renderProofError(msg.error);
+      }
+      if (msg.id && state.pendingTxLookups.has(msg.id)) {
+        const txPending = state.pendingTxLookups.get(msg.id);
+        state.pendingTxLookups.delete(msg.id);
+        if (!txPending.silent) renderTxProofError(msg.error);
       }
       pushFeed(`WASM ERR: ${msg.error}`);
       break;
@@ -574,15 +632,29 @@ function connectRelay(cfg) {
       return;
     }
     switch (msg.type) {
-      case "hello":
-        state.network = msg.network;
+      case "hello": {
+        const net = String(msg.network || "mainnet").toLowerCase();
+        const pinned = PINNED_PUBLISHER_KEYS[net];
+        if (!pinned) {
+          pushFeed(`RELAY REJECTED: unknown network '${net}'`);
+          ws.close();
+          break;
+        }
+        if (msg.publisher_key && String(msg.publisher_key).trim().toUpperCase() !== pinned) {
+          pushFeed(`RELAY REJECTED: publisher_key mismatch for ${net}`);
+          console.warn(`[challenger-light] relay publisher_key mismatch for ${net}`);
+          ws.close();
+          break;
+        }
+        state.network = net;
         state.peers = msg.peers;
         if (typeof msg.active_clients === "number") updateActiveClients(msg.active_clients);
         markBootStep("net", `${msg.peers} hubs ✓`);
-        document.querySelectorAll("[data-network-badge]").forEach((n) => (n.textContent = msg.network.toUpperCase()));
+        document.querySelectorAll("[data-network-badge]").forEach((n) => (n.textContent = net.toUpperCase()));
         document.querySelectorAll("[data-peer-count]").forEach((n) => (n.textContent = `${msg.peers} hub${msg.peers === 1 ? "" : "s"}`));
-        worker.postMessage({ type: "init_verifier", publisherKey: msg.publisher_key });
+        worker.postMessage({ type: "init_verifier", publisherKey: pinned });
         break;
+      }
       case "clients":
         if (typeof msg.active === "number") updateActiveClients(msg.active);
         break;
@@ -593,20 +665,27 @@ function connectRelay(cfg) {
       case "proof_res": {
         const txPending = state.pendingTxLookups.get(msg.id);
         if (txPending) {
-          if (msg.error) {
+          if (
+            msg.error ||
+            (msg.ledger_hash &&
+              String(msg.ledger_hash).toLowerCase() !== String(txPending.ledgerHash).toLowerCase())
+          ) {
             state.pendingTxLookups.delete(msg.id);
+            const errMsg = msg.error
+              ? `Peer returned error: ${msg.error}`
+              : "Relay returned mismatched ledger_hash";
             if (txPending.remaining && txPending.remaining.length > 0) {
               const nextHash = txPending.remaining.shift();
               sendTxProofReq(txPending.txHash, nextHash, txPending.remaining, txPending.silent);
             } else if (!txPending.silent) {
-              renderTxProofError(`Peer returned error: ${msg.error}`);
+              renderTxProofError(errMsg);
             }
             return;
           }
           worker.postMessage({
             type: "verify_tx_proof",
             id: msg.id,
-            ledgerHash: msg.ledger_hash,
+            ledgerHash: txPending.ledgerHash,
             ledgerHeaderHex: msg.ledger_header_hex || null,
             txHash: txPending.txHash,
             pathHex: msg.path_hex || [],
@@ -620,10 +699,18 @@ function connectRelay(cfg) {
           renderProofError(`Peer returned error: ${msg.error}`);
           return;
         }
+        if (
+          msg.ledger_hash &&
+          String(msg.ledger_hash).toLowerCase() !== String(pending.ledgerHash).toLowerCase()
+        ) {
+          state.pendingLookups.delete(msg.id);
+          renderProofError("Relay returned mismatched ledger_hash");
+          return;
+        }
         worker.postMessage({
           type: "verify_account_proof",
           id: msg.id,
-          ledgerHash: msg.ledger_hash,
+          ledgerHash: pending.ledgerHash,
           ledgerHeaderHex: msg.ledger_header_hex || null,
           address: pending.address,
           pathHex: msg.path_hex || [],
@@ -666,35 +753,35 @@ function requestAccountProof(address) {
 
 function renderProofSuccess(res, ms) {
   const balanceLine = res.included
-    ? `<div class="balance-amount">${formatXrpDisplay(res.balance_xrp)}<span>XRP</span></div>`
+    ? `<div class="balance-amount">${esc(formatXrpDisplay(res.balance_xrp))}<span>XRP</span></div>`
     : `<div class="balance-amount">Unfunded<span>Proven Absent</span></div>`;
 
   const detailsRows = res.included
     ? `
-      <div><dt>Account Sequence</dt><dd>${res.sequence ?? "—"}</dd></div>
-      <div><dt>Owner Count</dt><dd>${res.owner_count ?? 0}</dd></div>
+      <div><dt>Account Sequence</dt><dd>${esc(res.sequence ?? "—")}</dd></div>
+      <div><dt>Owner Count</dt><dd>${esc(res.owner_count ?? 0)}</dd></div>
       <div><dt>Ledger Sequence</dt><dd>#${res.ledger_seq.toLocaleString()}</dd></div>
-      <div><dt>Ledger Hash (LWR\\0)</dt><dd>${shortHex(res.ledger_hash)}</dd></div>
-      <div><dt>Account Root</dt><dd>${shortHex(res.account_hash)}</dd></div>
-      <div><dt>AccountRoot Keylet</dt><dd>${shortHex(res.keylet)}</dd></div>
-      <div><dt>SHAMap Path Depth</dt><dd>${res.path_depth} nodes (${ms} ms WASM)</dd></div>
+      <div><dt>Ledger Hash (LWR\\0)</dt><dd>${esc(shortHex(res.ledger_hash))}</dd></div>
+      <div><dt>Account Root</dt><dd>${esc(shortHex(res.account_hash))}</dd></div>
+      <div><dt>AccountRoot Keylet</dt><dd>${esc(shortHex(res.keylet))}</dd></div>
+      <div><dt>SHAMap Path Depth</dt><dd>${esc(res.path_depth)} nodes (${esc(ms)} ms WASM)</dd></div>
     `
     : `
       <div><dt>Ledger Sequence</dt><dd>#${res.ledger_seq.toLocaleString()}</dd></div>
-      <div><dt>Account Root</dt><dd>${shortHex(res.account_hash)}</dd></div>
-      <div><dt>Exclusion Depth</dt><dd>${res.path_depth} nodes (${ms} ms WASM)</dd></div>
+      <div><dt>Account Root</dt><dd>${esc(shortHex(res.account_hash))}</dd></div>
+      <div><dt>Exclusion Depth</dt><dd>${esc(res.path_depth)} nodes (${esc(ms)} ms WASM)</dd></div>
     `;
 
   el("proof-out").innerHTML = `
     <div class="balance-card">
       <span class="pill ok">Verified on your device · Zero server trust</span>
       ${balanceLine}
-      <div class="balance-addr">${res.address}</div>
+      <div class="balance-addr">${esc(res.address)}</div>
       <div class="proof-summary">
         <div class="proof-tag">UNL Publisher ✓</div>
         <div class="proof-tag">${res.quorum_validated ? "80% Quorum ✓" : "Header LWR\\0 ✓"}</div>
         <div class="proof-tag">16-Way SHAMap ✓</div>
-        <div class="proof-tag">${ms} ms Local WASM</div>
+        <div class="proof-tag">${esc(ms)} ms Local WASM</div>
       </div>
       <details class="tech-drawer">
         <summary>
@@ -711,7 +798,7 @@ function renderProofError(err) {
   el("proof-out").innerHTML = `
     <div class="balance-card err">
       <span class="pill" style="color:var(--err);border-color:rgba(239,68,68,0.4);">Verification Failed</span>
-      <p class="mono" style="margin:0.65rem 0 0;font-size:0.75rem;color:var(--text-2);">${err}</p>
+      <p class="mono" style="margin:0.65rem 0 0;font-size:0.75rem;color:var(--text-2);">${esc(err)}</p>
     </div>
   `;
 }
@@ -727,9 +814,9 @@ function addVerifiedHistory(res) {
   el("verified-history").innerHTML = state.verifiedHistory
     .map(
       (item) => `
-      <button type="button" class="list-row mono" style="width:100%;cursor:pointer;color:var(--text);font-size:0.72rem;" data-reverify="${item.address}">
-        <span>${item.address.slice(0, 14)}…</span>
-        <span style="color:var(--ok-bright);">${item.balance}</span>
+      <button type="button" class="list-row mono" style="width:100%;cursor:pointer;color:var(--text);font-size:0.72rem;" data-reverify="${esc(item.address)}">
+        <span>${esc(item.address.slice(0, 14))}…</span>
+        <span style="color:var(--ok-bright);">${esc(item.balance)}</span>
       </button>`
     )
     .join("");
@@ -768,7 +855,7 @@ document.querySelectorAll(".chip[data-addr]").forEach((chip) => {
 function sendTxProofReq(txHash, ledgerHash, remaining, silent) {
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
   const id = `tx-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
-  state.pendingTxLookups.set(id, { txHash, remaining, silent });
+  state.pendingTxLookups.set(id, { txHash, ledgerHash, remaining, silent });
   state.ws.send(
     JSON.stringify({
       type: "proof_req",
@@ -796,11 +883,12 @@ function requestTxProof(rawTxHash, rawLedgerHash = "", silent = false) {
     targets = [lh];
   } else {
     targets = Array.from(state.headersByHash.values())
+      .filter((h) => h.quorum_validated)
       .sort((a, b) => b.ledger_seq - a.ledger_seq)
       .slice(0, 6)
       .map((h) => h.hash);
     if (!targets.length) {
-      if (!silent) renderTxProofError("Waiting for first verified ledger header…");
+      if (!silent) renderTxProofError("Waiting for first quorum-validated ledger header…");
       return;
     }
   }
@@ -812,34 +900,37 @@ function requestTxProof(rawTxHash, rawLedgerHash = "", silent = false) {
 }
 
 function renderTxProofSuccess(res, ms) {
-  el("tx-proof-out").innerHTML = `
+  const out = el("tx-proof-out");
+  out.innerHTML = `
     <div class="balance-card">
-      <span class="pill ok">Proven Included · ${res.tx_result || "tesSUCCESS"}</span>
+      <span class="pill ok">Proven Included · ${esc(res.tx_result || "tesSUCCESS")}</span>
       <div style="margin-top:0.55rem;font-size:1.05rem;font-weight:600;">
-        ${res.tx_type || "Transaction"} <span class="mono muted" style="font-size:0.76rem;">in #${res.ledger_seq.toLocaleString()}</span>
+        ${esc(res.tx_type || "Transaction")} <span class="mono muted" style="font-size:0.76rem;">in #${res.ledger_seq.toLocaleString()}</span>
       </div>
-      <div class="balance-addr">${res.tx_hash}</div>
+      <div class="balance-addr">${esc(res.tx_hash)}</div>
       <div class="proof-summary">
         <div class="proof-tag">${res.quorum_validated ? "80% Quorum ✓" : "Header LWR\\0 ✓"}</div>
         <div class="proof-tag">SHAMap tx_hash ✓</div>
-        <div class="proof-tag">${res.path_depth} nodes · ${ms} ms WASM</div>
+        <div class="proof-tag">${esc(res.path_depth)} nodes · ${esc(ms)} ms WASM</div>
       </div>
       <details class="tech-drawer">
         <summary>
           <span>Inspect Verified TX &amp; Metadata</span>
-          <span class="mono muted" style="font-size:0.68rem;">${shortHex(res.transaction_hash)}</span>
+          <span class="mono muted" style="font-size:0.68rem;">${esc(shortHex(res.transaction_hash))}</span>
         </summary>
-        <pre class="code-box" style="max-height:16rem;overflow:auto;">${JSON.stringify({ tx: res.tx_json, meta: res.meta_json }, null, 2)}</pre>
+        <pre class="code-box" style="max-height:16rem;overflow:auto;"></pre>
       </details>
     </div>
   `;
+  const pre = out.querySelector("pre.code-box");
+  if (pre) pre.textContent = JSON.stringify({ tx: res.tx_json, meta: res.meta_json }, null, 2);
 }
 
 function renderTxProofError(msg) {
   el("tx-proof-out").innerHTML = `
     <div class="balance-card err">
       <span class="pill" style="color:var(--err);border-color:rgba(239,68,68,0.4);">Not Proven</span>
-      <p class="mono" style="margin:0.5rem 0 0;font-size:0.74rem;color:var(--text-2);">${msg}</p>
+      <p class="mono" style="margin:0.5rem 0 0;font-size:0.74rem;color:var(--text-2);">${esc(msg)}</p>
     </div>
   `;
 }
@@ -847,8 +938,8 @@ function renderTxProofError(msg) {
 function renderSubmitSuccess(txHash, peersSent) {
   el("submit-tx-out").innerHTML = `
     <div class="balance-card">
-      <span class="pill ok">Broadcast to ${peersSent} XRPL P2P Hub${peersSent === 1 ? "" : "s"}</span>
-      <div class="balance-addr" style="margin-top:0.5rem;">${txHash}</div>
+      <span class="pill ok">Broadcast to ${esc(peersSent)} XRPL P2P Hub${peersSent === 1 ? "" : "s"}</span>
+      <div class="balance-addr" style="margin-top:0.5rem;">${esc(txHash)}</div>
       <p style="margin:0.45rem 0 0.65rem;font-size:0.76rem;color:var(--mute);">
         Broadcast does not guarantee finality until validators close a ledger. Click below to cryptographically verify inclusion as new ledgers arrive.
       </p>
@@ -861,7 +952,7 @@ function renderSubmitSuccess(txHash, peersSent) {
       state.watchingTxHash = txHash;
       el("tx-hash-input").value = txHash;
       el("tx-ledger-input").value = "";
-      el("tx-proof-out").innerHTML = `<div class="mono" style="font-size:0.74rem;color:var(--ok-bright);">Watching incoming quorum ledgers for ${shortHex(txHash)}…</div>`;
+      el("tx-proof-out").innerHTML = `<div class="mono" style="font-size:0.74rem;color:var(--ok-bright);">Watching incoming quorum ledgers for ${esc(shortHex(txHash))}…</div>`;
       requestTxProof(txHash, "", true);
     });
   }
@@ -871,7 +962,7 @@ function renderSubmitError(msg) {
   el("submit-tx-out").innerHTML = `
     <div class="balance-card err">
       <span class="pill" style="color:var(--err);border-color:rgba(239,68,68,0.4);">Broadcast Rejected</span>
-      <p class="mono" style="margin:0.5rem 0 0;font-size:0.74rem;color:var(--text-2);">${msg}</p>
+      <p class="mono" style="margin:0.5rem 0 0;font-size:0.74rem;color:var(--text-2);">${esc(msg)}</p>
     </div>
   `;
 }
@@ -993,8 +1084,8 @@ document.addEventListener("visibilitychange", () => {
     document.visibilityState === "visible" &&
     (!state.ws || state.ws.readyState === WebSocket.CLOSED || state.ws.readyState === WebSocket.CLOSING)
   ) {
-    connectRelay(defaultRelayBase());
+    connectRelays(defaultRelayList());
   }
 });
 
-connectRelay(defaultRelayBase());
+connectRelays(defaultRelayList());
