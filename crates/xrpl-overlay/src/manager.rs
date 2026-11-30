@@ -8,22 +8,23 @@ use std::time::Duration;
 use bytes::BytesMut;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, NodePublicKey};
 
 use crate::error::OverlayError;
 use crate::handshake::{
-    perform_inbound_handshake, perform_outbound_handshake, write_service_unavailable,
-    HandshakeConfig, ProtocolVersion, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_MAX_HEADER_BYTES,
+    perform_outbound_handshake, read_inbound_handshake_request, write_inbound_upgrade_response,
+    write_service_unavailable, HandshakeConfig, ProtocolVersion, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_MAX_HEADER_BYTES,
 };
 use crate::messages::{
     PeerMessage, TMGetLedger, TMLedgerData, TMProposeSet, TMStatusChange, TMTransaction,
     TMValidation,
 };
 use crate::peer::{
-    create_and_spawn_peer, OverlayEvent, PeerDirection, PeerHandle, PeerId, PeerInfo,
-    PeerSessionArgs, PeerTable,
+    create_and_spawn_peer, send_event_or_shutdown, OverlayEvent, PeerDirection, PeerHandle, PeerId,
+    PeerInfo, PeerSessionArgs, PeerTable,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -132,6 +133,7 @@ struct OverlayInner {
     local_addr: SocketAddr,
     tls: Option<TlsMaterial>,
     table: Arc<RwLock<PeerTable>>,
+    inbound_sem: Arc<Semaphore>,
     event_tx: mpsc::Sender<OverlayEvent>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -170,11 +172,13 @@ impl OverlayManager {
             config.closed_ledger_seq,
         )));
 
+        let max_pending_inbound = config.max_peers.clamp(8, 64);
         let inner = Arc::new(OverlayInner {
             config,
             local_addr,
             tls,
             table,
+            inbound_sem: Arc::new(Semaphore::new(max_pending_inbound)),
             event_tx,
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
@@ -319,9 +323,10 @@ impl OverlayHandle {
                 .write_sender()
         };
 
-        tx.send(bytes)
-            .await
-            .map_err(|_| OverlayError::ChannelClosed)
+        tx.try_send(bytes).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
+            mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
+        })
     }
 
     /// Broadcasts `msg` to all active peers, returning the number of peers queued.
@@ -479,9 +484,13 @@ async fn run_accept_loop(
                             drop(stream);
                             break;
                         }
+                        let Ok(permit) = Arc::clone(&inner.inbound_sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let inner_conn = Arc::clone(&inner);
                         let handle = tokio::spawn(async move {
-                            handle_inbound_owned(inner_conn, stream, peer_addr).await;
+                            handle_inbound_owned(inner_conn, stream, peer_addr, permit).await;
                         });
                         // Prune completed join handles periodically so task list stays bounded.
                         let mut tasks = inner.tasks.lock().await;
@@ -495,8 +504,17 @@ async fn run_accept_loop(
                         tasks.push(handle);
                     }
                     Err(e) => {
-                        tracing::debug!("overlay listener accept error: {e}");
-                        break;
+                        tracing::warn!("overlay listener accept error: {e}");
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                        continue;
                     }
                 }
             }
@@ -504,18 +522,18 @@ async fn run_accept_loop(
     }
 }
 
-struct InboundReservation {
+struct AcceptingReservation {
     table: Arc<RwLock<PeerTable>>,
     active: bool,
 }
 
-impl InboundReservation {
+impl AcceptingReservation {
     fn try_acquire(table: &Arc<RwLock<PeerTable>>, max_peers: usize) -> Option<Self> {
         let mut tbl = table.write().expect("peer table lock poisoned");
-        if tbl.by_id.len() + tbl.pending_inbound >= max_peers {
+        if tbl.by_id.len() + tbl.accepting_inbound >= max_peers {
             return None;
         }
-        tbl.pending_inbound += 1;
+        tbl.accepting_inbound += 1;
         Some(Self {
             table: Arc::clone(table),
             active: true,
@@ -527,21 +545,31 @@ impl InboundReservation {
     }
 }
 
-impl Drop for InboundReservation {
+impl Drop for AcceptingReservation {
     fn drop(&mut self) {
         if self.active {
             if let Ok(mut tbl) = self.table.write() {
-                tbl.pending_inbound = tbl.pending_inbound.saturating_sub(1);
+                tbl.accepting_inbound = tbl.accepting_inbound.saturating_sub(1);
             }
             self.active = false;
         }
     }
 }
 
+fn redirect_addrs(table: &Arc<RwLock<PeerTable>>) -> Vec<SocketAddr> {
+    let tbl = table.read().expect("peer table lock poisoned");
+    tbl.by_id
+        .values()
+        .map(|h| h.snapshot().addr)
+        .take(8)
+        .collect()
+}
+
 async fn handle_inbound_owned(
     inner: Arc<OverlayInner>,
     mut stream: TcpStream,
     peer_addr: SocketAddr,
+    _permit: OwnedSemaphorePermit,
 ) {
     if *inner.shutdown_tx.borrow() {
         return;
@@ -551,16 +579,12 @@ async fn handle_inbound_owned(
         return;
     }
 
-    let Some(reservation) = InboundReservation::try_acquire(&inner.table, inner.config.max_peers)
-    else {
-        let addrs: Vec<SocketAddr> = {
-            let tbl = inner.table.read().expect("peer table lock poisoned");
-            tbl.by_id
-                .values()
-                .map(|h| h.snapshot().addr)
-                .take(8)
-                .collect()
-        };
+    let is_full = {
+        let tbl = inner.table.read().expect("peer table lock poisoned");
+        tbl.by_id.len() >= inner.config.max_peers
+    };
+    if is_full {
+        let addrs = redirect_addrs(&inner.table);
         let reject_timeout = inner.config.handshake_timeout.min(Duration::from_secs(5));
         tokio::select! {
             biased;
@@ -590,13 +614,13 @@ async fn handle_inbound_owned(
             }) => {}
         }
         return;
-    };
+    }
 
     let Ok(local_addr) = stream.local_addr() else {
         return;
     };
     let mut hs_cfg = current_handshake_config(&inner);
-    let (peer_stream, tls_version, outcome) = tokio::select! {
+    let (mut peer_stream, tls_version, negotiated, outcome) = tokio::select! {
         biased;
         changed = shutdown_rx.changed() => {
             if changed.is_err() || *shutdown_rx.borrow() {
@@ -628,12 +652,13 @@ async fn handle_inbound_owned(
             } else {
                 PeerStream::Plain(stream)
             };
-            let outcome =
-                perform_inbound_handshake(&mut peer_stream, local_addr, peer_addr, &hs_cfg).await?;
-            Ok::<_, OverlayError>((peer_stream, tls_version, outcome))
+            let (negotiated, outcome) =
+                read_inbound_handshake_request(&mut peer_stream, local_addr, peer_addr, &hs_cfg)
+                    .await?;
+            Ok::<_, OverlayError>((peer_stream, tls_version, negotiated, outcome))
         }) => {
             match res {
-                Ok(Ok(triple)) => triple,
+                Ok(Ok(quad)) => quad,
                 Ok(Err(e)) => {
                     tracing::debug!("inbound handshake failed from {peer_addr}: {e}");
                     return;
@@ -645,6 +670,34 @@ async fn handle_inbound_owned(
             }
         }
     };
+
+    let Some(reservation) = AcceptingReservation::try_acquire(&inner.table, inner.config.max_peers)
+    else {
+        let addrs = redirect_addrs(&inner.table);
+        let reject_timeout = inner.config.handshake_timeout.min(Duration::from_secs(5));
+        let _ = tokio::time::timeout(reject_timeout, async {
+            let _ = write_service_unavailable(&mut peer_stream, &addrs).await;
+            let _ = peer_stream.shutdown().await;
+        })
+        .await;
+        return;
+    };
+
+    if let Err(e) = tokio::time::timeout(
+        inner.config.handshake_timeout,
+        write_inbound_upgrade_response(
+            &mut peer_stream,
+            &hs_cfg,
+            negotiated,
+            &outcome.peer.shared_cookie,
+        ),
+    )
+    .await
+    .unwrap_or(Err(OverlayError::Timeout("inbound upgrade response")))
+    {
+        tracing::debug!("inbound 101 write failed for {peer_addr}: {e}");
+        return;
+    }
 
     log_verified_handshake("inbound", peer_addr, &outcome.peer, tls_version);
 
@@ -693,7 +746,7 @@ async fn register_authenticated_peer(
     direction: PeerDirection,
     handshake: crate::handshake::PeerHandshakeInfo,
     leftover: BytesMut,
-    mut inbound_reservation: Option<InboundReservation>,
+    mut inbound_reservation: Option<AcceptingReservation>,
 ) -> Result<PeerId, OverlayError> {
     if handshake.public_key == inner.config.node_public_key {
         return Err(OverlayError::SelfConnection);
@@ -708,7 +761,7 @@ async fn register_authenticated_peer(
             return Err(OverlayError::ChannelClosed);
         }
         if let Some(mut res) = inbound_reservation.take() {
-            tbl.pending_inbound = tbl.pending_inbound.saturating_sub(1);
+            tbl.accepting_inbound = tbl.accepting_inbound.saturating_sub(1);
             res.disarm();
         }
 
@@ -727,7 +780,7 @@ async fn register_authenticated_peer(
             }
             replaced_handle = tbl.by_id.remove(&existing_id);
             tbl.by_pubkey.remove(&handshake.public_key);
-        } else if tbl.by_id.len() + tbl.pending_inbound >= inner.config.max_peers {
+        } else if tbl.by_id.len() >= inner.config.max_peers {
             return Err(OverlayError::MaxPeersReached(inner.config.max_peers));
         }
 
@@ -764,27 +817,14 @@ async fn register_authenticated_peer(
 
     // Emit PeerConnected before releasing the peer session to read/emit messages.
     let mut manager_shutdown_rx = inner.shutdown_tx.subscribe();
-    let mut connected_ok = false;
-    loop {
-        if *manager_shutdown_rx.borrow() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = manager_shutdown_rx.changed() => {
-                if changed.is_err() || *manager_shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            permit = inner.event_tx.reserve() => {
-                if let Ok(permit) = permit {
-                    permit.send(OverlayEvent::PeerConnected(initial_info.clone()));
-                    connected_ok = true;
-                }
-                break;
-            }
-        }
-    }
+    let connected_ok = send_event_or_shutdown(
+        &inner.event_tx,
+        OverlayEvent::PeerConnected(initial_info.clone()),
+        None,
+        &mut manager_shutdown_rx,
+        false,
+    )
+    .await;
 
     if !connected_ok {
         handle.close();
@@ -820,4 +860,78 @@ async fn register_authenticated_peer(
     let _ = ready_tx.send(());
 
     Ok(peer_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{PingType, TMPing};
+    use xrpl_crypto::Seed;
+
+    #[tokio::test]
+    async fn send_to_is_non_blocking_when_write_queue_full() {
+        let (pk_a, sk_a) = Seed::from_passphrase("send-nb-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("send-nb-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.write_queue_capacity = 8;
+        let (node_a, _rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+
+        // Bind a raw listener and complete handshake without reading further frames so
+        // node_a's outbound write queue saturates against the TCP send buffer.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let (mut s, remote) = listener.accept().await.unwrap();
+            let local = s.local_addr().unwrap();
+            let hs = HandshakeConfig::new(pk_b, sk_b);
+            let _ = crate::handshake::perform_inbound_handshake(&mut s, local, remote, &hs)
+                .await
+                .unwrap();
+            // Hold socket open without reading until dropped.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            s
+        });
+
+        let peer_id = node_a.connect(peer_addr).await.unwrap();
+        let payload = PeerMessage::Unknown {
+            message_type: crate::framing::MessageType::MtLedgerData.as_u16(),
+            payload: vec![0xABu8; 64 * 1024],
+        };
+
+        let mut saw_full = false;
+        let res = tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..512 {
+                match node_a.send_to(peer_id, &payload).await {
+                    Ok(()) => {}
+                    Err(OverlayError::WriteQueueFull) => {
+                        saw_full = true;
+                        break;
+                    }
+                    Err(e) => panic!("unexpected send_to error: {e}"),
+                }
+            }
+            // Also verify a small ping returns WriteQueueFull immediately without blocking
+            let ping = PeerMessage::Ping(TMPing {
+                ping_type: PingType::PtPing,
+                seq: Some(1),
+                ping_time: None,
+                net_time: None,
+            });
+            assert!(matches!(
+                node_a.send_to(peer_id, &ping).await,
+                Err(OverlayError::WriteQueueFull)
+            ));
+        })
+        .await;
+        assert!(res.is_ok(), "send_to blocked instead of returning WriteQueueFull");
+        assert!(saw_full, "expected WriteQueueFull once write queue saturated");
+
+        srv_task.abort();
+        node_a.shutdown().await;
+    }
 }

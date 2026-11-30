@@ -22,6 +22,57 @@ pub const MAX_UNCOMPRESSED_PAYLOAD_LEN: usize = 0x03FF_FFFF;
 /// Maximum total `mtPING` frame size (`uncompressed_len + header_len <= 1_024` bytes).
 pub const MAX_PING_MESSAGE_SIZE: usize = 1_024;
 
+/// Returns the maximum permitted payload size in bytes for `msg_type`.
+///
+/// For [`MessageType::MtPing`], the `1 KiB` limit applies to header + payload (matching `rippled`).
+#[must_use]
+pub const fn max_payload_len(msg_type: MessageType) -> usize {
+    match msg_type {
+        MessageType::MtPing => MAX_PING_MESSAGE_SIZE,
+        MessageType::MtLedgerData
+        | MessageType::MtTransactions
+        | MessageType::MtGetObjects
+        | MessageType::MtReplayDeltaReq
+        | MessageType::MtReplayDeltaResponse => MAX_MESSAGE_SIZE,
+        MessageType::MtManifests
+        | MessageType::MtValidatorListCollection
+        | MessageType::MtTransaction
+        | MessageType::MtGetLedger
+        | MessageType::MtProofPathResponse
+        | MessageType::MtHaveTransactions => 1024 * 1024,
+        MessageType::MtHello
+        | MessageType::MtCluster
+        | MessageType::MtEndpoints
+        | MessageType::MtProposeLedger
+        | MessageType::MtStatusChange
+        | MessageType::MtHaveSet
+        | MessageType::MtValidation
+        | MessageType::MtSquelch
+        | MessageType::MtProofPathReq
+        | MessageType::Unknown(_) => 64 * 1024,
+    }
+}
+
+fn check_payload_len(
+    msg_type: MessageType,
+    payload_len: usize,
+    header_len: usize,
+) -> Result<(), OverlayError> {
+    let max = max_payload_len(msg_type);
+    let effective = if msg_type == MessageType::MtPing {
+        payload_len.saturating_add(header_len)
+    } else {
+        payload_len
+    };
+    if effective > max {
+        return Err(OverlayError::PayloadTooLarge {
+            size: effective,
+            max,
+        });
+    }
+    Ok(())
+}
+
 /// XRPL overlay protocol message type identifiers (`xrpl.proto` + legacy `MtHello`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageType {
@@ -215,26 +266,8 @@ pub fn try_decode_header(buf: &[u8]) -> Result<Option<FrameHeader>, OverlayError
         let message_type = MessageType::from_u16(u16::from_be_bytes([buf[4], buf[5]]));
         let uncompressed_len = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]) as usize;
 
-        if payload_len > MAX_MESSAGE_SIZE {
-            return Err(OverlayError::PayloadTooLarge {
-                size: payload_len,
-                max: MAX_MESSAGE_SIZE,
-            });
-        }
-        if uncompressed_len > MAX_MESSAGE_SIZE {
-            return Err(OverlayError::PayloadTooLarge {
-                size: uncompressed_len,
-                max: MAX_MESSAGE_SIZE,
-            });
-        }
-        if message_type == MessageType::MtPing
-            && uncompressed_len.saturating_add(COMPRESSED_HEADER_LEN) > MAX_PING_MESSAGE_SIZE
-        {
-            return Err(OverlayError::PayloadTooLarge {
-                size: uncompressed_len.saturating_add(COMPRESSED_HEADER_LEN),
-                max: MAX_PING_MESSAGE_SIZE,
-            });
-        }
+        check_payload_len(message_type, payload_len, COMPRESSED_HEADER_LEN)?;
+        check_payload_len(message_type, uncompressed_len, COMPRESSED_HEADER_LEN)?;
 
         return Ok(Some(FrameHeader {
             compressed: true,
@@ -258,20 +291,7 @@ pub fn try_decode_header(buf: &[u8]) -> Result<Option<FrameHeader>, OverlayError
     let payload_len = (u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0x03FF_FFFF) as usize;
     let message_type = MessageType::from_u16(u16::from_be_bytes([buf[4], buf[5]]));
 
-    if payload_len > MAX_MESSAGE_SIZE {
-        return Err(OverlayError::PayloadTooLarge {
-            size: payload_len,
-            max: MAX_MESSAGE_SIZE,
-        });
-    }
-    if message_type == MessageType::MtPing
-        && payload_len.saturating_add(HEADER_LEN) > MAX_PING_MESSAGE_SIZE
-    {
-        return Err(OverlayError::PayloadTooLarge {
-            size: payload_len.saturating_add(HEADER_LEN),
-            max: MAX_PING_MESSAGE_SIZE,
-        });
-    }
+    check_payload_len(message_type, payload_len, HEADER_LEN)?;
 
     Ok(Some(FrameHeader {
         compressed: false,
@@ -294,14 +314,7 @@ pub fn encode_frame(
             max: MAX_UNCOMPRESSED_PAYLOAD_LEN,
         });
     }
-    if message_type == MessageType::MtPing
-        && payload.len().saturating_add(HEADER_LEN) > MAX_PING_MESSAGE_SIZE
-    {
-        return Err(OverlayError::PayloadTooLarge {
-            size: payload.len().saturating_add(HEADER_LEN),
-            max: MAX_PING_MESSAGE_SIZE,
-        });
-    }
+    check_payload_len(message_type, payload.len(), HEADER_LEN)?;
 
     let len_u32 = payload.len() as u32;
     dst.reserve(HEADER_LEN + payload.len());
@@ -443,5 +456,42 @@ mod tests {
         assert_eq!(ty, MessageType::Unknown(999));
         assert_eq!(ty.as_u16(), 999);
         assert_eq!(body.as_ref(), b"future");
+    }
+
+    #[test]
+    fn per_message_type_payload_limits_enforced() {
+        assert_eq!(max_payload_len(MessageType::MtPing), 1_024);
+        assert_eq!(max_payload_len(MessageType::MtValidation), 64 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtTransaction), 1024 * 1024);
+        assert_eq!(max_payload_len(MessageType::MtLedgerData), MAX_MESSAGE_SIZE);
+        assert_eq!(max_payload_len(MessageType::Unknown(999)), 64 * 1024);
+
+        // Header claiming 64 KiB + 1 for MtValidation rejected before buffering body
+        let over_64k = (64 * 1024u32 + 1).to_be_bytes();
+        let mut hdr = [0u8; 6];
+        hdr[0..4].copy_from_slice(&over_64k);
+        hdr[4..6].copy_from_slice(&MessageType::MtValidation.as_u16().to_be_bytes());
+        assert!(matches!(
+            try_decode_header(&hdr).unwrap_err(),
+            OverlayError::PayloadTooLarge {
+                size: 65_537,
+                max: 65_536
+            }
+        ));
+
+        // Same size is accepted for MtTransaction (1 MiB cap) and MtLedgerData (64 MiB cap)
+        hdr[4..6].copy_from_slice(&MessageType::MtTransaction.as_u16().to_be_bytes());
+        assert!(try_decode_header(&hdr).unwrap().is_some());
+
+        // encode_frame also enforces per-type cap
+        let mut dst = BytesMut::new();
+        let big = vec![0u8; 64 * 1024 + 1];
+        assert!(matches!(
+            encode_frame(MessageType::MtStatusChange, &big, &mut dst).unwrap_err(),
+            OverlayError::PayloadTooLarge {
+                size: 65_537,
+                max: 65_536
+            }
+        ));
     }
 }

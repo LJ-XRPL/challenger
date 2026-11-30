@@ -126,7 +126,7 @@ pub(crate) struct PeerTable {
     pub(crate) next_id: u64,
     pub(crate) by_id: HashMap<PeerId, PeerHandle>,
     pub(crate) by_pubkey: HashMap<NodePublicKey, PeerId>,
-    pub(crate) pending_inbound: usize,
+    pub(crate) accepting_inbound: usize,
     pub(crate) local_closed_ledger: Option<Hash256>,
     pub(crate) local_previous_ledger: Option<Hash256>,
     pub(crate) local_ledger_seq: Option<u32>,
@@ -142,7 +142,7 @@ impl PeerTable {
             next_id: 1,
             by_id: HashMap::new(),
             by_pubkey: HashMap::new(),
-            pending_inbound: 0,
+            accepting_inbound: 0,
             local_closed_ledger: closed,
             local_previous_ledger: previous,
             local_ledger_seq: seq,
@@ -164,9 +164,10 @@ impl PeerHandle {
     }
 
     pub(crate) fn try_send_bytes(&self, frame: Bytes) -> Result<(), OverlayError> {
-        self.write_tx
-            .try_send(frame)
-            .map_err(|_| OverlayError::ChannelClosed)
+        self.write_tx.try_send(frame).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
+            mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
+        })
     }
 
     pub(crate) fn write_sender(&self) -> mpsc::Sender<Bytes> {
@@ -257,6 +258,8 @@ where
     (handle, initial_info, ready_tx, join)
 }
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_peer_session<S>(
     peer_id: PeerId,
@@ -282,8 +285,10 @@ async fn run_peer_session<S>(
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut writer_shutdown_rx = shutdown_rx.clone();
     let mut writer_mgr_shutdown_rx = manager_shutdown_rx.clone();
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<&'static str>();
 
     let writer_task = tokio::spawn(async move {
+        let mut exit_reason: Option<&'static str> = None;
         loop {
             if *writer_shutdown_rx.borrow() || *writer_mgr_shutdown_rx.borrow() {
                 break;
@@ -303,24 +308,33 @@ async fn run_peer_session<S>(
                     let Some(frame) = maybe_frame else {
                         break;
                     };
-                    if writer.write_all(&frame).await.is_err() {
-                        break;
-                    }
-                    // Coalesce immediately available frames before flushing.
-                    let mut write_failed = false;
-                    while let Ok(next) = write_rx.try_recv() {
-                        if writer.write_all(&next).await.is_err() {
-                            write_failed = true;
+                    let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
+                        writer.write_all(&frame).await?;
+                        // Coalesce immediately available frames before flushing.
+                        while let Ok(next) = write_rx.try_recv() {
+                            writer.write_all(&next).await?;
+                        }
+                        writer.flush().await
+                    })
+                    .await;
+                    match write_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            exit_reason = Some("write error");
                             break;
                         }
-                    }
-                    if write_failed || writer.flush().await.is_err() {
-                        break;
+                        Err(_) => {
+                            exit_reason = Some("write timeout");
+                            break;
+                        }
                     }
                 }
             }
         }
-        let _ = writer.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), writer.shutdown()).await;
+        if let Some(reason) = exit_reason {
+            let _ = writer_done_tx.send(reason);
+        }
     });
 
     let mut pending_ping: Option<(u32, Instant)> = None;
@@ -382,6 +396,10 @@ async fn run_peer_session<S>(
                     disconnect_reason = "local shutdown".to_owned();
                     break;
                 }
+            }
+            writer_res = &mut writer_done_rx => {
+                disconnect_reason = writer_res.unwrap_or("writer task exited").to_owned();
+                break;
             }
             read_res = reader.read_buf(&mut read_buf) => {
                 match read_res {
@@ -491,43 +509,78 @@ async fn finish_peer_session(
         let _ = writer_task.await;
     }
 
-    let mut event = Some(OverlayEvent::PeerDisconnected {
-        peer_id,
-        public_key: Some(public_key),
-        reason,
-    });
+    let _ = send_event_or_shutdown(
+        event_tx,
+        OverlayEvent::PeerDisconnected {
+            peer_id,
+            public_key: Some(public_key),
+            reason,
+        },
+        Some(shutdown_rx),
+        manager_shutdown_rx,
+        true,
+    )
+    .await;
+}
+
+/// Reserves a slot in `event_tx` and sends `event`, cancelling immediately if either
+/// shutdown watch fires. If `try_on_shutdown` is true, attempts a non-blocking `try_send`
+/// when cancelled by shutdown. Returns `true` if `event` was sent.
+pub(crate) async fn send_event_or_shutdown(
+    event_tx: &mpsc::Sender<OverlayEvent>,
+    event: OverlayEvent,
+    mut peer_shutdown_rx: Option<&mut watch::Receiver<bool>>,
+    manager_shutdown_rx: &mut watch::Receiver<bool>,
+    try_on_shutdown: bool,
+) -> bool {
+    let mut event = Some(event);
     loop {
-        if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
-            if let Some(ev) = event.take() {
-                let _ = event_tx.try_send(ev);
+        let peer_down = peer_shutdown_rx
+            .as_deref()
+            .is_some_and(|rx| *rx.borrow());
+        if peer_down || *manager_shutdown_rx.borrow() {
+            if try_on_shutdown {
+                if let Some(ev) = event.take() {
+                    return event_tx.try_send(ev).is_ok();
+                }
             }
-            break;
+            return false;
         }
         tokio::select! {
             biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    if let Some(ev) = event.take() {
-                        let _ = event_tx.try_send(ev);
+            changed = async {
+                match peer_shutdown_rx.as_deref_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+                    if try_on_shutdown {
+                        if let Some(ev) = event.take() {
+                            return event_tx.try_send(ev).is_ok();
+                        }
                     }
-                    break;
+                    return false;
                 }
             }
             changed = manager_shutdown_rx.changed() => {
                 if changed.is_err() || *manager_shutdown_rx.borrow() {
-                    if let Some(ev) = event.take() {
-                        let _ = event_tx.try_send(ev);
+                    if try_on_shutdown {
+                        if let Some(ev) = event.take() {
+                            return event_tx.try_send(ev).is_ok();
+                        }
                     }
-                    break;
+                    return false;
                 }
             }
             permit = event_tx.reserve() => {
                 if let Ok(permit) = permit {
                     if let Some(ev) = event.take() {
                         permit.send(ev);
+                        return true;
                     }
                 }
-                break;
+                return false;
             }
         }
     }
@@ -622,39 +675,23 @@ async fn process_buffered_frames(
             _ => {}
         }
 
-        let mut msg_opt = Some(msg);
-        loop {
+        if !send_event_or_shutdown(
+            event_tx,
+            OverlayEvent::Message {
+                peer_id,
+                public_key,
+                message: msg,
+            },
+            Some(shutdown_rx),
+            manager_shutdown_rx,
+            false,
+        )
+        .await
+        {
             if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
                 return Err("local shutdown".to_owned());
             }
-            tokio::select! {
-                biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        return Err("local shutdown".to_owned());
-                    }
-                }
-                changed = manager_shutdown_rx.changed() => {
-                    if changed.is_err() || *manager_shutdown_rx.borrow() {
-                        return Err("local shutdown".to_owned());
-                    }
-                }
-                permit = event_tx.reserve() => {
-                    match permit {
-                        Ok(permit) => {
-                            if let Some(message) = msg_opt.take() {
-                                permit.send(OverlayEvent::Message {
-                                    peer_id,
-                                    public_key,
-                                    message,
-                                });
-                            }
-                            break;
-                        }
-                        Err(_) => return Err("overlay event channel closed".to_owned()),
-                    }
-                }
-            }
+            return Err("overlay event channel closed".to_owned());
         }
     }
 }

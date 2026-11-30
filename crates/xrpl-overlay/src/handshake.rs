@@ -502,15 +502,12 @@ where
     Ok(HandshakeOutcome { peer, leftover })
 }
 
-/// Performs an inbound server HTTP/1.1 Upgrade handshake over `stream`.
-///
-/// Sends `HTTP/1.1 400 Bad Request` on invalid handshakes before returning `Err`.
-pub async fn perform_inbound_handshake<S>(
+pub(crate) async fn read_inbound_handshake_request<S>(
     stream: &mut S,
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
     config: &HandshakeConfig,
-) -> Result<HandshakeOutcome, OverlayError>
+) -> Result<(ProtocolVersion, HandshakeOutcome), OverlayError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -554,11 +551,40 @@ where
         }
     };
 
-    let resp = format_upgrade_response(config, negotiated, &peer.shared_cookie)?;
+    Ok((negotiated, HandshakeOutcome { peer, leftover }))
+}
+
+pub(crate) async fn write_inbound_upgrade_response<S>(
+    stream: &mut S,
+    config: &HandshakeConfig,
+    negotiated: ProtocolVersion,
+    shared_cookie: &Hash256,
+) -> Result<(), OverlayError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let resp = format_upgrade_response(config, negotiated, shared_cookie)?;
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
+    Ok(())
+}
 
-    Ok(HandshakeOutcome { peer, leftover })
+/// Performs an inbound server HTTP/1.1 Upgrade handshake over `stream`.
+///
+/// Sends `HTTP/1.1 400 Bad Request` on invalid handshakes before returning `Err`.
+pub async fn perform_inbound_handshake<S>(
+    stream: &mut S,
+    local_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    config: &HandshakeConfig,
+) -> Result<HandshakeOutcome, OverlayError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (negotiated, outcome) =
+        read_inbound_handshake_request(stream, local_addr, peer_addr, config).await?;
+    write_inbound_upgrade_response(stream, config, negotiated, &outcome.peer.shared_cookie).await?;
+    Ok(outcome)
 }
 
 /// Sends an `HTTP/1.1 503 Service Unavailable` JSON redirect response when peer slots are full.
@@ -958,6 +984,13 @@ fn verify_peer_headers(
         }
         Some(nid)
     } else {
+        if let Some(expected_nid) = config.network_id {
+            if expected_nid > 1024 {
+                return Err(OverlayError::Handshake(format!(
+                    "missing required Network-ID header (expected {expected_nid})"
+                )));
+            }
+        }
         None
     };
 
@@ -1619,5 +1652,54 @@ mod tests {
             perform_inbound_handshake(&mut ss2, addr_a, addr_b, &server_cfg).await,
             Err(OverlayError::Handshake(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn omitted_network_id_rejected_above_1024_and_allowed_for_mainnet() {
+        use xrpl_crypto::Seed;
+
+        let (pk_client, sk_client) = Seed::from_passphrase("nid-omit-client")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_server, sk_server) = Seed::from_passphrase("nid-omit-server")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let addr_a: SocketAddr = "127.0.0.1:51235".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let cookie = derive_tcp_session_cookie(addr_a, addr_b);
+        let sig = sign_session_cookie(&sk_client, &cookie).unwrap();
+        let now = ripple_epoch_now();
+
+        let req_no_nid = format!(
+            "GET / HTTP/1.1\r\n\
+             Upgrade: XRPL/2.2\r\n\
+             Connection: Upgrade\r\n\
+             Connect-As: Peer\r\n\
+             Public-Key: {pk_client}\r\n\
+             Session-Signature: {sig}\r\n\
+             Network-Time: {now}\r\n\r\n"
+        );
+
+        // Custom network (> 1024) must reject peer omitting Network-ID
+        let mut custom_cfg = HandshakeConfig::new(pk_server, sk_server.clone());
+        custom_cfg.network_id = Some(21337);
+        let (mut cs1, mut ss1) = tokio::io::duplex(4096);
+        cs1.write_all(req_no_nid.as_bytes()).await.unwrap();
+        cs1.flush().await.unwrap();
+        assert!(matches!(
+            perform_inbound_handshake(&mut ss1, addr_a, addr_b, &custom_cfg).await,
+            Err(OverlayError::Handshake(ref m)) if m.contains("missing required Network-ID")
+        ));
+
+        // Mainnet (0) allows omitting Network-ID for legacy compatibility
+        let mut main_cfg = HandshakeConfig::new(pk_server, sk_server);
+        main_cfg.network_id = Some(0);
+        let (mut cs2, mut ss2) = tokio::io::duplex(4096);
+        cs2.write_all(req_no_nid.as_bytes()).await.unwrap();
+        cs2.flush().await.unwrap();
+        let ok = perform_inbound_handshake(&mut ss2, addr_a, addr_b, &main_cfg)
+            .await
+            .unwrap();
+        assert_eq!(ok.peer.network_id, None);
     }
 }

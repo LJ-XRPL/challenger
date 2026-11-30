@@ -77,6 +77,10 @@ pub enum OverlayError {
     #[error("channel closed")]
     ChannelClosed,
 
+    /// Peer outbound write queue is full (non-blocking send rejected).
+    #[error("peer write queue full")]
+    WriteQueueFull,
+
     /// Operation timed out.
     #[error("operation timed out: {0}")]
     Timeout(&'static str),

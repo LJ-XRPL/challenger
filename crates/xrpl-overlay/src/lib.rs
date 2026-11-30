@@ -13,7 +13,7 @@ pub mod wire;
 
 pub use error::OverlayError;
 pub use framing::{
-    encode_frame, try_decode_frame, try_decode_header, FrameHeader, MessageType,
+    encode_frame, max_payload_len, try_decode_frame, try_decode_header, FrameHeader, MessageType,
     COMPRESSED_HEADER_LEN, HEADER_LEN, MAX_MESSAGE_SIZE, MAX_PING_MESSAGE_SIZE,
     MAX_UNCOMPRESSED_PAYLOAD_LEN,
 };
