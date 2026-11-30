@@ -917,7 +917,12 @@ fn create_new_lp_trustline_reserve_ok(
         return Ok(true);
     }
     let liq = xrp_liquid_apply(view, lp_acct, 1)?;
-    Ok(liq >= xrp_spent_drops)
+    if xrp_spent_drops == 0 {
+        // Matches `AMMDeposit.cpp`: `if (xrpLiquid(view, account, 1) <= beast::kZero) return tecINSUF_RESERVE_LINE`.
+        Ok(liq > 0)
+    } else {
+        Ok(liq >= xrp_spent_drops)
+    }
 }
 
 // ---------------------------------------------------------------------------
