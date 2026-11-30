@@ -692,18 +692,65 @@ impl LedgerManager {
 
         let (max_seq, max_hash, mut header, tx_map, seq_to_hash, validated_seqs) =
             if let Some((val_seq, val_hash)) = validated_tip {
-                let (mut hdr, tx_map) = load_ledger_header_and_tx_map(store.as_ref(), &val_hash.0)?
-                    .ok_or_else(|| {
-                        ValidatorError::Database(format!(
-                            "persisted validated ledger seq {val_seq} ({val_hash}) is missing from NodeStore"
-                        ))
-                    })?;
-                if hdr.ledger_seq != val_seq {
-                    return Err(ValidatorError::Database(format!(
-                        "persisted validated ledger seq mismatch: expected {val_seq}, found {}",
-                        hdr.ledger_seq
-                    )));
-                }
+                let loaded = match load_ledger_header_and_tx_map(store.as_ref(), &val_hash.0) {
+                    Ok(Some((hdr, tm))) if hdr.ledger_seq == val_seq => Some((val_seq, val_hash, hdr, tm)),
+                    other => {
+                        if let Some(flat_lock) = &flat {
+                            if let Ok(g) = flat_lock.lock() {
+                                let flat_seq = g.latest_seq();
+                                if let Some(raw_hdr) = (flat_seq > 0).then(|| g.header_at(flat_seq)).flatten() {
+                                    if let Ok(flat_hdr) = LedgerHeader::decode_raw(raw_hdr, false) {
+                                        if flat_hdr.ledger_seq == flat_seq
+                                            && g.root_at(flat_seq) == Some(flat_hdr.account_hash)
+                                        {
+                                            let flat_hash = flat_hdr.hash256();
+                                            tracing::warn!(
+                                                validated_seq = val_seq,
+                                                bonneville_seq = flat_seq,
+                                                hash = %flat_hash,
+                                                "validated.dat tip unavailable in NodeStore; booting from Bonneville latest retained ledger"
+                                            );
+                                            let flat_tx_map = load_ledger_header_and_tx_map(
+                                                store.as_ref(),
+                                                &flat_hash.0,
+                                            )
+                                            .ok()
+                                            .flatten()
+                                            .map(|(_, tm)| tm)
+                                            .unwrap_or_else(|| {
+                                                let mut m = SHAMap::new(SHAMapKind::TransactionWithMeta);
+                                                m.set_immutable();
+                                                m
+                                            });
+                                            Some((flat_seq, flat_hash, flat_hdr, flat_tx_map))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                        .or_else(|| {
+                            if let Err(ref e) = other {
+                                tracing::error!(error = %e, "failed to load validated tip from NodeStore");
+                            }
+                            None
+                        })
+                    }
+                };
+                let (val_seq, val_hash, mut hdr, tx_map) = loaded.ok_or_else(|| {
+                    ValidatorError::Database(format!(
+                        "persisted validated ledger seq {val_seq} ({val_hash}) is missing from NodeStore and Bonneville"
+                    ))
+                })?;
                 hdr.accepted = true;
                 hdr.validated = true;
 
