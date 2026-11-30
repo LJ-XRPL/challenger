@@ -844,13 +844,126 @@ pub fn is_mpt_individual_frozen(
         .is_some_and(|sle| sle.is_flag(crate::flags::lsf_mptoken::LSF_MPT_LOCKED)))
 }
 
-/// Returns `true` if `mpt_id` is globally locked on the issuance or individually locked on `holder`.
+/// Maximum recursion depth for vault-share underlying asset freeze checks
+/// (`rippled` `kMaxAssetCheckDepth = 10`).
+const MAX_ASSET_CHECK_DEPTH: u8 = 10;
+
+/// Derives the underlying [`Issue`] from a vault share's `sfReferenceHolding` SLE
+/// (`MPToken` or `RippleState`), matching `rippled`'s `assetOfHolding`.
+fn asset_of_holding(vault_pseudo: &AccountId, sle_holding: &STObject) -> Option<Issue> {
+    let letype = sle_holding
+        .get_u16(&sf::LEDGER_ENTRY_TYPE)
+        .and_then(LedgerEntryType::from_u16);
+    match letype {
+        Some(LedgerEntryType::MPToken) => sle_holding
+            .get_h192(&sf::MPTOKEN_ISSUANCE_ID)
+            .map(|id| Issue::Mpt { mpt_id: id.0 }),
+        Some(LedgerEntryType::RippleState) => {
+            let low = sle_holding.get_amount(&sf::LOW_LIMIT)?;
+            let high = sle_holding.get_amount(&sf::HIGH_LIMIT)?;
+            let (STAmount::Iou {
+                currency,
+                issuer: low_issuer,
+                ..
+            }, STAmount::Iou {
+                issuer: high_issuer,
+                ..
+            }) = (low, high)
+            else {
+                return None;
+            };
+            let iou_issuer = if low_issuer != *vault_pseudo {
+                low_issuer
+            } else {
+                high_issuer
+            };
+            Some(Issue::Iou {
+                currency,
+                issuer: iou_issuer,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Checks if a vault share MPT is frozen because its vault's underlying asset is frozen
+/// for either the vault pseudo-account or `holder` (`rippled` `isVaultPseudoAccountFrozen`).
+fn is_vault_pseudo_account_frozen(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    mpt_id: &[u8; 24],
+    depth: u8,
+) -> Result<bool, TxEngineError> {
+    if !view.rules().enabled(&feature_ids::SINGLE_ASSET_VAULT) {
+        return Ok(false);
+    }
+    if depth >= MAX_ASSET_CHECK_DEPTH {
+        return Ok(true);
+    }
+    let Some(sle_issuance) = view.read(&Keylet::mptoken_issuance(mpt_id))? else {
+        return Ok(false);
+    };
+    let Some(issuer) = sle_issuance.get_account(&sf::ISSUER) else {
+        return Ok(false);
+    };
+    let underlying = if let Some(ref_holding) = sle_issuance.get_h256(&sf::REFERENCE_HOLDING) {
+        let Some(sle_holding) = view.read(&Keylet::unchecked(ref_holding))? else {
+            return Ok(false);
+        };
+        let Some(issue) = asset_of_holding(&issuer, &sle_holding) else {
+            return Ok(false);
+        };
+        issue
+    } else {
+        let Some(mpt_issuer) = view.read(&Keylet::account(&issuer))? else {
+            return Ok(false);
+        };
+        let Some(vault_id) = mpt_issuer.get_h256(&sf::VAULT_ID) else {
+            return Ok(false);
+        };
+        let Some(vault) = view.read(&Keylet::unchecked(vault_id))? else {
+            return Ok(false);
+        };
+        let Some(issue) = vault.get_issue(&sf::ASSET) else {
+            return Ok(false);
+        };
+        issue
+    };
+
+    match underlying {
+        Issue::Xrp => Ok(false),
+        Issue::Iou {
+            currency,
+            issuer: iou_issuer,
+        } => Ok(is_global_frozen(view, &iou_issuer)?
+            || is_individual_frozen(view, &issuer, &currency, &iou_issuer)?
+            || is_individual_frozen(view, holder, &currency, &iou_issuer)?),
+        Issue::Mpt { mpt_id: inner_id } => {
+            Ok(is_mpt_frozen_depth(view, &issuer, &inner_id, depth + 1)?
+                || is_mpt_frozen_depth(view, holder, &inner_id, depth + 1)?)
+        }
+    }
+}
+
+fn is_mpt_frozen_depth(
+    view: &dyn ReadView,
+    holder: &AccountId,
+    mpt_id: &[u8; 24],
+    depth: u8,
+) -> Result<bool, TxEngineError> {
+    Ok(is_mpt_global_frozen(view, mpt_id)?
+        || is_mpt_individual_frozen(view, holder, mpt_id)?
+        || is_vault_pseudo_account_frozen(view, holder, mpt_id, depth)?)
+}
+
+/// Returns `true` if `mpt_id` is globally locked on the issuance, individually locked on `holder`,
+/// or a vault share whose underlying asset is frozen for the vault pseudo-account or `holder`.
 pub fn is_mpt_frozen(
     view: &dyn ReadView,
     holder: &AccountId,
     mpt_id: &[u8; 24],
 ) -> Result<bool, TxEngineError> {
-    Ok(is_mpt_global_frozen(view, mpt_id)? || is_mpt_individual_frozen(view, holder, mpt_id)?)
+    is_mpt_frozen_depth(view, holder, mpt_id, 0)
 }
 
 /// Verifies whether `holder` is authorized to hold/receive `mpt_id` (`MPTokenHelpers::requireAuth`).
