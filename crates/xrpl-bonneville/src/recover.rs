@@ -221,13 +221,21 @@ impl FlatState {
             self.drop_oldest();
         }
 
+        let ckpt_root = self.root_hash();
+        let ckpt_idx = entries
+            .iter()
+            .position(|e| e.kind != KIND_BULK_START && e.seq == ckpt_seq && e.root == ckpt_root);
         let mut kept: Vec<Entry> = Vec::new();
         let mut later: Vec<Entry> = Vec::new();
-        for e in entries {
+        for (idx, e) in entries.into_iter().enumerate() {
             if e.kind == KIND_BULK_START {
                 continue;
             }
-            if e.seq <= ckpt_seq {
+            let is_kept = match ckpt_idx {
+                Some(ci) => idx <= ci,
+                None => e.seq <= ckpt_seq,
+            };
+            if is_kept {
                 kept.push(e);
             } else {
                 later.push(e);
