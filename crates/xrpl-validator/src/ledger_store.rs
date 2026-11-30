@@ -833,10 +833,6 @@ impl LedgerManager {
                         root_hash: header.account_hash,
                     }) as Arc<dyn StateBacking>);
                 }
-                // Check if FileNodeStore has the state root; if not, boot from Bonneville's latest.
-                if store.contains(&header.account_hash).unwrap_or(false) {
-                    return None;
-                }
                 let flat_seq = g.latest_seq();
                 if flat_seq == 0 {
                     return None;
