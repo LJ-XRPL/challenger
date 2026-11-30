@@ -15,9 +15,11 @@
 //! immutable once hashed (path copying), which is what lets many ledger versions
 //! share them. Freed entries are chained through an intrusive free list.
 
+use std::sync::Arc;
+
 use crate::log::Loc;
-use crate::util::{le_u16, le_u32, le_u64};
-use crate::Hash;
+use crate::util::{le_u16, le_u32, le_u64, mask_key, nibble, set_nibble};
+use crate::{Hash, Key};
 
 /// "No node" reference.
 pub(crate) const NIL: u32 = u32::MAX;
@@ -42,15 +44,37 @@ pub(crate) enum Slot {
     Inner(u32),
 }
 
-/// Fixed-size-entry slab stored in equally sized chunks (no reallocation on growth).
+/// Fixed-size-entry slab stored in equally sized CoW chunks (no reallocation on growth).
 pub(crate) struct Slab {
     entry: usize,
     shift: u32,
     max_len: u32,
-    chunks: Vec<Box<[u8]>>,
+    chunks: Vec<Arc<Vec<u8>>>,
     len: u32,
     free_head: u32,
     free_count: u32,
+}
+
+/// Immutable point-in-time view of a [`Slab`]'s chunk table.
+#[derive(Clone)]
+pub(crate) struct SlabSnapshot {
+    entry: usize,
+    shift: u32,
+    chunks: Arc<[Arc<Vec<u8>>]>,
+}
+
+impl SlabSnapshot {
+    #[inline]
+    fn chunk_entries(&self) -> usize {
+        1usize << self.shift
+    }
+
+    #[inline]
+    pub(crate) fn slot(&self, idx: u32) -> &[u8] {
+        let chunk = &self.chunks[(idx >> self.shift) as usize];
+        let off = (idx as usize & (self.chunk_entries() - 1)) * self.entry;
+        &chunk[off..off + self.entry]
+    }
 }
 
 /// Serializable description of a slab (checkpoint metadata).
@@ -96,9 +120,17 @@ impl Slab {
     fn slot_mut(&mut self, idx: u32) -> &mut [u8] {
         let entries = self.chunk_entries();
         let entry = self.entry;
-        let chunk = &mut self.chunks[(idx >> self.shift) as usize];
+        let chunk = Arc::make_mut(&mut self.chunks[(idx >> self.shift) as usize]);
         let off = (idx as usize & (entries - 1)) * entry;
         &mut chunk[off..off + entry]
+    }
+
+    pub(crate) fn snapshot(&self) -> SlabSnapshot {
+        SlabSnapshot {
+            entry: self.entry,
+            shift: self.shift,
+            chunks: Arc::from(self.chunks.as_slice()),
+        }
     }
 
     fn alloc(&mut self) -> u32 {
@@ -116,8 +148,7 @@ impl Slab {
             self.entry
         );
         if (idx >> self.shift) as usize == self.chunks.len() {
-            self.chunks
-                .push(vec![0u8; self.chunk_bytes()].into_boxed_slice());
+            self.chunks.push(Arc::new(vec![0u8; self.chunk_bytes()]));
         }
         self.len += 1;
         idx
@@ -152,7 +183,7 @@ impl Slab {
     /// Bytes of RAM held by this slab (whole chunks plus the chunk table).
     pub(crate) fn capacity_bytes(&self) -> u64 {
         (self.chunks.len() * self.chunk_bytes()
-            + self.chunks.capacity() * std::mem::size_of::<Box<[u8]>>()) as u64
+            + self.chunks.capacity() * std::mem::size_of::<Arc<Vec<u8>>>()) as u64
     }
 
     pub(crate) fn meta(&self) -> SlabMeta {
@@ -196,10 +227,10 @@ impl Slab {
         let n_chunks = (meta.len as usize).div_ceil(per);
         self.chunks.reserve_exact(n_chunks);
         for i in 0..n_chunks {
-            let mut chunk = vec![0u8; self.chunk_bytes()].into_boxed_slice();
+            let mut chunk = vec![0u8; self.chunk_bytes()];
             let used = self.used_in_chunk(i, meta.len) * self.entry;
             fill(&mut chunk[..used])?;
-            self.chunks.push(chunk);
+            self.chunks.push(Arc::new(chunk));
         }
         Ok(())
     }
@@ -292,6 +323,143 @@ impl InnerView<'_> {
     }
 }
 
+/// Immutable point-in-time view of an [`Arena`] for lock-free concurrent reads.
+#[derive(Clone)]
+pub(crate) struct ArenaSnapshot {
+    leaves: SlabSnapshot,
+    inner: [SlabSnapshot; 16],
+}
+
+impl ArenaSnapshot {
+    #[inline]
+    pub(crate) fn leaf_loc(&self, l: u32) -> Loc {
+        Loc(le_u64(&self.leaves.slot(l)[32..40]))
+    }
+
+    #[inline]
+    pub(crate) fn inner(&self, n: u32) -> InnerView<'_> {
+        InnerView(self.inner[(n >> CLASS_SHIFT) as usize].slot(n & INDEX_MASK))
+    }
+
+    #[inline]
+    pub(crate) fn find_leaf(&self, root: u32, key: &Key) -> Option<u32> {
+        if root == NIL {
+            return None;
+        }
+        let mut node = root;
+        let mut depth = 0usize;
+        loop {
+            match self.inner(node).branch(nibble(key, depth)) {
+                Slot::Empty => return None,
+                Slot::Leaf(l) => return Some(l),
+                Slot::Inner(n) => {
+                    node = n;
+                    depth += 1;
+                }
+            }
+        }
+    }
+
+    fn first_leaf(&self, mut slot: Slot, prefix: &mut Key, mut depth: usize) -> (u32, usize) {
+        loop {
+            match slot {
+                Slot::Leaf(l) => return (l, depth),
+                Slot::Inner(n) => {
+                    let view = self.inner(n);
+                    let b = view.mask().trailing_zeros() as usize;
+                    set_nibble(prefix, depth, b);
+                    depth += 1;
+                    slot = view.branch(b);
+                }
+                Slot::Empty => unreachable!("inner nodes always have a child"),
+            }
+        }
+    }
+
+    pub(crate) fn succ<E>(
+        &self,
+        root: u32,
+        key: &Key,
+        limit: Option<&Key>,
+        mut read_key: impl FnMut(u32) -> Result<Key, E>,
+    ) -> Result<Option<Key>, E> {
+        if root == NIL {
+            return Ok(None);
+        }
+        let below_limit = |k: Key| match limit {
+            Some(l) if k >= *l => None,
+            _ => Some(k),
+        };
+        let mut stack = [NIL; 64];
+        let mut sp = 0usize;
+        let mut node = root;
+        loop {
+            stack[sp] = node;
+            sp += 1;
+            match self.inner(node).branch(nibble(key, sp - 1)) {
+                Slot::Empty => break,
+                Slot::Leaf(l) => {
+                    let k = read_key(l)?;
+                    if k > *key {
+                        return Ok(below_limit(k));
+                    }
+                    break;
+                }
+                Slot::Inner(n) => node = n,
+            }
+        }
+        while sp > 0 {
+            sp -= 1;
+            let depth = sp;
+            let view = self.inner(stack[sp]);
+            let taken = nibble(key, depth) as u32;
+            let higher = u32::from(view.mask()) & !((1u32 << (taken + 1)) - 1);
+            if higher == 0 {
+                continue;
+            }
+            let b = higher.trailing_zeros() as usize;
+            let mut prefix = mask_key(depth, key);
+            set_nibble(&mut prefix, depth, b);
+            let (leaf, leaf_depth) = self.first_leaf(view.branch(b), &mut prefix, depth + 1);
+            if let Some(l) = limit {
+                if mask_key(leaf_depth, l) < prefix {
+                    return Ok(None);
+                }
+            }
+            return Ok(below_limit(read_key(leaf)?));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn visit_leaves<E>(
+        &self,
+        root: u32,
+        mut f: impl FnMut(u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if root == NIL {
+            return Ok(());
+        }
+        let mut stack = Vec::with_capacity(64);
+        stack.push(Slot::Inner(root));
+        while let Some(slot) = stack.pop() {
+            match slot {
+                Slot::Empty => {}
+                Slot::Leaf(l) => f(l)?,
+                Slot::Inner(n) => {
+                    let view = self.inner(n);
+                    let expanded = view.expand();
+                    for b in (0..16).rev() {
+                        if expanded[b] != Slot::Empty {
+                            stack.push(expanded[b]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// All tree nodes of every retained ledger version.
 pub(crate) struct Arena {
     pub(crate) leaves: Slab,
@@ -305,6 +473,13 @@ impl Arena {
             inner: std::array::from_fn(|i| {
                 Slab::new(INNER_HEADER + 4 * (i + 1), INNER_CHUNK_SHIFT, INDEX_MASK)
             }),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ArenaSnapshot {
+        ArenaSnapshot {
+            leaves: self.leaves.snapshot(),
+            inner: std::array::from_fn(|i| self.inner[i].snapshot()),
         }
     }
 

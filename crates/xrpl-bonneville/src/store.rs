@@ -5,11 +5,12 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use xrpl_shamap::{compute_leaf_hash, SHAMapKind};
 
-use crate::arena::{Arena, Slot, NIL};
+use crate::arena::{Arena, ArenaSnapshot, Slot, NIL};
 use crate::checkpoint::CHECKPOINT_FILE;
 use crate::error::FlatStateError;
 use crate::hashindex::{HashIndex, Indexed};
@@ -18,8 +19,8 @@ use crate::journal::{
     KIND_LEDGER,
 };
 use crate::log::{
-    encode_record, list_segment_files, padded_len, Loc, Log, FLAG_TOMBSTONE, MAX_BLOB_LEN,
-    MAX_SEGMENT_BYTES, SEG_HEADER_LEN,
+    encode_record, list_segment_files, padded_len, Loc, Log, SegmentTable, FLAG_TOMBSTONE,
+    MAX_BLOB_LEN, MAX_SEGMENT_BYTES, SEG_HEADER_LEN,
 };
 use crate::tree::{Built, BulkBuilder, LeafOp, UpdateOut};
 use crate::util::{mask_key, remove_if_exists};
@@ -62,6 +63,125 @@ pub(crate) struct Version {
     pub created_leaf: Vec<u32>,
 }
 
+/// Immutable, lock-free point-in-time snapshot of a retained Bonneville ledger version.
+///
+/// Holds `Arc`-owned copy-on-write arena pages and `Arc<SegmentHandle>` file references so
+/// concurrent readers never acquire `Mutex<FlatState>` and remain completely isolated from
+/// subsequent ledger commits and segment compaction.
+pub struct StateSnapshot {
+    seq: u32,
+    root: u32,
+    root_hash: Hash,
+    header: Arc<[u8]>,
+    arena: ArenaSnapshot,
+    segments: Arc<SegmentTable>,
+}
+
+impl std::fmt::Debug for StateSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateSnapshot")
+            .field("seq", &self.seq)
+            .field("root_hash", &self.root_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StateSnapshot {
+    /// Ledger sequence of this snapshot.
+    #[must_use]
+    pub const fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    /// Canonical SHAMap state root hash of this snapshot.
+    #[must_use]
+    pub const fn root_hash(&self) -> Hash {
+        self.root_hash
+    }
+
+    /// Raw ledger header bytes stored for this snapshot.
+    #[must_use]
+    pub fn header(&self) -> &[u8] {
+        &self.header
+    }
+
+    /// Lock-free point lookup of `key` in this immutable snapshot.
+    pub fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, FlatStateError> {
+        let Some(leaf) = self.arena.find_leaf(self.root, key) else {
+            return Ok(None);
+        };
+        let rec = self.segments.read(self.arena.leaf_loc(leaf))?;
+        if rec.key != *key {
+            return Ok(None);
+        }
+        if rec.is_tombstone() {
+            return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+        }
+        Ok(Some(rec.into_blob()))
+    }
+
+    /// Lock-free successor lookup (`ReadView::succ`): smallest key strictly greater than
+    /// `key` and (when `limit` is given) strictly less than `limit`.
+    pub fn succ(&self, key: &Key, limit: Option<&Key>) -> Result<Option<Key>, FlatStateError> {
+        self.arena.succ(self.root, key, limit, |leaf| {
+            Ok(self.segments.read(self.arena.leaf_loc(leaf))?.key)
+        })
+    }
+
+    /// Visits every leaf `(key, blob)` in ascending key order.
+    pub fn visit_leaves(
+        &self,
+        mut f: impl FnMut(Key, Vec<u8>) -> Result<(), FlatStateError>,
+    ) -> Result<(), FlatStateError> {
+        self.arena.visit_leaves(self.root, |leaf| {
+            let rec = self.segments.read(self.arena.leaf_loc(leaf))?;
+            if rec.is_tombstone() {
+                return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+            }
+            let key = rec.key;
+            f(key, rec.into_blob())
+        })
+    }
+
+    /// Returns up to `limit` `(key, blob)` entries strictly after `marker` (or from the
+    /// start of the tree when `marker` is `None`), plus a boolean indicating whether
+    /// additional entries follow.
+    pub fn iter_leaves_after(
+        &self,
+        marker: Option<&Key>,
+        limit: usize,
+    ) -> Result<(Vec<(Key, Vec<u8>)>, bool), FlatStateError> {
+        if self.root == NIL || limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let mut entries = Vec::with_capacity(limit.min(256));
+        let mut cursor = if let Some(m) = marker {
+            self.succ(m, None)?
+        } else {
+            let zero = [0u8; 32];
+            if let Some(blob) = self.get(&zero)? {
+                entries.push((zero, blob));
+                if entries.len() == limit {
+                    let has_more = self.succ(&zero, None)?.is_some();
+                    return Ok((entries, has_more));
+                }
+            }
+            self.succ(&zero, None)?
+        };
+        while let Some(key) = cursor {
+            if entries.len() == limit {
+                return Ok((entries, true));
+            }
+            let blob = self
+                .get(&key)?
+                .ok_or_else(|| FlatStateError::corrupt("succ returned missing leaf"))?;
+            entries.push((key, blob));
+            cursor = self.succ(&key, None)?;
+        }
+        Ok((entries, false))
+    }
+}
+
 /// Flat state store: append-only object log + in-RAM SHAMap-shaped hash tree.
 ///
 /// See the crate documentation for the data layout and guarantees. Reads take
@@ -79,6 +199,7 @@ pub struct FlatState {
     pub(crate) since_checkpoint: u32,
     pub(crate) checkpoint_seq: Option<u32>,
     pub(crate) checkpoint_bytes: u64,
+    pub(crate) compaction_gen: u64,
     pub(crate) recovery: RecoveryReport,
     /// Exclusive advisory lock on the directory, held for the store's lifetime.
     _lock: File,
@@ -164,6 +285,7 @@ impl FlatState {
             since_checkpoint: 0,
             checkpoint_seq: None,
             checkpoint_bytes: 0,
+            compaction_gen: 0,
             recovery: RecoveryReport::default(),
             _lock: lock,
         }
@@ -258,6 +380,40 @@ impl FlatState {
     /// Current append position of the object log as `(segment id, byte offset)`.
     pub fn log_position(&self) -> (u32, u64) {
         self.log.position()
+    }
+
+    /// Current compaction generation (incremented on every compaction commit or reseed).
+    #[must_use]
+    pub const fn compaction_generation(&self) -> u64 {
+        self.compaction_gen
+    }
+
+    /// Captures an immutable, lock-free [`StateSnapshot`] of the latest committed ledger.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Arc<StateSnapshot>> {
+        let v = self.latest()?;
+        Some(Arc::new(StateSnapshot {
+            seq: v.seq,
+            root: v.root,
+            root_hash: v.root_hash,
+            header: Arc::from(v.header.as_slice()),
+            arena: self.arena.snapshot(),
+            segments: self.log.snapshot(),
+        }))
+    }
+
+    /// Captures an immutable, lock-free [`StateSnapshot`] of retained ledger `seq`.
+    #[must_use]
+    pub fn snapshot_at(&self, seq: u32) -> Option<Arc<StateSnapshot>> {
+        let v = self.version(seq)?;
+        Some(Arc::new(StateSnapshot {
+            seq: v.seq,
+            root: v.root,
+            root_hash: v.root_hash,
+            header: Arc::from(v.header.as_slice()),
+            arena: self.arena.snapshot(),
+            segments: self.log.snapshot(),
+        }))
     }
 
     // ---- reads --------------------------------------------------------------
@@ -1378,6 +1534,7 @@ impl FlatState {
     /// Throws away all state and log segments, cutting the journal back to `journal_len`.
     pub(crate) fn reset_empty(&mut self, journal_len: u64) -> Result<(), FlatStateError> {
         self.arena.clear();
+        self.compaction_gen = self.compaction_gen.wrapping_add(1);
         self.versions.clear();
         self.index.clear();
         for id in self.log.ids() {

@@ -340,11 +340,11 @@ impl FlatState {
         let Some(seg) = self.log.seg(seg_id) else {
             return Ok(None);
         };
-        if seg.file.metadata()?.len() < end {
+        if seg.file().metadata()?.len() < end {
             return Ok(None);
         }
         let mut bytes = vec![0u8; (end - start) as usize];
-        seg.file.read_exact_at(&mut bytes, start)?;
+        seg.file().read_exact_at(&mut bytes, start)?;
         let mut records = Vec::new();
         let mut pos = 0usize;
         while pos < bytes.len() {
@@ -617,7 +617,7 @@ impl FlatState {
 
     fn scan_segment(&self, id: u32, target_seq: u32) -> Result<SegmentScan, FlatStateError> {
         let seg = self.log.seg(id).expect("listed segment");
-        let file_len = seg.file.metadata()?.len();
+        let file_len = seg.file().metadata()?.len();
         let mut scan = SegmentScan {
             id,
             records: Vec::new(),
@@ -625,7 +625,7 @@ impl FlatState {
             first_future: None,
             mixed: false,
         };
-        let end = scan_records(&seg.file, SEG_HEADER_LEN, file_len, |off, r| {
+        let end = scan_records(seg.file(), SEG_HEADER_LEN, file_len, |off, r| {
             if r.seq > target_seq {
                 scan.first_future.get_or_insert(off);
                 return Ok(());
@@ -762,7 +762,7 @@ impl FlatState {
             match self.log.seg(*id) {
                 Some(seg) => {
                     if *file_len > seg.len {
-                        seg.file.set_len(seg.len)?;
+                        seg.file().set_len(seg.len)?;
                     }
                 }
                 None => remove_if_exists(path)?,
@@ -770,7 +770,7 @@ impl FlatState {
         }
         if self.durable() {
             for seg in self.log.iter() {
-                seg.file.sync_data()?;
+                seg.file().sync_data()?;
             }
             self.journal.sync()?;
             sync_dir(&self.cfg.dir)?;

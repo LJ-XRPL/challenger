@@ -16,12 +16,17 @@
 //! all segments, which resets every `X` to the oldest retained ledger.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use xrpl_shamap::{compute_leaf_hash, SHAMapKind};
 
 use crate::error::FlatStateError;
 use crate::log::{
-    encode_record, padded_len, scan_records, segment_path, Loc, ScanEnd, SEG_HEADER_LEN,
+    encode_record, encode_segment_header, padded_len, scan_records, segment_path, Loc, ScanEnd,
+    Segment, SegmentHandle, SEG_HEADER_LEN,
 };
 use crate::store::FlatState;
 
@@ -227,7 +232,7 @@ impl FlatState {
         for &id in &sources {
             let (file, len) = {
                 let seg = self.log.seg(id).expect("source segment");
-                (seg.file.try_clone()?, seg.len)
+                (seg.file().try_clone()?, seg.len)
             };
             let end = scan_records(&file, SEG_HEADER_LEN, len, |off, r| {
                 if r.is_tombstone() {
@@ -287,14 +292,20 @@ impl FlatState {
             self.log.sync_dirty()?;
         }
 
-        // New layout first (checkpoint without the sources), then delete the old files.
+        // New layout first (checkpoint without the sources), then arm deferred unlink
+        // on the old segment handles so active StateSnapshot readers finish safely.
+        self.compaction_gen = self.compaction_gen.wrapping_add(1);
         let dir = self.cfg.dir.clone();
+        let mut retired = Vec::with_capacity(sources.len());
         for &id in &sources {
-            self.log.forget_segment(id);
+            if let Some(handle) = self.log.forget_segment(id) {
+                retired.push(handle);
+            }
         }
         self.checkpoint_with(Some(&remap), true)?;
-        for &id in &sources {
-            crate::util::remove_if_exists(&segment_path(&dir, id))?;
+        for handle in retired {
+            handle.mark_unlink_on_drop();
+            drop(handle);
         }
         if self.durable() {
             crate::journal::sync_dir(&dir)?;
@@ -303,5 +314,370 @@ impl FlatState {
         stats.log_bytes_after = self.log.total_bytes();
         stats.bytes_reclaimed = before.saturating_sub(stats.log_bytes_after);
         Ok(stats)
+    }
+
+    /// Begins a two-phase background-safe compaction pass.
+    ///
+    /// Seals the active segment and captures an immutable work plan ([`CompactionJob`])
+    /// holding `Arc<SegmentHandle>` references to the source segments and pre-reserved
+    /// output segment IDs. The returned job owns no reference to `FlatState` and can run
+    /// [`CompactionJob::execute`] completely off-lock on a background thread while
+    /// concurrent reads and subsequent `apply_ledger` commits proceed.
+    pub fn begin_compaction(
+        &mut self,
+        opts: CompactOptions,
+    ) -> Result<Option<CompactionJob>, FlatStateError> {
+        let Some(oldest) = self.versions.front().map(|v| v.seq) else {
+            return Ok(None);
+        };
+        let log_bytes_before = self.log.total_bytes();
+        let sealed = std::mem::replace(&mut self.log.active, 0);
+
+        let tomb_pressure = self.log.tomb_bytes() > log_bytes_before / 10;
+        let mut sources: Vec<(u32, Arc<SegmentHandle>, u64)> = Vec::new();
+        let mut segments_examined = 0u32;
+        for seg in self.log.iter() {
+            segments_examined += 1;
+            let payload = seg.len - SEG_HEADER_LEN;
+            let dead = payload.saturating_sub(seg.live_bytes + seg.tomb_bytes);
+            if payload == 0
+                || opts.force_all
+                || tomb_pressure
+                || dead as f64 >= opts.min_dead_ratio * payload as f64
+            {
+                sources.push((seg.id, Arc::clone(&seg.handle), seg.len));
+            }
+        }
+        if sources.is_empty() {
+            self.log.active = sealed;
+            return Ok(None);
+        }
+        let source_set: HashSet<u32> = sources.iter().map(|(id, _, _)| *id).collect();
+        let drop_tombstones_upto = self
+            .log
+            .iter()
+            .filter(|s| !source_set.contains(&s.id))
+            .map(|s| s.clean_seq)
+            .min()
+            .unwrap_or(u32::MAX)
+            .min(oldest);
+
+        let mut live: Vec<(Loc, u32)> = Vec::new();
+        {
+            let arena = &self.arena;
+            arena.for_each_leaf(|l| {
+                let loc = arena.leaf_loc(l);
+                if source_set.contains(&loc.seg()) {
+                    live.push((loc, l));
+                }
+            });
+        }
+        live.sort_unstable();
+
+        let mut wanted_undo: HashSet<Loc> = HashSet::new();
+        for e in self.journal.read_all()? {
+            if e.seq > oldest {
+                wanted_undo.extend(
+                    e.undo
+                        .iter()
+                        .map(|(_, loc)| *loc)
+                        .filter(|loc| !loc.is_none() && source_set.contains(&loc.seg())),
+                );
+            }
+        }
+
+        // Reserve enough contiguous segment IDs so background output never collides with
+        // concurrent `apply_ledger` segment rolls.
+        let reserve_count = (sources.len() as u32).saturating_add(2);
+        let first_out_id = self.log.reserve_segment_ids(reserve_count)?;
+
+        Ok(Some(CompactionJob {
+            generation: self.compaction_gen,
+            dir: self.cfg.dir.clone(),
+            segment_bytes: self.log.segment_bytes,
+            durable: self.durable(),
+            clean_seq: oldest,
+            drop_tombstones_upto,
+            first_out_id,
+            max_out_ids: reserve_count,
+            segments_examined,
+            log_bytes_before,
+            sources,
+            live,
+            wanted_undo,
+        }))
+    }
+
+    /// Atomically commits a completed background [`CompactionOutput`] after verifying its
+    /// compaction generation.
+    ///
+    /// Replacement leaf locations are applied through the copy-on-write arena so active
+    /// [`crate::StateSnapshot`] readers remain completely unaffected. Superseded segments
+    /// are marked for unlink-on-drop only after the durable replacement checkpoint completes.
+    pub fn commit_compaction(
+        &mut self,
+        output: CompactionOutput,
+    ) -> Result<CompactStats, FlatStateError> {
+        if output.generation != self.compaction_gen {
+            for seg in output.new_segments {
+                let _ = crate::util::remove_if_exists(&seg.path);
+            }
+            return Err(FlatStateError::invalid(format!(
+                "stale compaction generation {} (current {})",
+                output.generation, self.compaction_gen
+            )));
+        }
+
+        let before = self.log.total_bytes();
+        let mut live_by_new_seg: HashMap<u32, u64> = HashMap::new();
+        for seg in output.new_segments {
+            live_by_new_seg.insert(seg.id, seg.live_bytes);
+            self.log.attach_segment(Segment::new_prepared(
+                seg.id,
+                seg.file,
+                seg.path,
+                seg.len,
+                seg.clean_seq,
+                seg.live_bytes,
+                seg.tomb_bytes,
+                false,
+            ));
+        }
+
+        // Atomically repoint still-live leaves; leaves evicted while compaction ran are
+        // skipped and their bytes deducted from the new segment's live accounting.
+        for (leaf, old_loc, new_loc, size) in output.leaf_relocations {
+            if self.arena.is_valid_leaf_ref(leaf) && self.arena.leaf_loc(leaf) == old_loc {
+                if let Some(src) = self.log.seg_mut(old_loc.seg()) {
+                    src.live_bytes = src.live_bytes.saturating_sub(size);
+                }
+                self.arena.set_leaf_loc(leaf, new_loc);
+            } else if let Some(dst) = self.log.seg_mut(new_loc.seg()) {
+                dst.live_bytes = dst.live_bytes.saturating_sub(size);
+            }
+        }
+
+        self.compaction_gen = self.compaction_gen.wrapping_add(1);
+        let dir = self.cfg.dir.clone();
+        let mut retired = Vec::with_capacity(output.source_ids.len());
+        for id in &output.source_ids {
+            if let Some(handle) = self.log.forget_segment(*id) {
+                retired.push(handle);
+            }
+        }
+        if self.durable() {
+            self.log.sync_dirty()?;
+        }
+        self.checkpoint_with(Some(&output.undo_remap), true)?;
+        for handle in retired {
+            handle.mark_unlink_on_drop();
+            drop(handle);
+        }
+        if self.durable() {
+            crate::journal::sync_dir(&dir)?;
+        }
+
+        let mut stats = output.stats;
+        stats.segments_compacted = output.source_ids.len() as u32;
+        stats.log_bytes_before = before;
+        stats.log_bytes_after = self.log.total_bytes();
+        stats.bytes_reclaimed = before.saturating_sub(stats.log_bytes_after);
+        Ok(stats)
+    }
+}
+
+/// Self-contained background compaction job produced by [`FlatState::begin_compaction`].
+pub struct CompactionJob {
+    generation: u64,
+    dir: PathBuf,
+    segment_bytes: u64,
+    durable: bool,
+    clean_seq: u32,
+    drop_tombstones_upto: u32,
+    first_out_id: u32,
+    max_out_ids: u32,
+    segments_examined: u32,
+    log_bytes_before: u64,
+    sources: Vec<(u32, Arc<SegmentHandle>, u64)>,
+    live: Vec<(Loc, u32)>,
+    wanted_undo: HashSet<Loc>,
+}
+
+struct PreparedSegment {
+    id: u32,
+    path: PathBuf,
+    file: File,
+    len: u64,
+    clean_seq: u32,
+    live_bytes: u64,
+    tomb_bytes: u64,
+}
+
+/// Completed off-lock compaction output ready for [`FlatState::commit_compaction`].
+pub struct CompactionOutput {
+    generation: u64,
+    source_ids: Vec<u32>,
+    new_segments: Vec<PreparedSegment>,
+    leaf_relocations: Vec<(u32, Loc, Loc, u64)>,
+    undo_remap: HashMap<Loc, Loc>,
+    stats: CompactStats,
+}
+
+impl CompactionJob {
+    /// Executes segment rewriting off-lock on a background thread, emitting standard
+    /// crash-format `objects-NNNNNN.log` segments.
+    pub fn execute(self) -> Result<CompactionOutput, FlatStateError> {
+        let mut stats = CompactStats {
+            segments_examined: self.segments_examined,
+            log_bytes_before: self.log_bytes_before,
+            log_bytes_after: self.log_bytes_before,
+            ..CompactStats::default()
+        };
+        let mut next_out_offset = 0u32;
+        let mut new_segments: Vec<PreparedSegment> = Vec::new();
+        let mut buf: Vec<u8> = Vec::with_capacity(OUT_BUF + (1 << 16));
+        let mut buf_start = 0u64;
+        let mut leaf_relocations: Vec<(u32, Loc, Loc, u64)> = Vec::with_capacity(self.live.len());
+        let mut undo_remap: HashMap<Loc, Loc> = HashMap::with_capacity(self.wanted_undo.len());
+
+        let flush_active = |new_segments: &mut Vec<PreparedSegment>,
+                            buf: &mut Vec<u8>,
+                            buf_start: &mut u64|
+         -> Result<(), FlatStateError> {
+            if let Some(seg) = new_segments.last_mut() {
+                if !buf.is_empty() {
+                    seg.file.write_all_at(buf, *buf_start)?;
+                    *buf_start += buf.len() as u64;
+                    buf.clear();
+                }
+            }
+            Ok(())
+        };
+
+        let mut cursor = 0usize;
+        let result: Result<(), FlatStateError> = (|| {
+            for (id, handle, len) in &self.sources {
+                let end = scan_records(&handle.file, SEG_HEADER_LEN, *len, |off, r| {
+                    let mut append = |flags: u8,
+                                      key: &crate::Key,
+                                      seq: u32,
+                                      blob: &[u8],
+                                      is_tomb: bool|
+                     -> Result<Loc, FlatStateError> {
+                        let n = padded_len(blob.len());
+                        let need_roll = match new_segments.last() {
+                            None => true,
+                            Some(cur) => {
+                                cur.len + n as u64 > self.segment_bytes
+                                    && cur.len > SEG_HEADER_LEN
+                            }
+                        };
+                        if need_roll {
+                            flush_active(&mut new_segments, &mut buf, &mut buf_start)?;
+                            if next_out_offset >= self.max_out_ids {
+                                return Err(FlatStateError::Limit(
+                                    "background compaction exceeded reserved segment IDs".into(),
+                                ));
+                            }
+                            let seg_id = self.first_out_id + next_out_offset;
+                            next_out_offset += 1;
+                            let path = segment_path(&self.dir, seg_id);
+                            let file = OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .create(true)
+                                .truncate(true)
+                                .open(&path)?;
+                            file.write_all_at(
+                                &encode_segment_header(seg_id, self.clean_seq),
+                                0,
+                            )?;
+                            new_segments.push(PreparedSegment {
+                                id: seg_id,
+                                path,
+                                file,
+                                len: SEG_HEADER_LEN,
+                                clean_seq: self.clean_seq,
+                                live_bytes: 0,
+                                tomb_bytes: 0,
+                            });
+                            buf_start = SEG_HEADER_LEN;
+                        }
+                        let cur = new_segments.last_mut().expect("active output segment");
+                        encode_record(&mut buf, flags, key, seq, blob);
+                        let loc = Loc::new(cur.id, cur.len, n);
+                        cur.len += n as u64;
+                        if is_tomb {
+                            cur.tomb_bytes += n as u64;
+                        } else {
+                            cur.live_bytes += n as u64;
+                        }
+                        if buf.len() >= OUT_BUF {
+                            flush_active(&mut new_segments, &mut buf, &mut buf_start)?;
+                        }
+                        Ok(loc)
+                    };
+
+                    if r.is_tombstone() {
+                        if r.seq <= self.drop_tombstones_upto {
+                            stats.tombstones_dropped += 1;
+                        } else {
+                            append(r.flags, &r.key, r.seq, r.blob, true)?;
+                            stats.tombstones_kept += 1;
+                        }
+                    } else if cursor < self.live.len()
+                        && self.live[cursor].0.seg() == *id
+                        && self.live[cursor].0.off() == off
+                    {
+                        let old = self.live[cursor].0;
+                        let new = append(r.flags, &r.key, r.seq, r.blob, false)?;
+                        while cursor < self.live.len() && self.live[cursor].0 == old {
+                            leaf_relocations.push((
+                                self.live[cursor].1,
+                                old,
+                                new,
+                                r.padded_len as u64,
+                            ));
+                            cursor += 1;
+                        }
+                        if self.wanted_undo.contains(&old) {
+                            undo_remap.insert(old, new);
+                        }
+                        stats.records_moved += 1;
+                        stats.bytes_moved += r.padded_len as u64;
+                    }
+                    Ok(())
+                })?;
+                let missed = cursor < self.live.len() && self.live[cursor].0.seg() == *id;
+                if end != ScanEnd::Clean || missed {
+                    return Err(FlatStateError::corrupt(format!(
+                        "segment {id} could not be read in full during background compaction"
+                    )));
+                }
+            }
+            flush_active(&mut new_segments, &mut buf, &mut buf_start)?;
+            if self.durable {
+                for seg in &new_segments {
+                    seg.file.sync_data()?;
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            for seg in new_segments {
+                let _ = crate::util::remove_if_exists(&seg.path);
+            }
+            return Err(err);
+        }
+
+        Ok(CompactionOutput {
+            generation: self.generation,
+            source_ids: self.sources.into_iter().map(|(id, _, _)| id).collect(),
+            new_segments,
+            leaf_relocations,
+            undo_remap,
+            stats,
+        })
     }
 }

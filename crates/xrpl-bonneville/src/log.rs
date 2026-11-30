@@ -17,6 +17,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::error::FlatStateError;
 use crate::util::le_u32;
@@ -206,10 +207,124 @@ impl OwnedRecord {
     }
 }
 
+/// Shared handle to an open segment file.
+///
+/// Active [`crate::StateSnapshot`] instances hold `Arc<SegmentHandle>` references.
+/// Compaction marks superseded segments for reclamation only after the replacement
+/// checkpoint is durable; the underlying file is unlinked strictly when the final
+/// `Arc<SegmentHandle>` drops.
+pub(crate) struct SegmentHandle {
+    pub id: u32,
+    pub file: File,
+    path: PathBuf,
+    unlink_on_drop: AtomicBool,
+}
+
+impl SegmentHandle {
+    pub(crate) fn new(id: u32, file: File, path: PathBuf) -> Self {
+        Self {
+            id,
+            file,
+            path,
+            unlink_on_drop: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks this segment file to be unlinked when the last `Arc<SegmentHandle>` drops.
+    pub(crate) fn mark_unlink_on_drop(&self) {
+        self.unlink_on_drop.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for SegmentHandle {
+    fn drop(&mut self) {
+        if self.unlink_on_drop.load(Ordering::Acquire) {
+            let _ = crate::util::remove_if_exists(&self.path);
+        }
+    }
+}
+
+fn read_exact_from_file(
+    seg_id: u32,
+    file: &File,
+    seg_len: u64,
+    buf: &mut [u8],
+    off: u64,
+) -> Result<(), FlatStateError> {
+    if off + buf.len() as u64 > seg_len {
+        return Err(FlatStateError::corrupt(format!(
+            "read of {} bytes at offset {off} runs past the end of segment {seg_id} ({seg_len} bytes)",
+            buf.len(),
+        )));
+    }
+    file.read_exact_at(buf, off)?;
+    Ok(())
+}
+
+fn read_record_from_file(
+    seg_id: u32,
+    file: &File,
+    seg_len: u64,
+    loc: Loc,
+) -> Result<OwnedRecord, FlatStateError> {
+    let off = loc.off();
+    let total = match loc.len_hint() {
+        Some(n) => n,
+        None => {
+            let mut hdr = [0u8; REC_HEADER_LEN];
+            read_exact_from_file(seg_id, file, seg_len, &mut hdr, off)?;
+            let len = le_u32(&hdr[37..41]) as usize;
+            if len > MAX_BLOB_LEN {
+                return Err(FlatStateError::corrupt("record length out of range"));
+            }
+            padded_len(len)
+        }
+    };
+    let mut buf = vec![0u8; total];
+    read_exact_from_file(seg_id, file, seg_len, &mut buf, off)?;
+    match parse_record(&buf) {
+        Parsed::Record(r) if r.padded_len == total => {
+            let (flags, key, seq, blob_len) = (r.flags, r.key, r.seq, r.blob.len());
+            Ok(OwnedRecord {
+                buf,
+                flags,
+                key,
+                seq,
+                blob_len,
+            })
+        }
+        Parsed::Record(_) | Parsed::NeedMore(_) => Err(FlatStateError::corrupt(format!(
+            "record at segment {seg_id} offset {off} has an unexpected length",
+        ))),
+        Parsed::Bad(why) => Err(FlatStateError::corrupt(format!(
+            "record at segment {seg_id} offset {off}: {why}",
+        ))),
+    }
+}
+
+/// Immutable point-in-time table of open segment handles and their committed lengths.
+pub(crate) struct SegmentTable {
+    first_id: u32,
+    segs: Vec<Option<(Arc<SegmentHandle>, u64)>>,
+}
+
+impl SegmentTable {
+    pub(crate) fn read(&self, loc: Loc) -> Result<OwnedRecord, FlatStateError> {
+        let idx = loc.seg().checked_sub(self.first_id).map(|i| i as usize);
+        let (handle, len) = idx
+            .and_then(|i| self.segs.get(i))
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| {
+                FlatStateError::corrupt(format!("location points at missing segment {}", loc.seg()))
+            })?;
+        read_record_from_file(handle.id, &handle.file, *len, loc)
+    }
+}
+
 /// One open segment file plus its bookkeeping.
 pub(crate) struct Segment {
     pub id: u32,
-    pub file: File,
+    pub handle: Arc<SegmentHandle>,
     /// Committed length; bytes past it are not part of the store.
     pub len: u64,
     pub clean_seq: u32,
@@ -221,12 +336,38 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
+    pub(crate) fn new_prepared(
+        id: u32,
+        file: File,
+        path: PathBuf,
+        len: u64,
+        clean_seq: u32,
+        live_bytes: u64,
+        tomb_bytes: u64,
+        dirty: bool,
+    ) -> Self {
+        Self {
+            id,
+            handle: Arc::new(SegmentHandle::new(id, file, path)),
+            len,
+            clean_seq,
+            live_bytes,
+            tomb_bytes,
+            dirty: AtomicBool::new(dirty),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn file(&self) -> &File {
+        &self.handle.file
+    }
+
     fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Release);
     }
 }
 
-fn encode_segment_header(id: u32, clean_seq: u32) -> [u8; SEG_HEADER_LEN as usize] {
+pub(crate) fn encode_segment_header(id: u32, clean_seq: u32) -> [u8; SEG_HEADER_LEN as usize] {
     let mut h = [0u8; SEG_HEADER_LEN as usize];
     h[..8].copy_from_slice(SEG_MAGIC);
     h[8..12].copy_from_slice(&id.to_le_bytes());
@@ -340,6 +481,27 @@ impl Log {
         self.next_id = self.next_id.max(id + 1);
     }
 
+    /// Reserves `count` contiguous segment IDs for off-lock background compaction output.
+    pub(crate) fn reserve_segment_ids(&mut self, count: u32) -> Result<u32, FlatStateError> {
+        let start = self.next_id;
+        let end = start.checked_add(count).ok_or_else(|| {
+            FlatStateError::Limit(format!("segment id space exhausted ({MAX_SEGMENT_ID} segments)"))
+        })?;
+        if end > MAX_SEGMENT_ID {
+            return Err(FlatStateError::Limit(format!(
+                "segment id space exhausted ({MAX_SEGMENT_ID} segments)"
+            )));
+        }
+        self.next_id = end;
+        Ok(start)
+    }
+
+    /// Attaches a segment file created off-lock (e.g. by background compaction).
+    pub(crate) fn attach_segment(&mut self, seg: Segment) {
+        self.dir_dirty.store(true, Ordering::Release);
+        self.register(seg);
+    }
+
     /// Creates a fresh segment file and returns its id.
     pub(crate) fn create_segment(&mut self, clean_seq: u32) -> Result<u32, FlatStateError> {
         let id = self.next_id;
@@ -348,17 +510,18 @@ impl Log {
                 "segment id space exhausted ({MAX_SEGMENT_ID} segments)"
             )));
         }
+        let path = segment_path(&self.dir, id);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
-            .open(segment_path(&self.dir, id))?;
+            .open(&path)?;
         file.write_all_at(&encode_segment_header(id, clean_seq), 0)?;
         self.dir_dirty.store(true, Ordering::Release);
         let seg = Segment {
             id,
-            file,
+            handle: Arc::new(SegmentHandle::new(id, file, path)),
             len: SEG_HEADER_LEN,
             clean_seq,
             live_bytes: 0,
@@ -395,7 +558,7 @@ impl Log {
         }
         self.register(Segment {
             id,
-            file,
+            handle: Arc::new(SegmentHandle::new(id, file, path)),
             len,
             clean_seq,
             live_bytes,
@@ -442,8 +605,20 @@ impl Log {
             .seg(id)
             .ok_or_else(|| FlatStateError::corrupt(format!("segment {id} missing")))?;
         seg.mark_dirty();
-        seg.file.write_all_at(buf, off)?;
+        seg.file().write_all_at(buf, off)?;
         Ok(())
+    }
+
+    /// Captures an immutable snapshot of all open segment handles and their committed lengths.
+    pub(crate) fn snapshot(&self) -> Arc<SegmentTable> {
+        Arc::new(SegmentTable {
+            first_id: self.first_id,
+            segs: self
+                .segs
+                .iter()
+                .map(|slot| slot.as_ref().map(|s| (Arc::clone(&s.handle), s.len)))
+                .collect(),
+        })
     }
 
     /// Reads and validates the record at `loc`.
@@ -451,54 +626,7 @@ impl Log {
         let seg = self.seg(loc.seg()).ok_or_else(|| {
             FlatStateError::corrupt(format!("location points at missing segment {}", loc.seg()))
         })?;
-        let off = loc.off();
-        let total = match loc.len_hint() {
-            Some(n) => n,
-            None => {
-                let mut hdr = [0u8; REC_HEADER_LEN];
-                Self::read_exact(seg, &mut hdr, off)?;
-                let len = le_u32(&hdr[37..41]) as usize;
-                if len > MAX_BLOB_LEN {
-                    return Err(FlatStateError::corrupt("record length out of range"));
-                }
-                padded_len(len)
-            }
-        };
-        let mut buf = vec![0u8; total];
-        Self::read_exact(seg, &mut buf, off)?;
-        match parse_record(&buf) {
-            Parsed::Record(r) if r.padded_len == total => {
-                let (flags, key, seq, blob_len) = (r.flags, r.key, r.seq, r.blob.len());
-                Ok(OwnedRecord {
-                    buf,
-                    flags,
-                    key,
-                    seq,
-                    blob_len,
-                })
-            }
-            Parsed::Record(_) | Parsed::NeedMore(_) => Err(FlatStateError::corrupt(format!(
-                "record at segment {} offset {off} has an unexpected length",
-                seg.id
-            ))),
-            Parsed::Bad(why) => Err(FlatStateError::corrupt(format!(
-                "record at segment {} offset {off}: {why}",
-                seg.id
-            ))),
-        }
-    }
-
-    fn read_exact(seg: &Segment, buf: &mut [u8], off: u64) -> Result<(), FlatStateError> {
-        if off + buf.len() as u64 > seg.len {
-            return Err(FlatStateError::corrupt(format!(
-                "read of {} bytes at offset {off} runs past the end of segment {} ({} bytes)",
-                buf.len(),
-                seg.id,
-                seg.len
-            )));
-        }
-        seg.file.read_exact_at(buf, off)?;
-        Ok(())
+        read_record_from_file(seg.id, seg.file(), seg.len, loc)
     }
 
     /// `fdatasync`s every segment written since the last sync, and the
@@ -512,7 +640,7 @@ impl Log {
         }
         for seg in self.iter() {
             if seg.dirty.swap(false, Ordering::AcqRel) {
-                if let Err(e) = seg.file.sync_data() {
+                if let Err(e) = seg.file().sync_data() {
                     seg.mark_dirty();
                     return Err(e);
                 }
@@ -521,11 +649,12 @@ impl Log {
         Ok(())
     }
 
-    /// Drops segment `id` from the table; its file is left alone.
-    pub(crate) fn forget_segment(&mut self, id: u32) {
+    /// Drops segment `id` from the table and returns its shared handle; its file is left alone.
+    pub(crate) fn forget_segment(&mut self, id: u32) -> Option<Arc<SegmentHandle>> {
+        let mut removed = None;
         if let Some(i) = id.checked_sub(self.first_id) {
             if let Some(slot) = self.segs.get_mut(i as usize) {
-                *slot = None;
+                removed = slot.take().map(|s| s.handle);
             }
         }
         if self.active == id {
@@ -537,6 +666,7 @@ impl Log {
             self.segs.drain(..holes);
             self.first_id += holes as u32;
         }
+        removed
     }
 
     /// Forgets segment `id` and deletes its file.

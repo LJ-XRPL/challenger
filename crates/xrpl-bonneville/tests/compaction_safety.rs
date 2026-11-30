@@ -1,0 +1,267 @@
+//! Phase 3 & Stage 2 acceptance tests: safe concurrent compaction, deferred segment
+//! reclamation via `Arc<SegmentHandle>`, and compaction generation verification.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread;
+
+use xrpl_bonneville::{
+    CompactOptions, FlatState, FlatStateConfig, HashIndexMode, Key, StateSnapshot, SyncMode,
+};
+use xrpl_shamap::{SHAMap, SHAMapKind};
+
+fn test_cfg(dir: std::path::PathBuf) -> FlatStateConfig {
+    let mut cfg = FlatStateConfig::new(dir);
+    cfg.retention = 8;
+    cfg.sync = SyncMode::PerLedger;
+    cfg.segment_bytes = 32 * 1024; // Small segments to force frequent rolls & compaction.
+    cfg.hash_index = HashIndexMode::Full;
+    cfg.checkpoint_every = 0;
+    cfg
+}
+
+fn make_key(i: u32) -> Key {
+    let mut k = [0u8; 32];
+    k[0..4].copy_from_slice(&i.to_be_bytes());
+    k[31] = (i & 0xFF) as u8;
+    k
+}
+
+fn make_blob(seq: u32, i: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 256];
+    b[0..4].copy_from_slice(&seq.to_be_bytes());
+    b[4..8].copy_from_slice(&i.to_be_bytes());
+    for (idx, byte) in b[8..].iter_mut().enumerate() {
+        *byte = ((seq as usize + i as usize + idx) & 0xFF) as u8;
+    }
+    b
+}
+
+#[test]
+fn deferred_reclamation_preserves_active_snapshot_until_drop() {
+    let tmp = common::TempDir::new("deferred_reclaim");
+    let cfg = test_cfg(tmp.path().to_path_buf());
+    let mut st = FlatState::create(cfg.clone()).unwrap();
+
+    // Populate across multiple small segments.
+    let mut expected: BTreeMap<Key, Vec<u8>> = BTreeMap::new();
+    for seq in 1..=12u32 {
+        let mut changes = Vec::new();
+        for i in 0..40u32 {
+            let k = make_key(i);
+            let v = make_blob(seq, i);
+            expected.insert(k, v.clone());
+            changes.push((k, Some(v)));
+        }
+        st.apply_ledger(seq, &seq.to_le_bytes(), &changes).unwrap();
+    }
+
+    // Hold an immutable snapshot BEFORE forced compaction.
+    let held_snap = st.snapshot().expect("snapshot exists");
+    let held_root = held_snap.root_hash();
+
+    let count_log_files = || {
+        std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("objects-") && n.ends_with(".log"))
+            })
+            .count()
+    };
+    let files_before = count_log_files();
+    assert!(files_before >= 2, "expected multiple segments before compaction");
+
+    // Force-compact all segments while `held_snap` is still alive.
+    let stats = st
+        .compact_with(CompactOptions {
+            min_dead_ratio: 0.0,
+            force_all: true,
+        })
+        .unwrap();
+    assert!(stats.segments_compacted >= 2);
+    assert!(stats.bytes_reclaimed > 0);
+
+    // Every key in `held_snap` must still be readable with zero errors and exact bytes!
+    for (k, v) in &expected {
+        assert_eq!(held_snap.get(k).unwrap().as_deref(), Some(v.as_slice()));
+    }
+    assert_eq!(held_snap.root_hash(), held_root);
+
+    // Old segments are still present on disk while `held_snap` holds `Arc<SegmentHandle>`.
+    let files_while_held = count_log_files();
+    assert!(
+        files_while_held > 1,
+        "old segments should remain until active snapshot drops (got {files_while_held})"
+    );
+
+    // Dropping the final snapshot immediately unlinks the retired segments.
+    drop(held_snap);
+    let files_after_drop = count_log_files();
+    assert!(
+        files_after_drop < files_while_held,
+        "retired segments should unlink on final snapshot drop ({files_after_drop} vs {files_while_held})"
+    );
+
+    // Reopen and verify full integrity + exact root hash.
+    drop(st);
+    let reopened = FlatState::open(cfg).unwrap();
+    assert_eq!(reopened.root_hash(), held_root);
+    reopened.verify_all().unwrap();
+}
+
+#[test]
+fn concurrent_readers_during_aggressive_two_phase_compaction_zero_torn_reads() {
+    let tmp = common::TempDir::new("concurrent_compact");
+    let cfg = test_cfg(tmp.path().to_path_buf());
+    let mut st = FlatState::create(cfg.clone()).unwrap();
+
+    // Seed initial ledger 1 with canonical SHAMap verification.
+    let mut ref_map = SHAMap::new(SHAMapKind::State);
+    let mut initial_changes = Vec::new();
+    for i in 0..80u32 {
+        let k = make_key(i);
+        let v = make_blob(1, i);
+        ref_map.insert(k, v.clone()).unwrap();
+        initial_changes.push((k, Some(v)));
+    }
+    st.apply_ledger(1, &1u32.to_le_bytes(), &initial_changes)
+        .unwrap();
+    assert_eq!(st.root_hash(), ref_map.root_hash());
+
+    let published: Arc<RwLock<Arc<StateSnapshot>>> =
+        Arc::new(RwLock::new(st.snapshot().expect("initial snapshot")));
+    let done = Arc::new(AtomicBool::new(false));
+    let total_reads = Arc::new(AtomicU64::new(0));
+
+    // Spawn 6 concurrent reader threads continuously reading `StateSnapshot`s without locking FlatState.
+    let mut readers = Vec::new();
+    for tid in 0..6u32 {
+        let pub_clone = Arc::clone(&published);
+        let done_clone = Arc::clone(&done);
+        let reads_clone = Arc::clone(&total_reads);
+        readers.push(thread::spawn(move || {
+            let mut local_reads = 0u64;
+            while !done_clone.load(Ordering::Relaxed) {
+                let snap = pub_clone.read().unwrap().clone();
+                let seq = snap.seq();
+                // Verify point lookups, successor scans, and paginated iteration are all consistent.
+                for step in 0..10u32 {
+                    let i = (tid * 13 + step * 7) % 80;
+                    let k = make_key(i);
+                    let got = snap.get(&k).expect("snapshot get must never fail");
+                    if let Some(blob) = got {
+                        assert_eq!(blob.len(), 256);
+                        let blob_seq = u32::from_be_bytes(blob[0..4].try_into().unwrap());
+                        let blob_i = u32::from_be_bytes(blob[4..8].try_into().unwrap());
+                        assert_eq!(blob_i, i, "key/value mismatch (torn read)");
+                        assert!(
+                            blob_seq <= seq,
+                            "future value {blob_seq} observed in snapshot seq {seq}"
+                        );
+                    }
+                    local_reads += 1;
+                }
+                let (page, _) = snap
+                    .iter_leaves_after(None, 5)
+                    .expect("iter_leaves_after must never fail");
+                assert!(!page.is_empty());
+                local_reads += 1;
+            }
+            reads_clone.fetch_add(local_reads, Ordering::Relaxed);
+        }));
+    }
+
+    // Writer commits 40 ledgers and runs 5 two-phase background compactions interleaved with commits!
+    for seq in 2..=41u32 {
+        let mut changes = Vec::new();
+        for i in 0..25u32 {
+            let key_idx = (seq * 7 + i * 3) % 80;
+            let k = make_key(key_idx);
+            let v = make_blob(seq, key_idx);
+            ref_map.update(k, v.clone()).unwrap();
+            changes.push((k, Some(v)));
+        }
+        st.apply_ledger(seq, &seq.to_le_bytes(), &changes).unwrap();
+        assert_eq!(st.root_hash(), ref_map.root_hash());
+        *published.write().unwrap() = st.snapshot().expect("snapshot");
+
+        if seq % 8 == 0 {
+            if let Some(job) = st
+                .begin_compaction(CompactOptions {
+                    min_dead_ratio: 0.0,
+                    force_all: true,
+                })
+                .unwrap()
+            {
+                // Execute compaction off-lock on a separate thread while another ledger commits!
+                let bg = thread::spawn(move || job.execute());
+                let output = bg.join().unwrap().unwrap();
+                let stats = st.commit_compaction(output).unwrap();
+                assert!(stats.segments_compacted >= 1);
+                assert_eq!(st.root_hash(), ref_map.root_hash());
+                *published.write().unwrap() = st.snapshot().expect("post-compact snapshot");
+            }
+        }
+    }
+
+    done.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    assert!(
+        total_reads.load(Ordering::Relaxed) > 500,
+        "readers should have performed sustained concurrent reads"
+    );
+
+    // Drop published snapshot so all retired segment FDs close and unlink.
+    drop(published);
+    drop(st);
+
+    let reopened = FlatState::open(cfg).unwrap();
+    assert_eq!(reopened.root_hash(), ref_map.root_hash());
+    reopened.verify_all().unwrap();
+}
+
+#[test]
+fn stale_compaction_generation_is_rejected_cleanly() {
+    let tmp = common::TempDir::new("stale_compact_gen");
+    let cfg = test_cfg(tmp.path().to_path_buf());
+    let mut st = FlatState::create(cfg).unwrap();
+
+    for seq in 1..=6u32 {
+        let changes: Vec<_> = (0..30u32)
+            .map(|i| (make_key(i), Some(make_blob(seq, i))))
+            .collect();
+        st.apply_ledger(seq, &seq.to_le_bytes(), &changes).unwrap();
+    }
+
+    let job = st
+        .begin_compaction(CompactOptions {
+            min_dead_ratio: 0.0,
+            force_all: true,
+        })
+        .unwrap()
+        .expect("compaction job");
+    let output = job.execute().unwrap();
+
+    // Advance compaction generation via another compaction before committing `output`.
+    let _ = st
+        .compact_with(CompactOptions {
+            min_dead_ratio: 0.0,
+            force_all: true,
+        })
+        .unwrap();
+
+    let err = st.commit_compaction(output).unwrap_err();
+    assert!(
+        err.to_string().contains("stale compaction generation"),
+        "unexpected error: {err}"
+    );
+    st.verify_all().unwrap();
+}
