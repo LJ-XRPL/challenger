@@ -23,6 +23,10 @@ use crate::ledger_store::LedgerManager;
 use crate::telemetry::SyncTelemetry;
 
 const SYNC_RETRY_INTERVAL_MS: u64 = 1_200;
+/// Fast retry cadence for live consensus candidate `TxSet`s (must finish inside the ~1.5s Establish phase).
+const TX_SET_RETRY_INTERVAL_MS: u64 = 250;
+/// Number of peers queried in parallel per candidate `TxSet` request attempt.
+const TX_SET_FANOUT_PEERS: usize = 3;
 const SYNC_MAX_MISSING_BATCH: usize = 128;
 const SYNC_MAX_ATTEMPTS: u32 = 32;
 const MAX_PENDING_SYNCS: usize = 64;
@@ -1361,7 +1365,7 @@ impl SyncEngine {
             .pending_tx_sets
             .iter()
             .filter_map(|(&h, p)| {
-                if now_ms.saturating_sub(p.last_request_ms) >= SYNC_RETRY_INTERVAL_MS {
+                if now_ms.saturating_sub(p.last_request_ms) >= TX_SET_RETRY_INTERVAL_MS {
                     Some(h)
                 } else {
                     None
@@ -1380,7 +1384,7 @@ impl SyncEngine {
         }
         let connected: HashSet<PeerId> = peers.iter().map(|p| p.id).collect();
         let cookie = self.alloc_cookie();
-        let (node_ids, target_peer) = {
+        let (node_ids, targets) = {
             let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
                 return;
             };
@@ -1394,29 +1398,46 @@ impl SyncEngine {
             let attempt = entry.attempts as usize;
             entry.attempts = entry.attempts.saturating_add(1);
             entry.hint_peers.retain(|p| connected.contains(p));
-            let target = if let Some(&hint) = entry.hint_peers.get(attempt) {
-                hint
-            } else {
-                // Fall back to lowest-RTT peer when hint peers are absent or exhausted.
-                let mut by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
-                by_rtt.sort_by_key(|id| self.peer_rtt_ms.get(id).copied().unwrap_or(120));
-                by_rtt[attempt % by_rtt.len()]
-            };
-            (node_ids, target)
+
+            // Build candidate list: hint peers first, then lowest-RTT peers (deduped),
+            // and fan out to up to `TX_SET_FANOUT_PEERS` per attempt so consensus `TxSet`
+            // acquisition completes within 1 RTT instead of stalling on a single peer.
+            let mut by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
+            by_rtt.sort_by_key(|id| self.peer_rtt_ms.get(id).copied().unwrap_or(120));
+            let mut ordered: Vec<PeerId> = Vec::with_capacity(entry.hint_peers.len() + by_rtt.len());
+            for &p in &entry.hint_peers {
+                if !ordered.contains(&p) {
+                    ordered.push(p);
+                }
+            }
+            for p in by_rtt {
+                if !ordered.contains(&p) {
+                    ordered.push(p);
+                }
+            }
+            let fanout = TX_SET_FANOUT_PEERS.min(ordered.len());
+            let start = (attempt.saturating_mul(fanout)) % ordered.len();
+            let mut targets = Vec::with_capacity(fanout);
+            for i in 0..fanout {
+                targets.push(ordered[(start + i) % ordered.len()]);
+            }
+            (node_ids, targets)
         };
 
-        let req = TMGetLedger {
-            itype: TMLedgerInfoType::LiTsCandidate,
-            ltype: None,
-            ledger_hash: Some(hash),
-            ledger_seq: None,
-            node_ids,
-            request_cookie: Some(u64::from(cookie)),
-            query_type: None,
-            query_depth: Some(3),
-        };
-        if overlay.request_ledger(target_peer, req).await.is_ok() {
-            self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+        for target_peer in targets {
+            let req = TMGetLedger {
+                itype: TMLedgerInfoType::LiTsCandidate,
+                ltype: None,
+                ledger_hash: Some(hash),
+                ledger_seq: None,
+                node_ids: node_ids.clone(),
+                request_cookie: Some(u64::from(cookie)),
+                query_type: None,
+                query_depth: Some(3),
+            };
+            if overlay.request_ledger(target_peer, req).await.is_ok() {
+                self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+            }
         }
     }
 
