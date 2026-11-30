@@ -750,6 +750,17 @@ impl Transactor for MPTokenAuthorize {
                 {
                     return TER::TecNoPermission;
                 }
+                if ctx.view.rules().enabled(&feature_ids::CONFIDENTIAL_TRANSFER) {
+                    if sle_iss.as_ref().is_some_and(|iss| {
+                        iss.get_u64(&sf::CONFIDENTIAL_OUTSTANDING_AMOUNT)
+                            .unwrap_or(0)
+                            != 0
+                    }) && (sle_mpt.contains(&sf::CONFIDENTIAL_BALANCE_INBOX)
+                        || sle_mpt.contains(&sf::CONFIDENTIAL_BALANCE_SPENDING))
+                    {
+                        return TER::TecHasObligations;
+                    }
+                }
                 return TER::TesSuccess;
             }
 
