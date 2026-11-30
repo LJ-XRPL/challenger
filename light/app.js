@@ -400,6 +400,43 @@ worker.onmessage = (event) => {
       if (msg.res.valid_sig) updateQuorumUI(msg.res);
       break;
 
+    case "proposal_verified": {
+      const p = msg.res;
+      if (!p.valid_sig) break;
+      const req = p.quorum_required || 1;
+      const total = state.unl ? state.unl.validator_count : req;
+      const pct = Math.min(100, Math.round((p.leading_proposers / req) * 100));
+      if (el("proposal-bar")) {
+        el("proposal-bar").style.width = `${pct}%`;
+        el("proposal-bar").dataset.met = p.converged ? "1" : "0";
+      }
+      if (el("proposal-ratio")) {
+        el("proposal-ratio").textContent = `${p.leading_proposers} / ${total} UNL proposers · r${p.propose_seq}`;
+      }
+      if (el("proposal-txset")) {
+        el("proposal-txset").textContent = `tx_set ${shortHex(p.leading_tx_set)}`;
+      }
+      if (el("consensus-badge")) {
+        el("consensus-badge").textContent = p.converged
+          ? "Converged ✓ · Observer"
+          : p.competing_sets > 1
+            ? `Dispute (${p.competing_sets} sets) · Observer`
+            : "Proposing · Observer";
+        el("consensus-badge").classList.toggle("ok", p.converged);
+      }
+      if (el("proposal-detail")) {
+        el("proposal-detail").textContent =
+          `${p.total_verified_proposals.toLocaleString()} PRP\\0 proposals verified locally (${msg.us} µs) · prev ${shortHex(p.previous_ledger)}`;
+      }
+      if (p.converged && state.lastConvergedTxSet !== p.leading_tx_set) {
+        state.lastConvergedTxSet = p.leading_tx_set;
+        pushFeed(
+          `CONVERGED tx_set=${shortHex(p.leading_tx_set)} (${p.leading_proposers}/${total} UNL, r${p.propose_seq}, ${msg.us} µs)`
+        );
+      }
+      break;
+    }
+
     case "header_verified": {
       const h = msg.res;
       state.headersByHash.set(h.hash, h);

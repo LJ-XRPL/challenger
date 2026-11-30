@@ -1,4 +1,4 @@
-const CACHE = "challenger-light-v14";
+const CACHE = "challenger-light-v15";
 const SHELL = [
   "./",
   "./index.html",

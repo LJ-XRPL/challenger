@@ -176,6 +176,32 @@ export class LightVerifier {
         }
     }
     /**
+     * Decodes a compact `0x04` proposal payload, verifies its `PRP\0` signature locally in WASM,
+     * checks UNL membership, and updates live consensus round convergence state.
+     * @param {Uint8Array | number[]} bytes
+     * @returns {string}
+     */
+    verify_proposal_bytes(bytes) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lightverifier_verify_proposal_bytes(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * Verifies a 16-way SHAMap Merkle proof for a transaction hash against `header.tx_hash`.
      * @param {string} ledger_hash_hex
      * @param {string | null | undefined} ledger_header_hex

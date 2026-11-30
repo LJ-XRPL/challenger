@@ -54,6 +54,11 @@ self.onmessage = async (event) => {
           const res = JSON.parse(verifier.verify_ledger_header_bytes(payload));
           const us = Math.round((performance.now() - t0) * 1000);
           self.postMessage({ type: "header_verified", res, us });
+        } else if (tag === 0x04) {
+          const t0 = performance.now();
+          const res = JSON.parse(verifier.verify_proposal_bytes(payload));
+          const us = Math.round((performance.now() - t0) * 1000);
+          self.postMessage({ type: "proposal_verified", res, us });
         }
         break;
       }

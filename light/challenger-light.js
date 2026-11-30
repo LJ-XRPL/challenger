@@ -39,6 +39,8 @@ export class ChallengerLightClient {
     this.latestQuorumSeq = 0;
     this.headers = new Map();
     this.verifiedSigs = 0;
+    this.verifiedProposals = 0;
+    this.latestProposalRound = null;
     this.pending = new Map();
     this.pendingSubmits = new Map();
     this._closed = false;
@@ -187,6 +189,8 @@ export class ChallengerLightClient {
               unl_validators: this.unl ? this.unl.validator_count : 0,
               quorum_required: this.unl ? this.unl.quorum_required : 0,
               verified_sigs: this.verifiedSigs,
+              verified_proposals: this.verifiedProposals,
+              consensus_round: this.latestProposalRound,
               validated_ledger: hdr
                 ? { seq: hdr.ledger_seq, hash: hdr.hash.toUpperCase(), close_time: hdr.close_time }
                 : null,
@@ -497,6 +501,12 @@ export class ChallengerLightClient {
             this.latestQuorumSeq = msg.res.ledger_seq;
             this.latestQuorumHash = msg.res.ledger_hash;
           }
+        }
+        break;
+      case "proposal_verified":
+        if (msg.res.valid_sig) {
+          this.verifiedProposals = msg.res.total_verified_proposals;
+          if (msg.res.in_unl) this.latestProposalRound = msg.res;
         }
         break;
       case "header_verified":

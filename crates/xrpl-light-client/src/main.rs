@@ -27,9 +27,9 @@ use tracing::{debug, info, warn};
 use xrpl_codec::{sf, stobject_to_json};
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
 use xrpl_light_core::{
-    account_keylet_bytes, LightVerifier, DEVNET_PEERS, DEVNET_PUBLISHER_KEY, DEVNET_UNL_URL,
-    MAINNET_PEERS, MAINNET_PUBLISHER_KEY, MAINNET_UNL_URL, TESTNET_PEERS, TESTNET_PUBLISHER_KEY,
-    TESTNET_UNL_URL,
+    account_keylet_bytes, pack_proposal_wire, LightVerifier, DEVNET_PEERS, DEVNET_PUBLISHER_KEY,
+    DEVNET_UNL_URL, MAINNET_PEERS, MAINNET_PUBLISHER_KEY, MAINNET_UNL_URL, TESTNET_PEERS,
+    TESTNET_PUBLISHER_KEY, TESTNET_UNL_URL,
 };
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
@@ -399,6 +399,17 @@ async fn run_overlay_loop(
             OverlayEvent::Message {
                 peer_id, message, ..
             } => match message {
+                PeerMessage::ProposeSet(prop) => {
+                    let wire = pack_proposal_wire(
+                        prop.propose_seq,
+                        prop.close_time,
+                        prop.previous_ledger.as_bytes(),
+                        prop.current_tx_hash.as_bytes(),
+                        &prop.node_pub_key,
+                        &prop.signature,
+                    );
+                    let _ = state.verifier.write().await.verify_proposal_bytes(&wire);
+                }
                 PeerMessage::Validation(val) => {
                     let res = state
                         .verifier
@@ -666,6 +677,8 @@ async fn health_handler(State(state): State<Arc<ClientState>>) -> Response {
             "unl_validators": v.unl_count(),
             "quorum_required": v.quorum_required(),
             "verified_sigs": v.total_verified_sigs(),
+            "verified_proposals": v.total_verified_proposals(),
+            "consensus_round": v.latest_proposal_round(),
             "validated_ledger": tip,
             "uptime_secs": state.started_at.elapsed().as_secs(),
         }),
@@ -719,6 +732,8 @@ async fn handle_server_info(state: &Arc<ClientState>) -> Response {
                     "unl_validators": v.unl_count(),
                     "quorum_required": v.quorum_required(),
                     "verified_sigs": v.total_verified_sigs(),
+                    "verified_proposals": v.total_verified_proposals(),
+                    "consensus_round": v.latest_proposal_round(),
                     "validated_ledger": validated_ledger,
                 }
             }

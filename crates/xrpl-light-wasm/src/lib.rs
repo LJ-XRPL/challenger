@@ -45,6 +45,17 @@ impl LightVerifier {
         Ok(self.inner.ingest_manifest_bytes(&bytes))
     }
 
+    /// Decodes a compact `0x04` proposal payload, verifies its `PRP\0` signature locally in WASM,
+    /// checks UNL membership, and updates live consensus round convergence state.
+    pub fn verify_proposal_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        let res = self
+            .inner
+            .verify_proposal_bytes(bytes)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&res)
+            .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
+    }
+
     /// Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
     /// checks UNL membership, and updates quorum state.
     pub fn verify_validation_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {

@@ -342,6 +342,7 @@ struct AppState {
     latest_ledger_seq: AtomicU64,
     active_clients: AtomicUsize,
     validations_relayed: AtomicU64,
+    proposals_relayed: AtomicU64,
     proofs_served: AtomicU64,
     proof_cache_hits: AtomicU64,
     proof_coalesced: AtomicU64,
@@ -517,6 +518,7 @@ async fn main() {
         latest_ledger_seq: AtomicU64::new(0),
         active_clients: AtomicUsize::new(0),
         validations_relayed: AtomicU64::new(0),
+        proposals_relayed: AtomicU64::new(0),
         proofs_served: AtomicU64::new(0),
         proof_cache_hits: AtomicU64::new(0),
         proof_coalesced: AtomicU64::new(0),
@@ -685,6 +687,35 @@ async fn run_overlay_loop(
             OverlayEvent::Message {
                 peer_id, message, ..
             } => match message {
+                PeerMessage::ProposeSet(prop) => {
+                    if prop.node_pub_key.len() <= u8::MAX as usize
+                        && prop.signature.len() <= u16::MAX as usize
+                    {
+                        let mut payload =
+                            Vec::with_capacity(75 + prop.node_pub_key.len() + prop.signature.len());
+                        payload.extend_from_slice(&prop.propose_seq.to_be_bytes());
+                        payload.extend_from_slice(&prop.close_time.to_be_bytes());
+                        payload.extend_from_slice(prop.previous_ledger.as_bytes());
+                        payload.extend_from_slice(prop.current_tx_hash.as_bytes());
+                        payload.push(prop.node_pub_key.len() as u8);
+                        payload.extend_from_slice(&prop.node_pub_key);
+                        payload.extend_from_slice(&(prop.signature.len() as u16).to_be_bytes());
+                        payload.extend_from_slice(&prop.signature);
+                        let dedup_key = Hash256(xrpl_crypto::sha512_half(&payload));
+                        if seen_set.insert(dedup_key) {
+                            if seen_validations.len() >= DEDUP_CAPACITY {
+                                if let Some(old) = seen_validations.pop_front() {
+                                    seen_set.remove(&old);
+                                }
+                            }
+                            seen_validations.push_back(dedup_key);
+                            state.proposals_relayed.fetch_add(1, Ordering::Relaxed);
+                            let _ = state
+                                .broadcast_tx
+                                .send(BroadcastItem::Binary(pack_binary_frame(0x04, &payload)));
+                        }
+                    }
+                }
                 PeerMessage::Validation(val) => {
                     let key = val.key();
                     if seen_set.insert(key) {
@@ -843,6 +874,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "clients": state.active_clients.load(Ordering::Relaxed),
         "max_clients": state.config.max_clients,
         "validations_relayed": state.validations_relayed.load(Ordering::Relaxed),
+        "proposals_relayed": state.proposals_relayed.load(Ordering::Relaxed),
         "proofs_served": state.proofs_served.load(Ordering::Relaxed),
         "proof_cache_hits": state.proof_cache_hits.load(Ordering::Relaxed),
         "proof_coalesced": state.proof_coalesced.load(Ordering::Relaxed),

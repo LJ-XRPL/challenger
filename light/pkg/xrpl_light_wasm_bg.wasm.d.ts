@@ -10,6 +10,7 @@ export const lightverifier_new: (a: number, b: number) => [number, number, numbe
 export const lightverifier_verify_account_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const lightverifier_verify_ledger_header: (a: number, b: number, c: number) => [number, number, number, number];
 export const lightverifier_verify_ledger_header_bytes: (a: number, b: number, c: number) => [number, number, number, number];
+export const lightverifier_verify_proposal_bytes: (a: number, b: number, c: number) => [number, number, number, number];
 export const lightverifier_verify_tx_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const lightverifier_verify_validation: (a: number, b: number, c: number) => [number, number, number, number];
 export const lightverifier_verify_validation_bytes: (a: number, b: number, c: number) => [number, number, number, number];

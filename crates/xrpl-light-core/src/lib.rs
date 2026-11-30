@@ -294,6 +294,63 @@ pub struct TxProofSummary {
     pub meta_json: Option<serde_json::Value>,
 }
 
+/// Result of locally verifying a live `TMProposeSet` (`PRP\0`) consensus proposal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposalResult {
+    /// Whether the cryptographic `PRP\0` signature verified.
+    pub valid_sig: bool,
+    /// Whether the signer's master key is in the verified UNL.
+    pub in_unl: bool,
+    /// Resolved master public key (Base58 `nH...`/`n9...`), if valid.
+    pub master_key: Option<String>,
+    /// Proposal round sequence number (`0` = initial, `1+` = avalanche updates).
+    pub propose_seq: u32,
+    /// Proposed close time (Ripple epoch seconds).
+    pub close_time: u32,
+    /// Parent ledger hash (uppercase hex).
+    pub previous_ledger: String,
+    /// Candidate transaction-set hash proposed by this validator (uppercase hex).
+    pub tx_set_hash: String,
+    /// Leading (most-supported) candidate `tx_set` hash in this round (uppercase hex).
+    pub leading_tx_set: String,
+    /// Number of distinct UNL validators currently proposing `leading_tx_set`.
+    pub leading_proposers: usize,
+    /// Total distinct UNL validators observed proposing for `previous_ledger`.
+    pub total_proposers: usize,
+    /// Distinct candidate `tx_set` hashes currently proposed in this round (`> 1` indicates dispute).
+    pub competing_sets: usize,
+    /// UNL quorum threshold (`ceil(0.8 * unl_count)`).
+    pub quorum_required: usize,
+    /// Whether `leading_proposers >= quorum_required`.
+    pub converged: bool,
+    /// Cumulative verified `PRP\0` proposals in this session.
+    pub total_verified_proposals: u64,
+}
+
+/// Packs `TMProposeSet` fields into the compact binary wire format used by frame tag `0x04`.
+#[must_use]
+pub fn pack_proposal_wire(
+    propose_seq: u32,
+    close_time: u32,
+    previous_ledger: &[u8; 32],
+    current_tx_hash: &[u8; 32],
+    node_pub_key: &[u8],
+    signature: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(75 + node_pub_key.len() + signature.len());
+    out.extend_from_slice(&propose_seq.to_be_bytes());
+    out.extend_from_slice(&close_time.to_be_bytes());
+    out.extend_from_slice(previous_ledger);
+    out.extend_from_slice(current_tx_hash);
+    out.push(node_pub_key.len() as u8);
+    out.extend_from_slice(node_pub_key);
+    out.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+    out.extend_from_slice(signature);
+    out
+}
+
+type ProposalRoundMap = HashMap<NodePublicKey, (u32, [u8; 32], u32)>;
+
 /// Stateful, zero-trust XRPL light-client verifier.
 pub struct LightVerifier {
     pinned_publisher: NodePublicKey,
@@ -308,6 +365,9 @@ pub struct LightVerifier {
     latest_quorum_hash: Option<[u8; 32]>,
     latest_quorum_seq: u32,
     total_verified_sigs: u64,
+    proposals_by_prev: HashMap<[u8; 32], ProposalRoundMap>,
+    latest_proposal_round: Option<ProposalResult>,
+    total_verified_proposals: u64,
 }
 
 impl LightVerifier {
@@ -330,6 +390,9 @@ impl LightVerifier {
             latest_quorum_hash: None,
             latest_quorum_seq: 0,
             total_verified_sigs: 0,
+            proposals_by_prev: HashMap::new(),
+            latest_proposal_round: None,
+            total_verified_proposals: 0,
         })
     }
 
@@ -444,6 +507,124 @@ impl LightVerifier {
             return false;
         };
         self.record_manifest(m)
+    }
+
+    /// Returns the most recently verified consensus proposal round summary, if any.
+    #[must_use]
+    pub fn latest_proposal_round(&self) -> Option<&ProposalResult> {
+        self.latest_proposal_round.as_ref()
+    }
+
+    /// Returns total verified `PRP\0` proposals in this session.
+    #[must_use]
+    pub const fn total_verified_proposals(&self) -> u64 {
+        self.total_verified_proposals
+    }
+
+    /// Decodes a compact `0x04` proposal payload, cryptographically verifies its `PRP\0` signature,
+    /// resolves ephemeral → master UNL identity, and updates live consensus round convergence state.
+    pub fn verify_proposal_bytes(&mut self, bytes: &[u8]) -> Result<ProposalResult, LightError> {
+        if bytes.len() < 75 {
+            return Err(LightError::Encoding("truncated proposal payload".to_owned()));
+        }
+        let propose_seq = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let close_time = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let mut previous_ledger = [0u8; 32];
+        previous_ledger.copy_from_slice(&bytes[8..40]);
+        let mut current_tx_hash = [0u8; 32];
+        current_tx_hash.copy_from_slice(&bytes[40..72]);
+
+        let pk_len = usize::from(bytes[72]);
+        let pk_end = 73 + pk_len;
+        if pk_end + 2 > bytes.len() {
+            return Err(LightError::Encoding("truncated proposal pubkey".to_owned()));
+        }
+        let pk_slice = &bytes[73..pk_end];
+        let sig_len = usize::from(u16::from_be_bytes([bytes[pk_end], bytes[pk_end + 1]]));
+        let sig_start = pk_end + 2;
+        if sig_start + sig_len > bytes.len() {
+            return Err(LightError::Encoding("truncated proposal signature".to_owned()));
+        }
+        let sig_slice = &bytes[sig_start..sig_start + sig_len];
+
+        let signing_pk = NodePublicKey::from_slice(pk_slice)
+            .map_err(|e| LightError::Encoding(format!("invalid proposal pubkey: {e}")))?;
+
+        let valid_sig = match signing_pk.key_type() {
+            xrpl_crypto::KeyType::Secp256k1 => {
+                let digest = sha512_half_chunks(&[&HashPrefix::Proposal.as_bytes(), &bytes[0..72]]);
+                signing_pk.verify_digest(&digest, sig_slice, false)
+            }
+            xrpl_crypto::KeyType::Ed25519 => {
+                signing_pk.verify_prefixed(HashPrefix::Proposal, &[&bytes[0..72]], sig_slice)
+            }
+        };
+
+        let master_pk = self
+            .ephemeral_to_master
+            .get(&signing_pk)
+            .copied()
+            .unwrap_or(signing_pk);
+        let in_unl = valid_sig && self.unl_validators.contains(&master_pk);
+        if valid_sig {
+            self.total_verified_proposals += 1;
+        }
+
+        if in_unl {
+            if self.proposals_by_prev.len() > 16
+                && !self.proposals_by_prev.contains_key(&previous_ledger)
+            {
+                self.proposals_by_prev.clear();
+            }
+            let round = self.proposals_by_prev.entry(previous_ledger).or_default();
+            let replace = round
+                .get(&master_pk)
+                .is_none_or(|(prev_seq, _, _)| propose_seq >= *prev_seq);
+            if replace {
+                round.insert(master_pk, (propose_seq, current_tx_hash, close_time));
+            }
+        }
+
+        let mut counts: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut total_proposers = 0usize;
+        if let Some(round) = self.proposals_by_prev.get(&previous_ledger) {
+            total_proposers = round.len();
+            for &(_, tx_hash, _) in round.values() {
+                *counts.entry(tx_hash).or_default() += 1;
+            }
+        }
+        let (leading_hash, leading_proposers) = counts
+            .iter()
+            .max_by_key(|(_, &c)| c)
+            .map_or((current_tx_hash, 0), |(&h, &c)| (h, c));
+        let competing_sets = counts.len();
+        let quorum_required = self.quorum_required();
+        let converged = quorum_required > 0 && leading_proposers >= quorum_required;
+
+        let res = ProposalResult {
+            valid_sig,
+            in_unl,
+            master_key: if valid_sig {
+                Some(master_pk.to_base58())
+            } else {
+                None
+            },
+            propose_seq,
+            close_time,
+            previous_ledger: hex::encode(previous_ledger).to_uppercase(),
+            tx_set_hash: hex::encode(current_tx_hash).to_uppercase(),
+            leading_tx_set: hex::encode(leading_hash).to_uppercase(),
+            leading_proposers,
+            total_proposers,
+            competing_sets,
+            quorum_required,
+            converged,
+            total_verified_proposals: self.total_verified_proposals,
+        };
+        if in_unl {
+            self.latest_proposal_round = Some(res.clone());
+        }
+        Ok(res)
     }
 
     /// Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature, checks UNL
