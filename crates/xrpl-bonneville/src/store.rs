@@ -129,10 +129,21 @@ impl StateSnapshot {
     /// absent (without touching disk), or `None` when the leaf's record is not cached
     /// and requires a blocking `pread` via [`StateSnapshot::get`].
     pub fn get_cached(&self, key: &Key) -> Option<Result<Option<Arc<[u8]>>, FlatStateError>> {
+        self.get_cached_with_loc(key)
+            .map(|res| res.map(|opt| opt.map(|(_, blob)| blob)))
+    }
+
+    /// Pure-RAM cache-only lookup of `key` that also returns the immutable record location
+    /// token (`u64`) for downstream decoded-object caching without invalidation.
+    pub fn get_cached_with_loc(
+        &self,
+        key: &Key,
+    ) -> Option<Result<Option<(u64, Arc<[u8]>)>, FlatStateError>> {
         let Some(leaf) = self.arena.find_leaf(self.root, key) else {
             return Some(Ok(None));
         };
-        let rec = self.segments.get_cached(self.arena.leaf_loc(leaf))?;
+        let loc = self.arena.leaf_loc(leaf);
+        let rec = self.segments.get_cached(loc)?;
         if rec.key != *key {
             return Some(Ok(None));
         }
@@ -141,7 +152,7 @@ impl StateSnapshot {
                 "tree leaf points at a tombstone",
             )));
         }
-        Some(Ok(Some(Arc::clone(&rec.blob))))
+        Some(Ok(Some((loc.0, Arc::clone(&rec.blob)))))
     }
 
     /// Lock-free successor lookup (`ReadView::succ`): smallest key strictly greater than

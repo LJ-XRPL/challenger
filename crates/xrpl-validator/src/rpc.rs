@@ -263,15 +263,23 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
         }
         let keep_alive = req.keep_alive && req_count < RPC_MAX_REQUESTS_PER_CONN;
 
-        if req.method.eq_ignore_ascii_case("GET") {
-            let path = req.path.split('?').next().unwrap_or("/");
+        if req.method == HttpMethod::Get {
+            let full_path = std::str::from_utf8(&buf[req.path_range.clone()]).unwrap_or("/");
+            let path = full_path.split('?').next().unwrap_or("/");
             if let Some(ws_key) = req.ws_key.as_deref() {
                 if matches!(path, "/" | "/ws") {
                     serve_websocket_rpc(&mut stream, &handle, is_admin, ws_key).await;
                     return;
                 }
             }
-            let write_res = match path {
+            let force_live = full_path.contains("live=1") || full_path.contains("verbose=1");
+            let path_owned = path.to_owned();
+            if buf.len() == req.total_len {
+                buf.clear();
+            } else {
+                buf.drain(..req.total_len);
+            }
+            let write_res = match path_owned.as_str() {
                 "/" | "/dashboard" => {
                     write_http_response(
                         &mut stream,
@@ -289,7 +297,6 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
                     return;
                 }
                 "/api/telemetry" => {
-                    let force_live = req.path.contains("live=1") || req.path.contains("verbose=1");
                     if !force_live {
                         if let Some(cached) = handle.cached_telemetry() {
                             write_http_response(
@@ -414,7 +421,7 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
                 _ => {
                     let bytes = serde_json::to_vec(&json!({
                         "error": "not_found",
-                        "path": path,
+                        "path": path_owned,
                     }))
                     .unwrap_or_default();
                     write_http_response(
@@ -438,7 +445,7 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
             continue;
         }
 
-        if !req.method.eq_ignore_ascii_case("POST") {
+        if req.method != HttpMethod::Post {
             let env = RpcError::bad_syntax("Only HTTP GET and POST are supported.").into_envelope();
             let bytes = serde_json::to_vec(&env).unwrap_or_default();
             let _ = write_http_response(
@@ -454,18 +461,17 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
             return;
         }
 
-        let envelope = process_json_rpc_request(&req.body, &handle, is_admin).await;
-        let is_overloaded = envelope
-            .get("result")
-            .and_then(|r| r.get("error"))
-            .and_then(Value::as_str)
-            == Some("tooBusy");
-        resp_buf.clear();
-        if serde_json::to_writer(&mut resp_buf, &envelope).is_err() {
-            resp_buf.clear();
-            resp_buf.extend_from_slice(
-                br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#,
-            );
+        let is_overloaded = process_json_rpc_into(
+            &buf[req.body_range.clone()],
+            &handle,
+            is_admin,
+            &mut resp_buf,
+        )
+        .await;
+        if buf.len() == req.total_len {
+            buf.clear();
+        } else {
+            buf.drain(..req.total_len);
         }
         let (status, reason) = if is_overloaded {
             (503, "Service Unavailable")
@@ -507,6 +513,86 @@ pub async fn process_json_rpc_payload(body: &[u8], handle: &ValidatorHandle) -> 
 struct BorrowedRpcRequest<'a> {
     method: Option<&'a str>,
     params: Option<Value>,
+}
+
+async fn process_json_rpc_into(
+    body: &[u8],
+    handle: &ValidatorHandle,
+    is_admin: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    // Fast path: borrow `method` from `body`, avoid `serde_json::Value` response DOM on
+    // hot cached/pre-serialized reads by writing directly into `out`.
+    if let Ok(req) = serde_json::from_slice::<BorrowedRpcRequest<'_>>(body) {
+        if let Some(method) = req.method {
+            if !method.is_empty() {
+                if !is_admin && matches!(method, "submit" | "feature" | "consensus_info") {
+                    let env = RpcError::no_permission("RPC admin access required.").into_envelope();
+                    out.clear();
+                    let _ = serde_json::to_writer(&mut *out, &env);
+                    return false;
+                }
+                let params = match req.params {
+                    None | Some(Value::Null) => Value::Null,
+                    Some(Value::Array(arr)) if arr.is_empty() => Value::Null,
+                    Some(Value::Array(mut arr)) if arr.len() == 1 && arr[0].is_object() => {
+                        arr.swap_remove(0)
+                    }
+                    Some(v @ Value::Object(_)) => v,
+                    _ => {
+                        let env = process_json_rpc_request(body, handle, is_admin).await;
+                        out.clear();
+                        let _ = serde_json::to_writer(&mut *out, &env);
+                        return false;
+                    }
+                };
+                if let Some(raw_res) = handle.call_rpc_raw(method, &params, out) {
+                    return match raw_res {
+                        Ok(()) => false,
+                        Err(err) => {
+                            let overloaded = err.error == "tooBusy";
+                            let env = err.into_envelope();
+                            out.clear();
+                            let _ = serde_json::to_writer(&mut *out, &env);
+                            overloaded
+                        }
+                    };
+                }
+                let params_obj = if params.is_null() {
+                    Value::Object(serde_json::Map::new())
+                } else {
+                    params
+                };
+                let (overloaded, env) = match handle.call_rpc(method, params_obj).await {
+                    Ok(result) => (false, json!({ "result": result })),
+                    Err(err) => (err.error == "tooBusy", err.into_envelope()),
+                };
+                out.clear();
+                if serde_json::to_writer(&mut *out, &env).is_err() {
+                    out.clear();
+                    out.extend_from_slice(
+                        br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#,
+                    );
+                }
+                return overloaded;
+            }
+        }
+    }
+
+    let envelope = process_json_rpc_request(body, handle, is_admin).await;
+    let is_overloaded = envelope
+        .get("result")
+        .and_then(|r| r.get("error"))
+        .and_then(Value::as_str)
+        == Some("tooBusy");
+    out.clear();
+    if serde_json::to_writer(&mut *out, &envelope).is_err() {
+        out.clear();
+        out.extend_from_slice(
+            br#"{"result":{"status":"error","error":"internal","error_message":"serialize failed"}}"#,
+        );
+    }
+    is_overloaded
 }
 
 async fn process_json_rpc_request(body: &[u8], handle: &ValidatorHandle, is_admin: bool) -> Value {
@@ -566,10 +652,18 @@ async fn process_json_rpc_request(body: &[u8], handle: &ValidatorHandle, is_admi
     RpcError::bad_syntax("Invalid JSON-RPC request.").into_envelope()
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    body: Vec<u8>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpMethod {
+    Get,
+    Post,
+    Other,
+}
+
+struct HttpRequestMeta {
+    method: HttpMethod,
+    path_range: std::ops::Range<usize>,
+    body_range: std::ops::Range<usize>,
+    total_len: usize,
     ws_key: Option<String>,
     keep_alive: bool,
 }
@@ -583,7 +677,7 @@ async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     is_keepalive_next: bool,
-) -> Result<HttpRequest, HttpReadError> {
+) -> Result<HttpRequestMeta, HttpReadError> {
     let mut chunk = [0u8; 4096];
 
     // If waiting for the next request on an idle keep-alive connection and no pipelined
@@ -635,13 +729,22 @@ async fn read_http_request(
             HttpReadError::Protocol(400, "Bad Request", "empty request".to_owned())
         })?;
         let mut req_parts = req_line.split_whitespace();
-        let method = req_parts
-            .next()
-            .ok_or_else(|| {
-                HttpReadError::Protocol(400, "Bad Request", "missing HTTP method".to_owned())
-            })?
-            .to_owned();
-        let path = req_parts.next().unwrap_or("/").to_owned();
+        let method_str = req_parts.next().ok_or_else(|| {
+            HttpReadError::Protocol(400, "Bad Request", "missing HTTP method".to_owned())
+        })?;
+        let method = if method_str.eq_ignore_ascii_case("POST") {
+            HttpMethod::Post
+        } else if method_str.eq_ignore_ascii_case("GET") {
+            HttpMethod::Get
+        } else {
+            HttpMethod::Other
+        };
+        let path_range = if let Some(p) = req_parts.next() {
+            let start = p.as_ptr() as usize - header_text.as_ptr() as usize;
+            start..start + p.len()
+        } else {
+            0..0
+        };
         let version = req_parts.next().unwrap_or("HTTP/1.1");
         let is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
 
@@ -715,13 +818,11 @@ async fn read_http_request(
             }
             buf.extend_from_slice(&chunk[..n]);
         }
-        let body = buf[header_end..total_needed].to_vec();
-        buf.drain(..total_needed);
-
-        Ok(HttpRequest {
+        Ok(HttpRequestMeta {
             method,
-            path,
-            body,
+            path_range,
+            body_range: header_end..total_needed,
+            total_len: total_needed,
             ws_key,
             keep_alive,
         })

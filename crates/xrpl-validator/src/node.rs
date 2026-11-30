@@ -99,12 +99,12 @@ impl Drop for InflightGuard {
 }
 
 /// Cohesive atomic publication of the validated tip, its immutable Bonneville snapshot,
-/// and the durable persisted tip.
+/// pre-serialized tip responses, and the durable persisted tip.
 ///
 /// Keeping validated sequence, hash, header, snapshot, and durable tip in one `Arc`
 /// publication guarantees lock-free RPC readers never observe torn state across a ledger
 /// boundary.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct PublishedTip {
     pub validated_seq: u32,
     pub validated_hash: Hash256,
@@ -114,6 +114,22 @@ pub(crate) struct PublishedTip {
     pub validated_snapshot: Option<Arc<xrpl_bonneville::StateSnapshot>>,
     pub durable_seq: u32,
     pub durable_hash: Hash256,
+    pub ledger_closed_envelope: Arc<[u8]>,
+    pub ledger_header_envelope: Option<Arc<[u8]>>,
+    pub header_raw_hex: Option<Arc<str>>,
+    pub header_meta_json: Option<Arc<str>>,
+    pub tx_store: Arc<dyn xrpl_nodestore::NodeStore>,
+    pub recent_validated: Arc<[(u32, Hash256)]>,
+}
+
+impl std::fmt::Debug for PublishedTip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishedTip")
+            .field("validated_seq", &self.validated_seq)
+            .field("validated_hash", &self.validated_hash)
+            .field("durable_seq", &self.durable_seq)
+            .finish_non_exhaustive()
+    }
 }
 
 fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTip> {
@@ -127,6 +143,29 @@ fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTip> {
             None,
         ),
     };
+    let ledger_closed_envelope: Arc<[u8]> = format!(
+        "{{\"result\":{{\"ledger_hash\":\"{validated_hash}\",\"ledger_index\":{validated_seq},\"status\":\"success\"}}}}"
+    )
+    .into_bytes()
+    .into();
+    let (ledger_header_envelope, header_raw_hex, header_meta_json) =
+        if let Some(hdr) = validated_header.as_deref() {
+            let hdr_env = crate::history_rpc::try_ledger_header_from_tip(hdr, true, &Value::Null)
+                .and_then(Result::ok)
+                .and_then(|res| serde_json::to_vec(&json!({ "result": res })).ok())
+                .map(Arc::<[u8]>::from);
+            let raw_hex: Arc<str> = Arc::from(hex::encode_upper(hdr.encode_raw(false)));
+            let meta_json: Arc<str> = Arc::from(format!(
+                ",\"ledger_hash\":\"{}\",\"ledger_index\":{},\"status\":\"success\",\"validated\":true",
+                hex::encode_upper(hdr.hash),
+                hdr.ledger_seq
+            ));
+            (hdr_env, Some(raw_hex), Some(meta_json))
+        } else {
+            (None, None, None)
+        };
+    let recent_validated: Arc<[(u32, Hash256)]> =
+        ledger_mgr.recent_validated_window(512).into_boxed_slice().into();
     Arc::new(PublishedTip {
         validated_seq,
         validated_hash,
@@ -136,6 +175,12 @@ fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTip> {
         validated_snapshot,
         durable_seq,
         durable_hash,
+        ledger_closed_envelope,
+        ledger_header_envelope,
+        header_raw_hex,
+        header_meta_json,
+        tx_store: ledger_mgr.tx_store(),
+        recent_validated,
     })
 }
 
@@ -169,6 +214,7 @@ pub struct ValidatorHandle {
     rpc_metrics: Arc<RpcRuntimeMetrics>,
     rpc_read_sem: Arc<Semaphore>,
     rpc_write_sem: Arc<Semaphore>,
+    account_json_cache: Arc<crate::history_rpc::AccountJsonCache>,
     local_peer_addr: SocketAddr,
     rpc_addr: Option<SocketAddr>,
     node_public_key: NodePublicKey,
@@ -198,6 +244,115 @@ impl ValidatorHandle {
     #[must_use]
     pub const fn validator_public_key(&self) -> Option<NodePublicKey> {
         self.validator_public_key
+    }
+
+    /// Zero-DOM fast path writing the complete `{"result":{...}}` JSON envelope directly
+    /// into `out` for hot in-memory/cached read-only RPCs. Returns `None` when the method
+    /// or cold-disk cache miss should be handled by [`ValidatorHandle::call_rpc`].
+    pub(crate) fn call_rpc_raw(
+        &self,
+        method: &str,
+        params: &Value,
+        out: &mut Vec<u8>,
+    ) -> Option<Result<(), RpcError>> {
+        match method {
+            "ping" => {
+                self.rpc_metrics
+                    .rpc_requests_total
+                    .fetch_add(1, Ordering::Relaxed);
+                out.clear();
+                out.extend_from_slice(br#"{"result":{"status":"success"}}"#);
+                Some(Ok(()))
+            }
+            "ledger_closed" => {
+                self.rpc_metrics
+                    .rpc_requests_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if self.cmd_tx.is_closed() {
+                    return Some(Err(RpcError::bad_syntax("validator node has shut down")));
+                }
+                let tip = self.validated_tip_rx.borrow();
+                out.clear();
+                out.extend_from_slice(&tip.ledger_closed_envelope);
+                Some(Ok(()))
+            }
+            "ledger" => {
+                let want_extra = params
+                    .get("transactions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || params
+                        .get("expand")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    || params
+                        .get("accounts")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    || params.get("full").and_then(Value::as_bool).unwrap_or(false);
+                if want_extra || self.cmd_tx.is_closed() {
+                    return None;
+                }
+                let tip = self.validated_tip_rx.borrow();
+                if targets_published_validated_tip(params, &tip) {
+                    if let Some(env) = tip.ledger_header_envelope.as_deref() {
+                        self.rpc_metrics
+                            .rpc_requests_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        out.clear();
+                        out.extend_from_slice(env);
+                        return Some(Ok(()));
+                    }
+                }
+                None
+            }
+            "account_info" | "ledger_data" | "book_offers" => {
+                if self.cmd_tx.is_closed() {
+                    return None;
+                }
+                let tip = self.validated_tip_rx.borrow().clone();
+                if !targets_published_validated_tip(params, &tip) {
+                    return None;
+                }
+                let (Some(snap), Some(meta_json)) = (
+                    tip.validated_snapshot.as_deref(),
+                    tip.header_meta_json.as_deref(),
+                ) else {
+                    return None;
+                };
+                let res = match method {
+                    "account_info" => crate::history_rpc::try_account_info_raw_cached(
+                        meta_json,
+                        snap,
+                        &self.account_json_cache,
+                        params,
+                        out,
+                    ),
+                    "ledger_data" => {
+                        let raw_hex = tip.header_raw_hex.as_deref()?;
+                        crate::history_rpc::try_ledger_data_raw_cached(
+                            raw_hex,
+                            meta_json,
+                            snap,
+                            params,
+                            out,
+                        )
+                    }
+                    "book_offers" => crate::history_rpc::try_book_offers_raw_cached(
+                        meta_json,
+                        snap,
+                        params,
+                        out,
+                    ),
+                    _ => None,
+                }?;
+                self.rpc_metrics
+                    .rpc_requests_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(res)
+            }
+            _ => None,
+        }
     }
 
     /// Executes a JSON-RPC method against the running node.
@@ -246,6 +401,24 @@ impl ValidatorHandle {
             counter: Arc::clone(&self.rpc_metrics),
             is_write,
         };
+
+        // Off-loop `tx` lookup directly against `TxLedgerStore` on the bounded read pool.
+        if method == "tx" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let tip = self.validated_tip_rx.borrow().clone();
+            if !tip.recent_validated.is_empty() {
+                let store = Arc::clone(&tip.tx_store);
+                let recent = Arc::clone(&tip.recent_validated);
+                let params_owned = params;
+                return tokio::task::spawn_blocking(move || {
+                    crate::history_rpc::tx_lookup_from_store(store.as_ref(), &recent, &params_owned)
+                })
+                .await
+                .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
+            }
+        }
 
         // Lock-free header-only `ledger` fast path on the published validated tip.
         if method == "ledger" {
@@ -653,6 +826,7 @@ impl ValidatorNode {
             rpc_metrics: Arc::clone(&rpc_metrics),
             rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
             rpc_write_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_WRITES)),
+            account_json_cache: Arc::new(crate::history_rpc::AccountJsonCache::default()),
             local_peer_addr,
             rpc_addr: None,
             node_public_key: cfg.node_public_key,
@@ -721,9 +895,8 @@ impl ValidatorNode {
             })
             .expect("spawn ledger-writer thread");
 
-        let (compact_tx, compact_rx) = mpsc::channel::<
-            Result<xrpl_bonneville::CompactionOutput, xrpl_bonneville::FlatStateError>,
-        >(1);
+        let (compact_tx, compact_rx) =
+            mpsc::channel::<Result<Option<xrpl_bonneville::CompactStats>, ValidatorError>>(1);
 
         let state = NodeRuntime {
             tx_queue,
@@ -812,10 +985,8 @@ struct NodeRuntime {
     )>,
     store_thread: Option<std::thread::JoinHandle<()>>,
     pending_store_hash: Option<(Hash256, u32)>,
-    compact_tx:
-        mpsc::Sender<Result<xrpl_bonneville::CompactionOutput, xrpl_bonneville::FlatStateError>>,
-    compact_rx:
-        mpsc::Receiver<Result<xrpl_bonneville::CompactionOutput, xrpl_bonneville::FlatStateError>>,
+    compact_tx: mpsc::Sender<Result<Option<xrpl_bonneville::CompactStats>, ValidatorError>>,
+    compact_rx: mpsc::Receiver<Result<Option<xrpl_bonneville::CompactStats>, ValidatorError>>,
     last_compaction_check: Instant,
     compaction_in_flight: bool,
     overlay: OverlayHandle,
@@ -1044,18 +1215,16 @@ impl NodeRuntime {
                     self.compaction_in_flight = false;
                     let started = Instant::now();
                     match compact_res {
-                        Ok(output) => match self.ledger_mgr.commit_bonneville_compaction(output) {
-                            Ok(stats) => {
-                                self.publish_validated_tip();
-                                info!(
-                                    segments = stats.segments_compacted,
-                                    bytes_reclaimed = stats.bytes_reclaimed,
-                                    log_bytes_after = stats.log_bytes_after,
-                                    "Bonneville background compaction committed"
-                                );
-                            }
-                            Err(e) => warn!(error = %e, "Bonneville compaction commit failed"),
-                        },
+                        Ok(Some(stats)) => {
+                            self.publish_validated_tip();
+                            info!(
+                                segments = stats.segments_compacted,
+                                bytes_reclaimed = stats.bytes_reclaimed,
+                                log_bytes_after = stats.log_bytes_after,
+                                "Bonneville background compaction committed"
+                            );
+                        }
+                        Ok(None) => {}
                         Err(e) => warn!(error = %e, "Bonneville background compaction failed"),
                     }
                     self.record_handler_elapsed("compact", started);
@@ -1125,26 +1294,42 @@ impl NodeRuntime {
         {
             self.publish_telemetry_cache().await;
         }
-        if self.ledger_mgr.has_bonneville()
-            && !self.compaction_in_flight
+        if !self.compaction_in_flight
             && self.last_compaction_check.elapsed()
                 >= Duration::from_secs(BONNEVILLE_COMPACTION_CHECK_INTERVAL_S)
         {
             self.last_compaction_check = Instant::now();
-            match self
-                .ledger_mgr
-                .begin_bonneville_compaction(xrpl_bonneville::CompactOptions::default())
-            {
-                Ok(Some(job)) => {
-                    self.compaction_in_flight = true;
-                    let tx = self.compact_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let res = job.execute();
-                        let _ = tx.blocking_send(res);
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => warn!(error = %e, "failed to start Bonneville background compaction"),
+            if let Some(flat_lock) = self.ledger_mgr.flat_state() {
+                self.compaction_in_flight = true;
+                let tx = self.compact_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = (|| -> Result<Option<xrpl_bonneville::CompactStats>, ValidatorError> {
+                        let job = {
+                            let mut guard = flat_lock.lock().map_err(|_| {
+                                ValidatorError::Database("bonneville flat state lock poisoned".into())
+                            })?;
+                            guard
+                                .begin_compaction(xrpl_bonneville::CompactOptions::default())
+                                .map_err(|e| ValidatorError::Database(e.to_string()))?
+                        };
+                        let Some(job) = job else {
+                            return Ok(None);
+                        };
+                        let output = job
+                            .execute()
+                            .map_err(|e| ValidatorError::Database(e.to_string()))?;
+                        let stats = {
+                            let mut guard = flat_lock.lock().map_err(|_| {
+                                ValidatorError::Database("bonneville flat state lock poisoned".into())
+                            })?;
+                            guard
+                                .commit_compaction(output)
+                                .map_err(|e| ValidatorError::Database(e.to_string()))?
+                        };
+                        Ok(Some(stats))
+                    })();
+                    let _ = tx.blocking_send(res);
+                });
             }
         }
         if !self.cfg.standalone

@@ -1,5 +1,8 @@
 //! Bounded history RPCs over complete local snapshots.
 
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
 use serde_json::{json, Value};
 use xrpl_bonneville::StateSnapshot;
 use xrpl_codec::{
@@ -7,7 +10,7 @@ use xrpl_codec::{
     STObject, STValue,
 };
 use xrpl_crypto::{AccountId, Hash256};
-use xrpl_nodestore::LedgerSnapshot;
+use xrpl_nodestore::{load_ledger_header_and_tx_map, LedgerSnapshot, NodeStore};
 use xrpl_shamap::LedgerHeader;
 use xrpl_tx_engine::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
@@ -1525,4 +1528,349 @@ pub(crate) fn try_ledger_header_from_tip(
         "ledger_index": header.ledger_seq,
         "validated": validated,
     })))
+}
+
+const JSON_CACHE_SHARDS: usize = 64;
+const JSON_CACHE_SHARD_CAP: usize = 256;
+
+struct JsonCacheShard {
+    map: HashMap<u64, Arc<str>>,
+    ring: Vec<u64>,
+    cursor: usize,
+}
+
+impl JsonCacheShard {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            ring: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    fn insert(&mut self, loc: u64, val: Arc<str>) {
+        if self.map.contains_key(&loc) {
+            return;
+        }
+        if self.ring.len() < JSON_CACHE_SHARD_CAP {
+            self.ring.push(loc);
+            self.map.insert(loc, val);
+        } else {
+            let victim = self.ring[self.cursor];
+            self.map.remove(&victim);
+            self.ring[self.cursor] = loc;
+            self.cursor = (self.cursor + 1) % JSON_CACHE_SHARD_CAP;
+            self.map.insert(loc, val);
+        }
+    }
+}
+
+/// 64-shard cache of pre-serialized `"account_data":{...},"account_flags":{...}` JSON
+/// fragments keyed by immutable Bonneville record `Loc(u64)`.
+pub(crate) struct AccountJsonCache {
+    shards: [RwLock<JsonCacheShard>; JSON_CACHE_SHARDS],
+}
+
+impl std::fmt::Debug for AccountJsonCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountJsonCache").finish_non_exhaustive()
+    }
+}
+
+impl Default for AccountJsonCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(JsonCacheShard::new())),
+        }
+    }
+}
+
+impl AccountJsonCache {
+    #[inline]
+    fn shard_idx(loc: u64) -> usize {
+        (loc.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, loc: u64) -> Option<Arc<str>> {
+        self.shards[Self::shard_idx(loc)]
+            .read()
+            .ok()?
+            .map
+            .get(&loc)
+            .cloned()
+    }
+
+    pub(crate) fn put(&self, loc: u64, val: Arc<str>) {
+        if let Ok(mut shard) = self.shards[Self::shard_idx(loc)].write() {
+            shard.insert(loc, val);
+        }
+    }
+}
+
+fn push_hex_upper(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0F) as usize]);
+    }
+}
+
+/// Zero-DOM `account_info` writing the full `{"result":{...}}` JSON envelope directly into `out`.
+/// Returns `None` on a Bonneville `RecordCache` miss so the caller falls back to `spawn_blocking`.
+pub(crate) fn try_account_info_raw_cached(
+    header_meta_json: &str,
+    snap: &StateSnapshot,
+    json_cache: &AccountJsonCache,
+    params: &Value,
+    out: &mut Vec<u8>,
+) -> Option<Result<(), RpcError>> {
+    let acct_str = match params.get("account").and_then(Value::as_str) {
+        Some(s) if !s.is_empty() => s,
+        Some(_) => return Some(Err(RpcError::act_malformed("Malformed account."))),
+        None => return Some(Err(RpcError::act_malformed("Missing field 'account'."))),
+    };
+    let account_id = match AccountId::from_base58(acct_str) {
+        Ok(id) => id,
+        Err(_) => return Some(Err(RpcError::act_malformed("Account malformed."))),
+    };
+    let keylet = Keylet::account(&account_id);
+    let (loc, raw) = match snap.get_cached_with_loc(&keylet.key.0)? {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Some(Err(RpcError::act_not_found("Account not found."))),
+        Err(e) => return Some(Err(syntax(e))),
+    };
+
+    let fragment = if let Some(cached) = json_cache.get(loc) {
+        cached
+    } else {
+        let sle = match deserialize(&raw) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(syntax(e))),
+        };
+        let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+        let mut acct_data = match stobject_to_json(&sle) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(syntax(e))),
+        };
+        if let Some(m) = acct_data.as_object_mut() {
+            m.insert("index".to_owned(), Value::String(keylet.key.to_string()));
+        }
+        let account_flags = json!({
+            "defaultRipple": (flags & LSF_DEFAULT_RIPPLE) != 0,
+            "depositAuth": (flags & LSF_DEPOSIT_AUTH) != 0,
+            "disableMasterKey": (flags & LSF_DISABLE_MASTER) != 0,
+            "disallowIncomingXRP": (flags & LSF_DISALLOW_XRP) != 0,
+            "globalFreeze": (flags & LSF_GLOBAL_FREEZE) != 0,
+            "noFreeze": (flags & LSF_NO_FREEZE) != 0,
+            "passwordSpent": (flags & LSF_PASSWORD_SPENT) != 0,
+            "requireAuthorization": (flags & LSF_REQUIRE_AUTH) != 0,
+            "requireDestinationTag": (flags & LSF_REQUIRE_DEST_TAG) != 0,
+        });
+        let acct_json = match serde_json::to_string(&acct_data) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(syntax(e))),
+        };
+        let flags_json = match serde_json::to_string(&account_flags) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(syntax(e))),
+        };
+        let combined: Arc<str> =
+            Arc::from(format!("\"account_data\":{acct_json},\"account_flags\":{flags_json}"));
+        json_cache.put(loc, Arc::clone(&combined));
+        combined
+    };
+
+    out.clear();
+    out.extend_from_slice(b"{\"result\":{");
+    out.extend_from_slice(fragment.as_bytes());
+    out.extend_from_slice(header_meta_json.as_bytes());
+    out.extend_from_slice(b"}}");
+    Some(Ok(()))
+}
+
+/// Zero-DOM `ledger_data` (`binary: true`) writing directly into `out`.
+pub(crate) fn try_ledger_data_raw_cached(
+    header_raw_hex: &str,
+    header_meta_json: &str,
+    snap: &StateSnapshot,
+    params: &Value,
+    out: &mut Vec<u8>,
+) -> Option<Result<(), RpcError>> {
+    if params.get("type").is_some() {
+        return Some(Err(RpcError::invalid_params(
+            "ledger_data type filters are not supported",
+        )));
+    }
+    let binary = match flag(params, "binary") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    if !binary {
+        return None;
+    }
+    let lim = match limit(params, 256) {
+        Ok(l) => l,
+        Err(e) => return Some(Err(e)),
+    };
+    let marker = match params
+        .get("marker")
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<Hash256>().ok())
+                .ok_or_else(|| RpcError::invalid_params("marker must be a 256-bit hex key"))
+        })
+        .transpose()
+    {
+        Ok(m) => m,
+        Err(e) => return Some(Err(e)),
+    };
+    let (items, has_more) = match snap.iter_leaves_after_cached(marker.as_ref().map(|m| &m.0), lim)? {
+        Ok(res) => res,
+        Err(e) => return Some(Err(syntax(e))),
+    };
+
+    out.clear();
+    out.extend_from_slice(b"{\"result\":{\"state\":[");
+    let mut last_key: Option<[u8; 32]> = None;
+    for (i, (key, raw)) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"data\":\"");
+        push_hex_upper(out, raw);
+        out.extend_from_slice(b"\",\"index\":\"");
+        push_hex_upper(out, key);
+        out.extend_from_slice(b"\"}");
+        last_key = Some(*key);
+    }
+    out.push(b']');
+    if marker.is_none() {
+        out.extend_from_slice(b",\"ledger\":{\"ledger_data\":\"");
+        out.extend_from_slice(header_raw_hex.as_bytes());
+        out.extend_from_slice(b"\"}");
+    }
+    if has_more {
+        if let Some(k) = last_key {
+            out.extend_from_slice(b",\"marker\":\"");
+            push_hex_upper(out, &k);
+            out.push(b'"');
+        }
+    }
+    out.extend_from_slice(header_meta_json.as_bytes());
+    out.extend_from_slice(b"}}");
+    Some(Ok(()))
+}
+
+/// Zero-DOM `book_offers` fast path for empty books (verified purely in RAM).
+pub(crate) fn try_book_offers_raw_cached(
+    header_meta_json: &str,
+    snap: &StateSnapshot,
+    params: &Value,
+    out: &mut Vec<u8>,
+) -> Option<Result<(), RpcError>> {
+    let taker_gets = match params
+        .get("taker_gets")
+        .ok_or_else(|| RpcError::invalid_params("`taker_gets` is required"))
+        .and_then(|v| parse_issue(v, "taker_gets"))
+    {
+        Ok(i) => i,
+        Err(e) => return Some(Err(e)),
+    };
+    let taker_pays = match params
+        .get("taker_pays")
+        .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))
+        .and_then(|v| parse_issue(v, "taker_pays"))
+    {
+        Ok(i) => i,
+        Err(e) => return Some(Err(e)),
+    };
+    let domain = match params
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.parse::<Hash256>()
+                .map_err(|_| RpcError::invalid_params("domain must be a 256-bit hex hash"))
+        })
+        .transpose()
+    {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Err(e) = limit(params, 400) {
+        return Some(Err(e));
+    }
+    let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
+    let book_end = Keylet::next(&book_base);
+
+    let has_entry = match snap.get_cached(&book_base.key.0)? {
+        Ok(Some(_)) => true,
+        Ok(None) => match snap.succ_cached(&book_base.key.0, Some(&book_end.key.0))? {
+            Ok(Some(k)) => k < book_end.key.0,
+            Ok(None) => false,
+            Err(e) => return Some(Err(syntax(e))),
+        },
+        Err(e) => return Some(Err(syntax(e))),
+    };
+    if has_entry {
+        return None;
+    }
+    out.clear();
+    out.extend_from_slice(b"{\"result\":{\"offers\":[]");
+    out.extend_from_slice(header_meta_json.as_bytes());
+    out.extend_from_slice(b"}}");
+    Some(Ok(()))
+}
+
+/// Off-loop `tx` lookup directly against `TxLedgerStore` (`Arc<dyn NodeStore>`),
+/// bypassing the consensus event loop entirely.
+pub(crate) fn tx_lookup_from_store(
+    store: &dyn NodeStore,
+    recent_validated: &[(u32, Hash256)],
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let tx_hex = params
+        .get("transaction")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("Missing `transaction` hash"))?;
+    let tx_hash = tx_hex
+        .parse::<Hash256>()
+        .map_err(|_| RpcError::invalid_params("Malformed `transaction` hash"))?;
+    let binary = flag(params, "binary")?;
+    for &(seq, ledger_hash) in recent_validated.iter().rev() {
+        let Some((header, tx_map)) =
+            load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+        else {
+            continue;
+        };
+        let Some(mut bytes) = tx_map.get(&tx_hash.0) else {
+            continue;
+        };
+        let raw_tx = read_vl(&mut bytes).map_err(syntax)?;
+        let raw_meta = read_vl(&mut bytes).map_err(syntax)?;
+        let hash_str = hex::encode_upper(tx_hash.as_bytes());
+        if binary {
+            return Ok(json!({
+                "status": "success",
+                "hash": hash_str,
+                "ledger_index": seq,
+                "date": header.close_time,
+                "tx": hex::encode_upper(raw_tx),
+                "meta": hex::encode_upper(raw_meta),
+                "validated": true,
+            }));
+        }
+        let tx_obj = deserialize(raw_tx).map_err(syntax)?;
+        let meta_obj = deserialize(raw_meta).map_err(syntax)?;
+        let mut out = stobject_to_json(&tx_obj).map_err(syntax)?;
+        out["status"] = json!("success");
+        out["hash"] = json!(hash_str);
+        out["ledger_index"] = json!(seq);
+        out["date"] = json!(header.close_time);
+        out["meta"] = stobject_to_json(&meta_obj).map_err(syntax)?;
+        out["validated"] = json!(true);
+        return Ok(out);
+    }
+    Err(RpcError::txn_not_found("Transaction not found."))
 }

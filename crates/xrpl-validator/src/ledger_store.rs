@@ -9,10 +9,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use xrpl_bonneville::{
-    CompactOptions, CompactStats, CompactionJob, CompactionOutput, FlatState, FlatStateConfig,
-    FlatStateError, HashIndexMode, NodeId,
-};
+#[cfg(test)]
+use xrpl_bonneville::{CompactOptions, CompactStats, CompactionJob, CompactionOutput};
+use xrpl_bonneville::{FlatState, FlatStateConfig, FlatStateError, HashIndexMode, NodeId};
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     CloseLedgerRequest, CloseLedgerResult, ConsensusAdaptor, ConsensusError, LedgerExecutor,
@@ -1257,7 +1256,38 @@ impl LedgerManager {
                 .load(Ordering::Relaxed)
     }
 
+    /// Returns a cloned handle to the underlying Bonneville `FlatState` when enabled,
+    /// allowing off-loop background compaction without touching the consensus event loop.
+    #[must_use]
+    pub(crate) fn flat_state(&self) -> Option<Arc<Mutex<FlatState>>> {
+        if !self.has_bonneville() {
+            return None;
+        }
+        self.flat.as_ref().map(Arc::clone)
+    }
+
+    /// Returns a cloned handle to the underlying transaction/header [`NodeStore`].
+    #[must_use]
+    pub(crate) fn tx_store(&self) -> Arc<dyn NodeStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// Returns up to `max_len` most recent validated `(seq, hash)` entries in ascending seq order.
+    #[must_use]
+    pub(crate) fn recent_validated_window(&self, max_len: usize) -> Vec<(u32, Hash256)> {
+        let mut out: Vec<(u32, Hash256)> = self
+            .validated_seqs
+            .iter()
+            .rev()
+            .take(max_len)
+            .filter_map(|&seq| self.seq_to_hash.get(&seq).map(|&h| (seq, h)))
+            .collect();
+        out.reverse();
+        out
+    }
+
     /// Begins a two-phase background Bonneville compaction pass if any segment meets `opts`.
+    #[cfg(test)]
     pub(crate) fn begin_bonneville_compaction(
         &self,
         opts: CompactOptions,
@@ -1275,6 +1305,7 @@ impl LedgerManager {
     }
 
     /// Commits a completed off-lock Bonneville compaction output after verifying its generation.
+    #[cfg(test)]
     pub(crate) fn commit_bonneville_compaction(
         &self,
         output: CompactionOutput,

@@ -232,6 +232,10 @@ fn run_replay(
     let mut apply_secs = 0f64;
     let mut slowest = (0u32, 0f64);
     let mut last_changes: Vec<(Key, Option<Vec<u8>>)> = Vec::new();
+    let hold_snapshot = std::env::var("XRPL_BENCH_HOLD_SNAPSHOT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut held_snap = if hold_snapshot { fs.snapshot() } else { None };
     let mut seq = base_seq + 1;
     let replay_start = Instant::now();
     while verified < max_ledgers {
@@ -256,6 +260,9 @@ fn run_replay(
             ),
             Err(e) => panic!("apply_ledger({seq}) failed after {verified} verified ledgers: {e}"),
         };
+        if hold_snapshot {
+            held_snap = fs.snapshot();
+        }
         let dt = t.elapsed().as_secs_f64();
         assert_eq!(root, expected, "ledger {seq} root vs header account_hash");
         apply_secs += dt;
@@ -267,6 +274,7 @@ fn run_replay(
         last_changes = changes;
         seq += 1;
     }
+    drop(held_snap);
     let last_seq = seq - 1;
     report.line(format!(
         "replay: ledgers_verified={verified} first={} last={last_seq} changes={changes_total} \
