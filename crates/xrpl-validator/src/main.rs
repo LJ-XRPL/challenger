@@ -10,6 +10,17 @@ use xrpl_validator::{
     ValidatorConfig, ValidatorNode,
 };
 
+#[cfg(all(unix, not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+// Aggressively return freed CoW slab chunks (160 KB–640 KB) and RPC buffers to the OS
+// via jemalloc's background decay threads instead of pinning gigabytes in glibc arenas.
+#[cfg(all(unix, not(target_env = "msvc")))]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true\0";
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cmd = match CliCommand::parse_from(std::env::args().skip(1)) {

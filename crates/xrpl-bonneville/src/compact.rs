@@ -40,6 +40,14 @@ pub struct CompactOptions {
     pub min_dead_ratio: f64,
     /// Compact every segment regardless of how much of it is dead.
     pub force_all: bool,
+    /// Minimum aggregate dead bytes across candidate segments required before triggering a
+    /// compaction pass (and its accompanying full checkpoint write). Ignored when `force_all`
+    /// is `true` or tombstone pressure exceeds 10% of the log.
+    pub min_reclaim_bytes: u64,
+    /// Whether to seal and consider the currently active (still-growing) segment.
+    /// Set `false` for periodic background compaction so small active segments are not
+    /// sealed and compacted before filling up.
+    pub include_active_segment: bool,
 }
 
 impl Default for CompactOptions {
@@ -47,6 +55,8 @@ impl Default for CompactOptions {
         Self {
             min_dead_ratio: 0.25,
             force_all: false,
+            min_reclaim_bytes: 0,
+            include_active_segment: true,
         }
     }
 }
@@ -162,8 +172,13 @@ impl FlatState {
 
         let total = self.log.total_bytes();
         let tomb_pressure = self.log.tomb_bytes() > total / 10;
+        let skip_active = !opts.include_active_segment && !opts.force_all && !tomb_pressure;
         let mut sources: Vec<u32> = Vec::new();
+        let mut reclaimable_dead: u64 = 0;
         for seg in self.log.iter() {
+            if skip_active && seg.id == sealed {
+                continue;
+            }
             stats.segments_examined += 1;
             let payload = seg.len - SEG_HEADER_LEN;
             let dead = payload.saturating_sub(seg.live_bytes + seg.tomb_bytes);
@@ -173,12 +188,18 @@ impl FlatState {
                 || dead as f64 >= opts.min_dead_ratio * payload as f64
             {
                 sources.push(seg.id);
+                reclaimable_dead = reclaimable_dead.saturating_add(dead);
             }
         }
-        if sources.is_empty() {
-            // Nothing to rewrite: keep appending to the segment that was active.
+        if sources.is_empty()
+            || (!opts.force_all && !tomb_pressure && reclaimable_dead < opts.min_reclaim_bytes)
+        {
+            // Nothing worth rewriting: keep appending to the segment that was active.
             self.log.active = sealed;
             return Ok(stats);
+        }
+        if !sources.contains(&sealed) {
+            self.log.active = sealed;
         }
         let source_set: HashSet<u32> = sources.iter().copied().collect();
 
@@ -334,9 +355,14 @@ impl FlatState {
         let sealed = std::mem::replace(&mut self.log.active, 0);
 
         let tomb_pressure = self.log.tomb_bytes() > log_bytes_before / 10;
+        let skip_active = !opts.include_active_segment && !opts.force_all && !tomb_pressure;
         let mut sources: Vec<(u32, Arc<SegmentHandle>, u64)> = Vec::new();
         let mut segments_examined = 0u32;
+        let mut reclaimable_dead: u64 = 0;
         for seg in self.log.iter() {
+            if skip_active && seg.id == sealed {
+                continue;
+            }
             segments_examined += 1;
             let payload = seg.len - SEG_HEADER_LEN;
             let dead = payload.saturating_sub(seg.live_bytes + seg.tomb_bytes);
@@ -346,11 +372,17 @@ impl FlatState {
                 || dead as f64 >= opts.min_dead_ratio * payload as f64
             {
                 sources.push((seg.id, Arc::clone(&seg.handle), seg.len));
+                reclaimable_dead = reclaimable_dead.saturating_add(dead);
             }
         }
-        if sources.is_empty() {
+        if sources.is_empty()
+            || (!opts.force_all && !tomb_pressure && reclaimable_dead < opts.min_reclaim_bytes)
+        {
             self.log.active = sealed;
             return Ok(None);
+        }
+        if !sources.iter().any(|(id, _, _)| *id == sealed) {
+            self.log.active = sealed;
         }
         let source_set: HashSet<u32> = sources.iter().map(|(id, _, _)| *id).collect();
         let drop_tombstones_upto = self

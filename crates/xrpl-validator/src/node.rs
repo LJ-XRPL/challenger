@@ -1089,7 +1089,10 @@ struct NodeRuntime {
 /// Periodic `mtENDPOINTS` v2 self/peer gossip interval (matches `rippled` PeerFinder).
 const ENDPOINTS_GOSSIP_INTERVAL_S: u64 = 60;
 /// Periodic check interval for automatic background Bonneville segment compaction.
-const BONNEVILLE_COMPACTION_CHECK_INTERVAL_S: u64 = 60;
+const BONNEVILLE_COMPACTION_CHECK_INTERVAL_S: u64 = 300;
+/// Minimum aggregate dead bytes across sealed segments required before triggering a
+/// background compaction pass (which also writes a full checkpoint).
+const BONNEVILLE_COMPACTION_MIN_RECLAIM_BYTES: u64 = 64 * 1024 * 1024;
 /// Max concurrent off-loop `TMGetLedger` historical disk reads so peer floods cannot
 /// exhaust blocking threads or stall consensus.
 const MAX_CONCURRENT_GET_LEDGER_READS: usize = 4;
@@ -1377,7 +1380,12 @@ impl NodeRuntime {
                                 ValidatorError::Database("bonneville flat state lock poisoned".into())
                             })?;
                             guard
-                                .begin_compaction(xrpl_bonneville::CompactOptions::default())
+                                .begin_compaction(xrpl_bonneville::CompactOptions {
+                                    min_dead_ratio: 0.25,
+                                    force_all: false,
+                                    min_reclaim_bytes: BONNEVILLE_COMPACTION_MIN_RECLAIM_BYTES,
+                                    include_active_segment: false,
+                                })
                                 .map_err(|e| ValidatorError::Database(e.to_string()))?
                         };
                         let Some(job) = job else {

@@ -3862,6 +3862,7 @@ mod tests {
             .begin_bonneville_compaction(CompactOptions {
                 min_dead_ratio: 0.0,
                 force_all: true,
+                ..CompactOptions::default()
             })
             .unwrap()
             .expect("forced compaction job");

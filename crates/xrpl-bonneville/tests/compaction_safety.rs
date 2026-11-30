@@ -82,6 +82,7 @@ fn deferred_reclamation_preserves_active_snapshot_until_drop() {
         .compact_with(CompactOptions {
             min_dead_ratio: 0.0,
             force_all: true,
+            ..CompactOptions::default()
         })
         .unwrap();
     assert!(stats.segments_compacted >= 2);
@@ -196,6 +197,7 @@ fn concurrent_readers_during_aggressive_two_phase_compaction_zero_torn_reads() {
                 .begin_compaction(CompactOptions {
                     min_dead_ratio: 0.0,
                     force_all: true,
+                    ..CompactOptions::default()
                 })
                 .unwrap()
             {
@@ -245,6 +247,7 @@ fn stale_compaction_generation_is_rejected_cleanly() {
         .begin_compaction(CompactOptions {
             min_dead_ratio: 0.0,
             force_all: true,
+            ..CompactOptions::default()
         })
         .unwrap()
         .expect("compaction job");
@@ -255,6 +258,7 @@ fn stale_compaction_generation_is_rejected_cleanly() {
         .compact_with(CompactOptions {
             min_dead_ratio: 0.0,
             force_all: true,
+            ..CompactOptions::default()
         })
         .unwrap();
 
@@ -263,5 +267,82 @@ fn stale_compaction_generation_is_rejected_cleanly() {
         err.to_string().contains("stale compaction generation"),
         "unexpected error: {err}"
     );
+    st.verify_all().unwrap();
+}
+
+#[test]
+fn compaction_respects_min_reclaim_bytes_and_skips_active_segment() {
+    let tmp = common::TempDir::new("min_reclaim_bytes");
+    let mut cfg = test_cfg(tmp.path().to_path_buf());
+    cfg.hash_index = HashIndexMode::Off;
+    cfg.segment_bytes = 16 * 1024;
+    cfg.retention = 4;
+    let mut st = FlatState::create(cfg).unwrap();
+    let mut oracle = SHAMap::new(SHAMapKind::State);
+
+    // Populate a single active segment with repeated overwrites (>50% dead).
+    for seq in 1..=6u32 {
+        let mut ops = Vec::new();
+        for i in 0..8u32 {
+            let k = make_key(i);
+            let v = vec![seq as u8; 128];
+            oracle.put(k, v.clone()).unwrap();
+            ops.push((k, Some(v)));
+        }
+        let header = common::header(seq, oracle.root_hash());
+        st.apply_ledger(seq, &header, &ops).unwrap();
+    }
+
+    // With `include_active_segment: false`, the lone active segment must NOT be sealed/compacted.
+    assert!(
+        st.begin_compaction(CompactOptions {
+            min_dead_ratio: 0.25,
+            force_all: false,
+            min_reclaim_bytes: 0,
+            include_active_segment: false,
+        })
+        .unwrap()
+        .is_none()
+    );
+
+    // Push enough overwrites to roll past `segment_bytes` so we have sealed segments with dead bytes.
+    for seq in 7..=30u32 {
+        let mut ops = Vec::new();
+        for i in 0..16u32 {
+            let k = make_key(i);
+            let v = vec![seq as u8; 128];
+            oracle.put(k, v.clone()).unwrap();
+            ops.push((k, Some(v)));
+        }
+        let header = common::header(seq, oracle.root_hash());
+        st.apply_ledger(seq, &header, &ops).unwrap();
+    }
+
+    // Huge `min_reclaim_bytes` threshold suppresses compaction even with sealed dead segments.
+    assert!(
+        st.begin_compaction(CompactOptions {
+            min_dead_ratio: 0.25,
+            force_all: false,
+            min_reclaim_bytes: 64 * 1024 * 1024,
+            include_active_segment: false,
+        })
+        .unwrap()
+        .is_none()
+    );
+
+    // Reasonable threshold compacts only sealed segments and reclaims dead bytes.
+    let job = st
+        .begin_compaction(CompactOptions {
+            min_dead_ratio: 0.25,
+            force_all: false,
+            min_reclaim_bytes: 1024,
+            include_active_segment: false,
+        })
+        .unwrap()
+        .expect("should compact sealed segments once threshold is met");
+    let out = job.execute().unwrap();
+    let stats = st.commit_compaction(out).unwrap();
+    assert!(stats.segments_compacted >= 1);
+    assert!(stats.bytes_reclaimed >= 1024);
     st.verify_all().unwrap();
 }
