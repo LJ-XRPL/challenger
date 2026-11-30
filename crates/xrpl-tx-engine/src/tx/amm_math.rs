@@ -209,6 +209,15 @@ impl MantissaScale {
         }
     }
 
+    /// Base-10 log of `min_mantissa` (`15` for `Small`, `18` for `Large*`), matching `Number::mantissaLog`.
+    #[must_use]
+    pub const fn mantissa_log(self) -> i32 {
+        match self {
+            Self::Small => 15,
+            Self::LargeLegacy | Self::Large320 | Self::Large330 => 18,
+        }
+    }
+
     /// Selects the active `MantissaScale` for `rules`, matching `Rules.cpp:46-70`.
     #[must_use]
     pub fn for_rules(rules: &Rules) -> Self {
@@ -751,7 +760,8 @@ impl Number {
         Self::from_u128_parts(prod, exp, neg, GuardSign::Exact, rounding)
     }
 
-    /// Divides `self` by `rhs` using the given [`RoundingMode`].
+    /// Divides `self` by `rhs` using the given [`RoundingMode`], matching `rippled::Number::operator/=`
+    /// (`Number.cpp:1275-1360`) across `Small`, `LargeLegacy`, `Large320`, and `Large330`.
     pub fn div_round(self, rhs: Self, rounding: RoundingMode) -> Result<Self, TxEngineError> {
         if rhs.is_zero() {
             return Err(TxEngineError::Codec(xrpl_codec::CodecError::DivisionByZero));
@@ -760,35 +770,74 @@ impl Number {
             return Ok(Self::ZERO);
         }
         let neg = self.is_negative() ^ rhs.is_negative();
-        let num = (self.mantissa.unsigned_abs() as u128) * 10_000_000_000_000_000_000_u128;
-        let den = rhs.mantissa.unsigned_abs() as u128;
-        let q = num / den;
-        let r = num % den;
-        let exp = self
-            .exponent
-            .saturating_sub(rhs.exponent)
-            .saturating_sub(19);
-        // Apply remainder when q already fits (or lies in the Large330 cusp `[kMaxRep, kMaxRepUp)`).
         let scale = current_mantissa_scale();
+
+        // Normalize operands if they exceed `scale.max_mantissa()` (e.g. hardcoded 19-digit
+        // constants `Number::ONE`, `Number::TWO` used when `MantissaScale::Small` is active).
+        let max_m = scale.max_mantissa() as u128;
+        let normalize_operand = |mut m: u128, mut e: i32| -> (u128, i32) {
+            while m > max_m {
+                m /= 10;
+                e = e.saturating_add(1);
+            }
+            (m, e)
+        };
+        let (nm, ne) = normalize_operand(self.mantissa.unsigned_abs() as u128, self.exponent);
+        let (dm, de) = normalize_operand(rhs.mantissa.unsigned_abs() as u128, rhs.exponent);
+
+        if scale == MantissaScale::Small {
+            // rippled `Number.cpp:1276-1305`: Stage 1 only (`10^17`), truncated remainder (`dropped = false`).
+            const FACTOR_17: u128 = 100_000_000_000_000_000;
+            let zm = (nm * FACTOR_17) / dm;
+            let ze = ne.saturating_sub(de).saturating_sub(17);
+            return Self::from_u128_parts(zm, ze, neg, GuardSign::Exact, rounding);
+        }
+
+        if scale == MantissaScale::LargeLegacy {
+            // rippled `Number.cpp:1276-1356` with `useTrailingRemainder = false`:
+            // Stage 1 (`10^17`) + Stage 2 (`10^5` correction), `dropped = false`.
+            const FACTOR_17: u128 = 100_000_000_000_000_000;
+            const FACTOR_5: u128 = 100_000;
+            let num1 = nm * FACTOR_17;
+            let mut zm = num1 / dm;
+            let mut ze = ne.saturating_sub(de).saturating_sub(17);
+            let rem1 = num1 % dm;
+            if rem1 != 0 {
+                let corr = (rem1 * FACTOR_5) / dm;
+                if corr != 0 {
+                    zm = zm * FACTOR_5 + corr;
+                    ze = ze.saturating_sub(5);
+                }
+            }
+            return Self::from_u128_parts(zm, ze, neg, GuardSign::Exact, rounding);
+        }
+
+        // `Large320 | Large330`: exact remainder (`useTrailingRemainder = true`).
+        let num = nm * 10_000_000_000_000_000_000_u128;
+        let q = num / dm;
+        let r = num % dm;
+        let exp = ne.saturating_sub(de).saturating_sub(19);
+        // Apply remainder when q already fits (or lies in the Large330 cusp `[kMaxRep, kMaxRepUp)`).
         let fits_directly = if scale == MantissaScale::Large330 {
             q < K_MAX_REP_UP
         } else {
-            q <= scale.max_mantissa() as u128
+            q <= max_m
         };
         if fits_directly {
-            let guard = classify_rem(r, den);
+            let guard = classify_rem(r, dm);
             Self::from_u128_parts(q, exp, neg, guard, rounding)
         } else {
             // q exceeds direct limit: do one digit shift capturing exact combined remainder
             let last_d = q % 10;
             let q_shifted = q / 10;
-            let rem_total = last_d * den + r;
-            let guard = classify_rem(rem_total, 10 * den);
+            let rem_total = last_d * dm + r;
+            let guard = classify_rem(rem_total, 10 * dm);
             Self::from_u128_parts(q_shifted, exp.saturating_add(1), neg, guard, rounding)
         }
     }
 
-    /// Computes `floor/nearest/ceil(sqrt(self))` with exact 128-bit integer square root (`root2`).
+    /// Computes `sqrt(self)` via Newton-Raphson in `Number` arithmetic, matching `rippled::root2`
+    /// (`Number.cpp:1611-1653`) bit-for-bit across all `MantissaScale`s.
     pub fn root2_round(self, rounding: RoundingMode) -> Result<Self, TxEngineError> {
         if self.is_negative() {
             return Err(TxEngineError::Codec(xrpl_codec::CodecError::InvalidAmount(
@@ -798,28 +847,69 @@ impl Number {
         if self.is_zero() {
             return Ok(Self::ZERO);
         }
-        let mut m = self.mantissa.unsigned_abs() as u128;
-        let mut e = self.exponent;
-        if (e & 1) != 0 {
-            m *= 10;
-            e -= 1;
+        let one = Self::from_u64(1);
+        if self == one {
+            return Ok(self);
         }
-        // Now m in [10^18, 9.22e19] and e is even.
-        // Scale by 10^18 so S = m * 10^18 <= 9.22e37 < u128::MAX.
-        let s = m * 1_000_000_000_000_000_000_u128;
-        let r = isqrt_u128(s);
-        let rem = s - r * r;
-        let guard = if rem == 0 {
-            GuardSign::Exact
-        } else {
-            // Compare sqrt(s) - r to 0.5: (r + 0.5)^2 = r^2 + r + 0.25 -> compare rem vs r
-            if rem <= r {
-                GuardSign::BelowHalf
-            } else {
-                GuardSign::AboveHalf
-            }
+        let scale = current_mantissa_scale();
+        // Ensure `self` does not exceed `scale.max_mantissa()` (e.g. 19-digit constant in Small mode).
+        let max_m = scale.max_mantissa();
+        let mut m = self.mantissa;
+        let mut se = self.exponent;
+        while m > max_m {
+            m /= 10;
+            se = se.saturating_add(1);
+        }
+
+        let mut e = se + scale.mantissa_log() + 1;
+        if (e & 1) != 0 {
+            e += 1;
+        }
+        // f in [0.01, 1.0)
+        let f = Self {
+            mantissa: m,
+            exponent: se - e,
         };
-        Self::from_u128_parts(r, (e / 2) - 9, false, guard, rounding)
+        // Quadratic initial fit from `Number.cpp:1632`:
+        // r = ((-60 * f + 144) * f + 18) / 105
+        // Note: rippled's `root2(Number f)` runs under the ambient rounding mode (`ToNearest`
+        // unless guarded); `root2_round` applies `rounding` to each step.
+        let neg60 = Self::from_i64(-60);
+        let c144 = Self::from_i64(144);
+        let c18 = Self::from_i64(18);
+        let c105 = Self::from_i64(105);
+        let two = Self::from_u64(2);
+        let mut r = neg60
+            .mul_round(f, rounding)?
+            .add_round(c144, rounding)?
+            .mul_round(f, rounding)?
+            .add_round(c18, rounding)?
+            .div_round(c105, rounding)?;
+
+        let mut rm1 = Self::ZERO;
+        let mut rm2;
+        loop {
+            rm2 = rm1;
+            rm1 = r;
+            r = r
+                .add_round(f.div_round(r, rounding)?, rounding)?
+                .div_round(two, rounding)?;
+            if r == rm1 || r == rm2 {
+                break;
+            }
+        }
+
+        let out_exp = r.exponent.saturating_add(e / 2);
+        if out_exp > NUMBER_MAX_EXP {
+            return Err(TxEngineError::Codec(xrpl_codec::CodecError::AmountOverflow));
+        }
+        if out_exp < NUMBER_MIN_EXP {
+            return Ok(Self::ZERO);
+        }
+        Ok(Self {
+            mantissa: r.mantissa,
+            exponent: out_exp,
+        })
     }
 
     /// Convenience wrapper for `root2_round(RoundingMode::ToNearest)`.
@@ -1081,20 +1171,6 @@ impl Number {
                 })
             }
         }
-    }
-}
-
-fn isqrt_u128(n: u128) -> u128 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u128 << ((128 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
-        }
-        x = y;
     }
 }
 
@@ -1577,8 +1653,10 @@ pub fn get_rounded_lp_tokens(
             .to_stamount(lpt_amm_balance.issue(), RoundingMode::ToNearest);
     }
     let rm = lp_rounding(is_deposit);
-    let prod = Number::from_amount(lpt_amm_balance).mul_round(frac, rm)?;
-    prod.to_stamount(lpt_amm_balance.issue(), rm)
+    let tokens = Number::from_amount(lpt_amm_balance)
+        .mul_round(frac, rm)?
+        .to_stamount(lpt_amm_balance.issue(), rm)?;
+    adjust_lp_tokens(lpt_amm_balance, &tokens, is_deposit)
 }
 
 /// Computes LP tokens via `product_cb` under directional LP rounding (`getRoundedLPTokens`).
@@ -1597,7 +1675,8 @@ where
         return no_round_cb()?.to_stamount(lpt_amm_balance.issue(), RoundingMode::ToNearest);
     }
     let rm = lp_rounding(is_deposit);
-    product_cb(rm)?.to_stamount(lpt_amm_balance.issue(), rm)
+    let tokens = product_cb(rm)?.to_stamount(lpt_amm_balance.issue(), rm)?;
+    adjust_lp_tokens(lpt_amm_balance, &tokens, is_deposit)
 }
 
 /// Adjusts `(tokens, amount_deposit)` when `fixAMMv1_3` detects rounding asymmetry (`adjustAssetInByTokens`, `AMMHelpers.cpp:326-350`).

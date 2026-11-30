@@ -1558,9 +1558,9 @@ impl Transactor for AMMDeposit {
                     .get_amount(&sf::LP_TOKEN_OUT)
                     .ok_or(TxEngineError::MissingField("LPTokenOut"))?;
                 let tokens_adj = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
-                    lp_out
-                } else {
                     adjust_lp_tokens(&lpt_bal, &lp_out, IsDeposit::Yes)?
+                } else {
+                    lp_out
                 };
                 if tokens_adj.is_zero() {
                     return Ok(TER::TecAmmInvalidTokens);
@@ -1604,10 +1604,8 @@ impl Transactor for AMMDeposit {
                 frac = adjust_frac_by_tokens(&rules, &lpt_bal, &tok, frac);
                 let a2_calc = get_rounded_asset(&rules, &b2, frac, IsDeposit::Yes)?;
                 if a2_calc <= amt2 {
-                    let a1_calc = get_rounded_asset(&rules, &b1, frac, IsDeposit::Yes)?;
-                    let a1_final = if a1_calc > amt1 { amt1 } else { a1_calc };
                     let (d1, d2, tok_f) = adjust_amounts_by_lp_tokens(
-                        &a1_final,
+                        &amt1,
                         &a2_calc,
                         &lpt_bal,
                         &tok,
@@ -1630,11 +1628,9 @@ impl Transactor for AMMDeposit {
                     if a1_calc > amt1 {
                         return Ok(TER::TecAmmFailed);
                     }
-                    let a2_calc2 = get_rounded_asset(&rules, &b2, frac2, IsDeposit::Yes)?;
-                    let a2_final = if a2_calc2 > amt2 { amt2 } else { a2_calc2 };
                     let (d1, d2, tok_f) = adjust_amounts_by_lp_tokens(
                         &a1_calc,
-                        &a2_final,
+                        &amt2,
                         &lpt_bal,
                         &tok,
                         IsDeposit::Yes,
