@@ -1493,6 +1493,57 @@ impl Transactor for AMMDeposit {
             Err(_) => return TER::TefInternal,
         }
 
+        // Check depositor balance for explicit deposit amounts (`AMMDeposit.cpp::preclaim`).
+        // Under `tfLPToken`, `Amount`/`Amount2` are minimum bounds rather than exact deposits.
+        if (ctx.tx.flags() & TF_LP_TOKEN) == 0 {
+            let check_balance = |deposit: &STAmount| -> TER {
+                match deposit.issue() {
+                    Issue::Xrp => {
+                        let has_lp_line = matches!(
+                            ctx.view.read(&Keylet::ripple_state(&account, &amm_acct, &lp_cur)),
+                            Ok(Some(_))
+                        );
+                        let extra_owners = i32::from(!has_lp_line);
+                        let Ok(liq) = xrp_liquid(ctx.view, &account, extra_owners) else {
+                            return TER::TefInternal;
+                        };
+                        if liq >= deposit.mantissa() {
+                            TER::TesSuccess
+                        } else if has_lp_line {
+                            TER::TecUnfundedAmm
+                        } else {
+                            TER::TecInsufReserveLine
+                        }
+                    }
+                    issue => {
+                        if issue_issuer(&issue) == Some(account) {
+                            return TER::TesSuccess;
+                        }
+                        let Ok(funds) = amm_pool_holds(ctx.view, &account, &issue) else {
+                            return TER::TefInternal;
+                        };
+                        if funds >= *deposit {
+                            TER::TesSuccess
+                        } else {
+                            TER::TecUnfundedAmm
+                        }
+                    }
+                }
+            };
+            if let Some(amt) = ctx.tx.get_amount(&sf::AMOUNT) {
+                let ter = check_balance(&amt);
+                if ter != TER::TesSuccess {
+                    return ter;
+                }
+            }
+            if let Some(amt2) = ctx.tx.get_amount(&sf::AMOUNT2) {
+                let ter = check_balance(&amt2);
+                if ter != TER::TesSuccess {
+                    return ter;
+                }
+            }
+        }
+
         TER::TesSuccess
     }
 
@@ -2461,9 +2512,6 @@ impl Transactor for AMMWithdraw {
         }
 
         let new_lpt = lpt_bal.sub(&lp_burn)?;
-        amm_sle.set_amount(sf::LP_TOKEN_BALANCE, new_lpt)?;
-        ctx.view.update(amm_kl.key, amm_sle.clone())?;
-
         if rules.enabled(&feature_ids::FIX_CLEANUP3_3_0)
             && rules.enabled(&feature_ids::FIX_AM_MV1_3)
             && !new_lpt.is_zero()
@@ -2476,11 +2524,20 @@ impl Transactor for AMMWithdraw {
             }
         }
 
+        // Match `AMMWithdraw::deleteAMMAccountIfEmpty`: only update `sfLPTokenBalance`
+        // when the AMM survives (non-zero LP tokens or partial `tecINCOMPLETE` deletion),
+        // so a deleted AMM node keeps its pre-delete `LPTokenBalance` in metadata.
+        let mut update_balance = true;
         if new_lpt.is_zero() {
             let ter = delete_amm_account(ctx.view, &amm_sle, &amm_kl, &asset1, &asset2)?;
             if ter != TER::TesSuccess && ter != TER::TecIncomplete {
                 return Ok(ter);
             }
+            update_balance = ter == TER::TecIncomplete;
+        }
+        if update_balance {
+            amm_sle.set_amount(sf::LP_TOKEN_BALANCE, new_lpt)?;
+            ctx.view.update(amm_kl.key, amm_sle)?;
         }
 
         Ok(TER::TesSuccess)
