@@ -175,6 +175,10 @@ enum LedgerSyncStage {
         header: Box<LedgerHeader>,
         queued_batches: VecDeque<AskBatch>,
         started_ms: u64,
+        /// `true` when syncing a delta against a resident or Bonneville `ExternalBase`
+        /// state tree; uses `query_depth = 0` for `LiAsNode` so unchanged subtrees are
+        /// pruned at every level instead of pulling 4,096x descendant amplification.
+        has_state_base: bool,
     },
     /// Coordinator verified both complete trees; awaiting persistence before releasing the slot.
     AwaitingStorage,
@@ -1217,6 +1221,7 @@ impl SyncEngine {
             };
             (base, external_base)
         };
+        let has_state_base = base.is_some() || external_base.is_some();
         let local = (!ledger_mgr.is_store_empty()).then(|| ledger_mgr.local_node_source());
         let window = overlay.peers().await.len().max(1);
         if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
@@ -1228,6 +1233,7 @@ impl SyncEngine {
                 header: Box::new(header.clone()),
                 queued_batches: VecDeque::new(),
                 started_ms: now_ms,
+                has_state_base,
             };
         }
         self.fetch.submit_control(Command::Begin(Box::new(BeginFetch {
@@ -1633,13 +1639,21 @@ impl SyncEngine {
             return;
         }
 
-        let Some((hash, acq, seq)) = self.pending_ledgers.iter().find_map(|(&h, entry)| {
-            if let LedgerSyncStage::Active { acq, header, .. } = &entry.stage {
-                Some((h, *acq, header.ledger_seq))
-            } else {
-                None
-            }
-        }) else {
+        let Some((hash, acq, seq, has_state_base)) =
+            self.pending_ledgers.iter().find_map(|(&h, entry)| {
+                if let LedgerSyncStage::Active {
+                    acq,
+                    header,
+                    has_state_base,
+                    ..
+                } = &entry.stage
+                {
+                    Some((h, *acq, header.ledger_seq, *has_state_base))
+                } else {
+                    None
+                }
+            })
+        else {
             return;
         };
 
@@ -1666,7 +1680,10 @@ impl SyncEngine {
                 MapKind::State => TMLedgerInfoType::LiAsNode,
                 MapKind::Tx => TMLedgerInfoType::LiTxNode,
             };
-            let query_depth = adaptive_fetch_depth(batch.ids.len());
+            let query_depth = match batch.map {
+                MapKind::State if has_state_base => 0,
+                MapKind::State | MapKind::Tx => adaptive_fetch_depth(batch.ids.len()),
+            };
             let req = TMGetLedger {
                 itype,
                 ltype: Some(TMLedgerType::LtClosed),
