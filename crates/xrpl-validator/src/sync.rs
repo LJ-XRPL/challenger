@@ -32,9 +32,6 @@ const TX_SET_MAX_PARALLEL_PEERS: usize = 3;
 const SYNC_MAX_MISSING_BATCH: usize = 128;
 const SYNC_MAX_ATTEMPTS: u32 = 32;
 const MAX_PENDING_SYNCS: usize = 64;
-/// One outstanding bulk node request per peer across active ledger fetches.
-#[cfg_attr(not(test), allow(dead_code))]
-const SYNC_INFLIGHT_PER_PEER: usize = 1;
 /// How long a node request may sit unanswered before its ids can be asked again.
 /// Under Bonneville `ExternalBase`, applying a reply takes <2ms, so 2.5s avoids
 /// re-asking in-flight work while cutting worst-case peer-stall recovery by 3.2x.
@@ -516,7 +513,6 @@ impl SyncEngine {
 
     /// Serves an inbound [`TMGetLedger`] request from local [`LedgerManager`] state
     /// (resolving any non-resident ledger inline — primarily used in tests).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_get_ledger_reply(
         &self,
         peer_id: PeerId,
@@ -753,6 +749,23 @@ impl SyncEngine {
             .await;
     }
 
+    /// Adds a peer hint for an already-pending [`TxSet`] acquisition (e.g. when additional
+    /// peers relay proposals referencing the same `tx_set_hash`).
+    pub fn add_tx_set_hint(&mut self, tx_set_hash: Hash256, peer: PeerId) {
+        if let Some(existing) = self.pending_tx_sets.get_mut(&tx_set_hash) {
+            existing.failed_peers.remove(&peer);
+            if !existing.hint_peers.contains(&peer) && existing.hint_peers.len() < 16 {
+                existing.hint_peers.push(peer);
+            }
+        }
+    }
+
+    /// Drops stale candidate [`TxSet`] acquisitions when consensus advances to a new round,
+    /// preventing previous-round sets from consuming peer slots or `MAX_PENDING_SYNCS`.
+    pub fn clear_pending_tx_sets(&mut self) {
+        self.pending_tx_sets.clear();
+    }
+
     /// Initiates (or adds a peer hint to) acquisition of a candidate [`TxSet`].
     pub async fn start_acquire_tx_set_with_peer(
         &mut self,
@@ -774,7 +787,16 @@ impl SyncEngine {
             return;
         }
         if self.pending_tx_sets.len() >= MAX_PENDING_SYNCS {
-            return;
+            // Evict the oldest/most-retried pending TxSet rather than silently
+            // dropping the newest (potentially winning) proposal's TxSet.
+            if let Some(evict_key) = self
+                .pending_tx_sets
+                .iter()
+                .max_by_key(|(_, p)| (p.attempts, std::cmp::Reverse(p.last_request_ms)))
+                .map(|(&k, _)| k)
+            {
+                self.pending_tx_sets.remove(&evict_key);
+            }
         }
         let map = SHAMap::new_syncing(SHAMapKind::TransactionNoMeta, tx_set_hash.0);
         let hint_peers = hint_peer.into_iter().collect();
@@ -1657,11 +1679,14 @@ impl SyncEngine {
             entry.attempts = entry.attempts.saturating_add(1);
             entry.hint_peers.retain(|p| connected.contains(p));
 
-            // Small frontier (root or tail): send to 1 fastest peer and rely on fast hedging.
+            // Small frontier (root or final 2-16 missing leaves): hedge immediately across
+            // up to 2 peers (prioritizing proposal-hinted peers) so one slow/missing peer
+            // does not stall Establish into `MovedOn`.
             // Larger frontier (medium/large 200-600 tx sets): shard missing nodes across up to
             // `TX_SET_MAX_PARALLEL_PEERS` fastest converged peers concurrently.
-            let desired_peers = if node_ids.len() <= 16 {
-                1
+            let replicate_small = node_ids.len() <= 16;
+            let desired_peers = if replicate_small {
+                2
             } else {
                 (node_ids.len() / 16).clamp(2, TX_SET_MAX_PARALLEL_PEERS)
             };
@@ -1711,15 +1736,23 @@ impl SyncEngine {
                 return;
             }
 
-            let chunk_size = node_ids
-                .len()
-                .div_ceil(chosen.len())
-                .min(SYNC_MAX_MISSING_BATCH);
             let mut out = Vec::with_capacity(chosen.len());
-            for (peer, chunk) in chosen.into_iter().zip(node_ids.chunks(chunk_size)) {
-                entry.asked_peers.insert(peer);
-                entry.sent_by_peer.insert(peer, now_ms);
-                out.push((peer, chunk.to_vec()));
+            if replicate_small {
+                for peer in chosen {
+                    entry.asked_peers.insert(peer);
+                    entry.sent_by_peer.insert(peer, now_ms);
+                    out.push((peer, node_ids.clone()));
+                }
+            } else {
+                let chunk_size = node_ids
+                    .len()
+                    .div_ceil(chosen.len())
+                    .min(SYNC_MAX_MISSING_BATCH);
+                for (peer, chunk) in chosen.into_iter().zip(node_ids.chunks(chunk_size)) {
+                    entry.asked_peers.insert(peer);
+                    entry.sent_by_peer.insert(peer, now_ms);
+                    out.push((peer, chunk.to_vec()));
+                }
             }
             out
         };
@@ -2770,7 +2803,6 @@ mod tests {
             );
         }
         assert_eq!(SYNC_FETCH_DEPTH, 1, "depth 3 on a 256-id ask pegs apply");
-        assert_eq!(SYNC_INFLIGHT_PER_PEER, 1);
     }
 
     #[test]

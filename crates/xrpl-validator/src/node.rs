@@ -38,10 +38,10 @@ use xrpl_tx_engine::{
 
 use crate::config::ValidatorConfig;
 use crate::error::{RpcError, ValidatorError};
+pub use crate::handle::ValidatorHandle;
 use crate::handle::{
     build_published_tip, CachedTelemetry, NodeCommand, PublishedTip, QueuedCommand,
 };
-pub use crate::handle::ValidatorHandle;
 use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind};
 use crate::rpc::{spawn_rpc_server, RpcRuntimeMetrics};
 use crate::sync::{
@@ -1135,8 +1135,12 @@ impl NodeRuntime {
                 if !self.seen_proposals.insert(sup_id) {
                     return;
                 }
+                let pos_hash = peer_prop.proposal.position;
+                if !pos_hash.is_zero() {
+                    self.sync.add_tx_set_hint(pos_hash, peer_id);
+                }
                 match self.engine.peer_proposal(now_s, peer_prop) {
-                    Ok(actions) => self.process_actions(actions).await,
+                    Ok(actions) => self.process_actions_from(actions, Some(peer_id)).await,
                     Err(e) => debug!(?peer_id, error = %e, "ignoring invalid/untrusted proposal"),
                 }
             }
@@ -1512,7 +1516,12 @@ impl NodeRuntime {
                         queue.extend(sub);
                     } else {
                         self.sync
-                            .start_acquire_tx_set(hash, now_ms, &self.overlay)
+                            .start_acquire_tx_set_with_peer(
+                                hash,
+                                origin_peer,
+                                now_ms,
+                                &self.overlay,
+                            )
                             .await;
                     }
                 }
@@ -1666,6 +1675,7 @@ impl NodeRuntime {
                             if xrpl_tx_engine::is_flag_ledger(closed_seq) {
                                 self.update_negative_unl_for(&closed);
                             }
+                            self.sync.clear_pending_tx_sets();
                             match self.engine.on_ledger_closed_with_amendments(
                                 now_s,
                                 now_ms,
