@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use xrpl_codec::{serialize, sf, Currency, LedgerEntryType, STAmount, STObject, K_MAX_NATIVE_N};
@@ -457,12 +458,18 @@ pub struct OpenView {
     fees: FeeSettings,
     open: bool,
     read_tracker: Option<Arc<Mutex<BTreeSet<Hash256>>>>,
+    succ_tracker: Option<Arc<AtomicBool>>,
+    /// Optional read-only overlay snapshot of a parent `OpenView`'s `sle_cache`,
+    /// used for O(1) speculative fork views in Block-STM parallel execution.
+    base_overlay: Option<Arc<HashMap<Hash256, Option<STObject>>>>,
     /// Per-ledger decoded SLE write cache (`Some(sle)` = live, `None` = erased).
     sle_cache: HashMap<Hash256, Option<STObject>>,
     /// Per-ledger decoded SLE read-through cache (avoids repeated `SHAMap` decode during preclaim).
     read_cache: Mutex<HashMap<Hash256, Option<STObject>>>,
     /// Keys in `sle_cache` not yet flushed/exported.
     dirty_keys: BTreeSet<Hash256>,
+    /// Optional per-transaction write-key log for conflict tracking during sequential fallback.
+    write_log: Option<Vec<Hash256>>,
 }
 
 impl Clone for OpenView {
@@ -477,9 +484,12 @@ impl Clone for OpenView {
             fees: self.fees,
             open: self.open,
             read_tracker: self.read_tracker.clone(),
+            succ_tracker: self.succ_tracker.clone(),
+            base_overlay: self.base_overlay.clone(),
             sle_cache: self.sle_cache.clone(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: self.dirty_keys.clone(),
+            write_log: self.write_log.clone(),
         }
     }
 }
@@ -521,9 +531,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
+            succ_tracker: None,
+            base_overlay: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
+            write_log: None,
         }
     }
 
@@ -612,9 +625,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
+            succ_tracker: None,
+            base_overlay: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
+            write_log: None,
         }
     }
 
@@ -644,9 +660,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
+            succ_tracker: None,
+            base_overlay: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
+            write_log: None,
         }
     }
 
@@ -692,9 +711,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
+            succ_tracker: None,
+            base_overlay: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
+            write_log: None,
         }
     }
 
@@ -727,9 +749,12 @@ impl OpenView {
             fees,
             open,
             read_tracker: None,
+            succ_tracker: None,
+            base_overlay: None,
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
+            write_log: None,
         }
     }
 
@@ -771,6 +796,116 @@ impl OpenView {
     #[must_use]
     pub fn read_tracker(&self) -> Option<Arc<Mutex<BTreeSet<Hash256>>>> {
         self.read_tracker.clone()
+    }
+
+    /// Installs an optional tracker set to `true` whenever [`ReadView::succ`] is called.
+    pub fn set_succ_tracker(&mut self, tracker: Option<Arc<AtomicBool>>) {
+        self.succ_tracker = tracker;
+    }
+
+    /// Enables or disables per-transaction write-key logging on this view.
+    pub fn set_write_tracking(&mut self, enabled: bool) {
+        self.write_log = if enabled { Some(Vec::new()) } else { None };
+    }
+
+    /// Drains and returns all state keys written since the last drain (when write tracking is enabled).
+    pub fn drain_tracked_writes(&mut self) -> Vec<Hash256> {
+        self.write_log
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Captures an immutable snapshot of this view's in-memory `sle_cache` overlay for
+    /// sharing across a window of parallel speculative transactions.
+    #[must_use]
+    pub fn snapshot_overlay(&self) -> Arc<HashMap<Hash256, Option<STObject>>> {
+        Arc::new(self.sle_cache.clone())
+    }
+
+    /// Creates a lightweight read-only-base speculative fork of this view for Block-STM
+    /// parallel execution. All reads fall through `base_overlay` to the underlying `StateStore`,
+    /// while all mutations remain isolated in the fork's `sle_cache` / `dirty_keys`.
+    #[must_use]
+    pub fn fork_speculative(
+        &self,
+        base_overlay: Arc<HashMap<Hash256, Option<STObject>>>,
+        read_tracker: Arc<Mutex<BTreeSet<Hash256>>>,
+        succ_tracker: Arc<AtomicBool>,
+    ) -> Self {
+        let state = match &self.state {
+            StateStore::InMemory { map, .. } => StateStore::InMemory {
+                map: map.clone(),
+                deferred: true,
+            },
+            StateStore::Backed(b) => StateStore::Backed(Arc::clone(b)),
+            StateStore::Lazy(p) => StateStore::Lazy(Arc::clone(p)),
+        };
+        Self {
+            header: self.header.clone(),
+            state,
+            tx_map: SHAMap::new(self.tx_map.kind()),
+            tx_ids: HashSet::new(),
+            tx_count: 0,
+            rules: self.rules.clone(),
+            fees: self.fees,
+            open: self.open,
+            read_tracker: Some(read_tracker),
+            succ_tracker: Some(succ_tracker),
+            base_overlay: Some(base_overlay),
+            sle_cache: HashMap::new(),
+            read_cache: Mutex::new(HashMap::new()),
+            dirty_keys: BTreeSet::new(),
+            write_log: None,
+        }
+    }
+
+    /// Extracts all state mutations `(key, Some(sle) | None)` written to a speculative fork,
+    /// sorted ascending by key.
+    pub fn take_speculative_delta(&mut self) -> Vec<(Hash256, Option<STObject>)> {
+        let dirty = std::mem::take(&mut self.dirty_keys);
+        let mut out = Vec::with_capacity(dirty.len());
+        for key in dirty {
+            if let Some(val) = self.sle_cache.remove(&key) {
+                out.push((key, val));
+            }
+        }
+        out
+    }
+
+    /// Commits a validated speculative transaction's precomputed metadata (patching
+    /// `sfTransactionIndex` to `self.tx_count`), state delta, and burned drops into `self`.
+    pub fn commit_speculative_tx(
+        &mut self,
+        tx_id: Hash256,
+        tx_bytes: &[u8],
+        mut meta: TransactionMetaData,
+        delta: Vec<(Hash256, Option<STObject>)>,
+        drops_burned: u64,
+    ) -> Result<(), TxEngineError> {
+        meta.object.set_u32(sf::TRANSACTION_INDEX, self.tx_count)?;
+        let meta_bytes = meta.to_bytes()?;
+        self.raw_tx_insert(tx_id, tx_bytes, Some(&meta_bytes))?;
+        let fees_key = Keylet::fees().key;
+        let mut fees_touched = false;
+        for (key, val) in delta {
+            if key == fees_key {
+                fees_touched = true;
+            }
+            match val {
+                Some(sle) => self.raw_replace(key, &sle)?,
+                None => {
+                    let _ = self.raw_erase(&key)?;
+                }
+            }
+        }
+        if drops_burned > 0 {
+            self.raw_destroy_xrp(drops_burned);
+        }
+        if fees_touched {
+            self.sync_fees()?;
+        }
+        Ok(())
     }
 
     fn is_deferred(&self) -> bool {
@@ -881,6 +1016,9 @@ impl OpenView {
 
     /// Inserts or replaces raw canonical SLE bytes directly in the state view.
     pub fn raw_insert_bytes(&mut self, key: Hash256, bytes: &[u8]) -> Result<(), TxEngineError> {
+        if let Some(log) = &mut self.write_log {
+            log.push(key);
+        }
         if let Ok(mut rc) = self.read_cache.lock() {
             rc.remove(&key);
         }
@@ -963,6 +1101,9 @@ impl OpenView {
         sle: STObject,
         bytes: Option<Vec<u8>>,
     ) -> Result<(), TxEngineError> {
+        if let Some(log) = &mut self.write_log {
+            log.push(key);
+        }
         self.sle_cache.insert(key, Some(sle));
         match &mut self.state {
             StateStore::InMemory {
@@ -995,6 +1136,9 @@ impl OpenView {
         sle: STObject,
         bytes: Option<Vec<u8>>,
     ) -> Result<(), TxEngineError> {
+        if let Some(log) = &mut self.write_log {
+            log.push(key);
+        }
         self.sle_cache.insert(key, Some(sle));
         match &mut self.state {
             StateStore::InMemory {
@@ -1012,6 +1156,9 @@ impl OpenView {
 
     /// Deletes an SLE directly from the state `SHAMap` (`rawErase`).
     pub fn raw_erase(&mut self, key: &Hash256) -> Result<bool, TxEngineError> {
+        if let Some(log) = &mut self.write_log {
+            log.push(*key);
+        }
         if let StateStore::InMemory {
             map,
             deferred: false,
@@ -1023,7 +1170,11 @@ impl OpenView {
         let existed = match self.sle_cache.get(key) {
             Some(Some(_)) => true,
             Some(None) => false,
-            None => self.base_get(key.as_bytes())?.is_some(),
+            None => match self.base_overlay.as_ref().and_then(|ov| ov.get(key)) {
+                Some(Some(_)) => true,
+                Some(None) => false,
+                None => self.base_get(key.as_bytes())?.is_some(),
+            },
         };
         self.sle_cache.insert(*key, None);
         self.dirty_keys.insert(*key);
@@ -1162,6 +1313,17 @@ impl ReadView for OpenView {
             check_keylet_type(keylet, sle)?;
             return Ok(Some(sle.clone()));
         }
+        if let Some(cached) = self
+            .base_overlay
+            .as_ref()
+            .and_then(|ov| ov.get(&keylet.key))
+        {
+            let Some(sle) = cached else {
+                return Ok(None);
+            };
+            check_keylet_type(keylet, sle)?;
+            return Ok(Some(sle.clone()));
+        }
         if let Ok(rc) = self.read_cache.lock() {
             if let Some(cached) = rc.get(&keylet.key) {
                 let Some(sle) = cached else {
@@ -1198,6 +1360,17 @@ impl ReadView for OpenView {
             check_keylet_type(keylet, sle)?;
             return Ok(true);
         }
+        if let Some(cached) = self
+            .base_overlay
+            .as_ref()
+            .and_then(|ov| ov.get(&keylet.key))
+        {
+            let Some(sle) = cached else {
+                return Ok(false);
+            };
+            check_keylet_type(keylet, sle)?;
+            return Ok(true);
+        }
         if matches!(self.state, StateStore::Lazy(_)) {
             return Ok(self.read(keylet)?.is_some());
         }
@@ -1224,7 +1397,10 @@ impl ReadView for OpenView {
     }
 
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
-        if !self.is_deferred() || self.sle_cache.is_empty() {
+        if let Some(tracker) = &self.succ_tracker {
+            tracker.store(true, Ordering::Relaxed);
+        }
+        if self.base_overlay.is_none() && (!self.is_deferred() || self.sle_cache.is_empty()) {
             return self
                 .base_succ(key.as_bytes(), limit.map(Hash256::as_bytes))
                 .map(Hash256);
@@ -1237,13 +1413,31 @@ impl ReadView for OpenView {
             })
             .min();
 
+        let overlay_cand = self.base_overlay.as_ref().and_then(|ov| {
+            ov.iter()
+                .filter_map(|(k, v)| {
+                    (v.is_some()
+                        && !self.sle_cache.contains_key(k)
+                        && k > key
+                        && limit.is_none_or(|lim| k < lim))
+                    .then_some(*k)
+                })
+                .min()
+        });
+
         let mut base_cand = None;
         let mut cursor = *key;
         while let Some(next) = self
             .base_succ(cursor.as_bytes(), limit.map(Hash256::as_bytes))
             .map(Hash256)
         {
-            if matches!(self.sle_cache.get(&next), Some(None)) {
+            let erased_in_cache = matches!(self.sle_cache.get(&next), Some(None));
+            let erased_in_overlay = !self.sle_cache.contains_key(&next)
+                && self
+                    .base_overlay
+                    .as_ref()
+                    .is_some_and(|ov| matches!(ov.get(&next), Some(None)));
+            if erased_in_cache || erased_in_overlay {
                 cursor = next;
                 continue;
             }
@@ -1251,12 +1445,10 @@ impl ReadView for OpenView {
             break;
         }
 
-        match (cache_cand, base_cand) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        [cache_cand, overlay_cand, base_cand]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn tx_exists(&self, tx_id: &Hash256) -> bool {
