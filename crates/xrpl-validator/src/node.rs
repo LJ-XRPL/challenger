@@ -1884,6 +1884,7 @@ impl NodeRuntime {
                 }
                 let closed_hash = closed.hash256();
                 let closed_seq = closed.ledger_seq;
+                self.sync.on_ledger_locally_available(closed_hash);
                 let tx_set_len = done.req.as_ref().map_or(0, |req| req.ordered_txs.len());
                 info!(
                     seq = closed_seq,

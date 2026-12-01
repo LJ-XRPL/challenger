@@ -1017,6 +1017,10 @@ impl SyncEngine {
                 {
                     return Ok(None);
                 }
+                if ledger_mgr.has_ledger(&hash) {
+                    self.pending_ledgers.remove(&hash);
+                    return Ok(None);
+                }
 
                 let (header, state_root_wire, tx_root_wire) = match ldata.decode_base_header() {
                     Ok(v) => v,
@@ -1573,6 +1577,34 @@ impl SyncEngine {
             .retain(|_, &mut stalled_at| now_ms.saturating_sub(stalled_at) < STALLED_PEER_DECAY_MS);
     }
 
+    /// Drops any pending sync acquisition for `hash` once the ledger is already available
+    /// locally (e.g. closed by our own off-loop `CloseLedger`), aborting any in-flight
+    /// coordinator work so locally closed live ledgers never preempt historical backfill
+    /// or stall waiting on peers.
+    pub fn on_ledger_locally_available(&mut self, hash: Hash256) {
+        let Some(entry) = self.pending_ledgers.remove(&hash) else {
+            return;
+        };
+        if let LedgerSyncStage::Active { acq, .. } = entry.stage {
+            self.clear_slots_for_acq(acq);
+            self.fetch.submit_control(Command::Abort { acq });
+        }
+    }
+
+    /// Prunes any pending ledger acquisitions that have already become available locally
+    /// in `ledger_mgr` before running preemption or promotion logic.
+    fn prune_locally_available(&mut self, ledger_mgr: &LedgerManager) {
+        let already_have: Vec<Hash256> = self
+            .pending_ledgers
+            .keys()
+            .copied()
+            .filter(|h| ledger_mgr.has_ledger(h))
+            .collect();
+        for hash in already_have {
+            self.on_ledger_locally_available(hash);
+        }
+    }
+
     /// Re-sends requests for any stalled in-flight ledger or `TxSet` acquisitions.
     pub async fn poll_retries(
         &mut self,
@@ -1580,6 +1612,7 @@ impl SyncEngine {
         ledger_mgr: &LedgerManager,
         overlay: &OverlayHandle,
     ) {
+        self.prune_locally_available(ledger_mgr);
         self.expire_stalled_slots(now_ms);
         self.preempt_stalled_active(now_ms);
 
@@ -3176,6 +3209,76 @@ mod tests {
         let entry = sync.pending_tx_sets.get(&tx_set_hash).unwrap();
         assert_eq!(entry.attempts, attempts_before);
         assert!(!entry.failed_peers.contains(&unqueried_peer));
+        overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn locally_available_live_ledger_is_pruned_without_preempting_backfill() {
+        let mut sync = SyncEngine::new();
+        let dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("dst genesis");
+        let (pk, sk) = Seed::from_passphrase("sync-prune-locally-avail")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, _rx) =
+            OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+        let backfill_hash = Hash256([0x11; 32]);
+        let backfill_hdr = LedgerHeader {
+            ledger_seq: 100,
+            ..LedgerHeader::default()
+        };
+        sync.pending_ledgers.insert(
+            backfill_hash,
+            PendingLedgerSync {
+                ledger_seq: Some(100),
+                is_backfill: true,
+                stage: LedgerSyncStage::Active {
+                    acq: 1,
+                    header: Box::new(backfill_hdr),
+                    queued_batches: VecDeque::new(),
+                    started_ms: 100,
+                    last_progress_ms: 100,
+                    has_state_base: false,
+                },
+                last_request_ms: 100,
+                attempts: 0,
+            },
+        );
+
+        // Insert a live HeaderOnly entry for a ledger that is ALREADY locally available
+        // in `dst` (genesis). `poll_retries` must prune it BEFORE `preempt_stalled_active`
+        // so the active backfill is not needlessly preempted.
+        let (_, local_hash) = dst.lcl();
+        let local_hdr = dst.get_header(&local_hash).expect("genesis header");
+        sync.pending_ledgers.insert(
+            local_hash,
+            PendingLedgerSync {
+                ledger_seq: Some(local_hdr.ledger_seq),
+                is_backfill: false,
+                stage: LedgerSyncStage::HeaderOnly {
+                    header: Box::new(local_hdr),
+                },
+                last_request_ms: 100,
+                attempts: 0,
+            },
+        );
+
+        sync.poll_retries(200, &dst, &overlay).await;
+
+        assert!(
+            !sync.pending_ledgers.contains_key(&local_hash),
+            "locally available ledger must be pruned from pending_ledgers"
+        );
+        assert!(
+            matches!(
+                sync.pending_ledgers.get(&backfill_hash).map(|e| &e.stage),
+                Some(LedgerSyncStage::Active { acq: 1, .. })
+            ),
+            "active backfill must remain Active when the live entry was already local"
+        );
         overlay.shutdown().await;
     }
 }
