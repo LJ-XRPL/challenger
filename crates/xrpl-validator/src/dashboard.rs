@@ -1,6 +1,12 @@
 //! Self-contained zero-dependency dark-mode operator dashboard (`GET /`, `GET /dashboard`)
 //! styled with the XRP Brand Toolkit 2026 design system.
 
+/// Embedded Challenger Bonneville dusk hero photography (`GET /assets/hero.jpg`).
+pub const DASHBOARD_HERO_JPG: &[u8] = include_bytes!("../assets/hero.jpg");
+
+/// Embedded Challenger brand icon (`GET /assets/icon-192.png`).
+pub const DASHBOARD_ICON_PNG: &[u8] = include_bytes!("../assets/icon-192.png");
+
 /// Complete self-contained HTML/CSS/JS operator dashboard served on `GET /` and `GET /dashboard`.
 ///
 /// Uses dark `#141414` default tokens, zero external CDNs/fonts/scripts, and strict
@@ -12,6 +18,14 @@ pub const DASHBOARD_HTML: &str = r##"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#141414">
+<meta name="description" content="Challenger — Rust XRP Ledger validator operator dashboard and live consensus telemetry.">
+<meta property="og:title" content="Challenger — Rust XRPL Validator">
+<meta property="og:description" content="Live XRP Ledger consensus, Bonneville flat-state telemetry, overlay peering, and amendment tracking.">
+<meta property="og:image" content="/assets/hero.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="/assets/hero.jpg">
+<link rel="icon" type="image/png" sizes="192x192" href="/assets/icon-192.png">
+<link rel="apple-touch-icon" href="/assets/icon-192.png">
 <title>Challenger</title>
 <style>
 :root{
@@ -56,6 +70,7 @@ code,kbd,.mono,.addr{font-family:var(--mono);font-size:var(--fs-small);font-weig
 .shell{display:grid;grid-template-columns:var(--side) 1fr;height:100dvh;min-height:0;overflow:hidden}
 .side{position:sticky;top:0;height:100dvh;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--gray-300) transparent;border-right:1px solid var(--hair);background:var(--white);display:flex;flex-direction:column;padding:18px 12px 14px;font-size:var(--fs-small)}
 .side__brand{display:flex;align-items:center;gap:10px;padding:4px 10px 18px}
+.side__brand img{width:28px;height:28px;border-radius:7px;border:1px solid var(--hair-2);flex-shrink:0}
 .side__brand svg{height:18px;width:auto;color:var(--black);flex-shrink:0}
 .side__brand span{padding-left:10px;border-left:1px solid var(--hair-2);line-height:16px;color:var(--ink-2);font-weight:600}
 .side nav{display:flex;flex-direction:column;gap:2px;flex-shrink:0;margin-bottom:12px}
@@ -175,7 +190,13 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 .avalanche-step.is-active{border-color:var(--green-400);background:var(--green-100)}
 
 .prebox{background:var(--gray-100);border:1px solid var(--hair);padding:14px 16px;overflow:auto;max-height:420px;font-family:var(--mono);font-size:var(--fs-small);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
-.hero-top{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;flex-wrap:wrap;margin-bottom:20px}
+.hero-banner{position:relative;overflow:hidden;border-radius:10px;border:1px solid rgba(240,243,247,.16);background-color:#141414;background-image:linear-gradient(102deg,rgba(14,14,16,.93) 0%,rgba(14,14,16,.76) 46%,rgba(14,14,16,.28) 100%),url('/assets/hero.jpg');background-size:cover;background-position:center 42%;padding:24px 26px;margin-bottom:18px;color:#F0F3F7}
+.hero-banner .eyebrow{color:#70EE97;font-weight:600;letter-spacing:.04em;text-transform:uppercase;font-size:12px}
+.hero-banner .h1{color:#F0F3F7;margin-top:4px;text-shadow:0 2px 16px rgba(0,0,0,.45)}
+.hero-banner .lede{color:#CAD4DF;margin-top:6px;text-shadow:0 1px 10px rgba(0,0,0,.5)}
+.hero-banner .st{color:#E6EAF0}
+.hero-banner .chip--soft{background:rgba(20,20,20,.72);border-color:rgba(240,243,247,.2);color:#E6EAF0;backdrop-filter:blur(6px)}
+.hero-top{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;flex-wrap:wrap;margin-bottom:0}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .empty-msg{padding:18px;border:1px dashed var(--hair-2);color:var(--gray-500);font-size:var(--fs-small)}
 
@@ -284,9 +305,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 <div class="shell">
   <aside class="side" aria-label="Primary navigation">
     <div class="side__brand">
-      <svg viewBox="0 0 211 180" fill="none" aria-hidden="true">
-        <path d="M135.007 43.7415C127.265 51.6966 117.426 56.0898 105.496 56.0898C93.5668 56.0898 83.7273 51.6966 75.9853 43.7415L34.1255 0H0.00763497L57.7784 57.7678C70.5469 70.5356 87.2893 78.6966 105.504 78.6966C123.718 78.6966 140.461 70.5356 153.229 57.7678L211 0H176.882L135.022 43.7415H135.007ZM176.874 180H210.992L153.222 122.232C140.453 109.464 123.711 101.303 105.496 101.303C87.2817 101.303 70.5393 109.464 57.7708 122.232L0 180H34.1179L75.9777 136.258C83.7196 128.303 93.5591 123.91 105.489 123.91C117.418 123.91 127.258 128.303 134.999 136.258L176.859 180H176.874Z" fill="currentColor"/>
-      </svg>
+      <img src="/assets/icon-192.png" alt="Challenger" width="28" height="28">
       <span>Challenger</span>
     </div>
 
@@ -333,6 +352,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 
     <main class="content">
       <section id="overview" class="paper">
+        <div class="hero-banner">
         <div class="hero-top">
           <div>
             <div class="eyebrow">Challenger · operator view</div>
@@ -344,6 +364,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
             <span class="chip chip--soft mono" id="heroTransport">transport: —</span>
             <span class="chip chip--soft mono" id="heroUptime">uptime: 0s</span>
           </div>
+        </div>
         </div>
 
         <div class="strip">

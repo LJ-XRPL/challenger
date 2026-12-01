@@ -87,12 +87,12 @@ impl SeqEnforcer {
     /// Returns `true` if `try_advance` would accept `seq` at `now_s` without mutating state.
     #[must_use]
     pub const fn can_advance(&self, now_s: u32, seq: u32, expires_s: u32) -> bool {
-        let effective_largest =
-            if self.initialized && now_s > self.when_s.saturating_add(expires_s) {
-                0
-            } else {
-                self.largest
-            };
+        let effective_largest = if self.initialized && now_s > self.when_s.saturating_add(expires_s)
+        {
+            0
+        } else {
+            self.largest
+        };
         seq > effective_largest
     }
 
@@ -558,12 +558,9 @@ impl ValidationTracker {
         let ledger_hash = val.ledger_hash;
 
         // Check `by_seq` conflicts before mutating `seq_map`, `seq_enforcers`, or `by_ledger`.
-        let can_advance = self
-            .seq_enforcers
-            .get(&node_id)
-            .map_or(seq > 0, |e| {
-                e.can_advance(now_s, seq, self.parms.validation_set_expires_s)
-            });
+        let can_advance = self.seq_enforcers.get(&node_id).map_or(seq > 0, |e| {
+            e.can_advance(now_s, seq, self.parms.validation_set_expires_s)
+        });
         if !can_advance {
             if let Some(tracked) = self.by_seq.get(&seq).and_then(|m| m.get(&node_id)) {
                 if tracked.ledger_seq == seq {
@@ -1464,12 +1461,9 @@ mod tests {
         tracker.register_ledger_header(l3.clone());
 
         let t0 = 1_000u32;
-        let v = SignedValidation::build_and_sign(
-            &make_payload(3, l3.hash256(), t0, true, 1),
-            &pk,
-            &sk,
-        )
-        .unwrap();
+        let v =
+            SignedValidation::build_and_sign(&make_payload(3, l3.hash256(), t0, true, 1), &pk, &sk)
+                .unwrap();
         assert_eq!(tracker.add(t0, v), ValStatus::Current);
         assert_eq!(tracker.get_preferred(&l2), Some((2, l2.hash256())));
         assert_eq!(tracker.get_nodes_after(&l2, &l2.hash256()), 1);

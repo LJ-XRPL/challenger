@@ -4590,7 +4590,12 @@ pub fn flow(
         });
     };
     let actual_out = match (raw_actual_out, deliver) {
-        (STAmount::Iou { value, currency, .. }, STAmount::Iou { issuer, .. }) => STAmount::Iou {
+        (
+            STAmount::Iou {
+                value, currency, ..
+            },
+            STAmount::Iou { issuer, .. },
+        ) => STAmount::Iou {
             value,
             currency,
             issuer,

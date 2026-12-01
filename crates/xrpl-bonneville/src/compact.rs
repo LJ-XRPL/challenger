@@ -610,8 +610,7 @@ impl CompactionJob {
                         let need_roll = match new_segments.last() {
                             None => true,
                             Some(cur) => {
-                                cur.len + n as u64 > self.segment_bytes
-                                    && cur.len > SEG_HEADER_LEN
+                                cur.len + n as u64 > self.segment_bytes && cur.len > SEG_HEADER_LEN
                             }
                         };
                         if need_roll {
@@ -630,10 +629,7 @@ impl CompactionJob {
                                 .create(true)
                                 .truncate(true)
                                 .open(&path)?;
-                            file.write_all_at(
-                                &encode_segment_header(seg_id, self.clean_seq),
-                                0,
-                            )?;
+                            file.write_all_at(&encode_segment_header(seg_id, self.clean_seq), 0)?;
                             new_segments.push(PreparedSegment {
                                 id: seg_id,
                                 path,

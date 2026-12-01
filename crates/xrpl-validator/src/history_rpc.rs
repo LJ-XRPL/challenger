@@ -859,7 +859,8 @@ pub(crate) fn ledger_data_from_snapshot(
         let entry = if binary {
             json!({"index": index, "data": hex::encode_upper(raw)})
         } else {
-            let mut entry = stobject_to_json(&deserialize(&raw).map_err(syntax)?).map_err(syntax)?;
+            let mut entry =
+                stobject_to_json(&deserialize(&raw).map_err(syntax)?).map_err(syntax)?;
             entry["index"] = json!(index);
             entry
         };
@@ -1292,10 +1293,11 @@ pub(crate) fn try_ledger_data_cached(
         Ok(m) => m,
         Err(e) => return Some(Err(e)),
     };
-    let (items, has_more) = match snap.iter_leaves_after_cached(marker.as_ref().map(|m| &m.0), lim)? {
-        Ok(res) => res,
-        Err(e) => return Some(Err(syntax(e))),
-    };
+    let (items, has_more) =
+        match snap.iter_leaves_after_cached(marker.as_ref().map(|m| &m.0), lim)? {
+            Ok(res) => res,
+            Err(e) => return Some(Err(syntax(e))),
+        };
     let mut state = Vec::with_capacity(items.len());
     let mut last = None;
     for (key, raw) in items {
@@ -1688,8 +1690,9 @@ pub(crate) fn try_account_info_raw_cached(
             Ok(s) => s,
             Err(e) => return Some(Err(syntax(e))),
         };
-        let combined: Arc<str> =
-            Arc::from(format!("\"account_data\":{acct_json},\"account_flags\":{flags_json}"));
+        let combined: Arc<str> = Arc::from(format!(
+            "\"account_data\":{acct_json},\"account_flags\":{flags_json}"
+        ));
         json_cache.put(loc, Arc::clone(&combined));
         combined
     };
@@ -1738,10 +1741,11 @@ pub(crate) fn try_ledger_data_raw_cached(
         Ok(m) => m,
         Err(e) => return Some(Err(e)),
     };
-    let (items, has_more) = match snap.iter_leaves_after_cached(marker.as_ref().map(|m| &m.0), lim)? {
-        Ok(res) => res,
-        Err(e) => return Some(Err(syntax(e))),
-    };
+    let (items, has_more) =
+        match snap.iter_leaves_after_cached(marker.as_ref().map(|m| &m.0), lim)? {
+            Ok(res) => res,
+            Err(e) => return Some(Err(syntax(e))),
+        };
 
     out.clear();
     out.extend_from_slice(b"{\"result\":{\"state\":[");
@@ -1877,7 +1881,12 @@ impl RecentTxCache {
         guard.ledgers.get(lgr_hash).cloned()
     }
 
-    fn insert(&self, ledger_hash: Hash256, header: LedgerHeader, tx_map: SHAMap) -> Arc<CachedTxLedger> {
+    fn insert(
+        &self,
+        ledger_hash: Hash256,
+        header: LedgerHeader,
+        tx_map: SHAMap,
+    ) -> Arc<CachedTxLedger> {
         let tx_hashes: Vec<[u8; 32]> = tx_map.iter().map(|(k, _)| *k).collect();
         let entry = Arc::new(CachedTxLedger {
             header,

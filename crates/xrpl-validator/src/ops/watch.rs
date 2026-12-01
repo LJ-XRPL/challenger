@@ -90,13 +90,16 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
             }
         }
         if rpc_ok {
-            let resolved: Vec<String> = active_alerts
-                .difference(&current_keys)
-                .cloned()
-                .collect();
+            let resolved: Vec<String> = active_alerts.difference(&current_keys).cloned().collect();
             for key in resolved {
                 active_alerts.remove(&key);
-                emit_alert(webhook, "RESOLVED", &key, &format!("Alert `{key}` cleared.")).await;
+                emit_alert(
+                    webhook,
+                    "RESOLVED",
+                    &key,
+                    &format!("Alert `{key}` cleared."),
+                )
+                .await;
             }
         }
 

@@ -774,7 +774,13 @@ impl OpenView {
     }
 
     fn is_deferred(&self) -> bool {
-        !matches!(self.state, StateStore::InMemory { deferred: false, .. })
+        !matches!(
+            self.state,
+            StateStore::InMemory {
+                deferred: false,
+                ..
+            }
+        )
     }
 
     /// Enables or disables deferred `SHAMap` write-back flushing.
@@ -834,7 +840,9 @@ impl OpenView {
     /// Serializes and returns all buffered state mutations `(key, Some(blob) | None)`
     /// accumulated in this view, sorted ascending by key.
     #[allow(clippy::type_complexity)]
-    pub fn take_dirty_changes(&mut self) -> Result<Vec<([u8; 32], Option<Vec<u8>>)>, TxEngineError> {
+    pub fn take_dirty_changes(
+        &mut self,
+    ) -> Result<Vec<([u8; 32], Option<Vec<u8>>)>, TxEngineError> {
         let dirty = std::mem::take(&mut self.dirty_keys);
         let mut out = Vec::with_capacity(dirty.len());
         for key in dirty {

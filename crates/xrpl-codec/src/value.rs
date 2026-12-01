@@ -255,7 +255,10 @@ impl STObject {
         if self.fields.last().is_none_or(|(f, _)| f.sort_key() < key) {
             self.fields.push((field, value));
         } else {
-            match self.fields.binary_search_by_key(&key, |(f, _)| f.sort_key()) {
+            match self
+                .fields
+                .binary_search_by_key(&key, |(f, _)| f.sort_key())
+            {
                 Ok(idx) => self.fields[idx].1 = value,
                 Err(idx) => self.fields.insert(idx, (field, value)),
             }
@@ -281,7 +284,10 @@ impl STObject {
             self.fields.push((field, value));
             return Ok(());
         }
-        match self.fields.binary_search_by_key(&key, |(f, _)| f.sort_key()) {
+        match self
+            .fields
+            .binary_search_by_key(&key, |(f, _)| f.sort_key())
+        {
             Ok(_) => Err(CodecError::DuplicateField(field.name)),
             Err(idx) => {
                 self.fields.insert(idx, (field, value));

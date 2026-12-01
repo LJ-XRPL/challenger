@@ -439,7 +439,10 @@ impl SegmentTable {
         self.cache.get(loc)
     }
 
-    pub(crate) fn read_cached_or_disk(&self, loc: Loc) -> Result<Arc<CachedRecord>, FlatStateError> {
+    pub(crate) fn read_cached_or_disk(
+        &self,
+        loc: Loc,
+    ) -> Result<Arc<CachedRecord>, FlatStateError> {
         if let Some(rec) = self.cache.get(loc) {
             return Ok(rec);
         }
@@ -484,6 +487,7 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_prepared(
         id: u32,
         file: File,
@@ -636,7 +640,9 @@ impl Log {
     pub(crate) fn reserve_segment_ids(&mut self, count: u32) -> Result<u32, FlatStateError> {
         let start = self.next_id;
         let end = start.checked_add(count).ok_or_else(|| {
-            FlatStateError::Limit(format!("segment id space exhausted ({MAX_SEGMENT_ID} segments)"))
+            FlatStateError::Limit(format!(
+                "segment id space exhausted ({MAX_SEGMENT_ID} segments)"
+            ))
         })?;
         if end > MAX_SEGMENT_ID {
             return Err(FlatStateError::Limit(format!(

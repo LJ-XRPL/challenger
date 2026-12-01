@@ -507,7 +507,11 @@ pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rule
             let Ok(pk) = PublicKey::from_slice(pk_bytes) else {
                 return TER::TemInvalid;
             };
-            if !pk.verify_prefixed(HashPrefix::TxMultiSign, &[&body, acct.as_bytes()], sig_bytes) {
+            if !pk.verify_prefixed(
+                HashPrefix::TxMultiSign,
+                &[&body, acct.as_bytes()],
+                sig_bytes,
+            ) {
                 return TER::TemInvalid;
             }
         }

@@ -43,7 +43,9 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
             if let Some(err) = res.get("error").and_then(|v| v.as_str()) {
                 return Err(ValidatorError::Startup(format!(
                     "feature RPC failed: {err} ({})",
-                    res.get("error_message").and_then(|v| v.as_str()).unwrap_or("")
+                    res.get("error_message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
                 )));
             }
             println!(
@@ -63,7 +65,11 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
         .ok()
         .and_then(|v| v["info"]["validated_ledger"]["seq"].as_u64())
         .unwrap_or(0);
-    let next_flag = if seq == 0 { 256 } else { ((seq / 256) + 1) * 256 };
+    let next_flag = if seq == 0 {
+        256
+    } else {
+        ((seq / 256) + 1) * 256
+    };
     let until_flag = next_flag.saturating_sub(seq);
 
     let features = feat_res?;
@@ -81,7 +87,10 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                 .unwrap_or("(unnamed)")
                 .to_owned();
             let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
-            let supported = v.get("supported").and_then(|x| x.as_bool()).unwrap_or(false);
+            let supported = v
+                .get("supported")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
             let vetoed = v.get("vetoed").and_then(|x| x.as_bool()).unwrap_or(false);
             (name, id.clone(), enabled, supported, vetoed)
         })
@@ -102,7 +111,10 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
         voting_cnt,
         vetoed_cnt
     );
-    println!("{:<34} {:<10} {:<10} {:<14}", "NAME", "STATUS", "SUPPORTED", "ID");
+    println!(
+        "{:<34} {:<10} {:<10} {:<14}",
+        "NAME", "STATUS", "SUPPORTED", "ID"
+    );
     println!("{}", "-".repeat(72));
     for (name, id, enabled, supported, vetoed) in rows {
         let status = if enabled {

@@ -11,9 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::warn;
 
-use crate::dashboard::DASHBOARD_HTML;
+use crate::dashboard::{DASHBOARD_HERO_JPG, DASHBOARD_HTML, DASHBOARD_ICON_PNG};
 use crate::error::{RpcError, ValidatorError};
 use crate::node::ValidatorHandle;
 use crate::telemetry::render_prometheus_metrics;
@@ -22,12 +22,14 @@ const MAX_RPC_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RPC_CONNECTIONS: usize = 128;
 const MAX_RPC_CONNECTIONS_PER_IP: usize = 32;
+const MAX_STREAM_CONNECTIONS: usize = 32;
 const RPC_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_MAX_REQUESTS_PER_CONN: usize = 1000;
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DASHBOARD_CSP: &str =
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';";
+    "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self';";
 
 /// Shared lock-free counters for HTTP/RPC connection, keep-alive, queue, and overload telemetry.
 #[derive(Debug, Default)]
@@ -128,17 +130,38 @@ fn parse_admin_network(entry: &str) -> Result<(IpAddr, u8), ValidatorError> {
     let (host, prefix) = entry
         .split_once('/')
         .map_or((entry, None), |(host, prefix)| (host, Some(prefix)));
-    let ip: IpAddr = host.parse().map_err(|_| invalid())?;
-    let bits = if ip.is_ipv4() { 32 } else { 128 };
-    let prefix = match prefix {
+    let raw_ip: IpAddr = host.parse().map_err(|_| invalid())?;
+    let raw_bits = if raw_ip.is_ipv4() { 32 } else { 128 };
+    let raw_prefix = match prefix {
         Some(prefix) => prefix
             .parse::<u8>()
             .ok()
-            .filter(|n| *n <= bits)
+            .filter(|n| *n <= raw_bits)
             .ok_or_else(invalid)?,
-        None => bits,
+        None => raw_bits,
+    };
+    let ip = raw_ip.to_canonical();
+    let prefix = if raw_ip.is_ipv6() && ip.is_ipv4() {
+        raw_prefix.saturating_sub(96)
+    } else {
+        raw_prefix
     };
     Ok((ip, prefix))
+}
+
+fn requires_admin(method: &str, params: &Value) -> bool {
+    if matches!(method, "submit" | "feature" | "consensus_info") {
+        return true;
+    }
+    if method == "ledger" {
+        let truthy = |key: &str| {
+            params
+                .get(key)
+                .is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_u64().is_some_and(|n| n != 0))
+        };
+        return truthy("accounts") || truthy("full");
+    }
+    false
 }
 
 fn is_rpc_admin(peer: IpAddr, admin: &[(IpAddr, u8)]) -> bool {
@@ -169,6 +192,7 @@ pub async fn spawn_rpc_server(
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let connections = Arc::new(Semaphore::new(MAX_RPC_CONNECTIONS));
+    let streams = Arc::new(Semaphore::new(MAX_STREAM_CONNECTIONS));
     let per_ip = Arc::new(IpConnectionTracker::new(MAX_RPC_CONNECTIONS_PER_IP));
 
     let task = tokio::spawn(async move {
@@ -209,6 +233,7 @@ pub async fn spawn_rpc_server(
                                 .fetch_add(1, Ordering::Relaxed);
                             let active_guard = ActiveConnGuard { metrics };
                             let h = handle.clone();
+                            let s = Arc::clone(&streams);
                             let mut conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
@@ -217,13 +242,14 @@ pub async fn spawn_rpc_server(
                                 tokio::select! {
                                     biased;
                                     _ = conn_shutdown.changed() => {}
-                                    () = handle_http_connection(stream, h, is_admin) => {}
+                                    () = handle_http_connection(stream, h, is_admin, s) => {}
                                 }
                             });
                         }
                         Err(e) => {
-                            debug!(error = %e, "RPC accept error");
-                            break;
+                            warn!(error = %e, "RPC accept error");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
                         }
                     }
                 }
@@ -234,7 +260,12 @@ pub async fn spawn_rpc_server(
     Ok((local_addr, task))
 }
 
-async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, is_admin: bool) {
+async fn handle_http_connection(
+    mut stream: TcpStream,
+    handle: ValidatorHandle,
+    is_admin: bool,
+    streams: Arc<Semaphore>,
+) {
     let mut buf = Vec::with_capacity(2048);
     let mut resp_buf = Vec::with_capacity(2048);
     let mut write_buf = Vec::with_capacity(2048);
@@ -272,13 +303,32 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
         if req.method == HttpMethod::Get {
             let full_path = std::str::from_utf8(&buf[req.path_range.clone()]).unwrap_or("/");
             let path = full_path.split('?').next().unwrap_or("/");
-            if let Some(ws_key) = req.ws_key.as_deref() {
+            if let Some(ws_key) = req.ws_key.clone() {
                 if matches!(path, "/" | "/ws") {
-                    serve_websocket_rpc(&mut stream, &handle, is_admin, ws_key).await;
+                    let Ok(_stream_permit) = Arc::clone(&streams).try_acquire_owned() else {
+                        let _ = write_http_response(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "application/json; charset=utf-8",
+                            None,
+                            br#"{"error":"too_many_streams"}"#,
+                            false,
+                        )
+                        .await;
+                        return;
+                    };
+                    if buf.len() == req.total_len {
+                        buf.clear();
+                    } else {
+                        buf.drain(..req.total_len);
+                    }
+                    serve_websocket_rpc(&mut stream, &handle, is_admin, &ws_key, buf).await;
                     return;
                 }
             }
-            let force_live = full_path.contains("live=1") || full_path.contains("verbose=1");
+            let force_live =
+                is_admin && (full_path.contains("live=1") || full_path.contains("verbose=1"));
             let path_owned = path.to_owned();
             if buf.len() == req.total_len {
                 buf.clear();
@@ -298,7 +348,44 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
                     )
                     .await
                 }
+                "/assets/hero.jpg" => {
+                    write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "image/jpeg",
+                        None,
+                        DASHBOARD_HERO_JPG,
+                        keep_alive,
+                    )
+                    .await
+                }
+                "/assets/icon-192.png" => {
+                    write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "image/png",
+                        None,
+                        DASHBOARD_ICON_PNG,
+                        keep_alive,
+                    )
+                    .await
+                }
                 "/api/events" => {
+                    let Ok(_stream_permit) = Arc::clone(&streams).try_acquire_owned() else {
+                        let _ = write_http_response(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "application/json; charset=utf-8",
+                            None,
+                            br#"{"error":"too_many_streams"}"#,
+                            false,
+                        )
+                        .await;
+                        return;
+                    };
                     serve_telemetry_sse(&mut stream, &handle).await;
                     return;
                 }
@@ -333,8 +420,8 @@ async fn handle_http_connection(mut stream: TcpStream, handle: ValidatorHandle, 
                                     .await
                                 }
                                 Err(err) => {
-                                    let bytes =
-                                        serde_json::to_vec(&err.into_envelope()).unwrap_or_default();
+                                    let bytes = serde_json::to_vec(&err.into_envelope())
+                                        .unwrap_or_default();
                                     write_http_response(
                                         &mut stream,
                                         503,
@@ -532,12 +619,6 @@ async fn process_json_rpc_into(
     if let Ok(req) = serde_json::from_slice::<BorrowedRpcRequest<'_>>(body) {
         if let Some(method) = req.method {
             if !method.is_empty() {
-                if !is_admin && matches!(method, "submit" | "feature" | "consensus_info") {
-                    let env = RpcError::no_permission("RPC admin access required.").into_envelope();
-                    out.clear();
-                    let _ = serde_json::to_writer(&mut *out, &env);
-                    return false;
-                }
                 let params = match req.params {
                     None | Some(Value::Null) => Value::Null,
                     Some(Value::Array(arr)) if arr.is_empty() => Value::Null,
@@ -552,6 +633,12 @@ async fn process_json_rpc_into(
                         return false;
                     }
                 };
+                if !is_admin && requires_admin(method, &params) {
+                    let env = RpcError::no_permission("RPC admin access required.").into_envelope();
+                    out.clear();
+                    let _ = serde_json::to_writer(&mut *out, &env);
+                    return false;
+                }
                 if let Some(raw_res) = handle.call_rpc_raw(method, &params, out) {
                     return match raw_res {
                         Ok(()) => false,
@@ -630,7 +717,7 @@ async fn process_json_rpc_request(body: &[u8], handle: &ValidatorHandle, is_admi
                     .into_envelope();
             }
         };
-        if !is_admin && matches!(method, "submit" | "feature" | "consensus_info") {
+        if !is_admin && requires_admin(method, &params) {
             return RpcError::no_permission("RPC admin access required.").into_envelope();
         }
         return match handle.call_rpc(method, params).await {
@@ -755,7 +842,10 @@ async fn read_http_request(
         let is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
 
         let mut content_len: usize = 0;
+        let mut has_content_len = false;
         let mut is_ws_upgrade = false;
+        let mut conn_upgrade = false;
+        let mut ws_version_ok = false;
         let mut ws_key: Option<String> = None;
         let mut conn_close = false;
         let mut conn_keep_alive = false;
@@ -766,7 +856,21 @@ async fn read_http_request(
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim();
                 let val = v.trim();
-                if key.eq_ignore_ascii_case("content-length") {
+                if key.eq_ignore_ascii_case("transfer-encoding") {
+                    return Err(HttpReadError::Protocol(
+                        501,
+                        "Not Implemented",
+                        "Transfer-Encoding is not supported".to_owned(),
+                    ));
+                } else if key.eq_ignore_ascii_case("content-length") {
+                    if has_content_len {
+                        return Err(HttpReadError::Protocol(
+                            400,
+                            "Bad Request",
+                            "duplicate Content-Length".to_owned(),
+                        ));
+                    }
+                    has_content_len = true;
                     content_len = val.parse::<usize>().map_err(|_| {
                         HttpReadError::Protocol(
                             400,
@@ -780,18 +884,34 @@ async fn read_http_request(
                     is_ws_upgrade = true;
                 } else if key.eq_ignore_ascii_case("sec-websocket-key") {
                     ws_key = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("sec-websocket-version") {
+                    ws_version_ok = val == "13";
                 } else if key.eq_ignore_ascii_case("connection") {
                     for token in val.split(',').map(str::trim) {
                         if token.eq_ignore_ascii_case("close") {
                             conn_close = true;
                         } else if token.eq_ignore_ascii_case("keep-alive") {
                             conn_keep_alive = true;
+                        } else if token.eq_ignore_ascii_case("upgrade") {
+                            conn_upgrade = true;
                         }
                     }
                 }
             }
         }
-        if !is_ws_upgrade {
+        if is_ws_upgrade {
+            let valid_ws = conn_upgrade
+                && ws_version_ok
+                && content_len == 0
+                && ws_key.as_deref().is_some_and(|k| !k.is_empty());
+            if !valid_ws {
+                return Err(HttpReadError::Protocol(
+                    400,
+                    "Bad Request",
+                    "invalid WebSocket upgrade".to_owned(),
+                ));
+            }
+        } else {
             ws_key = None;
         }
         let keep_alive = if is_http_10 {
@@ -920,6 +1040,7 @@ async fn serve_websocket_rpc(
     handle: &ValidatorHandle,
     is_admin: bool,
     ws_key: &str,
+    initial_buf: Vec<u8>,
 ) {
     let accept = ws_accept_key(ws_key);
     let handshake = format!(
@@ -935,14 +1056,15 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
         return;
     }
 
+    let mut ws_buf = WsReadBuf::new(initial_buf);
     let mut telemetry_rx = handle.subscribe_telemetry();
     let mut subscribed_ledger = false;
     let mut last_pushed_seq: u32 = 0;
 
     loop {
         tokio::select! {
-            frame = read_ws_frame(stream) => {
-                let Ok((opcode, payload)) = frame else {
+            frame = tokio::time::timeout(WS_READ_IDLE_TIMEOUT, ws_buf.next_frame(stream)) => {
+                let Ok(Ok((opcode, payload))) = frame else {
                     break;
                 };
                 match opcode {
@@ -981,37 +1103,34 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 let next = telemetry_rx.borrow_and_update().clone();
                 if let Some(cached) = next {
                     if let Ok(snap) = serde_json::from_slice::<Value>(&cached.json_bytes) {
-                        let seq = snap
-                            .get("ledger")
-                            .and_then(|l| l.get("validated_seq"))
+                        let vl = snap.get("ledger").and_then(|l| l.get("validated"));
+                        let seq = vl
+                            .and_then(|v| v.get("ledger_seq"))
                             .and_then(Value::as_u64)
                             .unwrap_or(0) as u32;
                         if seq > last_pushed_seq {
                             last_pushed_seq = seq;
-                            if let Ok(info_res) = handle.call_rpc("server_state", json!({})).await {
-                                if let Some(vl) = info_res
-                                    .get("state")
-                                    .and_then(|s| s.get("validated_ledger"))
-                                {
-                                    let event = json!({
-                                        "type": "ledgerClosed",
-                                        "ledger_index": vl.get("seq").cloned().unwrap_or(json!(seq)),
-                                        "ledger_hash": vl.get("hash").cloned().unwrap_or(json!("")),
-                                        "ledger_time": vl.get("close_time").cloned().unwrap_or(json!(0)),
-                                        "fee_base": vl.get("base_fee").cloned().unwrap_or(json!(10)),
-                                        "reserve_base": vl.get("reserve_base").cloned().unwrap_or(json!(1_000_000)),
-                                        "reserve_inc": vl.get("reserve_inc").cloned().unwrap_or(json!(200_000)),
-                                        "validated_ledgers": info_res
-                                            .get("state")
-                                            .and_then(|s| s.get("complete_ledgers"))
-                                            .cloned()
-                                            .unwrap_or(json!("empty")),
-                                    });
-                                    let bytes = serde_json::to_vec(&event).unwrap_or_default();
-                                    if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
-                                        break;
-                                    }
-                                }
+                            let fees = snap
+                                .get("ledger")
+                                .and_then(|l| l.get("open"))
+                                .and_then(|o| o.get("fees"));
+                            let event = json!({
+                                "type": "ledgerClosed",
+                                "ledger_index": seq,
+                                "ledger_hash": vl.and_then(|v| v.get("ledger_hash")).cloned().unwrap_or(json!("")),
+                                "ledger_time": vl.and_then(|v| v.get("close_time")).cloned().unwrap_or(json!(0)),
+                                "fee_base": fees.and_then(|f| f.get("base_drops")).cloned().unwrap_or(json!(10)),
+                                "reserve_base": fees.and_then(|f| f.get("reserve_base_drops")).cloned().unwrap_or(json!(1_000_000)),
+                                "reserve_inc": fees.and_then(|f| f.get("reserve_increment_drops")).cloned().unwrap_or(json!(200_000)),
+                                "validated_ledgers": snap
+                                    .get("node")
+                                    .and_then(|n| n.get("complete_ledgers"))
+                                    .cloned()
+                                    .unwrap_or(json!("empty")),
+                            });
+                            let bytes = serde_json::to_vec(&event).unwrap_or_default();
+                            if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
+                                break;
                             }
                         }
                     }
@@ -1095,7 +1214,7 @@ async fn process_ws_rpc_frame(
         return resp;
     }
 
-    if !is_admin && matches!(cmd, "submit" | "feature" | "consensus_info") {
+    if !is_admin && requires_admin(cmd, &parsed) {
         let mut err = json!({
             "status": "error",
             "type": "response",
@@ -1145,48 +1264,119 @@ async fn process_ws_rpc_frame(
     }
 }
 
-async fn read_ws_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut head = [0u8; 2];
-    stream.read_exact(&mut head).await?;
-    let opcode = head[0] & 0x0F;
-    let masked = (head[1] & 0x80) != 0;
-    let len_byte = head[1] & 0x7F;
-    let payload_len: usize = match len_byte {
-        0..=125 => usize::from(len_byte),
-        126 => {
-            let mut ext = [0u8; 2];
-            stream.read_exact(&mut ext).await?;
-            usize::from(u16::from_be_bytes(ext))
-        }
-        _ => {
-            let mut ext = [0u8; 8];
-            stream.read_exact(&mut ext).await?;
-            usize::try_from(u64::from_be_bytes(ext)).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too big")
-            })?
-        }
-    };
-    if payload_len > MAX_WS_FRAME_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "WebSocket frame exceeds limit",
-        ));
+struct WsReadBuf {
+    buf: Vec<u8>,
+}
+
+impl WsReadBuf {
+    fn new(initial: Vec<u8>) -> Self {
+        Self { buf: initial }
     }
-    let mask_key = if masked {
-        let mut m = [0u8; 4];
-        stream.read_exact(&mut m).await?;
-        Some(m)
-    } else {
-        None
-    };
-    let mut payload = vec![0u8; payload_len];
-    stream.read_exact(&mut payload).await?;
-    if let Some(m) = mask_key {
+
+    fn try_parse_frame(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+        if self.buf.len() < 2 {
+            return Ok(None);
+        }
+        let b0 = self.buf[0];
+        let b1 = self.buf[1];
+        if (b0 & 0x70) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-zero WebSocket RSV bits",
+            ));
+        }
+        let opcode = b0 & 0x0F;
+        if (b1 & 0x80) == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unmasked WebSocket client frame",
+            ));
+        }
+        let len_byte = b1 & 0x7F;
+        let (payload_len, hdr_len) = match len_byte {
+            0..=125 => (usize::from(len_byte), 2usize),
+            126 => {
+                if self.buf.len() < 4 {
+                    return Ok(None);
+                }
+                (
+                    usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]])),
+                    4,
+                )
+            }
+            _ => {
+                if self.buf.len() < 10 {
+                    return Ok(None);
+                }
+                let ext = u64::from_be_bytes(self.buf[2..10].try_into().unwrap());
+                let len = usize::try_from(ext).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too big")
+                })?;
+                (len, 10)
+            }
+        };
+        if (opcode & 0x08) != 0 && payload_len > 125 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "WebSocket control frame exceeds 125 bytes",
+            ));
+        }
+        if payload_len > MAX_WS_FRAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "WebSocket frame exceeds limit",
+            ));
+        }
+        let mask_end = hdr_len + 4;
+        let frame_end = mask_end.checked_add(payload_len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "frame size overflow")
+        })?;
+        if self.buf.len() < frame_end {
+            return Ok(None);
+        }
+        let mask = [
+            self.buf[hdr_len],
+            self.buf[hdr_len + 1],
+            self.buf[hdr_len + 2],
+            self.buf[hdr_len + 3],
+        ];
+        let mut payload = self.buf[mask_end..frame_end].to_vec();
         for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i & 3];
+            *b ^= mask[i & 3];
+        }
+        if self.buf.len() == frame_end {
+            self.buf.clear();
+        } else {
+            self.buf.drain(..frame_end);
+        }
+        if self.buf.is_empty() && self.buf.capacity() > 64 * 1024 {
+            self.buf = Vec::with_capacity(2048);
+        }
+        Ok(Some((opcode, payload)))
+    }
+
+    async fn next_frame(&mut self, stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(frame) = self.try_parse_frame()? {
+                return Ok(frame);
+            }
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WebSocket closed",
+                ));
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+            if self.buf.len() > MAX_WS_FRAME_BYTES + 14 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "WebSocket buffer exceeds limit",
+                ));
+            }
         }
     }
-    Ok((opcode, payload))
 }
 
 async fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -1499,7 +1689,9 @@ mod tests {
             assert!(n > 0, "unexpected EOF reading HTTP headers");
             buf.extend_from_slice(&tmp[..n]);
         };
-        let head = std::str::from_utf8(&buf[..header_end - 4]).unwrap().to_owned();
+        let head = std::str::from_utf8(&buf[..header_end - 4])
+            .unwrap()
+            .to_owned();
         let content_len = head
             .lines()
             .find_map(|l| {
@@ -1595,8 +1787,18 @@ mod tests {
         assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
 
         let metrics = handle.rpc_metrics();
-        assert_eq!(metrics.http_connections_accepted_total.load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.http_keepalive_requests_total.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            metrics
+                .http_connections_accepted_total
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            metrics
+                .http_keepalive_requests_total
+                .load(Ordering::Relaxed),
+            4
+        );
 
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
@@ -1735,10 +1937,46 @@ mod tests {
             assert!(head.contains("X-Content-Type-Options: nosniff"));
             assert!(body.contains("#141414"));
             assert!(body.contains("#21E46B"));
-            assert!(body.contains("viewBox=\"0 0 211 180\""));
+            assert!(body.contains("/assets/icon-192.png"));
+            assert!(body.contains("/assets/hero.jpg"));
             assert!(!body.contains("https://"));
             assert!(!body.contains("http://"));
             assert!(!body.contains("innerHTML"));
+        }
+
+        // 1b. Self-hosted brand assets return 200 with expected content types and binary headers
+        for (asset_path, expected_ct, magic) in [
+            ("/assets/hero.jpg", "image/jpeg", &[0xFFu8, 0xD8, 0xFF][..]),
+            (
+                "/assets/icon-192.png",
+                "image/png",
+                &[0x89u8, b'P', b'N', b'G'][..],
+            ),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(rpc_addr).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET {asset_path} HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP header separator");
+            let a_head = std::str::from_utf8(&raw[..split]).unwrap();
+            let a_body = &raw[split + 4..];
+            assert!(a_head.starts_with("HTTP/1.1 200 OK"), "head={a_head}");
+            assert!(a_head.contains(&format!("Content-Type: {expected_ct}")));
+            assert!(
+                a_body.starts_with(magic),
+                "unexpected magic for {asset_path}"
+            );
         }
 
         // 2. GET /api/telemetry returns complete JSON snapshot without secrets
@@ -1954,7 +2192,7 @@ mod tests {
             frame.push(b ^ mask[i & 3]);
         }
         ws.write_all(&frame).await.unwrap();
-        let (op, resp_bytes) = read_ws_frame(&mut ws).await.unwrap();
+        let (op, resp_bytes) = read_server_ws_frame(&mut ws).await.unwrap();
         assert_eq!(op, 0x01);
         let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
         assert_eq!(resp["id"], 7);
@@ -1963,5 +2201,103 @@ mod tests {
 
         running.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn read_server_ws_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).await?;
+        let opcode = head[0] & 0x0F;
+        let len_byte = head[1] & 0x7F;
+        let payload_len = match len_byte {
+            0..=125 => usize::from(len_byte),
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            _ => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await?;
+                usize::try_from(u64::from_be_bytes(ext)).unwrap()
+            }
+        };
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        Ok((opcode, payload))
+    }
+
+    #[tokio::test]
+    async fn http_smuggling_and_public_ledger_accounts_are_rejected() {
+        let dir = temp_dir("rpc_hardening");
+        let ini = "[server]\nport_rpc\n[port_rpc]\nip = 127.0.0.1\nport = 5005\nprotocol = http\nadmin =\n";
+        let mut cfg = ValidatorConfig::from_ini_str(ini, &dir).unwrap();
+        cfg.rpc_addr.as_mut().unwrap().set_port(0);
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let addr = running.handle().rpc_addr().unwrap();
+
+        // Transfer-Encoding + Content-Length smuggling -> 501
+        let (te_head, _) = raw_http_call(
+            addr,
+            "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(te_head.starts_with("HTTP/1.1 501"), "head={te_head}");
+
+        // Duplicate Content-Length -> 400
+        let (dup_head, _) = raw_http_call(
+            addr,
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        assert!(dup_head.starts_with("HTTP/1.1 400"), "head={dup_head}");
+
+        // Public ledger(accounts: true) -> noPermission
+        let payload = r#"{"method":"ledger","params":[{"accounts":true}]}"#;
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (_, body) = raw_http_call(addr, &req).await;
+        let resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resp["result"]["error"], "noPermission", "{resp}");
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ws_read_buf_parses_partial_frames_and_enforces_rfc6455() {
+        let payload = b"hello";
+        let mask = [0xAA, 0xBB, 0xCC, 0xDD];
+        let mut frame = vec![0x81u8, 0x80 | (payload.len() as u8)];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+
+        // Feed byte-by-byte to verify partial buffering
+        let mut ws = WsReadBuf::new(Vec::new());
+        for &b in &frame[..frame.len() - 1] {
+            ws.buf.push(b);
+            assert!(ws.try_parse_frame().unwrap().is_none());
+        }
+        ws.buf.push(*frame.last().unwrap());
+        let (op, parsed) = ws.try_parse_frame().unwrap().expect("complete frame");
+        assert_eq!(op, 0x01);
+        assert_eq!(parsed, payload);
+        assert!(ws.buf.is_empty());
+
+        // Unmasked client frame rejected
+        let mut unmasked = WsReadBuf::new(vec![0x81, 0x02, b'o', b'k']);
+        assert!(unmasked.try_parse_frame().is_err());
+
+        // Non-zero RSV bits rejected
+        let mut bad_rsv = WsReadBuf::new(vec![0xC1, 0x80, 1, 2, 3, 4]);
+        assert!(bad_rsv.try_parse_frame().is_err());
+
+        // Control frame > 125 bytes rejected
+        let mut big_ping = WsReadBuf::new(vec![0x89, 0x80 | 126, 0x00, 126, 1, 2, 3, 4]);
+        assert!(big_ping.try_parse_frame().is_err());
     }
 }

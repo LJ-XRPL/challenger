@@ -394,7 +394,11 @@ fn diff_json_objects(
         }
         (serde_json::Value::Array(a), serde_json::Value::Array(e)) => {
             if a.len() != e.len() {
-                out.push(format!("  ! {prefix}.len: ours={} rippled={}", a.len(), e.len()));
+                out.push(format!(
+                    "  ! {prefix}.len: ours={} rippled={}",
+                    a.len(),
+                    e.len()
+                ));
             }
             for i in 0..a.len().min(e.len()) {
                 diff_json_objects(&format!("{prefix}[{i}]"), &a[i], &e[i], out);

@@ -293,7 +293,11 @@ fn render_xrpld_cfg(
 /// `hub-1` (public stock), `hub-2` (public stock), and `validator-private` (`[peer_private] 1`,
 /// peering ONLY with `hub-1` and `hub-2`), plus `docker-compose.yml` and `ufw-hardening.sh`.
 fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
-    let roles = [("hub-1", false, 51235u16, 5005u16), ("hub-2", false, 51236, 5006), ("validator-private", true, 51237, 5007)];
+    let roles = [
+        ("hub-1", false, 51235u16, 5005u16),
+        ("hub-2", false, 51236, 5006),
+        ("validator-private", true, 51237, 5007),
+    ];
     let mut nodes = Vec::with_capacity(3);
     let mut fixed_validator_peers = Vec::new();
     let mut hub_keys = Vec::new();
@@ -319,12 +323,15 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
             cfg,
             "[port_rpc_admin_local]\nport = {rpc_port}\nip = 127.0.0.1\nadmin = 127.0.0.1\nprotocol = http\n"
         );
-        let bind_ip = if is_validator { "0.0.0.0" } else { "0.0.0.0" };
+        let bind_ip = "0.0.0.0";
         let _ = writeln!(
             cfg,
             "[port_peer]\nport = {peer_port}\nip = {bind_ip}\nprotocol = peer\n"
         );
-        let _ = writeln!(cfg, "[node_db]\ntype=bonneville\npath=/data/db/bonneville\n");
+        let _ = writeln!(
+            cfg,
+            "[node_db]\ntype=bonneville\npath=/data/db/bonneville\n"
+        );
         let _ = writeln!(cfg, "[database_path]\n/data/db\n");
         let _ = writeln!(cfg, "[peer_tls]\ntls\n");
         if is_validator {

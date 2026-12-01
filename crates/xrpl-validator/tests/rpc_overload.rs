@@ -44,10 +44,7 @@ async fn overloaded_bonneville_node_preserves_ledger_progress_and_snapshot_consi
 
     let running = ValidatorNode::start(cfg.clone()).await.unwrap();
     let handle = running.handle();
-    let start_seq = handle
-        .call_rpc("ledger_closed", Value::Null)
-        .await
-        .unwrap()["ledger_index"]
+    let start_seq = handle.call_rpc("ledger_closed", Value::Null).await.unwrap()["ledger_index"]
         .as_u64()
         .unwrap();
 
@@ -138,7 +135,10 @@ async fn overloaded_bonneville_node_preserves_ledger_progress_and_snapshot_consi
         "ledger finality stalled under RPC overload (start={start_seq}, latest={latest_seq})"
     );
     let total_ok = ok_reads.load(Ordering::Relaxed);
-    assert!(total_ok > 1_000, "expected heavy RPC throughput, got {total_ok}");
+    assert!(
+        total_ok > 1_000,
+        "expected heavy RPC throughput, got {total_ok}"
+    );
 
     // Verify telemetry reports zero event-loop collapse and tracks metrics cleanly.
     let tel = handle.telemetry().await.unwrap();

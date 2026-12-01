@@ -125,10 +125,19 @@ pub fn read_process_memory_bytes() -> (u64, u64) {
             return (0, 0);
         };
         let mut parts = statm.split_whitespace();
-        let vsz_pages = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let rss_pages = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let vsz_pages = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let rss_pages = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
         let page_size = 4096u64;
-        (rss_pages.saturating_mul(page_size), vsz_pages.saturating_mul(page_size))
+        (
+            rss_pages.saturating_mul(page_size),
+            vsz_pages.saturating_mul(page_size),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -262,9 +262,7 @@ impl SyncShard {
         } else if let BranchSlot::Inner(inner) = &mut self.slot {
             insert_synced_node(inner, 1, id, id.depth(), self.kind, decoded)
         } else {
-            Err(SHAMapError::InvalidState(
-                "shard root is not an inner node",
-            ))
+            Err(SHAMapError::InvalidState("shard root is not an inner node"))
         };
         if let Err(e) = linked {
             self.failed = true;
@@ -424,7 +422,12 @@ struct FrontierWalk<'a> {
 
 impl FrontierWalk<'_> {
     /// Returns `true` if `slot` still has any unresolved (non-pruned) unloaded node.
-    fn visit(&mut self, slot: &mut BranchSlot, id: SHAMapNodeID, base: Option<&BranchSlot>) -> bool {
+    fn visit(
+        &mut self,
+        slot: &mut BranchSlot,
+        id: SHAMapNodeID,
+        base: Option<&BranchSlot>,
+    ) -> bool {
         match slot {
             BranchSlot::Empty | BranchSlot::Leaf(_) => false,
             BranchSlot::Unloaded(hash) => {
@@ -774,8 +777,7 @@ impl SHAMap {
                 actual,
             });
         }
-        let base =
-            base.filter(|b| b.kind == kind && !b.is_syncing() && !b.root.has_unloaded);
+        let base = base.filter(|b| b.kind == kind && !b.is_syncing() && !b.root.has_unloaded);
 
         let mut branches = Vec::with_capacity(BRANCH_FACTOR);
         for (idx, slot) in slots.into_iter().enumerate() {
@@ -783,11 +785,7 @@ impl SHAMap {
             let hash = child_hashes[idx];
             let base_slot = base.map(|b| &b.root.branches[idx]);
             if slot.is_empty() {
-                branches.push(DetachedBranch::Settled(SealedBranch {
-                    branch,
-                    hash,
-                    slot,
-                }));
+                branches.push(DetachedBranch::Settled(SealedBranch { branch, hash, slot }));
                 continue;
             }
             if let Some(shared) = graftable(base_slot, &hash) {

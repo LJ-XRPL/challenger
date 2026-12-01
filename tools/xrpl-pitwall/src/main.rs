@@ -120,9 +120,9 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, PitwallError> {
             }
             "--network-id" => {
                 i += 1;
-                let s = args
-                    .get(i)
-                    .ok_or_else(|| PitwallError::InvalidArg("--network-id requires a u32".into()))?;
+                let s = args.get(i).ok_or_else(|| {
+                    PitwallError::InvalidArg("--network-id requires a u32".into())
+                })?;
                 opts.network_id = Some(
                     s.parse::<u32>()
                         .map_err(|_| PitwallError::InvalidArg(format!("bad --network-id: {s}")))?,
@@ -137,10 +137,10 @@ fn parse_common_flags(args: &[String]) -> Result<CommonFlags, PitwallError> {
             }
             "--out" => {
                 i += 1;
-                opts.divergence_dir = Some(PathBuf::from(
-                    args.get(i)
-                        .ok_or_else(|| PitwallError::InvalidArg("--out requires a path".into()))?,
-                ));
+                opts.divergence_dir =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        PitwallError::InvalidArg("--out requires a path".into())
+                    })?));
             }
             "--harvest-golden" => {
                 i += 1;
@@ -176,7 +176,10 @@ async fn cmd_replay(args: &[String]) -> Result<ExitCode, PitwallError> {
     let rpc = RippledRpcClient::new(&flags.rpc_url)?;
     let start_seq = match flags.start {
         Some(s) => s,
-        None => rpc.validated_seq().await?.saturating_sub(flags.count.saturating_sub(1)),
+        None => rpc
+            .validated_seq()
+            .await?
+            .saturating_sub(flags.count.saturating_sub(1)),
     };
 
     let mut replayer = PitwallReplayer::new(rpc, flags.opts);
@@ -279,7 +282,9 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode, PitwallError> {
                 i += 1;
                 exec_cmd = Some(
                     args.get(i)
-                        .ok_or_else(|| PitwallError::InvalidArg("--exec requires a command".into()))?
+                        .ok_or_else(|| {
+                            PitwallError::InvalidArg("--exec requires a command".into())
+                        })?
                         .clone(),
                 );
             }
@@ -378,11 +383,8 @@ fn cmd_matrix(args: &[String]) -> Result<ExitCode, PitwallError> {
     }
 
     let report = run_matrix(&target, &clients)?;
-    if markdown {
-        print!("{}", report.render_markdown());
-    } else {
-        print!("{}", report.render_markdown());
-    }
+    let _ = markdown;
+    print!("{}", report.render_markdown());
 
     if report.all_passed() {
         Ok(ExitCode::SUCCESS)

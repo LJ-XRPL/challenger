@@ -34,7 +34,10 @@ fn pitwall_golden_corpus_matches_rippled_byte_for_byte() {
             serde_json::from_str(&std::fs::read_to_string(path).expect("read fixture"))
                 .expect("valid json");
         assert!(
-            raw_json.get("parent_drops").and_then(|v| v.as_str()).is_some(),
+            raw_json
+                .get("parent_drops")
+                .and_then(|v| v.as_str())
+                .is_some(),
             "fixture {} must encode parent_drops as a decimal string for JS/IEEE-754 safety",
             path.display()
         );

@@ -10,9 +10,7 @@ use xrpl_crypto::AccountId;
 use crate::amendments::feature_ids;
 use crate::directory::{owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
-use crate::flags::{
-    LSF_ALLOW_TRUST_LINE_LOCKING, LSF_MPT_CAN_ESCROW, LSF_MPT_LOCKED,
-};
+use crate::flags::{LSF_ALLOW_TRUST_LINE_LOCKING, LSF_MPT_CAN_ESCROW, LSF_MPT_LOCKED};
 use crate::helpers::{
     account_holds, check_destination_and_tag, divide_rate, is_deep_frozen, is_frozen,
     is_mpt_frozen, is_pseudo_account, mpt_transfer_rate, read_account, ripple_credit,
@@ -971,8 +969,9 @@ impl Transactor for EscrowFinish {
             .tx
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
-        let auth_ter =
-            crate::helpers::verify_deposit_preauth(ctx.tx, ctx.view, &tx_acct, &dest_id, &dest_sle)?;
+        let auth_ter = crate::helpers::verify_deposit_preauth(
+            ctx.tx, ctx.view, &tx_acct, &dest_id, &dest_sle,
+        )?;
         if !auth_ter.is_tes_success() {
             return Ok(auth_ter);
         }

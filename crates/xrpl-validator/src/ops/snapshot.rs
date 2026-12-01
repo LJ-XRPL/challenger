@@ -38,10 +38,10 @@ pub fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                 flag_val(&args[1..], "--db")
                     .ok_or_else(|| ValidatorError::Config("--db <DIR> is required".to_owned()))?,
             );
-            let out = PathBuf::from(
-                flag_val(&args[1..], "--out")
-                    .ok_or_else(|| ValidatorError::Config("--out <FILE> is required".to_owned()))?,
-            );
+            let out =
+                PathBuf::from(flag_val(&args[1..], "--out").ok_or_else(|| {
+                    ValidatorError::Config("--out <FILE> is required".to_owned())
+                })?);
             let mut cfg = ValidatorConfig::default_for_standalone();
             cfg.resolved_node_db_path = db;
             cfg.start_fresh = false;
@@ -57,10 +57,10 @@ pub fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
             Ok(ExitCode::SUCCESS)
         }
         "verify" => {
-            let file = PathBuf::from(
-                flag_val(&args[1..], "--file")
-                    .ok_or_else(|| ValidatorError::Config("--file <FILE> is required".to_owned()))?,
-            );
+            let file =
+                PathBuf::from(flag_val(&args[1..], "--file").ok_or_else(|| {
+                    ValidatorError::Config("--file <FILE> is required".to_owned())
+                })?);
             let (snap, count) = load_and_verify_snapshot(&file)?;
             println!(
                 "VERIFIED snapshot OK: ledger #{seq} hash={hash} account_hash={} ({count} SLEs)",
@@ -71,10 +71,10 @@ pub fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
             Ok(ExitCode::SUCCESS)
         }
         "import" => {
-            let file = PathBuf::from(
-                flag_val(&args[1..], "--file")
-                    .ok_or_else(|| ValidatorError::Config("--file <FILE> is required".to_owned()))?,
-            );
+            let file =
+                PathBuf::from(flag_val(&args[1..], "--file").ok_or_else(|| {
+                    ValidatorError::Config("--file <FILE> is required".to_owned())
+                })?);
             let db = PathBuf::from(
                 flag_val(&args[1..], "--db")
                     .ok_or_else(|| ValidatorError::Config("--db <DIR> is required".to_owned()))?,
@@ -151,7 +151,9 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
     let mut all = Vec::new();
     reader.read_to_end(&mut all)?;
     if all.len() < 8 + 4 + LEDGER_HEADER_HASHED_LEN + 8 + 32 {
-        return Err(ValidatorError::Database("snapshot file truncated".to_owned()));
+        return Err(ValidatorError::Database(
+            "snapshot file truncated".to_owned(),
+        ));
     }
     let split = all.len() - 32;
     let (body, footer) = all.split_at(split);
@@ -186,7 +188,9 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
     let mut state_map = SHAMap::new(SHAMapKind::State);
     for _ in 0..count {
         if body.len().saturating_sub(pos) < 36 {
-            return Err(ValidatorError::Database("truncated snapshot entry".to_owned()));
+            return Err(ValidatorError::Database(
+                "truncated snapshot entry".to_owned(),
+            ));
         }
         let mut key = [0u8; 32];
         key.copy_from_slice(&body[pos..pos + 32]);

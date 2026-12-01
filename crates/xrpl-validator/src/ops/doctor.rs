@@ -181,13 +181,15 @@ fn check_clock_sync() -> DoctorCheck {
                 return DoctorCheck {
                     name: "NTP Clock Sync".to_owned(),
                     status: CheckStatus::Pass,
-                    detail: "system clock is NTP-synchronized (critical for XRPL consensus)".to_owned(),
+                    detail: "system clock is NTP-synchronized (critical for XRPL consensus)"
+                        .to_owned(),
                 };
             }
             return DoctorCheck {
                 name: "NTP Clock Sync".to_owned(),
                 status: CheckStatus::Fail,
-                detail: "NTP is NOT synchronized — clock drift > 500ms breaks validator agreement".to_owned(),
+                detail: "NTP is NOT synchronized — clock drift > 500ms breaks validator agreement"
+                    .to_owned(),
             };
         }
     }

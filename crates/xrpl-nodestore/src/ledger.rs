@@ -238,7 +238,8 @@ pub fn load_ledger_with_base(
         }));
     }
 
-    let state_map = load_shamap_with_base(store, SHAMapKind::State, header.account_hash, base_state)?;
+    let state_map =
+        load_shamap_with_base(store, SHAMapKind::State, header.account_hash, base_state)?;
     let tx_map = load_shamap(store, SHAMapKind::TransactionWithMeta, header.tx_hash)?;
 
     Ok(Some(LedgerSnapshot {

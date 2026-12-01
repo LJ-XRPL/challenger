@@ -73,10 +73,10 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
     }
 
     if args.iter().any(|a| a == "--wait-boundary") {
-        let rpc_url = flag_val(args, "--rpc")
-            .ok_or_else(|| ValidatorError::Config("--rpc <URL> is required with --wait-boundary".to_owned()))?;
-        let start_seq = json_rpc_call(rpc_url, "ledger_closed", json!({}))
-            .await?["ledger_index"]
+        let rpc_url = flag_val(args, "--rpc").ok_or_else(|| {
+            ValidatorError::Config("--rpc <URL> is required with --wait-boundary".to_owned())
+        })?;
+        let start_seq = json_rpc_call(rpc_url, "ledger_closed", json!({})).await?["ledger_index"]
             .as_u64()
             .unwrap_or(0);
         if start_seq == 0 {
@@ -118,9 +118,13 @@ pub async fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 if let Ok(info) = json_rpc_call(rpc_url, "server_info", json!({})).await {
                     let state = info["info"]["server_state"].as_str().unwrap_or("unknown");
-                    let seq = info["info"]["validated_ledger"]["seq"].as_u64().unwrap_or(0);
+                    let seq = info["info"]["validated_ledger"]["seq"]
+                        .as_u64()
+                        .unwrap_or(0);
                     if seq >= boundary_seq && matches!(state, "full" | "proposing" | "validating") {
-                        println!("Upgrade complete: node rejoined at state={state} validated=#{seq} ✓");
+                        println!(
+                            "Upgrade complete: node rejoined at state={state} validated=#{seq} ✓"
+                        );
                         return Ok(ExitCode::SUCCESS);
                     }
                 }

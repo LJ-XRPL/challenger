@@ -928,8 +928,14 @@ mod tests {
             ));
         })
         .await;
-        assert!(res.is_ok(), "send_to blocked instead of returning WriteQueueFull");
-        assert!(saw_full, "expected WriteQueueFull once write queue saturated");
+        assert!(
+            res.is_ok(),
+            "send_to blocked instead of returning WriteQueueFull"
+        );
+        assert!(
+            saw_full,
+            "expected WriteQueueFull once write queue saturated"
+        );
 
         srv_task.abort();
         node_a.shutdown().await;

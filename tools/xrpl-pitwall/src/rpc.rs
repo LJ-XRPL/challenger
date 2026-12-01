@@ -331,6 +331,7 @@ impl RippledRpcClient {
             return Ok(Vec::new());
         }
         let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
+        #[allow(clippy::type_complexity)]
         let mut set: JoinSet<Result<(Hash256, Option<Vec<u8>>), PitwallError>> = JoinSet::new();
         for &key in keys {
             let client = self.clone();

@@ -676,11 +676,7 @@ async fn run_overlay_loop(
                 }
                 PeerMessage::ProofPathResponse(resp) => {
                     let key = (resp.ledger_hash, resp.key, resp.map_type);
-                    state
-                        .cookie_to_proof
-                        .lock()
-                        .await
-                        .retain(|_, v| *v != key);
+                    state.cookie_to_proof.lock().await.retain(|_, v| *v != key);
                     let waiters = state.pending_proofs.lock().await.remove(&key);
                     if let Some(waiters) = waiters {
                         for tx in waiters {
@@ -840,8 +836,10 @@ async fn fetch_ledger_txs_from_peers(
                     for (branch, h) in child_hashes.iter().enumerate() {
                         if *h != [0u8; 32] {
                             if let Ok(child_id) = nid.child(branch as u8) {
-                                if !expected.contains_key(&child_id) {
-                                    expected.insert(child_id, *h);
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    expected.entry(child_id)
+                                {
+                                    e.insert(*h);
                                     queue.push_back(child_id);
                                 }
                             }
@@ -849,9 +847,7 @@ async fn fetch_ledger_txs_from_peers(
                     }
                 }
                 DecodedNode::Leaf {
-                    key,
-                    data: payload,
-                    ..
+                    key, data: payload, ..
                 } => {
                     if seen_leaves.insert(key) {
                         if let Some(pair) =
@@ -1907,7 +1903,9 @@ async fn fetch_https_body(url: &str) -> Result<String, String> {
     let mut raw = Vec::new();
     tokio::time::timeout(
         Duration::from_secs(15),
-        (&mut stream).take(MAX_UNL_HTTP_BYTES + 1).read_to_end(&mut raw),
+        (&mut stream)
+            .take(MAX_UNL_HTTP_BYTES + 1)
+            .read_to_end(&mut raw),
     )
     .await
     .map_err(|_| "HTTPS read timeout".to_owned())?

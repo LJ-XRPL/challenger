@@ -286,31 +286,6 @@ impl ValidatorList {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use xrpl_crypto::{KeyType, Seed};
-
-    #[test]
-    fn clear_expired_clears_listed_validators() {
-        let (pk, _) = Seed::from_passphrase("vl-exp-val")
-            .derive_node_keypair(KeyType::Secp256k1)
-            .unwrap();
-        let mut vl = ValidatorList::new(None);
-        vl.listed.insert(pk);
-        vl.expires = 1_000;
-
-        assert!(!vl.clear_expired(999));
-        assert!(vl.listed.contains(&pk));
-        assert_eq!(vl.keys(&[], 999).len(), 1);
-
-        assert!(vl.clear_expired(1_000));
-        assert!(vl.listed.is_empty());
-        assert_eq!(vl.expires, 0);
-        assert!(vl.keys(&[], 1_000).is_empty());
-    }
-}
-
 pub(crate) async fn fetch_periodically(url: String, out: mpsc::Sender<Vec<u8>>) {
     loop {
         match fetch(&url).await {
@@ -360,4 +335,29 @@ async fn fetch(url: &str) -> std::io::Result<Vec<u8>> {
         ));
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_crypto::{KeyType, Seed};
+
+    #[test]
+    fn clear_expired_clears_listed_validators() {
+        let (pk, _) = Seed::from_passphrase("vl-exp-val")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut vl = ValidatorList::new(None);
+        vl.listed.insert(pk);
+        vl.expires = 1_000;
+
+        assert!(!vl.clear_expired(999));
+        assert!(vl.listed.contains(&pk));
+        assert_eq!(vl.keys(&[], 999).len(), 1);
+
+        assert!(vl.clear_expired(1_000));
+        assert!(vl.listed.is_empty());
+        assert_eq!(vl.expires, 0);
+        assert!(vl.keys(&[], 1_000).is_empty());
+    }
 }

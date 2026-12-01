@@ -198,7 +198,12 @@ mod tests {
             }
         });
         assert!(parse_fingerprint(&base).is_some());
-        for field in ["ledger_hash", "account_hash", "transaction_hash", "total_coins"] {
+        for field in [
+            "ledger_hash",
+            "account_hash",
+            "transaction_hash",
+            "total_coins",
+        ] {
             let mut missing = base.clone();
             missing["ledger"][field] = json!("");
             assert!(

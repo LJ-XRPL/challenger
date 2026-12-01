@@ -1602,8 +1602,13 @@ protocol = peer
         let tmp_path = tmp_dir.join(format!("cli_online_delete_{}.cfg", std::process::id()));
         fs::write(&tmp_path, "[node_db]\nonline_delete = 4000\n").unwrap();
         let merged = ValidatorConfig::from_cli_and_file(
-            &CliArgs::parse_from(["--conf", tmp_path.to_str().unwrap(), "--online-delete", "256"])
-                .unwrap(),
+            &CliArgs::parse_from([
+                "--conf",
+                tmp_path.to_str().unwrap(),
+                "--online-delete",
+                "256",
+            ])
+            .unwrap(),
         )
         .unwrap();
         let _ = fs::remove_file(&tmp_path);

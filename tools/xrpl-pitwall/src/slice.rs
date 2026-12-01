@@ -144,6 +144,7 @@ impl PitwallReplayer {
         let rules = Rules::from_ids(rule_ids);
 
         // Pre-parse each tx's metadata so we know which keys are touched and can prefetch in one wave.
+        #[allow(clippy::type_complexity)]
         let mut parsed_metas: Vec<(STObject, Vec<(Hash256, bool)>, Vec<Hash256>)> =
             Vec::with_capacity(cur.txs.len());
         let mut last_touch_tx_idx: HashMap<Hash256, usize> = HashMap::new();
@@ -428,7 +429,7 @@ impl PitwallReplayer {
                     if last_touch_tx_idx.get(key) == Some(&idx) {
                         let k_hex = hex::encode_upper(key.as_bytes());
                         let post_opt = post_state_map.get(key).and_then(|o| o.as_ref());
-                        expected_post_state.insert(k_hex, post_opt.map(|b| hex::encode_upper(b)));
+                        expected_post_state.insert(k_hex, post_opt.map(hex::encode_upper));
                     }
                 }
             }
@@ -567,6 +568,7 @@ impl PitwallReplayer {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn build_tx_view(
     parent: &RippledLedger,
     seq: u32,

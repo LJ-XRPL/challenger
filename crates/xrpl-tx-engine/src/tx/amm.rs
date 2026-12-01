@@ -685,7 +685,8 @@ pub fn is_only_liquidity_provider(
             == Some(LedgerEntryType::RippleState)
         {
             let bal = sle.get_amount(&sf::BALANCE);
-            if bal.and_then(|a| a.currency()) == Some(*lp_cur) && bal.is_some_and(|a| !a.is_zero()) {
+            if bal.and_then(|a| a.currency()) == Some(*lp_cur) && bal.is_some_and(|a| !a.is_zero())
+            {
                 lp_lines += 1;
                 let low = sle
                     .get_amount(&sf::LOW_LIMIT)
@@ -1493,7 +1494,8 @@ impl Transactor for AMMDeposit {
                 match deposit.issue() {
                     Issue::Xrp => {
                         let has_lp_line = matches!(
-                            ctx.view.read(&Keylet::ripple_state(&account, &amm_acct, &lp_cur)),
+                            ctx.view
+                                .read(&Keylet::ripple_state(&account, &amm_acct, &lp_cur)),
                             Ok(Some(_))
                         );
                         let extra_owners = i32::from(!has_lp_line);
@@ -1771,11 +1773,15 @@ impl Transactor for AMMDeposit {
                 };
                 if !amt.is_zero() {
                     let raw_tokens = lp_tokens_out(&bal, &amt, &lpt_bal, tfee, &rules)?;
-                let tokens = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
-                    crate::tx::amm_math::adjust_lp_tokens(&lpt_bal, &raw_tokens, IsDeposit::Yes)?
-                } else {
-                    raw_tokens
-                };
+                    let tokens = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+                        crate::tx::amm_math::adjust_lp_tokens(
+                            &lpt_bal,
+                            &raw_tokens,
+                            IsDeposit::Yes,
+                        )?
+                    } else {
+                        raw_tokens
+                    };
                     if tokens.is_zero() {
                         return Ok(if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
                             TER::TecAmmInvalidTokens

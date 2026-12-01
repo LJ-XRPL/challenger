@@ -415,7 +415,10 @@ impl LightVerifier {
     /// Returns `true` if the publisher is revoked or the loaded UNL has expired at `now_ripple_epoch`.
     #[must_use]
     pub fn is_unl_expired(&self, now_ripple_epoch: u32) -> bool {
-        self.publisher_revoked || self.unl_expiration.is_some_and(|exp| now_ripple_epoch >= exp)
+        self.publisher_revoked
+            || self
+                .unl_expiration
+                .is_some_and(|exp| now_ripple_epoch >= exp)
     }
 
     /// Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
@@ -512,9 +515,8 @@ impl LightVerifier {
             }
         }
 
-        let (list, manifest) = best.ok_or_else(|| {
-            LightError::Verification("no valid active UNL blob found".to_owned())
-        })?;
+        let (list, manifest) = best
+            .ok_or_else(|| LightError::Verification("no valid active UNL blob found".to_owned()))?;
         if self
             .publisher_manifest
             .is_some_and(|prev| manifest.sequence < prev.sequence)
@@ -538,7 +540,6 @@ impl LightVerifier {
             let Ok(master) = NodePublicKey::from_slice(&pk_bytes) else {
                 continue;
             };
-            listed.insert(master);
             if let Some(m_b64) = &v.manifest {
                 if let Some(m) = Manifest::from_base64(m_b64) {
                     if m.master == master {
@@ -546,6 +547,12 @@ impl LightVerifier {
                         manifests_verified += 1;
                     }
                 }
+            }
+            // Match rippled `ValidatorList::updateTrusted`: revoked master keys
+            // (sequence == u32::MAX, signing == None) are excluded from the
+            // active UNL set and from the quorum denominator.
+            if !self.is_validator_revoked(&master) {
+                listed.insert(master);
             }
         }
 
@@ -599,7 +606,9 @@ impl LightVerifier {
     /// resolves ephemeral → master UNL identity, and updates live consensus round convergence state.
     pub fn verify_proposal_bytes(&mut self, bytes: &[u8]) -> Result<ProposalResult, LightError> {
         if bytes.len() < 75 {
-            return Err(LightError::Encoding("truncated proposal payload".to_owned()));
+            return Err(LightError::Encoding(
+                "truncated proposal payload".to_owned(),
+            ));
         }
         let propose_seq = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let close_time = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
@@ -617,7 +626,9 @@ impl LightVerifier {
         let sig_len = usize::from(u16::from_be_bytes([bytes[pk_end], bytes[pk_end + 1]]));
         let sig_start = pk_end + 2;
         if sig_start + sig_len > bytes.len() {
-            return Err(LightError::Encoding("truncated proposal signature".to_owned()));
+            return Err(LightError::Encoding(
+                "truncated proposal signature".to_owned(),
+            ));
         }
         let sig_slice = &bytes[sig_start..sig_start + sig_len];
 
@@ -710,7 +721,10 @@ impl LightVerifier {
 
     /// Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature, checks UNL
     /// membership, and updates 80% quorum state.
-    pub fn verify_validation_bytes(&mut self, bytes: &[u8]) -> Result<ValidationResult, LightError> {
+    pub fn verify_validation_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<ValidationResult, LightError> {
         let obj = deserialize_with_options(bytes, false)
             .map_err(|e| LightError::Encoding(format!("failed to decode STValidation: {e}")))?;
 
@@ -863,11 +877,9 @@ impl LightVerifier {
         let header = self.resolve_header(ledger_hash, ledger_header_bytes)?;
         let leaf_data = verify_shamap_path(&header.account_hash, SHAMapKind::State, key, path)?;
         let entry = match leaf_data {
-            Some(raw_sle) => Some(
-                deserialize_with_options(&raw_sle, false).map_err(|e| {
-                    LightError::Verification(format!("failed to decode verified SLE: {e}"))
-                })?,
-            ),
+            Some(raw_sle) => Some(deserialize_with_options(&raw_sle, false).map_err(|e| {
+                LightError::Verification(format!("failed to decode verified SLE: {e}"))
+            })?),
             None => None,
         };
 
@@ -955,14 +967,8 @@ impl LightVerifier {
     ) -> Result<TxProofSummary, LightError> {
         let proof = self.verify_tx_proof_bytes(ledger_hash, ledger_header_bytes, tx_hash, path)?;
         let included = proof.tx.is_some();
-        let tx_json = proof
-            .tx
-            .as_ref()
-            .and_then(|o| stobject_to_json(o).ok());
-        let meta_json = proof
-            .meta
-            .as_ref()
-            .and_then(|o| stobject_to_json(o).ok());
+        let tx_json = proof.tx.as_ref().and_then(|o| stobject_to_json(o).ok());
+        let meta_json = proof.meta.as_ref().and_then(|o| stobject_to_json(o).ok());
         let tx_type = tx_json
             .as_ref()
             .and_then(|v| v.get("TransactionType"))
@@ -1004,14 +1010,17 @@ impl LightVerifier {
         path: &[Vec<u8>],
     ) -> Result<AccountProofResult, LightError> {
         let key = account_keylet_bytes(address)?;
-        let verified = self.verify_state_proof_bytes(ledger_hash, ledger_header_bytes, &key, path)?;
+        let verified =
+            self.verify_state_proof_bytes(ledger_hash, ledger_header_bytes, &key, path)?;
 
         let (included, balance_drops, balance_xrp, sequence, owner_count, flags) =
             if let Some(sle) = verified.entry {
                 let drops = match sle.get_amount(&sf::BALANCE) {
-                    Some(STAmount::Xrp { drops, negative }) => {
-                        Some(if negative { -(drops as i64) } else { drops as i64 })
-                    }
+                    Some(STAmount::Xrp { drops, negative }) => Some(if negative {
+                        -(drops as i64)
+                    } else {
+                        drops as i64
+                    }),
                     _ => None,
                 };
                 (
@@ -1062,7 +1071,11 @@ impl LightVerifier {
         self.headers
             .values()
             .find(|h| h.ledger_seq == seq)
-            .or_else(|| self.unvalidated_headers.values().find(|h| h.ledger_seq == seq))
+            .or_else(|| {
+                self.unvalidated_headers
+                    .values()
+                    .find(|h| h.ledger_seq == seq)
+            })
     }
 
     /// Looks up a previously verified header by 32-byte ledger hash.
@@ -1154,6 +1167,12 @@ impl LightVerifier {
         }
     }
 
+    fn is_validator_revoked(&self, master: &NodePublicKey) -> bool {
+        self.manifests
+            .get(master)
+            .is_some_and(|m| m.signing.is_none())
+    }
+
     fn record_manifest(&mut self, m: Manifest) -> bool {
         if let Some(prev) = self.manifests.get(&m.master) {
             if m.sequence <= prev.sequence {
@@ -1165,6 +1184,17 @@ impl LightVerifier {
         }
         if let Some(signing) = m.signing {
             self.ephemeral_to_master.insert(signing, m.master);
+        } else {
+            // Revocation manifest (sequence == u32::MAX): remove the validator
+            // from the active UNL set and prune its in-flight votes so it no
+            // longer counts toward quorum or its denominator.
+            self.unl_validators.remove(&m.master);
+            for vals in self.validations_by_ledger.values_mut() {
+                vals.remove(&m.master);
+            }
+            for round in self.proposals_by_prev.values_mut() {
+                round.remove(&m.master);
+            }
         }
         self.manifests.insert(m.master, m);
         true
@@ -1267,11 +1297,9 @@ pub fn account_to_keylet_hex(address: &str) -> Result<String, LightError> {
 /// Decodes a canonical 118-byte (or 150-byte) `LedgerHeader`.
 pub fn decode_header_bytes(bytes: &[u8]) -> Result<LedgerHeader, LightError> {
     if bytes.len() == LEDGER_HEADER_RAW_LEN {
-        LedgerHeader::decode_raw(bytes, false)
-            .map_err(|e| LightError::Verification(e.to_string()))
+        LedgerHeader::decode_raw(bytes, false).map_err(|e| LightError::Verification(e.to_string()))
     } else if bytes.len() == LEDGER_HEADER_HASHED_LEN {
-        LedgerHeader::decode_raw(bytes, true)
-            .map_err(|e| LightError::Verification(e.to_string()))
+        LedgerHeader::decode_raw(bytes, true).map_err(|e| LightError::Verification(e.to_string()))
     } else {
         Err(LightError::Encoding(format!(
             "expected 118 or 150 header bytes, got {}",
@@ -1374,7 +1402,9 @@ mod tests {
         })
         .to_string();
         let sig_hex = match pub_ephem {
-            Some((ssk, _)) => hex::encode(ssk.sign(KeyType::Ed25519, blob_json.as_bytes()).unwrap().0),
+            Some((ssk, _)) => {
+                hex::encode(ssk.sign(KeyType::Ed25519, blob_json.as_bytes()).unwrap().0)
+            }
             None => String::new(),
         };
         serde_json::json!({
@@ -1507,7 +1537,8 @@ mod tests {
 
         let lh = [0x42u8; 32];
         // Master key cannot bypass active ephemeral manifest.
-        let master_val = make_validation_bytes(&val_m.0, &val_m.1, lh, 100, VF_FULL_VALIDATION, 200);
+        let master_val =
+            make_validation_bytes(&val_m.0, &val_m.1, lh, 100, VF_FULL_VALIDATION, 200);
         let res = verifier.verify_validation_bytes(&master_val).unwrap();
         assert!(res.valid_sig);
         assert!(!res.on_unl);
@@ -1537,8 +1568,18 @@ mod tests {
             make_validation_bytes(&val_m.0, &val_m.1, lh2, 101, VF_FULL_VALIDATION, 201);
         let after_ephem =
             make_validation_bytes(&val_e.0, &val_e.1, lh2, 101, VF_FULL_VALIDATION, 201);
-        assert!(!verifier.verify_validation_bytes(&after_master).unwrap().on_unl);
-        assert!(!verifier.verify_validation_bytes(&after_ephem).unwrap().on_unl);
+        assert!(
+            !verifier
+                .verify_validation_bytes(&after_master)
+                .unwrap()
+                .on_unl
+        );
+        assert!(
+            !verifier
+                .verify_validation_bytes(&after_ephem)
+                .unwrap()
+                .on_unl
+        );
     }
 
     #[test]
@@ -1556,5 +1597,278 @@ mod tests {
             &[vec![0x01, 0x02]]
         )
         .is_err());
+    }
+
+    #[test]
+    fn manifest_rotation_rejects_old_key_and_replay() {
+        let pub_m = make_keypair(20);
+        let pub_e = make_keypair(21);
+        let val_m = make_keypair(22);
+        let val_e1 = make_keypair(23);
+        let val_e2 = make_keypair(24);
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let m1 = make_manifest_bytes(&val_m.0, &val_m.1, Some((&val_e1.0, &val_e1.1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            1000,
+            &[(&val_m.1, Some(m1.clone()))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        // Rotate to ephemeral key E2 (seq 2).
+        let m2 = make_manifest_bytes(&val_m.0, &val_m.1, Some((&val_e2.0, &val_e2.1)), 2);
+        assert!(verifier.ingest_manifest_bytes(&m2));
+        // Replaying older seq 1 manifest must be rejected.
+        assert!(!verifier.ingest_manifest_bytes(&m1));
+
+        let lh = [0x55u8; 32];
+        let old_val = make_validation_bytes(&val_e1.0, &val_e1.1, lh, 100, VF_FULL_VALIDATION, 200);
+        let res_old = verifier.verify_validation_bytes(&old_val).unwrap();
+        assert!(res_old.valid_sig);
+        assert!(!res_old.on_unl);
+        assert_eq!(res_old.quorum_count, 0);
+
+        let new_val = make_validation_bytes(&val_e2.0, &val_e2.1, lh, 100, VF_FULL_VALIDATION, 200);
+        let res_new = verifier.verify_validation_bytes(&new_val).unwrap();
+        assert!(res_new.valid_sig);
+        assert!(res_new.on_unl);
+        assert_eq!(res_new.quorum_count, 1);
+        assert!(res_new.quorum_met);
+    }
+
+    #[test]
+    fn revoked_validator_excluded_from_quorum_denominator_and_future_unls() {
+        let pub_m = make_keypair(30);
+        let pub_e = make_keypair(31);
+        let vals: Vec<_> = (0..6u8)
+            .map(|i| (make_keypair(40 + i * 2), make_keypair(41 + i * 2)))
+            .collect();
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let entries: Vec<_> = vals
+            .iter()
+            .map(|(m, e)| {
+                let man = make_manifest_bytes(&m.0, &m.1, Some((&e.0, &e.1)), 1);
+                (&m.1, Some(man))
+            })
+            .collect();
+        let unl1 = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            1000,
+            &entries,
+        );
+        let summary = verifier.ingest_unl(&unl1, 200).unwrap();
+        assert_eq!(summary.validator_count, 6);
+        assert_eq!(summary.quorum_required, 5); // ceil(6 * 0.8) = 5
+
+        // Revoke validator 0 live: active UNL drops to 5 and quorum denominator drops to 4.
+        let revoke0 = make_manifest_bytes(&vals[0].0 .0, &vals[0].0 .1, None, u32::MAX);
+        assert!(verifier.ingest_manifest_bytes(&revoke0));
+        assert_eq!(verifier.unl_count(), 5);
+        assert_eq!(verifier.quorum_required(), 4); // ceil(5 * 0.8) = 4
+
+        // Re-ingesting a newer UNL that still lists revoked validator 0 must keep it excluded.
+        let unl2 = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            2,
+            1200,
+            &entries,
+        );
+        let summary2 = verifier.ingest_unl(&unl2, 200).unwrap();
+        assert_eq!(summary2.validator_count, 5);
+        assert_eq!(summary2.quorum_required, 4);
+
+        // 4 remaining active validators reach quorum (4/5 = 80%).
+        let lh = [0x66u8; 32];
+        for (idx, (_, e)) in vals[1..=4].iter().enumerate() {
+            let v = make_validation_bytes(&e.0, &e.1, lh, 200, VF_FULL_VALIDATION, 200);
+            let res = verifier.verify_validation_bytes(&v).unwrap();
+            assert_eq!(res.quorum_count, idx + 1);
+            assert_eq!(res.quorum_met, idx + 1 >= 4);
+        }
+    }
+
+    #[test]
+    fn bad_validation_signature_and_duplicate_votes_do_not_advance_quorum() {
+        let pub_m = make_keypair(60);
+        let pub_e = make_keypair(61);
+        let vals: Vec<_> = (0..5u8)
+            .map(|i| (make_keypair(70 + i * 2), make_keypair(71 + i * 2)))
+            .collect();
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let entries: Vec<_> = vals
+            .iter()
+            .map(|(m, e)| {
+                let man = make_manifest_bytes(&m.0, &m.1, Some((&e.0, &e.1)), 1);
+                (&m.1, Some(man))
+            })
+            .collect();
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            1000,
+            &entries,
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+        assert_eq!(verifier.quorum_required(), 4);
+
+        let lh = [0x77u8; 32];
+        // Tamper with last byte of a valid validation signature.
+        let mut bad_val = make_validation_bytes(
+            &vals[0].1 .0,
+            &vals[0].1 .1,
+            lh,
+            300,
+            VF_FULL_VALIDATION,
+            200,
+        );
+        let last = bad_val.len() - 1;
+        bad_val[last] ^= 0xFF;
+        let res_bad = verifier.verify_validation_bytes(&bad_val).unwrap();
+        assert!(!res_bad.valid_sig);
+        assert_eq!(res_bad.quorum_count, 0);
+        assert!(!res_bad.quorum_met);
+
+        // 3 valid votes + duplicate from validator 0 still stays at 3 (< 4).
+        for (_, e) in &vals[0..3] {
+            let v = make_validation_bytes(&e.0, &e.1, lh, 300, VF_FULL_VALIDATION, 200);
+            let res = verifier.verify_validation_bytes(&v).unwrap();
+            assert!(!res.quorum_met);
+        }
+        let dup = make_validation_bytes(
+            &vals[0].1 .0,
+            &vals[0].1 .1,
+            lh,
+            300,
+            VF_FULL_VALIDATION,
+            200,
+        );
+        let res_dup = verifier.verify_validation_bytes(&dup).unwrap();
+        assert_eq!(res_dup.quorum_count, 3);
+        assert!(!res_dup.quorum_met);
+
+        // 4th unique validator reaches quorum.
+        let v4 = make_validation_bytes(
+            &vals[3].1 .0,
+            &vals[3].1 .1,
+            lh,
+            300,
+            VF_FULL_VALIDATION,
+            200,
+        );
+        let res4 = verifier.verify_validation_bytes(&v4).unwrap();
+        assert_eq!(res4.quorum_count, 4);
+        assert!(res4.quorum_met);
+    }
+
+    #[test]
+    fn bounded_eviction_preserves_active_quorum_and_caps_quorum_ledgers() {
+        let pub_m = make_keypair(90);
+        let pub_e = make_keypair(91);
+        let val0 = (make_keypair(92), make_keypair(93));
+        let val1 = (make_keypair(94), make_keypair(95));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let entries = [
+            (
+                &val0.0 .1,
+                Some(make_manifest_bytes(
+                    &val0.0 .0,
+                    &val0.0 .1,
+                    Some((&val0.1 .0, &val0.1 .1)),
+                    1,
+                )),
+            ),
+            (
+                &val1.0 .1,
+                Some(make_manifest_bytes(
+                    &val1.0 .0,
+                    &val1.0 .1,
+                    Some((&val1.1 .0, &val1.1 .1)),
+                    1,
+                )),
+            ),
+        ];
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &entries,
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+        assert_eq!(verifier.quorum_required(), 2);
+
+        // Push 140 distinct ledgers (> 128 cap) with 1 vote each, then complete quorum on the newest.
+        let mut last_lh = [0u8; 32];
+        for i in 0..140u32 {
+            let mut lh = [0u8; 32];
+            lh[..4].copy_from_slice(&i.to_be_bytes());
+            last_lh = lh;
+            let v = make_validation_bytes(
+                &val0.1 .0,
+                &val0.1 .1,
+                lh,
+                1000 + i,
+                VF_FULL_VALIDATION,
+                200,
+            );
+            verifier.verify_validation_bytes(&v).unwrap();
+        }
+        assert!(verifier.validations_by_ledger.len() <= 128);
+        // Active tip ledger's first vote must still be intact (not wiped by a full clear).
+        let v_tip = make_validation_bytes(
+            &val1.1 .0,
+            &val1.1 .1,
+            last_lh,
+            1139,
+            VF_FULL_VALIDATION,
+            200,
+        );
+        let res_tip = verifier.verify_validation_bytes(&v_tip).unwrap();
+        assert_eq!(res_tip.quorum_count, 2);
+        assert!(res_tip.quorum_met);
+
+        // Reaching quorum on 270 ledgers must cap `quorum_ledgers` at 256 while preserving tip.
+        let mut tip_hash = [0u8; 32];
+        for i in 0..270u32 {
+            let mut lh = [0xAAu8; 32];
+            lh[..4].copy_from_slice(&i.to_be_bytes());
+            tip_hash = lh;
+            let v0 = make_validation_bytes(
+                &val0.1 .0,
+                &val0.1 .1,
+                lh,
+                2000 + i,
+                VF_FULL_VALIDATION,
+                200,
+            );
+            let v1 = make_validation_bytes(
+                &val1.1 .0,
+                &val1.1 .1,
+                lh,
+                2000 + i,
+                VF_FULL_VALIDATION,
+                200,
+            );
+            verifier.verify_validation_bytes(&v0).unwrap();
+            verifier.verify_validation_bytes(&v1).unwrap();
+        }
+        assert!(verifier.quorum_ledgers.len() <= 256);
+        assert!(verifier.is_quorum_validated(&tip_hash));
+        assert_eq!(verifier.latest_quorum_tip(), Some((tip_hash, 2269)));
     }
 }

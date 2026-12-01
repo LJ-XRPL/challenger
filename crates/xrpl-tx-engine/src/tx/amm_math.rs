@@ -1700,7 +1700,14 @@ pub fn adjust_asset_in_by_tokens(
         tokens_adj = adjust_lp_tokens(lpt_amm_balance, &t, IsDeposit::Yes)?;
         asset_adj = amm_asset_in(balance, lpt_amm_balance, &tokens_adj, tfee, rules)?;
     }
-    Ok((tokens_adj, if *amount < asset_adj { *amount } else { asset_adj }))
+    Ok((
+        tokens_adj,
+        if *amount < asset_adj {
+            *amount
+        } else {
+            asset_adj
+        },
+    ))
 }
 
 /// Adjusts `(tokens, amount_withdraw)` under `fixAMMv1_3` (`adjustAssetOutByTokens`, `AMMHelpers.cpp:352-376`).
@@ -1724,7 +1731,14 @@ pub fn adjust_asset_out_by_tokens(
         tokens_adj = adjust_lp_tokens(lpt_amm_balance, &t, IsDeposit::No)?;
         asset_adj = amm_asset_out(balance, lpt_amm_balance, &tokens_adj, tfee, rules)?;
     }
-    Ok((tokens_adj, if *amount < asset_adj { *amount } else { asset_adj }))
+    Ok((
+        tokens_adj,
+        if *amount < asset_adj {
+            *amount
+        } else {
+            asset_adj
+        },
+    ))
 }
 
 /// Recomputes `tokens / lpt_amm_balance` under `fixAMMv1_3` (`adjustFracByTokens`, `AMMHelpers.cpp:380-388`).

@@ -235,8 +235,7 @@ fn open_existing_segment(id: u64, path: PathBuf) -> Result<TxSegment, NodeStoreE
                 }
                 let hash: [u8; 32] = meta[0..32].try_into().expect("32-byte hash");
                 let raw_type = meta[32];
-                let data_len =
-                    u32::from_be_bytes(meta[33..37].try_into().expect("4-byte len"));
+                let data_len = u32::from_be_bytes(meta[33..37].try_into().expect("4-byte len"));
                 let Ok(obj_type) = NodeObjectType::from_u8(raw_type) else {
                     break;
                 };
@@ -253,8 +252,7 @@ fn open_existing_segment(id: u64, path: PathBuf) -> Result<TxSegment, NodeStoreE
                     break;
                 }
                 let (data, crc_bytes) = data_and_crc.split_at(data_len as usize);
-                let stored_crc =
-                    u32::from_be_bytes(crc_bytes.try_into().expect("4-byte crc"));
+                let stored_crc = u32::from_be_bytes(crc_bytes.try_into().expect("4-byte crc"));
                 let mut crc_input = Vec::with_capacity(38 + data.len());
                 crc_input.push(REC_OBJECT);
                 crc_input.extend_from_slice(&meta);
@@ -281,8 +279,7 @@ fn open_existing_segment(id: u64, path: PathBuf) -> Result<TxSegment, NodeStoreE
                 if file.read_exact(&mut body).is_err() {
                     break;
                 }
-                let stored_crc =
-                    u32::from_be_bytes(body[36..40].try_into().expect("4-byte crc"));
+                let stored_crc = u32::from_be_bytes(body[36..40].try_into().expect("4-byte crc"));
                 let mut crc_input = [0u8; 37];
                 crc_input[0] = REC_SEQ;
                 crc_input[1..37].copy_from_slice(&body[0..36]);
@@ -428,6 +425,12 @@ impl TxLedgerStore {
         self.inner
             .read()
             .map_or(0, |g| g.segments.iter().map(|s| s.index.len()).sum())
+    }
+
+    /// Returns `true` if no objects are indexed across any retained segment.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Total size of all retained `txs*.log` files on disk in bytes.
@@ -617,10 +620,9 @@ impl NodeStore for TxLedgerStore {
             let crc = crc32_ieee(&buf[0..37]);
             buf[37..41].copy_from_slice(&crc.to_be_bytes());
 
-            let active = inner
-                .segments
-                .back_mut()
-                .ok_or_else(|| NodeStoreError::DataCorrupt("tx_store has no active segment".into()))?;
+            let active = inner.segments.back_mut().ok_or_else(|| {
+                NodeStoreError::DataCorrupt("tx_store has no active segment".into())
+            })?;
             let start = active.log_end;
             active.handle.file.write_all_at(&buf, start)?;
             active.log_end = start + 41;
@@ -713,7 +715,10 @@ mod tests {
             assert!(store.fetch_ledger_hash_by_seq(4).unwrap().is_none());
             assert!(store.fetch_ledger_hash_by_seq(8).unwrap().is_none());
             for seq in 9..=12u32 {
-                let h = store.fetch_ledger_hash_by_seq(seq).unwrap().expect("recent seq");
+                let h = store
+                    .fetch_ledger_hash_by_seq(seq)
+                    .unwrap()
+                    .expect("recent seq");
                 let fetched = store.fetch(&h).unwrap().expect("recent object");
                 assert_eq!(fetched.data.len(), 128);
             }
@@ -788,7 +793,10 @@ mod tests {
 
         assert!(!segment_path(&dir, 1).exists());
         assert!(store.fetch(&shared.hash).unwrap().is_some());
-        assert_eq!(store.fetch_ledger_hash_by_seq(2).unwrap(), Some(obj(2).hash));
+        assert_eq!(
+            store.fetch_ledger_hash_by_seq(2).unwrap(),
+            Some(obj(2).hash)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

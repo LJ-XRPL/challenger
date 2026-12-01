@@ -535,9 +535,7 @@ pub(crate) async fn send_event_or_shutdown(
 ) -> bool {
     let mut event = Some(event);
     loop {
-        let peer_down = peer_shutdown_rx
-            .as_deref()
-            .is_some_and(|rx| *rx.borrow());
+        let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
         if peer_down || *manager_shutdown_rx.borrow() {
             if try_on_shutdown {
                 if let Some(ev) = event.take() {

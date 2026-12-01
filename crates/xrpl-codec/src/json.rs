@@ -583,6 +583,18 @@ fn json_str<'a>(val: &'a Value, field: &str) -> Result<&'a str, CodecError> {
         .ok_or_else(|| CodecError::InvalidJson(format!("expected string for '{field}'")))
 }
 
+fn json_to_u64(val: &Value) -> Result<u64, CodecError> {
+    match val {
+        Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| CodecError::InvalidJson("expected unsigned integer".into())),
+        Value::String(s) => s
+            .parse::<u64>()
+            .map_err(|e| CodecError::InvalidJson(format!("invalid integer string: {e}"))),
+        _ => Err(CodecError::InvalidJson("expected integer".into())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,7 +604,10 @@ mod tests {
     fn stnumber_json_i64_min_roundtrip() {
         let j = json!({ "Number": "-9223372036854775808" });
         let obj = stobject_from_json(&j).unwrap();
-        assert_eq!(obj.get_number(&sf::NUMBER), Some(STNumber::new(i64::MIN, 0)));
+        assert_eq!(
+            obj.get_number(&sf::NUMBER),
+            Some(STNumber::new(i64::MIN, 0))
+        );
         assert_eq!(stobject_to_json(&obj).unwrap(), j);
     }
 
@@ -605,17 +620,5 @@ mod tests {
             obj = outer;
         }
         assert_eq!(stobject_to_json(&obj), Err(CodecError::MaxDepthExceeded));
-    }
-}
-
-fn json_to_u64(val: &Value) -> Result<u64, CodecError> {
-    match val {
-        Value::Number(n) => n
-            .as_u64()
-            .ok_or_else(|| CodecError::InvalidJson("expected unsigned integer".into())),
-        Value::String(s) => s
-            .parse::<u64>()
-            .map_err(|e| CodecError::InvalidJson(format!("invalid integer string: {e}"))),
-        _ => Err(CodecError::InvalidJson("expected integer".into())),
     }
 }

@@ -229,9 +229,7 @@ impl SHAMap {
                 if expected == [0u8; 32] {
                     return Ok(BranchSlot::Empty);
                 }
-                let child_id = SHAMapNodeID::root()
-                    .child(branch as u8)
-                    .map_err(E::from)?;
+                let child_id = SHAMapNodeID::root().child(branch as u8).map_err(E::from)?;
                 let base_slot = base_root.map(|br| &br.branches[branch]);
                 load_branch_slot(kind, expected, child_id, base_slot, &fetch)
             })
@@ -422,21 +420,20 @@ impl SHAMap {
                 return 0;
             }
             let mut grafted = 0usize;
-            for i in 0..16 {
+            for (i, slot) in dst.branches.iter_mut().enumerate() {
                 let Ok(child_id) = id.child(i as u8) else {
                     continue;
                 };
-                match &mut dst.branches[i] {
+                match slot {
                     BranchSlot::Unloaded(h) => {
                         let h = **h;
-                        if let Some(BranchSlot::Inner(s)) =
-                            nodes.get(&CacheKey::Inner(child_id, h))
+                        if let Some(BranchSlot::Inner(s)) = nodes.get(&CacheKey::Inner(child_id, h))
                         {
-                            dst.branches[i] = BranchSlot::Inner(Arc::clone(s));
+                            *slot = BranchSlot::Inner(Arc::clone(s));
                             grafted += 1;
                         } else if let Some(BranchSlot::Leaf(s)) = nodes.get(&CacheKey::Leaf(h)) {
                             if child_id.is_prefix_of(&s.key) {
-                                dst.branches[i] = BranchSlot::Leaf(Arc::clone(s));
+                                *slot = BranchSlot::Leaf(Arc::clone(s));
                                 grafted += 1;
                             }
                         }

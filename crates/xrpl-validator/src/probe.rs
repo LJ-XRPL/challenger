@@ -703,7 +703,9 @@ pub async fn run_peer_probe(args: &PeerProbeArgs) -> Result<PeerProbeReport, Val
                     reason,
                     ..
                 })) if id == peer_id => {
-                    probe.log(format!("peer {addr} disconnected before PeerConnected: {reason}"));
+                    probe.log(format!(
+                        "peer {addr} disconnected before PeerConnected: {reason}"
+                    ));
                     break None;
                 }
                 Ok(Some(_)) => {}

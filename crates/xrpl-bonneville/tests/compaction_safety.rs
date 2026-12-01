@@ -75,7 +75,10 @@ fn deferred_reclamation_preserves_active_snapshot_until_drop() {
             .count()
     };
     let files_before = count_log_files();
-    assert!(files_before >= 2, "expected multiple segments before compaction");
+    assert!(
+        files_before >= 2,
+        "expected multiple segments before compaction"
+    );
 
     // Force-compact all segments while `held_snap` is still alive.
     let stats = st
@@ -294,16 +297,15 @@ fn compaction_respects_min_reclaim_bytes_and_skips_active_segment() {
     }
 
     // With `include_active_segment: false`, the lone active segment must NOT be sealed/compacted.
-    assert!(
-        st.begin_compaction(CompactOptions {
+    assert!(st
+        .begin_compaction(CompactOptions {
             min_dead_ratio: 0.25,
             force_all: false,
             min_reclaim_bytes: 0,
             include_active_segment: false,
         })
         .unwrap()
-        .is_none()
-    );
+        .is_none());
 
     // Push enough overwrites to roll past `segment_bytes` so we have sealed segments with dead bytes.
     for seq in 7..=30u32 {
@@ -319,16 +321,15 @@ fn compaction_respects_min_reclaim_bytes_and_skips_active_segment() {
     }
 
     // Huge `min_reclaim_bytes` threshold suppresses compaction even with sealed dead segments.
-    assert!(
-        st.begin_compaction(CompactOptions {
+    assert!(st
+        .begin_compaction(CompactOptions {
             min_dead_ratio: 0.25,
             force_all: false,
             min_reclaim_bytes: 64 * 1024 * 1024,
             include_active_segment: false,
         })
         .unwrap()
-        .is_none()
-    );
+        .is_none());
 
     // Reasonable threshold compacts only sealed segments and reclaims dead bytes.
     let job = st

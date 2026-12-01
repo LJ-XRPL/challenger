@@ -42,7 +42,8 @@ fn wire_nodes(full: &SHAMap) -> Nodes {
 
 fn detach(full: &SHAMap, nodes: &Nodes) -> DetachedSync {
     let mut sync = SHAMap::new_syncing(SHAMapKind::State, full.root_hash());
-    sync.add_root_node_wire(&nodes[&SHAMapNodeID::root()]).unwrap();
+    sync.add_root_node_wire(&nodes[&SHAMapNodeID::root()])
+        .unwrap();
     sync.detach_for_sync(None).unwrap()
 }
 
@@ -99,7 +100,9 @@ fn seal_all(detached: DetachedSync, nodes: &Nodes) -> SHAMap {
 
 #[test]
 fn two_disjoint_branches_keep_the_root_hash() {
-    let keys: Vec<[u8; 32]> = (0..40).map(|n| key(if n % 2 == 0 { 3 } else { 7 }, n)).collect();
+    let keys: Vec<[u8; 32]> = (0..40)
+        .map(|n| key(if n % 2 == 0 { 3 } else { 7 }, n))
+        .collect();
     let full = tree(&keys);
     let header_hash = full.root_hash();
     let nodes = wire_nodes(&full);
@@ -307,10 +310,7 @@ fn worker_api_takes_a_branch_arc() {
     let mut three = owned(&mut detached, 3);
 
     let root_id = SHAMapNodeID::root();
-    let err = three.apply(
-        vec![(root_id, nodes[&root_id].clone())],
-        NodeEncoding::Wire,
-    );
+    let err = three.apply(vec![(root_id, nodes[&root_id].clone())], NodeEncoding::Wire);
     assert!(matches!(err, Err(SHAMapError::InvalidState(_))));
 
     three
@@ -340,10 +340,7 @@ fn duplicate_branch_node_keeps_loaded_descendants() {
         .find(|(id, bytes)| id.depth() == 2 && *bytes.last().unwrap() >= 2)
         .expect("an inner node at depth 2");
     let again = three
-        .apply(
-            vec![(top, nodes[&top].clone()), inner],
-            NodeEncoding::Wire,
-        )
+        .apply(vec![(top, nodes[&top].clone()), inner], NodeEncoding::Wire)
         .unwrap();
     assert_eq!(again.duplicates, 2);
     assert_eq!(again.applied, 0);

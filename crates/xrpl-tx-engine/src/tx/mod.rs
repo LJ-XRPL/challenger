@@ -435,8 +435,7 @@ impl TransactionEngine {
             && outcome.ter.is_tes_success()
             && tx.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Batch as u16)
         {
-            let _ =
-                apply_batch_transactions_with_flags(view, tx, flags, track, self.network_id)?;
+            let _ = apply_batch_transactions_with_flags(view, tx, flags, track, self.network_id)?;
         }
         Ok(outcome)
     }

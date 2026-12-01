@@ -134,6 +134,7 @@ impl StateSnapshot {
 
     /// Pure-RAM cache-only lookup of `key` that also returns the immutable record location
     /// token (`u64`) for downstream decoded-object caching without invalidation.
+    #[allow(clippy::type_complexity)]
     pub fn get_cached_with_loc(
         &self,
         key: &Key,
@@ -201,6 +202,7 @@ impl StateSnapshot {
     /// Returns up to `limit` `(key, blob)` entries strictly after `marker` (or from the
     /// start of the tree when `marker` is `None`), plus a boolean indicating whether
     /// additional entries follow.
+    #[allow(clippy::type_complexity)]
     pub fn iter_leaves_after(
         &self,
         marker: Option<&Key>,
@@ -238,6 +240,7 @@ impl StateSnapshot {
 
     /// Pure-RAM cache-only variant of [`StateSnapshot::iter_leaves_after`].
     /// Returns `None` on the first cache miss so the caller can fall back to a blocking pool.
+    #[allow(clippy::type_complexity)]
     pub fn iter_leaves_after_cached(
         &self,
         marker: Option<&Key>,
@@ -838,6 +841,7 @@ impl FlatState {
     ///
     /// This lets Bonneville fast-forward across any fork or multi-ledger catch-up gap
     /// in milliseconds without needing the parent `SHAMap` in RAM or running `bulk_load`.
+    #[allow(clippy::type_complexity)]
     pub fn diff_to_shamap(
         &self,
         target: &xrpl_shamap::SHAMap,
@@ -1905,7 +1909,14 @@ mod tests {
             .apply_ledger(2, &[], &[([2u8; 32], Some(vec![0x22; 256]))])
             .unwrap_err();
         assert!(matches!(err, FlatStateError::Io(_)));
-        let disk_len = st.log.seg(active_id).unwrap().file().metadata().unwrap().len();
+        let disk_len = st
+            .log
+            .seg(active_id)
+            .unwrap()
+            .file()
+            .metadata()
+            .unwrap()
+            .len();
         assert_eq!(disk_len, start_len, "uncommitted bytes must be truncated");
 
         // Restore journal length and verify normal commits and reopen still succeed.
@@ -1997,7 +2008,11 @@ mod tests {
         // and log-rebuild history restoration across the duplicate seq.
         let mut st = FlatState::create(cfg.clone()).unwrap();
         let _r1a = st
-            .apply_ledger(1, &[], &[(k1, Some(vec![0x10; 64])), (k2, Some(vec![0x20; 64]))])
+            .apply_ledger(
+                1,
+                &[],
+                &[(k1, Some(vec![0x10; 64])), (k2, Some(vec![0x20; 64]))],
+            )
             .unwrap();
         let r1b = st
             .replace_latest_ledger(1, &[], &[(k1, Some(vec![0x11; 64]))])

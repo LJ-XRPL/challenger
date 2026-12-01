@@ -7,9 +7,7 @@ use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use xrpl_codec::{
-    deserialize_with_options, serialize, serialize_for_signing, sf, STObject,
-};
+use xrpl_codec::{deserialize_with_options, serialize, serialize_for_signing, sf, STObject};
 use xrpl_crypto::{HashPrefix, KeyType, NodePrivateKey, NodePublicKey, Seed};
 
 use crate::error::ValidatorError;
@@ -97,8 +95,14 @@ fn cmd_create(args: &[String]) -> Result<ExitCode, ValidatorError> {
     println!("Created validator master keyfile: {}", out_path.display());
     println!("  Master Public Key: {}", kf.master_public_key);
     println!("  Key Type:          {}", kf.key_type);
-    println!("  IMPORTANT: Keep {} offline and backed up securely.", out_path.display());
-    println!("  Next: challenger keys token --keyfile {}", out_path.display());
+    println!(
+        "  IMPORTANT: Keep {} offline and backed up securely.",
+        out_path.display()
+    );
+    println!(
+        "  Next: challenger keys token --keyfile {}",
+        out_path.display()
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -107,7 +111,9 @@ fn load_keyfile(path: &str) -> Result<ValidatorKeyFile, ValidatorError> {
     serde_json::from_str(&raw).map_err(ValidatorError::from)
 }
 
-fn parse_master_keys(kf: &ValidatorKeyFile) -> Result<(KeyType, NodePublicKey, NodePrivateKey), ValidatorError> {
+fn parse_master_keys(
+    kf: &ValidatorKeyFile,
+) -> Result<(KeyType, NodePublicKey, NodePrivateKey), ValidatorError> {
     let pub_bytes = hex::decode(&kf.master_public_key_hex)?;
     let pub_arr: [u8; 33] = pub_bytes
         .try_into()
@@ -249,17 +255,34 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, ValidatorError> {
         .map(ToOwned::to_owned);
 
     println!("Manifest Inspection:");
-    println!("  Sequence:          {seq}{}", if seq == u32::MAX { " (REVOKED)" } else { "" });
+    println!(
+        "  Sequence:          {seq}{}",
+        if seq == u32::MAX { " (REVOKED)" } else { "" }
+    );
     println!("  Master Public Key: {}", master_pub.to_base58());
-    println!("  Master Signature:  {}", if master_ok { "VALID ✓" } else { "INVALID ✗" });
+    println!(
+        "  Master Signature:  {}",
+        if master_ok {
+            "VALID ✓"
+        } else {
+            "INVALID ✗"
+        }
+    );
     if let Some((eph, ok)) = eph_info {
         println!("  Ephemeral Key:     {eph}");
-        println!("  Ephemeral Sig:     {}", if ok { "VALID ✓" } else { "INVALID ✗" });
+        println!(
+            "  Ephemeral Sig:     {}",
+            if ok { "VALID ✓" } else { "INVALID ✗" }
+        );
     }
     if let Some(d) = domain {
         println!("  Domain:            {d}");
     }
-    Ok(if master_ok { ExitCode::SUCCESS } else { ExitCode::from(2) })
+    Ok(if master_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
 }
 
 fn cmd_sign_domain(args: &[String]) -> Result<ExitCode, ValidatorError> {
@@ -269,7 +292,10 @@ fn cmd_sign_domain(args: &[String]) -> Result<ExitCode, ValidatorError> {
         .ok_or_else(|| ValidatorError::Config("--domain <DOMAIN> is required".to_owned()))?;
     let kf = load_keyfile(path)?;
     let (master_kt, master_pub, master_sec) = parse_master_keys(&kf)?;
-    let prefix = format!("[domain-attestation-blob:{domain}:{}]", master_pub.to_base58());
+    let prefix = format!(
+        "[domain-attestation-blob:{domain}:{}]",
+        master_pub.to_base58()
+    );
     let sig = master_sec.sign_prefixed(master_kt, HashPrefix::Manifest, &[prefix.as_bytes()])?;
 
     println!("# Add to https://{domain}/.well-known/xrp-ledger.toml");
@@ -292,7 +318,10 @@ fn cmd_revoke(args: &[String]) -> Result<ExitCode, ValidatorError> {
 
     println!("PERMANENT KEY REVOCATION MANIFEST (sequence = 0xFFFFFFFF):");
     println!("  Master Public Key: {}", master_pub.to_base58());
-    println!("  Manifest (hex):    {}", hex::encode_upper(&manifest_bytes));
+    println!(
+        "  Manifest (hex):    {}",
+        hex::encode_upper(&manifest_bytes)
+    );
     println!("  Manifest (base64): {}", base64_encode(&manifest_bytes));
     Ok(ExitCode::SUCCESS)
 }
@@ -302,13 +331,29 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
         out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3F) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -329,7 +374,7 @@ pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
         }
     };
     let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));

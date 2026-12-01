@@ -14,10 +14,10 @@ use xrpl_overlay::messages::{TMLedgerData, TMLedgerInfoType, TMLedgerType, TMRep
 use xrpl_overlay::{OverlayHandle, PeerId, TMGetLedger};
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 
-pub(crate) use self::coordinator::{FetchEvent, FinishedFetch};
 use self::coordinator::{
     AskBatch, BeginFetch, Command, FetchHandle, FetchOptions, MapKind, ReplyJob,
 };
+pub(crate) use self::coordinator::{FetchEvent, FinishedFetch};
 use crate::error::ValidatorError;
 use crate::ledger_store::LedgerManager;
 use crate::telemetry::SyncTelemetry;
@@ -205,11 +205,7 @@ enum PeerSlotState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerSlotKind {
     Base,
-    Nodes {
-        acq: u64,
-        batch: u64,
-        map: MapKind,
-    },
+    Nodes { acq: u64, batch: u64, map: MapKind },
 }
 
 impl PeerSlotKind {
@@ -529,9 +525,7 @@ impl SyncEngine {
     ) -> TMLedgerData {
         match self.prepare_get_ledger_reply(peer_id, req, ledger_mgr) {
             GetLedgerReply::Ready(data) => data,
-            GetLedgerReply::Offload {
-                hash, use_v2_3, ..
-            } => {
+            GetLedgerReply::Offload { hash, use_v2_3, .. } => {
                 let store = ledger_mgr.node_store();
                 serve_get_ledger_from_store(store.as_ref(), hash, req, use_v2_3)
             }
@@ -809,8 +803,15 @@ impl SyncEngine {
         ledger_mgr: &LedgerManager,
         overlay: &OverlayHandle,
     ) {
-        self.start_acquire_ledger_inner(ledger_hash, ledger_seq, now_ms, ledger_mgr, overlay, false)
-            .await;
+        self.start_acquire_ledger_inner(
+            ledger_hash,
+            ledger_seq,
+            now_ms,
+            ledger_mgr,
+            overlay,
+            false,
+        )
+        .await;
     }
 
     async fn start_acquire_ledger_inner(
@@ -946,9 +947,9 @@ impl SyncEngine {
             } else {
                 &mut self.peer_slots
             };
-            let matched = slots
-                .get(&peer_id)
-                .is_some_and(|slot| Self::slot_matches_reply(slot, hash, ldata.info_type, ldata.request_cookie));
+            let matched = slots.get(&peer_id).is_some_and(|slot| {
+                Self::slot_matches_reply(slot, hash, ldata.info_type, ldata.request_cookie)
+            });
             if matched {
                 self.stalled_peers.insert(peer_id, now_ms);
                 if let Some(slot) = slots.remove(&peer_id) {
@@ -972,7 +973,12 @@ impl SyncEngine {
         match ldata.info_type {
             TMLedgerInfoType::LiBase => {
                 let matched = self.base_slots.get(&peer_id).is_some_and(|slot| {
-                    Self::slot_matches_reply(slot, hash, TMLedgerInfoType::LiBase, ldata.request_cookie)
+                    Self::slot_matches_reply(
+                        slot,
+                        hash,
+                        TMLedgerInfoType::LiBase,
+                        ldata.request_cookie,
+                    )
                 });
                 if !matched {
                     debug!(%hash, ?peer_id, "ignoring unsolicited or stale LiBase reply");
@@ -1025,13 +1031,7 @@ impl SyncEngine {
 
                 if self.resident_tree_count() < MAX_RESIDENT_SYNC_TREES {
                     self.activate_fetch(
-                        hash,
-                        header,
-                        state_root,
-                        tx_root,
-                        now_ms,
-                        ledger_mgr,
-                        overlay,
+                        hash, header, state_root, tx_root, now_ms, ledger_mgr, overlay,
                     )
                     .await;
                 } else if let Some(entry) = self.pending_ledgers.get_mut(&hash) {
@@ -1086,7 +1086,11 @@ impl SyncEngine {
                     nodes: ldata.nodes,
                     window,
                 };
-                if self.fetch.try_submit(Command::Reply(Box::new(job))).is_err() {
+                if self
+                    .fetch
+                    .try_submit(Command::Reply(Box::new(job)))
+                    .is_err()
+                {
                     warn!(%hash, ?peer_id, acq, batch, "fetch coordinator command queue full; releasing batch");
                     if self
                         .peer_slots
@@ -1138,8 +1142,7 @@ impl SyncEngine {
                 if matches_slot {
                     self.nodes_applied_total =
                         self.nodes_applied_total.saturating_add(applied as u64);
-                    self.nodes_unused_total =
-                        self.nodes_unused_total.saturating_add(unused as u64);
+                    self.nodes_unused_total = self.nodes_unused_total.saturating_add(unused as u64);
                     if applied > 0 {
                         if let Some(entry) = self.pending_ledgers.values_mut().find(|entry| {
                             matches!(entry.stage, LedgerSyncStage::Active { acq: a, .. } if a == acq)
@@ -1153,11 +1156,13 @@ impl SyncEngine {
                             }
                         }
                     }
-                    debug!(?peer, acq, request, applied, unused, "peer reply acknowledged");
+                    debug!(
+                        ?peer,
+                        acq, request, applied, unused, "peer reply acknowledged"
+                    );
                     self.peer_slots.remove(&peer);
                 } else {
-                    self.stale_acks_ignored_total =
-                        self.stale_acks_ignored_total.saturating_add(1);
+                    self.stale_acks_ignored_total = self.stale_acks_ignored_total.saturating_add(1);
                     debug!(
                         ?peer,
                         acq,
@@ -1339,6 +1344,7 @@ impl SyncEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn activate_fetch(
         &mut self,
         hash: Hash256,
@@ -1379,17 +1385,18 @@ impl SyncEngine {
                 has_state_base,
             };
         }
-        self.fetch.submit_control(Command::Begin(Box::new(BeginFetch {
-            acq,
-            hash,
-            header,
-            base,
-            external_base,
-            state_root,
-            tx_root,
-            local,
-            window,
-        })));
+        self.fetch
+            .submit_control(Command::Begin(Box::new(BeginFetch {
+                acq,
+                hash,
+                header,
+                base,
+                external_base,
+                state_root,
+                tx_root,
+                local,
+                window,
+            })));
     }
 
     /// Promotes the highest-sequence `HeaderOnly` ledger into the single resident slot
@@ -1629,7 +1636,7 @@ impl SyncEngine {
             .map(|p| {
                 let stalled = self.stalled_peers.contains_key(&p.id);
                 let unknown_seq =
-                    self.peer_ledger_seqs.get(&p.id).is_none() && p.ledger_seq.is_none();
+                    !self.peer_ledger_seqs.contains_key(&p.id) && p.ledger_seq.is_none();
                 (p.id, (stalled, unknown_seq, self.effective_peer_rtt_ms(p)))
             })
             .collect();
@@ -1660,7 +1667,8 @@ impl SyncEngine {
             };
 
             let mut hints_by_rtt = entry.hint_peers.clone();
-            hints_by_rtt.sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
+            hints_by_rtt
+                .sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
             let mut all_by_rtt: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
             all_by_rtt.sort_by_key(|id| peer_ranks.get(id).copied().unwrap_or((false, true, 120)));
 
@@ -1864,13 +1872,15 @@ impl SyncEngine {
 
         let mut sent_any = false;
         for peer in &free_peers {
-            let batch = self
-                .pending_ledgers
-                .get_mut(&hash)
-                .and_then(|entry| match &mut entry.stage {
-                    LedgerSyncStage::Active { queued_batches, .. } => queued_batches.pop_front(),
-                    _ => None,
-                });
+            let batch =
+                self.pending_ledgers
+                    .get_mut(&hash)
+                    .and_then(|entry| match &mut entry.stage {
+                        LedgerSyncStage::Active { queued_batches, .. } => {
+                            queued_batches.pop_front()
+                        }
+                        _ => None,
+                    });
             let Some(batch) = batch else {
                 break;
             };
@@ -1925,9 +1935,7 @@ impl SyncEngine {
         }
 
         // If peers are still idle and no batches are queued, ask the coordinator for more.
-        let still_free = peers
-            .iter()
-            .any(|p| !self.peer_slots.contains_key(&p.id));
+        let still_free = peers.iter().any(|p| !self.peer_slots.contains_key(&p.id));
         let queue_empty = self
             .pending_ledgers
             .get(&hash)
@@ -2004,7 +2012,7 @@ mod tests {
                 .unwrap();
 
         let mut sync = SyncEngine::new();
-        sync.backfill_missing_ancestors(&s5.header, 100, &mut dst, &overlay)
+        sync.backfill_missing_ancestors(&s5.header, 100, &dst, &overlay)
             .await;
         let h4 = headers[3].hash256();
         assert!(sync.pending_ledgers.contains_key(&h4));
@@ -2016,7 +2024,7 @@ mod tests {
         let s4 = src.get_snapshot(&h4).unwrap().unwrap();
         dst.store_acquired_ledger(s4.header, s4.state_map, s4.tx_map)
             .unwrap();
-        sync.backfill_missing_ancestors(&s5.header, 200, &mut dst, &overlay)
+        sync.backfill_missing_ancestors(&s5.header, 200, &dst, &overlay)
             .await;
         let h3 = headers[2].hash256();
         assert!(sync.pending_ledgers.contains_key(&h3));
@@ -2064,7 +2072,7 @@ mod tests {
                 .unwrap();
 
         let mut sync = SyncEngine::new();
-        sync.backfill_missing_ancestors(tip, 100, &mut dst, &overlay)
+        sync.backfill_missing_ancestors(tip, 100, &dst, &overlay)
             .await;
         let h3 = headers[2].hash256();
         assert!(sync.pending_ledgers.contains_key(&h3));
@@ -2077,7 +2085,7 @@ mod tests {
     async fn multi_shard_reply_keeps_peer_slot_until_last_shard_acks() {
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
-        use xrpl_shamap::{SHAMapNodeID, SHAMapKind};
+        use xrpl_shamap::{SHAMapKind, SHAMapNodeID};
 
         // Build a complete state tree with leaves under two distinct root branches (0x0* and 0x1*).
         let mut state_map = SHAMap::new(SHAMapKind::State);
@@ -2263,7 +2271,10 @@ mod tests {
                 assert_eq!(*request, cookie);
                 assert!(*applied > 0);
             }
-            other => panic!("expected ReplyAcked, got {:?}", std::mem::discriminant(other)),
+            other => panic!(
+                "expected ReplyAcked, got {:?}",
+                std::mem::discriminant(other)
+            ),
         }
 
         // Feed ReplyAcked back into SyncEngine: only NOW should the peer slot clear.
@@ -2436,15 +2447,21 @@ mod tests {
         let (pk_b, sk_b) = Seed::from_passphrase("burst-node-b")
             .derive_node_keypair(KeyType::Secp256k1)
             .unwrap();
-        let (peer_ov, mut peer_rx) =
-            OverlayManager::start(OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap()))
-                .await
-                .unwrap();
+        let (peer_ov, mut peer_rx) = OverlayManager::start(OverlayConfig::new(
+            pk_b,
+            sk_b,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
         let peer_addr = peer_ov.local_addr();
-        let (overlay, _rx) =
-            OverlayManager::start(OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap()))
-                .await
-                .unwrap();
+        let (overlay, _rx) = OverlayManager::start(OverlayConfig::new(
+            pk_a,
+            sk_a,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
         let connected_peer = overlay.connect(peer_addr).await.expect("peer connect");
 
         let mut sync = SyncEngine::new();
@@ -2692,11 +2709,10 @@ mod tests {
                             MapKind::State => (TMLedgerInfoType::LiAsNode, &snap2.state_map),
                             MapKind::Tx => (TMLedgerInfoType::LiTxNode, &snap2.tx_map),
                         };
-                        let reply = TMLedgerData::from_shamap_nodes(
-                            hash2, 2, itype, map, &ids, 2, true,
-                        )
-                        .unwrap()
-                        .with_request_cookie(Some(cookie));
+                        let reply =
+                            TMLedgerData::from_shamap_nodes(hash2, 2, itype, map, &ids, 2, true)
+                                .unwrap()
+                                .with_request_cookie(Some(cookie));
                         sync.handle_ledger_data(peer, reply, 125, &mut dst, &overlay)
                             .await
                             .unwrap();
@@ -2733,7 +2749,10 @@ mod tests {
         let mut reopened = LedgerManager::open_or_init(&cfg).expect("reopen dst");
         assert_eq!(reopened.validated(), (2, hash2));
         assert_eq!(reopened.lcl(), (2, hash2));
-        let restored = reopened.get_snapshot(&hash2).unwrap().expect("seq 2 stored");
+        let restored = reopened
+            .get_snapshot(&hash2)
+            .unwrap()
+            .expect("seq 2 stored");
         assert_eq!(restored.header.account_hash, hdr2.account_hash);
         assert_eq!(restored.header.tx_hash, hdr2.tx_hash);
         assert!(reopened.resident_snapshots().len() <= 3);
@@ -2759,10 +2778,14 @@ mod tests {
         let mut sync = SyncEngine::new();
         let backfill_hash = Hash256([0x11; 32]);
         let live_hash = Hash256([0x22; 32]);
-        let mut backfill_hdr = LedgerHeader::default();
-        backfill_hdr.ledger_seq = 100;
-        let mut live_hdr = LedgerHeader::default();
-        live_hdr.ledger_seq = 105;
+        let backfill_hdr = LedgerHeader {
+            ledger_seq: 100,
+            ..Default::default()
+        };
+        let live_hdr = LedgerHeader {
+            ledger_seq: 105,
+            ..Default::default()
+        };
 
         // 1. Active backfill is immediately demoted to HeaderOnly when a live HeaderOnly waits.
         sync.pending_ledgers.insert(
@@ -2804,8 +2827,10 @@ mod tests {
         // 2. Stalled live Active is aborted after ACTIVE_STALL_PREEMPT_MS when a newer live
         // HeaderOnly ledger is waiting, but NOT before the threshold.
         let newer_hash = Hash256([0x33; 32]);
-        let mut newer_hdr = LedgerHeader::default();
-        newer_hdr.ledger_seq = 106;
+        let newer_hdr = LedgerHeader {
+            ledger_seq: 106,
+            ..Default::default()
+        };
         sync.pending_ledgers.insert(
             live_hash,
             PendingLedgerSync {
@@ -3019,7 +3044,10 @@ mod tests {
                 assert_eq!(*applied, 0);
                 assert!(*unused >= 1);
             }
-            other => panic!("expected ReplyAcked, got {:?}", std::mem::discriminant(other)),
+            other => panic!(
+                "expected ReplyAcked, got {:?}",
+                std::mem::discriminant(other)
+            ),
         }
         sync.handle_fetch_event(ack, 140, &dst, &overlay).await;
         assert!(sync.stalled_peers.contains_key(&bad_peer));

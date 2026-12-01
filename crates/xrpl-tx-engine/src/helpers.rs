@@ -638,7 +638,10 @@ fn is_lp_token_unusable(
     };
     let sle_amm = view.read(&Keylet::new(amm_id, LedgerEntryType::Amm))?;
 
-    if view.rules().enabled(&feature_ids::FIX_FROZEN_LP_TOKEN_TRANSFER) {
+    if view
+        .rules()
+        .enabled(&feature_ids::FIX_FROZEN_LP_TOKEN_TRANSFER)
+    {
         let Some(ref amm) = sle_amm else {
             return Ok(true);
         };
@@ -861,14 +864,17 @@ fn asset_of_holding(vault_pseudo: &AccountId, sle_holding: &STObject) -> Option<
         Some(LedgerEntryType::RippleState) => {
             let low = sle_holding.get_amount(&sf::LOW_LIMIT)?;
             let high = sle_holding.get_amount(&sf::HIGH_LIMIT)?;
-            let (STAmount::Iou {
-                currency,
-                issuer: low_issuer,
-                ..
-            }, STAmount::Iou {
-                issuer: high_issuer,
-                ..
-            }) = (low, high)
+            let (
+                STAmount::Iou {
+                    currency,
+                    issuer: low_issuer,
+                    ..
+                },
+                STAmount::Iou {
+                    issuer: high_issuer,
+                    ..
+                },
+            ) = (low, high)
             else {
                 return None;
             };

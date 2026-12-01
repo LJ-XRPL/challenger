@@ -1902,9 +1902,13 @@ fn escrow_cryptoconditions_deposit_auth_self_escrow_and_fee_scaling() {
     rules_no_te.disable(&feature_ids::TOKEN_ESCROW);
     view_no_token_escrow.set_rules(rules_no_te);
     assert_eq!(
-        apply_transaction(&mut view_no_token_escrow, signed_iou.clone(), ApplyFlags::NONE)
-            .unwrap()
-            .ter,
+        apply_transaction(
+            &mut view_no_token_escrow,
+            signed_iou.clone(),
+            ApplyFlags::NONE
+        )
+        .unwrap()
+        .ter,
         TER::TemBadAmount
     );
     let mut view_with_te = view.clone();

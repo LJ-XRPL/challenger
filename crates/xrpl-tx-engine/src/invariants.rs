@@ -1423,7 +1423,7 @@ impl ValidMPTBalanceChanges {
     }
 }
 
-fn live_after<'a>(is_delete: bool, after: Option<&'a STObject>) -> Option<&'a STObject> {
+fn live_after(is_delete: bool, after: Option<&STObject>) -> Option<&STObject> {
     (!is_delete).then_some(after).flatten()
 }
 
@@ -2908,15 +2908,18 @@ mod tests {
 
         let make_line = |low: AccountId, high: AccountId, bal: i64| {
             let mut s = STObject::new();
-            s.set_u16(
-                sf::LEDGER_ENTRY_TYPE,
-                LedgerEntryType::RippleState.as_u16(),
+            s.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            s.set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(1000, 0, false, usd, low).unwrap(),
             )
             .unwrap();
-            s.set_amount(sf::LOW_LIMIT, STAmount::iou_from_u64(1000, 0, false, usd, low).unwrap())
-                .unwrap();
-            s.set_amount(sf::HIGH_LIMIT, STAmount::iou_from_u64(1000, 0, false, usd, high).unwrap())
-                .unwrap();
+            s.set_amount(
+                sf::HIGH_LIMIT,
+                STAmount::iou_from_u64(1000, 0, false, usd, high).unwrap(),
+            )
+            .unwrap();
             s.set_amount(
                 sf::BALANCE,
                 STAmount::iou_from_u64(bal.unsigned_abs(), 0, bal < 0, usd, AccountId::NO_ACCOUNT)

@@ -305,7 +305,10 @@ fn graft_from_cache_resolves_shared_tx_set_subtrees_in_o1() {
         "missing count should shrink after cache graft ({missing_after} vs {missing_before})"
     );
     // Only the 2 branches containing key(999) and key(1000) should remain unloaded.
-    assert!(missing_after <= 2, "expected at most 2 missing branches, got {missing_after}");
+    assert!(
+        missing_after <= 2,
+        "expected at most 2 missing branches, got {missing_after}"
+    );
 }
 
 #[test]

@@ -196,12 +196,14 @@ impl SparseSHAMap {
     /// structure. Returns `Ok(true)` if the leaf existed and was removed.
     pub fn remove(&mut self, key: &[u8; 32]) -> Result<bool, SHAMapError> {
         let mut candidate = self.root.clone();
-        let removed = remove_rec(&mut candidate, key, 0, SHAMapNodeID::root()).map_err(|e| match e {
-            RemoveErr::SHAMap(err) => err,
-            RemoveErr::MissingSibling(_) => SHAMapError::InvalidProof(
-                "sibling witness required to determine inner-node collapse on delete".to_owned(),
-            ),
-        })?;
+        let removed =
+            remove_rec(&mut candidate, key, 0, SHAMapNodeID::root()).map_err(|e| match e {
+                RemoveErr::SHAMap(err) => err,
+                RemoveErr::MissingSibling(_) => SHAMapError::InvalidProof(
+                    "sibling witness required to determine inner-node collapse on delete"
+                        .to_owned(),
+                ),
+            })?;
         self.root = candidate;
         if removed {
             self.ingested_leaves = self.ingested_leaves.saturating_sub(1);

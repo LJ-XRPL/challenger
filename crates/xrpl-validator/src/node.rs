@@ -37,7 +37,6 @@ use xrpl_tx_engine::{
 };
 
 use crate::config::ValidatorConfig;
-use std::sync::atomic::Ordering;
 use crate::error::{RpcError, ValidatorError};
 use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind};
 use crate::rpc::{spawn_rpc_server, RpcRuntimeMetrics};
@@ -54,6 +53,7 @@ use crate::telemetry::{
 };
 use crate::tx_queue::TxQueue;
 use crate::validator_list::{fetch_periodically, ValidatorList};
+use std::sync::atomic::Ordering;
 
 const CONSENSUS_TICK_MS: u64 = 50;
 const STANDALONE_TX_BATCH_MS: u64 = 250;
@@ -181,10 +181,7 @@ fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTip> {
     let (durable_seq, durable_hash) = ledger_mgr.durable_validated();
     let (validated_header, validated_snapshot) = match ledger_mgr.validated_state_snapshot() {
         Some((hdr, snap)) => (Some(Arc::new(hdr)), Some(snap)),
-        None => (
-            ledger_mgr.get_header(&validated_hash).map(Arc::new),
-            None,
-        ),
+        None => (ledger_mgr.get_header(&validated_hash).map(Arc::new), None),
     };
     let ledger_closed_envelope: Arc<[u8]> = format!(
         "{{\"result\":{{\"ledger_hash\":\"{validated_hash}\",\"ledger_index\":{validated_seq},\"status\":\"success\"}}}}"
@@ -199,16 +196,18 @@ fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTip> {
                 .map(Arc::<[u8]>::from);
             let raw_hex: Arc<str> = Arc::from(hex::encode_upper(hdr.encode_raw(false)));
             let meta_json: Arc<str> = Arc::from(format!(
-                ",\"ledger_hash\":\"{}\",\"ledger_index\":{},\"status\":\"success\",\"validated\":true",
-                hex::encode_upper(hdr.hash),
-                hdr.ledger_seq
-            ));
+            ",\"ledger_hash\":\"{}\",\"ledger_index\":{},\"status\":\"success\",\"validated\":true",
+            hex::encode_upper(hdr.hash),
+            hdr.ledger_seq
+        ));
             (hdr_env, Some(raw_hex), Some(meta_json))
         } else {
             (None, None, None)
         };
-    let recent_validated: Arc<[(u32, Hash256)]> =
-        ledger_mgr.recent_validated_window(512).into_boxed_slice().into();
+    let recent_validated: Arc<[(u32, Hash256)]> = ledger_mgr
+        .recent_validated_window(512)
+        .into_boxed_slice()
+        .into();
     Arc::new(PublishedTip {
         validated_seq,
         validated_hash,
@@ -375,19 +374,12 @@ impl ValidatorHandle {
                     "ledger_data" => {
                         let raw_hex = tip.header_raw_hex.as_deref()?;
                         crate::history_rpc::try_ledger_data_raw_cached(
-                            raw_hex,
-                            meta_json,
-                            snap,
-                            params,
-                            out,
+                            raw_hex, meta_json, snap, params, out,
                         )
                     }
-                    "book_offers" => crate::history_rpc::try_book_offers_raw_cached(
-                        meta_json,
-                        snap,
-                        params,
-                        out,
-                    ),
+                    "book_offers" => {
+                        crate::history_rpc::try_book_offers_raw_cached(meta_json, snap, params, out)
+                    }
                     _ => None,
                 }?;
                 self.rpc_metrics
@@ -502,9 +494,10 @@ impl ValidatorHandle {
                 let target_hash = if targets_published_validated_tip(&params, &tip) {
                     Some(tip.validated_hash)
                 } else if let Some(h_str) = params.get("ledger_hash").and_then(Value::as_str) {
-                    h_str.parse::<Hash256>().ok().filter(|h| {
-                        tip.recent_validated.iter().any(|(_, rh)| rh == h)
-                    })
+                    h_str
+                        .parse::<Hash256>()
+                        .ok()
+                        .filter(|h| tip.recent_validated.iter().any(|(_, rh)| rh == h))
                 } else if let Some(seq) = params
                     .get("ledger_index")
                     .and_then(Value::as_u64)
@@ -907,8 +900,8 @@ impl ValidatorNode {
         if proposing {
             engine.set_fee_vote(
                 Some(cfg.fees.base_drops),
-                Some(u64::from(cfg.fees.reserve_base_drops)),
-                Some(u64::from(cfg.fees.reserve_increment_drops)),
+                Some(cfg.fees.reserve_base_drops),
+                Some(cfg.fees.reserve_increment_drops),
             );
         }
         let open_view = if let Some(header) = &lcl_header {
@@ -924,8 +917,7 @@ impl ValidatorNode {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
-        let (validated_tip_tx, validated_tip_rx) =
-            watch::channel(build_published_tip(&ledger_mgr));
+        let (validated_tip_tx, validated_tip_rx) = watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
 
         let mut handle = ValidatorHandle {
@@ -1458,36 +1450,41 @@ impl NodeRuntime {
                 self.compaction_in_flight = true;
                 let tx = self.compact_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let res = (|| -> Result<Option<xrpl_bonneville::CompactStats>, ValidatorError> {
-                        let job = {
-                            let mut guard = flat_lock.lock().map_err(|_| {
-                                ValidatorError::Database("bonneville flat state lock poisoned".into())
-                            })?;
-                            guard
-                                .begin_compaction(xrpl_bonneville::CompactOptions {
-                                    min_dead_ratio: 0.25,
-                                    force_all: false,
-                                    min_reclaim_bytes: BONNEVILLE_COMPACTION_MIN_RECLAIM_BYTES,
-                                    include_active_segment: false,
-                                })
-                                .map_err(|e| ValidatorError::Database(e.to_string()))?
-                        };
-                        let Some(job) = job else {
-                            return Ok(None);
-                        };
-                        let output = job
-                            .execute()
-                            .map_err(|e| ValidatorError::Database(e.to_string()))?;
-                        let stats = {
-                            let mut guard = flat_lock.lock().map_err(|_| {
-                                ValidatorError::Database("bonneville flat state lock poisoned".into())
-                            })?;
-                            guard
-                                .commit_compaction(output)
-                                .map_err(|e| ValidatorError::Database(e.to_string()))?
-                        };
-                        Ok(Some(stats))
-                    })();
+                    let res =
+                        (|| -> Result<Option<xrpl_bonneville::CompactStats>, ValidatorError> {
+                            let job = {
+                                let mut guard = flat_lock.lock().map_err(|_| {
+                                    ValidatorError::Database(
+                                        "bonneville flat state lock poisoned".into(),
+                                    )
+                                })?;
+                                guard
+                                    .begin_compaction(xrpl_bonneville::CompactOptions {
+                                        min_dead_ratio: 0.25,
+                                        force_all: false,
+                                        min_reclaim_bytes: BONNEVILLE_COMPACTION_MIN_RECLAIM_BYTES,
+                                        include_active_segment: false,
+                                    })
+                                    .map_err(|e| ValidatorError::Database(e.to_string()))?
+                            };
+                            let Some(job) = job else {
+                                return Ok(None);
+                            };
+                            let output = job
+                                .execute()
+                                .map_err(|e| ValidatorError::Database(e.to_string()))?;
+                            let stats = {
+                                let mut guard = flat_lock.lock().map_err(|_| {
+                                    ValidatorError::Database(
+                                        "bonneville flat state lock poisoned".into(),
+                                    )
+                                })?;
+                                guard
+                                    .commit_compaction(output)
+                                    .map_err(|e| ValidatorError::Database(e.to_string()))?
+                            };
+                            Ok(Some(stats))
+                        })();
                     let _ = tx.blocking_send(res);
                 });
             }
@@ -3907,9 +3904,7 @@ impl NodeRuntime {
             http_connections_rejected_total: m
                 .http_connections_rejected_total
                 .load(Ordering::Relaxed),
-            http_keepalive_requests_total: m
-                .http_keepalive_requests_total
-                .load(Ordering::Relaxed),
+            http_keepalive_requests_total: m.http_keepalive_requests_total.load(Ordering::Relaxed),
             rpc_requests_total: m.rpc_requests_total.load(Ordering::Relaxed),
             rpc_requests_rejected_overload_total: m
                 .rpc_requests_rejected_overload_total
@@ -4164,7 +4159,9 @@ fn ripple_epoch_now_u32() -> u32 {
 }
 
 fn tx_account_seq(tx_obj: &xrpl_codec::STObject) -> (AccountId, SeqProxy) {
-    let account = tx_obj.get_account(&sf::ACCOUNT).unwrap_or(AccountId([0u8; 20]));
+    let account = tx_obj
+        .get_account(&sf::ACCOUNT)
+        .unwrap_or(AccountId([0u8; 20]));
     let seq = tx_obj.get_u32(&sf::SEQUENCE).unwrap_or(0);
     let seq_proxy = if seq == 0 {
         if let Some(ticket) = tx_obj.get_u32(&sf::TICKET_SEQUENCE) {
@@ -4178,10 +4175,7 @@ fn tx_account_seq(tx_obj: &xrpl_codec::STObject) -> (AccountId, SeqProxy) {
     (account, seq_proxy)
 }
 
-fn closed_ledger_fee_levels(
-    tx_map: &xrpl_shamap::SHAMap,
-    view: &OpenView,
-) -> (usize, Vec<u128>) {
+fn closed_ledger_fee_levels(tx_map: &xrpl_shamap::SHAMap, view: &OpenView) -> (usize, Vec<u128>) {
     let mut count = 0usize;
     let mut levels = Vec::new();
     let is_with_meta = tx_map.kind() == SHAMapKind::TransactionWithMeta;

@@ -291,12 +291,12 @@ impl ConsensusEngine {
         validation_tracker.register_ledger_header(initial_lcl.clone());
 
         let prev_ledger_id = initial_lcl.hash256();
-        let (validated_seq, validated_hash) =
-            if initial_lcl.validated && initial_lcl.ledger_seq > 0 {
-                (initial_lcl.ledger_seq, Some(prev_ledger_id))
-            } else {
-                (0, None)
-            };
+        let (validated_seq, validated_hash) = if initial_lcl.validated && initial_lcl.ledger_seq > 0
+        {
+            (initial_lcl.ledger_seq, Some(prev_ledger_id))
+        } else {
+            (0, None)
+        };
         let prev_close_time_s = if initial_lcl.close_time == 0 {
             now_s
         } else {
@@ -2861,9 +2861,9 @@ mod tests {
         send_vals(&mut engine, 2, l2b.hash256(), now);
         let acts1 = engine.timer_entry(now + 1, 3_000);
         assert_eq!(engine.mode(), ConsensusMode::SwitchedLedger);
-        assert!(acts1
-            .iter()
-            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l2b.hash256())));
+        assert!(acts1.iter().any(
+            |a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l2b.hash256())
+        ));
 
         // Second consecutive switch: SwitchedLedger -> SwitchedLedger (onto l4b)
         // ModeChanged does NOT fire, but SwitchedLedger(l4b) MUST fire!
@@ -2873,8 +2873,8 @@ mod tests {
         assert!(!acts2
             .iter()
             .any(|a| matches!(a, ConsensusAction::ModeChanged { .. })));
-        assert!(acts2
-            .iter()
-            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l4b.hash256())));
+        assert!(acts2.iter().any(
+            |a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l4b.hash256())
+        ));
     }
 }

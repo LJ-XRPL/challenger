@@ -675,6 +675,7 @@ enum BranchState {
     Owned(OwnedBranch),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum MapState {
     /// The root node has not arrived. No branch exists yet.
     AwaitingRoot(SHAMap),
@@ -991,9 +992,7 @@ impl Acquisition {
         let ReportCause::Applied(seq) = cause else {
             return None;
         };
-        let Some(pending) = self.replies.get_mut(seq) else {
-            return None;
-        };
+        let pending = self.replies.get_mut(seq)?;
         match outcome {
             Ok(done) => {
                 pending.applied += done.applied;
@@ -1016,9 +1015,7 @@ impl Acquisition {
         if pending.waiting > 0 {
             return None;
         }
-        let Some(pending) = self.replies.remove(seq) else {
-            return None;
-        };
+        let pending = self.replies.remove(seq)?;
         self.release_batch(pending.batch);
         Some(FetchEvent::ReplyAcked {
             acq: self.acq,
@@ -1036,8 +1033,12 @@ impl Acquisition {
         branch: u8,
         result: Result<SealedBranch, SHAMapError>,
     ) -> Result<(), String> {
-        let sealed = result
-            .map_err(|e| format!("{} branch {branch} does not hash to the root: {e}", map.name()))?;
+        let sealed = result.map_err(|e| {
+            format!(
+                "{} branch {branch} does not hash to the root: {e}",
+                map.name()
+            )
+        })?;
         if let MapState::Detached { branches, .. } = &mut self.maps[map.index()] {
             if let Some(state) = branches.get_mut(branch as usize) {
                 *state = BranchState::Settled(sealed);
