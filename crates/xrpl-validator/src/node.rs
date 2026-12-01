@@ -73,10 +73,14 @@ const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
 const MAX_CONSENSUS_OVERLAY_QUEUE: usize = 2048;
 /// Maximum consecutive consensus overlay events processed before returning to `tokio::select!`.
 const MAX_CONSENSUS_OVERLAY_BURST: usize = 32;
-/// Maximum queued non-consensus bulk overlay events before shedding excess gossip.
-const MAX_BULK_OVERLAY_QUEUE: usize = 1024;
-/// Maximum consecutive bulk overlay events processed before re-checking consensus ticks/messages.
-const MAX_BULK_OVERLAY_BURST: usize = 8;
+/// Maximum queued `LedgerData` replies (TxSet chunks & sync nodes) isolated from tx gossip.
+const MAX_LEDGER_DATA_OVERLAY_QUEUE: usize = 4096;
+/// Maximum consecutive `LedgerData` replies processed before re-checking consensus ticks/messages.
+const MAX_LEDGER_DATA_OVERLAY_BURST: usize = 16;
+/// Maximum queued non-consensus bulk overlay events (`Transaction`, `GetLedger`, etc.) before shedding.
+const MAX_BULK_OVERLAY_QUEUE: usize = 4096;
+/// Maximum consecutive bulk overlay events processed before re-checking higher-priority lanes.
+const MAX_BULK_OVERLAY_BURST: usize = 16;
 /// Maximum transactions admitted to the open/deferred transaction pool per round.
 const MAX_OPEN_TXS: usize = 1024;
 /// Maximum FIFO-buffered closed ledger persistence jobs when `store_tx` is temporarily full.
@@ -355,6 +359,7 @@ impl ValidatorNode {
             overlay,
             overlay_rx,
             consensus_overlay_queue: VecDeque::new(),
+            ledger_data_overlay_queue: VecDeque::new(),
             bulk_overlay_queue: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,
@@ -436,6 +441,7 @@ struct NodeRuntime {
     overlay: OverlayHandle,
     overlay_rx: OverlayEventReceiver,
     consensus_overlay_queue: VecDeque<OverlayEvent>,
+    ledger_data_overlay_queue: VecDeque<OverlayEvent>,
     bulk_overlay_queue: VecDeque<OverlayEvent>,
     get_ledger_semaphore: Arc<Semaphore>,
     cmd_rx: mpsc::Receiver<QueuedCommand>,
@@ -500,6 +506,20 @@ impl NodeRuntime {
         if is_consensus_priority_event(&ev) {
             if self.consensus_overlay_queue.len() < MAX_CONSENSUS_OVERLAY_QUEUE {
                 self.consensus_overlay_queue.push_back(ev);
+            } else {
+                self.rpc_metrics
+                    .overlay_bulk_dropped_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        } else if matches!(
+            ev,
+            OverlayEvent::Message {
+                message: PeerMessage::LedgerData(_),
+                ..
+            }
+        ) {
+            if self.ledger_data_overlay_queue.len() < MAX_LEDGER_DATA_OVERLAY_QUEUE {
+                self.ledger_data_overlay_queue.push_back(ev);
             } else {
                 self.rpc_metrics
                     .overlay_bulk_dropped_total
@@ -633,6 +653,7 @@ impl NodeRuntime {
         let tick_period = Duration::from_millis(CONSENSUS_TICK_MS);
         let mut next_tick = tokio::time::Instant::now();
         let mut consensus_burst: usize = 0;
+        let mut ledger_data_burst: usize = 0;
         let mut bulk_burst: usize = 0;
         loop {
             if *self.shutdown_rx.borrow() {
@@ -643,6 +664,7 @@ impl NodeRuntime {
             if now >= next_tick {
                 next_tick = now + tick_period;
                 consensus_burst = 0;
+                ledger_data_burst = 0;
                 bulk_burst = 0;
                 let started = Instant::now();
                 self.on_tick().await;
@@ -655,17 +677,28 @@ impl NodeRuntime {
                 self.handle_closed_ledger(done).await;
                 self.record_handler_elapsed("close_commit", started);
             }
-            // 2. Classify ready inbound overlay events so consensus messages preempt
-            //    bulk traffic (transactions, GetLedger, LedgerData) and RPC commands,
+            // 2. Classify ready inbound overlay events in strict priority order:
+            //    consensus > LedgerData (TxSet/sync replies) > bulk (transactions, GetLedger),
             //    while capping burst work before returning to `tokio::select!`.
             self.drain_ready_overlay_events();
             if consensus_burst < MAX_CONSENSUS_OVERLAY_BURST {
                 if let Some(ev) = self.consensus_overlay_queue.pop_front() {
                     consensus_burst += 1;
+                    ledger_data_burst = 0;
                     bulk_burst = 0;
                     let started = Instant::now();
                     self.handle_overlay_event(ev).await;
                     self.record_handler_elapsed("overlay_consensus", started);
+                    continue;
+                }
+            }
+            if ledger_data_burst < MAX_LEDGER_DATA_OVERLAY_BURST {
+                if let Some(ev) = self.ledger_data_overlay_queue.pop_front() {
+                    ledger_data_burst += 1;
+                    bulk_burst = 0;
+                    let started = Instant::now();
+                    self.handle_overlay_event(ev).await;
+                    self.record_handler_elapsed("overlay_ledger_data", started);
                     continue;
                 }
             }
@@ -679,6 +712,7 @@ impl NodeRuntime {
                 }
             }
             consensus_burst = 0;
+            ledger_data_burst = 0;
             bulk_burst = 0;
             // 3. Wait for the next event in strict priority order (consensus/timer >
             //    overlay > off-loop store/fetch > validator list > RPC).
@@ -3721,6 +3755,7 @@ mod tests {
             overlay,
             overlay_rx,
             consensus_overlay_queue: VecDeque::new(),
+            ledger_data_overlay_queue: VecDeque::new(),
             bulk_overlay_queue: VecDeque::new(),
             get_ledger_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_GET_LEDGER_READS)),
             cmd_rx,

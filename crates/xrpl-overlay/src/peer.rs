@@ -144,12 +144,30 @@ impl OverlayEvent {
             ),
         }
     }
+    /// Returns `true` when this event belongs on the middle ledger-data lane.
+    ///
+    /// `LedgerData` replies (TxSet chunks and ledger sync nodes) and `HaveTransactionSet`
+    /// notifications are isolated from raw `Transaction` gossip so transaction bursts
+    /// cannot cause head-of-line blocking or stall TxSet/ledger acquisition, while still
+    /// yielding to consensus-critical messages on the priority lane.
+    #[must_use]
+    pub fn is_data_lane(&self) -> bool {
+        matches!(
+            self,
+            Self::Message {
+                message: PeerMessage::LedgerData(_) | PeerMessage::HaveTransactionSet(_),
+                ..
+            }
+        )
+    }
 }
 
-/// Internal two-lane sender splitting priority consensus/control events from bulk traffic.
+/// Internal three-lane sender splitting priority consensus/control events, ledger-data
+/// replies, and low-priority bulk traffic (`Transaction`, `GetLedger`, etc.).
 #[derive(Debug, Clone)]
 pub(crate) struct OverlayEventSender {
     priority_tx: mpsc::Sender<OverlayEvent>,
+    data_tx: mpsc::Sender<OverlayEvent>,
     bulk_tx: mpsc::Sender<OverlayEvent>,
 }
 
@@ -159,16 +177,20 @@ impl OverlayEventSender {
         bulk_capacity: usize,
     ) -> (Self, OverlayEventReceiver) {
         let (priority_tx, priority_rx) = mpsc::channel(priority_capacity);
+        let (data_tx, data_rx) = mpsc::channel(priority_capacity);
         let (bulk_tx, bulk_rx) = mpsc::channel(bulk_capacity);
         (
             Self {
                 priority_tx,
+                data_tx,
                 bulk_tx,
             },
             OverlayEventReceiver {
                 priority_rx,
+                data_rx,
                 bulk_rx,
                 priority_closed: false,
+                data_closed: false,
                 bulk_closed: false,
             },
         )
@@ -177,32 +199,38 @@ impl OverlayEventSender {
     pub(crate) fn sender_for(&self, event: &OverlayEvent) -> &mpsc::Sender<OverlayEvent> {
         if event.is_priority() {
             &self.priority_tx
+        } else if event.is_data_lane() {
+            &self.data_tx
         } else {
             &self.bulk_tx
         }
     }
 }
 
-/// Two-lane receiver for [`OverlayEvent`]s returned by [`crate::OverlayManager::start`].
+/// Three-lane receiver for [`OverlayEvent`]s returned by [`crate::OverlayManager::start`].
 ///
-/// Always drains consensus-critical and peer-lifecycle events (the priority lane)
-/// before bulk traffic (`Transaction`, `LedgerData`, `GetLedger`, `HaveTransactionSet`, etc.).
+/// Always drains consensus-critical and peer-lifecycle events (the priority lane) first,
+/// then requested ledger/TxSet data (`LedgerData`, `HaveTransactionSet`), and finally
+/// bulk traffic (`Transaction`, `GetLedger`, etc.).
 #[derive(Debug)]
 pub struct OverlayEventReceiver {
     priority_rx: mpsc::Receiver<OverlayEvent>,
+    data_rx: mpsc::Receiver<OverlayEvent>,
     bulk_rx: mpsc::Receiver<OverlayEvent>,
     priority_closed: bool,
+    data_closed: bool,
     bulk_closed: bool,
 }
 
 impl OverlayEventReceiver {
     /// Receives the next [`OverlayEvent`], strictly preferring the priority lane over
-    /// the bulk lane whenever both have ready events.
+    /// the data lane and the data lane over the bulk lane whenever multiple lanes have
+    /// ready events.
     ///
-    /// Returns `None` once both lanes have closed and been completely drained.
+    /// Returns `None` once all lanes have closed and been completely drained.
     /// This method is cancel-safe and may be used directly inside `tokio::select!`.
     pub async fn recv(&mut self) -> Option<OverlayEvent> {
-        // Fast path: drain any already-queued priority event before touching the bulk lane.
+        // Fast path: drain already-queued higher-priority lanes before polling lower ones.
         if !self.priority_closed {
             match self.priority_rx.try_recv() {
                 Ok(ev) => return Some(ev),
@@ -212,43 +240,40 @@ impl OverlayEventReceiver {
                 }
             }
         }
+        if !self.data_closed {
+            match self.data_rx.try_recv() {
+                Ok(ev) => return Some(ev),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.data_closed = true;
+                }
+            }
+        }
 
         loop {
-            match (self.priority_closed, self.bulk_closed) {
-                (true, true) => return None,
-                (false, true) => match self.priority_rx.recv().await {
+            if self.priority_closed && self.data_closed && self.bulk_closed {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                ev = self.priority_rx.recv(), if !self.priority_closed => match ev {
                     Some(ev) => return Some(ev),
-                    None => {
-                        self.priority_closed = true;
-                        return None;
-                    }
+                    None => self.priority_closed = true,
                 },
-                (true, false) => match self.bulk_rx.recv().await {
+                ev = self.data_rx.recv(), if !self.data_closed => match ev {
                     Some(ev) => return Some(ev),
-                    None => {
-                        self.bulk_closed = true;
-                        return None;
-                    }
+                    None => self.data_closed = true,
                 },
-                (false, false) => {
-                    tokio::select! {
-                        biased;
-                        ev = self.priority_rx.recv() => match ev {
-                            Some(ev) => return Some(ev),
-                            None => self.priority_closed = true,
-                        },
-                        ev = self.bulk_rx.recv() => match ev {
-                            Some(ev) => return Some(ev),
-                            None => self.bulk_closed = true,
-                        },
-                    }
-                }
+                ev = self.bulk_rx.recv(), if !self.bulk_closed => match ev {
+                    Some(ev) => return Some(ev),
+                    None => self.bulk_closed = true,
+                },
             }
         }
     }
 
     /// Attempts to receive the next queued [`OverlayEvent`] without blocking,
-    /// draining the priority lane before the bulk lane.
+    /// draining the priority lane before the data lane and the data lane before the bulk lane.
     pub fn try_recv(&mut self) -> Result<OverlayEvent, mpsc::error::TryRecvError> {
         if !self.priority_closed {
             match self.priority_rx.try_recv() {
@@ -256,6 +281,15 @@ impl OverlayEventReceiver {
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.priority_closed = true;
+                }
+            }
+        }
+        if !self.data_closed {
+            match self.data_rx.try_recv() {
+                Ok(ev) => return Ok(ev),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.data_closed = true;
                 }
             }
         }
@@ -270,17 +304,18 @@ impl OverlayEventReceiver {
                 }
             }
         }
-        if self.priority_closed && self.bulk_closed {
+        if self.priority_closed && self.data_closed && self.bulk_closed {
             Err(mpsc::error::TryRecvError::Disconnected)
         } else {
             Err(mpsc::error::TryRecvError::Empty)
         }
     }
 
-    /// Closes both underlying lanes, preventing further events from being enqueued
+    /// Closes all underlying lanes, preventing further events from being enqueued
     /// while still allowing already-buffered events to be drained.
     pub fn close(&mut self) {
         self.priority_rx.close();
+        self.data_rx.close();
         self.bulk_rx.close();
     }
 }
@@ -1017,14 +1052,11 @@ mod tests {
         let (tx, mut rx) = OverlayEventSender::channel(16, bulk_cap);
         let (_mgr_shutdown_tx, mut mgr_shutdown_rx) = watch::channel(false);
 
-        // Completely saturate the bulk lane with Transaction and LedgerData events.
+        // Completely saturate the bulk lane with Transaction events.
         for i in 0..bulk_cap {
-            let ev = if i % 2 == 0 {
-                make_tx_event(pk, i as u8)
-            } else {
-                make_ledger_data_event(pk, i as u32)
-            };
+            let ev = make_tx_event(pk, i as u8);
             assert!(!ev.is_priority());
+            assert!(!ev.is_data_lane());
             let sent = send_event_or_shutdown(&tx, ev, None, &mut mgr_shutdown_rx, false).await;
             assert!(sent, "bulk slot {i} should be accepted");
         }
@@ -1034,6 +1066,19 @@ mod tests {
             .sender_for(&make_tx_event(pk, 99))
             .try_send(make_tx_event(pk, 99))
             .is_err());
+
+        // Even with a packed bulk lane, LedgerData must enqueue immediately on the data lane
+        // without blocking behind Transaction gossip.
+        let ledger_data = make_ledger_data_event(pk, 77);
+        assert!(!ledger_data.is_priority());
+        assert!(ledger_data.is_data_lane());
+        let data_sent = tokio::time::timeout(
+            Duration::from_millis(100),
+            send_event_or_shutdown(&tx, ledger_data.clone(), None, &mut mgr_shutdown_rx, false),
+        )
+        .await
+        .expect("LedgerData must not block behind full bulk lane");
+        assert!(data_sent);
 
         // Even with a packed bulk lane, ProposeSet and Validation must enqueue immediately
         // on the priority lane without blocking.
@@ -1058,22 +1103,22 @@ mod tests {
         .expect("Validation must not block behind full bulk lane");
         assert!(val_sent);
 
-        // recv() must deliver the priority events FIRST, ahead of all 16 packed bulk events.
+        // recv() must deliver priority events FIRST, then LedgerData, then packed bulk events.
         let first = rx.recv().await.expect("expected ProposeSet first");
         assert_eq!(first, prop);
 
         let second = rx.recv().await.expect("expected Validation second");
         assert_eq!(second, val);
 
-        // Remaining 16 events are the bulk events in FIFO order.
+        let third = rx.recv().await.expect("expected LedgerData third");
+        assert_eq!(third, ledger_data);
+
+        // Remaining 16 events are the bulk Transaction events in FIFO order.
         for i in 0..bulk_cap {
             let ev = rx.recv().await.expect("expected bulk event");
             assert!(!ev.is_priority());
-            if i % 2 == 0 {
-                assert_eq!(ev, make_tx_event(pk, i as u8));
-            } else {
-                assert_eq!(ev, make_ledger_data_event(pk, i as u32));
-            }
+            assert!(!ev.is_data_lane());
+            assert_eq!(ev, make_tx_event(pk, i as u8));
         }
     }
 

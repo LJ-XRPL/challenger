@@ -1232,13 +1232,23 @@ impl ConsensusEngine {
         let net_seq = preferred.map(|(s, _)| s);
 
         if net_lgr != self.prev_ledger_id || self.prev_ledger.hash256() != self.prev_ledger_id {
-            warn!(
-                current = %self.prev_ledger_id,
-                preferred = %net_lgr,
-                phase = %self.phase(),
-                mode = %self.mode,
-                "wrong ledger detected"
-            );
+            if net_lgr != self.prev_ledger_id || self.mode != ConsensusMode::WrongLedger {
+                warn!(
+                    current = %self.prev_ledger.hash256(),
+                    preferred = %net_lgr,
+                    phase = %self.phase(),
+                    mode = %self.mode,
+                    "wrong ledger detected"
+                );
+            } else {
+                debug!(
+                    current = %self.prev_ledger.hash256(),
+                    preferred = %net_lgr,
+                    phase = %self.phase(),
+                    mode = %self.mode,
+                    "awaiting preferred ledger acquisition"
+                );
+            }
             self.handle_wrong_ledger(now_s, now_mono_ms, net_lgr, net_seq, actions);
         }
     }
