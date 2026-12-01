@@ -487,24 +487,36 @@ impl PitwallReplayer {
             if !outcome.matched && matches!(tx_type.as_str(), "Payment" | "OfferCreate") {
                 let hops = extract_book_hops(&tx_obj, &tx_type);
                 if !hops.is_empty() {
-                    let book_limit = tx_pre_state.len().clamp(2, 32);
+                    let book_limit = ledger_state.len().clamp(8, 64);
                     let mut book_keys: Vec<Hash256> = Vec::new();
+                    let mut added_any = false;
                     for (tp, tg) in &hops {
                         if let Ok(offers) = self
                             .rpc
                             .book_top_offer_keys(parent_seq, tp, tg, book_limit)
                             .await
                         {
-                            if let Some((idx, dir)) = offers
-                                .into_iter()
-                                .find(|(idx, _)| !tx_pre_state.contains_key(idx))
-                            {
-                                if !book_keys.contains(&idx) {
-                                    book_keys.push(idx);
-                                }
-                                if let Some(d) = dir {
-                                    if !tx_pre_state.contains_key(&d) && !book_keys.contains(&d) {
-                                        book_keys.push(d);
+                            // Skip offers already in `tx_pre_state` or deleted earlier in this
+                            // ledger (`ledger_state.get(idx) == Some(None)`). For offers modified
+                            // earlier in this ledger, seed from `ledger_state` rather than
+                            // overwriting with stale `parent_seq` bytes.
+                            if let Some((idx, dir)) = offers.into_iter().find(|(idx, _)| {
+                                !tx_pre_state.contains_key(idx)
+                                    && !matches!(ledger_state.get(idx), Some(None))
+                            }) {
+                                for k in std::iter::once(idx).chain(dir) {
+                                    if tx_pre_state.contains_key(&k) {
+                                        continue;
+                                    }
+                                    match ledger_state.get(&k) {
+                                        Some(Some(bytes)) => {
+                                            probed.insert(k);
+                                            tx_pre_state.insert(k, bytes.clone());
+                                            added_any = true;
+                                        }
+                                        Some(None) => {}
+                                        None if !book_keys.contains(&k) => book_keys.push(k),
+                                        None => {}
                                     }
                                 }
                             }
@@ -516,7 +528,6 @@ impl PitwallReplayer {
                             .ledger_entries_binary_batch(parent_seq, &book_keys, BATCH_CONCURRENCY)
                             .await?;
                         rpc_entry_fetches += fetched.len();
-                        let mut added_any = false;
                         for (k, v) in fetched {
                             probed.insert(k);
                             ledger_state.insert(k, v.clone());
@@ -525,7 +536,8 @@ impl PitwallReplayer {
                                 added_any = true;
                             }
                         }
-                        if added_any {
+                    }
+                    if added_any {
                             // Re-run read-tracking convergence to pull any owner/trustline
                             // entries referenced by the newly seeded book offers.
                             for _ in 0..16 {
@@ -589,7 +601,6 @@ impl PitwallReplayer {
                                 })
                                 .collect();
                             outcome = replay_reproducer(&repro)?;
-                        }
                     }
                 }
             }
