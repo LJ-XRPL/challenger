@@ -2276,9 +2276,22 @@ impl Transactor for AMMWithdraw {
                     }
                     frac = adjust_frac_by_tokens(&rules, &lpt_bal, &tok, frac);
                     let a2_calc = get_rounded_asset(&rules, &b2, frac, IsDeposit::No)?;
-                    if a2_calc <= amt2 && tok <= lp_holds {
-                        let a1_calc = get_rounded_asset(&rules, &b1, frac, IsDeposit::No)?;
-                        (a1_calc, Some(a2_calc), tok)
+                    if a2_calc <= amt2 {
+                        if tok > lp_holds {
+                            return Ok(TER::TecAmmInvalidTokens);
+                        }
+                        let (w1, w2, tok_f) = adjust_amounts_by_lp_tokens(
+                            &amt1,
+                            &a2_calc,
+                            &lpt_bal,
+                            &tok,
+                            IsDeposit::No,
+                            &rules,
+                        )?;
+                        if tok_f.is_zero() || tok_f > lp_holds {
+                            return Ok(TER::TecAmmInvalidTokens);
+                        }
+                        (w1, Some(w2), tok_f)
                     } else {
                         let mut frac2 = Number::from_amount(&amt2) / Number::from_amount(&b2);
                         tok = get_rounded_lp_tokens(&rules, &lpt_bal, frac2, IsDeposit::No)?;
@@ -2290,8 +2303,18 @@ impl Transactor for AMMWithdraw {
                         if a1_calc > amt1 {
                             return Ok(TER::TecAmmFailed);
                         }
-                        let a2_calc2 = get_rounded_asset(&rules, &b2, frac2, IsDeposit::No)?;
-                        (a1_calc, Some(a2_calc2), tok)
+                        let (w1, w2, tok_f) = adjust_amounts_by_lp_tokens(
+                            &a1_calc,
+                            &amt2,
+                            &lpt_bal,
+                            &tok,
+                            IsDeposit::No,
+                            &rules,
+                        )?;
+                        if tok_f.is_zero() || tok_f > lp_holds {
+                            return Ok(TER::TecAmmInvalidTokens);
+                        }
+                        (w1, Some(w2), tok_f)
                     }
                 }
             }
