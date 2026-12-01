@@ -9,7 +9,6 @@ mod stateless_exec;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,13 +18,10 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use openssl::ssl::{SslConnector, SslMethod};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::lookup_host;
 use tokio::sync::{oneshot, Mutex, RwLock};
-use tokio_openssl::SslStream;
 use tracing::{debug, info, warn};
 use xrpl_codec::{sf, stobject_to_json};
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
@@ -47,6 +43,7 @@ const RIPPLE_EPOCH_OFFSET: u64 = 946_684_800;
 const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 const PROOF_FIRST_TRY: Duration = Duration::from_secs(3);
 const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Network {
@@ -362,7 +359,7 @@ async fn main() {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
-                match fetch_https_body(&st.config.unl_url).await {
+                match xrpl_overlay::http::fetch_https_body(&st.config.unl_url, MAX_UNL_BYTES).await {
                     Ok(body) => {
                         let now = ripple_epoch_now();
                         match st.verifier.write().await.ingest_unl(&body, now) {
@@ -1842,128 +1839,4 @@ fn is_public_ip(ip: IpAddr) -> bool {
             !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !v6.is_unique_local()
         }
     }
-}
-
-async fn fetch_https_body(url: &str) -> Result<String, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("only https:// URLs are supported: {url}"))?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|e| format!("bad port: {e}"))?),
-        None => (host_port, 443),
-    };
-
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| "HTTPS connect timeout".to_owned())?
-        .map_err(|e| format!("TCP connect failed: {e}"))?;
-
-    let mut builder =
-        SslConnector::builder(SslMethod::tls()).map_err(|e| format!("SSL builder error: {e}"))?;
-    let mut loaded_ca = false;
-    for ca_path in [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/cert.pem",
-    ] {
-        if Path::new(ca_path).exists() && builder.set_ca_file(ca_path).is_ok() {
-            loaded_ca = true;
-            break;
-        }
-    }
-    if !loaded_ca {
-        let _ = builder.set_default_verify_paths();
-    }
-    let ssl = builder
-        .build()
-        .configure()
-        .map_err(|e| format!("SSL configure error: {e}"))?
-        .into_ssl(host)
-        .map_err(|e| format!("SSL SNI error: {e}"))?;
-
-    let mut stream = SslStream::new(ssl, tcp).map_err(|e| format!("SslStream init error: {e}"))?;
-    std::pin::Pin::new(&mut stream)
-        .connect()
-        .await
-        .map_err(|e| format!("TLS handshake failed: {e}"))?;
-
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: challenger-light/0.1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("HTTPS write failed: {e}"))?;
-
-    const MAX_UNL_HTTP_BYTES: u64 = 2 * 1024 * 1024;
-    let mut raw = Vec::new();
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        (&mut stream)
-            .take(MAX_UNL_HTTP_BYTES + 1)
-            .read_to_end(&mut raw),
-    )
-    .await
-    .map_err(|_| "HTTPS read timeout".to_owned())?
-    .map_err(|e| format!("HTTPS read failed: {e}"))?;
-    if raw.len() as u64 > MAX_UNL_HTTP_BYTES {
-        return Err(format!(
-            "HTTPS response exceeded {MAX_UNL_HTTP_BYTES} byte limit"
-        ));
-    }
-
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response".to_owned())?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|e| format!("bad headers: {e}"))?;
-    let first_line = head.lines().next().unwrap_or("");
-    if !first_line.contains(" 200 ") {
-        return Err(format!("non-200 status: {first_line}"));
-    }
-    let body_bytes = &raw[split + 4..];
-    let is_chunked = head.lines().any(|l| {
-        l.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && l.to_ascii_lowercase().contains("chunked")
-    });
-    let decoded = if is_chunked {
-        decode_chunked(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-    String::from_utf8(decoded).map_err(|e| format!("non-UTF8 UNL body: {e}"))
-}
-
-fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            return Err("truncated chunked body".to_owned());
-        };
-        let size_str = std::str::from_utf8(&input[..pos])
-            .map_err(|_| "invalid chunk size".to_owned())?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .map_err(|_| format!("invalid hex chunk size '{size_str}'"))?;
-        input = &input[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        let Some(need) = size.checked_add(2) else {
-            return Err("chunk size overflow".to_owned());
-        };
-        if input.len() < need {
-            return Err("chunk exceeds remaining bytes".to_owned());
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[need..];
-    }
-    Ok(out)
 }

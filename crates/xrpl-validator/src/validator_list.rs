@@ -1,18 +1,16 @@
 //! Signed validator lists fetched from an operator-configured publisher.
 
 use std::collections::{HashMap, HashSet};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use xrpl_codec::{deserialize_with_options, serialize_for_signing, sf};
 use xrpl_crypto::{HashPrefix, NodePublicKey};
 use xrpl_overlay::decode_base64;
 
-const MAX_BODY: u64 = 1024 * 1024;
+const MAX_BODY: usize = 1024 * 1024;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MANIFEST: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,41 +298,20 @@ pub(crate) async fn fetch_periodically(url: String, out: mpsc::Sender<Vec<u8>>) 
     }
 }
 
-async fn fetch(url: &str) -> std::io::Result<Vec<u8>> {
-    // Curl supplies HTTPS with system CA validation, including chunked responses. No
-    // shell, config file, redirects, or other protocols. Limit stdout independently.
-    let mut child = Command::new("curl")
-        .args([
-            "--disable",
-            "--silent",
-            "--fail",
-            "--max-time",
-            "15",
-            "--globoff",
-            "--proto",
-            "=http,https",
-            "--url",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut body = Vec::new();
-    child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .take(MAX_BODY + 1)
-        .read_to_end(&mut body)
-        .await?;
-    if body.len() as u64 > MAX_BODY || !child.wait().await?.success() {
-        return Err(std::io::Error::other(
-            "validator list HTTP request failed or exceeded its body limit",
-        ));
+async fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    let (status, body) = xrpl_overlay::http::http_request(
+        "GET",
+        url,
+        None,
+        &[("Accept", "application/json")],
+        FETCH_TIMEOUT,
+        MAX_BODY,
+    )
+    .await?;
+    if status != 200 {
+        return Err(format!("validator list HTTP status {status}"));
     }
-    Ok(body)
+    Ok(body.into_bytes())
 }
 
 #[cfg(test)]

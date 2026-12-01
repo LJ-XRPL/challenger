@@ -20,12 +20,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
-use openssl::ssl::{SslConnector, SslMethod};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::lookup_host;
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
-use tokio_openssl::SslStream;
 use tracing::{debug, info, warn};
 use xrpl_codec::{deserialize_with_options, sf};
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
@@ -58,6 +55,7 @@ const PROOF_FIRST_TRY_TIMEOUT: Duration = Duration::from_secs(3);
 const PROOF_CACHE_TTL: Duration = Duration::from_secs(30);
 const PROOF_CACHE_CAPACITY: usize = 4096;
 const DISCOVERED_PEERS_CAPACITY: usize = 64;
+const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
 const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const DEDUP_CAPACITY: usize = 8192;
 const RECENT_HEADERS_CAPACITY: usize = 32;
@@ -571,7 +569,7 @@ async fn main() {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
-                match fetch_https_body(&st.config.unl_url).await {
+                match fetch_unl_json(&st.config.unl_url).await {
                     Ok(body) => {
                         info!(bytes = body.len(), url = %st.config.unl_url, "refreshed signed UNL");
                         *st.cached_unl.write().await = Some(body);
@@ -941,7 +939,7 @@ async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
     if let Some(body) = state.cached_unl.read().await.clone() {
         return (StatusCode::OK, headers, body).into_response();
     }
-    match fetch_https_body(&state.config.unl_url).await {
+    match fetch_unl_json(&state.config.unl_url).await {
         Ok(body) => {
             *state.cached_unl.write().await = Some(body.clone());
             (StatusCode::OK, headers, body).into_response()
@@ -1521,127 +1519,13 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
-/// Minimal HTTPS GET over OpenSSL (already vendored in workspace) to fetch the raw signed UNL JSON.
-async fn fetch_https_body(url: &str) -> Result<String, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| format!("only https:// URLs are supported: {url}"))?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|e| format!("bad port: {e}"))?),
-        None => (host_port, 443),
-    };
-
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| "HTTPS connect timeout".to_owned())?
-        .map_err(|e| format!("TCP connect failed: {e}"))?;
-
-    let mut builder =
-        SslConnector::builder(SslMethod::tls()).map_err(|e| format!("SSL builder error: {e}"))?;
-    let mut loaded_ca = false;
-    for ca_path in [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/cert.pem",
-    ] {
-        if Path::new(ca_path).exists() && builder.set_ca_file(ca_path).is_ok() {
-            loaded_ca = true;
-            break;
-        }
-    }
-    if !loaded_ca {
-        let _ = builder.set_default_verify_paths();
-    }
-    let connector = builder.build();
-    let ssl = connector
-        .configure()
-        .map_err(|e| format!("SSL configure error: {e}"))?
-        .into_ssl(host)
-        .map_err(|e| format!("SSL SNI error: {e}"))?;
-
-    let mut stream = SslStream::new(ssl, tcp).map_err(|e| format!("SslStream init error: {e}"))?;
-    std::pin::Pin::new(&mut stream)
-        .connect()
-        .await
-        .map_err(|e| format!("TLS handshake failed: {e}"))?;
-
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: challenger-light-relay/0.1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("HTTPS write failed: {e}"))?;
-
-    const MAX_HTTPS_RESPONSE: u64 = 2 * 1024 * 1024;
-    let mut raw = Vec::new();
-    let mut limited = (&mut stream).take(MAX_HTTPS_RESPONSE + 1);
-    tokio::time::timeout(Duration::from_secs(15), limited.read_to_end(&mut raw))
-        .await
-        .map_err(|_| "HTTPS read timeout".to_owned())?
-        .map_err(|e| format!("HTTPS read failed: {e}"))?;
-    if raw.len() as u64 > MAX_HTTPS_RESPONSE {
-        return Err("HTTPS response exceeds 2 MiB limit".to_owned());
-    }
-
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response (no header terminator)".to_owned())?;
-    let head = std::str::from_utf8(&raw[..split]).map_err(|e| format!("bad headers: {e}"))?;
-    let first_line = head.lines().next().unwrap_or("");
-    if !first_line.contains(" 200 ") {
-        return Err(format!("non-200 status: {first_line}"));
-    }
-
-    let body_bytes = &raw[split + 4..];
-    let is_chunked = head.lines().any(|l| {
-        l.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && l.to_ascii_lowercase().contains("chunked")
-    });
-
-    let decoded = if is_chunked {
-        decode_chunked(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-
-    let body = String::from_utf8(decoded).map_err(|e| format!("non-UTF8 UNL body: {e}"))?;
+/// Fetch the raw signed UNL JSON over bounded HTTPS and validate it parses as JSON.
+async fn fetch_unl_json(url: &str) -> Result<String, String> {
+    let body = xrpl_overlay::http::fetch_https_body(url, MAX_UNL_BYTES).await?;
     if serde_json::from_str::<serde_json::Value>(&body).is_err() {
         return Err("UNL response is not valid JSON".to_owned());
     }
     Ok(body)
-}
-
-fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            return Err("truncated chunked body".to_owned());
-        };
-        let size_str = std::str::from_utf8(&input[..pos])
-            .map_err(|_| "invalid chunk size".to_owned())?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .map_err(|_| format!("invalid hex chunk size '{size_str}'"))?;
-        input = &input[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        if input.len() < size + 2 {
-            return Err("chunk exceeds remaining bytes".to_owned());
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -1656,12 +1540,6 @@ mod tests {
         assert!(hex::decode(Network::Mainnet.publisher_key()).is_ok());
         assert!(hex::decode(Network::Testnet.publisher_key()).is_ok());
         assert!(hex::decode(Network::Devnet.publisher_key()).is_ok());
-    }
-
-    #[test]
-    fn decode_chunked_roundtrip() {
-        let raw = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked(raw).unwrap(), b"Wikipedia");
     }
 
     #[test]
