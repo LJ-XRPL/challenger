@@ -1454,6 +1454,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrpl-decider"
+version = "0.1.0"
+
+[[package]]
 name = "xrpl-light-client"
 version = "0.1.0"
 dependencies = [
@@ -1599,6 +1603,7 @@ dependencies = [
  "xrpl-codec",
  "xrpl-consensus",
  "xrpl-crypto",
+ "xrpl-decider",
  "xrpl-nodestore",
  "xrpl-overlay",
  "xrpl-shamap",

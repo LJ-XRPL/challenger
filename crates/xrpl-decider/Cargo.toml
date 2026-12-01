@@ -1,0 +1,10 @@
+[package]
+name = "xrpl-decider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency mini-Jev System-1 decision model for XRPL peer and compaction control."
+
+[dependencies]

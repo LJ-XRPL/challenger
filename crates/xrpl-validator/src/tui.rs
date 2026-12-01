@@ -1487,11 +1487,9 @@ pub fn render_sparkline(samples: &VecDeque<u64>, width: usize) -> String {
         out.push('·');
     }
     for v in slice {
-        let idx = if span == 0 {
-            if v == 0 { 0 } else { 3 }
-        } else {
-            (((v - min_v) * 7) / span) as usize
-        };
+        let idx = ((v - min_v) * 7)
+            .checked_div(span)
+            .map_or(if v == 0 { 0 } else { 3 }, |q| q as usize);
         out.push(SPARK_BLOCKS[idx.min(7)]);
     }
     out

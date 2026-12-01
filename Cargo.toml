@@ -8,6 +8,7 @@ members = [
     "crates/xrpl-overlay",
     "crates/xrpl-consensus",
     "crates/xrpl-tx-engine",
+    "crates/xrpl-decider",
     "crates/xrpl-validator",
     "crates/xrpl-bonneville",
     "crates/xrpl-light-core",
@@ -54,5 +55,6 @@ xrpl-nodestore = { path = "crates/xrpl-nodestore" }
 xrpl-overlay = { path = "crates/xrpl-overlay" }
 xrpl-consensus = { path = "crates/xrpl-consensus" }
 xrpl-tx-engine = { path = "crates/xrpl-tx-engine" }
+xrpl-decider = { path = "crates/xrpl-decider" }
 xrpl-bonneville = { path = "crates/xrpl-bonneville" }
 xrpl-light-core = { path = "crates/xrpl-light-core" }

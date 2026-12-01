@@ -12,6 +12,9 @@ description = "Challenger: XRP Ledger validator node built from the xrpl-* crate
 name = "challenger"
 path = "src/main.rs"
 
+[features]
+decider = ["dep:xrpl-decider"]
+
 [dependencies]
 xrpl-crypto.workspace = true
 xrpl-codec.workspace = true
@@ -21,6 +24,7 @@ xrpl-overlay.workspace = true
 xrpl-consensus.workspace = true
 xrpl-tx-engine.workspace = true
 xrpl-bonneville.workspace = true
+xrpl-decider = { workspace = true, optional = true }
 tokio.workspace = true
 openssl.workspace = true
 tokio-openssl.workspace = true

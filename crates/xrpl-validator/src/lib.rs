@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 pub mod config;
 pub mod dashboard;
+mod decider_plugin;
 pub mod error;
 mod handle;
 mod history_rpc;

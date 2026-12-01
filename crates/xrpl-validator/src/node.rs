@@ -33,6 +33,7 @@ use xrpl_tx_engine::{
 };
 
 use crate::config::ValidatorConfig;
+use crate::decider_plugin::DeciderPlugin;
 use crate::error::ValidatorError;
 pub use crate::handle::ValidatorHandle;
 use crate::handle::{build_published_tip, CachedTelemetry, PublishedTip, QueuedCommand};
@@ -376,6 +377,7 @@ impl ValidatorNode {
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
             wrong_ledger_switches_total: 0,
+            decider: DeciderPlugin::new(),
         };
 
         let node_task = tokio::spawn(state.run());
@@ -459,6 +461,7 @@ pub(crate) struct NodeRuntime {
     event_loop_stalls: BTreeMap<String, u64>,
     last_close_ledger_ms: u64,
     wrong_ledger_switches_total: u64,
+    decider: DeciderPlugin,
 }
 
 /// Periodic `mtENDPOINTS` v2 self/peer gossip interval (matches `rippled` PeerFinder).
@@ -843,61 +846,71 @@ impl NodeRuntime {
             && self.last_compaction_check.elapsed()
                 >= Duration::from_secs(BONNEVILLE_COMPACTION_CHECK_INTERVAL_S)
         {
-            self.last_compaction_check = Instant::now();
-            if let Some(flat_lock) = self.ledger_mgr.flat_state() {
-                self.compaction_in_flight = true;
-                let tx = self.compact_tx.clone();
-                tokio::task::spawn_blocking(move || {
-                    let res =
-                        (|| -> Result<Option<xrpl_bonneville::CompactStats>, ValidatorError> {
-                            let job = {
-                                let mut guard = flat_lock.lock().map_err(|_| {
-                                    ValidatorError::Database(
-                                        "bonneville flat state lock poisoned".into(),
-                                    )
-                                })?;
-                                guard
-                                    .begin_compaction(xrpl_bonneville::CompactOptions {
-                                        min_dead_ratio: 0.25,
-                                        force_all: false,
-                                        min_reclaim_bytes: BONNEVILLE_COMPACTION_MIN_RECLAIM_BYTES,
-                                        include_active_segment: false,
-                                    })
-                                    .map_err(|e| ValidatorError::Database(e.to_string()))?
-                            };
-                            let Some(job) = job else {
-                                return Ok(None);
-                            };
-                            let output = job
-                                .execute()
-                                .map_err(|e| ValidatorError::Database(e.to_string()))?;
-                            let pending = {
-                                let mut guard = flat_lock.lock().map_err(|_| {
-                                    ValidatorError::Database(
-                                        "bonneville flat state lock poisoned".into(),
-                                    )
-                                })?;
-                                guard
-                                    .prepare_compaction_commit(output)
-                                    .map_err(|e| ValidatorError::Database(e.to_string()))?
-                            };
-                            pending
-                                .write_checkpoint_tmp()
-                                .map_err(|e| ValidatorError::Database(e.to_string()))?;
-                            let stats = {
-                                let mut guard = flat_lock.lock().map_err(|_| {
-                                    ValidatorError::Database(
-                                        "bonneville flat state lock poisoned".into(),
-                                    )
-                                })?;
-                                guard
-                                    .finalize_compaction_commit(pending)
-                                    .map_err(|e| ValidatorError::Database(e.to_string()))?
-                            };
-                            Ok(Some(stats))
-                        })();
-                    let _ = tx.blocking_send(res);
-                });
+            let (lcl_seq, _) = self.ledger_mgr.lcl();
+            let (pending_ledgers, pending_tx_sets) = self.sync.pending_counts();
+            if !self.decider.should_defer_compaction(
+                matches!(self.engine.phase(), ConsensusPhase::Establish),
+                256 - (lcl_seq % 256),
+                self.event_loop_max_stall_ms,
+                pending_ledgers + pending_tx_sets,
+            ) {
+                self.last_compaction_check = Instant::now();
+                if let Some(flat_lock) = self.ledger_mgr.flat_state() {
+                    self.compaction_in_flight = true;
+                    let tx = self.compact_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let res =
+                            (|| -> Result<Option<xrpl_bonneville::CompactStats>, ValidatorError> {
+                                let job = {
+                                    let mut guard = flat_lock.lock().map_err(|_| {
+                                        ValidatorError::Database(
+                                            "bonneville flat state lock poisoned".into(),
+                                        )
+                                    })?;
+                                    guard
+                                        .begin_compaction(xrpl_bonneville::CompactOptions {
+                                            min_dead_ratio: 0.25,
+                                            force_all: false,
+                                            min_reclaim_bytes:
+                                                BONNEVILLE_COMPACTION_MIN_RECLAIM_BYTES,
+                                            include_active_segment: false,
+                                        })
+                                        .map_err(|e| ValidatorError::Database(e.to_string()))?
+                                };
+                                let Some(job) = job else {
+                                    return Ok(None);
+                                };
+                                let output = job
+                                    .execute()
+                                    .map_err(|e| ValidatorError::Database(e.to_string()))?;
+                                let pending = {
+                                    let mut guard = flat_lock.lock().map_err(|_| {
+                                        ValidatorError::Database(
+                                            "bonneville flat state lock poisoned".into(),
+                                        )
+                                    })?;
+                                    guard
+                                        .prepare_compaction_commit(output)
+                                        .map_err(|e| ValidatorError::Database(e.to_string()))?
+                                };
+                                pending
+                                    .write_checkpoint_tmp()
+                                    .map_err(|e| ValidatorError::Database(e.to_string()))?;
+                                let stats = {
+                                    let mut guard = flat_lock.lock().map_err(|_| {
+                                        ValidatorError::Database(
+                                            "bonneville flat state lock poisoned".into(),
+                                        )
+                                    })?;
+                                    guard
+                                        .finalize_compaction_commit(pending)
+                                        .map_err(|e| ValidatorError::Database(e.to_string()))?
+                                };
+                                Ok(Some(stats))
+                            })();
+                        let _ = tx.blocking_send(res);
+                    });
+                }
             }
         }
         if !self.cfg.standalone
@@ -906,6 +919,15 @@ impl NodeRuntime {
         {
             self.last_endpoints_gossip = Instant::now();
             self.gossip_endpoints().await;
+            if self.decider.is_enabled() {
+                let peers = self.overlay.peers().await;
+                if let Some(evict_id) = self
+                    .decider
+                    .maybe_evaluate_peers(&peers, &self.cfg.ips_fixed)
+                {
+                    let _ = self.overlay.disconnect(evict_id).await;
+                }
+            }
         }
         let now_s = self.now_s();
         let now_ms = self.now_mono_ms();
@@ -1224,6 +1246,7 @@ impl NodeRuntime {
                 if !self.seen_proposals.insert(sup_id) {
                     return;
                 }
+                self.decider.record_first_seen(peer_id);
                 let pos_hash = peer_prop.proposal.position;
                 if !pos_hash.is_zero() {
                     self.sync.add_tx_set_hint(pos_hash, peer_id);
@@ -1241,6 +1264,7 @@ impl NodeRuntime {
                 if !self.seen_validations.insert(key) {
                     return;
                 }
+                self.decider.record_first_seen(peer_id);
                 let Ok(val) = SignedValidation::from_bytes_with_preverified(
                     &tm_val.validation,
                     now_s,
@@ -3112,6 +3136,7 @@ mod tests {
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
             wrong_ledger_switches_total: 0,
+            decider: DeciderPlugin::new(),
         }
     }
 
