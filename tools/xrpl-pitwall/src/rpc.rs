@@ -354,16 +354,23 @@ impl RippledRpcClient {
         Ok(out)
     }
 
-    /// Fetches the top CLOB offer's `index` and `BookDirectory` keys (if any) for a
+    /// Fetches up to `limit` top CLOB offers' `(index, BookDirectory)` keys for a
     /// `(taker_pays, taker_gets)` order book at `seq`. Used to seed untouched alternative
-    /// paths on multi-path `Payment` transactions so `OpenView::succ()` discovers live
-    /// CLOB liquidity and sets `ammContext.multiPath()` identically to `rippled`.
+    /// paths (or the first surviving offer behind consumed top-of-book offers) on multi-path
+    /// `Payment` and `OfferCreate` transactions so `OpenView::succ()` discovers live CLOB
+    /// liquidity and sets `ammContext.multiPath()` identically to `rippled`.
     pub async fn book_top_offer_keys(
         &self,
         seq: u32,
         taker_pays: &Value,
         taker_gets: &Value,
-    ) -> Result<Vec<Hash256>, PitwallError> {
+        limit: usize,
+    ) -> Result<Vec<(Hash256, Option<Hash256>)>, PitwallError> {
+        let parse_hash = |offer: &Value, field: &str| -> Option<Hash256> {
+            let raw = hex::decode(offer.get(field)?.as_str()?).ok()?;
+            let arr: [u8; 32] = raw.try_into().ok()?;
+            Some(Hash256(arr))
+        };
         let res = self
             .call(
                 "book_offers",
@@ -371,30 +378,19 @@ impl RippledRpcClient {
                     "ledger_index": seq,
                     "taker_pays": taker_pays,
                     "taker_gets": taker_gets,
-                    "limit": 1,
+                    "limit": limit.max(1),
                 }),
             )
             .await?;
-        let mut keys = Vec::new();
+        let mut out = Vec::new();
         if let Some(offers) = res.get("offers").and_then(Value::as_array) {
             for offer in offers {
-                for field in ["index", "BookDirectory"] {
-                    if let Some(hex_str) = offer.get(field).and_then(Value::as_str) {
-                        if let Ok(raw) = hex::decode(hex_str) {
-                            if raw.len() == 32 {
-                                let mut arr = [0u8; 32];
-                                arr.copy_from_slice(&raw);
-                                let h = Hash256(arr);
-                                if !keys.contains(&h) {
-                                    keys.push(h);
-                                }
-                            }
-                        }
-                    }
+                if let Some(idx) = parse_hash(offer, "index") {
+                    out.push((idx, parse_hash(offer, "BookDirectory")));
                 }
             }
         }
-        Ok(keys)
+        Ok(out)
     }
 }
 

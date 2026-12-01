@@ -479,19 +479,33 @@ impl PitwallReplayer {
 
             let mut outcome = replay_reproducer(&repro)?;
 
-            // On-demand untouched-book seeding for multi-path Payments:
-            // `OpenView::succ()` on untouched alternative CLOB order books is not
-            // captured by `AffectedNodes` or `read_tracker`, yet a live alternative
-            // CLOB strand flips `ammContext.multiPath()` to `true` in `rippled`.
-            if !outcome.matched && tx_type == "Payment" {
-                let hops = extract_payment_book_hops(&tx_obj);
+            // On-demand untouched-book seeding for multi-path Payments and OfferCreates:
+            // `OpenView::succ()` on untouched alternative CLOB order books (or untouched
+            // offers sitting behind consumed top-of-book offers) is not captured by
+            // `AffectedNodes` or `read_tracker`, yet a live alternative CLOB strand flips
+            // `ammContext.multiPath()` to `true` in `rippled`.
+            if !outcome.matched && matches!(tx_type.as_str(), "Payment" | "OfferCreate") {
+                let hops = extract_book_hops(&tx_obj, &tx_type);
                 if !hops.is_empty() {
+                    let book_limit = tx_pre_state.len().clamp(2, 32);
                     let mut book_keys: Vec<Hash256> = Vec::new();
                     for (tp, tg) in &hops {
-                        if let Ok(keys) = self.rpc.book_top_offer_keys(parent_seq, tp, tg).await {
-                            for k in keys {
-                                if !tx_pre_state.contains_key(&k) && !book_keys.contains(&k) {
-                                    book_keys.push(k);
+                        if let Ok(offers) = self
+                            .rpc
+                            .book_top_offer_keys(parent_seq, tp, tg, book_limit)
+                            .await
+                        {
+                            if let Some((idx, dir)) = offers
+                                .into_iter()
+                                .find(|(idx, _)| !tx_pre_state.contains_key(idx))
+                            {
+                                if !book_keys.contains(&idx) {
+                                    book_keys.push(idx);
+                                }
+                                if let Some(d) = dir {
+                                    if !tx_pre_state.contains_key(&d) && !book_keys.contains(&d) {
+                                        book_keys.push(d);
+                                    }
                                 }
                             }
                         }
@@ -742,8 +756,11 @@ fn extract_affected_keys(meta: &STObject) -> (Vec<(Hash256, bool)>, Vec<Hash256>
 }
 
 /// Extracts candidate `(taker_pays, taker_gets)` CLOB book hops from a `Payment`
-/// transaction's `SendMax`, `Amount`, and `Paths` fields in `rippled` JSON format.
-fn extract_payment_book_hops(tx_obj: &STObject) -> Vec<(serde_json::Value, serde_json::Value)> {
+/// or `OfferCreate` transaction in `rippled` JSON format.
+fn extract_book_hops(
+    tx_obj: &STObject,
+    tx_type: &str,
+) -> Vec<(serde_json::Value, serde_json::Value)> {
     let Ok(json) = xrpl_codec::stobject_to_json(tx_obj) else {
         return Vec::new();
     };
@@ -769,6 +786,29 @@ fn extract_payment_book_hops(tx_obj: &STObject) -> Vec<(serde_json::Value, serde
         }
     };
 
+    let mut hops: Vec<(serde_json::Value, serde_json::Value)> = Vec::new();
+    let mut push_hop = |a: &serde_json::Value, b: &serde_json::Value| {
+        if a != b && !hops.iter().any(|(x, y)| x == a && y == b) {
+            hops.push((a.clone(), b.clone()));
+        }
+    };
+
+    if tx_type == "OfferCreate" {
+        let (Some(taker_gets), Some(taker_pays)) = (
+            json.get("TakerGets").and_then(amount_to_issue),
+            json.get("TakerPays").and_then(amount_to_issue),
+        ) else {
+            return Vec::new();
+        };
+        push_hop(&taker_gets, &taker_pays);
+        let xrp = serde_json::json!({ "currency": "XRP" });
+        if taker_gets != xrp && taker_pays != xrp {
+            push_hop(&taker_gets, &xrp);
+            push_hop(&xrp, &taker_pays);
+        }
+        return hops;
+    }
+
     let Some(dest_issue) = json.get("Amount").and_then(amount_to_issue) else {
         return Vec::new();
     };
@@ -776,13 +816,6 @@ fn extract_payment_book_hops(tx_obj: &STObject) -> Vec<(serde_json::Value, serde
         .get("SendMax")
         .and_then(amount_to_issue)
         .unwrap_or_else(|| dest_issue.clone());
-
-    let mut hops: Vec<(serde_json::Value, serde_json::Value)> = Vec::new();
-    let mut push_hop = |a: &serde_json::Value, b: &serde_json::Value| {
-        if a != b && !hops.iter().any(|(x, y)| x == a && y == b) {
-            hops.push((a.clone(), b.clone()));
-        }
-    };
 
     push_hop(&send_issue, &dest_issue);
 
