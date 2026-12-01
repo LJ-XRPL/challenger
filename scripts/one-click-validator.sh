@@ -159,7 +159,7 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
     exit 1
   fi
   echo "Building xrpl-validator (${PROFILE_DIR})..."
-  "${CARGO_BIN}" build --manifest-path "${REPO_ROOT}/Cargo.toml" -p xrpl-validator "${CARGO_FLAGS[@]}"
+  "${CARGO_BIN}" build --manifest-path "${REPO_ROOT}/Cargo.toml" -p xrpl-validator ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 fi
 
 if [[ ! -x "${BIN_PATH}" ]]; then
