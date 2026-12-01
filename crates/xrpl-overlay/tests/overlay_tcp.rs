@@ -5,7 +5,6 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio::time::timeout;
 use xrpl_codec::{
     field::sf, serialize, sign_transaction, sign_validation, transaction_id, STObject,
@@ -13,10 +12,10 @@ use xrpl_codec::{
 };
 use xrpl_crypto::{AccountId, Hash256, KeyType, NodePrivateKey, NodePublicKey, Seed};
 use xrpl_overlay::{
-    NodeEvent, NodeStatus, OverlayConfig, OverlayError, OverlayEvent, OverlayHandle,
-    OverlayManager, PeerId, PeerMessage, PeerState, PingType, TMGetLedger, TMLedgerData,
-    TMLedgerInfoType, TMLedgerType, TMPing, TMProposeSet, TMStatusChange, TMTransaction,
-    TMValidation, TrackingState, TransactionStatus,
+    NodeEvent, NodeStatus, OverlayConfig, OverlayError, OverlayEvent, OverlayEventReceiver,
+    OverlayHandle, OverlayManager, PeerId, PeerMessage, PeerState, PingType, TMGetLedger,
+    TMLedgerData, TMLedgerInfoType, TMLedgerType, TMPing, TMProposeSet, TMStatusChange,
+    TMTransaction, TMValidation, TrackingState, TransactionStatus,
 };
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 
@@ -29,14 +28,14 @@ fn make_node_keys(passphrase: &str) -> (NodePublicKey, NodePrivateKey) {
 async fn start_node(
     passphrase: &str,
     network_id: Option<u32>,
-) -> (OverlayHandle, mpsc::Receiver<OverlayEvent>) {
+) -> (OverlayHandle, OverlayEventReceiver) {
     let (pk, sk) = make_node_keys(passphrase);
     let mut cfg = OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap());
     cfg.network_id = network_id;
     OverlayManager::start(cfg).await.unwrap()
 }
 
-async fn recv_until<F, T>(rx: &mut mpsc::Receiver<OverlayEvent>, mut pred: F) -> T
+async fn recv_until<F, T>(rx: &mut OverlayEventReceiver, mut pred: F) -> T
 where
     F: FnMut(OverlayEvent) -> Option<T>,
 {

@@ -23,8 +23,8 @@ use xrpl_overlay::messages::{
     TMProposeSet, TMStatusChange, TMTransaction, TMValidation, TransactionStatus,
 };
 use xrpl_overlay::{
-    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerDirection, PeerId, PeerState,
-    TrackingState,
+    OverlayConfig, OverlayEvent, OverlayEventReceiver, OverlayHandle, OverlayManager,
+    PeerDirection, PeerId, PeerState, TrackingState,
 };
 use xrpl_shamap::{LedgerHeader, SHAMapKind};
 use xrpl_tx_engine::flags::{
@@ -417,7 +417,7 @@ struct NodeRuntime {
     last_compaction_check: Instant,
     compaction_in_flight: bool,
     overlay: OverlayHandle,
-    overlay_rx: mpsc::Receiver<OverlayEvent>,
+    overlay_rx: OverlayEventReceiver,
     consensus_overlay_queue: VecDeque<OverlayEvent>,
     bulk_overlay_queue: VecDeque<OverlayEvent>,
     get_ledger_semaphore: Arc<Semaphore>,

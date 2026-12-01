@@ -23,8 +23,8 @@ use crate::messages::{
     TMValidation,
 };
 use crate::peer::{
-    create_and_spawn_peer, send_event_or_shutdown, OverlayEvent, PeerDirection, PeerHandle, PeerId,
-    PeerInfo, PeerSessionArgs, PeerTable,
+    create_and_spawn_peer, send_event_or_shutdown, OverlayEvent, OverlayEventReceiver,
+    OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -51,7 +51,8 @@ pub struct OverlayConfig {
     pub ping_timeout: Duration,
     /// Per-peer outbound frame queue capacity (default `256`).
     pub write_queue_capacity: usize,
-    /// Capacity of the [`OverlayEvent`] channel returned by [`OverlayManager::start`] (default `1024`).
+    /// Per-lane capacity of the two-lane [`OverlayEventReceiver`] returned by
+    /// [`OverlayManager::start`] (default `1024` for priority and `1024` for bulk).
     pub event_channel_capacity: usize,
     /// Local closed ledger hash advertised in handshake headers.
     pub closed_ledger: Option<Hash256>,
@@ -134,7 +135,7 @@ struct OverlayInner {
     tls: Option<TlsMaterial>,
     table: Arc<RwLock<PeerTable>>,
     inbound_sem: Arc<Semaphore>,
-    event_tx: mpsc::Sender<OverlayEvent>,
+    event_tx: OverlayEventSender,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -145,10 +146,10 @@ pub struct OverlayManager;
 
 impl OverlayManager {
     /// Binds the TCP overlay listener, spawns the inbound accept loop, and returns an
-    /// [`OverlayHandle`] plus an [`mpsc::Receiver<OverlayEvent>`] event stream.
+    /// [`OverlayHandle`] plus a two-lane [`OverlayEventReceiver`] event stream.
     pub async fn start(
         config: OverlayConfig,
-    ) -> Result<(OverlayHandle, mpsc::Receiver<OverlayEvent>), OverlayError> {
+    ) -> Result<(OverlayHandle, OverlayEventReceiver), OverlayError> {
         if config.node_public_key.key_type() != KeyType::Secp256k1 {
             return Err(OverlayError::Handshake(
                 "OverlayConfig node_public_key must be Secp256k1".to_owned(),
@@ -164,7 +165,8 @@ impl OverlayManager {
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
 
-        let (event_tx, event_rx) = mpsc::channel(config.event_channel_capacity.max(16));
+        let lane_capacity = config.event_channel_capacity.max(16);
+        let (event_tx, event_rx) = OverlayEventSender::channel(lane_capacity, lane_capacity);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let table = Arc::new(RwLock::new(PeerTable::new(
             config.closed_ledger,

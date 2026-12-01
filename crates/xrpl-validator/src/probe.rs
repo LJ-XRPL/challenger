@@ -12,15 +12,15 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::mpsc;
 use xrpl_codec::{
     deserialize, deserialize_with_options, serialize, serialize_for_signing, sf,
     verify_transaction_signature, verify_validation_signature, CodecError, STObject,
 };
 use xrpl_crypto::{HashPrefix, KeyType, PublicKey, Seed};
 use xrpl_overlay::{
-    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerInfo, PeerMessage,
-    PingType, TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerType, TransportMode,
+    OverlayConfig, OverlayEvent, OverlayEventReceiver, OverlayHandle, OverlayManager, PeerId,
+    PeerInfo, PeerMessage, PingType, TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerType,
+    TransportMode,
 };
 
 use crate::error::ValidatorError;
@@ -532,7 +532,7 @@ impl Probe {
     async fn observe(
         &mut self,
         overlay: &OverlayHandle,
-        events: &mut mpsc::Receiver<OverlayEvent>,
+        events: &mut OverlayEventReceiver,
         peer_id: PeerId,
         deadline: Instant,
         request_ledger: bool,

@@ -31,9 +31,9 @@ use xrpl_light_core::{
     TESTNET_PUBLISHER_KEY, TESTNET_UNL_URL,
 };
 use xrpl_overlay::{
-    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
-    TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathResponse,
-    TMTransaction, TransactionStatus, TransportMode,
+    OverlayConfig, OverlayEvent, OverlayEventReceiver, OverlayHandle, OverlayManager, PeerId,
+    PeerMessage, TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType,
+    TMProofPathResponse, TMTransaction, TransactionStatus, TransportMode,
 };
 use xrpl_shamap::{
     DecodedNode, LedgerHeader, SHAMapNodeID, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN,
@@ -509,10 +509,7 @@ async fn run_peer_connector(state: Arc<ClientState>) {
     }
 }
 
-async fn run_overlay_loop(
-    state: Arc<ClientState>,
-    mut event_rx: tokio::sync::mpsc::Receiver<OverlayEvent>,
-) {
+async fn run_overlay_loop(state: Arc<ClientState>, mut event_rx: OverlayEventReceiver) {
     let mut requested_headers: HashSet<Hash256> = HashSet::new();
     let mut first_quorum_logged = false;
     while let Some(event) = event_rx.recv().await {
