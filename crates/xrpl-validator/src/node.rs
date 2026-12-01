@@ -12,8 +12,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id, K_MAX_NATIVE_N};
 use xrpl_consensus::{
-    AvalancheState, ConsensusAction, ConsensusConfig, ConsensusEngine, ConsensusMode,
-    ConsensusParms, ConsensusPhase, PeerProposal, Proposal, SeqProxy, SignedValidation, TxSet,
+    AvalancheState, CloseLedgerRequest, ConsensusAction, ConsensusConfig, ConsensusEngine,
+    ConsensusError, ConsensusMode, ConsensusParms, ConsensusPhase, PeerProposal, Proposal,
+    SeqProxy, SignedValidation, TxSet,
 };
 use xrpl_crypto::{sha512_half, AccountId, Hash256, NodePublicKey};
 use xrpl_nodestore::LedgerSnapshot;
@@ -42,7 +43,9 @@ pub use crate::handle::ValidatorHandle;
 use crate::handle::{
     build_published_tip, CachedTelemetry, NodeCommand, PublishedTip, QueuedCommand,
 };
-use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind};
+use crate::ledger_store::{
+    ExecutedLedgerClose, LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind,
+};
 use crate::rpc::{spawn_rpc_server, RpcRuntimeMetrics};
 use crate::sync::{
     serve_get_ledger_from_store, CompletedSync, FetchEvent, GetLedgerReply, SyncEngine,
@@ -322,6 +325,7 @@ impl ValidatorNode {
 
         let (compact_tx, compact_rx) =
             mpsc::channel::<Result<Option<xrpl_bonneville::CompactStats>, ValidatorError>>(1);
+        let (close_tx, close_rx) = mpsc::channel::<CompletedLedgerClose>(4);
 
         let state = NodeRuntime {
             tx_queue,
@@ -343,6 +347,9 @@ impl ValidatorNode {
             pending_store_hashes: HashMap::new(),
             compact_tx,
             compact_rx,
+            close_tx: Some(close_tx),
+            close_rx,
+            close_in_flight: false,
             last_compaction_check: Instant::now(),
             compaction_in_flight: false,
             overlay,
@@ -390,6 +397,13 @@ impl ValidatorNode {
     }
 }
 
+/// Result of an off-loop `CloseLedgerJob::execute` sent back to `NodeRuntime`.
+struct CompletedLedgerClose {
+    started: Instant,
+    req: Option<CloseLedgerRequest>,
+    result: Result<ExecutedLedgerClose, ConsensusError>,
+}
+
 struct NodeRuntime {
     cfg: ValidatorConfig,
     validator_list: ValidatorList,
@@ -414,6 +428,9 @@ struct NodeRuntime {
     pending_store_hashes: HashMap<Hash256, u32>,
     compact_tx: mpsc::Sender<Result<Option<xrpl_bonneville::CompactStats>, ValidatorError>>,
     compact_rx: mpsc::Receiver<Result<Option<xrpl_bonneville::CompactStats>, ValidatorError>>,
+    close_tx: Option<mpsc::Sender<CompletedLedgerClose>>,
+    close_rx: mpsc::Receiver<CompletedLedgerClose>,
+    close_in_flight: bool,
     last_compaction_check: Instant,
     compaction_in_flight: bool,
     overlay: OverlayHandle,
@@ -631,6 +648,13 @@ impl NodeRuntime {
                 self.on_tick().await;
                 self.record_handler_elapsed("tick", started);
             }
+            // 1b. Commit any finished off-loop ledger close before draining overlay bursts
+            //     so validations and next-round proposals are never delayed behind bulk traffic.
+            while let Ok(done) = self.close_rx.try_recv() {
+                let started = Instant::now();
+                self.handle_closed_ledger(done).await;
+                self.record_handler_elapsed("close_commit", started);
+            }
             // 2. Classify ready inbound overlay events so consensus messages preempt
             //    bulk traffic (transactions, GetLedger, LedgerData) and RPC commands,
             //    while capping burst work before returning to `tokio::select!`.
@@ -664,6 +688,11 @@ impl NodeRuntime {
                     if changed.is_err() || *self.shutdown_rx.borrow() {
                         break;
                     }
+                }
+                Some(done) = self.close_rx.recv() => {
+                    let started = Instant::now();
+                    self.handle_closed_ledger(done).await;
+                    self.record_handler_elapsed("close_commit", started);
                 }
                 _ = tokio::time::sleep_until(next_tick) => {}
                 Some(ev) = self.overlay_rx.recv() => {
@@ -717,6 +746,15 @@ impl NodeRuntime {
         if let Some(task) = list_task {
             task.abort();
             let _ = task.await;
+        }
+        // Wait for any in-flight off-loop close task to finish before draining
+        // `ledger-writer` and syncing Bonneville on shutdown.
+        self.close_tx = None;
+        while self.close_in_flight {
+            match self.close_rx.recv().await {
+                Some(_) => self.close_in_flight = false,
+                None => break,
+            }
         }
         // Drain and join the off-loop storage writer before syncing on shutdown.
         if let Some(tx) = self.store_tx.as_ref() {
@@ -1570,168 +1608,55 @@ impl NodeRuntime {
                 }
                 ConsensusAction::CloseLedger(req) => {
                     let close_started = Instant::now();
-                    let close_res = self.ledger_mgr.close_ledger_deferred(&req).and_then(
-                        |(outcome, prepared)| {
-                            if let Some(job) = prepared {
-                                let closed_hash = outcome.header.hash256();
-                                let closed_seq = outcome.header.ledger_seq;
-                                if let Some(tx) = self.store_tx.as_ref() {
-                                    if self.pending_store_queue.is_empty() {
-                                        match tx.try_send((closed_hash, closed_seq, job)) {
-                                            Ok(()) => {}
-                                            Err(std::sync::mpsc::TrySendError::Full(item)) => {
-                                                if self.pending_store_queue.len()
-                                                    < MAX_PENDING_STORE_QUEUE
-                                                {
-                                                    self.pending_store_queue.push_back(item);
-                                                } else {
-                                                    warn!(hash = %closed_hash, seq = closed_seq, "pending store queue saturated; dropping closed persist job");
-                                                    let _ = self
-                                                        .ledger_mgr
-                                                        .mark_closed_persisted(closed_hash);
-                                                }
-                                            }
-                                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                                                warn!(hash = %closed_hash, seq = closed_seq, "ledger-writer channel disconnected");
-                                                let _ = self
-                                                    .ledger_mgr
-                                                    .mark_closed_persisted(closed_hash);
-                                            }
-                                        }
-                                    } else if self.pending_store_queue.len()
-                                        < MAX_PENDING_STORE_QUEUE
-                                    {
-                                        self.pending_store_queue
-                                            .push_back((closed_hash, closed_seq, job));
-                                    } else {
-                                        warn!(hash = %closed_hash, seq = closed_seq, "pending store queue saturated; dropping closed persist job");
-                                        let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
-                                    }
-                                } else {
-                                    let persisted = job.persist().map_err(|e| {
-                                        xrpl_consensus::ConsensusError::ExecutionFailed(
-                                            e.to_string(),
-                                        )
-                                    })?;
-                                    self.ledger_mgr
-                                        .mark_closed_persisted(persisted.hash)
-                                        .map_err(|e| {
-                                            xrpl_consensus::ConsensusError::ExecutionFailed(
-                                                e.to_string(),
-                                            )
-                                        })?;
-                                }
-                            }
-                            Ok(outcome)
-                        },
-                    );
-                    self.last_close_ledger_ms =
-                        u64::try_from(close_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    match close_res {
-                        Ok(outcome) => {
-                            let closed = outcome.header;
-                            for tx_id in &outcome.applied_txs {
-                                self.deferred_txs.remove(tx_id);
-                                self.held_txs.remove(tx_id);
-                            }
-                            for tx_id in &outcome.failed_txs {
-                                self.deferred_txs.remove(tx_id);
-                                self.held_txs.remove(tx_id);
-                            }
-                            for tx_id in &outcome.retried_txs {
-                                let removed_deferred =
-                                    self.deferred_txs.remove(tx_id).map(|(raw, _, _)| raw);
-                                if !self.held_txs.contains_key(tx_id) && self.held_txs.len() < 1024
-                                {
-                                    if let Some(raw_tx) = removed_deferred
-                                        .or_else(|| req.tx_set.get(tx_id).map(|s| s.to_vec()))
-                                    {
-                                        self.held_txs.insert(*tx_id, (raw_tx, 6));
-                                    }
-                                }
-                            }
-                            let closed_hash = closed.hash256();
-                            let closed_seq = closed.ledger_seq;
-                            info!(
-                                seq = closed_seq,
-                                hash = %closed_hash,
-                                tx_set_len = req.ordered_txs.len(),
-                                applied = outcome.applied_txs.len(),
-                                failed = outcome.failed_txs.len(),
-                                retried = outcome.retried_txs.len(),
-                                close_time = closed.close_time,
-                                close_ms = self.last_close_ledger_ms,
-                                "closed ledger"
+                    if let Some(close_tx) = self.close_tx.clone() {
+                        if self.close_in_flight {
+                            warn!(
+                                parent_seq = req.parent_header.ledger_seq,
+                                "ignoring duplicate CloseLedger while an off-loop close is already in flight"
                             );
-                            let (first_seq, last_seq) = self.ledger_mgr.validated_seq_bounds();
-                            self.overlay
-                                .update_local_ledger(
-                                    Some(closed_hash),
-                                    Some(Hash256(closed.parent_hash)),
-                                    Some(closed_seq),
+                            continue;
+                        }
+                        match self.ledger_mgr.prepare_close_ledger(req) {
+                            Ok(job) => {
+                                self.close_in_flight = true;
+                                tokio::task::spawn_blocking(move || {
+                                    let (req, result) = job.execute();
+                                    let _ = close_tx.blocking_send(CompletedLedgerClose {
+                                        started: close_started,
+                                        req: Some(req),
+                                        result,
+                                    });
+                                });
+                            }
+                            Err(e) => {
+                                self.finish_closed_ledger(
+                                    CompletedLedgerClose {
+                                        started: close_started,
+                                        req: None,
+                                        result: Err(e),
+                                    },
+                                    &mut queue,
                                 )
                                 .await;
-                            let status = build_status_change(
-                                self.proposing,
-                                NodeEvent::NeAcceptedLedger,
-                                &closed,
-                                now_s,
-                                first_seq,
-                                last_seq.max(closed_seq),
-                            );
-                            let sent_status = self.overlay.broadcast_status(status).await;
-                            self.inc_tx("mtSTATUS_CHANGE", sent_status as u64);
-
-                            if xrpl_tx_engine::is_flag_ledger(closed_seq) {
-                                self.update_negative_unl_for(&closed);
-                            }
-                            self.sync.clear_pending_tx_sets();
-                            match self.engine.on_ledger_closed_with_amendments(
-                                now_s,
-                                now_ms,
-                                closed.clone(),
-                                outcome.validation_amendments,
-                            ) {
-                                Ok(post) => {
-                                    queue.extend(post);
-                                    if self.engine.phase() == ConsensusPhase::Accepted {
-                                        let pseudo_txs = self.build_flag_pseudo_txs_for(&closed);
-                                        let next_actions = self.engine.start_round_with_pseudo_txs(
-                                            now_s,
-                                            now_ms,
-                                            closed_hash,
-                                            closed.clone(),
-                                            &[],
-                                            self.proposing,
-                                            pseudo_txs,
-                                        );
-                                        queue.extend(next_actions);
-                                        self.apply_lcl_transition(&closed, false).await;
-                                    }
-                                }
-                                Err(e) => warn!(error = %e, "on_ledger_closed error"),
                             }
                         }
-                        Err(e) => {
-                            warn!(error = %e, "close_ledger failed");
-                            if self.engine.phase() == ConsensusPhase::Processing {
-                                let (_, lcl_hash) = self.ledger_mgr.lcl();
-                                if let Some(lcl_header) = self.ledger_mgr.get_header(&lcl_hash) {
-                                    let pseudo_txs = self.build_flag_pseudo_txs_for(&lcl_header);
-                                    let next_actions = self.engine.start_round_with_pseudo_txs(
-                                        now_s,
-                                        now_ms,
-                                        lcl_hash,
-                                        lcl_header.clone(),
-                                        &[],
-                                        self.proposing,
-                                        pseudo_txs,
-                                    );
-                                    queue.extend(next_actions);
-                                    self.apply_lcl_transition(&lcl_header, false).await;
+                    } else {
+                        let completed = match self.ledger_mgr.prepare_close_ledger(req) {
+                            Ok(job) => {
+                                let (req, result) = job.execute();
+                                CompletedLedgerClose {
+                                    started: close_started,
+                                    req: Some(req),
+                                    result,
                                 }
                             }
-                        }
+                            Err(e) => CompletedLedgerClose {
+                                started: close_started,
+                                req: None,
+                                result: Err(e),
+                            },
+                        };
+                        self.finish_closed_ledger(completed, &mut queue).await;
                     }
                 }
                 ConsensusAction::BroadcastValidation(val) => {
@@ -1827,6 +1752,186 @@ impl NodeRuntime {
             }
         }
         self.sync_round_phase_timer();
+    }
+
+    async fn handle_closed_ledger(&mut self, done: CompletedLedgerClose) {
+        self.close_in_flight = false;
+        let mut queue = Vec::new();
+        self.finish_closed_ledger(done, &mut queue).await;
+        if !queue.is_empty() {
+            self.process_actions(queue).await;
+        } else {
+            self.sync_round_phase_timer();
+        }
+    }
+
+    async fn finish_closed_ledger(
+        &mut self,
+        done: CompletedLedgerClose,
+        queue: &mut Vec<ConsensusAction>,
+    ) {
+        if self.engine.phase() != ConsensusPhase::Processing {
+            warn!(
+                phase = %self.engine.phase(),
+                "ignoring stale off-loop ledger close; consensus phase moved on"
+            );
+            return;
+        }
+        let now_s = self.now_s();
+        let now_ms = self.now_mono_ms();
+        let close_res = done
+            .result
+            .and_then(|executed| self.ledger_mgr.commit_closed_ledger(executed))
+            .and_then(|(outcome, prepared)| {
+                if let Some(job) = prepared {
+                    let closed_hash = outcome.header.hash256();
+                    let closed_seq = outcome.header.ledger_seq;
+                    if let Some(tx) = self.store_tx.as_ref() {
+                        if self.pending_store_queue.is_empty() {
+                            match tx.try_send((closed_hash, closed_seq, job)) {
+                                Ok(()) => {}
+                                Err(std::sync::mpsc::TrySendError::Full(item)) => {
+                                    if self.pending_store_queue.len() < MAX_PENDING_STORE_QUEUE {
+                                        self.pending_store_queue.push_back(item);
+                                    } else {
+                                        warn!(hash = %closed_hash, seq = closed_seq, "pending store queue saturated; dropping closed persist job");
+                                        let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
+                                    }
+                                }
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                    warn!(hash = %closed_hash, seq = closed_seq, "ledger-writer channel disconnected");
+                                    let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
+                                }
+                            }
+                        } else if self.pending_store_queue.len() < MAX_PENDING_STORE_QUEUE {
+                            self.pending_store_queue
+                                .push_back((closed_hash, closed_seq, job));
+                        } else {
+                            warn!(hash = %closed_hash, seq = closed_seq, "pending store queue saturated; dropping closed persist job");
+                            let _ = self.ledger_mgr.mark_closed_persisted(closed_hash);
+                        }
+                    } else {
+                        let persisted = job.persist().map_err(|e| {
+                            xrpl_consensus::ConsensusError::ExecutionFailed(e.to_string())
+                        })?;
+                        self.ledger_mgr
+                            .mark_closed_persisted(persisted.hash)
+                            .map_err(|e| {
+                                xrpl_consensus::ConsensusError::ExecutionFailed(e.to_string())
+                            })?;
+                    }
+                }
+                Ok(outcome)
+            });
+        self.last_close_ledger_ms =
+            u64::try_from(done.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match close_res {
+            Ok(outcome) => {
+                let closed = outcome.header;
+                for tx_id in &outcome.applied_txs {
+                    self.deferred_txs.remove(tx_id);
+                    self.held_txs.remove(tx_id);
+                }
+                for tx_id in &outcome.failed_txs {
+                    self.deferred_txs.remove(tx_id);
+                    self.held_txs.remove(tx_id);
+                }
+                for tx_id in &outcome.retried_txs {
+                    let removed_deferred = self.deferred_txs.remove(tx_id).map(|(raw, _, _)| raw);
+                    if !self.held_txs.contains_key(tx_id) && self.held_txs.len() < 1024 {
+                        if let Some(raw_tx) = removed_deferred.or_else(|| {
+                            done.req
+                                .as_ref()
+                                .and_then(|req| req.tx_set.get(tx_id).map(|s| s.to_vec()))
+                        }) {
+                            self.held_txs.insert(*tx_id, (raw_tx, 6));
+                        }
+                    }
+                }
+                let closed_hash = closed.hash256();
+                let closed_seq = closed.ledger_seq;
+                let tx_set_len = done.req.as_ref().map_or(0, |req| req.ordered_txs.len());
+                info!(
+                    seq = closed_seq,
+                    hash = %closed_hash,
+                    tx_set_len,
+                    applied = outcome.applied_txs.len(),
+                    failed = outcome.failed_txs.len(),
+                    retried = outcome.retried_txs.len(),
+                    close_time = closed.close_time,
+                    close_ms = self.last_close_ledger_ms,
+                    "closed ledger"
+                );
+                let (first_seq, last_seq) = self.ledger_mgr.validated_seq_bounds();
+                self.overlay
+                    .update_local_ledger(
+                        Some(closed_hash),
+                        Some(Hash256(closed.parent_hash)),
+                        Some(closed_seq),
+                    )
+                    .await;
+                let status = build_status_change(
+                    self.proposing,
+                    NodeEvent::NeAcceptedLedger,
+                    &closed,
+                    now_s,
+                    first_seq,
+                    last_seq.max(closed_seq),
+                );
+                let sent_status = self.overlay.broadcast_status(status).await;
+                self.inc_tx("mtSTATUS_CHANGE", sent_status as u64);
+
+                if xrpl_tx_engine::is_flag_ledger(closed_seq) {
+                    self.update_negative_unl_for(&closed);
+                }
+                self.sync.clear_pending_tx_sets();
+                match self.engine.on_ledger_closed_with_amendments(
+                    now_s,
+                    now_ms,
+                    closed.clone(),
+                    outcome.validation_amendments,
+                ) {
+                    Ok(post) => {
+                        queue.extend(post);
+                        if self.engine.phase() == ConsensusPhase::Accepted {
+                            let pseudo_txs = self.build_flag_pseudo_txs_for(&closed);
+                            let next_actions = self.engine.start_round_with_pseudo_txs(
+                                now_s,
+                                now_ms,
+                                closed_hash,
+                                closed.clone(),
+                                &[],
+                                self.proposing,
+                                pseudo_txs,
+                            );
+                            queue.extend(next_actions);
+                            self.apply_lcl_transition(&closed, false).await;
+                        }
+                    }
+                    Err(e) => warn!(error = %e, "on_ledger_closed error"),
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "close_ledger failed");
+                if self.engine.phase() == ConsensusPhase::Processing {
+                    let (_, lcl_hash) = self.ledger_mgr.lcl();
+                    if let Some(lcl_header) = self.ledger_mgr.get_header(&lcl_hash) {
+                        let pseudo_txs = self.build_flag_pseudo_txs_for(&lcl_header);
+                        let next_actions = self.engine.start_round_with_pseudo_txs(
+                            now_s,
+                            now_ms,
+                            lcl_hash,
+                            lcl_header.clone(),
+                            &[],
+                            self.proposing,
+                            pseudo_txs,
+                        );
+                        queue.extend(next_actions);
+                        self.apply_lcl_transition(&lcl_header, false).await;
+                    }
+                }
+            }
+        }
     }
 
     async fn apply_lcl_transition(&mut self, header: &LedgerHeader, backfill: bool) {
@@ -3587,6 +3692,7 @@ mod tests {
             watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
         let (compact_tx, compact_rx) = mpsc::channel(1);
+        let (_close_tx, close_rx) = mpsc::channel(4);
         NodeRuntime {
             tx_queue: TxQueue::new(standalone),
             static_unl: cfg.validators.clone(),
@@ -3607,6 +3713,9 @@ mod tests {
             pending_store_hashes: HashMap::new(),
             compact_tx,
             compact_rx,
+            close_tx: None,
+            close_rx,
+            close_in_flight: false,
             last_compaction_check: Instant::now(),
             compaction_in_flight: false,
             overlay,
@@ -4396,6 +4505,62 @@ mod tests {
         assert_eq!(prop_256_broadcast.current_tx_hash, expected_tx_set_id);
 
         obs_overlay.shutdown().await;
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn offloop_close_ledger_commits_via_channel_and_advances_round() {
+        let mut rt = build_test_runtime(true).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        let (close_tx, close_rx) = mpsc::channel(4);
+        rt.close_tx = Some(close_tx);
+        rt.close_rx = close_rx;
+
+        let dst = Seed::from_passphrase("dst-offloop-close")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+
+        let (id1, raw1) = make_signed_payment("masterpassphrase", dst, 20_000_000, 1);
+        let (id_future, raw_future) = make_signed_payment("masterpassphrase", dst, 10_000_000, 50);
+
+        let (acct1, seq1) = tx_account_seq(&deserialize(&raw1).unwrap());
+        let (acct_f, seq_f) = tx_account_seq(&deserialize(&raw_future).unwrap());
+        rt.deferred_txs.insert(id1, (raw1.clone(), acct1, seq1));
+        rt.deferred_txs
+            .insert(id_future, (raw_future.clone(), acct_f, seq_f));
+        rt.engine.submit_open_tx(raw1).unwrap();
+        rt.engine.submit_open_tx(raw_future).unwrap();
+
+        let now_s = rt.now_s();
+        let actions = rt.engine.simulate(now_s, 1_000, Some(100));
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Processing);
+        assert_eq!(rt.ledger_mgr.lcl().0, 1);
+
+        // Phase 1: process_actions dispatches CloseLedger off-loop and returns immediately.
+        rt.process_actions(actions).await;
+        assert!(rt.close_in_flight);
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Processing);
+        assert_eq!(rt.ledger_mgr.lcl().0, 1);
+
+        // Phase 2: receive off-loop close result and commit on-loop.
+        let completed = tokio::time::timeout(Duration::from_secs(5), rt.close_rx.recv())
+            .await
+            .expect("timed out waiting for off-loop CloseLedger result")
+            .expect("close_rx closed unexpectedly");
+        rt.handle_closed_ledger(completed).await;
+
+        assert!(!rt.close_in_flight);
+        assert_eq!(rt.ledger_mgr.lcl().0, 2);
+        assert_eq!(rt.engine.phase(), ConsensusPhase::Open);
+        assert_eq!(rt.engine.prev_ledger().ledger_seq, 2);
+        assert!(!rt.deferred_txs.contains_key(&id1));
+        assert!(!rt.deferred_txs.contains_key(&id_future));
+        assert!(rt.held_txs.contains_key(&id_future));
+
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }
