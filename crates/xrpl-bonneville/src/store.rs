@@ -1342,6 +1342,7 @@ impl FlatState {
     }
 
     /// Drops the oldest retained version and frees every node only it referenced.
+    #[allow(dead_code)]
     pub(crate) fn drop_oldest(&mut self) {
         let Self {
             cfg,
@@ -1860,6 +1861,7 @@ impl FlatState {
     }
 
     /// Puts every allocated node into the by-hash index ([`HashIndexMode::Full`]).
+    #[allow(dead_code)]
     pub(crate) fn index_everything(&mut self) {
         let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
         Self::index_everything_into(&self.arena, &mut guard.index);
@@ -2419,7 +2421,7 @@ mod tests {
         fn det_key(seed: u64) -> Key {
             let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
             let mut k = [0u8; 32];
-            for chunk in k.chunks_exact_mut(8) {
+            for chunk in k.as_chunks_mut::<8>().0 {
                 x ^= x >> 12;
                 x ^= x << 25;
                 x ^= x >> 27;

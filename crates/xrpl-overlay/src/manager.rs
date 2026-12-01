@@ -1050,13 +1050,13 @@ mod tests {
         // Wait until hub observes both PeerConnected events.
         let mut connected = 0;
         while connected < 2 {
-            match tokio::time::timeout(Duration::from_secs(2), hub_rx.recv())
-                .await
-                .expect("timed out waiting for PeerConnected")
-                .expect("event stream closed")
+            if let OverlayEvent::PeerConnected(_) =
+                tokio::time::timeout(Duration::from_secs(2), hub_rx.recv())
+                    .await
+                    .expect("timed out waiting for PeerConnected")
+                    .expect("event stream closed")
             {
-                OverlayEvent::PeerConnected(_) => connected += 1,
-                _ => {}
+                connected += 1;
             }
         }
 

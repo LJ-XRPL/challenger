@@ -130,6 +130,17 @@ impl Slab {
         &chunk[off..off + self.entry]
     }
 
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Used bytes of chunk `i` (the last chunk may be partially used).
+    pub(crate) fn used_chunk(&self, i: usize) -> &[u8] {
+        let per = self.chunk_entries();
+        let used = (self.len as usize).saturating_sub(i * per).min(per);
+        &self.chunks[i][..used * self.entry]
+    }
+
     #[inline]
     fn slot_mut(&mut self, idx: u32) -> &mut [u8] {
         let entries = self.chunk_entries();
@@ -716,6 +727,7 @@ impl Arena {
     }
 
     /// Validates all live inner node masks and child references after restoring from a checkpoint.
+    #[allow(dead_code)]
     pub(crate) fn validate_restored(&self) -> bool {
         if !self.leaves.validate_free_list() || !self.inner.iter().all(Slab::validate_free_list) {
             return false;

@@ -4976,14 +4976,12 @@ mod tests {
             tx.set_u32(sf::SEQUENCE, seq).unwrap();
             tx
         };
-        for i in 36..40usize {
-            let (ref pk, ref sk) = accounts[i];
+        for (pk, sk) in &accounts[36..40] {
             let tx = make_trust_set(pk.account_id(), base_seq);
             let (_, raw) = sign_raw(tx, pk, sk);
             tx_set.insert_raw(raw).unwrap();
         }
-        for i in 0..4usize {
-            let (ref pk, ref sk) = accounts[i];
+        for (pk, sk) in &accounts[0..4] {
             let tx = make_trust_set(pk.account_id(), base_seq + 1);
             let (_, raw) = sign_raw(tx, pk, sk);
             tx_set.insert_raw(raw).unwrap();
@@ -5006,8 +5004,7 @@ mod tests {
             tx
         };
         // 4 buyers offering XRP for USD
-        for i in 36..40usize {
-            let (ref pk, ref sk) = accounts[i];
+        for (pk, sk) in &accounts[36..40] {
             let tx = make_offer_create(
                 pk.account_id(),
                 xrpl_codec::STAmount::iou_from_u64(10, 0, false, usd, issuer_id).unwrap(),
@@ -5415,27 +5412,25 @@ mod tests {
             );
             setup_set.insert_raw(sign_raw(ts_eur, &hub_pk, &hub_sk).1).unwrap();
         }
-        let mut usd_iss_seq = acct_seq(&mgr_seq, &l2_seq, &usd_id);
-        let mut eur_iss_seq = acct_seq(&mgr_seq, &l2_seq, &eur_id);
-        for (pk, _) in &accounts[0..15] {
+        let usd_iss_base = acct_seq(&mgr_seq, &l2_seq, &usd_id);
+        let eur_iss_base = acct_seq(&mgr_seq, &l2_seq, &eur_id);
+        for (idx, (pk, _)) in accounts[0..15].iter().enumerate() {
             let dst = pk.account_id();
             let p_usd = make_iou_payment(
                 usd_id,
                 dst,
                 xrpl_codec::STAmount::iou_from_u64(500, 0, false, usd, usd_id).unwrap(),
-                usd_iss_seq,
+                usd_iss_base + idx as u32,
             );
             setup_set.insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1).unwrap();
-            usd_iss_seq += 1;
 
             let p_eur = make_iou_payment(
                 eur_id,
                 dst,
                 xrpl_codec::STAmount::iou_from_u64(500, 0, false, eur, eur_id).unwrap(),
-                eur_iss_seq,
+                eur_iss_base + idx as u32,
             );
             setup_set.insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1).unwrap();
-            eur_iss_seq += 1;
         }
         let setup_req = CloseLedgerRequest {
             parent_header: l2_seq.clone(),

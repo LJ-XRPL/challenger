@@ -411,7 +411,7 @@ mod tests {
             buf[1] = (i >> 8) as u8;
             let mut hasher = Sha512::new();
             hasher.update(HashPrefix::InnerNode.as_bytes());
-            hasher.update(&buf);
+            hasher.update(buf);
             let d = hasher.finalize();
             acc2 ^= d[0];
         }

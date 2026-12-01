@@ -1495,6 +1495,7 @@ mod tests {
             .unwrap();
         }
 
+        let pings_sent = AtomicU64::new(0);
         process_buffered_frames(
             peer_id,
             peer_pk,
@@ -1504,6 +1505,7 @@ mod tests {
             &write_tx,
             &event_tx,
             &table,
+            &pings_sent,
             &mut peer_sd_rx,
             &mut mgr_sd_rx,
             true,
@@ -1611,6 +1613,7 @@ mod tests {
             .encode_frame(&mut buf1)
             .unwrap();
         }
+        let pings_sent = AtomicU64::new(0);
         process_buffered_frames(
             PeerId(1),
             pk1,
@@ -1620,6 +1623,7 @@ mod tests {
             &wtx1,
             &event_tx,
             &table,
+            &pings_sent,
             &mut psd1_rx,
             &mut msd_rx,
             true,
@@ -1701,6 +1705,7 @@ mod tests {
             &wtx2,
             &event_tx,
             &table,
+            &pings_sent,
             &mut psd2_rx,
             &mut msd_rx,
             true,

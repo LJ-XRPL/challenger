@@ -22,7 +22,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
-use crate::arena::{Arena, ArenaSnapshot, SlabMeta, NIL};
+use crate::arena::{Arena, ArenaSnapshot, Slab, SlabMeta, NIL};
 use crate::error::FlatStateError;
 use crate::journal::{sync_dir, FLAG_RANGE_DROPPED, FLAG_UNDO_DROPPED, KIND_BULK_START};
 use crate::log::Loc;
