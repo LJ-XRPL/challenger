@@ -31,7 +31,6 @@ use openssl::ssl::{
 use openssl::x509::{X509Name, X509};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_openssl::SslStream;
@@ -39,8 +38,9 @@ use xrpl_crypto::{sha512_half, Hash256, KeyType, NodePrivateKey, NodePublicKey, 
 use xrpl_overlay::{
     perform_outbound_handshake, ripple_epoch_now, sign_session_cookie, tls_finished_session_cookie,
     HandshakeConfig, NodeEvent, NodeStatus, OverlayConfig, OverlayError, OverlayEvent,
-    OverlayHandle, OverlayManager, PeerMessage, PeerState, PingType, TMGetLedger, TMLedgerData,
-    TMLedgerInfoType, TMLedgerType, TMPing, TMProposeSet, TMStatusChange, TransportMode,
+    OverlayEventReceiver, OverlayHandle, OverlayManager, PeerMessage, PeerState, PingType,
+    TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerType, TMPing, TMProposeSet,
+    TMStatusChange, TransportMode,
 };
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 
@@ -58,7 +58,7 @@ async fn start_node_with_mode(
     network_id: Option<u32>,
     mode: TransportMode,
     static_plain_cookie: bool,
-) -> (OverlayHandle, mpsc::Receiver<OverlayEvent>) {
+) -> (OverlayHandle, OverlayEventReceiver) {
     let (pk, sk) = make_node_keys(passphrase);
     let mut cfg = OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap());
     cfg.network_id = network_id;
@@ -69,7 +69,7 @@ async fn start_node_with_mode(
     OverlayManager::start(cfg).await.unwrap()
 }
 
-async fn recv_until<F, T>(rx: &mut mpsc::Receiver<OverlayEvent>, mut pred: F) -> T
+async fn recv_until<F, T>(rx: &mut OverlayEventReceiver, mut pred: F) -> T
 where
     F: FnMut(OverlayEvent) -> Option<T>,
 {

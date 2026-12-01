@@ -121,6 +121,170 @@ pub enum OverlayEvent {
     },
 }
 
+impl OverlayEvent {
+    /// Returns `true` when this event belongs on the high-priority consensus/control lane.
+    ///
+    /// Peer lifecycle events (`PeerConnected`, `PeerDisconnected`) and consensus/topology
+    /// messages (`ProposeSet`, `Validation`, `Manifests`, `StatusChange`,
+    /// `ValidatorListCollection`, `Endpoints`) are routed to the priority lane so bulk
+    /// traffic (`Transaction`, `LedgerData`, `GetLedger`, `HaveTransactionSet`, etc.)
+    /// cannot cause head-of-line blocking.
+    #[must_use]
+    pub fn is_priority(&self) -> bool {
+        match self {
+            Self::PeerConnected(_) | Self::PeerDisconnected { .. } => true,
+            Self::Message { message, .. } => matches!(
+                message,
+                PeerMessage::ProposeSet(_)
+                    | PeerMessage::Validation(_)
+                    | PeerMessage::Manifests(_)
+                    | PeerMessage::StatusChange(_)
+                    | PeerMessage::ValidatorListCollection(_)
+                    | PeerMessage::Endpoints(_)
+            ),
+        }
+    }
+}
+
+/// Internal two-lane sender splitting priority consensus/control events from bulk traffic.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayEventSender {
+    priority_tx: mpsc::Sender<OverlayEvent>,
+    bulk_tx: mpsc::Sender<OverlayEvent>,
+}
+
+impl OverlayEventSender {
+    pub(crate) fn channel(
+        priority_capacity: usize,
+        bulk_capacity: usize,
+    ) -> (Self, OverlayEventReceiver) {
+        let (priority_tx, priority_rx) = mpsc::channel(priority_capacity);
+        let (bulk_tx, bulk_rx) = mpsc::channel(bulk_capacity);
+        (
+            Self {
+                priority_tx,
+                bulk_tx,
+            },
+            OverlayEventReceiver {
+                priority_rx,
+                bulk_rx,
+                priority_closed: false,
+                bulk_closed: false,
+            },
+        )
+    }
+
+    pub(crate) fn sender_for(&self, event: &OverlayEvent) -> &mpsc::Sender<OverlayEvent> {
+        if event.is_priority() {
+            &self.priority_tx
+        } else {
+            &self.bulk_tx
+        }
+    }
+}
+
+/// Two-lane receiver for [`OverlayEvent`]s returned by [`crate::OverlayManager::start`].
+///
+/// Always drains consensus-critical and peer-lifecycle events (the priority lane)
+/// before bulk traffic (`Transaction`, `LedgerData`, `GetLedger`, `HaveTransactionSet`, etc.).
+#[derive(Debug)]
+pub struct OverlayEventReceiver {
+    priority_rx: mpsc::Receiver<OverlayEvent>,
+    bulk_rx: mpsc::Receiver<OverlayEvent>,
+    priority_closed: bool,
+    bulk_closed: bool,
+}
+
+impl OverlayEventReceiver {
+    /// Receives the next [`OverlayEvent`], strictly preferring the priority lane over
+    /// the bulk lane whenever both have ready events.
+    ///
+    /// Returns `None` once both lanes have closed and been completely drained.
+    /// This method is cancel-safe and may be used directly inside `tokio::select!`.
+    pub async fn recv(&mut self) -> Option<OverlayEvent> {
+        // Fast path: drain any already-queued priority event before touching the bulk lane.
+        if !self.priority_closed {
+            match self.priority_rx.try_recv() {
+                Ok(ev) => return Some(ev),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.priority_closed = true;
+                }
+            }
+        }
+
+        loop {
+            match (self.priority_closed, self.bulk_closed) {
+                (true, true) => return None,
+                (false, true) => match self.priority_rx.recv().await {
+                    Some(ev) => return Some(ev),
+                    None => {
+                        self.priority_closed = true;
+                        return None;
+                    }
+                },
+                (true, false) => match self.bulk_rx.recv().await {
+                    Some(ev) => return Some(ev),
+                    None => {
+                        self.bulk_closed = true;
+                        return None;
+                    }
+                },
+                (false, false) => {
+                    tokio::select! {
+                        biased;
+                        ev = self.priority_rx.recv() => match ev {
+                            Some(ev) => return Some(ev),
+                            None => self.priority_closed = true,
+                        },
+                        ev = self.bulk_rx.recv() => match ev {
+                            Some(ev) => return Some(ev),
+                            None => self.bulk_closed = true,
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attempts to receive the next queued [`OverlayEvent`] without blocking,
+    /// draining the priority lane before the bulk lane.
+    pub fn try_recv(&mut self) -> Result<OverlayEvent, mpsc::error::TryRecvError> {
+        if !self.priority_closed {
+            match self.priority_rx.try_recv() {
+                Ok(ev) => return Ok(ev),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.priority_closed = true;
+                }
+            }
+        }
+        if !self.bulk_closed {
+            match self.bulk_rx.try_recv() {
+                Ok(ev) => return Ok(ev),
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    return Err(mpsc::error::TryRecvError::Empty);
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.bulk_closed = true;
+                }
+            }
+        }
+        if self.priority_closed && self.bulk_closed {
+            Err(mpsc::error::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::error::TryRecvError::Empty)
+        }
+    }
+
+    /// Closes both underlying lanes, preventing further events from being enqueued
+    /// while still allowing already-buffered events to be drained.
+    pub fn close(&mut self) {
+        self.priority_rx.close();
+        self.bulk_rx.close();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PeerTable {
     pub(crate) next_id: u64,
@@ -194,7 +358,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) ping_interval: Duration,
     pub(crate) ping_timeout: Duration,
     pub(crate) write_queue_capacity: usize,
-    pub(crate) event_tx: mpsc::Sender<OverlayEvent>,
+    pub(crate) event_tx: OverlayEventSender,
     pub(crate) table: Arc<RwLock<PeerTable>>,
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
 }
@@ -274,7 +438,7 @@ async fn run_peer_session<S>(
     mut shutdown_rx: watch::Receiver<bool>,
     mut manager_shutdown_rx: watch::Receiver<bool>,
     ready_rx: oneshot::Receiver<()>,
-    event_tx: mpsc::Sender<OverlayEvent>,
+    event_tx: OverlayEventSender,
     table: Arc<RwLock<PeerTable>>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -485,7 +649,7 @@ async fn finish_peer_session(
     reason: String,
     info: &Arc<RwLock<PeerInfo>>,
     table: &Arc<RwLock<PeerTable>>,
-    event_tx: &mpsc::Sender<OverlayEvent>,
+    event_tx: &OverlayEventSender,
     shutdown_rx: &mut watch::Receiver<bool>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     mut writer_task: JoinHandle<()>,
@@ -523,23 +687,25 @@ async fn finish_peer_session(
     .await;
 }
 
-/// Reserves a slot in `event_tx` and sends `event`, cancelling immediately if either
-/// shutdown watch fires. If `try_on_shutdown` is true, attempts a non-blocking `try_send`
-/// when cancelled by shutdown. Returns `true` if `event` was sent.
+/// Reserves a slot in the appropriate lane of `event_tx` (priority vs bulk) and sends
+/// `event`, cancelling immediately if either shutdown watch fires. If `try_on_shutdown`
+/// is true, attempts a non-blocking `try_send` when cancelled by shutdown. Returns `true`
+/// if `event` was sent.
 pub(crate) async fn send_event_or_shutdown(
-    event_tx: &mpsc::Sender<OverlayEvent>,
+    event_tx: &OverlayEventSender,
     event: OverlayEvent,
     mut peer_shutdown_rx: Option<&mut watch::Receiver<bool>>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     try_on_shutdown: bool,
 ) -> bool {
+    let lane_tx = event_tx.sender_for(&event);
     let mut event = Some(event);
     loop {
         let peer_down = peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow());
         if peer_down || *manager_shutdown_rx.borrow() {
             if try_on_shutdown {
                 if let Some(ev) = event.take() {
-                    return event_tx.try_send(ev).is_ok();
+                    return lane_tx.try_send(ev).is_ok();
                 }
             }
             return false;
@@ -555,7 +721,7 @@ pub(crate) async fn send_event_or_shutdown(
                 if changed.is_err() || peer_shutdown_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
                     if try_on_shutdown {
                         if let Some(ev) = event.take() {
-                            return event_tx.try_send(ev).is_ok();
+                            return lane_tx.try_send(ev).is_ok();
                         }
                     }
                     return false;
@@ -565,13 +731,13 @@ pub(crate) async fn send_event_or_shutdown(
                 if changed.is_err() || *manager_shutdown_rx.borrow() {
                     if try_on_shutdown {
                         if let Some(ev) = event.take() {
-                            return event_tx.try_send(ev).is_ok();
+                            return lane_tx.try_send(ev).is_ok();
                         }
                     }
                     return false;
                 }
             }
-            permit = event_tx.reserve() => {
+            permit = lane_tx.reserve() => {
                 if let Ok(permit) = permit {
                     if let Some(ev) = event.take() {
                         permit.send(ev);
@@ -592,7 +758,7 @@ async fn process_buffered_frames(
     pending_ping: &mut Option<(u32, Instant)>,
     info: &Arc<RwLock<PeerInfo>>,
     write_tx: &mpsc::Sender<Bytes>,
-    event_tx: &mpsc::Sender<OverlayEvent>,
+    event_tx: &OverlayEventSender,
     table: &Arc<RwLock<PeerTable>>,
     shutdown_rx: &mut watch::Receiver<bool>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
@@ -703,4 +869,242 @@ fn next_ping_cookie() -> u32 {
     let key = SecretKey::random();
     let bytes = key.as_bytes();
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{
+        TMEndpoints, TMGetLedger, TMHaveTransactionSet, TMLedgerData, TMLedgerInfoType,
+        TMManifests, TMProposeSet, TMStatusChange, TMTransaction, TMValidation,
+        TMValidatorListCollection, TransactionStatus, TxSetStatus,
+    };
+    use xrpl_crypto::{KeyType, Seed};
+
+    fn test_pubkey() -> NodePublicKey {
+        Seed::from_passphrase("overlay-priority-test")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+    }
+
+    fn make_tx_event(pk: NodePublicKey, tag: u8) -> OverlayEvent {
+        OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::Transaction(TMTransaction {
+                raw_transaction: vec![tag],
+                status: TransactionStatus::TsNew,
+                receive_timestamp: None,
+                deferred: None,
+            }),
+        }
+    }
+
+    fn make_ledger_data_event(pk: NodePublicKey, seq: u32) -> OverlayEvent {
+        OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::LedgerData(TMLedgerData {
+                ledger_hash: Hash256::ZERO,
+                ledger_seq: seq,
+                info_type: TMLedgerInfoType::LiBase,
+                nodes: Vec::new(),
+                request_cookie: None,
+                error: None,
+            }),
+        }
+    }
+
+    fn make_proposal_event(pk: NodePublicKey, propose_seq: u32) -> OverlayEvent {
+        OverlayEvent::Message {
+            peer_id: PeerId(2),
+            public_key: pk,
+            message: PeerMessage::ProposeSet(TMProposeSet {
+                propose_seq,
+                current_tx_hash: Hash256::ZERO,
+                node_pub_key: pk.as_bytes().to_vec(),
+                close_time: 100,
+                signature: vec![0xAA],
+                previous_ledger: Hash256::ZERO,
+                checked_signature: None,
+                added_transactions: Vec::new(),
+                removed_transactions: Vec::new(),
+                hops: None,
+            }),
+        }
+    }
+
+    fn make_validation_event(pk: NodePublicKey, tag: u8) -> OverlayEvent {
+        OverlayEvent::Message {
+            peer_id: PeerId(2),
+            public_key: pk,
+            message: PeerMessage::Validation(TMValidation {
+                validation: vec![tag],
+                checked_signature: None,
+                hops: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn priority_events_preempt_packed_bulk_lane() {
+        let pk = test_pubkey();
+        let bulk_cap = 16;
+        let (tx, mut rx) = OverlayEventSender::channel(16, bulk_cap);
+        let (_mgr_shutdown_tx, mut mgr_shutdown_rx) = watch::channel(false);
+
+        // Completely saturate the bulk lane with Transaction and LedgerData events.
+        for i in 0..bulk_cap {
+            let ev = if i % 2 == 0 {
+                make_tx_event(pk, i as u8)
+            } else {
+                make_ledger_data_event(pk, i as u32)
+            };
+            assert!(!ev.is_priority());
+            let sent = send_event_or_shutdown(&tx, ev, None, &mut mgr_shutdown_rx, false).await;
+            assert!(sent, "bulk slot {i} should be accepted");
+        }
+
+        // Bulk lane is now completely full: a non-blocking try_send must report Full.
+        assert!(tx
+            .sender_for(&make_tx_event(pk, 99))
+            .try_send(make_tx_event(pk, 99))
+            .is_err());
+
+        // Even with a packed bulk lane, ProposeSet and Validation must enqueue immediately
+        // on the priority lane without blocking.
+        let prop = make_proposal_event(pk, 7);
+        let val = make_validation_event(pk, 0x42);
+        assert!(prop.is_priority());
+        assert!(val.is_priority());
+
+        let prop_sent = tokio::time::timeout(
+            Duration::from_millis(100),
+            send_event_or_shutdown(&tx, prop.clone(), None, &mut mgr_shutdown_rx, false),
+        )
+        .await
+        .expect("ProposeSet must not block behind full bulk lane");
+        assert!(prop_sent);
+
+        let val_sent = tokio::time::timeout(
+            Duration::from_millis(100),
+            send_event_or_shutdown(&tx, val.clone(), None, &mut mgr_shutdown_rx, false),
+        )
+        .await
+        .expect("Validation must not block behind full bulk lane");
+        assert!(val_sent);
+
+        // recv() must deliver the priority events FIRST, ahead of all 16 packed bulk events.
+        let first = rx.recv().await.expect("expected ProposeSet first");
+        assert_eq!(first, prop);
+
+        let second = rx.recv().await.expect("expected Validation second");
+        assert_eq!(second, val);
+
+        // Remaining 16 events are the bulk events in FIFO order.
+        for i in 0..bulk_cap {
+            let ev = rx.recv().await.expect("expected bulk event");
+            assert!(!ev.is_priority());
+            if i % 2 == 0 {
+                assert_eq!(ev, make_tx_event(pk, i as u8));
+            } else {
+                assert_eq!(ev, make_ledger_data_event(pk, i as u32));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lane_classification_and_try_recv_ordering() {
+        let pk = test_pubkey();
+
+        // Priority variants.
+        assert!(OverlayEvent::PeerDisconnected {
+            peer_id: PeerId(1),
+            public_key: Some(pk),
+            reason: "closed".to_owned(),
+        }
+        .is_priority());
+        assert!(OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::Manifests(TMManifests {
+                list: Vec::new(),
+                history: None,
+            }),
+        }
+        .is_priority());
+        assert!(OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::StatusChange(TMStatusChange {
+                new_status: None,
+                new_event: None,
+                ledger_seq: None,
+                ledger_hash: None,
+                ledger_hash_previous: None,
+                network_time: None,
+                first_seq: None,
+                last_seq: None,
+            }),
+        }
+        .is_priority());
+        assert!(OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::ValidatorListCollection(TMValidatorListCollection {
+                version: 2,
+                manifest: Vec::new(),
+                blobs: Vec::new(),
+            }),
+        }
+        .is_priority());
+        assert!(OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::Endpoints(TMEndpoints {
+                version: 2,
+                endpoints_v2: Vec::new(),
+            }),
+        }
+        .is_priority());
+
+        // Bulk variants.
+        assert!(!OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::GetLedger(TMGetLedger {
+                itype: TMLedgerInfoType::LiBase,
+                ltype: None,
+                ledger_hash: None,
+                ledger_seq: None,
+                node_ids: Vec::new(),
+                request_cookie: None,
+                query_type: None,
+                query_depth: None,
+            }),
+        }
+        .is_priority());
+        assert!(!OverlayEvent::Message {
+            peer_id: PeerId(1),
+            public_key: pk,
+            message: PeerMessage::HaveTransactionSet(TMHaveTransactionSet {
+                status: TxSetStatus::TsHave,
+                hash: Hash256::ZERO,
+            }),
+        }
+        .is_priority());
+
+        // Verify try_recv drains priority before bulk, and closing sender drains remaining events.
+        let (tx, mut rx) = OverlayEventSender::channel(8, 8);
+        let bulk = make_tx_event(pk, 1);
+        let prio = make_proposal_event(pk, 42);
+        tx.sender_for(&bulk).try_send(bulk.clone()).unwrap();
+        tx.sender_for(&prio).try_send(prio.clone()).unwrap();
+        drop(tx);
+
+        assert_eq!(rx.try_recv().unwrap(), prio);
+        assert_eq!(rx.try_recv().unwrap(), bulk);
+        assert!(rx.recv().await.is_none());
+    }
 }
