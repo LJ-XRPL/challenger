@@ -234,6 +234,44 @@ if [[ ! -x "${BIN_PATH}" ]]; then
   exit 1
 fi
 
+fetch_bootstrap_ledger_hash() {
+  local net="$1"
+  local urls=()
+  case "${net}" in
+    mainnet)
+      urls=("https://xrplcluster.com/" "https://s1.ripple.com:51234/")
+      ;;
+    testnet)
+      urls=("https://s.altnet.rippletest.net:51234/")
+      ;;
+    devnet)
+      urls=("https://s.devnet.rippletest.net:51234/")
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+
+  local payload='{"method":"ledger","params":[{"ledger_index":"validated"}]}'
+  local url resp hash
+  for url in "${urls[@]}"; do
+    resp=""
+    if command -v curl >/dev/null 2>&1; then
+      resp="$(curl -fsS --max-time 8 -H 'Content-Type: application/json' -d "${payload}" "${url}" 2>/dev/null || true)"
+    elif command -v python3 >/dev/null 2>&1; then
+      resp="$(python3 -c "import urllib.request; req=urllib.request.Request('${url}', data=b'${payload}', headers={'Content-Type':'application/json'}); print(urllib.request.urlopen(req, timeout=8).read().decode())" 2>/dev/null || true)"
+    fi
+    if [[ -n "${resp}" ]]; then
+      hash="$(printf '%s' "${resp}" | sed -n 's/.*"ledger_hash"[[:space:]]*:[[:space:]]*"\([0-9A-Fa-f]\{64\}\)".*/\1/p' | head -n 1)"
+      if [[ "${#hash}" -eq 64 ]]; then
+        printf '%s' "${hash}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
 write_public_network_cfg() {
   local net="$1"
   local dir="$2"
@@ -242,6 +280,7 @@ write_public_network_cfg() {
   local ips_block=""
   local vl_site=""
   local vl_key=""
+  local bootstrap_hash=""
 
   case "${net}" in
     mainnet)
@@ -263,6 +302,13 @@ write_public_network_cfg() {
       vl_key="EDBB54B0D9AEE071BB37784AF5A9E7CC49AC7A0EFCE868C54532BCB966B9CFC13B"
       ;;
   esac
+
+  echo "Fetching latest validated ${net} ledger hash for [bootstrap_ledger]..."
+  bootstrap_hash="$(fetch_bootstrap_ledger_hash "${net}" || true)"
+  if [[ -z "${bootstrap_hash}" ]]; then
+    echo "Error: could not fetch validated ledger hash for ${net} (check network connectivity)" >&2
+    exit 1
+  fi
 
   mkdir -p "${dir}/db"
   if [[ "${FORCE_INIT}" -eq 1 ]]; then
@@ -298,6 +344,9 @@ ${dir}/debug.log
 [network_id]
 ${net_id}
 
+[bootstrap_ledger]
+${bootstrap_hash}
+
 [ips]
 ${ips_block}
 
@@ -307,7 +356,7 @@ ${vl_site}
 [validator_list_keys]
 ${vl_key}
 EOF
-  echo "Initialized ${net} node config at ${cfg} (online_delete=${ONLINE_DELETE})"
+  echo "Initialized ${net} node config at ${cfg} (bootstrap=${bootstrap_hash}, online_delete=${ONLINE_DELETE})"
 }
 
 NEED_INIT=0
@@ -400,8 +449,6 @@ launch_node() {
   else
     if [[ -f "${node_dir}/db/validated.dat" || -f "${node_dir}/db/journal.log" ]]; then
       run_args+=(--load)
-    else
-      run_args+=(--start)
     fi
     run_args+=(--net --online-delete "${ONLINE_DELETE}")
   fi

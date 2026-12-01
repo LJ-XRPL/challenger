@@ -1084,18 +1084,36 @@ impl ConsensusEngine {
             .register_ledger_header(header.clone());
         self.maybe_emit_ledger_validated(hash, seq, &mut actions);
 
-        if self.mode == ConsensusMode::WrongLedger && hash == self.prev_ledger_id {
-            info!(%hash, seq, "acquired preferred ledger; switching from WrongLedger to SwitchedLedger");
-            self.open_pseudo_txs.clear();
-            actions.push(ConsensusAction::SwitchedLedger(header.clone()));
-            self.start_round_internal(
-                now_s,
-                now_mono_ms,
-                hash,
-                header,
-                ConsensusMode::SwitchedLedger,
-                &mut actions,
-            );
+        if self.mode == ConsensusMode::WrongLedger {
+            if hash == self.prev_ledger_id {
+                info!(%hash, seq, "acquired preferred ledger; switching from WrongLedger to SwitchedLedger");
+                self.open_pseudo_txs.clear();
+                actions.push(ConsensusAction::SwitchedLedger(header.clone()));
+                self.start_round_internal(
+                    now_s,
+                    now_mono_ms,
+                    hash,
+                    header,
+                    ConsensusMode::SwitchedLedger,
+                    &mut actions,
+                );
+            } else if seq > self.prev_ledger.ledger_seq
+                && self.validation_tracker.is_quorum_met(&hash)
+            {
+                // Advance our local base ledger along the UNL-validated chain even if
+                // `prev_ledger_id` moved ahead while this download was in flight, so the
+                // next acquisition is a small delta instead of staying stuck on a stale base.
+                info!(
+                    %hash,
+                    seq,
+                    prev_seq = self.prev_ledger.ledger_seq,
+                    preferred = %self.prev_ledger_id,
+                    "acquired newer UNL-validated ledger during WrongLedger; advancing base LCL"
+                );
+                self.open_pseudo_txs.clear();
+                self.prev_ledger = header.clone();
+                actions.push(ConsensusAction::SwitchedLedger(header));
+            }
         }
 
         actions
@@ -2951,5 +2969,87 @@ mod tests {
             .iter()
             .any(|a| matches!(a, ConsensusAction::RelayProposal(_))));
         assert_eq!(engine.peer_proposals().len(), 1);
+    }
+
+    #[test]
+    fn wrong_ledger_advances_base_on_newer_quorum_validated_ledger() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("wl-advance-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let l1 = make_genesis();
+        let l2 = LedgerHeader {
+            ledger_seq: 10,
+            parent_hash: [0x19; 32],
+            account_hash: [0x22; 32],
+            hash: [0x22; 32],
+            ..LedgerHeader::default()
+        };
+        let l3 = LedgerHeader {
+            ledger_seq: 11,
+            parent_hash: l2.hash,
+            account_hash: [0x33; 32],
+            hash: [0x33; 32],
+            ..LedgerHeader::default()
+        };
+
+        let cfg = ConsensusConfig {
+            trusted_unl: unl,
+            ..ConsensusConfig::default()
+        };
+        let mut engine = ConsensusEngine::new(cfg, l1, 100, 0);
+
+        let send_vals = |eng: &mut ConsensusEngine, seq: u32, hash: Hash256, t: u32| {
+            for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+                let v = SignedValidation::build_and_sign(
+                    &ValidationPayload {
+                        ledger_seq: seq,
+                        ledger_hash: hash,
+                        signing_time: t,
+                        is_full: true,
+                        consensus_hash: None,
+                        close_time: Some(t),
+                        cookie: Some(idx as u64 + 1),
+                        validated_hash: None,
+                        load_fee: None,
+                        server_version: None,
+                        base_fee_drops: None,
+                        reserve_base_drops: None,
+                        reserve_increment_drops: None,
+                        amendments: None,
+                    },
+                    pk,
+                    sk,
+                )
+                .unwrap();
+                let _ = eng.peer_validation(t, v);
+            }
+        };
+
+        // Quorum validates l2 (seq 10), then moves on to l3 (seq 11) before l2 finishes downloading.
+        send_vals(&mut engine, 10, l2.hash256(), 101);
+        let _ = engine.timer_entry(101, 1_000);
+        assert_eq!(engine.mode(), ConsensusMode::WrongLedger);
+
+        send_vals(&mut engine, 11, l3.hash256(), 104);
+        let _ = engine.timer_entry(104, 4_000);
+        assert_eq!(engine.mode(), ConsensusMode::WrongLedger);
+
+        // l2 arrives after preferred already moved to l3: must advance base LCL to l2
+        // and emit SwitchedLedger(l2) while remaining in WrongLedger for l3.
+        let acts_l2 = engine.on_ledger_acquired(105, 5_000, l2.clone());
+        assert_eq!(engine.mode(), ConsensusMode::WrongLedger);
+        assert_eq!(engine.prev_ledger().ledger_seq, 10);
+        assert!(acts_l2
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l2.hash256())));
+
+        // Now l3 arrives quickly (tiny delta from l2): exits WrongLedger -> SwitchedLedger.
+        let acts_l3 = engine.on_ledger_acquired(106, 6_000, l3.clone());
+        assert_eq!(engine.mode(), ConsensusMode::SwitchedLedger);
+        assert_eq!(engine.prev_ledger().ledger_seq, 11);
+        assert!(acts_l3
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l3.hash256())));
     }
 }
