@@ -2367,6 +2367,127 @@ impl LedgerManager {
     }
 }
 
+/// Extracts Bonneville `RecordCache` keys to prefetch in parallel before Pass 1 execution.
+///
+/// Covers singleton ledger metadata (`FeeSettings`, `Amendments`, short `LedgerHashes` skip list),
+/// sender/destination `AccountRoot`s, optional `SignerList`/`Ticket`/`Offer` entries, IOU issuer
+/// `AccountRoot`s and `RippleState` trustlines (`Amount`, `Amount2`, `SendMax`, `TakerPays`,
+/// `TakerGets`, `LimitAmount`), `OwnerDir` roots for `OfferCreate`/`TrustSet`, and `AMM` pool
+/// entries (`Asset`, `Asset2`).
+fn collect_block_stm_prefetch_keys<'a, I>(tx_objs: I) -> Vec<[u8; 32]>
+where
+    I: IntoIterator<Item = &'a STObject>,
+{
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    keys.push(Keylet::fees().key.0);
+    keys.push(Keylet::amendments().key.0);
+    keys.push(Keylet::skip_list().key.0);
+
+    for tx_obj in tx_objs {
+        extract_tx_prefetch_keys(tx_obj, &mut keys);
+    }
+
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn extract_tx_prefetch_keys(tx_obj: &STObject, keys: &mut Vec<[u8; 32]>) {
+    let acct = tx_obj.get_account(&sf::ACCOUNT);
+    let dest = tx_obj.get_account(&sf::DESTINATION);
+
+    if let Some(a) = acct {
+        keys.push(Keylet::account(&a).key.0);
+        if tx_obj.get(&sf::SIGNERS).is_some() {
+            keys.push(Keylet::signers(&a).key.0);
+        }
+        if let Some(ticket_seq) = tx_obj.get_u32(&sf::TICKET_SEQUENCE) {
+            keys.push(Keylet::ticket(&a, ticket_seq).key.0);
+        }
+        if let Some(offer_seq) = tx_obj.get_u32(&sf::OFFER_SEQUENCE) {
+            keys.push(Keylet::offer(&a, offer_seq).key.0);
+        }
+    }
+    if let Some(d) = dest {
+        keys.push(Keylet::account(&d).key.0);
+    }
+
+    let push_iou_keys = |keys: &mut Vec<[u8; 32]>,
+                         currency: &xrpl_codec::Currency,
+                         issuer: &AccountId,
+                         acct: Option<AccountId>,
+                         dest: Option<AccountId>| {
+        keys.push(Keylet::account(issuer).key.0);
+        if let Some(a) = acct {
+            if &a != issuer {
+                keys.push(Keylet::ripple_state(&a, issuer, currency).key.0);
+            }
+        }
+        if let Some(d) = dest {
+            if &d != issuer {
+                keys.push(Keylet::ripple_state(&d, issuer, currency).key.0);
+            }
+        }
+    };
+
+    let push_amount_iou = |keys: &mut Vec<[u8; 32]>, field: &xrpl_codec::SField| {
+        if let Some(xrpl_codec::STAmount::Iou {
+            currency, issuer, ..
+        }) = tx_obj.get_amount(field)
+        {
+            push_iou_keys(keys, &currency, &issuer, acct, dest);
+        }
+    };
+
+    let tx_type = tx_obj
+        .get_u16(&sf::TRANSACTION_TYPE)
+        .and_then(TransactionType::from_u16);
+
+    match tx_type {
+        Some(TransactionType::Payment) => {
+            push_amount_iou(keys, &sf::AMOUNT);
+            push_amount_iou(keys, &sf::SEND_MAX);
+        }
+        Some(TransactionType::OfferCreate) => {
+            if let Some(a) = acct {
+                keys.push(Keylet::owner_dir(&a).key.0);
+            }
+            push_amount_iou(keys, &sf::TAKER_PAYS);
+            push_amount_iou(keys, &sf::TAKER_GETS);
+        }
+        Some(TransactionType::TrustSet) => {
+            if let Some(a) = acct {
+                keys.push(Keylet::owner_dir(&a).key.0);
+            }
+            push_amount_iou(keys, &sf::LIMIT_AMOUNT);
+        }
+        Some(
+            TransactionType::AMMDeposit
+            | TransactionType::AMMWithdraw
+            | TransactionType::AMMCreate
+            | TransactionType::AMMVote
+            | TransactionType::AMMBid
+            | TransactionType::AMMDelete
+            | TransactionType::AMMClawback,
+        ) => {
+            push_amount_iou(keys, &sf::AMOUNT);
+            push_amount_iou(keys, &sf::AMOUNT2);
+            if let (Some(asset1), Some(asset2)) = (
+                tx_obj.get_issue(&sf::ASSET),
+                tx_obj.get_issue(&sf::ASSET2),
+            ) {
+                keys.push(Keylet::amm(&asset1, &asset2).key.0);
+                for asset in [&asset1, &asset2] {
+                    if let xrpl_codec::Issue::Iou { currency, issuer } = asset {
+                        push_iou_keys(keys, currency, issuer, acct, None);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Off-loop ledger close job prepared on the consensus event loop and executed on a
 /// blocking worker thread so transaction execution, Merkle root hashing, and Bonneville
 /// flat-state application never stall the main `NodeRuntime` event loop.
@@ -2423,7 +2544,8 @@ impl CloseLedgerJob {
             const LEDGER_RETRY_PASSES: usize = 1;
             const PARALLEL_PREVERIFY_THRESHOLD: usize = 16;
             const PARALLEL_BLOCK_STM_THRESHOLD: usize = 16;
-            const BLOCK_STM_WINDOW_SIZE: usize = 32;
+            const BLOCK_STM_WINDOW_SIZE: usize = 64;
+            const BLOCK_STM_MAX_WAVES: usize = 4;
 
             update_skip_list(&mut view, &req.parent_header)
                 .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
@@ -2452,11 +2574,35 @@ impl CloseLedgerJob {
             }
 
             struct SpeculativeExec {
+                base_cursor: usize,
                 res: xrpl_tx_engine::ApplyResult,
                 read_keys: BTreeSet<Hash256>,
                 delta: Vec<(Hash256, Option<STObject>)>,
                 drops_burned: u64,
-                used_succ: bool,
+            }
+
+            enum SpecSlot {
+                /// Not yet speculatively executed (or deferred due to same-sender in an earlier wave).
+                Pending,
+                /// Speculatively executed against `view` state at `base_cursor`.
+                Executed(SpeculativeExec),
+                /// Must execute sequentially when `cursor` reaches it (e.g. `used_succ` or error).
+                ForceSequential,
+            }
+
+            fn is_spec_invalidated(
+                spec: &SpeculativeExec,
+                last_write_cursor: &HashMap<Hash256, usize>,
+            ) -> bool {
+                spec.read_keys.iter().any(|k| {
+                    last_write_cursor
+                        .get(k)
+                        .is_some_and(|&w| w >= spec.base_cursor)
+                }) || spec.delta.iter().any(|(k, _)| {
+                    last_write_cursor
+                        .get(k)
+                        .is_some_and(|&w| w >= spec.base_cursor)
+                })
             }
 
             fn is_block_stm_barrier(tx_obj: &STObject) -> bool {
@@ -2566,21 +2712,14 @@ impl CloseLedgerJob {
                 }
             }
 
-            // Parallel Bonneville RecordCache prefetch before Pass 1: warm sender and
-            // destination AccountRoots concurrently across rayon workers.
+            // Parallel Bonneville RecordCache prefetch before Pass 1: warm AccountRoots,
+            // IOU trustlines, AMM pools, owner dirs, and singleton metadata concurrently
+            // across rayon workers before speculative execution begins.
             if allow_parallel && remaining.len() >= PARALLEL_BLOCK_STM_THRESHOLD {
                 if let Some(flat_snap) = &flat_snap_opt {
-                    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(remaining.len() * 2);
-                    for ptx in &remaining {
-                        if let Some(acct) = ptx.tx_obj.get_account(&sf::ACCOUNT) {
-                            keys.push(Keylet::account(&acct).key.0);
-                        }
-                        if let Some(dest) = ptx.tx_obj.get_account(&sf::DESTINATION) {
-                            keys.push(Keylet::account(&dest).key.0);
-                        }
-                    }
-                    keys.sort_unstable();
-                    keys.dedup();
+                    let keys = collect_block_stm_prefetch_keys(
+                        remaining.iter().map(|ptx| ptx.tx_obj.as_ref()),
+                    );
                     if !keys.is_empty() {
                         use rayon::prelude::*;
                         keys.par_iter().for_each(|k| {
@@ -2658,82 +2797,160 @@ impl CloseLedgerJob {
                             continue;
                         }
 
-                        let base_overlay = view.snapshot_overlay();
-                        let base_drops = view.header().drops;
+                        let win_len = win_end - win_start;
+                        let mut cursor = 0usize;
+                        let mut waves_run = 0usize;
+                        let mut last_write_cursor: HashMap<Hash256, usize> = HashMap::new();
+                        let mut spec_slots: Vec<SpecSlot> =
+                            (0..win_len).map(|_| SpecSlot::Pending).collect();
+                        let tx_senders: Vec<Option<AccountId>> = remaining_slots
+                            [win_start..win_end]
+                            .iter()
+                            .map(|slot| {
+                                slot.as_ref()
+                                    .and_then(|ptx| ptx.tx_obj.get_account(&sf::ACCOUNT))
+                            })
+                            .collect();
 
-                        let spec_results: Vec<Option<SpeculativeExec>> = {
-                            use rayon::prelude::*;
-                            remaining_slots[win_start..win_end]
-                                .par_iter()
-                                .map(|slot| {
-                                    let ptx = slot.as_ref()?;
-                                    let read_tracker = Arc::new(Mutex::new(BTreeSet::new()));
-                                    let succ_tracker = Arc::new(AtomicBool::new(false));
-                                    let mut spec_view = view.fork_speculative(
-                                        Arc::clone(&base_overlay),
-                                        Arc::clone(&read_tracker),
-                                        Arc::clone(&succ_tracker),
-                                    );
-                                    let flags = if ptx.sig_preverified {
-                                        base_flags | ApplyFlags::PREVERIFIED_SIG
-                                    } else {
-                                        base_flags
-                                    };
-                                    let res = engine
-                                        .apply_precomputed(
-                                            &mut spec_view,
-                                            &ptx.tx_obj,
-                                            ptx.tx_id,
-                                            Some(ptx.raw_tx),
-                                            flags,
-                                        )
-                                        .ok()?;
-                                    let used_succ = succ_tracker.load(Ordering::Relaxed);
-                                    let read_keys = read_tracker.lock().ok()?.clone();
-                                    let delta = spec_view.take_speculative_delta();
-                                    let drops_burned =
-                                        base_drops.saturating_sub(spec_view.header().drops);
-                                    Some(SpeculativeExec {
-                                        res,
-                                        read_keys,
-                                        delta,
-                                        drops_burned,
-                                        used_succ,
-                                    })
-                                })
-                                .collect()
-                        };
-
-                        let mut committed_written_keys: HashSet<Hash256> = HashSet::new();
                         view.set_write_tracking(true);
 
-                        for (offset, spec_opt) in spec_results.into_iter().enumerate() {
-                            let ptx = remaining_slots[win_start + offset]
+                        while cursor < win_len {
+                            let cursor_needs_exec = match &spec_slots[cursor] {
+                                SpecSlot::Pending => true,
+                                SpecSlot::Executed(spec) => {
+                                    is_spec_invalidated(spec, &last_write_cursor)
+                                }
+                                SpecSlot::ForceSequential => false,
+                            };
+
+                            if cursor_needs_exec && waves_run < BLOCK_STM_MAX_WAVES {
+                                // Selectively schedule only pending or invalidated suffix txs
+                                // whose sender is not already claimed by an earlier uncommitted
+                                // tx in this window, preserving all still-valid speculative results.
+                                let mut wave_indices: Vec<usize> =
+                                    Vec::with_capacity(win_len - cursor);
+                                let mut wave_senders: HashSet<AccountId> = HashSet::new();
+                                for j in cursor..win_len {
+                                    let needs_exec = match &spec_slots[j] {
+                                        SpecSlot::Pending => true,
+                                        SpecSlot::Executed(spec) => {
+                                            is_spec_invalidated(spec, &last_write_cursor)
+                                        }
+                                        SpecSlot::ForceSequential => false,
+                                    };
+                                    if !needs_exec {
+                                        if let Some(acct) = tx_senders[j] {
+                                            wave_senders.insert(acct);
+                                        }
+                                        continue;
+                                    }
+                                    if let Some(acct) = tx_senders[j] {
+                                        if !wave_senders.insert(acct) {
+                                            spec_slots[j] = SpecSlot::Pending;
+                                            continue;
+                                        }
+                                    }
+                                    wave_indices.push(j);
+                                }
+
+                                if wave_indices.len() >= 2 {
+                                    waves_run += 1;
+                                    let base_overlay = view.snapshot_overlay();
+                                    let base_drops = view.header().drops;
+                                    let base_cursor = cursor;
+
+                                    let wave_results: Vec<(usize, SpecSlot)> = {
+                                        use rayon::prelude::*;
+                                        wave_indices
+                                            .par_iter()
+                                            .map(|&j| {
+                                                let Some(ptx) =
+                                                    remaining_slots[win_start + j].as_ref()
+                                                else {
+                                                    return (j, SpecSlot::ForceSequential);
+                                                };
+                                                let read_tracker =
+                                                    Arc::new(Mutex::new(BTreeSet::new()));
+                                                let succ_tracker =
+                                                    Arc::new(AtomicBool::new(false));
+                                                let mut spec_view = view.fork_speculative(
+                                                    Arc::clone(&base_overlay),
+                                                    Arc::clone(&read_tracker),
+                                                    Arc::clone(&succ_tracker),
+                                                );
+                                                let flags = if ptx.sig_preverified {
+                                                    base_flags | ApplyFlags::PREVERIFIED_SIG
+                                                } else {
+                                                    base_flags
+                                                };
+                                                let Ok(res) = engine.apply_precomputed(
+                                                    &mut spec_view,
+                                                    &ptx.tx_obj,
+                                                    ptx.tx_id,
+                                                    Some(ptx.raw_tx),
+                                                    flags,
+                                                ) else {
+                                                    return (j, SpecSlot::ForceSequential);
+                                                };
+                                                if succ_tracker.load(Ordering::Relaxed) {
+                                                    return (j, SpecSlot::ForceSequential);
+                                                }
+                                                let Ok(read_keys) =
+                                                    read_tracker.lock().map(|g| g.clone())
+                                                else {
+                                                    return (j, SpecSlot::ForceSequential);
+                                                };
+                                                let delta = spec_view.take_speculative_delta();
+                                                let drops_burned = base_drops
+                                                    .saturating_sub(spec_view.header().drops);
+                                                let consistent = if res.applied {
+                                                    res.meta.is_some()
+                                                } else {
+                                                    delta.is_empty() && drops_burned == 0
+                                                };
+                                                if !consistent {
+                                                    return (j, SpecSlot::ForceSequential);
+                                                }
+                                                (
+                                                    j,
+                                                    SpecSlot::Executed(SpeculativeExec {
+                                                        base_cursor,
+                                                        res,
+                                                        read_keys,
+                                                        delta,
+                                                        drops_burned,
+                                                    }),
+                                                )
+                                            })
+                                            .collect()
+                                    };
+
+                                    for (j, slot) in wave_results {
+                                        spec_slots[j] = slot;
+                                    }
+                                }
+                            }
+
+                            let ptx = remaining_slots[win_start + cursor]
                                 .take()
                                 .expect("slot present");
-                            let can_commit = spec_opt.as_ref().is_some_and(|spec| {
-                                !spec.used_succ
-                                    && !view.tx_exists(&ptx.tx_id)
-                                    && !spec
-                                        .read_keys
-                                        .iter()
-                                        .any(|k| committed_written_keys.contains(k))
-                                    && !spec
-                                        .delta
-                                        .iter()
-                                        .any(|(k, _)| committed_written_keys.contains(k))
-                                    && if spec.res.applied {
-                                        spec.res.meta.is_some()
-                                    } else {
-                                        spec.delta.is_empty() && spec.drops_burned == 0
-                                    }
-                            });
+                            let slot =
+                                std::mem::replace(&mut spec_slots[cursor], SpecSlot::Pending);
+                            let can_commit = match &slot {
+                                SpecSlot::Executed(spec) => {
+                                    !view.tx_exists(&ptx.tx_id)
+                                        && !is_spec_invalidated(spec, &last_write_cursor)
+                                }
+                                SpecSlot::Pending | SpecSlot::ForceSequential => false,
+                            };
 
                             if can_commit {
-                                let spec = spec_opt.expect("can_commit implies Some");
+                                let SpecSlot::Executed(spec) = slot else {
+                                    unreachable!("can_commit implies Executed");
+                                };
                                 if spec.res.applied {
                                     for (k, _) in &spec.delta {
-                                        committed_written_keys.insert(*k);
+                                        last_write_cursor.insert(*k, cursor);
                                     }
                                     let meta = spec.res.meta.expect("checked is_some");
                                     view.commit_speculative_tx(
@@ -2768,9 +2985,11 @@ impl CloseLedgerJob {
                                     &mut changes,
                                 )?;
                                 for k in view.drain_tracked_writes() {
-                                    committed_written_keys.insert(k);
+                                    last_write_cursor.insert(k, cursor);
                                 }
                             }
+
+                            cursor += 1;
                         }
 
                         view.set_write_tracking(false);
@@ -4810,6 +5029,563 @@ mod tests {
 
         assert!(res_seq.applied_txs.len() >= 60);
         assert_eq!(res_seq.retried_txs.len(), 2);
+
+        // Bit-for-bit ledger header & outcome equality
+        assert_eq!(res_par.header.hash, res_seq.header.hash);
+        assert_eq!(res_par.header.account_hash, res_seq.header.account_hash);
+        assert_eq!(res_par.header.tx_hash, res_seq.header.tx_hash);
+        assert_eq!(res_par.header.drops, res_seq.header.drops);
+        assert_eq!(res_par.applied_txs, res_seq.applied_txs);
+        assert_eq!(res_par.failed_txs, res_seq.failed_txs);
+        assert_eq!(res_par.retried_txs, res_seq.retried_txs);
+
+        // Bit-for-bit equality of every single tx + TxMeta blob in tx_map
+        let tx_map_seq = prep_seq.expect("seq prepared").tx_map;
+        let tx_map_par = prep_par.expect("par prepared").tx_map;
+        let leaves_seq: Vec<([u8; 32], Vec<u8>)> =
+            tx_map_seq.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+        let leaves_par: Vec<([u8; 32], Vec<u8>)> =
+            tx_map_par.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+        assert_eq!(leaves_par.len(), res_seq.applied_txs.len());
+        assert_eq!(leaves_par, leaves_seq);
+
+        let _ = std::fs::remove_dir_all(dir_seq);
+        let _ = std::fs::remove_dir_all(dir_par);
+    }
+
+    #[test]
+    fn block_stm_prefetch_extracts_trustlines_amm_and_singletons() {
+        let acct = |label: &str| {
+            Seed::from_passphrase(label)
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+                .0
+                .account_id()
+        };
+        let alice = acct("prefetch_alice");
+        let bob = acct("prefetch_bob");
+        let carol = acct("prefetch_carol");
+        let usd_issuer = acct("prefetch_usd_issuer");
+        let eur_issuer = acct("prefetch_eur_issuer");
+        let usd = xrpl_codec::Currency::from_bytes([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'U', b'S', b'D', 0, 0, 0, 0, 0,
+        ]);
+        let eur = xrpl_codec::Currency::from_bytes([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'E', b'U', b'R', 0, 0, 0, 0, 0,
+        ]);
+
+        // 1) Cross-currency IOU Payment (Amount=USD, SendMax=EUR) + TicketSequence
+        let mut pay = STObject::new();
+        pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        pay.set_account(sf::ACCOUNT, alice).unwrap();
+        pay.set_account(sf::DESTINATION, bob).unwrap();
+        pay.set_amount(
+            sf::AMOUNT,
+            xrpl_codec::STAmount::iou_from_u64(50, 0, false, usd, usd_issuer).unwrap(),
+        )
+        .unwrap();
+        pay.set_amount(
+            sf::SEND_MAX,
+            xrpl_codec::STAmount::iou_from_u64(60, 0, false, eur, eur_issuer).unwrap(),
+        )
+        .unwrap();
+        pay.set_u32(sf::TICKET_SEQUENCE, 7).unwrap();
+
+        // 2) OfferCreate (TakerPays=USD, TakerGets=EUR) + OfferSequence
+        let mut offer = STObject::new();
+        offer
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
+        offer.set_account(sf::ACCOUNT, carol).unwrap();
+        offer
+            .set_amount(
+                sf::TAKER_PAYS,
+                xrpl_codec::STAmount::iou_from_u64(10, 0, false, usd, usd_issuer).unwrap(),
+            )
+            .unwrap();
+        offer
+            .set_amount(
+                sf::TAKER_GETS,
+                xrpl_codec::STAmount::iou_from_u64(12, 0, false, eur, eur_issuer).unwrap(),
+            )
+            .unwrap();
+        offer.set_u32(sf::OFFER_SEQUENCE, 42).unwrap();
+
+        // 3) TrustSet (LimitAmount=USD)
+        let mut trust = STObject::new();
+        trust
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+            .unwrap();
+        trust.set_account(sf::ACCOUNT, bob).unwrap();
+        trust
+            .set_amount(
+                sf::LIMIT_AMOUNT,
+                xrpl_codec::STAmount::iou_from_u64(1_000, 0, false, usd, usd_issuer).unwrap(),
+            )
+            .unwrap();
+
+        // 4) AMMDeposit (Asset=XRP, Asset2=USD)
+        let asset_xrp = xrpl_codec::Issue::Xrp;
+        let asset_usd = xrpl_codec::Issue::Iou {
+            currency: usd,
+            issuer: usd_issuer,
+        };
+        let mut amm_dep = STObject::new();
+        amm_dep
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AMMDeposit as u16)
+            .unwrap();
+        amm_dep.set_account(sf::ACCOUNT, alice).unwrap();
+        amm_dep.set_issue(sf::ASSET, asset_xrp).unwrap();
+        amm_dep.set_issue(sf::ASSET2, asset_usd).unwrap();
+        amm_dep
+            .set_amount(
+                sf::AMOUNT,
+                xrpl_codec::STAmount::iou_from_u64(25, 0, false, usd, usd_issuer).unwrap(),
+            )
+            .unwrap();
+
+        // 5) AMMWithdraw (Asset=USD, Asset2=EUR)
+        let asset_eur = xrpl_codec::Issue::Iou {
+            currency: eur,
+            issuer: eur_issuer,
+        };
+        let mut amm_wd = STObject::new();
+        amm_wd
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AMMWithdraw as u16)
+            .unwrap();
+        amm_wd.set_account(sf::ACCOUNT, carol).unwrap();
+        amm_wd.set_issue(sf::ASSET, asset_usd).unwrap();
+        amm_wd.set_issue(sf::ASSET2, asset_eur).unwrap();
+
+        let keys = collect_block_stm_prefetch_keys([&pay, &offer, &trust, &amm_dep, &amm_wd]);
+        let key_set: HashSet<[u8; 32]> = keys.iter().copied().collect();
+        assert_eq!(key_set.len(), keys.len(), "keys must be deduplicated");
+
+        // Singleton metadata
+        assert!(key_set.contains(&Keylet::fees().key.0));
+        assert!(key_set.contains(&Keylet::amendments().key.0));
+        assert!(key_set.contains(&Keylet::skip_list().key.0));
+
+        // Accounts + issuers
+        for a in [alice, bob, carol, usd_issuer, eur_issuer] {
+            assert!(key_set.contains(&Keylet::account(&a).key.0));
+        }
+
+        // Trustlines (Amount, SendMax, TakerPays, TakerGets, LimitAmount, AMM assets)
+        assert!(key_set.contains(&Keylet::ripple_state(&alice, &usd_issuer, &usd).key.0));
+        assert!(key_set.contains(&Keylet::ripple_state(&bob, &usd_issuer, &usd).key.0));
+        assert!(key_set.contains(&Keylet::ripple_state(&alice, &eur_issuer, &eur).key.0));
+        assert!(key_set.contains(&Keylet::ripple_state(&bob, &eur_issuer, &eur).key.0));
+        assert!(key_set.contains(&Keylet::ripple_state(&carol, &usd_issuer, &usd).key.0));
+        assert!(key_set.contains(&Keylet::ripple_state(&carol, &eur_issuer, &eur).key.0));
+
+        // AMM pools
+        assert!(key_set.contains(&Keylet::amm(&asset_xrp, &asset_usd).key.0));
+        assert!(key_set.contains(&Keylet::amm(&asset_usd, &asset_eur).key.0));
+
+        // Owner dirs, Offer, Ticket
+        assert!(key_set.contains(&Keylet::owner_dir(&carol).key.0));
+        assert!(key_set.contains(&Keylet::owner_dir(&bob).key.0));
+        assert!(key_set.contains(&Keylet::offer(&carol, 42).key.0));
+        assert!(key_set.contains(&Keylet::ticket(&alice, 7).key.0));
+    }
+
+    #[test]
+    fn block_stm_high_contention_multi_wave_matches_sequential_bit_for_bit() {
+        let dir_seq = temp_dir("block_stm_hc_seq");
+        let dir_par = temp_dir("block_stm_hc_par");
+
+        let make_mgr = |dir: &Path| {
+            let ini = format!(
+                "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+                dir.display(),
+                dir.display()
+            );
+            let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+            cfg.start_fresh = true;
+            cfg.standalone = true;
+            let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+            assert!(mgr.has_bonneville());
+            mgr
+        };
+
+        let mut mgr_seq = make_mgr(&dir_seq);
+        let mut mgr_par = make_mgr(&dir_par);
+
+        let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let gen_id = gen_pk.account_id();
+
+        let sign_raw = |mut tx: STObject,
+                        pk: &xrpl_crypto::AccountPublicKey,
+                        sk: &xrpl_crypto::AccountPrivateKey|
+         -> (Hash256, Vec<u8>) {
+            tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+                .unwrap();
+            sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+            let raw = serialize(&tx).unwrap();
+            let id = transaction_id(&tx).unwrap();
+            (id, raw)
+        };
+
+        let make_xrp_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, src_id).unwrap();
+            tx.set_account(sf::DESTINATION, dst_id).unwrap();
+            tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+                .unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx
+        };
+
+        let make_iou_payment =
+            |src_id: AccountId, dst_id: AccountId, amount: xrpl_codec::STAmount, seq: u32| {
+                let mut tx = STObject::new();
+                tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                    .unwrap();
+                tx.set_account(sf::ACCOUNT, src_id).unwrap();
+                tx.set_account(sf::DESTINATION, dst_id).unwrap();
+                tx.set_amount(sf::AMOUNT, amount).unwrap();
+                tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                    .unwrap();
+                tx.set_u32(sf::SEQUENCE, seq).unwrap();
+                tx
+            };
+
+        let make_trust_set = |acct: AccountId,
+                              limit: xrpl_codec::STAmount,
+                              seq: u32| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, acct).unwrap();
+            tx.set_amount(sf::LIMIT_AMOUNT, limit).unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx
+        };
+
+        let make_offer_create = |acct: AccountId,
+                                 taker_pays: xrpl_codec::STAmount,
+                                 taker_gets: xrpl_codec::STAmount,
+                                 seq: u32| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, acct).unwrap();
+            tx.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+            tx.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx
+        };
+
+        let usd = xrpl_codec::Currency::from_bytes([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'U', b'S', b'D', 0, 0, 0, 0, 0,
+        ]);
+        let eur = xrpl_codec::Currency::from_bytes([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'E', b'U', b'R', 0, 0, 0, 0, 0,
+        ]);
+
+        // 50 funded accounts + 2 IOU issuers + 1 hot hub destination + 25 disjoint destinations.
+        let accounts: Vec<_> = (0..50u32)
+            .map(|i| {
+                Seed::from_passphrase(&format!("hc_acct_{i}"))
+                    .derive_account_keypair(KeyType::Secp256k1)
+                    .unwrap()
+            })
+            .collect();
+        let (usd_pk, usd_sk) = Seed::from_passphrase("hc_usd_issuer")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let usd_id = usd_pk.account_id();
+        let (eur_pk, eur_sk) = Seed::from_passphrase("hc_eur_issuer")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let eur_id = eur_pk.account_id();
+        let (hub_pk, hub_sk) = Seed::from_passphrase("hc_hot_hub")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let hub_id = hub_pk.account_id();
+        let disjoint_dsts: Vec<AccountId> = (0..25u32)
+            .map(|i| {
+                Seed::from_passphrase(&format!("hc_disjoint_dst_{i}"))
+                    .derive_account_keypair(KeyType::Secp256k1)
+                    .unwrap()
+                    .0
+                    .account_id()
+            })
+            .collect();
+
+        // Ledger 2: fund all accounts, issuers, and hot hub.
+        let mut fund_set = TxSet::new();
+        let mut gen_seq = 1u32;
+        for (pk, _) in &accounts {
+            let tx = make_xrp_payment(gen_id, pk.account_id(), 200_000_000, gen_seq);
+            fund_set.insert_raw(sign_raw(tx, &gen_pk, &gen_sk).1).unwrap();
+            gen_seq += 1;
+        }
+        for id in [usd_id, eur_id, hub_id] {
+            let tx = make_xrp_payment(gen_id, id, 200_000_000, gen_seq);
+            fund_set.insert_raw(sign_raw(tx, &gen_pk, &gen_sk).1).unwrap();
+            gen_seq += 1;
+        }
+        let fund_req = CloseLedgerRequest {
+            parent_header: mgr_seq.lcl_snapshot().unwrap().header,
+            ordered_txs: canonical_tx_order(&fund_set).unwrap(),
+            tx_set: fund_set,
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let l2_seq = mgr_seq.close_ledger(&fund_req).unwrap();
+        let l2_par = mgr_par.close_ledger(&fund_req).unwrap();
+        assert_eq!(l2_seq.hash, l2_par.hash);
+
+        let acct_seq = |mgr: &LedgerManager, hdr: &LedgerHeader, id: &AccountId| -> u32 {
+            let snap = mgr.flat_snapshot_for(hdr).unwrap();
+            let raw = snap
+                .get(&Keylet::account(id).key.0)
+                .unwrap()
+                .expect("account exists");
+            STObject::from_bytes(&raw)
+                .unwrap()
+                .get_u32(&sf::SEQUENCE)
+                .unwrap()
+        };
+
+        // Ledger 3: establish USD & EUR trustlines on accounts[0..20] + hub, and issue initial IOU balances.
+        let mut setup_set = TxSet::new();
+        let base_s = acct_seq(&mgr_seq, &l2_seq, &accounts[0].0.account_id());
+        for (pk, sk) in &accounts[0..20] {
+            let ts_usd = make_trust_set(
+                pk.account_id(),
+                xrpl_codec::STAmount::iou_from_u64(10_000, 0, false, usd, usd_id).unwrap(),
+                base_s,
+            );
+            setup_set.insert_raw(sign_raw(ts_usd, pk, sk).1).unwrap();
+            let ts_eur = make_trust_set(
+                pk.account_id(),
+                xrpl_codec::STAmount::iou_from_u64(10_000, 0, false, eur, eur_id).unwrap(),
+                base_s + 1,
+            );
+            setup_set.insert_raw(sign_raw(ts_eur, pk, sk).1).unwrap();
+        }
+        {
+            let hub_s = acct_seq(&mgr_seq, &l2_seq, &hub_id);
+            let ts_usd = make_trust_set(
+                hub_id,
+                xrpl_codec::STAmount::iou_from_u64(100_000, 0, false, usd, usd_id).unwrap(),
+                hub_s,
+            );
+            setup_set.insert_raw(sign_raw(ts_usd, &hub_pk, &hub_sk).1).unwrap();
+            let ts_eur = make_trust_set(
+                hub_id,
+                xrpl_codec::STAmount::iou_from_u64(100_000, 0, false, eur, eur_id).unwrap(),
+                hub_s + 1,
+            );
+            setup_set.insert_raw(sign_raw(ts_eur, &hub_pk, &hub_sk).1).unwrap();
+        }
+        let mut usd_iss_seq = acct_seq(&mgr_seq, &l2_seq, &usd_id);
+        let mut eur_iss_seq = acct_seq(&mgr_seq, &l2_seq, &eur_id);
+        for (pk, _) in &accounts[0..15] {
+            let dst = pk.account_id();
+            let p_usd = make_iou_payment(
+                usd_id,
+                dst,
+                xrpl_codec::STAmount::iou_from_u64(500, 0, false, usd, usd_id).unwrap(),
+                usd_iss_seq,
+            );
+            setup_set.insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1).unwrap();
+            usd_iss_seq += 1;
+
+            let p_eur = make_iou_payment(
+                eur_id,
+                dst,
+                xrpl_codec::STAmount::iou_from_u64(500, 0, false, eur, eur_id).unwrap(),
+                eur_iss_seq,
+            );
+            setup_set.insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1).unwrap();
+            eur_iss_seq += 1;
+        }
+        let setup_req = CloseLedgerRequest {
+            parent_header: l2_seq.clone(),
+            ordered_txs: canonical_tx_order(&setup_set).unwrap(),
+            tx_set: setup_set,
+            close_time: 110,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let l3_seq = mgr_seq.close_ledger(&setup_req).unwrap();
+        let l3_par = mgr_par.close_ledger(&setup_req).unwrap();
+        assert_eq!(l3_seq.hash, l3_par.hash);
+
+        // Ledger 4: high-contention 114-tx batch spanning multiple 64-tx windows and waves:
+        // - 20 multi-wave same-sender chains (accounts[20..24], 5 txs each)
+        // - 20 IOU Payments (USD & EUR) from accounts[0..10] -> hub & issuers (hot trustlines)
+        // - 16 hot-destination XRP Payments from accounts[24..40] -> hub
+        // - 25 completely disjoint XRP Payments from accounts[25..50] -> disjoint_dsts[0..25]
+        //   (accounts[25..40] use seq+1 after their hub payment, accounts[40..50] use seq+0)
+        // - 12 crossing OfferCreates (USD/XRP & EUR/XRP)
+        // - 10 TrustSet limit updates on accounts[10..20]
+        // - 6 issuer IOU Payments (3 USD + 3 EUR) -> accounts[15..18]
+        // - 5 terPRE_SEQ retry cases
+        let mut tx_set = TxSet::new();
+
+        // 1) 20 multi-wave same-sender chains (4 accounts x 5 sequential txs)
+        for (pk, sk) in &accounts[20..24] {
+            let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+            for offset in 0..5u32 {
+                let tx = make_xrp_payment(pk.account_id(), hub_id, 500_000, s0 + offset);
+                tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+            }
+        }
+
+        // 2) 20 IOU Payments (USD + EUR) contending on hot hub & issuers
+        for (pk, sk) in &accounts[0..10] {
+            let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+            let tx_usd = make_iou_payment(
+                pk.account_id(),
+                hub_id,
+                xrpl_codec::STAmount::iou_from_u64(10, 0, false, usd, usd_id).unwrap(),
+                s0,
+            );
+            tx_set.insert_raw(sign_raw(tx_usd, pk, sk).1).unwrap();
+            let tx_eur = make_iou_payment(
+                pk.account_id(),
+                hub_id,
+                xrpl_codec::STAmount::iou_from_u64(10, 0, false, eur, eur_id).unwrap(),
+                s0 + 1,
+            );
+            tx_set.insert_raw(sign_raw(tx_eur, pk, sk).1).unwrap();
+        }
+
+        // 3) 16 hot-destination XRP Payments -> hub
+        for (pk, sk) in &accounts[24..40] {
+            let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+            let tx = make_xrp_payment(pk.account_id(), hub_id, 1_000_000, s0);
+            tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+        }
+
+        // 4) 25 disjoint-destination XRP Payments
+        for (idx, (&dst, (pk, sk))) in disjoint_dsts
+            .iter()
+            .zip(accounts[25..50].iter())
+            .enumerate()
+        {
+            let acct_idx = 25 + idx;
+            let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+            let seq = if acct_idx < 40 { s0 + 1 } else { s0 };
+            let tx = make_xrp_payment(pk.account_id(), dst, 20_000_000, seq);
+            tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+        }
+
+        // 5) 12 crossing OfferCreates (USD/XRP & EUR/XRP)
+        for (pk, sk) in &accounts[10..16] {
+            let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+            let tx = make_offer_create(
+                pk.account_id(),
+                xrpl_codec::STAmount::iou_from_u64(15, 0, false, usd, usd_id).unwrap(),
+                xrpl_codec::STAmount::xrp(5_000_000).unwrap(),
+                s0,
+            );
+            tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+        }
+        let mut usd_s = acct_seq(&mgr_seq, &l3_seq, &usd_id);
+        let mut eur_s = acct_seq(&mgr_seq, &l3_seq, &eur_id);
+        for _ in 0..3 {
+            let tx = make_offer_create(
+                usd_id,
+                xrpl_codec::STAmount::xrp(5_000_000).unwrap(),
+                xrpl_codec::STAmount::iou_from_u64(15, 0, false, usd, usd_id).unwrap(),
+                usd_s,
+            );
+            tx_set.insert_raw(sign_raw(tx, &usd_pk, &usd_sk).1).unwrap();
+            usd_s += 1;
+
+            let tx2 = make_offer_create(
+                eur_id,
+                xrpl_codec::STAmount::xrp(5_000_000).unwrap(),
+                xrpl_codec::STAmount::iou_from_u64(15, 0, false, eur, eur_id).unwrap(),
+                eur_s,
+            );
+            tx_set.insert_raw(sign_raw(tx2, &eur_pk, &eur_sk).1).unwrap();
+            eur_s += 1;
+        }
+
+        // 6) 10 TrustSet limit updates on accounts[10..20]
+        for (offset, (pk, sk)) in accounts[10..20].iter().enumerate() {
+            let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+            let seq = if offset < 6 { s0 + 1 } else { s0 };
+            let tx = make_trust_set(
+                pk.account_id(),
+                xrpl_codec::STAmount::iou_from_u64(25_000, 0, false, usd, usd_id).unwrap(),
+                seq,
+            );
+            tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+        }
+
+        // 7) 6 issuer IOU Payments -> accounts[15..18]
+        for (pk, _) in &accounts[15..18] {
+            let dst = pk.account_id();
+            let p_usd = make_iou_payment(
+                usd_id,
+                dst,
+                xrpl_codec::STAmount::iou_from_u64(50, 0, false, usd, usd_id).unwrap(),
+                usd_s,
+            );
+            tx_set.insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1).unwrap();
+            usd_s += 1;
+
+            let p_eur = make_iou_payment(
+                eur_id,
+                dst,
+                xrpl_codec::STAmount::iou_from_u64(50, 0, false, eur, eur_id).unwrap(),
+                eur_s,
+            );
+            tx_set.insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1).unwrap();
+            eur_s += 1;
+        }
+
+        // 8) 5 terPRE_SEQ retry cases
+        for (pk, sk) in &accounts[45..50] {
+            let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+            let tx = make_xrp_payment(pk.account_id(), hub_id, 100_000, s0 + 5);
+            tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+        }
+
+        let ordered_txs = canonical_tx_order(&tx_set).unwrap();
+        assert_eq!(ordered_txs.len(), 114);
+
+        let req = CloseLedgerRequest {
+            parent_header: l3_seq.clone(),
+            tx_set,
+            ordered_txs,
+            close_time: 120,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+
+        let (res_seq, prep_seq) = mgr_seq
+            .close_ledger_deferred_with_mode(&req, false)
+            .unwrap();
+        let (res_par, prep_par) = mgr_par
+            .close_ledger_deferred_with_mode(&req, true)
+            .unwrap();
+
+        assert_eq!(res_seq.applied_txs.len(), 109);
+        assert_eq!(res_seq.retried_txs.len(), 5);
 
         // Bit-for-bit ledger header & outcome equality
         assert_eq!(res_par.header.hash, res_seq.header.hash);
