@@ -314,6 +314,10 @@ pub struct TMProposeSet {
     pub removed_transactions: Vec<Hash256>,
     /// Deprecated relay hop count (`field 12`).
     pub hops: Option<u32>,
+    /// Local runtime hint set by the per-peer reader task after verifying the `PRP\0`
+    /// cryptographic signature against `node_pub_key`. Never serialized on the wire.
+    #[serde(skip)]
+    pub sig_preverified: bool,
 }
 
 impl TMProposeSet {
@@ -378,6 +382,7 @@ impl TMProposeSet {
             }
         };
         self.signature = sig.into_bytes();
+        self.sig_preverified = false;
         Ok(())
     }
 
@@ -479,6 +484,7 @@ impl ProtoMessage for TMProposeSet {
             added_transactions,
             removed_transactions,
             hops,
+            sig_preverified: false,
         })
     }
 }
@@ -492,6 +498,10 @@ pub struct TMValidation {
     pub checked_signature: Option<bool>,
     /// Deprecated hop count (`field 3`).
     pub hops: Option<u32>,
+    /// Local runtime hint set by the per-peer reader task after verifying the `VAL\0`
+    /// cryptographic signature. Never serialized on the wire.
+    #[serde(skip)]
+    pub sig_preverified: bool,
 }
 
 impl TMValidation {
@@ -545,6 +555,7 @@ impl ProtoMessage for TMValidation {
             validation: validation.ok_or_else(|| missing_field("TMValidation", "validation"))?,
             checked_signature,
             hops,
+            sig_preverified: false,
         })
     }
 }

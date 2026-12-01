@@ -999,6 +999,7 @@ impl NodeRuntime {
                         validation: val.raw_bytes.clone(),
                         checked_signature: Some(true),
                         hops: Some(0),
+                        sig_preverified: false,
                     };
                     if self
                         .overlay
@@ -1116,6 +1117,7 @@ impl NodeRuntime {
                 }
             }
             PeerMessage::ProposeSet(tm_prop) if self.bootstrap.is_none() => {
+                let sig_preverified = tm_prop.sig_preverified;
                 let Ok(pk) = NodePublicKey::from_slice(&tm_prop.node_pub_key) else {
                     return;
                 };
@@ -1139,7 +1141,10 @@ impl NodeRuntime {
                 if !pos_hash.is_zero() {
                     self.sync.add_tx_set_hint(pos_hash, peer_id);
                 }
-                match self.engine.peer_proposal(now_s, peer_prop) {
+                match self
+                    .engine
+                    .peer_proposal_with_preverified(now_s, peer_prop, sig_preverified)
+                {
                     Ok(actions) => self.process_actions_from(actions, Some(peer_id)).await,
                     Err(e) => debug!(?peer_id, error = %e, "ignoring invalid/untrusted proposal"),
                 }
@@ -1149,7 +1154,11 @@ impl NodeRuntime {
                 if !self.seen_validations.insert(key) {
                     return;
                 }
-                let Ok(val) = SignedValidation::from_bytes(&tm_val.validation, now_s) else {
+                let Ok(val) = SignedValidation::from_bytes_with_preverified(
+                    &tm_val.validation,
+                    now_s,
+                    tm_val.sig_preverified,
+                ) else {
                     debug!(?peer_id, "ignoring malformed/invalid TMValidation");
                     return;
                 };
@@ -1541,6 +1550,7 @@ impl NodeRuntime {
                         added_transactions: Vec::new(),
                         removed_transactions: Vec::new(),
                         hops: Some(0),
+                        sig_preverified: false,
                     };
                     let sent = self.overlay.broadcast_proposal(tm_prop).await;
                     self.inc_tx("mtPROPOSE_LEDGER", sent as u64);
@@ -1729,6 +1739,7 @@ impl NodeRuntime {
                         validation: val.raw_bytes.clone(),
                         checked_signature: Some(true),
                         hops: Some(0),
+                        sig_preverified: false,
                     };
                     self.seen_validations.insert(tm_val.key());
                     self.last_self_validation = Some(val);
@@ -1740,6 +1751,7 @@ impl NodeRuntime {
                         validation: val.raw_bytes,
                         checked_signature: Some(true),
                         hops: Some(0),
+                        sig_preverified: false,
                     };
                     let sent = if let Some(pid) = origin_peer {
                         self.overlay
@@ -4303,6 +4315,7 @@ mod tests {
                     validation: signed_val.raw_bytes,
                     checked_signature: Some(true),
                     hops: Some(0),
+                    sig_preverified: false,
                 }),
             )
             .await;
@@ -4330,6 +4343,7 @@ mod tests {
                     added_transactions: Vec::new(),
                     removed_transactions: Vec::new(),
                     hops: Some(0),
+                    sig_preverified: false,
                 }),
             )
             .await;

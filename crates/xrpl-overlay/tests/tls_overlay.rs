@@ -372,6 +372,7 @@ async fn tls_two_and_three_node_handshake_broadcast_ping_and_sync() {
         added_transactions: Vec::new(),
         removed_transactions: Vec::new(),
         hops: None,
+        sig_preverified: false,
     };
     prop.sign(&sk_a, KeyType::Secp256k1).unwrap();
     assert_eq!(node_a.broadcast_proposal(prop.clone()).await, 2);
@@ -392,8 +393,14 @@ async fn tls_two_and_three_node_handshake_broadcast_ping_and_sync() {
         _ => None,
     })
     .await;
-    assert_eq!(prop_b, prop);
-    assert_eq!(prop_c, prop);
+    assert!(prop_b.sig_preverified);
+    assert!(prop_c.sig_preverified);
+    let expected_prop = TMProposeSet {
+        sig_preverified: true,
+        ..prop
+    };
+    assert_eq!(prop_b, expected_prop);
+    assert_eq!(prop_c, expected_prop);
 
     node_b
         .broadcast_status(TMStatusChange {

@@ -176,6 +176,7 @@ impl StatelessProposer {
             added_transactions: Vec::new(),
             removed_transactions: Vec::new(),
             hops: Some(0),
+            sig_preverified: false,
         };
         prop.sign(&self.private_key, self.key_type)
             .map_err(|e| format!("failed to sign TMProposeSet: {e}"))?;

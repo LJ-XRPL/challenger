@@ -758,9 +758,32 @@ impl ConsensusEngine {
     pub fn peer_proposal(
         &mut self,
         now_s: u32,
-        mut peer_pos: PeerProposal,
+        peer_pos: PeerProposal,
     ) -> Result<Vec<ConsensusAction>, ConsensusError> {
-        peer_pos.verify()?;
+        self.peer_proposal_with_preverified(now_s, peer_pos, false)
+    }
+
+    /// Processes an incoming [`PeerProposal`], skipping redundant `PRP\0` cryptographic
+    /// signature verification when `sig_preverified` is `true` (e.g. verified in parallel
+    /// at the P2P peer edge in `xrpl-overlay`).
+    ///
+    /// Always checks `public_key.node_id() == proposal.node_id`, manifest signer mapping,
+    /// and UNL trust.
+    pub fn peer_proposal_with_preverified(
+        &mut self,
+        now_s: u32,
+        mut peer_pos: PeerProposal,
+        sig_preverified: bool,
+    ) -> Result<Vec<ConsensusAction>, ConsensusError> {
+        if sig_preverified {
+            if peer_pos.public_key.node_id() != peer_pos.proposal.node_id {
+                return Err(ConsensusError::InvalidProposal(
+                    "proposal node_id does not match signing public key".to_owned(),
+                ));
+            }
+        } else {
+            peer_pos.verify()?;
+        }
         if let Some(signers) = &self.validator_signers {
             let master =
                 signers
@@ -2876,5 +2899,46 @@ mod tests {
         assert!(acts2.iter().any(
             |a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l4b.hash256())
         ));
+    }
+
+    #[test]
+    fn peer_proposal_rejects_forged_when_not_preverified_and_accepts_preverified() {
+        let (pk, sk) = make_key("preverify-prop");
+        let lcl = make_genesis();
+        let lcl_hash = lcl.hash256();
+        let cfg = ConsensusConfig {
+            trusted_unl: vec![pk],
+            require_trusted_proposals: true,
+            ..ConsensusConfig::default()
+        };
+        let mut engine = ConsensusEngine::new(cfg, lcl, 100, 0);
+
+        let prop = Proposal::new_initial(pk.node_id(), lcl_hash, Hash256([0x33; 32]), 110, 102);
+        let valid = PeerProposal::sign_new(prop, &pk, &sk).unwrap();
+
+        // Forged proposal (mutated close_time) must be rejected when sig_preverified == false.
+        let mut forged = valid.clone();
+        forged.proposal.close_time += 10;
+        assert!(engine.peer_proposal(102, forged.clone()).is_err());
+        assert!(engine
+            .peer_proposal_with_preverified(102, forged, false)
+            .is_err());
+        assert!(engine.peer_proposals().is_empty());
+
+        // Mismatched node_id is still rejected even if sig_preverified == true.
+        let mut bad_id = valid.clone();
+        bad_id.proposal.node_id[0] ^= 0xFF;
+        assert!(engine
+            .peer_proposal_with_preverified(102, bad_id, true)
+            .is_err());
+
+        // Valid preverified proposal is accepted without redundant signature re-verification.
+        let actions = engine
+            .peer_proposal_with_preverified(102, valid, true)
+            .expect("preverified proposal should be accepted");
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::RelayProposal(_))));
+        assert_eq!(engine.peer_proposals().len(), 1);
     }
 }

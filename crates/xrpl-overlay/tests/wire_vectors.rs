@@ -239,6 +239,7 @@ fn all_xrpl_proto_messages_roundtrip() {
             added_transactions: vec![h1],
             removed_transactions: vec![h2],
             hops: Some(1),
+            sig_preverified: false,
         }),
         PeerMessage::StatusChange(TMStatusChange {
             new_status: Some(NodeStatus::NsValidating),
@@ -258,6 +259,7 @@ fn all_xrpl_proto_messages_roundtrip() {
             validation: vec![0xAA; 64],
             checked_signature: Some(true),
             hops: Some(0),
+            sig_preverified: false,
         }),
         PeerMessage::GetObjectByHash(TMGetObjectByHash {
             object_type: ObjectType::OtStateNode,
@@ -349,6 +351,7 @@ fn proposal_validation_and_tx_crypto_roundtrips() {
             added_transactions: Vec::new(),
             removed_transactions: Vec::new(),
             hops: None,
+            sig_preverified: false,
         };
         proposal.sign(&sk, key_type).unwrap();
         assert!(proposal.verify_signature().unwrap());
@@ -378,6 +381,7 @@ fn proposal_validation_and_tx_crypto_roundtrips() {
         validation: val_bytes,
         checked_signature: None,
         hops: None,
+        sig_preverified: false,
     };
     assert!(tm_val.verify_signature().unwrap());
     assert_eq!(

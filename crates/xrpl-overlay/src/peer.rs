@@ -361,6 +361,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) event_tx: OverlayEventSender,
     pub(crate) table: Arc<RwLock<PeerTable>>,
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
+    pub(crate) verify_consensus_signatures: bool,
 }
 
 /// Builds a [`PeerHandle`] and spawns the split reader/writer tasks for an authenticated peer.
@@ -417,12 +418,14 @@ where
         ready_rx,
         args.event_tx,
         args.table,
+        args.verify_consensus_signatures,
     ));
 
     (handle, initial_info, ready_tx, join)
 }
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const MIN_VALIDATION_WIRE_BYTES: usize = 50;
 
 #[allow(clippy::too_many_arguments)]
 async fn run_peer_session<S>(
@@ -440,6 +443,7 @@ async fn run_peer_session<S>(
     ready_rx: oneshot::Receiver<()>,
     event_tx: OverlayEventSender,
     table: Arc<RwLock<PeerTable>>,
+    verify_consensus_signatures: bool,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -523,6 +527,7 @@ async fn run_peer_session<S>(
         &table,
         &mut shutdown_rx,
         &mut manager_shutdown_rx,
+        verify_consensus_signatures,
     )
     .await
     {
@@ -583,6 +588,7 @@ async fn run_peer_session<S>(
                             &table,
                             &mut shutdown_rx,
                             &mut manager_shutdown_rx,
+                            verify_consensus_signatures,
                         ).await {
                             disconnect_reason = reason;
                             break;
@@ -762,6 +768,7 @@ async fn process_buffered_frames(
     table: &Arc<RwLock<PeerTable>>,
     shutdown_rx: &mut watch::Receiver<bool>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
+    verify_consensus_signatures: bool,
 ) -> Result<(), String> {
     loop {
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
@@ -774,12 +781,12 @@ async fn process_buffered_frames(
         };
 
         let (msg_type, payload) = decoded;
-        let msg = match PeerMessage::decode(msg_type, &payload) {
+        let mut msg = match PeerMessage::decode(msg_type, &payload) {
             Ok(m) => m,
             Err(e) => return Err(format!("decode error for {}: {e}", msg_type.name())),
         };
 
-        match &msg {
+        match &mut msg {
             PeerMessage::Ping(ping) => match ping.ping_type {
                 PingType::PtPing => {
                     let pong = PeerMessage::Ping(TMPing {
@@ -833,6 +840,60 @@ async fn process_buffered_frames(
                     }
                     if let Some(prev) = status.ledger_hash_previous {
                         guard.previous_ledger = Some(prev);
+                    }
+                }
+            }
+            PeerMessage::ProposeSet(prop) if verify_consensus_signatures => {
+                match prop.verify_signature() {
+                    Ok(true) => {
+                        prop.sig_preverified = true;
+                    }
+                    Ok(false) => {
+                        tracing::debug!(
+                            %peer_id,
+                            propose_seq = prop.propose_seq,
+                            "dropping TMProposeSet with invalid signature at peer edge"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            %peer_id,
+                            propose_seq = prop.propose_seq,
+                            error = %e,
+                            "dropping malformed TMProposeSet at peer edge"
+                        );
+                        continue;
+                    }
+                }
+            }
+            PeerMessage::Validation(val) if verify_consensus_signatures => {
+                if val.validation.len() < MIN_VALIDATION_WIRE_BYTES {
+                    tracing::debug!(
+                        %peer_id,
+                        len = val.validation.len(),
+                        "dropping short TMValidation at peer edge"
+                    );
+                    continue;
+                }
+                match val.verify_signature() {
+                    Ok(true) => {
+                        val.sig_preverified = true;
+                    }
+                    Ok(false) => {
+                        tracing::debug!(
+                            %peer_id,
+                            "dropping TMValidation with invalid signature at peer edge"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            %peer_id,
+                            error = %e,
+                            "dropping malformed TMValidation at peer edge"
+                        );
+                        continue;
                     }
                 }
             }
@@ -931,6 +992,7 @@ mod tests {
                 added_transactions: Vec::new(),
                 removed_transactions: Vec::new(),
                 hops: None,
+                sig_preverified: false,
             }),
         }
     }
@@ -943,6 +1005,7 @@ mod tests {
                 validation: vec![tag],
                 checked_signature: None,
                 hops: None,
+                sig_preverified: false,
             }),
         }
     }
@@ -1106,5 +1169,201 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), prio);
         assert_eq!(rx.try_recv().unwrap(), bulk);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn peer_edge_drops_invalid_consensus_signatures_and_marks_valid_preverified() {
+        use xrpl_codec::{serialize, sf, sign_validation, STObject};
+
+        let peer_pk = test_pubkey();
+        let peer_id = PeerId(7);
+        let info = Arc::new(RwLock::new(PeerInfo {
+            id: peer_id,
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: PeerDirection::Outbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: PeerState::Active,
+            protocol_version: ProtocolVersion::V2_3,
+            public_key: peer_pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: None,
+            node_status: None,
+            tracking: TrackingState::Unknown,
+            latency: None,
+        }));
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (write_tx, _write_rx) = mpsc::channel::<Bytes>(16);
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(32, 32);
+        let (_peer_sd_tx, mut peer_sd_rx) = watch::channel(false);
+        let (_mgr_sd_tx, mut mgr_sd_rx) = watch::channel(false);
+        let mut pending_ping = None;
+
+        let mut buf = BytesMut::new();
+
+        // 1. Valid + forged TMProposeSet for both Secp256k1 and Ed25519.
+        for (idx, kt) in [KeyType::Secp256k1, KeyType::Ed25519]
+            .into_iter()
+            .enumerate()
+        {
+            let (_pk, sk) = Seed::from_passphrase(&format!("edge-prop-{idx}"))
+                .derive_node_keypair(kt)
+                .unwrap();
+            let mut valid_prop = TMProposeSet {
+                propose_seq: idx as u32,
+                current_tx_hash: Hash256([0x11 + idx as u8; 32]),
+                node_pub_key: Vec::new(),
+                close_time: 750_000_100 + idx as u32,
+                signature: Vec::new(),
+                previous_ledger: Hash256([0x22; 32]),
+                checked_signature: None,
+                added_transactions: Vec::new(),
+                removed_transactions: Vec::new(),
+                hops: None,
+                sig_preverified: false,
+            };
+            valid_prop.sign(&sk, kt).unwrap();
+
+            // Forged: mutate close_time after signing.
+            let mut forged_prop = valid_prop.clone();
+            forged_prop.close_time += 1;
+            PeerMessage::ProposeSet(forged_prop)
+                .encode_frame(&mut buf)
+                .unwrap();
+
+            // Malformed pubkey.
+            let mut bad_pk_prop = valid_prop.clone();
+            bad_pk_prop.node_pub_key = vec![0xFF; 5];
+            PeerMessage::ProposeSet(bad_pk_prop)
+                .encode_frame(&mut buf)
+                .unwrap();
+
+            // Valid proposal.
+            PeerMessage::ProposeSet(valid_prop)
+                .encode_frame(&mut buf)
+                .unwrap();
+        }
+
+        // 2. Short, malformed, forged, and valid TMValidation for Secp256k1 & Ed25519.
+        PeerMessage::Validation(TMValidation {
+            validation: vec![0xAA; 10],
+            checked_signature: None,
+            hops: None,
+            sig_preverified: false,
+        })
+        .encode_frame(&mut buf)
+        .unwrap();
+
+        PeerMessage::Validation(TMValidation {
+            validation: vec![0xFF; 80],
+            checked_signature: None,
+            hops: None,
+            sig_preverified: false,
+        })
+        .encode_frame(&mut buf)
+        .unwrap();
+
+        for (idx, kt) in [KeyType::Secp256k1, KeyType::Ed25519]
+            .into_iter()
+            .enumerate()
+        {
+            let (pk, sk) = Seed::from_passphrase(&format!("edge-val-{idx}"))
+                .derive_node_keypair(kt)
+                .unwrap();
+            let mut val_obj = STObject::new();
+            val_obj
+                .set_u32(sf::LEDGER_SEQUENCE, 500 + idx as u32)
+                .unwrap();
+            val_obj.set_u32(sf::SIGNING_TIME, 750_000_200).unwrap();
+            val_obj
+                .set_h256(sf::LEDGER_HASH, Hash256([0x77 + idx as u8; 32]))
+                .unwrap();
+            sign_validation(&mut val_obj, pk.as_public_key(), sk.as_secret_key()).unwrap();
+
+            // Forged: tamper with ledger sequence after signing.
+            let mut forged_obj = val_obj.clone();
+            forged_obj
+                .set_u32(sf::LEDGER_SEQUENCE, 999 + idx as u32)
+                .unwrap();
+            PeerMessage::Validation(TMValidation {
+                validation: serialize(&forged_obj).unwrap(),
+                checked_signature: None,
+                hops: None,
+                sig_preverified: false,
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+
+            // Valid validation.
+            PeerMessage::Validation(TMValidation {
+                validation: serialize(&val_obj).unwrap(),
+                checked_signature: None,
+                hops: None,
+                sig_preverified: false,
+            })
+            .encode_frame(&mut buf)
+            .unwrap();
+        }
+
+        process_buffered_frames(
+            peer_id,
+            peer_pk,
+            &mut buf,
+            &mut pending_ping,
+            &info,
+            &write_tx,
+            &event_tx,
+            &table,
+            &mut peer_sd_rx,
+            &mut mgr_sd_rx,
+            true,
+        )
+        .await
+        .expect("process_buffered_frames should succeed");
+        drop(event_tx);
+
+        let mut received_props = Vec::new();
+        let mut received_vals = Vec::new();
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                OverlayEvent::Message {
+                    message: PeerMessage::ProposeSet(p),
+                    ..
+                } => received_props.push(p),
+                OverlayEvent::Message {
+                    message: PeerMessage::Validation(v),
+                    ..
+                } => received_vals.push(v),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            received_props.len(),
+            2,
+            "only the 2 valid proposals should pass the peer edge"
+        );
+        for p in &received_props {
+            assert!(
+                p.sig_preverified,
+                "valid proposal must arrive with sig_preverified == true"
+            );
+            assert!(p.verify_signature().unwrap());
+        }
+
+        assert_eq!(
+            received_vals.len(),
+            2,
+            "only the 2 valid validations should pass the peer edge"
+        );
+        for v in &received_vals {
+            assert!(
+                v.sig_preverified,
+                "valid validation must arrive with sig_preverified == true"
+            );
+            assert!(v.verify_signature().unwrap());
+        }
     }
 }

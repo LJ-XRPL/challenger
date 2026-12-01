@@ -634,6 +634,8 @@ pub async fn run_peer_probe(args: &PeerProbeArgs) -> Result<PeerProbeReport, Val
     cfg.transport_mode = TransportMode::Tls;
     cfg.network_id = args.network_id;
     cfg.event_channel_capacity = 16_384;
+    // Peer-probe is a diagnostic wire inspector that explicitly counts invalid signatures.
+    cfg.verify_consensus_signatures = false;
     let (overlay, mut events) = OverlayManager::start(cfg).await?;
 
     let mut probe = Probe {
@@ -1038,6 +1040,7 @@ mod tests {
                             validation,
                             checked_signature: None,
                             hops: None,
+                            sig_preverified: false,
                         })
                         .await;
                 }
@@ -1053,6 +1056,7 @@ mod tests {
                     added_transactions: Vec::new(),
                     removed_transactions: Vec::new(),
                     hops: None,
+                    sig_preverified: false,
                 };
                 proposal.sign(&server_sk, KeyType::Secp256k1).unwrap();
                 feeder.broadcast_proposal(proposal).await;

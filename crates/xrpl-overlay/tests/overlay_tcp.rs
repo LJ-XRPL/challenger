@@ -147,6 +147,7 @@ async fn tcp_three_node_broadcasts_and_status_tracking() {
         added_transactions: Vec::new(),
         removed_transactions: Vec::new(),
         hops: None,
+        sig_preverified: false,
     };
     proposal.sign(&sk_a, KeyType::Secp256k1).unwrap();
     assert_eq!(node_a.broadcast_proposal(proposal.clone()).await, 2);
@@ -167,8 +168,14 @@ async fn tcp_three_node_broadcasts_and_status_tracking() {
         _ => None,
     })
     .await;
-    assert_eq!(prop_b, proposal);
-    assert_eq!(prop_c, proposal);
+    assert!(prop_b.sig_preverified);
+    assert!(prop_c.sig_preverified);
+    let expected_prop = TMProposeSet {
+        sig_preverified: true,
+        ..proposal
+    };
+    assert_eq!(prop_b, expected_prop);
+    assert_eq!(prop_c, expected_prop);
     assert!(prop_b.verify_signature().unwrap());
 
     // 2. Broadcast signed TMValidation from A -> B & C
@@ -181,6 +188,7 @@ async fn tcp_three_node_broadcasts_and_status_tracking() {
         validation: serialize(&val).unwrap(),
         checked_signature: None,
         hops: None,
+        sig_preverified: false,
     };
     assert_eq!(node_a.broadcast_validation(tm_val.clone()).await, 2);
 
@@ -192,6 +200,7 @@ async fn tcp_three_node_broadcasts_and_status_tracking() {
         _ => None,
     })
     .await;
+    assert!(val_b.sig_preverified);
     assert!(val_b.verify_signature().unwrap());
 
     // 3. Broadcast_except skips peer_ab so only C receives the TMTransaction

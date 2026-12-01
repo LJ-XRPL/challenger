@@ -74,6 +74,14 @@ pub struct OverlayConfig {
     /// On a TLS connection the session cookie is derived from the TLS Finished messages
     /// and [`OverlayConfig::shared_cookie`] is ignored.
     pub transport_mode: TransportMode,
+    /// Whether per-peer reader tasks cryptographically verify incoming `TMProposeSet`
+    /// (`PRP\0`) and `TMValidation` (`VAL\0`) signatures in parallel before enqueuing
+    /// them onto the priority event lane (default `true`).
+    ///
+    /// Invalid or malformed signatures are dropped at the peer edge; valid messages are
+    /// delivered with `sig_preverified = true`. Diagnostic tools such as `peer-probe`
+    /// may disable this to inspect raw invalid frames.
+    pub verify_consensus_signatures: bool,
 }
 
 impl OverlayConfig {
@@ -103,6 +111,7 @@ impl OverlayConfig {
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             supported_versions: vec![ProtocolVersion::V2_3, ProtocolVersion::V2_2],
             transport_mode: TransportMode::Plain,
+            verify_consensus_signatures: true,
         }
     }
 
@@ -810,6 +819,7 @@ async fn register_authenticated_peer(
                 event_tx: inner.event_tx.clone(),
                 table: Arc::clone(&inner.table),
                 manager_shutdown_rx: inner.shutdown_tx.subscribe(),
+                verify_consensus_signatures: inner.config.verify_consensus_signatures,
             });
 
         tbl.by_pubkey.insert(initial_info.public_key, peer_id);

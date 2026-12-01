@@ -245,6 +245,20 @@ impl SignedValidation {
 
     /// Parses canonical wire bytes, verifies the `VAL\0` signature, and wraps into [`SignedValidation`].
     pub fn from_bytes(bytes: &[u8], seen_time: u32) -> Result<Self, ConsensusError> {
+        Self::from_bytes_with_preverified(bytes, seen_time, false)
+    }
+
+    /// Parses canonical wire bytes into [`SignedValidation`], skipping redundant `VAL\0`
+    /// cryptographic signature verification when `sig_preverified` is `true` (e.g. verified
+    /// at the P2P peer edge in `xrpl-overlay`).
+    ///
+    /// Structural fields (`sfFlags`, `sfLedgerSequence`, `sfLedgerHash`, `sfSigningTime`,
+    /// `sfSigningPubKey`, `sfSignature`) and `VF_FULLY_CANONICAL_SIG` are always validated.
+    pub fn from_bytes_with_preverified(
+        bytes: &[u8],
+        seen_time: u32,
+        sig_preverified: bool,
+    ) -> Result<Self, ConsensusError> {
         if bytes.len() < MIN_VALIDATION_WIRE_BYTES {
             return Err(ConsensusError::InvalidValidation(format!(
                 "validation too short: {} bytes (minimum {})",
@@ -253,13 +267,30 @@ impl SignedValidation {
             )));
         }
         let obj = deserialize(bytes)?;
-        let mut val = Self::from_stobject(obj, seen_time)?;
-        val.raw_bytes = bytes.to_vec();
-        Ok(val)
+        Self::from_stobject_inner(obj, seen_time, sig_preverified, Some(bytes.to_vec()))
     }
 
     /// Validates required fields and `VAL\0` signature on an already-deserialized `STObject`.
     pub fn from_stobject(stobject: STObject, seen_time: u32) -> Result<Self, ConsensusError> {
+        Self::from_stobject_with_preverified(stobject, seen_time, false)
+    }
+
+    /// Validates required fields on an already-deserialized `STObject`, skipping redundant
+    /// `VAL\0` cryptographic signature verification when `sig_preverified` is `true`.
+    pub fn from_stobject_with_preverified(
+        stobject: STObject,
+        seen_time: u32,
+        sig_preverified: bool,
+    ) -> Result<Self, ConsensusError> {
+        Self::from_stobject_inner(stobject, seen_time, sig_preverified, None)
+    }
+
+    fn from_stobject_inner(
+        stobject: STObject,
+        seen_time: u32,
+        sig_preverified: bool,
+        raw_bytes: Option<Vec<u8>>,
+    ) -> Result<Self, ConsensusError> {
         let flags = stobject
             .get_u32(&sf::FLAGS)
             .ok_or_else(|| ConsensusError::InvalidValidation("missing sfFlags".to_owned()))?;
@@ -287,13 +318,16 @@ impl SignedValidation {
             ));
         }
 
-        if !verify_validation_signature(&stobject)? {
+        if !sig_preverified && !verify_validation_signature(&stobject)? {
             return Err(ConsensusError::InvalidValidation(
                 "VAL\\0 signature verification failed".to_owned(),
             ));
         }
 
-        let raw_bytes = serialize(&stobject)?;
+        let raw_bytes = match raw_bytes {
+            Some(bytes) => bytes,
+            None => serialize(&stobject)?,
+        };
         let node_id = signer_pub_key.node_id();
         let consensus_hash = stobject.get_h256(&sf::CONSENSUS_HASH);
         let close_time = stobject.get_u32(&sf::CLOSE_TIME);
@@ -1474,5 +1508,29 @@ mod tests {
         assert!(tracker.current_validations().is_empty());
         assert_eq!(tracker.get_preferred(&l2), None);
         assert_eq!(tracker.get_nodes_after(&l2, &l2.hash256()), 0);
+    }
+
+    #[test]
+    fn from_bytes_with_preverified_rejects_forged_when_false() {
+        let (pk, sk) = make_key("preverify-val", KeyType::Secp256k1);
+        let payload = make_payload(42, Hash256([0x55; 32]), 1_000, true, 7);
+        let valid = SignedValidation::build_and_sign(&payload, &pk, &sk).unwrap();
+
+        // Tamper with a signed field so the VAL\0 signature is forged.
+        let mut forged_obj = valid.stobject.clone();
+        forged_obj.set_u32(sf::LEDGER_SEQUENCE, 43).unwrap();
+        let forged_bytes = serialize(&forged_obj).unwrap();
+
+        // Unverified path (sig_preverified = false) must reject the forged signature.
+        assert!(SignedValidation::from_bytes(&forged_bytes, 1_000).is_err());
+        assert!(
+            SignedValidation::from_bytes_with_preverified(&forged_bytes, 1_000, false).is_err()
+        );
+
+        // Valid bytes succeed on both paths.
+        let parsed = SignedValidation::from_bytes_with_preverified(&valid.raw_bytes, 1_000, true)
+            .expect("preverified valid validation should parse");
+        assert_eq!(parsed.ledger_seq, 42);
+        assert_eq!(parsed.signer_pub_key, pk);
     }
 }
