@@ -1,9 +1,11 @@
 //! Transaction sets (`TxSet`), `DisputedTx` avalanche voting, and `CanonicalTXSet` ordering.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use xrpl_codec::{deserialize_with_options, sf};
+use xrpl_codec::{deserialize_with_options, sf, STObject};
 use xrpl_crypto::{sha512_half_prefixed, Hash256, HashPrefix};
 use xrpl_shamap::{SHAMap, SHAMapDiffKind, SHAMapKind};
 
@@ -51,6 +53,10 @@ pub struct OrderedTx {
     pub seq_proxy: SeqProxy,
     /// Raw serialized transaction bytes.
     pub raw_tx: Vec<u8>,
+    /// Pre-decoded [`STObject`] preserved from [`canonical_tx_order`] to avoid
+    /// deserializing the transaction a second time during ledger close.
+    #[serde(skip)]
+    pub decoded_tx: Option<Arc<STObject>>,
 }
 
 /// Consensus candidate transaction set backed by `SHAMap(TransactionNoMeta)`.
@@ -184,52 +190,70 @@ impl PartialEq for TxSet {
 
 impl Eq for TxSet {}
 
+/// Minimum transaction count in a [`TxSet`] at which [`canonical_tx_order`]
+/// switches to parallel Rayon deserialization and sorting.
+const PARALLEL_CANONICAL_ORDER_THRESHOLD: usize = 32;
+
+fn decode_ordered_tx(tx_id: Hash256, raw_slice: &[u8], salt: &[u8; 32]) -> Option<OrderedTx> {
+    // rippled inserts undecodable txs into a failed set and keeps canonical
+    // order for the rest (RCLConsensus.cpp). Failing the whole set makes the
+    // engine fall back to a different order and forks the ledger.
+    let obj = deserialize_with_options(raw_slice, false).ok()?;
+    let account = obj.get_account(&sf::ACCOUNT)?;
+
+    let seq = obj.get_u32(&sf::SEQUENCE).unwrap_or(0);
+    let seq_proxy = if seq == 0 {
+        if let Some(ticket) = obj.get_u32(&sf::TICKET_SEQUENCE) {
+            SeqProxy::ticket(ticket)
+        } else {
+            SeqProxy::seq(0)
+        }
+    } else {
+        SeqProxy::seq(seq)
+    };
+
+    let mut account_key = [0u8; 32];
+    account_key[..20].copy_from_slice(account.as_bytes());
+    for (dst, s) in account_key.iter_mut().zip(salt.iter()) {
+        *dst ^= *s;
+    }
+
+    Some(OrderedTx {
+        tx_id,
+        account_key,
+        seq_proxy,
+        raw_tx: raw_slice.to_vec(),
+        decoded_tx: Some(Arc::new(obj)),
+    })
+}
+
 /// Computes the deterministic `rippled::CanonicalTXSet` execution order for `tx_set`:
 /// `(account_id_20B || 0..0) XOR tx_set_hash`, then `SeqProxy` (`Sequence` before `Ticket`),
 /// then `tx_id`.
 pub fn canonical_tx_order(tx_set: &TxSet) -> Result<Vec<OrderedTx>, ConsensusError> {
     let salt = tx_set.id().0;
-    let mut ordered = Vec::with_capacity(tx_set.len());
+    let entries: Vec<(Hash256, &[u8])> = tx_set.iter().collect();
 
-    for (tx_id, raw_slice) in tx_set.iter() {
-        // rippled inserts undecodable txs into a failed set and keeps canonical
-        // order for the rest (RCLConsensus.cpp). Failing the whole set makes the
-        // engine fall back to a different order and forks the ledger.
-        let Ok(obj) = deserialize_with_options(raw_slice, false) else {
-            continue;
-        };
-        let Some(account) = obj.get_account(&sf::ACCOUNT) else {
-            continue;
-        };
-
-        let seq = obj.get_u32(&sf::SEQUENCE).unwrap_or(0);
-        let seq_proxy = if seq == 0 {
-            if let Some(ticket) = obj.get_u32(&sf::TICKET_SEQUENCE) {
-                SeqProxy::ticket(ticket)
-            } else {
-                SeqProxy::seq(0)
-            }
-        } else {
-            SeqProxy::seq(seq)
-        };
-
-        let mut account_key = [0u8; 32];
-        account_key[..20].copy_from_slice(account.as_bytes());
-        for (dst, s) in account_key.iter_mut().zip(salt.iter()) {
-            *dst ^= *s;
-        }
-
-        ordered.push(OrderedTx {
-            tx_id,
-            account_key,
-            seq_proxy,
-            raw_tx: raw_slice.to_vec(),
+    let ordered: Vec<OrderedTx> = if entries.len() >= PARALLEL_CANONICAL_ORDER_THRESHOLD {
+        let mut v: Vec<OrderedTx> = entries
+            .par_iter()
+            .filter_map(|&(tx_id, raw_slice)| decode_ordered_tx(tx_id, raw_slice, &salt))
+            .collect();
+        v.par_sort_unstable_by(|a, b| {
+            (a.account_key, a.seq_proxy, a.tx_id).cmp(&(b.account_key, b.seq_proxy, b.tx_id))
         });
-    }
+        v
+    } else {
+        let mut v: Vec<OrderedTx> = entries
+            .iter()
+            .filter_map(|&(tx_id, raw_slice)| decode_ordered_tx(tx_id, raw_slice, &salt))
+            .collect();
+        v.sort_unstable_by(|a, b| {
+            (a.account_key, a.seq_proxy, a.tx_id).cmp(&(b.account_key, b.seq_proxy, b.tx_id))
+        });
+        v
+    };
 
-    ordered.sort_by(|a, b| {
-        (a.account_key, a.seq_proxy, a.tx_id).cmp(&(b.account_key, b.seq_proxy, b.tx_id))
-    });
     Ok(ordered)
 }
 
@@ -477,6 +501,54 @@ mod tests {
             .map(|o| o.tx_id)
             .collect();
         assert_eq!(acct_11_ids, vec![id_seq_1, id_seq_2, id_ticket]);
+    }
+
+    #[test]
+    fn canonical_tx_order_parallel_matches_sequential_and_preserves_decoded_tx() {
+        let mut set = TxSet::new();
+        // Insert >= 32 valid transactions across multiple accounts, regular sequences,
+        // and ticket sequences, plus undecodable and missing-Account entries.
+        for acct in 1u8..=16u8 {
+            for seq in 1u32..=3u32 {
+                set.insert_raw(make_tx(acct, seq, None)).unwrap();
+            }
+            set.insert_raw(make_tx(acct, 0, Some(u32::from(acct) + 100)))
+                .unwrap();
+        }
+        // Undecodable payload should be skipped cleanly in parallel mode too.
+        set.insert_raw(vec![0xFF, 0xFE, 0xFD]).unwrap();
+        // Valid STObject without an Account field should also be skipped cleanly.
+        let mut no_acct = STObject::new();
+        no_acct
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
+        no_acct.set_u32(sf::SEQUENCE, 1).unwrap();
+        set.insert_raw(serialize(&no_acct).unwrap()).unwrap();
+
+        assert!(set.len() >= PARALLEL_CANONICAL_ORDER_THRESHOLD);
+
+        let parallel = canonical_tx_order(&set).unwrap();
+
+        // Compute sequential reference order.
+        let salt = set.id().0;
+        let mut sequential: Vec<OrderedTx> = set
+            .iter()
+            .filter_map(|(tx_id, raw_slice)| decode_ordered_tx(tx_id, raw_slice, &salt))
+            .collect();
+        sequential.sort_by(|a, b| {
+            (a.account_key, a.seq_proxy, a.tx_id).cmp(&(b.account_key, b.seq_proxy, b.tx_id))
+        });
+
+        assert_eq!(parallel.len(), 64);
+        assert_eq!(parallel, sequential);
+        for otx in &parallel {
+            let decoded = otx
+                .decoded_tx
+                .as_ref()
+                .expect("canonical_tx_order must populate decoded_tx");
+            let reparsed = deserialize_with_options(&otx.raw_tx, false).unwrap();
+            assert_eq!(decoded.as_ref(), &reparsed);
+        }
     }
 
     #[test]

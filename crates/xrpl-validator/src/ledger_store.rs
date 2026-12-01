@@ -1,6 +1,7 @@
 //! Deterministic Genesis Ledger 1, `FileNodeStore` persistence, `LedgerManager`,
 //! and `LedgerExecutor` / `ConsensusAdaptor` backed by `xrpl-tx-engine`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
@@ -2422,7 +2423,7 @@ impl LedgerManager {
         struct PreparedTx<'a> {
             tx_id: Hash256,
             raw_tx: &'a [u8],
-            tx_obj: STObject,
+            tx_obj: Cow<'a, STObject>,
             sig_preverified: bool,
         }
 
@@ -2435,8 +2436,13 @@ impl LedgerManager {
             otx: &'a OrderedTx,
             prep_rules: &xrpl_tx_engine::Rules,
         ) -> Result<PreparedTx<'a>, Hash256> {
-            let Ok(tx_obj) = xrpl_codec::deserialize_with_options(&otx.raw_tx, false) else {
-                return Err(otx.tx_id);
+            let tx_obj = if let Some(decoded) = otx.decoded_tx.as_deref() {
+                Cow::Borrowed(decoded)
+            } else {
+                let Ok(obj) = xrpl_codec::deserialize_with_options(&otx.raw_tx, false) else {
+                    return Err(otx.tx_id);
+                };
+                Cow::Owned(obj)
             };
             let sig_preverified = !xrpl_tx_engine::is_pseudo_tx(&tx_obj)
                 && xrpl_tx_engine::check_preflight_signatures(
@@ -3147,24 +3153,28 @@ mod tests {
                 account_key: [0x01; 32],
                 seq_proxy: xrpl_consensus::SeqProxy::seq(2),
                 raw_tx: raw_alice_to_bob,
+                decoded_tx: None,
             },
             OrderedTx {
                 tx_id: id_gen_to_alice,
                 account_key: [0x02; 32],
                 seq_proxy: xrpl_consensus::SeqProxy::seq(1),
                 raw_tx: raw_gen_to_alice,
+                decoded_tx: None,
             },
             OrderedTx {
                 tx_id: id_future,
                 account_key: [0x03; 32],
                 seq_proxy: xrpl_consensus::SeqProxy::seq(99),
                 raw_tx: raw_future,
+                decoded_tx: None,
             },
             OrderedTx {
                 tx_id: id_self_tem,
                 account_key: [0x04; 32],
                 seq_proxy: xrpl_consensus::SeqProxy::seq(2),
                 raw_tx: raw_self_tem,
+                decoded_tx: None,
             },
         ];
 
@@ -3214,6 +3224,7 @@ mod tests {
                 account_key: [u8::try_from(i).unwrap(); 32],
                 seq_proxy: xrpl_consensus::SeqProxy::seq(0),
                 raw_tx,
+                decoded_tx: None,
             });
         }
         let seq = parent_header.ledger_seq + 1;
@@ -3783,6 +3794,7 @@ mod tests {
                 account_key: Keylet::account(&acct).key.0,
                 seq_proxy: xrpl_consensus::SeqProxy::seq(1),
                 raw_tx,
+                decoded_tx: None,
             });
         }
 
@@ -3984,5 +3996,128 @@ mod tests {
 
         drop(_held);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn close_ledger_deferred_predecoded_matches_raw_decode() {
+        const N: usize = 40;
+        let mut mgr_predecoded =
+            LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+                .expect("genesis");
+        let mut mgr_raw = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+
+        let base_snap = mgr_predecoded.lcl_snapshot().unwrap();
+        let mut state_map = base_snap.state_map.snapshot();
+
+        let (dst_pk, _) = Seed::from_passphrase("predecode-dst")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let dst_acct = dst_pk.account_id();
+        let mut dst_sle = STObject::new();
+        dst_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        dst_sle.set_account(sf::ACCOUNT, dst_acct).unwrap();
+        dst_sle
+            .set_amount(sf::BALANCE, xrpl_codec::STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        dst_sle.set_u32(sf::FLAGS, 0).unwrap();
+        dst_sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        dst_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        state_map
+            .upsert(
+                Keylet::account(&dst_acct).key.0,
+                serialize(&dst_sle).unwrap(),
+            )
+            .unwrap();
+
+        let mut tx_set = TxSet::new();
+        for i in 0..N {
+            let (pk, sk) = Seed::from_passphrase(&format!("predecode-sender-{i}"))
+                .derive_account_keypair(KeyType::Ed25519)
+                .unwrap();
+            let acct = pk.account_id();
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+                .unwrap();
+            sle.set_account(sf::ACCOUNT, acct).unwrap();
+            sle.set_amount(sf::BALANCE, xrpl_codec::STAmount::xrp(50_000_000).unwrap())
+                .unwrap();
+            sle.set_u32(sf::FLAGS, 0).unwrap();
+            sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+            sle.set_u32(sf::SEQUENCE, 1).unwrap();
+            state_map
+                .upsert(Keylet::account(&acct).key.0, serialize(&sle).unwrap())
+                .unwrap();
+
+            let (tx_id, raw_tx) = sign_payment(&pk, &sk, dst_acct, 1_000, 1);
+            tx_set.insert(tx_id, raw_tx).unwrap();
+        }
+
+        let mut parent_hdr = base_snap.header.clone();
+        parent_hdr.ledger_seq = 2;
+        parent_hdr.account_hash = state_map.root_hash();
+        parent_hdr.update_hash();
+        let parent_hash = parent_hdr.hash256();
+
+        for mgr in [&mut mgr_predecoded, &mut mgr_raw] {
+            mgr.store_acquired_ledger(
+                parent_hdr.clone(),
+                state_map.clone(),
+                SHAMap::new(SHAMapKind::TransactionWithMeta),
+            )
+            .unwrap();
+            mgr.switch_lcl(parent_hash, 2);
+        }
+
+        let ordered_predecoded = canonical_tx_order(&tx_set).unwrap();
+        assert_eq!(ordered_predecoded.len(), N);
+        assert!(ordered_predecoded.iter().all(|o| o.decoded_tx.is_some()));
+
+        let ordered_raw: Vec<OrderedTx> = ordered_predecoded
+            .iter()
+            .cloned()
+            .map(|mut o| {
+                o.decoded_tx = None;
+                o
+            })
+            .collect();
+
+        let req_predecoded = CloseLedgerRequest {
+            parent_header: parent_hdr.clone(),
+            tx_set: tx_set.clone(),
+            ordered_txs: ordered_predecoded,
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let req_raw = CloseLedgerRequest {
+            parent_header: parent_hdr,
+            tx_set,
+            ordered_txs: ordered_raw,
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+
+        let (outcome_predecoded, _) = mgr_predecoded
+            .close_ledger_deferred(&req_predecoded)
+            .unwrap();
+        let (outcome_raw, _) = mgr_raw.close_ledger_deferred(&req_raw).unwrap();
+
+        assert_eq!(outcome_predecoded.applied_txs.len(), N);
+        assert_eq!(outcome_predecoded.applied_txs, outcome_raw.applied_txs);
+        assert_eq!(outcome_predecoded.header.hash, outcome_raw.header.hash);
+        assert_eq!(
+            outcome_predecoded.header.account_hash,
+            outcome_raw.header.account_hash
+        );
+        assert_eq!(
+            outcome_predecoded.header.tx_hash,
+            outcome_raw.header.tx_hash
+        );
     }
 }

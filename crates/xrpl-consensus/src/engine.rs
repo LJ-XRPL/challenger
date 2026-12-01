@@ -1551,6 +1551,7 @@ impl ConsensusEngine {
                         account_key,
                         seq_proxy: SeqProxy::seq(0),
                         raw_tx: raw.to_vec(),
+                        decoded_tx: None,
                     }
                 })
                 .collect();
