@@ -9,8 +9,13 @@
 use hashbrown::HashTable;
 
 use crate::arena::{Arena, ArenaSnapshot};
-use crate::util::le_u64;
+use crate::util::{le_u32, le_u64};
 use crate::Hash;
+
+/// Byte offset of the free-slot marker word inside both leaf and inner slab entries.
+const MARK_OFF: usize = 32;
+/// Bit shift of the inner node slab class in a 32-bit inner node reference.
+const CLASS_SHIFT: u32 = 28;
 
 /// What a hash resolved to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +79,50 @@ impl HashIndex {
         self.leaves
             .find(h, |&m| arena.leaf_hash(m) == *hash)
             .map(|&l| Indexed::Leaf(l))
+    }
+
+    /// Builds a full by-hash index for every live node in `arena`, constructing
+    /// the inner and leaf tables in parallel across two threads with contiguous
+    /// chunk scans.
+    pub(crate) fn rebuild_full(arena: &Arena) -> Self {
+        let (inner, leaves) = rayon::join(
+            || {
+                let mut table = HashTable::with_capacity(arena.live_inner() as usize);
+                for (class, slab) in arena.inner.iter().enumerate() {
+                    let entry_size = slab.meta().entry as usize;
+                    let class_bits = (class as u32) << CLASS_SHIFT;
+                    let mut idx = 0u32;
+                    for c in 0..slab.chunk_count() {
+                        for slot in slab.used_chunk(c).chunks_exact(entry_size) {
+                            if le_u32(&slot[MARK_OFF..MARK_OFF + 4]) != 0 {
+                                let h = le_u64(&slot[..8]);
+                                let n = class_bits | idx;
+                                table.insert_unique(h, n, |&m| table_hash(&arena.inner(m).hash()));
+                            }
+                            idx += 1;
+                        }
+                    }
+                }
+                table
+            },
+            || {
+                let mut table = HashTable::with_capacity(arena.leaves.live() as usize);
+                let slab = &arena.leaves;
+                let entry_size = slab.meta().entry as usize;
+                let mut idx = 0u32;
+                for c in 0..slab.chunk_count() {
+                    for slot in slab.used_chunk(c).chunks_exact(entry_size) {
+                        if le_u32(&slot[MARK_OFF..MARK_OFF + 4]) != 0 {
+                            let h = le_u64(&slot[..8]);
+                            table.insert_unique(h, idx, |&m| table_hash(&arena.leaf_hash(m)));
+                        }
+                        idx += 1;
+                    }
+                }
+                table
+            },
+        );
+        Self { inner, leaves }
     }
 
     pub(crate) fn clear(&mut self) {
