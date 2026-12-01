@@ -2361,20 +2361,318 @@ impl LedgerManager {
         }
         Ok(())
     }
-    /// Executes transactions and closes the ledger in RAM, returning an optional
-    /// [`PreparedLedgerStore`] job so the validator event loop can offload NodeStore +
-    /// Bonneville disk writes onto `ledger-writer` without blocking consensus.
-    pub(crate) fn close_ledger_deferred(
-        &mut self,
-        req: &CloseLedgerRequest,
-    ) -> Result<(CloseLedgerResult, Option<PreparedLedgerStore>), ConsensusError> {
-        const LEDGER_TOTAL_PASSES: usize = 3;
-        const LEDGER_RETRY_PASSES: usize = 1;
+}
 
+/// Off-loop ledger close job prepared on the consensus event loop and executed on a
+/// blocking worker thread so transaction execution, Merkle root hashing, and Bonneville
+/// flat-state application never stall the main `NodeRuntime` event loop.
+pub(crate) struct CloseLedgerJob {
+    req: CloseLedgerRequest,
+    view: OpenView,
+    parent_snap: Option<LedgerSnapshot>,
+    flat: Option<Arc<Mutex<FlatState>>>,
+    store_metrics: Arc<StorageMetrics>,
+    amendment_table: AmendmentTable,
+    network_id: Option<u32>,
+}
+
+/// Finished off-loop ledger execution ready to be committed into [`LedgerManager`]
+/// on the consensus event loop (<1ms).
+pub(crate) struct ExecutedLedgerClose {
+    header: LedgerHeader,
+    tx_map: SHAMap,
+    /// `Some((state_map, parent_state_map))` on the SHAMap path; `None` on the Bonneville path.
+    shamap_state: Option<(SHAMap, SHAMap)>,
+    new_fees: FeeSettings,
+    applied_txs: Vec<Hash256>,
+    failed_txs: Vec<Hash256>,
+    retried_txs: Vec<Hash256>,
+    validation_amendments: Vec<Hash256>,
+}
+
+impl CloseLedgerJob {
+    /// Runs Phase 1 (off-loop): executes consensus transactions, computes the new account
+    /// state root (and applies Bonneville flat-state changes when Bonneville-backed), and
+    /// returns the original [`CloseLedgerRequest`] alongside the finished close result.
+    pub(crate) fn execute(
+        self,
+    ) -> (
+        CloseLedgerRequest,
+        Result<ExecutedLedgerClose, ConsensusError>,
+    ) {
+        let Self {
+            req,
+            mut view,
+            parent_snap: parent_snap_opt,
+            flat,
+            store_metrics,
+            amendment_table,
+            network_id,
+        } = self;
+
+        let res = (|| -> Result<ExecutedLedgerClose, ConsensusError> {
+            const LEDGER_TOTAL_PASSES: usize = 3;
+            const LEDGER_RETRY_PASSES: usize = 1;
+
+            update_skip_list(&mut view, &req.parent_header)
+                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+
+            // rippled `buildLedger`: a flag ledger first folds the pending
+            // `ValidatorToDisable` / `ValidatorToReEnable` into the Negative UNL.
+            if is_flag_ledger(view.seq()) {
+                update_negative_unl(&mut view)
+                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+            }
+
+            let mut engine = TransactionEngine::new();
+            if let Some(nid) = network_id {
+                engine = engine.with_network_id(nid);
+            }
+
+            // Pre-decode and pre-verify stateless cryptographic signatures in parallel for
+            // non-trivial ledgers (>= 16 txs). Any tx that fails pre-verification keeps
+            // `sig_preverified = false` so `engine.apply` preserves exact `preflight0/1/2`
+            // error precedence bit-for-bit.
+            struct PreparedTx<'a> {
+                tx_id: Hash256,
+                raw_tx: &'a [u8],
+                tx_obj: STObject,
+                sig_preverified: bool,
+            }
+
+            let mut applied_txs = Vec::new();
+            let mut failed_txs = Vec::new();
+
+            const PARALLEL_PREVERIFY_THRESHOLD: usize = 16;
+            let prep_rules = view.rules().clone();
+            fn prepare_one<'a>(
+                otx: &'a OrderedTx,
+                prep_rules: &xrpl_tx_engine::Rules,
+            ) -> Result<PreparedTx<'a>, Hash256> {
+                let Ok(tx_obj) = xrpl_codec::deserialize_with_options(&otx.raw_tx, false) else {
+                    return Err(otx.tx_id);
+                };
+                let sig_preverified = !xrpl_tx_engine::is_pseudo_tx(&tx_obj)
+                    && xrpl_tx_engine::check_preflight_signatures(
+                        &tx_obj,
+                        ApplyFlags::NONE,
+                        prep_rules,
+                    )
+                    .is_tes_success();
+                Ok(PreparedTx {
+                    tx_id: otx.tx_id,
+                    raw_tx: &otx.raw_tx,
+                    tx_obj,
+                    sig_preverified,
+                })
+            }
+
+            let prepared_results: Vec<Result<PreparedTx<'_>, Hash256>> =
+                if req.ordered_txs.len() >= PARALLEL_PREVERIFY_THRESHOLD {
+                    use rayon::prelude::*;
+                    req.ordered_txs
+                        .par_iter()
+                        .map(|otx| prepare_one(otx, &prep_rules))
+                        .collect()
+                } else {
+                    req.ordered_txs
+                        .iter()
+                        .map(|otx| prepare_one(otx, &prep_rules))
+                        .collect()
+                };
+
+            let mut remaining: Vec<PreparedTx> = Vec::with_capacity(prepared_results.len());
+            for res in prepared_results {
+                match res {
+                    Ok(p) => remaining.push(p),
+                    Err(id) => failed_txs.push(id),
+                }
+            }
+
+            // Align with rippled BuildLedger.cpp::applyTransactions: retry passes with
+            // ApplyFlags::RETRY followed by a final non-retry pass.
+            let mut certain_retry = true;
+
+            for pass in 0..LEDGER_TOTAL_PASSES {
+                let base_flags = if certain_retry {
+                    ApplyFlags::RETRY
+                } else {
+                    ApplyFlags::NONE
+                };
+                let mut changes = 0usize;
+                let mut next_remaining = Vec::with_capacity(remaining.len());
+
+                for ptx in remaining {
+                    let flags = if ptx.sig_preverified {
+                        base_flags | ApplyFlags::PREVERIFIED_SIG
+                    } else {
+                        base_flags
+                    };
+                    let res = engine
+                        .apply_precomputed(
+                            &mut view,
+                            &ptx.tx_obj,
+                            ptx.tx_id,
+                            Some(ptx.raw_tx),
+                            flags,
+                        )
+                        .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                    if res.applied {
+                        applied_txs.push(ptx.tx_id);
+                        changes += 1;
+                    } else if res.ter.is_tef_failure()
+                        || res.ter.is_tem_malformed()
+                        || res.ter.is_tel_local()
+                    {
+                        failed_txs.push(ptx.tx_id);
+                    } else {
+                        next_remaining.push(ptx);
+                    }
+                }
+
+                remaining = next_remaining;
+                if changes == 0 && !certain_retry {
+                    break;
+                }
+                if changes == 0 || pass >= LEDGER_RETRY_PASSES {
+                    certain_retry = false;
+                }
+            }
+            let retried_txs: Vec<Hash256> = remaining.into_iter().map(|otx| otx.tx_id).collect();
+
+            let validation_amendments = if view.seq().saturating_add(1).is_multiple_of(256) {
+                let enabled_set: BTreeSet<Hash256> = view
+                    .read(&Keylet::amendments())
+                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
+                    .as_ref()
+                    .map(read_enabled_amendments)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                amendment_table.do_validation(&enabled_set)
+            } else {
+                Vec::new()
+            };
+
+            let close_flags = if req.close_time_agreed {
+                0
+            } else {
+                LCF_NO_CONSENSUS_TIME
+            };
+
+            let (header, tx_map, shamap_state) = if view.is_externally_backed() {
+                let changes = view
+                    .take_dirty_changes()
+                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                let flat_lock = flat.as_ref().ok_or_else(|| {
+                    ConsensusError::ExecutionFailed("bonneville flat state missing".into())
+                })?;
+                let started = Instant::now();
+                let account_hash = {
+                    let mut flat = flat_lock.lock().map_err(|_| {
+                        ConsensusError::ExecutionFailed(
+                            "bonneville flat state lock poisoned".into(),
+                        )
+                    })?;
+                    flat.preview_root_at(req.parent_header.ledger_seq, &changes)
+                        .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
+                        .ok_or_else(|| {
+                            ConsensusError::ExecutionFailed(format!(
+                                "parent seq {} evicted from Bonneville before close",
+                                req.parent_header.ledger_seq
+                            ))
+                        })?
+                };
+                let header = view.close_with_account_hash(
+                    req.close_time,
+                    req.close_time_resolution,
+                    close_flags,
+                    account_hash,
+                );
+                let closed_seq = header.ledger_seq;
+
+                let mut tx_map = view.tx_map().clone();
+                tx_map.set_immutable();
+
+                let diff_count = changes.len();
+                let header_raw = header.encode_raw(false);
+                {
+                    let mut flat = flat_lock.lock().map_err(|_| {
+                        ConsensusError::ExecutionFailed(
+                            "bonneville flat state lock poisoned".into(),
+                        )
+                    })?;
+                    if flat.root_at(closed_seq) == Some(header.account_hash) {
+                        // Already present in Bonneville with the exact same account_hash.
+                    } else if flat.latest_seq() == req.parent_header.ledger_seq
+                        && flat.root_hash() == req.parent_header.account_hash
+                    {
+                        flat.apply_ledger(closed_seq, &header_raw, &changes)
+                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                    } else if flat.latest_seq() == closed_seq {
+                        if flat.root_hash() != header.account_hash {
+                            flat.replace_latest_ledger(closed_seq, &header_raw, &changes)
+                                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                        }
+                    } else {
+                        return Err(ConsensusError::ExecutionFailed(format!(
+                            "bonneville tip diverged before close: tip seq {} root {}, expected parent seq {} root {}",
+                            flat.latest_seq(),
+                            hex::encode_upper(flat.root_hash()),
+                            req.parent_header.ledger_seq,
+                            hex::encode_upper(req.parent_header.account_hash),
+                        )));
+                    }
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    store_metrics
+                        .bonneville_latest_seq
+                        .store(closed_seq, Ordering::Relaxed);
+                    store_metrics
+                        .bonneville_last_apply_ms
+                        .store(elapsed_ms, Ordering::Relaxed);
+                    store_metrics
+                        .bonneville_last_diff_entries
+                        .store(diff_count, Ordering::Relaxed);
+                }
+                (header, tx_map, None)
+            } else {
+                let parent_snap = parent_snap_opt.expect("SHAMap path always loads parent_snap");
+                let header = view.close(req.close_time, req.close_time_resolution, close_flags);
+
+                let mut state_map = view.state_map().clone();
+                let mut tx_map = view.tx_map().clone();
+                state_map.set_immutable();
+                tx_map.set_immutable();
+
+                (header, tx_map, Some((state_map, parent_snap.state_map)))
+            };
+
+            Ok(ExecutedLedgerClose {
+                header,
+                tx_map,
+                shamap_state,
+                new_fees: *view.fees(),
+                applied_txs,
+                failed_txs,
+                retried_txs,
+                validation_amendments,
+            })
+        })();
+
+        (req, res)
+    }
+}
+
+impl LedgerManager {
+    /// Phase 1 preparation (on-loop, <1ms): snapshots the parent ledger state, rules, fees,
+    /// and amendments into a `Send + 'static` [`CloseLedgerJob`] that can execute off-loop.
+    pub(crate) fn prepare_close_ledger(
+        &mut self,
+        req: CloseLedgerRequest,
+    ) -> Result<CloseLedgerJob, ConsensusError> {
         let parent_hash = Hash256(req.parent_header.hash);
-        let (mut view, parent_snap_opt) = if let Some(backing) =
-            self.flat_backing_for(&req.parent_header)
-        {
+        let (view, parent_snap) = if let Some(backing) = self.flat_backing_for(&req.parent_header) {
             let rules = self
                 .rules_for_header(&req.parent_header)
                 .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
@@ -2400,299 +2698,107 @@ impl LedgerManager {
             (v, Some(parent_snap))
         };
 
-        update_skip_list(&mut view, &req.parent_header)
-            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+        Ok(CloseLedgerJob {
+            req,
+            view,
+            parent_snap,
+            flat: self.flat.as_ref().map(Arc::clone),
+            store_metrics: Arc::clone(&self.store_metrics),
+            amendment_table: self.amendment_table.clone(),
+            network_id: self.network_id,
+        })
+    }
 
-        // rippled `buildLedger`: a flag ledger first folds the pending
-        // `ValidatorToDisable` / `ValidatorToReEnable` into the Negative UNL.
-        if is_flag_ledger(view.seq()) {
-            update_negative_unl(&mut view)
-                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-        }
+    /// Phase 2 commit (on-loop, <1ms): registers the finished off-loop [`ExecutedLedgerClose`]
+    /// in in-memory caches/LCL state and builds the deferred [`PreparedLedgerStore`] job for
+    /// `ledger-writer`.
+    pub(crate) fn commit_closed_ledger(
+        &mut self,
+        executed: ExecutedLedgerClose,
+    ) -> Result<(CloseLedgerResult, Option<PreparedLedgerStore>), ConsensusError> {
+        let ExecutedLedgerClose {
+            mut header,
+            tx_map,
+            shamap_state,
+            new_fees,
+            applied_txs,
+            failed_txs,
+            retried_txs,
+            validation_amendments,
+        } = executed;
 
-        let mut engine = TransactionEngine::new();
-        if let Some(nid) = self.network_id {
-            engine = engine.with_network_id(nid);
-        }
-
-        // Pre-decode and pre-verify stateless cryptographic signatures in parallel for
-        // non-trivial ledgers (>= 16 txs). Any tx that fails pre-verification keeps
-        // `sig_preverified = false` so `engine.apply` preserves exact `preflight0/1/2`
-        // error precedence bit-for-bit.
-        struct PreparedTx<'a> {
-            tx_id: Hash256,
-            raw_tx: &'a [u8],
-            tx_obj: STObject,
-            sig_preverified: bool,
-        }
-
-        let mut applied_txs = Vec::new();
-        let mut failed_txs = Vec::new();
-
-        const PARALLEL_PREVERIFY_THRESHOLD: usize = 16;
-        let prep_rules = view.rules().clone();
-        fn prepare_one<'a>(
-            otx: &'a OrderedTx,
-            prep_rules: &xrpl_tx_engine::Rules,
-        ) -> Result<PreparedTx<'a>, Hash256> {
-            let Ok(tx_obj) = xrpl_codec::deserialize_with_options(&otx.raw_tx, false) else {
-                return Err(otx.tx_id);
-            };
-            let sig_preverified = !xrpl_tx_engine::is_pseudo_tx(&tx_obj)
-                && xrpl_tx_engine::check_preflight_signatures(
-                    &tx_obj,
-                    ApplyFlags::NONE,
-                    prep_rules,
-                )
-                .is_tes_success();
-            Ok(PreparedTx {
-                tx_id: otx.tx_id,
-                raw_tx: &otx.raw_tx,
-                tx_obj,
-                sig_preverified,
-            })
-        }
-
-        let prepared_results: Vec<Result<PreparedTx<'_>, Hash256>> =
-            if req.ordered_txs.len() >= PARALLEL_PREVERIFY_THRESHOLD {
-                use rayon::prelude::*;
-                req.ordered_txs
-                    .par_iter()
-                    .map(|otx| prepare_one(otx, &prep_rules))
-                    .collect()
-            } else {
-                req.ordered_txs
-                    .iter()
-                    .map(|otx| prepare_one(otx, &prep_rules))
-                    .collect()
-            };
-
-        let mut remaining: Vec<PreparedTx> = Vec::with_capacity(prepared_results.len());
-        for res in prepared_results {
-            match res {
-                Ok(p) => remaining.push(p),
-                Err(id) => failed_txs.push(id),
-            }
-        }
-
-        // Align with rippled BuildLedger.cpp::applyTransactions: retry passes with
-        // ApplyFlags::RETRY followed by a final non-retry pass.
-        let mut certain_retry = true;
-
-        for pass in 0..LEDGER_TOTAL_PASSES {
-            let base_flags = if certain_retry {
-                ApplyFlags::RETRY
-            } else {
-                ApplyFlags::NONE
-            };
-            let mut changes = 0usize;
-            let mut next_remaining = Vec::with_capacity(remaining.len());
-
-            for ptx in remaining {
-                let flags = if ptx.sig_preverified {
-                    base_flags | ApplyFlags::PREVERIFIED_SIG
-                } else {
-                    base_flags
-                };
-                let res = engine
-                    .apply_precomputed(&mut view, &ptx.tx_obj, ptx.tx_id, Some(ptx.raw_tx), flags)
-                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                if res.applied {
-                    applied_txs.push(ptx.tx_id);
-                    changes += 1;
-                } else if res.ter.is_tef_failure()
-                    || res.ter.is_tem_malformed()
-                    || res.ter.is_tel_local()
-                {
-                    failed_txs.push(ptx.tx_id);
-                } else {
-                    next_remaining.push(ptx);
-                }
-            }
-
-            remaining = next_remaining;
-            if changes == 0 && !certain_retry {
-                break;
-            }
-            if changes == 0 || pass >= LEDGER_RETRY_PASSES {
-                certain_retry = false;
-            }
-        }
-        let retried_txs: Vec<Hash256> = remaining.into_iter().map(|otx| otx.tx_id).collect();
-
-        let validation_amendments = if view.seq().saturating_add(1).is_multiple_of(256) {
-            let enabled_set: BTreeSet<Hash256> = view
-                .read(&Keylet::amendments())
-                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
-                .as_ref()
-                .map(read_enabled_amendments)
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            self.amendment_table.do_validation(&enabled_set)
-        } else {
-            Vec::new()
-        };
-
-        let close_flags = if req.close_time_agreed {
-            0
-        } else {
-            LCF_NO_CONSENSUS_TIME
-        };
-
-        let (header, prepared) = if view.is_externally_backed() {
-            let changes = view
-                .take_dirty_changes()
-                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-            let flat_lock = self.flat.as_ref().ok_or_else(|| {
-                ConsensusError::ExecutionFailed("bonneville flat state missing".into())
-            })?;
-            let started = Instant::now();
-            let account_hash = {
-                let mut flat = flat_lock.lock().map_err(|_| {
-                    ConsensusError::ExecutionFailed("bonneville flat state lock poisoned".into())
-                })?;
-                flat.preview_root_at(req.parent_header.ledger_seq, &changes)
-                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
-                    .ok_or_else(|| {
-                        ConsensusError::ExecutionFailed(format!(
-                            "parent seq {} evicted from Bonneville before close",
-                            req.parent_header.ledger_seq
-                        ))
-                    })?
-            };
-            let mut header = view.close_with_account_hash(
-                req.close_time,
-                req.close_time_resolution,
-                close_flags,
-                account_hash,
-            );
-            let closed_hash = header.hash256();
-            let closed_seq = header.ledger_seq;
-            let already_validated = self.is_hash_validated(closed_seq, &closed_hash);
-            header.accepted = true;
-            header.validated = already_validated;
-
-            let mut tx_map = view.tx_map().clone();
-            tx_map.set_immutable();
-
-            let prepared = if !already_validated
-                && !self.flat_tx_cache.contains_key(&closed_hash)
-                && !self.snapshots_by_hash.contains_key(&closed_hash)
-                && !self.pending_persist.contains_key(&closed_hash)
-                && !self.pending_flat_persist.contains(&closed_hash)
-            {
-                let diff_count = changes.len();
-                let header_raw = header.encode_raw(false);
-                {
-                    let mut flat = flat_lock.lock().map_err(|_| {
-                        ConsensusError::ExecutionFailed(
-                            "bonneville flat state lock poisoned".into(),
-                        )
-                    })?;
-                    if flat.latest_seq() == req.parent_header.ledger_seq
-                        && flat.root_hash() == req.parent_header.account_hash
-                    {
-                        flat.apply_ledger(closed_seq, &header_raw, &changes)
-                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                    } else if flat.latest_seq() == closed_seq {
-                        if flat.root_hash() != header.account_hash {
-                            flat.replace_latest_ledger(closed_seq, &header_raw, &changes)
-                                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                        }
-                    } else {
-                        return Err(ConsensusError::ExecutionFailed(format!(
-                            "bonneville tip diverged before close: tip seq {} root {}, expected parent seq {} root {}",
-                            flat.latest_seq(),
-                            hex::encode_upper(flat.root_hash()),
-                            req.parent_header.ledger_seq,
-                            hex::encode_upper(req.parent_header.account_hash),
-                        )));
-                    }
-                    let elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    self.store_metrics
-                        .bonneville_latest_seq
-                        .store(closed_seq, Ordering::Relaxed);
-                    self.store_metrics
-                        .bonneville_last_apply_ms
-                        .store(elapsed_ms, Ordering::Relaxed);
-                    self.store_metrics
-                        .bonneville_last_diff_entries
-                        .store(diff_count, Ordering::Relaxed);
-                }
-                self.pending_flat_persist.insert(closed_hash);
-                self.cache_flat_tx(closed_hash, header.clone(), tx_map.clone());
-                Some(PreparedLedgerStore {
-                    kind: StoreJobKind::Closed,
-                    store: Arc::clone(&self.store),
-                    flat: self.flat.as_ref().map(Arc::clone),
-                    metrics: Arc::clone(&self.store_metrics),
-                    header: header.clone(),
-                    state_map: None,
-                    tx_map,
-                    base: None,
-                    flat_parent: None,
-                    needs_write: true,
-                    already_validated: false,
-                })
-            } else {
-                None
-            };
-            (header, prepared)
-        } else {
-            let parent_snap = parent_snap_opt.expect("SHAMap path always loads parent_snap");
-            let mut header = view.close(req.close_time, req.close_time_resolution, close_flags);
-            let closed_hash = header.hash256();
-            let closed_seq = header.ledger_seq;
-            let already_validated = self.is_hash_validated(closed_seq, &closed_hash);
-            header.accepted = true;
-            header.validated = already_validated;
-
-            let mut state_map = view.state_map().clone();
-            let mut tx_map = view.tx_map().clone();
-            state_map.set_immutable();
-            tx_map.set_immutable();
-
-            let prepared = if !already_validated
-                && !self.snapshots_by_hash.contains_key(&closed_hash)
-                && !self.pending_persist.contains_key(&closed_hash)
-            {
-                let snap = LedgerSnapshot {
-                    header: header.clone(),
-                    state_map: state_map.clone(),
-                    tx_map: tx_map.clone(),
-                };
-                self.pending_persist.insert(closed_hash, snap.clone());
-                self.cache_snapshot(closed_hash, snap);
-
-                Some(PreparedLedgerStore {
-                    kind: StoreJobKind::Closed,
-                    store: Arc::clone(&self.store),
-                    flat: self.flat.as_ref().map(Arc::clone),
-                    metrics: Arc::clone(&self.store_metrics),
-                    header: header.clone(),
-                    state_map: Some(state_map),
-                    tx_map,
-                    base: Some(parent_snap.state_map.clone()),
-                    flat_parent: Some(parent_snap.state_map),
-                    needs_write: true,
-                    already_validated: false,
-                })
-            } else {
-                None
-            };
-            (header, prepared)
-        };
         let closed_hash = header.hash256();
         let closed_seq = header.ledger_seq;
+        let already_validated = self.is_hash_validated(closed_seq, &closed_hash);
+        header.accepted = true;
+        header.validated = already_validated;
+
+        let prepared = match shamap_state {
+            None => {
+                if !already_validated
+                    && !self.flat_tx_cache.contains_key(&closed_hash)
+                    && !self.snapshots_by_hash.contains_key(&closed_hash)
+                    && !self.pending_persist.contains_key(&closed_hash)
+                    && !self.pending_flat_persist.contains(&closed_hash)
+                {
+                    self.pending_flat_persist.insert(closed_hash);
+                    self.cache_flat_tx(closed_hash, header.clone(), tx_map.clone());
+                    Some(PreparedLedgerStore {
+                        kind: StoreJobKind::Closed,
+                        store: Arc::clone(&self.store),
+                        flat: self.flat.as_ref().map(Arc::clone),
+                        metrics: Arc::clone(&self.store_metrics),
+                        header: header.clone(),
+                        state_map: None,
+                        tx_map,
+                        base: None,
+                        flat_parent: None,
+                        needs_write: true,
+                        already_validated: false,
+                    })
+                } else {
+                    None
+                }
+            }
+            Some((state_map, parent_state_map)) => {
+                if !already_validated
+                    && !self.snapshots_by_hash.contains_key(&closed_hash)
+                    && !self.pending_persist.contains_key(&closed_hash)
+                {
+                    let snap = LedgerSnapshot {
+                        header: header.clone(),
+                        state_map: state_map.clone(),
+                        tx_map: tx_map.clone(),
+                    };
+                    self.pending_persist.insert(closed_hash, snap.clone());
+                    self.cache_snapshot(closed_hash, snap);
+
+                    Some(PreparedLedgerStore {
+                        kind: StoreJobKind::Closed,
+                        store: Arc::clone(&self.store),
+                        flat: self.flat.as_ref().map(Arc::clone),
+                        metrics: Arc::clone(&self.store_metrics),
+                        header: header.clone(),
+                        state_map: Some(state_map),
+                        tx_map,
+                        base: Some(parent_state_map.clone()),
+                        flat_parent: Some(parent_state_map),
+                        needs_write: true,
+                        already_validated: false,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+
         if !self.validated_seqs.contains(&closed_seq) {
             self.seq_to_hash.insert(closed_seq, closed_hash);
         }
         self.lcl_hash = closed_hash;
         self.lcl_seq = closed_seq;
         // A `SetFee` applied in this ledger takes effect for the next open/closing view.
-        self.fees = *view.fees();
+        self.fees = new_fees;
 
         Ok((
             CloseLedgerResult {
@@ -2704,6 +2810,18 @@ impl LedgerManager {
             },
             prepared,
         ))
+    }
+
+    /// Executes a consensus ledger close synchronously and returns the deferred
+    /// [`PreparedLedgerStore`] job so callers can offload NodeStore + Bonneville disk writes
+    /// onto `ledger-writer`.
+    pub(crate) fn close_ledger_deferred(
+        &mut self,
+        req: &CloseLedgerRequest,
+    ) -> Result<(CloseLedgerResult, Option<PreparedLedgerStore>), ConsensusError> {
+        let job = self.prepare_close_ledger(req.clone())?;
+        let (_req, executed) = job.execute();
+        self.commit_closed_ledger(executed?)
     }
 }
 
