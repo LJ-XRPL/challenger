@@ -20,11 +20,11 @@ use crate::flags::{
     TF_WITHDRAW_SUB_TX,
 };
 use crate::helpers::{
-    account_funds, account_holds_mpt, can_mpt_trade, can_mpt_transfer, delete_amm_trust_line,
-    direct_send_no_fee, empty_dir_delete, is_deep_frozen, is_frozen, is_global_frozen,
-    is_individual_frozen, is_mpt_authorized, is_mpt_frozen, is_mpt_global_frozen,
-    is_pseudo_account, mpt_send, multiply_rate, read_account, ripple_credit, transfer_rate,
-    trust_delete, xrp_liquid, xrp_liquid_apply, FreezeHandling, SpendableHandling,
+    account_funds, account_holds_mpt, account_reserve_apply, account_reserve_read, can_mpt_trade,
+    can_mpt_transfer, delete_amm_trust_line, direct_send_no_fee, empty_dir_delete, is_deep_frozen,
+    is_frozen, is_global_frozen, is_individual_frozen, is_mpt_authorized, is_mpt_frozen,
+    is_mpt_global_frozen, is_pseudo_account, mpt_send, multiply_rate, read_account, ripple_credit,
+    transfer_rate, trust_delete, xrp_liquid, xrp_liquid_apply, FreezeHandling, SpendableHandling,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -1002,15 +1002,11 @@ impl Transactor for AMMCreate {
         let Ok(liq_after_line) = xrp_liquid(ctx.view, &account, 1) else {
             return TER::TefInternal;
         };
-        let _ = acct_sle;
         if liq_after_line == 0 && xrp_needed == 0 {
-            // Check raw XRP balance vs reserve(oc + 1)
             let bal_drops = acct_sle
                 .get_amount(&sf::BALANCE)
                 .map_or(0u64, |a| a.mantissa());
-            let oc = acct_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-            let res_1 = ctx.view.fees().account_reserve(oc.saturating_add(1), 1);
-            if bal_drops < res_1 {
+            if bal_drops < account_reserve_read(ctx.view, &acct_sle, 1) {
                 return TER::TecInsufReserveLine;
             }
         }
@@ -2496,13 +2492,7 @@ impl Transactor for AMMWithdraw {
                 let bal_drops = acct_sle
                     .get_amount(&sf::BALANCE)
                     .map_or(0u64, |a| a.mantissa());
-                let oc = acct_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-                if bal_drops
-                    < ctx
-                        .view
-                        .fees()
-                        .account_reserve(oc.saturating_add(new_owner_objs as u32), 1)
-                {
+                if bal_drops < account_reserve_apply(ctx.view, &acct_sle, new_owner_objs) {
                     return Ok(TER::TecInsufficientReserve);
                 }
             }

@@ -76,6 +76,10 @@ fn is_concrete_ledger_entry_type(t: LedgerEntryType) -> bool {
     !matches!(t, LedgerEntryType::Any | LedgerEntryType::Child)
 }
 
+fn live_after(is_delete: bool, after: Option<&STObject>) -> Option<&STObject> {
+    (!is_delete).then_some(after).flatten()
+}
+
 fn u256_plus_one(h: Hash256) -> Option<Hash256> {
     let mut bytes = h.0;
     for i in (0..32).rev() {
@@ -168,7 +172,7 @@ impl InvariantCheck for XRPNotCreated {
             }
         }
 
-        if let Some(a) = after {
+        if let Some(a) = live_after(is_delete, after) {
             match sle_type(a) {
                 Some(LedgerEntryType::AccountRoot) => {
                     if let Some(STAmount::Xrp { drops, negative }) = a.get_amount(&sf::BALANCE) {
@@ -176,7 +180,7 @@ impl InvariantCheck for XRPNotCreated {
                         self.drops_delta += v;
                     }
                 }
-                Some(LedgerEntryType::PayChannel) if !is_delete => {
+                Some(LedgerEntryType::PayChannel) => {
                     if let (Some(amt), Some(bal)) =
                         (a.get_amount(&sf::AMOUNT), a.get_amount(&sf::BALANCE))
                     {
@@ -186,13 +190,13 @@ impl InvariantCheck for XRPNotCreated {
                         }
                     }
                 }
-                Some(LedgerEntryType::Escrow) if !is_delete => {
+                Some(LedgerEntryType::Escrow) => {
                     if let Some(STAmount::Xrp { drops, negative }) = a.get_amount(&sf::AMOUNT) {
                         let v = i128::from(drops) * if negative { -1 } else { 1 };
                         self.drops_delta += v;
                     }
                 }
-                Some(LedgerEntryType::Sponsorship) if !is_delete => {
+                Some(LedgerEntryType::Sponsorship) => {
                     if let Some(STAmount::Xrp { drops, negative }) = a.get_amount(&sf::FEE_AMOUNT) {
                         let v = i128::from(drops) * if negative { -1 } else { 1 };
                         self.drops_delta += v;
@@ -319,8 +323,8 @@ pub struct NoXRPTrustLines {
 }
 
 impl InvariantCheck for NoXRPTrustLines {
-    fn visit_entry(&mut self, _: bool, _: Option<&STObject>, after: Option<&STObject>) {
-        let Some(a) = after else {
+    fn visit_entry(&mut self, is_delete: bool, _: Option<&STObject>, after: Option<&STObject>) {
+        let Some(a) = live_after(is_delete, after) else {
             return;
         };
         if sle_type(a) != Some(LedgerEntryType::RippleState) {
@@ -358,8 +362,8 @@ pub struct NoDeepFreezeTrustLinesWithoutFreeze {
 }
 
 impl InvariantCheck for NoDeepFreezeTrustLinesWithoutFreeze {
-    fn visit_entry(&mut self, _: bool, _: Option<&STObject>, after: Option<&STObject>) {
-        let Some(a) = after else {
+    fn visit_entry(&mut self, is_delete: bool, _: Option<&STObject>, after: Option<&STObject>) {
+        let Some(a) = live_after(is_delete, after) else {
             return;
         };
         if sle_type(a) != Some(LedgerEntryType::RippleState) {
@@ -647,9 +651,14 @@ pub struct ValidNewAccountRoot {
 }
 
 impl InvariantCheck for ValidNewAccountRoot {
-    fn visit_entry(&mut self, _: bool, before: Option<&STObject>, after: Option<&STObject>) {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
         if before.is_none() {
-            if let Some(a) = after {
+            if let Some(a) = live_after(is_delete, after) {
                 if sle_type(a) == Some(LedgerEntryType::AccountRoot) {
                     self.accounts_created = self.accounts_created.saturating_add(1);
                     self.account_seq = a.get_u32(&sf::SEQUENCE).unwrap_or(0);
@@ -821,14 +830,12 @@ impl InvariantCheck for ValidNFTokenPage {
         if let Some(a) = after {
             self.check_page(key, a, is_delete);
         }
-        if !is_delete {
-            if let (Some(b), Some(a)) = (before, after) {
-                if key.0[20..32] != [0xFF; 12]
-                    && b.contains(&sf::NEXT_PAGE_MIN)
-                    && !a.contains(&sf::NEXT_PAGE_MIN)
-                {
-                    self.deleted_link = true;
-                }
+        if let (Some(b), Some(a)) = (before, live_after(is_delete, after)) {
+            if key.0[20..32] != [0xFF; 12]
+                && b.contains(&sf::NEXT_PAGE_MIN)
+                && !a.contains(&sf::NEXT_PAGE_MIN)
+            {
+                self.deleted_link = true;
             }
         }
     }
@@ -969,13 +976,11 @@ impl InvariantCheck for ValidClawback {
                 _ => {}
             }
         }
-        if !is_delete {
-            if let Some(a) = after {
-                match sle_type(a) {
-                    Some(LedgerEntryType::RippleState) => self.iou_after = Some(a.clone()),
-                    Some(LedgerEntryType::MPToken) => self.mpt_after = Some(a.clone()),
-                    _ => {}
-                }
+        if let Some(a) = live_after(is_delete, after) {
+            match sle_type(a) {
+                Some(LedgerEntryType::RippleState) => self.iou_after = Some(a.clone()),
+                Some(LedgerEntryType::MPToken) => self.mpt_after = Some(a.clone()),
+                _ => {}
             }
         }
     }
@@ -1423,10 +1428,6 @@ impl ValidMPTBalanceChanges {
     }
 }
 
-fn live_after(is_delete: bool, after: Option<&STObject>) -> Option<&STObject> {
-    (!is_delete).then_some(after).flatten()
-}
-
 impl InvariantCheck for ValidMPTBalanceChanges {
     fn visit_entry(
         &mut self,
@@ -1839,10 +1840,10 @@ impl InvariantCheck for ValidBookDirectory {
         before: Option<&STObject>,
         after: Option<&STObject>,
     ) {
-        if self.bad_book_dir || is_delete {
+        if self.bad_book_dir {
             return;
         }
-        let Some(a) = after else {
+        let Some(a) = live_after(is_delete, after) else {
             return;
         };
         if sle_type(a) != Some(LedgerEntryType::DirectoryNode) {
@@ -2273,10 +2274,7 @@ impl InvariantCheck for ValidPseudoAccounts {
         before: Option<&STObject>,
         after: Option<&STObject>,
     ) {
-        if is_delete {
-            return;
-        }
-        let Some(a) = after else {
+        let Some(a) = live_after(is_delete, after) else {
             return;
         };
         if sle_type(a) == Some(LedgerEntryType::DirectoryNode) {
@@ -2442,15 +2440,17 @@ impl InvariantCheck for TransfersNotFrozen {
         before: Option<&STObject>,
         after: Option<&STObject>,
     ) {
+        if let Some(live_a) = live_after(is_delete, after) {
+            if sle_type(live_a) == Some(LedgerEntryType::AccountRoot) {
+                if let Some(acct) = live_a.get_account(&sf::ACCOUNT) {
+                    self.possible_issuers.insert(acct, live_a.clone());
+                }
+                return;
+            }
+        }
         let Some(a) = after else {
             return;
         };
-        if sle_type(a) == Some(LedgerEntryType::AccountRoot) {
-            if let Some(acct) = a.get_account(&sf::ACCOUNT) {
-                self.possible_issuers.insert(acct, a.clone());
-            }
-            return;
-        }
         if sle_type(a) != Some(LedgerEntryType::RippleState)
             || before.is_some_and(|b| sle_type(b) != Some(LedgerEntryType::RippleState))
         {
@@ -2622,10 +2622,7 @@ impl InvariantCheck for NoModifiedUnmodifiableFields {
         before: Option<&STObject>,
         after: Option<&STObject>,
     ) {
-        if is_delete {
-            return;
-        }
-        if let (Some(b), Some(a)) = (before, after) {
+        if let (Some(b), Some(a)) = (before, live_after(is_delete, after)) {
             self.changed.push((b.clone(), a.clone()));
         }
     }
@@ -2682,10 +2679,8 @@ pub struct ValidAmounts {
 
 impl InvariantCheck for ValidAmounts {
     fn visit_entry(&mut self, is_delete: bool, _: Option<&STObject>, after: Option<&STObject>) {
-        if !is_delete {
-            if let Some(a) = after {
-                self.after_entries.push(a.clone());
-            }
+        if let Some(a) = live_after(is_delete, after) {
+            self.after_entries.push(a.clone());
         }
     }
 
