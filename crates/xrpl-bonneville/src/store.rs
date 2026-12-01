@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rayon::prelude::*;
 use xrpl_shamap::{compute_leaf_hash, SHAMapKind};
@@ -299,6 +299,99 @@ impl StateSnapshot {
     }
 }
 
+/// Shared concurrent by-hash lookup state kept in sync with [`FlatState`].
+pub(crate) struct NodeLookupInner {
+    pub(crate) mode: HashIndexMode,
+    pub(crate) index: HashIndex,
+    pub(crate) arena: ArenaSnapshot,
+    pub(crate) segments: Arc<SegmentTable>,
+}
+
+/// Concurrent handle for by-hash SHAMap node lookups (`MIN\0` / `MLN\0` and wire format)
+/// that never acquires `Mutex<FlatState>`.
+///
+/// Multiple reader threads run in parallel under a brief shared read lock over the
+/// in-RAM index and CoW arena snapshot, releasing the lock before any cached or disk
+/// record read. Stays consistent across [`FlatState::apply_ledger`],
+/// [`FlatState::bulk_load`], and [`FlatState::commit_compaction`].
+#[derive(Clone)]
+pub struct NodeLookupHandle {
+    inner: Arc<RwLock<NodeLookupInner>>,
+}
+
+impl std::fmt::Debug for NodeLookupHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeLookupHandle").finish_non_exhaustive()
+    }
+}
+
+impl NodeLookupHandle {
+    /// Serves a tree node by its hash in `rippled` wire format (same as
+    /// [`FlatState::node_by_hash`]).
+    pub fn node_by_hash(&self, hash: &Hash) -> Result<Option<Vec<u8>>, FlatStateError> {
+        if *hash == ZERO_HASH {
+            return Ok(None);
+        }
+        let (loc, segments) = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if guard.mode == HashIndexMode::Off {
+                return Ok(None);
+            }
+            match guard.index.find_in_snapshot(&guard.arena, hash) {
+                None => return Ok(None),
+                Some(Indexed::Inner(n)) => return Ok(Some(guard.arena.inner_wire(n))),
+                Some(Indexed::Leaf(l)) => (guard.arena.leaf_loc(l), Arc::clone(&guard.segments)),
+            }
+        };
+        let rec = segments.read_cached_or_disk(loc)?;
+        if rec.is_tombstone() {
+            return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+        }
+        let mut out = Vec::with_capacity(rec.blob.len() + 33);
+        out.extend_from_slice(&rec.blob);
+        out.extend_from_slice(&rec.key);
+        out.push(xrpl_shamap::WIRE_TYPE_ACCOUNT_STATE);
+        Ok(Some(out))
+    }
+
+    /// Serves a tree node by its hash in `NodeStore`-prefixed format
+    /// (`MIN\0` + 512 bytes for inner nodes, `MLN\0` + `blob || key` for state leaves).
+    /// Which nodes can be found depends on [`HashIndexMode`]; unknown hashes return `Ok(None)`.
+    pub fn node_by_hash_prefixed(&self, hash: &Hash) -> Result<Option<Vec<u8>>, FlatStateError> {
+        if *hash == ZERO_HASH {
+            return Ok(None);
+        }
+        let (loc, segments) = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if guard.mode == HashIndexMode::Off {
+                return Ok(None);
+            }
+            match guard.index.find_in_snapshot(&guard.arena, hash) {
+                None => return Ok(None),
+                Some(Indexed::Inner(n)) => {
+                    let children = guard.arena.child_hashes(n);
+                    let mut out = Vec::with_capacity(4 + 16 * 32);
+                    out.extend_from_slice(b"MIN\0");
+                    for h in &children {
+                        out.extend_from_slice(h);
+                    }
+                    return Ok(Some(out));
+                }
+                Some(Indexed::Leaf(l)) => (guard.arena.leaf_loc(l), Arc::clone(&guard.segments)),
+            }
+        };
+        let rec = segments.read_cached_or_disk(loc)?;
+        if rec.is_tombstone() {
+            return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+        }
+        let mut out = Vec::with_capacity(4 + rec.blob.len() + 32);
+        out.extend_from_slice(b"MLN\0");
+        out.extend_from_slice(&rec.blob);
+        out.extend_from_slice(&rec.key);
+        Ok(Some(out))
+    }
+}
+
 /// Flat state store: append-only object log + in-RAM SHAMap-shaped hash tree.
 ///
 /// See the crate documentation for the data layout and guarantees. Reads take
@@ -311,7 +404,7 @@ pub struct FlatState {
     pub(crate) versions: VecDeque<Version>,
     pub(crate) log: Log,
     pub(crate) journal: Journal,
-    pub(crate) index: HashIndex,
+    pub(crate) lookup: Arc<RwLock<NodeLookupInner>>,
     pub(crate) since_sync: u32,
     pub(crate) since_checkpoint: u32,
     pub(crate) checkpoint_seq: Option<u32>,
@@ -390,14 +483,21 @@ pub(crate) fn store_exists(dir: &Path) -> std::io::Result<bool> {
 impl FlatState {
     pub(crate) fn empty(mut cfg: FlatStateConfig, journal: Journal, lock: File) -> Self {
         cfg.retention = cfg.retention.max(1);
+        let arena = Arena::new();
         let log = Log::new(&cfg.dir, cfg.segment_bytes);
+        let lookup = Arc::new(RwLock::new(NodeLookupInner {
+            mode: cfg.hash_index,
+            index: HashIndex::default(),
+            arena: arena.snapshot(),
+            segments: log.snapshot(),
+        }));
         Self {
             cfg,
-            arena: Arena::new(),
+            arena,
             versions: VecDeque::new(),
             log,
             journal,
-            index: HashIndex::default(),
+            lookup,
             since_sync: 0,
             since_checkpoint: 0,
             checkpoint_seq: None,
@@ -531,6 +631,22 @@ impl FlatState {
             arena: self.arena.snapshot(),
             segments: self.log.snapshot(),
         }))
+    }
+
+    /// Returns a concurrent [`NodeLookupHandle`] for by-hash SHAMap node lookups
+    /// that never acquires `Mutex<FlatState>`.
+    #[must_use]
+    pub fn node_lookup_handle(&self) -> NodeLookupHandle {
+        NodeLookupHandle {
+            inner: Arc::clone(&self.lookup),
+        }
+    }
+
+    /// Refreshes the arena and segment snapshots visible to [`NodeLookupHandle`] readers.
+    pub(crate) fn refresh_lookup_snapshot(&self) {
+        let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
+        guard.arena = self.arena.snapshot();
+        guard.segments = self.log.snapshot();
     }
 
     // ---- reads --------------------------------------------------------------
@@ -668,48 +784,14 @@ impl FlatState {
     /// [`FlatState::node_by_id`]. Which nodes can be found depends on
     /// [`HashIndexMode`]; unknown hashes return `Ok(None)`.
     pub fn node_by_hash(&self, hash: &Hash) -> Result<Option<Vec<u8>>, FlatStateError> {
-        if self.cfg.hash_index == HashIndexMode::Off || *hash == ZERO_HASH {
-            return Ok(None);
-        }
-        match self.index.find(&self.arena, hash) {
-            None => Ok(None),
-            Some(Indexed::Inner(n)) => Ok(Some(self.arena.inner_wire(n))),
-            Some(Indexed::Leaf(l)) => Ok(Some(self.leaf_wire(l)?)),
-        }
+        self.node_lookup_handle().node_by_hash(hash)
     }
 
     /// Serves a tree node by its hash in `NodeStore`-prefixed format
     /// (`MIN\0` + 512 bytes for inner nodes, `MLN\0` + `blob || key` for state leaves).
     /// Which nodes can be found depends on [`HashIndexMode`]; unknown hashes return `Ok(None)`.
     pub fn node_by_hash_prefixed(&self, hash: &Hash) -> Result<Option<Vec<u8>>, FlatStateError> {
-        if self.cfg.hash_index == HashIndexMode::Off || *hash == ZERO_HASH {
-            return Ok(None);
-        }
-        match self.index.find(&self.arena, hash) {
-            None => Ok(None),
-            Some(Indexed::Inner(n)) => {
-                let children = self.arena.child_hashes(n);
-                let mut out = Vec::with_capacity(4 + 16 * 32);
-                out.extend_from_slice(b"MIN\0");
-                for h in &children {
-                    out.extend_from_slice(h);
-                }
-                Ok(Some(out))
-            }
-            Some(Indexed::Leaf(l)) => {
-                let rec = self.log.read(self.arena.leaf_loc(l))?;
-                if rec.is_tombstone() {
-                    return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
-                }
-                let key = rec.key;
-                let blob = rec.into_blob();
-                let mut out = Vec::with_capacity(4 + blob.len() + 32);
-                out.extend_from_slice(b"MLN\0");
-                out.extend_from_slice(&blob);
-                out.extend_from_slice(&key);
-                Ok(Some(out))
-            }
-        }
+        self.node_lookup_handle().node_by_hash_prefixed(hash)
     }
 
     /// Visits every state leaf `(key, blob)` in retained ledger `seq` in ascending
@@ -996,11 +1078,17 @@ impl FlatState {
                     + std::mem::size_of::<Version>()
             })
             .sum();
+        let index_ram = self
+            .lookup
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .index
+            .ram_bytes();
         FlatStats {
             objects: self.latest().map_or(0, |v| v.objects),
             inner_nodes: self.latest().map_or(0, |v| v.inner_nodes),
             tree_ram_bytes: self.arena.capacity_bytes(),
-            index_ram_bytes: self.index.ram_bytes() + lists as u64,
+            index_ram_bytes: index_ram + lists as u64,
             disk_bytes: self.log.total_bytes() + self.journal.len + self.checkpoint_bytes,
             live_bytes: self.log.live_bytes(),
             retained_ledgers: self.versions.len() as u32,
@@ -1009,10 +1097,16 @@ impl FlatState {
 
     /// Finer-grained counters than [`FlatState::stats`].
     pub fn detail(&self) -> crate::FlatDetail {
+        let hash_index_entries = self
+            .lookup
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .index
+            .len() as u64;
         crate::FlatDetail {
             arena_leaf_entries: self.arena.leaves.live(),
             arena_inner_nodes: self.arena.live_inner(),
-            hash_index_entries: self.index.len() as u64,
+            hash_index_entries,
             segments: self.log.iter().count() as u32,
             log_bytes: self.log.total_bytes(),
             tombstone_bytes: self.log.tomb_bytes(),
@@ -1033,12 +1127,12 @@ impl FlatState {
     // ---- version bookkeeping ------------------------------------------------
 
     /// Adds `bytes` of dead data to the segment holding `loc`.
-    fn account_dead(&mut self, loc: Loc) {
+    fn account_dead_in_log(log: &mut Log, loc: Loc) {
         let size = match loc.len_hint() {
             Some(n) => n,
-            None => self.log.read(loc).map(|r| r.padded_len()).unwrap_or(0),
+            None => log.read(loc).map(|r| r.padded_len()).unwrap_or(0),
         };
-        if let Some(seg) = self.log.seg_mut(loc.seg()) {
+        if let Some(seg) = log.seg_mut(loc.seg()) {
             seg.live_bytes = seg.live_bytes.saturating_sub(size as u64);
         }
     }
@@ -1050,22 +1144,33 @@ impl FlatState {
         created_inner: Vec<u32>,
         created_leaf: Vec<u32>,
     ) {
-        if self.cfg.hash_index != HashIndexMode::Off {
+        let Self {
+            cfg,
+            arena,
+            versions,
+            log,
+            lookup,
+            ..
+        } = self;
+        let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
+        if cfg.hash_index != HashIndexMode::Off {
             for &n in &created_inner {
-                self.index.insert_inner(&self.arena, n);
+                guard.index.insert_inner(arena, n);
             }
             for &l in &created_leaf {
-                self.index.insert_leaf(&self.arena, l);
+                guard.index.insert_leaf(arena, l);
             }
-            if self.cfg.hash_index == HashIndexMode::Recent {
+            if cfg.hash_index == HashIndexMode::Recent {
                 version.created_inner = created_inner;
                 version.created_leaf = created_leaf;
             }
         }
-        self.versions.push_back(version);
-        while self.versions.len() > self.cfg.retention as usize {
-            self.drop_oldest();
+        versions.push_back(version);
+        while versions.len() > cfg.retention as usize {
+            Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
         }
+        guard.arena = arena.snapshot();
+        guard.segments = log.snapshot();
     }
 
     /// Publishes an incremental tree update produced by [`Arena::apply`].
@@ -1104,7 +1209,7 @@ impl FlatState {
         root_hash: Hash,
         header: Vec<u8>,
     ) {
-        let version = Version {
+        let mut version = Version {
             seq,
             root: built.root,
             root_hash,
@@ -1116,16 +1221,32 @@ impl FlatState {
             created_inner: Vec::new(),
             created_leaf: Vec::new(),
         };
-        let created_inner = match self.cfg.hash_index {
+        let Self {
+            cfg,
+            arena,
+            versions,
+            log,
+            lookup,
+            ..
+        } = self;
+        let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
+        match cfg.hash_index {
             HashIndexMode::Full => {
-                self.index_everything();
-                Vec::new()
+                Self::index_everything_into(arena, &mut guard.index);
             }
             // The base ledger's nodes are not "recent"; only its root is reachable by hash.
-            HashIndexMode::Recent if built.root != NIL => vec![built.root],
-            _ => Vec::new(),
-        };
-        self.publish(version, created_inner, Vec::new());
+            HashIndexMode::Recent if built.root != NIL => {
+                guard.index.insert_inner(arena, built.root);
+                version.created_inner = vec![built.root];
+            }
+            _ => {}
+        }
+        versions.push_back(version);
+        while versions.len() > cfg.retention as usize {
+            Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
+        }
+        guard.arena = arena.snapshot();
+        guard.segments = log.snapshot();
     }
 
     fn rollback_apply(&mut self, out: &UpdateOut, rolled_seg: Option<(u32, u32)>) {
@@ -1138,13 +1259,18 @@ impl FlatState {
         }
     }
 
-    /// Drops the oldest retained version and frees every node only it referenced.
-    pub(crate) fn drop_oldest(&mut self) {
-        let Some(old) = self.versions.pop_front() else {
+    fn drop_oldest_inner(
+        hash_index_mode: HashIndexMode,
+        versions: &mut VecDeque<Version>,
+        arena: &mut Arena,
+        log: &mut Log,
+        index: &mut HashIndex,
+    ) {
+        let Some(old) = versions.pop_front() else {
             return;
         };
-        if self.cfg.hash_index == HashIndexMode::Recent {
-            let shared_root = match self.versions.front() {
+        if hash_index_mode == HashIndexMode::Recent {
+            let shared_root = match versions.front() {
                 Some(next) if next.root == old.root => old.root,
                 _ => NIL,
             };
@@ -1152,21 +1278,21 @@ impl FlatState {
                 if n == shared_root {
                     // A ledger without state changes shares its root with the next
                     // one: hand the index entry over instead of dropping it.
-                    self.versions
+                    versions
                         .front_mut()
                         .expect("next version")
                         .created_inner
                         .push(n);
                     continue;
                 }
-                self.index.remove_inner(&self.arena, n);
+                index.remove_inner(arena, n);
             }
             for &l in &old.created_leaf {
-                self.index.remove_leaf(&self.arena, l);
+                index.remove_leaf(arena, l);
             }
         }
-        let full = self.cfg.hash_index == HashIndexMode::Full;
-        let (garbage_inner, garbage_leaf) = match self.versions.front_mut() {
+        let full = hash_index_mode == HashIndexMode::Full;
+        let (garbage_inner, garbage_leaf) = match versions.front_mut() {
             Some(next) => (
                 std::mem::take(&mut next.garbage_inner),
                 std::mem::take(&mut next.garbage_leaf),
@@ -1175,18 +1301,34 @@ impl FlatState {
         };
         for n in garbage_inner {
             if full {
-                self.index.remove_inner(&self.arena, n);
+                index.remove_inner(arena, n);
             }
-            self.arena.free_inner(n);
+            arena.free_inner(n);
         }
         for l in garbage_leaf {
-            let loc = self.arena.leaf_loc(l);
-            self.account_dead(loc);
+            let loc = arena.leaf_loc(l);
+            Self::account_dead_in_log(log, loc);
             if full {
-                self.index.remove_leaf(&self.arena, l);
+                index.remove_leaf(arena, l);
             }
-            self.arena.free_leaf(l);
+            arena.free_leaf(l);
         }
+    }
+
+    /// Drops the oldest retained version and frees every node only it referenced.
+    pub(crate) fn drop_oldest(&mut self) {
+        let Self {
+            cfg,
+            arena,
+            versions,
+            log,
+            lookup,
+            ..
+        } = self;
+        let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
+        Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
+        guard.arena = arena.snapshot();
+        guard.segments = log.snapshot();
     }
 
     /// Resolves, for each key, the leaf its walk ends on in the tree at `root`
@@ -1646,10 +1788,7 @@ impl FlatState {
         Ok(root_hash)
     }
 
-    /// Puts every allocated node into the by-hash index ([`HashIndexMode::Full`]).
-    pub(crate) fn index_everything(&mut self) {
-        let Self { arena, index, .. } = self;
-        let arena: &Arena = arena;
+    fn index_everything_into(arena: &Arena, index: &mut HashIndex) {
         index.clear();
         index.reserve(
             arena,
@@ -1658,6 +1797,14 @@ impl FlatState {
         );
         arena.for_each_inner(|n| index.insert_inner(arena, n));
         arena.for_each_leaf(|l| index.insert_leaf(arena, l));
+    }
+
+    /// Puts every allocated node into the by-hash index ([`HashIndexMode::Full`]).
+    pub(crate) fn index_everything(&mut self) {
+        let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
+        Self::index_everything_into(&self.arena, &mut guard.index);
+        guard.arena = self.arena.snapshot();
+        guard.segments = self.log.snapshot();
     }
 
     /// Throws away all state, checkpoint, and log segments, leaving an empty store.
@@ -1683,12 +1830,17 @@ impl FlatState {
         self.arena.clear();
         self.compaction_gen = self.compaction_gen.wrapping_add(1);
         self.versions.clear();
-        self.index.clear();
+        {
+            let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
+            guard.index.clear();
+            guard.arena = self.arena.snapshot();
+        }
         remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
         for id in self.log.ids() {
             self.log.remove_segment(id)?;
         }
         self.log.forget_all();
+        self.refresh_lookup_snapshot();
         if durable {
             sync_dir(&self.cfg.dir)?;
         }
@@ -2058,6 +2210,145 @@ mod tests {
         assert_eq!(reopened.recovery_report().replayed_ledgers, 1);
         reopened.verify_all().unwrap();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_node_lookup_handle_across_apply_and_compaction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-concurrent-lookup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::Never;
+        cfg.hash_index = HashIndexMode::Full;
+        cfg.retention = 8;
+        cfg.segment_bytes = 4096;
+        cfg.checkpoint_every = 0;
+
+        let mut st = FlatState::create(cfg).unwrap();
+        let k_static = [0x10u8; 32];
+        let v_static = vec![0xABu8; 96];
+        let leaf_static_hash = compute_leaf_hash(SHAMapKind::State, &k_static, &v_static);
+
+        let k_mut = [0x20u8; 32];
+        let r1 = st
+            .apply_ledger(
+                1,
+                &[],
+                &[
+                    (k_static, Some(v_static.clone())),
+                    (k_mut, Some(vec![0x01u8; 96])),
+                ],
+            )
+            .unwrap();
+
+        let handle = st.node_lookup_handle();
+        let flat = Arc::new(Mutex::new(st));
+
+        // 1. Verify lookups succeed while Mutex<FlatState> is held by another thread,
+        //    and return exact MIN\0 and MLN\0 bytes.
+        {
+            let _held_guard = flat.lock().unwrap();
+            let h = handle.clone();
+            let v_expected = v_static.clone();
+            std::thread::spawn(move || {
+                let root_bytes = h.node_by_hash_prefixed(&r1).unwrap().unwrap();
+                assert_eq!(&root_bytes[..4], b"MIN\0");
+                assert_eq!(root_bytes.len(), 4 + 16 * 32);
+                let mut children = [[0u8; 32]; 16];
+                for (i, slot) in children.iter_mut().enumerate() {
+                    slot.copy_from_slice(&root_bytes[4 + i * 32..4 + (i + 1) * 32]);
+                }
+                assert_eq!(xrpl_shamap::compute_inner_hash(&children), r1);
+
+                let leaf_bytes = h.node_by_hash_prefixed(&leaf_static_hash).unwrap().unwrap();
+                assert_eq!(&leaf_bytes[..4], b"MLN\0");
+                assert_eq!(&leaf_bytes[4..4 + v_expected.len()], v_expected.as_slice());
+                assert_eq!(&leaf_bytes[4 + v_expected.len()..], &k_static);
+            })
+            .join()
+            .unwrap();
+        }
+
+        // 2. Hammer NodeLookupHandle from 6 reader threads concurrently across
+        //    apply_ledger and two-phase compaction commits.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..6 {
+            let h = handle.clone();
+            let stop_flag = Arc::clone(&stop);
+            let v_expected = v_static.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut hits = 0usize;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let leaf_bytes = h
+                        .node_by_hash_prefixed(&leaf_static_hash)
+                        .expect("leaf lookup must not error")
+                        .expect("static leaf must remain indexed");
+                    assert_eq!(&leaf_bytes[..4], b"MLN\0");
+                    assert_eq!(&leaf_bytes[4..4 + v_expected.len()], v_expected.as_slice());
+                    assert_eq!(&leaf_bytes[4 + v_expected.len()..], &k_static);
+
+                    if let Some(root_bytes) = h.node_by_hash_prefixed(&r1).unwrap() {
+                        assert_eq!(&root_bytes[..4], b"MIN\0");
+                        assert_eq!(root_bytes.len(), 4 + 16 * 32);
+                    }
+                    hits += 1;
+                }
+                assert!(hits > 0);
+            }));
+        }
+
+        let mut latest_root = r1;
+        for seq in 2..=20u32 {
+            let mut guard = flat.lock().unwrap();
+            let mut changes = vec![(k_mut, Some(vec![seq as u8; 512]))];
+            let mut k_extra = [0x30u8; 32];
+            k_extra[31] = seq as u8;
+            changes.push((k_extra, Some(vec![seq as u8; 512])));
+            latest_root = guard.apply_ledger(seq, &[], &changes).unwrap();
+            if seq == 12 {
+                if let Some(job) = guard
+                    .begin_compaction(crate::CompactOptions {
+                        force_all: true,
+                        ..crate::CompactOptions::default()
+                    })
+                    .unwrap()
+                {
+                    drop(guard);
+                    let output = job.execute().unwrap();
+                    let mut guard = flat.lock().unwrap();
+                    guard.commit_compaction(output).unwrap();
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for t in readers {
+            t.join().unwrap();
+        }
+
+        // Latest root and static leaf must be visible via handle after all commits & compaction.
+        let latest_root_bytes = handle.node_by_hash_prefixed(&latest_root).unwrap().unwrap();
+        assert_eq!(&latest_root_bytes[..4], b"MIN\0");
+        assert_eq!(latest_root_bytes.len(), 4 + 16 * 32);
+        let static_leaf_bytes = handle
+            .node_by_hash_prefixed(&leaf_static_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&static_leaf_bytes[..4], b"MLN\0");
+        assert_eq!(
+            &static_leaf_bytes[4..4 + v_static.len()],
+            v_static.as_slice()
+        );
+        assert_eq!(&static_leaf_bytes[4 + v_static.len()..], &k_static);
+
+        drop(flat);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

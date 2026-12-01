@@ -195,16 +195,17 @@ impl FlatState {
             HashIndexMode::Recent => {
                 let Self {
                     arena,
-                    index,
+                    lookup,
                     versions,
                     ..
                 } = self;
+                let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
                 for v in versions.iter() {
                     for &n in &v.created_inner {
-                        index.insert_inner(arena, n);
+                        guard.index.insert_inner(arena, n);
                     }
                     for &l in &v.created_leaf {
-                        index.insert_leaf(arena, l);
+                        guard.index.insert_leaf(arena, l);
                     }
                 }
             }
@@ -752,11 +753,12 @@ impl FlatState {
             created_leaf: Vec::new(),
         });
         if self.cfg.hash_index == HashIndexMode::Full {
+            let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
             for &n in &out.created_inner {
-                self.index.insert_inner(&self.arena, n);
+                guard.index.insert_inner(&self.arena, n);
             }
             for &l in &out.created_leaf {
-                self.index.insert_leaf(&self.arena, l);
+                guard.index.insert_leaf(&self.arena, l);
             }
         }
         Ok(true)
@@ -782,6 +784,7 @@ impl FlatState {
             self.journal.sync()?;
             sync_dir(&self.cfg.dir)?;
         }
+        self.refresh_lookup_snapshot();
         Ok(())
     }
 }

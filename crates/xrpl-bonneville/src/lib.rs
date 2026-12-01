@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 pub use compact::{CompactOptions, CompactStats, CompactionJob, CompactionOutput};
 pub use error::FlatStateError;
-pub use store::{FlatState, StateSnapshot};
+pub use store::{FlatState, NodeLookupHandle, StateSnapshot};
 pub use verify::VerifyReport;
 
 /// A 32-byte ledger index (state object key).

@@ -320,6 +320,7 @@ impl FlatState {
                 if live_tail_ok {
                     self.checkpoint_with(Some(&remap), false, None)?;
                 }
+                self.refresh_lookup_snapshot();
                 return Err(FlatStateError::corrupt(format!(
                     "segment {id} could not be read in full during compaction"
                 )));
@@ -341,6 +342,7 @@ impl FlatState {
                 drop(handle);
             }
         }
+        self.refresh_lookup_snapshot();
         if self.durable() {
             crate::journal::sync_dir(&dir)?;
         }
@@ -518,6 +520,7 @@ impl FlatState {
                 drop(handle);
             }
         }
+        self.refresh_lookup_snapshot();
         if self.durable() {
             crate::journal::sync_dir(&dir)?;
         }

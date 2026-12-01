@@ -334,6 +334,11 @@ pub(crate) struct ArenaSnapshot {
 
 impl ArenaSnapshot {
     #[inline]
+    pub(crate) fn leaf_hash(&self, l: u32) -> Hash {
+        self.leaves.slot(l)[..32].try_into().expect("32-byte hash")
+    }
+
+    #[inline]
     pub(crate) fn leaf_loc(&self, l: u32) -> Loc {
         Loc(le_u64(&self.leaves.slot(l)[32..40]))
     }
@@ -341,6 +346,65 @@ impl ArenaSnapshot {
     #[inline]
     pub(crate) fn inner(&self, n: u32) -> InnerView<'_> {
         InnerView(self.inner[(n >> CLASS_SHIFT) as usize].slot(n & INDEX_MASK))
+    }
+
+    /// The sixteen child hashes of inner node `n` (zero for empty branches).
+    pub(crate) fn child_hashes(&self, n: u32) -> [Hash; 16] {
+        let view = self.inner(n);
+        let mask = view.mask();
+        let leaf_mask = view.leaf_mask();
+        let mut out = [[0u8; 32]; 16];
+        let mut i = 0;
+        for (b, h) in out.iter_mut().enumerate() {
+            let bit = 1u16 << b;
+            if mask & bit != 0 {
+                let c = view.child(i);
+                i += 1;
+                *h = if leaf_mask & bit != 0 {
+                    self.leaf_hash(c)
+                } else {
+                    self.inner(c).hash()
+                };
+            }
+        }
+        out
+    }
+
+    /// `rippled` wire encoding of inner node `n` (`TMLedgerNode.nodedata`).
+    pub(crate) fn inner_wire(&self, n: u32) -> Vec<u8> {
+        let view = self.inner(n);
+        let mask = view.mask();
+        let count = mask.count_ones() as usize;
+        if count < xrpl_shamap::FULL_INNER_WIRE_THRESHOLD {
+            let leaf_mask = view.leaf_mask();
+            let mut out = Vec::with_capacity(count * 33 + 1);
+            let mut bits = mask;
+            let mut i = 0;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as u8;
+                let bit = 1u16 << b;
+                let c = view.child(i);
+                i += 1;
+                let h = if leaf_mask & bit != 0 {
+                    self.leaf_hash(c)
+                } else {
+                    self.inner(c).hash()
+                };
+                out.extend_from_slice(&h);
+                out.push(b);
+                bits &= bits - 1;
+            }
+            out.push(xrpl_shamap::WIRE_TYPE_COMPRESSED_INNER);
+            out
+        } else {
+            let hashes = self.child_hashes(n);
+            let mut out = Vec::with_capacity(16 * 32 + 1);
+            for h in &hashes {
+                out.extend_from_slice(h);
+            }
+            out.push(xrpl_shamap::WIRE_TYPE_INNER);
+            out
+        }
     }
 
     #[inline]

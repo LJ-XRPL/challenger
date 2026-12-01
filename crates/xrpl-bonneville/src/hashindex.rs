@@ -8,7 +8,7 @@
 
 use hashbrown::HashTable;
 
-use crate::arena::Arena;
+use crate::arena::{Arena, ArenaSnapshot};
 use crate::util::le_u64;
 use crate::Hash;
 
@@ -66,7 +66,7 @@ impl HashIndex {
         }
     }
 
-    pub(crate) fn find(&self, arena: &Arena, hash: &Hash) -> Option<Indexed> {
+    pub(crate) fn find_in_snapshot(&self, arena: &ArenaSnapshot, hash: &Hash) -> Option<Indexed> {
         let h = table_hash(hash);
         if let Some(&n) = self.inner.find(h, |&m| arena.inner(m).hash() == *hash) {
             return Some(Indexed::Inner(n));

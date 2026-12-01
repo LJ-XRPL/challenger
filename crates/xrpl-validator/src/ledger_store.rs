@@ -12,7 +12,8 @@ use std::time::Instant;
 #[cfg(test)]
 use xrpl_bonneville::{CompactOptions, CompactStats, CompactionJob, CompactionOutput};
 use xrpl_bonneville::{
-    FlatState, FlatStateConfig, FlatStateError, HashIndexMode, NodeId, StateSnapshot,
+    FlatState, FlatStateConfig, FlatStateError, HashIndexMode, NodeId, NodeLookupHandle,
+    StateSnapshot,
 };
 use xrpl_codec::{sf, LedgerEntryType, STObject, K_MAX_NATIVE_N};
 use xrpl_consensus::{
@@ -450,6 +451,8 @@ pub struct LedgerManager {
     tx_store: Option<Arc<TxLedgerStore>>,
     /// Primary account-state engine (`xrpl-bonneville::FlatState`).
     flat: Option<Arc<Mutex<FlatState>>>,
+    /// Concurrent by-hash node lookup handle for `local_node_source` (never acquires `flat` mutex).
+    flat_lookup: Option<NodeLookupHandle>,
     memory_store: Option<Arc<MemoryNodeStore>>,
     snapshots_by_hash: HashMap<Hash256, LedgerSnapshot>,
     snapshot_order: VecDeque<Hash256>,
@@ -553,6 +556,7 @@ impl LedgerManager {
             )?);
             let store: Arc<dyn NodeStore> = Arc::clone(&tx_handle) as Arc<dyn NodeStore>;
             let flat = open_flat(db_dir)?;
+            let flat_lookup = flat.lock().ok().map(|g| g.node_lookup_handle());
             let flat_empty = flat.lock().ok().is_none_or(|g| g.latest_seq() == 0);
             if cfg.bootstrap_ledger.is_some()
                 && flat_empty
@@ -563,6 +567,7 @@ impl LedgerManager {
                     store,
                     tx_store: Some(tx_handle),
                     flat: Some(flat),
+                    flat_lookup,
                     memory_store: None,
                     snapshots_by_hash: HashMap::new(),
                     snapshot_order: VecDeque::new(),
@@ -676,11 +681,15 @@ impl LedgerManager {
         }
         store.sync()?;
 
+        let flat_lookup = flat
+            .as_ref()
+            .and_then(|f| f.lock().ok().map(|g| g.node_lookup_handle()));
         let lcl_hash = header.hash256();
         let mut mgr = Self {
             store,
             tx_store,
             flat,
+            flat_lookup,
             memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
@@ -1022,10 +1031,14 @@ impl LedgerManager {
                     .store(g.latest_seq(), Ordering::Relaxed);
             }
         }
+        let flat_lookup = flat
+            .as_ref()
+            .and_then(|f| f.lock().ok().map(|g| g.node_lookup_handle()));
         let mut mgr = Self {
             store,
             tx_store,
             flat,
+            flat_lookup,
             memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
@@ -1445,20 +1458,18 @@ impl LedgerManager {
     /// A lookup of stored tree nodes by hash, usable from another thread. A
     /// fetch asks it before it asks a peer.
     ///
-    /// Checks Bonneville's `HashIndex` first (serving `MIN\0`/`MLN\0` state nodes
-    /// directly without touching `FileNodeStore`), then falls back to `NodeStore`
-    /// for transaction tree nodes and historical state nodes.
+    /// Checks Bonneville's concurrent [`NodeLookupHandle`] first (serving `MIN\0`/`MLN\0`
+    /// state nodes directly without acquiring `Mutex<FlatState>` or touching `FileNodeStore`),
+    /// then falls back to `NodeStore` for transaction tree nodes and historical state nodes.
     #[must_use]
     #[allow(clippy::type_complexity)]
     pub fn local_node_source(&self) -> Arc<dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Send + Sync> {
-        let flat = self.flat.clone();
+        let flat_lookup = self.flat_lookup.clone();
         let store = Arc::clone(&self.store);
         Arc::new(move |hash: &[u8; 32]| {
-            if let Some(flat_lock) = &flat {
-                if let Ok(guard) = flat_lock.lock() {
-                    if let Ok(Some(bytes)) = guard.node_by_hash_prefixed(hash) {
-                        return Some(bytes);
-                    }
+            if let Some(lookup) = &flat_lookup {
+                if let Ok(Some(bytes)) = lookup.node_by_hash_prefixed(hash) {
+                    return Some(bytes);
                 }
             }
             let obj = store.fetch(hash).ok().flatten()?;
@@ -3938,6 +3949,40 @@ mod tests {
         assert!(mgr.external_state_base(2).is_none());
         // Newer target_seq > tip_seq uses Bonneville external base.
         assert!(mgr.external_state_base(3).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_node_source_is_lockfree_from_flat_mutex() {
+        let dir = temp_dir("local_node_source_lockfree");
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert!(mgr.has_bonneville());
+
+        let hdr = mgr.lcl_snapshot().unwrap().header;
+        let root_hash = hdr.account_hash;
+        let source = mgr.local_node_source();
+
+        // Hold Mutex<FlatState> on the current thread while another thread queries
+        // local_node_source(). If local_node_source() tried to lock Mutex<FlatState>,
+        // this would deadlock immediately.
+        let flat_lock = mgr.flat.as_ref().expect("bonneville enabled");
+        let _held = flat_lock.lock().unwrap();
+
+        let bytes = std::thread::spawn(move || source(&root_hash))
+            .join()
+            .unwrap()
+            .expect("genesis state root must be served by local_node_source");
+        assert_eq!(&bytes[..4], b"MIN\0");
+        assert_eq!(bytes.len(), 4 + 16 * 32);
+
+        drop(_held);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
