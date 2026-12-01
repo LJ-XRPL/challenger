@@ -42,6 +42,9 @@ const EVENT_QUEUE: usize = 512;
 const WORKER_QUEUE: usize = 64;
 /// Missing ids one shard reports after each batch.
 const FRONTIER_PER_SHARD: usize = 1024;
+/// Maximum cached `(depth, path, hash)` external-base probe results kept per shard
+/// for the lifetime of a single acquisition.
+const MAX_EXT_BASE_CACHE_PER_SHARD: usize = 65_536;
 
 /// Reads a tree node this process already stores, by hash, as `NodeStore`-prefixed bytes.
 pub(crate) type LocalSource = Arc<dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Send + Sync>;
@@ -494,6 +497,32 @@ const fn worker_for(map: MapKind, branch: u8, workers: usize) -> usize {
     (map.index() * 5 + branch as usize) % workers
 }
 
+type ExtBaseKey = (u8, [u8; 32], [u8; 32]);
+
+/// Wraps a shared [`xrpl_shamap::ExternalBase`] predicate in a per-shard memoization
+/// cache so repeated `shard.frontier()` passes and the final `shard.seal()` never
+/// re-lock `FlatState` or re-walk Bonneville's arena for already-checked subtrees.
+fn wrap_external_base_with_cache(ext: &xrpl_shamap::ExternalBase) -> xrpl_shamap::ExternalBase {
+    let ext = Arc::clone(ext);
+    let cache: std::sync::Mutex<HashMap<ExtBaseKey, bool>> =
+        std::sync::Mutex::new(HashMap::new());
+    Arc::new(move |depth: u8, path: &[u8; 32], hash: &[u8; 32]| {
+        let key = (depth, *path, *hash);
+        if let Ok(guard) = cache.lock() {
+            if let Some(&hit) = guard.get(&key) {
+                return hit;
+            }
+        }
+        let result = ext(depth, path, hash);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() < MAX_EXT_BASE_CACHE_PER_SHARD {
+                guard.insert(key, result);
+            }
+        }
+        result
+    })
+}
+
 fn shard_frontier(
     acq: u64,
     shard: &mut SyncShard,
@@ -506,6 +535,7 @@ fn shard_frontier(
     match local {
         Some(source) => {
             let missed = std::cell::RefCell::new(checked_missing);
+            let probed_or_counted = std::cell::RefCell::new(HashSet::<[u8; 32]>::new());
             let last_epoch = std::cell::Cell::new(cancel.epoch());
             let aborted = std::cell::Cell::new(cancel.is_aborted(acq));
             let lookup = |hash: &[u8; 32]| {
@@ -522,6 +552,7 @@ fn shard_frontier(
                 }
                 if missed.borrow().contains(hash) {
                     local_neg_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    probed_or_counted.borrow_mut().insert(*hash);
                     return None;
                 }
                 match source(hash) {
@@ -531,11 +562,30 @@ fn shard_frontier(
                     }
                     None => {
                         missed.borrow_mut().insert(*hash);
+                        probed_or_counted.borrow_mut().insert(*hash);
                         None
                     }
                 }
             };
-            shard.frontier(FRONTIER_PER_SHARD, Some(&lookup))
+            let frontier = shard.frontier(FRONTIER_PER_SHARD, Some(&lookup));
+            if !aborted.get() {
+                // `SyncShard` maintains its own `local_misses` set and short-circuits
+                // previously missed hashes before invoking `lookup`. Count every
+                // still-missing hash that was already recorded in `checked_missing`
+                // and skipped without re-probing `source`.
+                let missed_ref = missed.borrow();
+                let probed_ref = probed_or_counted.borrow();
+                let mut shard_neg_hits = 0u64;
+                for (_, hash) in &frontier.missing {
+                    if !probed_ref.contains(hash) && missed_ref.contains(hash) {
+                        shard_neg_hits += 1;
+                    }
+                }
+                if shard_neg_hits > 0 {
+                    local_neg_cache_hits.fetch_add(shard_neg_hits, Ordering::Relaxed);
+                }
+            }
+            frontier
         }
         None => shard.frontier(FRONTIER_PER_SHARD, None),
     }
@@ -641,15 +691,22 @@ fn worker_main(
                     .shard
                     .apply(nodes, NodeEncoding::Wire)
                     .map_err(|e| (e, node_count));
-                let frontier = Some(shard_frontier(
-                    acq,
-                    &mut entry.shard,
-                    entry.local.as_ref(),
-                    &mut entry.checked_missing,
-                    local_hits,
-                    local_neg_cache_hits,
-                    cancel,
-                ));
+                // Skip rescanning the shard tree when a reply applied zero new nodes
+                // (duplicates, orphans, or rejected nodes); the coordinator retains
+                // the shard's previously reported frontier unchanged.
+                let frontier = if outcome.as_ref().is_ok_and(|done| done.applied > 0) {
+                    Some(shard_frontier(
+                        acq,
+                        &mut entry.shard,
+                        entry.local.as_ref(),
+                        &mut entry.checked_missing,
+                        local_hits,
+                        local_neg_cache_hits,
+                        cancel,
+                    ))
+                } else {
+                    None
+                };
                 if cancel.is_aborted(acq) {
                     shards.retain(|&(a, _, _), _| a != acq);
                     continue;
@@ -863,7 +920,11 @@ impl Acquisition {
                 DetachedBranch::Settled(sealed) => states.push(BranchState::Settled(sealed)),
                 DetachedBranch::Owned(mut shard) => {
                     if map == MapKind::State {
-                        shard.set_external_base(self.external_base.clone());
+                        shard.set_external_base(
+                            self.external_base
+                                .as_ref()
+                                .map(wrap_external_base_with_cache),
+                        );
                     }
                     let worker = worker_for(map, shard.branch(), workers.len());
                     workers[worker].send(WorkerCmd::Adopt {

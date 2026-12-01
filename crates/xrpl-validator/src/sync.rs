@@ -1370,6 +1370,43 @@ impl SyncEngine {
         }
     }
 
+    /// Builds an `O(1)` Bonneville [`xrpl_shamap::ExternalBase`] pruning predicate for
+    /// `target_seq` whenever Bonneville holds a non-genesis state (`tip_seq > 1`),
+    /// covering forward catchup (`target_seq > tip_seq`), same-seq fork recovery
+    /// (`target_seq == tip_seq`), and historical ancestor backfill (`target_seq < tip_seq`).
+    ///
+    /// Without this, `target_seq <= tip_seq` fell back to `external_base = None` with
+    /// `base = None` in Bonneville-only mode, causing `SyncShard::frontier` to recursively
+    /// hydrate the entire ~20M-node Mainnet state tree through `local_node_source` on every
+    /// backfill or fork-recovery acquisition.
+    fn bonneville_external_base(
+        ledger_mgr: &LedgerManager,
+        target_seq: u32,
+    ) -> Option<xrpl_shamap::ExternalBase> {
+        if let Some(ext) = ledger_mgr.external_state_base(target_seq) {
+            return Some(ext);
+        }
+        let flat_lock = ledger_mgr.flat_state()?;
+        let (tip_seq, has_target) = {
+            let g = flat_lock.lock().ok()?;
+            let tip = g.latest_seq();
+            if tip <= 1 {
+                return None;
+            }
+            let has_target = target_seq < tip && g.root_at(target_seq).is_some();
+            (tip, has_target)
+        };
+        let base_seq = if has_target { target_seq } else { tip_seq };
+        Some(std::sync::Arc::new(
+            move |depth: u8, path: &[u8; 32], hash: &[u8; 32]| {
+                flat_lock
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.slot_hash_at(base_seq, depth, path) == Some(*hash))
+            },
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn activate_fetch(
         &mut self,
@@ -1383,13 +1420,13 @@ impl SyncEngine {
     ) {
         let acq = self.alloc_acq();
         let (base, external_base) = if ledger_mgr.uses_bonneville_only_state() {
-            (None, ledger_mgr.external_state_base(header.ledger_seq))
+            (None, Self::bonneville_external_base(ledger_mgr, header.ledger_seq))
         } else {
             let base = ledger_mgr
                 .resident_base_state(header.ledger_seq)
                 .map(|(_, map)| map);
             let external_base = if base.is_none() {
-                ledger_mgr.external_state_base(header.ledger_seq)
+                Self::bonneville_external_base(ledger_mgr, header.ledger_seq)
             } else {
                 None
             };
@@ -3280,5 +3317,674 @@ mod tests {
             "active backfill must remain Active when the live entry was already local"
         );
         overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn negative_cache_records_misses_and_avoids_reprobing_local_source() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use xrpl_shamap::SHAMapNodeID;
+
+        // Build a 3-level state tree under root branch 0x0* with two depth-2 inner
+        // subtrees (0x00* and 0x01*) plus a second root branch 0x1* so the root is an
+        // inner node and branch 0 has multiple unloaded depth-2 children.
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        for (b0, b1) in [
+            (0x00u8, 0x00u8),
+            (0x00u8, 0x10u8),
+            (0x01u8, 0x00u8),
+            (0x01u8, 0x10u8),
+            (0x10u8, 0x00u8),
+        ] {
+            let mut key = [0u8; 32];
+            key[0] = b0;
+            key[1] = b1;
+            state_map.insert(key, vec![b0, b1, 0xCC, 0xDD]).unwrap();
+        }
+        state_map.set_immutable();
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx_map.set_immutable();
+
+        let mut header = LedgerHeader {
+            ledger_seq: 50,
+            drops: 100_000_000_000,
+            parent_hash: [3u8; 32],
+            tx_hash: tx_map.root_hash(),
+            account_hash: state_map.root_hash(),
+            parent_close_time: 100,
+            close_time: 110,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: true,
+        };
+        header.update_hash();
+        let hash = header.hash256();
+
+        let probes: Arc<Mutex<HashMap<[u8; 32], usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let probes_ref = Arc::clone(&probes);
+        let local: coordinator::LocalSource = Arc::new(move |h: &[u8; 32]| {
+            *probes_ref.lock().unwrap().entry(*h).or_insert(0) += 1;
+            None
+        });
+
+        let base_msg =
+            TMLedgerData::from_ledger_base(&header, Some(&state_map), Some(&tx_map), Some(1))
+                .unwrap();
+        let (_, state_root_wire, tx_root_wire) = base_msg.decode_base_header().unwrap();
+
+        let mut fetch = FetchHandle::start(&FetchOptions {
+            workers: Some(1),
+            before_apply: None,
+        });
+        fetch.submit_control(Command::Begin(Box::new(BeginFetch {
+            acq: 1,
+            hash,
+            header: header.clone(),
+            base: None,
+            external_base: None,
+            state_root: state_root_wire.map(ToOwned::to_owned),
+            tx_root: tx_root_wire.map(ToOwned::to_owned),
+            local: Some(local),
+            window: 4,
+        })));
+
+        // Drain initial AskBatches until we have the depth-1 ask for branch 0 (0x0*).
+        let branch0_id = SHAMapNodeID::root().child(0).unwrap();
+        let branch1_id = SHAMapNodeID::root().child(1).unwrap();
+        let mut initial_batches = Vec::new();
+        let mut have_b0 = false;
+        let mut have_b1 = false;
+        while !(have_b0 && have_b1) {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for initial Asks")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { batches, .. } = ev {
+                for b in batches {
+                    for raw in &b.ids {
+                        let nid = SHAMapNodeID::from_bytes(raw).unwrap();
+                        if nid == branch0_id {
+                            have_b0 = true;
+                        } else if nid == branch1_id {
+                            have_b1 = true;
+                        }
+                    }
+                    initial_batches.push(b);
+                }
+            }
+        }
+
+        // Reply 1: send depth-1 nodes only (query_depth = 0), exposing depth-2 children
+        // 0x00 and 0x01 under branch 0 (while branch 1 is a leaf and completes).
+        for (idx, batch) in initial_batches.into_iter().enumerate() {
+            let ids: Vec<SHAMapNodeID> = batch
+                .ids
+                .iter()
+                .map(|b| SHAMapNodeID::from_bytes(b).unwrap())
+                .collect();
+            let reply = TMLedgerData::from_shamap_nodes(
+                hash,
+                50,
+                TMLedgerInfoType::LiAsNode,
+                &state_map,
+                &ids,
+                0,
+                true,
+            )
+            .unwrap();
+            fetch
+                .try_submit(Command::Reply(Box::new(ReplyJob {
+                    acq: 1,
+                    peer: PeerId(1),
+                    request: 10 + idx as u32,
+                    map: MapKind::State,
+                    batch: Some(batch.id),
+                    nodes: reply.nodes,
+                    window: 4,
+                })))
+                .ok()
+                .expect("submit depth-1 reply");
+        }
+
+        // Wait for the depth-2 AskBatch containing both 0x00 and 0x01 under branch 0.
+        let second_batch = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for depth-2 Asks")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { mut batches, .. } = ev {
+                if let Some(pos) = batches
+                    .iter()
+                    .position(|b| b.ids.iter().all(|raw| raw[32] == 2))
+                {
+                    break batches.remove(pos);
+                }
+            }
+        };
+        assert_eq!(second_batch.ids.len(), 2, "expected 0x00 and 0x01 missing");
+
+        // Reply 2: deliver ONLY 0x00 (plus its leaves via depth=1), leaving 0x01 missing.
+        // The frontier re-scan on branch 0 must NOT re-probe 0x01 in `local` and must
+        // record a negative cache hit (`local_neg_cache_hits > 0`).
+        let id_00 = SHAMapNodeID::from_bytes(&second_batch.ids[0]).unwrap();
+        let id_01 = SHAMapNodeID::from_bytes(&second_batch.ids[1]).unwrap();
+        let reply2 = TMLedgerData::from_shamap_nodes(
+            hash,
+            50,
+            TMLedgerInfoType::LiAsNode,
+            &state_map,
+            &[id_00],
+            1,
+            true,
+        )
+        .unwrap();
+        fetch
+            .try_submit(Command::Reply(Box::new(ReplyJob {
+                acq: 1,
+                peer: PeerId(1),
+                request: 2,
+                map: MapKind::State,
+                batch: Some(second_batch.id),
+                nodes: reply2.nodes,
+                window: 4,
+            })))
+            .ok()
+            .expect("submit reply 2");
+
+        // Wait for ReplyAcked for reply 2.
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for reply 2 ack")
+                .expect("coordinator closed");
+            if matches!(ev, FetchEvent::ReplyAcked { request: 2, .. }) {
+                break;
+            }
+        }
+
+        let (local_hits, neg_hits) = fetch.local_lookup_stats();
+        assert_eq!(local_hits, 0);
+        assert!(
+            neg_hits > 0,
+            "negative cache must record hits when still-missing hashes are revisited, got {neg_hits}"
+        );
+        {
+            let map = probes.lock().unwrap();
+            assert!(!map.is_empty(), "expected local source probes");
+            for (h, &count) in map.iter() {
+                assert_eq!(
+                    count, 1,
+                    "hash {:02x?} was probed {count} times in local source instead of once",
+                    &h[..4]
+                );
+            }
+        }
+
+        // Reply 3: deliver 0x01 and its leaves to complete and verify the ledger.
+        let reply3 = TMLedgerData::from_shamap_nodes(
+            hash,
+            50,
+            TMLedgerInfoType::LiAsNode,
+            &state_map,
+            &[id_01],
+            1,
+            true,
+        )
+        .unwrap();
+        fetch
+            .try_submit(Command::Reply(Box::new(ReplyJob {
+                acq: 1,
+                peer: PeerId(1),
+                request: 3,
+                map: MapKind::State,
+                batch: None,
+                nodes: reply3.nodes,
+                window: 4,
+            })))
+            .ok()
+            .expect("submit reply 3");
+
+        let finished = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for Finished")
+                .expect("coordinator closed");
+            if let FetchEvent::Finished(done) = ev {
+                break *done;
+            }
+        };
+        assert!(finished.state_map.is_complete());
+        assert!(finished.tx_map.is_complete());
+        assert_eq!(finished.state_map.root_hash(), header.account_hash);
+        assert_eq!(finished.tx_map.root_hash(), header.tx_hash);
+    }
+
+    #[tokio::test]
+    async fn frontier_scans_do_not_reprobe_pruned_external_base_or_duplicate_replies() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use xrpl_shamap::{SHAMapNodeID, SHAMapSlotView};
+
+        // Build a base state tree with 16 leaves across all 16 depth-2 slots of branch 0
+        // plus one leaf in branch 1. Then build a target tree that modifies ONLY 2 of the
+        // 16 depth-2 slots under branch 0 (slots 0x00 and 0x01), leaving 14 identical.
+        let mut base_map = SHAMap::new(SHAMapKind::State);
+        for slot in 0..16u8 {
+            let mut key = [0u8; 32];
+            key[0] = slot; // nibble 0 = 0, nibble 1 = slot
+            key[1] = 0x11;
+            base_map.insert(key, vec![slot, 0xAA, 0xBB, 0xCC]).unwrap();
+        }
+        let mut other_key = [0u8; 32];
+        other_key[0] = 0x10;
+        base_map.insert(other_key, vec![0x99; 8]).unwrap();
+        base_map.set_immutable();
+
+        let mut target_map = base_map.snapshot();
+        for changed_slot in [0x00u8, 0x01u8] {
+            let mut key = [0u8; 32];
+            key[0] = changed_slot;
+            key[1] = 0x11;
+            target_map
+                .update(key, vec![changed_slot, 0xFF, 0xEE, 0xDD])
+                .unwrap();
+        }
+        target_map.set_immutable();
+
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        tx_map.set_immutable();
+        let mut header = LedgerHeader {
+            ledger_seq: 60,
+            drops: 100_000_000_000,
+            parent_hash: [4u8; 32],
+            tx_hash: tx_map.root_hash(),
+            account_hash: target_map.root_hash(),
+            parent_close_time: 100,
+            close_time: 110,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: true,
+        };
+        header.update_hash();
+        let hash = header.hash256();
+
+        // Counting ExternalBase backed by `base_map`.
+        type ProbeKey = (u8, [u8; 32], [u8; 32]);
+        let ext_probes: Arc<Mutex<HashMap<ProbeKey, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let ext_probes_ref = Arc::clone(&ext_probes);
+        let base_arc = Arc::new(base_map);
+        let external_base: xrpl_shamap::ExternalBase =
+            Arc::new(move |depth: u8, path: &[u8; 32], expected: &[u8; 32]| {
+                *ext_probes_ref
+                    .lock()
+                    .unwrap()
+                    .entry((depth, *path, *expected))
+                    .or_insert(0) += 1;
+                match base_arc.slot_at(depth, path) {
+                    Ok(
+                        SHAMapSlotView::Inner { hash }
+                        | SHAMapSlotView::Leaf { hash, .. }
+                        | SHAMapSlotView::Unloaded { hash },
+                    ) => hash == *expected,
+                    _ => false,
+                }
+            });
+
+        let base_msg =
+            TMLedgerData::from_ledger_base(&header, Some(&target_map), Some(&tx_map), Some(1))
+                .unwrap();
+        let (_, state_root_wire, tx_root_wire) = base_msg.decode_base_header().unwrap();
+
+        let mut fetch = FetchHandle::start(&FetchOptions {
+            workers: Some(2),
+            before_apply: None,
+        });
+        fetch.submit_control(Command::Begin(Box::new(BeginFetch {
+            acq: 1,
+            hash,
+            header: header.clone(),
+            base: None,
+            external_base: Some(external_base),
+            state_root: state_root_wire.map(ToOwned::to_owned),
+            tx_root: tx_root_wire.map(ToOwned::to_owned),
+            local: None,
+            window: 4,
+        })));
+
+        // Initial AskBatch asks only for changed root branch 0 (branch 1 is pruned by external_base).
+        let first_batch = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for branch-0 ask")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { mut batches, .. } = ev {
+                break batches.remove(0);
+            }
+        };
+        assert_eq!(first_batch.ids.len(), 1, "unchanged branch 1 must be pruned");
+
+        // Reply 1: send depth-1 inner node for branch 0 (query_depth = 0).
+        // 14 of its 16 children match `external_base`; only 0x00 and 0x01 remain missing.
+        let ids1: Vec<SHAMapNodeID> = first_batch
+            .ids
+            .iter()
+            .map(|b| SHAMapNodeID::from_bytes(b).unwrap())
+            .collect();
+        let reply1 = TMLedgerData::from_shamap_nodes(
+            hash,
+            60,
+            TMLedgerInfoType::LiAsNode,
+            &target_map,
+            &ids1,
+            0,
+            true,
+        )
+        .unwrap();
+        fetch
+            .try_submit(Command::Reply(Box::new(ReplyJob {
+                acq: 1,
+                peer: PeerId(1),
+                request: 1,
+                map: MapKind::State,
+                batch: Some(first_batch.id),
+                nodes: reply1.nodes.clone(),
+                window: 4,
+            })))
+            .ok()
+            .expect("submit reply 1");
+
+        let second_batch = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for depth-2 asks")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { mut batches, .. } = ev {
+                break batches.remove(0);
+            }
+        };
+        assert_eq!(
+            second_batch.ids.len(),
+            2,
+            "only the 2 changed depth-2 slots must be requested"
+        );
+
+        // Send a duplicate of reply 1 (`applied == 0`): must NOT trigger any extra
+        // `external_base` probes at all.
+        let probes_before_dup: usize = ext_probes.lock().unwrap().values().sum();
+        fetch
+            .try_submit(Command::Reply(Box::new(ReplyJob {
+                acq: 1,
+                peer: PeerId(2),
+                request: 2,
+                map: MapKind::State,
+                batch: None,
+                nodes: reply1.nodes,
+                window: 4,
+            })))
+            .ok()
+            .expect("submit duplicate reply");
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for duplicate reply ack")
+                .expect("coordinator closed");
+            if let FetchEvent::ReplyAcked {
+                request: 2,
+                applied,
+                ..
+            } = ev
+            {
+                assert_eq!(applied, 0);
+                break;
+            }
+        }
+        let probes_after_dup: usize = ext_probes.lock().unwrap().values().sum();
+        assert_eq!(
+            probes_after_dup, probes_before_dup,
+            "duplicate reply with applied == 0 must not re-scan frontier or re-probe external_base"
+        );
+
+        // Deliver the 2 changed depth-2 leaves one at a time so `shard_frontier` runs
+        // multiple times and `shard.seal()` verifies all 14 pruned subtrees.
+        let id_00 = SHAMapNodeID::from_bytes(&second_batch.ids[0]).unwrap();
+        let id_01 = SHAMapNodeID::from_bytes(&second_batch.ids[1]).unwrap();
+        for (req_id, nid) in [(3u32, id_00), (4u32, id_01)] {
+            let reply = TMLedgerData::from_shamap_nodes(
+                hash,
+                60,
+                TMLedgerInfoType::LiAsNode,
+                &target_map,
+                &[nid],
+                0,
+                true,
+            )
+            .unwrap();
+            fetch
+                .try_submit(Command::Reply(Box::new(ReplyJob {
+                    acq: 1,
+                    peer: PeerId(1),
+                    request: req_id,
+                    map: MapKind::State,
+                    batch: None,
+                    nodes: reply.nodes,
+                    window: 4,
+                })))
+                .ok()
+                .expect("submit changed leaf");
+        }
+
+        let finished = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for Finished")
+                .expect("coordinator closed");
+            if let FetchEvent::Finished(done) = ev {
+                break *done;
+            }
+        };
+        assert_eq!(finished.state_map.root_hash(), header.account_hash);
+        assert_eq!(finished.tx_map.root_hash(), header.tx_hash);
+
+        // Every `(depth, path, hash)` must have been probed in `external_base` at most ONCE
+        // across all frontier passes AND final `seal()` verification.
+        let probe_map = ext_probes.lock().unwrap();
+        assert!(
+            probe_map.len() >= 15,
+            "expected at least 15 distinct external_base probes, got {}",
+            probe_map.len()
+        );
+        for ((depth, _, _), &count) in probe_map.iter() {
+            assert_eq!(
+                count, 1,
+                "external_base subtree at depth {depth} was re-probed {count} times"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bonneville_external_base_prunes_same_seq_and_historical_backfill_without_full_hydration()
+    {
+        use std::time::Duration;
+        use xrpl_shamap::SHAMapNodeID;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-sync-bonneville-prune-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = crate::config::ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+        cfg.start_fresh = true;
+        let mut dst = LedgerManager::open_or_init(&cfg).expect("open bonneville dst");
+        assert!(dst.uses_bonneville_only_state());
+
+        // Close ledgers 2 and 3 so Bonneville tip_seq == 3 > 1.
+        let mut cur_hdr = dst.lcl_snapshot().unwrap().header;
+        for seq in 2..=3u32 {
+            cur_hdr = dst
+                .close_ledger(&CloseLedgerRequest {
+                    parent_header: cur_hdr,
+                    tx_set: TxSet::new(),
+                    ordered_txs: Vec::new(),
+                    close_time: 100 + seq * 10,
+                    close_time_agreed: true,
+                    close_time_resolution: 10,
+                    consensus_fail: false,
+                })
+                .unwrap();
+        }
+        let tip_seq = cur_hdr.ledger_seq;
+        assert_eq!(tip_seq, 3);
+
+        // `LedgerManager::external_state_base` returns None for `target_seq <= tip_seq`,
+        // but `SyncEngine::bonneville_external_base` must provide O(1) pruning for both
+        // historical backfill (`seq 2 < tip`) and same-seq fork recovery (`seq 3 == tip`).
+        assert!(dst.external_state_base(2).is_none());
+        assert!(dst.external_state_base(3).is_none());
+        assert!(SyncEngine::bonneville_external_base(&dst, 2).is_some());
+        assert!(SyncEngine::bonneville_external_base(&dst, 3).is_some());
+
+        // Build a same-seq fork ledger at seq 3 with 1 extra account leaf in state.
+        let snap3 = dst.get_snapshot(&cur_hdr.hash256()).unwrap().unwrap();
+        let mut fork_state = snap3.state_map.snapshot();
+        let mut fork_key = [0xAB; 32];
+        fork_key[0] = 0xF0;
+        fork_state.insert(fork_key, vec![0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        fork_state.set_immutable();
+
+        let mut fork_hdr = cur_hdr.clone();
+        fork_hdr.account_hash = fork_state.root_hash();
+        fork_hdr.close_time += 1;
+        fork_hdr.update_hash();
+        let fork_hash = fork_hdr.hash256();
+        let fork_tx = snap3.tx_map.clone();
+
+        let (pk, sk) = Seed::from_passphrase("bonneville-prune-node")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, _rx) =
+            OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+        let mut sync = SyncEngine::new();
+        let peer = PeerId(9);
+        sync.start_acquire_ledger(fork_hash, Some(3), 100, &dst, &overlay)
+            .await;
+
+        let base_cookie = sync.alloc_cookie();
+        sync.base_slots.insert(
+            peer,
+            PeerSlot {
+                request: base_cookie,
+                hash: fork_hash,
+                kind: PeerSlotKind::Base,
+                sent_ms: 100,
+                state: PeerSlotState::Sent,
+            },
+        );
+        let base_reply = TMLedgerData::from_ledger_base(
+            &fork_hdr,
+            Some(&fork_state),
+            Some(&fork_tx),
+            Some(base_cookie),
+        )
+        .unwrap();
+        sync.handle_ledger_data(peer, base_reply, 110, &mut dst, &overlay)
+            .await
+            .unwrap();
+
+        // Active stage must have `has_state_base = true` (so query_depth = 0).
+        assert!(matches!(
+            sync.pending_ledgers.get(&fork_hash).map(|e| &e.stage),
+            Some(LedgerSyncStage::Active {
+                has_state_base: true,
+                ..
+            })
+        ));
+
+        let finished = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sync.next_fetch_event())
+                .await
+                .expect("timed out waiting for fork ledger event")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { acq, ref batches } = ev {
+                for batch in batches {
+                    let cookie = sync.alloc_cookie();
+                    sync.peer_slots.insert(
+                        peer,
+                        PeerSlot {
+                            request: cookie,
+                            hash: fork_hash,
+                            kind: PeerSlotKind::Nodes {
+                                acq,
+                                batch: batch.id,
+                                map: batch.map,
+                            },
+                            sent_ms: 120,
+                            state: PeerSlotState::Sent,
+                        },
+                    );
+                    let ids: Vec<SHAMapNodeID> = batch
+                        .ids
+                        .iter()
+                        .map(|b| SHAMapNodeID::from_bytes(b).unwrap())
+                        .collect();
+                    let (itype, map) = match batch.map {
+                        MapKind::State => (TMLedgerInfoType::LiAsNode, &fork_state),
+                        MapKind::Tx => (TMLedgerInfoType::LiTxNode, &fork_tx),
+                    };
+                    let reply =
+                        TMLedgerData::from_shamap_nodes(fork_hash, 3, itype, map, &ids, 0, true)
+                            .unwrap()
+                            .with_request_cookie(Some(cookie));
+                    sync.handle_ledger_data(peer, reply, 125, &mut dst, &overlay)
+                        .await
+                        .unwrap();
+                }
+                continue;
+            }
+            if let Some(done) = sync.handle_fetch_event(ev, 130, &dst, &overlay).await {
+                break done;
+            }
+        };
+
+        // Verified cryptographically against header hashes AND pruned (not hydrated).
+        assert_eq!(finished.state_map.root_hash(), fork_hdr.account_hash);
+        assert_eq!(finished.tx_map.root_hash(), fork_hdr.tx_hash);
+        assert!(
+            !finished.state_map.is_complete(),
+            "unchanged subtrees should remain pruned via Bonneville ExternalBase"
+        );
+        let (local_hits, _) = sync.fetch.local_lookup_stats();
+        assert_eq!(
+            local_hits, 0,
+            "unchanged subtrees must be pruned by ExternalBase instead of hydrated via local_node_source"
+        );
+
+        // Persisting the pruned same-seq fork ledger into Bonneville must succeed cleanly.
+        dst.store_acquired_ledger_with_base(
+            finished.header.clone(),
+            finished.state_map,
+            finished.tx_map,
+            finished.base.as_ref(),
+        )
+        .unwrap();
+        let flat_root = dst.flat_state().unwrap().lock().unwrap().root_hash();
+        assert_eq!(flat_root, fork_hdr.account_hash);
+
+        overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
