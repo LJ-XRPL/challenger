@@ -32,5 +32,8 @@ tracing = { workspace = true }
 tracing-subscriber.workspace = true
 rayon.workspace = true
 
-[target.'cfg(all(unix, not(target_env = "msvc")))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+
+[target.'cfg(all(unix, not(target_os = "linux"), not(target_env = "msvc")))'.dependencies]
+tikv-jemallocator = "0.6"

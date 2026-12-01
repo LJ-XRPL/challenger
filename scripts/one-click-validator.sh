@@ -273,7 +273,9 @@ echo ""
 echo "Launching ${CLUSTER_SIZE} validator node(s) (peer_tls=${PEER_TLS})..."
 if [[ "${CLUSTER_SIZE}" -eq 1 ]]; then
   launch_node "${DATA_DIR}/xrpld.cfg" "${DATA_DIR}" "${RPC_PORT}"
-  TUI_ARGS+=(--rpc "http://127.0.0.1:${RPC_PORT}" --log "${DATA_DIR}/stdout.log")
+  TUI_LOG="${DATA_DIR}/debug.log"
+  [[ -f "${TUI_LOG}" ]] || TUI_LOG="${DATA_DIR}/stdout.log"
+  TUI_ARGS+=(--rpc "http://127.0.0.1:${RPC_PORT}" --log "${TUI_LOG}")
   echo "  node0 (pid=${PIDS[0]}):"
   echo "    Dashboard : http://${DASHBOARD_HOST}:${RPC_PORT}/dashboard"
   echo "    Telemetry : http://${DASHBOARD_HOST}:${RPC_PORT}/api/telemetry"
@@ -283,7 +285,9 @@ else
     node_dir="${DATA_DIR}/node${i}"
     node_rpc=$((RPC_PORT + i))
     launch_node "${node_dir}/xrpld.cfg" "${node_dir}" "${node_rpc}"
-    TUI_ARGS+=(--rpc "http://127.0.0.1:${node_rpc}" --log "${node_dir}/stdout.log")
+    TUI_LOG="${node_dir}/debug.log"
+    [[ -f "${TUI_LOG}" ]] || TUI_LOG="${node_dir}/stdout.log"
+    TUI_ARGS+=(--rpc "http://127.0.0.1:${node_rpc}" --log "${TUI_LOG}")
     echo "  node${i} (pid=${PIDS[$i]}):"
     echo "    Dashboard : http://${DASHBOARD_HOST}:${node_rpc}/dashboard"
     echo "    Telemetry : http://${DASHBOARD_HOST}:${node_rpc}/api/telemetry"
