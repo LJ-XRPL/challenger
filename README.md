@@ -12,10 +12,10 @@ You need a stable Rust toolchain and `bash`.
 ```bash
 git clone https://github.com/LJ-XRPL/challenger
 cd challenger
-./scripts/one-click-validator.sh --cluster 5
+./scripts/one-click-validator.sh
 ```
 
-That builds the validator, generates keys and configs for five nodes, starts them as a local TLS 1.3 mesh, and prints a dashboard URL for each. Leave off `--cluster 5` for a single node. Ctrl-C stops everything.
+That builds the validator, generates keys and config for a single node, starts it locally, and prints its dashboard URL. Pass `--cluster 5` to spin up a five-node local TLS 1.3 mesh instead. Ctrl-C stops everything.
 
 Then talk to it:
 
