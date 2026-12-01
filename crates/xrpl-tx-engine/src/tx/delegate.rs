@@ -47,7 +47,7 @@ impl Transactor for DelegateSet {
         let Some(auth) = ctx.tx.get_account(&sf::AUTHORIZE) else {
             return TER::TemMalformed;
         };
-        if auth.is_zero() || acct == auth {
+        if acct == auth {
             return TER::TemMalformed;
         }
 

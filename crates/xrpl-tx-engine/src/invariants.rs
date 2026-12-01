@@ -14,9 +14,9 @@ use xrpl_crypto::{AccountId, Hash256};
 use crate::amendments::feature_ids;
 use crate::flags::{
     LSF_AMM_NODE, LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_GLOBAL_FREEZE,
-    LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE, LSF_MPT_AMM,
-    LSF_MPT_AUTHORIZED, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED,
-    LSF_MPT_REQUIRE_AUTH,
+    LSF_HIGH_DEEP_FREEZE, LSF_HIGH_FREEZE, LSF_HYBRID, LSF_LOW_DEEP_FREEZE, LSF_LOW_FREEZE,
+    LSF_MPT_AMM, LSF_MPT_AUTHORIZED, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, LSF_MPT_LOCKED,
+    LSF_MPT_REQUIRE_AUTH, TF_HYBRID,
 };
 use crate::helpers::{is_mpt_frozen, is_pseudo_account};
 use crate::keylet::Keylet;
@@ -2700,6 +2700,113 @@ impl InvariantCheck for ValidAmounts {
     }
 }
 
+type OldOfferRecord = (Option<AccountId>, Option<u32>, Option<Hash256>, bool, bool);
+
+/// Verifies Permissioned DEX domain/hybrid offer isolation (`PermissionedDEXInvariant.cpp`).
+#[derive(Default)]
+pub struct ValidPermissionedDEX {
+    old_offers: Vec<OldOfferRecord>,
+    new_offers: Vec<(Option<Hash256>, bool)>,
+    bad_hybrid: bool,
+}
+
+impl InvariantCheck for ValidPermissionedDEX {
+    fn visit_entry(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        let is_offer = before
+            .or(after)
+            .and_then(sle_type)
+            .is_some_and(|t| t == LedgerEntryType::Offer);
+        if !is_offer {
+            return;
+        }
+        if let Some(b) = before {
+            self.old_offers.push((
+                b.get_account(&sf::ACCOUNT),
+                b.get_u32(&sf::SEQUENCE),
+                b.get_h256(&sf::DOMAIN_ID),
+                b.is_flag(LSF_HYBRID),
+                is_delete,
+            ));
+        }
+        if let Some(a) = live_after(is_delete, after) {
+            let has_hybrid = a.is_flag(LSF_HYBRID);
+            let has_domain = a.contains(&sf::DOMAIN_ID);
+            let has_add_books = a
+                .get_array(&sf::ADDITIONAL_BOOKS)
+                .is_some_and(|arr| !arr.is_empty());
+            if (has_hybrid && (!has_domain || !has_add_books)) || (!has_hybrid && has_add_books) {
+                self.bad_hybrid = true;
+            }
+            if before.is_none() {
+                self.new_offers
+                    .push((a.get_h256(&sf::DOMAIN_ID), has_hybrid));
+            }
+        }
+    }
+
+    fn finalize(&mut self, tx: &STObject, _: TER, _: u64, view: &dyn ReadView) -> bool {
+        if !view.rules().enabled(&feature_ids::PERMISSIONED_DEX) {
+            return true;
+        }
+        if self.bad_hybrid {
+            error!("Invariant failed: malformed hybrid offer");
+            return false;
+        }
+        let tt = tx_type(tx);
+        if !matches!(
+            tt,
+            Some(TransactionType::OfferCreate | TransactionType::Payment)
+        ) {
+            return true;
+        }
+        let tx_domain = tx.get_h256(&sf::DOMAIN_ID);
+        let tx_is_hybrid = tt == Some(TransactionType::OfferCreate) && tx.is_flag(TF_HYBRID);
+        let tx_acct = tx.get_account(&sf::ACCOUNT);
+        let tx_cancel_seq = if tt == Some(TransactionType::OfferCreate) {
+            tx.get_u32(&sf::OFFER_SEQUENCE)
+        } else {
+            None
+        };
+        for &(dom, is_hyb) in &self.new_offers {
+            if dom != tx_domain || is_hyb != tx_is_hybrid {
+                error!("Invariant failed: offer created with mismatched domain or hybrid flag");
+                return false;
+            }
+        }
+        let fix_3_2_0 = view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0);
+        let fix_3_4_0 = view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0);
+        for &(acct, seq, dom, is_hyb, is_del) in &self.old_offers {
+            let is_cancelled_own =
+                is_del && tx_cancel_seq.is_some() && acct == tx_acct && seq == tx_cancel_seq;
+            match (tx_domain, dom) {
+                (Some(_), None) => {
+                    if !tx_is_hybrid && !(fix_3_2_0 && is_cancelled_own) {
+                        error!("Invariant failed: permissioned DEX tx affected regular offer");
+                        return false;
+                    }
+                }
+                (Some(tx_dom), Some(offer_dom)) if offer_dom != tx_dom => {
+                    if !(tx_is_hybrid && is_hyb) && !(fix_3_4_0 && is_cancelled_own) {
+                        error!("Invariant failed: permissioned DEX tx affected wrong-domain offer");
+                        return false;
+                    }
+                }
+                (None, Some(_)) if !is_hyb && !(fix_3_4_0 && is_cancelled_own) => {
+                    error!("Invariant failed: regular tx affected non-hybrid domain offer");
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
 /// Returns the failure `TER` (`TecInvariantFailed` on first pass, `TefInvariantFailed` on second).
 #[must_use]
 pub const fn fail_invariant_check(result: TER) -> TER {
@@ -2748,11 +2855,12 @@ pub fn enforce_invariants<'a, 'b>(
     let mut c23 = TransfersNotFrozen::default();
     let mut c24 = NoModifiedUnmodifiableFields::default();
     let mut c25 = ValidAmounts::default();
+    let mut c26 = ValidPermissionedDEX::default();
 
-    let mut checks: [&mut dyn InvariantCheck; 25] = [
+    let mut checks: [&mut dyn InvariantCheck; 26] = [
         &mut c1, &mut c2, &mut c3, &mut c4, &mut c5, &mut c6, &mut c7, &mut c8, &mut c9, &mut c10,
         &mut c11, &mut c12, &mut c13, &mut c14, &mut c15, &mut c16, &mut c17, &mut c18, &mut c19,
-        &mut c20, &mut c21, &mut c22, &mut c23, &mut c24, &mut c25,
+        &mut c20, &mut c21, &mut c22, &mut c23, &mut c24, &mut c25, &mut c26,
     ];
 
     sandbox.visit_changes(|key, is_delete, before, after| {

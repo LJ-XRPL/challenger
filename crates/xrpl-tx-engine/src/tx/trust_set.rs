@@ -2,7 +2,7 @@
 //!
 //! Matches `rippled`'s `TrustSet.h/.cpp` and `RippleStateHelpers.cpp`.
 
-use xrpl_codec::{sf, Issue, LedgerEntryType, SField, STAmount, STObject};
+use xrpl_codec::{sf, Issue, LedgerEntryType, SField, STAmount, STObject, TransactionType};
 use xrpl_crypto::AccountId;
 
 use crate::amendments::feature_ids;
@@ -22,6 +22,10 @@ use crate::helpers::{
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve, effective_owner_count,
+    effective_tx_reserve_sponsor, release_side_sponsor,
+};
 use crate::view::ApplyView;
 
 /// `TrustSet` (`ttTRUST_SET = 20`) transactor.
@@ -179,7 +183,45 @@ impl Transactor for TrustSet {
         };
 
         let line_keylet = Keylet::ripple_state(&acct, &dst_acct, &currency);
-        let line_exists = ctx.view.exists(&line_keylet).unwrap_or(false);
+        let existing_line = ctx.view.read(&line_keylet).ok().flatten();
+        let line_exists = existing_line.is_some();
+
+        // Enforce granular TrustSet semantics (`TrustSet::checkGranularSemantics`):
+        // delegates without full tx-level TrustSet permission cannot create lines or change LimitAmount.
+        if let Some(delegate) = ctx.tx.get_account(&sf::DELEGATE) {
+            let tx_perm = u32::from(TransactionType::TrustSet.as_u16()) + 1;
+            let has_tx_perm = ctx
+                .view
+                .read(&Keylet::delegate(&acct, &delegate))
+                .ok()
+                .flatten()
+                .and_then(|d| d.get_array(&sf::PERMISSIONS).cloned())
+                .is_some_and(|perms| {
+                    perms
+                        .iter()
+                        .any(|(_, p)| p.get_u32(&sf::PERMISSION_VALUE) == Some(tx_perm))
+                });
+            if !has_tx_perm {
+                let Some(ref rs) = existing_line else {
+                    return TER::TerNoDelegatePermission;
+                };
+                let cur_limit = if acct > dst_acct {
+                    rs.get_amount(&sf::HIGH_LIMIT)
+                } else {
+                    rs.get_amount(&sf::LOW_LIMIT)
+                };
+                let matches_limit = match (cur_limit, limit) {
+                    (
+                        Some(STAmount::Iou { value: cur_v, .. }),
+                        STAmount::Iou { value: req_v, .. },
+                    ) => cur_v == req_v,
+                    _ => false,
+                };
+                if !matches_limit {
+                    return TER::TerNoDelegatePermission;
+                }
+            }
+        }
 
         if sle_dst.is_flag(LSF_DISALLOW_INCOMING_TRUSTLINE) && !line_exists {
             return TER::TecNoPermission;
@@ -290,9 +332,9 @@ impl Transactor for TrustSet {
             .view
             .peek(&Keylet::account(&acct))?
             .ok_or(TxEngineError::MissingField("AccountRoot"))?;
-        let u_owner_count = sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-        let has_sponsor = crate::tx::sponsor::effective_tx_reserve_sponsor(ctx.tx, &sle).is_some();
-        let reserve_create = if !has_sponsor && u_owner_count < 2 {
+        let reserve_sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle);
+        let eff_owner_count = effective_owner_count(&sle);
+        let reserve_create = if reserve_sponsor.is_none() && eff_owner_count < 2 {
             0
         } else {
             account_reserve_apply(ctx.view, &sle, 1)
@@ -454,37 +496,56 @@ impl Transactor for TrustSet {
             }
 
             if b_low_reserve_set && !b_low_reserved {
-                let _ = adjust_owner_count(ctx.view, &low_acct, 1)?;
+                if !b_high && reserve_sponsor.is_some() {
+                    let ter =
+                        check_new_object_reserve(ctx, &sle_low_acct, reserve_sponsor.as_ref())?;
+                    if !ter.is_tes_success() {
+                        return Ok(TER::TecInsufReserveLine);
+                    }
+                    adjust_owner_count_sponsored(ctx.view, &low_acct, reserve_sponsor.as_ref(), 1)?;
+                    if let Some(sp) = reserve_sponsor {
+                        rs.set_account(sf::LOW_SPONSOR, sp)?;
+                    }
+                } else {
+                    let _ = adjust_owner_count(ctx.view, &low_acct, 1)?;
+                }
                 u_flags_out |= LSF_LOW_RESERVE;
                 if !b_high {
                     b_reserve_increase = true;
                 }
             }
             if b_low_reserve_clear && b_low_reserved {
-                crate::tx::sponsor::release_side_sponsor(
-                    ctx.view,
-                    &low_acct,
-                    &rs,
-                    &sf::LOW_SPONSOR,
-                )?;
+                release_side_sponsor(ctx.view, &low_acct, &rs, &sf::LOW_SPONSOR)?;
                 rs.remove(&sf::LOW_SPONSOR);
                 u_flags_out &= !LSF_LOW_RESERVE;
             }
 
             if b_high_reserve_set && !b_high_reserved {
-                let _ = adjust_owner_count(ctx.view, &high_acct, 1)?;
+                if b_high && reserve_sponsor.is_some() {
+                    let ter =
+                        check_new_object_reserve(ctx, &sle_high_acct, reserve_sponsor.as_ref())?;
+                    if !ter.is_tes_success() {
+                        return Ok(TER::TecInsufReserveLine);
+                    }
+                    adjust_owner_count_sponsored(
+                        ctx.view,
+                        &high_acct,
+                        reserve_sponsor.as_ref(),
+                        1,
+                    )?;
+                    if let Some(sp) = reserve_sponsor {
+                        rs.set_account(sf::HIGH_SPONSOR, sp)?;
+                    }
+                } else {
+                    let _ = adjust_owner_count(ctx.view, &high_acct, 1)?;
+                }
                 u_flags_out |= LSF_HIGH_RESERVE;
                 if b_high {
                     b_reserve_increase = true;
                 }
             }
             if b_high_reserve_clear && b_high_reserved {
-                crate::tx::sponsor::release_side_sponsor(
-                    ctx.view,
-                    &high_acct,
-                    &rs,
-                    &sf::HIGH_SPONSOR,
-                )?;
+                release_side_sponsor(ctx.view, &high_acct, &rs, &sf::HIGH_SPONSOR)?;
                 rs.remove(&sf::HIGH_SPONSOR);
                 u_flags_out &= !LSF_HIGH_RESERVE;
             }
@@ -495,7 +556,10 @@ impl Transactor for TrustSet {
 
             if b_default || currency.is_bad_currency() {
                 trust_delete(ctx.view, rs, &low_acct, &high_acct)
-            } else if b_reserve_increase && ctx.pre_fee_balance < reserve_create {
+            } else if b_reserve_increase
+                && reserve_sponsor.is_none()
+                && ctx.pre_fee_balance < reserve_create
+            {
                 Ok(TER::TecInsufReserveLine)
             } else {
                 ctx.view.update(line_keylet.key, rs)?;
@@ -507,11 +571,17 @@ impl Transactor for TrustSet {
             && !b_set_auth
         {
             Ok(TER::TecNoLineRedundant)
-        } else if ctx.pre_fee_balance < reserve_create {
-            Ok(TER::TecNoLineInsufReserve)
         } else {
+            if reserve_sponsor.is_some() {
+                let ter = check_new_object_reserve(ctx, &sle, reserve_sponsor.as_ref())?;
+                if !ter.is_tes_success() {
+                    return Ok(TER::TecNoLineInsufReserve);
+                }
+            } else if ctx.pre_fee_balance < reserve_create {
+                return Ok(TER::TecNoLineInsufReserve);
+            }
             let sa_balance = STAmount::zero_iou(currency, AccountId::NO_ACCOUNT)?;
-            trust_create(
+            let ter = trust_create(
                 ctx.view,
                 &TrustCreateParams {
                     src: acct,
@@ -526,7 +596,18 @@ impl Transactor for TrustSet {
                     quality_in: u_quality_in,
                     quality_out: u_quality_out,
                 },
-            )
+            )?;
+            if ter.is_tes_success() {
+                if let Some(sp) = reserve_sponsor {
+                    let _ = adjust_owner_count(ctx.view, &acct, -1)?;
+                    adjust_owner_count_sponsored(ctx.view, &acct, Some(&sp), 1)?;
+                    if let Some(mut rs) = ctx.view.peek(&line_keylet)? {
+                        rs.set_account(if b_high { sf::HIGH_SPONSOR } else { sf::LOW_SPONSOR }, sp)?;
+                        ctx.view.update(line_keylet.key, rs)?;
+                    }
+                }
+            }
+            Ok(ter)
         }
     }
 }

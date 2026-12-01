@@ -2,7 +2,7 @@
 //!
 //! Matches `rippled/src/libxrpl/tx/transactors/system/Change.cpp`.
 
-use xrpl_codec::{sf, STAmount, STObject, TransactionType};
+use xrpl_codec::{sf, STAmount, STArray, STObject, TransactionType};
 use xrpl_crypto::{AccountId, Hash256};
 
 use crate::amendments::{build_amendments_sle, read_enabled_amendments, read_majorities};
@@ -129,7 +129,6 @@ impl Transactor for Change {
 
         let amend_k = Keylet::amendments();
         let sle_opt = ctx.view.peek(&amend_k)?;
-        let existed = sle_opt.is_some();
 
         let mut enabled_vec = sle_opt
             .as_ref()
@@ -162,10 +161,27 @@ impl Transactor for Change {
             enabled_vec.push(amendment);
         }
 
-        let new_sle = build_amendments_sle(&enabled_vec, &new_majorities)?;
-        if existed {
-            ctx.view.update(amend_k.key, new_sle)?;
+        if let Some(mut sle) = sle_opt {
+            if enabled_vec.is_empty() {
+                sle.remove(&sf::AMENDMENTS);
+            } else {
+                sle.set_vector256(sf::AMENDMENTS, enabled_vec)?;
+            }
+            if new_majorities.is_empty() {
+                sle.remove(&sf::MAJORITIES);
+            } else {
+                let mut arr = STArray::new();
+                for (id, ct) in new_majorities {
+                    let mut m = STObject::new();
+                    m.set_h256(sf::AMENDMENT, id)?;
+                    m.set_u32(sf::CLOSE_TIME, ct)?;
+                    arr.push(sf::MAJORITY, m)?;
+                }
+                sle.set_array(sf::MAJORITIES, arr)?;
+            }
+            ctx.view.update(amend_k.key, sle)?;
         } else {
+            let new_sle = build_amendments_sle(&enabled_vec, &new_majorities)?;
             ctx.view.insert(amend_k.key, new_sle)?;
         }
         Ok(TER::TesSuccess)

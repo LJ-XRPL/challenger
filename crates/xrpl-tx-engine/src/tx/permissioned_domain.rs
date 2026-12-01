@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use xrpl_codec::{sf, LedgerEntryType, STArray, STObject};
+use xrpl_codec::{sf, LedgerEntryType, STAmount, STArray, STObject};
 use xrpl_crypto::AccountId;
 
 use crate::amendments::feature_ids;
@@ -159,7 +159,14 @@ impl Transactor for PermissionedDomainSet {
         }
 
         let reserve = account_reserve_apply(ctx.view, &owner_sle, 1);
-        if ctx.pre_fee_balance < reserve {
+        let post_fee_balance = match owner_sle.get_amount(&sf::BALANCE) {
+            Some(STAmount::Xrp {
+                drops,
+                negative: false,
+            }) => drops,
+            _ => 0,
+        };
+        if post_fee_balance < reserve {
             return Ok(TER::TecInsufficientReserve);
         }
 

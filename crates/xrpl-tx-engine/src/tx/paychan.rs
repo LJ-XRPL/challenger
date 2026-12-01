@@ -131,7 +131,7 @@ impl Transactor for PaymentChannelCreate {
         let Some(pk_bytes) = ctx.tx.get_vl(&sf::PUBLIC_KEY) else {
             return TER::TemMalformed;
         };
-        if PublicKey::from_slice(pk_bytes).is_err() {
+        if PublicKey::public_key_type(pk_bytes).is_none() {
             return TER::TemMalformed;
         }
 
@@ -464,8 +464,11 @@ impl Transactor for PaymentChannelClaim {
             if req_drops > auth_drops {
                 return TER::TemBadAmount;
             }
-            let Ok(pk) = PublicKey::from_slice(pk_bytes) else {
+            if PublicKey::public_key_type(pk_bytes).is_none() {
                 return TER::TemMalformed;
+            }
+            let Ok(pk) = PublicKey::from_slice(pk_bytes) else {
+                return TER::TemBadSignature;
             };
             if !pk.verify_prefixed(
                 HashPrefix::PaymentChannelClaim,

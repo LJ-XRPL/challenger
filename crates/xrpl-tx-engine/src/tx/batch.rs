@@ -207,7 +207,34 @@ impl Transactor for Batch {
             if ctx.rules.enabled(&feature_ids::FIX_BATCH_V1_2) && *wrapper != sf::RAW_TRANSACTION {
                 return TER::TemMalformed;
             }
-            if inner_tx.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Batch.as_u16()) {
+            let inner_tt = inner_tx
+                .get_u16(&sf::TRANSACTION_TYPE)
+                .and_then(TransactionType::from_u16);
+            if inner_tt == Some(TransactionType::Batch) {
+                return TER::TemInvalidInnerBatch;
+            }
+            if !ctx.rules.enabled(&feature_ids::LENDING_PROTOCOL_V1_2)
+                && matches!(
+                    inner_tt,
+                    Some(
+                        TransactionType::VaultCreate
+                            | TransactionType::VaultSet
+                            | TransactionType::VaultDelete
+                            | TransactionType::VaultDeposit
+                            | TransactionType::VaultWithdraw
+                            | TransactionType::VaultClawback
+                            | TransactionType::LoanBrokerSet
+                            | TransactionType::LoanBrokerDelete
+                            | TransactionType::LoanBrokerCoverDeposit
+                            | TransactionType::LoanBrokerCoverWithdraw
+                            | TransactionType::LoanBrokerCoverClawback
+                            | TransactionType::LoanSet
+                            | TransactionType::LoanDelete
+                            | TransactionType::LoanManage
+                            | TransactionType::LoanPay
+                    )
+                )
+            {
                 return TER::TemInvalidInnerBatch;
             }
             let Ok(inner_id) = transaction_id(inner_tx) else {

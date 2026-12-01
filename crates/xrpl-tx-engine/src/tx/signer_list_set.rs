@@ -5,13 +5,16 @@
 use xrpl_codec::{sf, LedgerEntryType, STArray, STObject};
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add};
+use crate::directory::owner_dir_add;
 use crate::error::TxEngineError;
 use crate::flags::{LSF_DISABLE_MASTER, LSF_ONE_OWNER_COUNT, TF_UNIVERSAL_MASK};
 use crate::helpers::{account_reserve_apply, signer_list_delete, SignerEntry, K_MAX_MULTI_SIGNERS};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreflightContext, Transactor};
+use crate::tx::sponsor::{
+    adjust_owner_count_sponsored, check_new_object_reserve, effective_tx_reserve_sponsor,
+};
 use crate::view::{ApplyView, ReadView};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,7 +154,13 @@ impl Transactor for SignerListSet {
                 let Some(sle_acct) = ctx.view.peek(&Keylet::account(&acct))? else {
                     return Ok(TER::TefInternal);
                 };
-                if ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_acct, 1) {
+                let reserve_sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_acct);
+                if reserve_sponsor.is_some() {
+                    let ter = check_new_object_reserve(ctx, &sle_acct, reserve_sponsor.as_ref())?;
+                    if !ter.is_tes_success() {
+                        return Ok(ter);
+                    }
+                } else if ctx.pre_fee_balance < account_reserve_apply(ctx.view, &sle_acct, 1) {
                     return Ok(TER::TecInsufficientReserve);
                 }
 
@@ -185,9 +194,12 @@ impl Transactor for SignerListSet {
                     sl_sle.set_account(sf::OWNER, acct)?;
                 }
                 sl_sle.set_array(sf::SIGNER_ENTRIES, arr)?;
+                if let Some(sponsor) = reserve_sponsor {
+                    sl_sle.set_account(sf::SPONSOR, sponsor)?;
+                }
 
                 ctx.view.insert(signers_k.key, sl_sle)?;
-                let _ = adjust_owner_count(ctx.view, &acct, 1)?;
+                adjust_owner_count_sponsored(ctx.view, &acct, reserve_sponsor.as_ref(), 1)?;
                 Ok(TER::TesSuccess)
             }
         }

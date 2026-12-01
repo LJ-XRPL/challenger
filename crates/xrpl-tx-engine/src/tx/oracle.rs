@@ -138,7 +138,12 @@ impl Transactor for OracleSet {
             return TER::TerNoAccount;
         };
 
-        let close_time = u64::from(ctx.view.parent_close_time());
+        let raw_close = ctx.view.close_time();
+        let close_time = u64::from(if raw_close != 0 {
+            raw_close
+        } else {
+            ctx.view.parent_close_time()
+        });
         let Some(last_update_raw) = ctx.tx.get_u32(&sf::LAST_UPDATE_TIME) else {
             return TER::TemMalformed;
         };

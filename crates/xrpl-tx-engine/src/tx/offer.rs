@@ -246,12 +246,12 @@ impl Transactor for OfferCreate {
         }
 
         if let Issue::Iou { issuer, .. } = pays.issue() {
-            if issuer.is_zero() || issuer == AccountId::NO_ACCOUNT {
+            if issuer.is_zero() {
                 return TER::TemBadIssuer;
             }
         }
         if let Issue::Iou { issuer, .. } = gets.issue() {
-            if issuer.is_zero() || issuer == AccountId::NO_ACCOUNT {
+            if issuer.is_zero() {
                 return TER::TemBadIssuer;
             }
         }
