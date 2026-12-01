@@ -474,8 +474,7 @@ impl PortConfig {
 pub struct NodeDbConfig {
     /// Backend type. `bonneville` is the store this node opens. `NuDB` and `RocksDB` are not opened.
     pub db_type: String,
-    /// State persistence mode (`bonneville` = Bonneville owns state_map and `txs.log` stores
-    /// only headers + tx_map; `dual` = write state_map to both Bonneville and `txs.log`).
+    /// State persistence mode (`bonneville` only; legacy `dual` is treated as `bonneville`).
     pub state_store: String,
     /// Directory path for Bonneville FlatState and `txs.log`.
     pub path: Option<PathBuf>,
@@ -1120,12 +1119,16 @@ fn parse_node_db(lines: &[String], base_dir: &Path) -> Result<NodeDbConfig, Vali
             "type" => cfg.db_type = val.to_owned(),
             "state_store" => {
                 let lower = val.trim().to_ascii_lowercase();
-                if lower != "bonneville" && lower != "dual" {
+                if lower == "dual" {
+                    tracing::warn!(
+                        "[node_db] state_store = dual is deprecated and ignored; using bonneville"
+                    );
+                } else if lower != "bonneville" {
                     return Err(ValidatorError::Config(format!(
-                        "[node_db] invalid state_store `{val}` (expected bonneville or dual)"
+                        "[node_db] invalid state_store `{val}` (expected bonneville)"
                     )));
                 }
-                cfg.state_store = lower;
+                cfg.state_store = "bonneville".to_owned();
             }
             "path" => {
                 if val.is_empty() {

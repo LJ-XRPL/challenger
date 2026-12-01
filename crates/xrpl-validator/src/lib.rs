@@ -2,6 +2,7 @@
 pub mod config;
 pub mod dashboard;
 pub mod error;
+mod handle;
 mod history_rpc;
 pub mod init;
 pub mod ledger_store;
@@ -20,9 +21,10 @@ pub use config::{
     ValidatorKeysConfig,
 };
 pub use error::{RpcError, ValidatorError};
+pub use handle::ValidatorHandle;
 pub use init::{dashboard_host, run_init, InitNodeInfo, InitSummary, DASHBOARD_HOST_ENV};
 pub use ledger_store::{genesis_account_id, LedgerManager};
-pub use node::{RunningValidator, ValidatorHandle, ValidatorNode};
+pub use node::{RunningValidator, ValidatorNode};
 pub use probe::{run_peer_probe, PeerProbeArgs, PeerProbeReport};
 pub use telemetry::TelemetrySnapshot;
 pub use xrpl_overlay::TransportMode;

@@ -127,7 +127,6 @@ struct StorageMetrics {
     bonneville_latest_seq: AtomicU32,
     bonneville_last_apply_ms: AtomicU64,
     bonneville_last_diff_entries: AtomicUsize,
-    bonneville_disabled: std::sync::atomic::AtomicBool,
 }
 
 /// Distinguishes acquired-ledger writes from locally closed ledger writes on `ledger-writer`.
@@ -142,7 +141,6 @@ pub(crate) struct PreparedLedgerStore {
     pub kind: StoreJobKind,
     store: Arc<dyn NodeStore>,
     flat: Option<Arc<Mutex<FlatState>>>,
-    dual_state_store: bool,
     metrics: Arc<StorageMetrics>,
     header: LedgerHeader,
     /// `None` when state was already committed directly into Bonneville `FlatState`
@@ -173,7 +171,6 @@ impl PreparedLedgerStore {
             kind: _,
             store,
             flat,
-            dual_state_store,
             metrics,
             header,
             state_map,
@@ -196,11 +193,6 @@ impl PreparedLedgerStore {
                         smap,
                         &metrics,
                     )?;
-                }
-                if flat.is_some()
-                    && !dual_state_store
-                    && !metrics.bonneville_disabled.load(Ordering::Relaxed)
-                {
                     save_ledger_header_and_tx_map(store.as_ref(), &header, &tx_map)?
                 } else {
                     save_ledger_with_base(store.as_ref(), &header, smap, base.as_ref(), &tx_map)?
@@ -222,13 +214,10 @@ impl PreparedLedgerStore {
                 flat_retained = g.root_at(header.ledger_seq) == Some(header.account_hash);
             }
         }
-        // Under pure Bonneville mode, drop `state_map` off the event loop so
+        // Under Bonneville mode, drop `state_map` off the event loop so
         // `handle_stored_ledger` never stalls dropping a large tree or caching
         // pruned `SHAMap` snapshots in `snapshots_by_hash`.
-        let drop_state_off_loop = flat.is_some()
-            && !dual_state_store
-            && !metrics.bonneville_disabled.load(Ordering::Relaxed);
-        let state_map = if drop_state_off_loop {
+        let state_map = if flat.is_some() {
             drop(state_map);
             None
         } else {
@@ -341,9 +330,6 @@ fn commit_flat_locked(
     state: &SHAMap,
     metrics: &StorageMetrics,
 ) -> Result<bool, ValidatorError> {
-    if metrics.bonneville_disabled.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
     let mut flat = flat_lock
         .lock()
         .map_err(|_| ValidatorError::Database("bonneville flat state lock poisoned".into()))?;
@@ -464,8 +450,6 @@ pub struct LedgerManager {
     tx_store: Option<Arc<TxLedgerStore>>,
     /// Primary account-state engine (`xrpl-bonneville::FlatState`).
     flat: Option<Arc<Mutex<FlatState>>>,
-    /// When `true` (`[node_db] state_store = dual`), also write `state_map` nodes into `store`.
-    dual_state_store: bool,
     memory_store: Option<Arc<MemoryNodeStore>>,
     snapshots_by_hash: HashMap<Hash256, LedgerSnapshot>,
     snapshot_order: VecDeque<Hash256>,
@@ -531,7 +515,6 @@ impl LedgerManager {
                 "bootstrap ledger cannot be combined with --start or --standalone".into(),
             ));
         }
-        let dual_state_store = cfg.node_db.state_store.eq_ignore_ascii_case("dual");
         let tx_online_delete = match cfg.node_db.online_delete {
             Some(0) => None,
             Some(n) => Some(n),
@@ -548,7 +531,6 @@ impl LedgerManager {
                 store,
                 Some(tx_handle),
                 Some(open_flat(db_dir)?),
-                dual_state_store,
                 None,
                 amendment_table,
                 cfg.fees,
@@ -581,7 +563,6 @@ impl LedgerManager {
                     store,
                     tx_store: Some(tx_handle),
                     flat: Some(flat),
-                    dual_state_store,
                     memory_store: None,
                     snapshots_by_hash: HashMap::new(),
                     snapshot_order: VecDeque::new(),
@@ -612,7 +593,6 @@ impl LedgerManager {
                 store,
                 Some(tx_handle),
                 Some(flat),
-                dual_state_store,
                 None,
                 &mut amendment_table,
                 cfg.fees,
@@ -636,7 +616,6 @@ impl LedgerManager {
             store,
             None,
             None,
-            false,
             Some(mem_handle),
             table,
             fees,
@@ -650,7 +629,6 @@ impl LedgerManager {
         store: Arc<dyn NodeStore>,
         tx_store: Option<Arc<TxLedgerStore>>,
         flat: Option<Arc<Mutex<FlatState>>>,
-        dual_state_store: bool,
         memory_store: Option<Arc<MemoryNodeStore>>,
         amendment_table: AmendmentTable,
         fees: FeeSettings,
@@ -691,7 +669,7 @@ impl LedgerManager {
         } else {
             false
         };
-        if flat_retained && !dual_state_store {
+        if flat_retained {
             save_ledger_header_and_tx_map(store.as_ref(), &header, &tx_map)?;
         } else {
             save_ledger(store.as_ref(), &header, &state_map, &tx_map)?;
@@ -703,7 +681,6 @@ impl LedgerManager {
             store,
             tx_store,
             flat,
-            dual_state_store,
             memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
@@ -731,7 +708,7 @@ impl LedgerManager {
         };
         mgr.seq_to_hash.insert(1, lcl_hash);
         mgr.validated_seqs.insert(1);
-        if flat_retained && !dual_state_store {
+        if flat_retained {
             mgr.cache_flat_tx(lcl_hash, header, tx_map);
         } else {
             let snap = LedgerSnapshot {
@@ -750,7 +727,6 @@ impl LedgerManager {
         store: Arc<dyn NodeStore>,
         tx_store: Option<Arc<TxLedgerStore>>,
         flat: Option<Arc<Mutex<FlatState>>>,
-        dual_state_store: bool,
         memory_store: Option<Arc<MemoryNodeStore>>,
         amendment_table: &mut AmendmentTable,
         default_fees: FeeSettings,
@@ -944,55 +920,52 @@ impl LedgerManager {
         let mut seq_to_hash = seq_to_hash;
         let mut validated_seqs = validated_seqs;
 
-        let flat_backing: Option<Arc<dyn StateBacking>> = if !dual_state_store {
-            flat.as_ref().and_then(|flat_lock| {
-                let g = flat_lock.lock().ok()?;
-                if g.root_at(header.ledger_seq) == Some(header.account_hash) {
-                    if let Some(snap) = g.snapshot_at(header.ledger_seq) {
-                        return Some(Arc::new(BonnevilleBacking { snap }) as Arc<dyn StateBacking>);
-                    }
+        let flat_backing: Option<Arc<dyn StateBacking>> = flat.as_ref().and_then(|flat_lock| {
+            let g = flat_lock.lock().ok()?;
+            if g.root_at(header.ledger_seq) == Some(header.account_hash) {
+                if let Some(snap) = g.snapshot_at(header.ledger_seq) {
+                    return Some(Arc::new(BonnevilleBacking { snap }) as Arc<dyn StateBacking>);
                 }
-                let flat_seq = g.latest_seq();
-                if flat_seq == 0 {
-                    return None;
-                }
-                let raw_hdr = g.header_at(flat_seq)?;
-                let mut flat_hdr = LedgerHeader::decode_raw(raw_hdr, false).ok()?;
-                if flat_hdr.ledger_seq != flat_seq || g.root_at(flat_seq) != Some(flat_hdr.account_hash) {
-                    return None;
-                }
-                flat_hdr.accepted = true;
-                flat_hdr.validated = true;
-                let flat_hash = flat_hdr.hash256();
-                tracing::warn!(
-                    validated_seq = max_seq,
-                    bonneville_seq = flat_seq,
-                    hash = %flat_hash,
-                    "validated.dat tip state absent from NodeStore/Bonneville; booting from Bonneville latest retained ledger"
-                );
-                let flat_tx_map = load_ledger_header_and_tx_map(store.as_ref(), &flat_hash.0)
-                    .ok()
-                    .flatten()
-                    .map(|(_, tm)| tm)
-                    .unwrap_or_else(|| {
-                        let mut m = SHAMap::new(SHAMapKind::TransactionWithMeta);
-                        m.set_immutable();
-                        m
-                    });
-                header = flat_hdr;
-                tx_map = flat_tx_map;
-                max_seq = flat_seq;
-                max_hash = flat_hash;
-                seq_to_hash.clear();
-                validated_seqs.clear();
-                seq_to_hash.insert(flat_seq, flat_hash);
-                validated_seqs.insert(flat_seq);
-                g.snapshot_at(header.ledger_seq)
-                    .map(|snap| Arc::new(BonnevilleBacking { snap }) as Arc<dyn StateBacking>)
-            })
-        } else {
-            None
-        };
+            }
+            let flat_seq = g.latest_seq();
+            if flat_seq == 0 {
+                return None;
+            }
+            let raw_hdr = g.header_at(flat_seq)?;
+            let mut flat_hdr = LedgerHeader::decode_raw(raw_hdr, false).ok()?;
+            if flat_hdr.ledger_seq != flat_seq || g.root_at(flat_seq) != Some(flat_hdr.account_hash)
+            {
+                return None;
+            }
+            flat_hdr.accepted = true;
+            flat_hdr.validated = true;
+            let flat_hash = flat_hdr.hash256();
+            tracing::warn!(
+                validated_seq = max_seq,
+                bonneville_seq = flat_seq,
+                hash = %flat_hash,
+                "validated.dat tip state absent from NodeStore/Bonneville; booting from Bonneville latest retained ledger"
+            );
+            let flat_tx_map = load_ledger_header_and_tx_map(store.as_ref(), &flat_hash.0)
+                .ok()
+                .flatten()
+                .map(|(_, tm)| tm)
+                .unwrap_or_else(|| {
+                    let mut m = SHAMap::new(SHAMapKind::TransactionWithMeta);
+                    m.set_immutable();
+                    m
+                });
+            header = flat_hdr;
+            tx_map = flat_tx_map;
+            max_seq = flat_seq;
+            max_hash = flat_hash;
+            seq_to_hash.clear();
+            validated_seqs.clear();
+            seq_to_hash.insert(flat_seq, flat_hash);
+            validated_seqs.insert(flat_seq);
+            g.snapshot_at(header.ledger_seq)
+                .map(|snap| Arc::new(BonnevilleBacking { snap }) as Arc<dyn StateBacking>)
+        });
 
         let (tmp_view, full_snap) = if let Some(backing) = flat_backing {
             tracing::info!(
@@ -1053,7 +1026,6 @@ impl LedgerManager {
             store,
             tx_store,
             flat,
-            dual_state_store,
             memory_store,
             snapshots_by_hash: HashMap::new(),
             snapshot_order: VecDeque::new(),
@@ -1162,11 +1134,6 @@ impl LedgerManager {
     #[must_use]
     pub fn uses_bonneville_only_state(&self) -> bool {
         self.flat.is_some()
-            && !self.dual_state_store
-            && !self
-                .store_metrics
-                .bonneville_disabled
-                .load(Ordering::Relaxed)
     }
 
     /// Returns `true` if Bonneville retains `(header.ledger_seq, header.account_hash)`.
@@ -1269,10 +1236,6 @@ impl LedgerManager {
     #[must_use]
     pub(crate) fn has_bonneville(&self) -> bool {
         self.flat.is_some()
-            && !self
-                .store_metrics
-                .bonneville_disabled
-                .load(Ordering::Relaxed)
     }
 
     /// Returns a cloned handle to the underlying Bonneville `FlatState` when enabled,
@@ -1517,14 +1480,6 @@ impl LedgerManager {
     /// fetching only the ~200–2,000 changed nodes from peers in < 500 ms.
     #[must_use]
     pub fn external_state_base(&self, target_seq: u32) -> Option<xrpl_shamap::ExternalBase> {
-        if self.dual_state_store
-            || self
-                .store_metrics
-                .bonneville_disabled
-                .load(Ordering::Relaxed)
-        {
-            return None;
-        }
         let flat_lock = self.flat.as_ref()?;
         let tip_seq = flat_lock.lock().ok()?.latest_seq();
         if tip_seq <= 1 || target_seq <= tip_seq {
@@ -1987,7 +1942,6 @@ impl LedgerManager {
             kind: StoreJobKind::Acquired,
             store: Arc::clone(&self.store),
             flat: self.flat.as_ref().map(Arc::clone),
-            dual_state_store: self.dual_state_store,
             metrics: Arc::clone(&self.store_metrics),
             header,
             state_map: Some(state_map),
@@ -2034,10 +1988,10 @@ impl LedgerManager {
         } = persisted;
         let seq = header.ledger_seq;
 
-        // If Bonneville now owns this ledger's state (and we are not in `dual` mode),
-        // cache only the lightweight `(header, tx_map)` and drop the 20M-node `SHAMap`
-        // so Mainnet RAM stays at ~3-4 GiB instead of ~14.5 GiB.
-        if flat_retained && !self.dual_state_store {
+        // If Bonneville now owns this ledger's state, cache only the lightweight
+        // `(header, tx_map)` and drop the 20M-node `SHAMap` so Mainnet RAM stays at
+        // ~3-4 GiB instead of ~14.5 GiB.
+        if flat_retained {
             if seq >= self.lcl_seq.saturating_sub(ACQUIRED_TIP_CACHE_WINDOW) {
                 self.cache_flat_tx(hash, header, tx_map);
             }
@@ -2200,8 +2154,6 @@ impl LedgerManager {
         ranges.join(",")
     }
 
-    /// Writes changed state objects into Bonneville. Skips a ledger that is not the next sequence
-    /// or whose parent state root does not match Bonneville's current tip.
     /// Returns the number of disjoint gaps in `complete_ledgers` (`0` when contiguous or empty).
     #[must_use]
     pub fn complete_ledgers_gaps(&self) -> usize {
@@ -2226,19 +2178,6 @@ impl LedgerManager {
         self.store_metrics
             .last_store_persist_ms
             .load(Ordering::Relaxed)
-    }
-
-    #[allow(dead_code)]
-    fn commit_flat(
-        &mut self,
-        header: &LedgerHeader,
-        parent: Option<&SHAMap>,
-        state: &SHAMap,
-    ) -> Result<bool, ValidatorError> {
-        let Some(flat_lock) = self.flat.as_ref() else {
-            return Ok(false);
-        };
-        commit_flat_locked(flat_lock, header, parent, state, &self.store_metrics)
     }
 
     /// Flushes `FileNodeStore` and validated-tip metadata cleanly on node shutdown.
@@ -2422,13 +2361,9 @@ impl LedgerManager {
         const LEDGER_RETRY_PASSES: usize = 1;
 
         let parent_hash = Hash256(req.parent_header.hash);
-        let use_flat_direct = self.uses_bonneville_only_state()
-            && self.flat_backing_for(&req.parent_header).is_some();
-
-        let (mut view, parent_snap_opt) = if use_flat_direct {
-            let backing = self
-                .flat_backing_for(&req.parent_header)
-                .expect("checked flat_backing_for");
+        let (mut view, parent_snap_opt) = if let Some(backing) =
+            self.flat_backing_for(&req.parent_header)
+        {
             let rules = self
                 .rules_for_header(&req.parent_header)
                 .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
@@ -2681,7 +2616,6 @@ impl LedgerManager {
                     kind: StoreJobKind::Closed,
                     store: Arc::clone(&self.store),
                     flat: self.flat.as_ref().map(Arc::clone),
-                    dual_state_store: self.dual_state_store,
                     metrics: Arc::clone(&self.store_metrics),
                     header: header.clone(),
                     state_map: None,
@@ -2725,7 +2659,6 @@ impl LedgerManager {
                     kind: StoreJobKind::Closed,
                     store: Arc::clone(&self.store),
                     flat: self.flat.as_ref().map(Arc::clone),
-                    dual_state_store: self.dual_state_store,
                     metrics: Arc::clone(&self.store_metrics),
                     header: header.clone(),
                     state_map: Some(state_map),

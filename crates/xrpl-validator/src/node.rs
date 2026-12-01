@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id, K_MAX_NATIVE_N};
@@ -38,6 +38,10 @@ use xrpl_tx_engine::{
 
 use crate::config::ValidatorConfig;
 use crate::error::{RpcError, ValidatorError};
+use crate::handle::{
+    build_published_tip, CachedTelemetry, NodeCommand, PublishedTip, QueuedCommand,
+};
+pub use crate::handle::ValidatorHandle;
 use crate::ledger_store::{LedgerManager, PersistedLedger, PreparedLedgerStore, StoreJobKind};
 use crate::rpc::{spawn_rpc_server, RpcRuntimeMetrics};
 use crate::sync::{
@@ -56,20 +60,12 @@ use crate::validator_list::{fetch_periodically, ValidatorList};
 use std::sync::atomic::Ordering;
 
 const CONSENSUS_TICK_MS: u64 = 50;
-/// Canonical RCPA `timer_entry` granularity (`rippled::ConsensusParms::ledgerGRANULARITY = 1s`).
-/// Sync/hedge retries still run on the 50ms event-loop tick while avalanche round counters
-/// advance once per second so `av_min_rounds` (2s) and `av_stalled_rounds` (4s) match `rippled`.
-const CONSENSUS_TIMER_GRANULARITY_MS: u64 = 1_000;
 const STANDALONE_TX_BATCH_MS: u64 = 250;
 const STANDALONE_IDLE_CLOSE_MS: u64 = 2_000;
 const PEER_RECONNECT_INTERVAL_MS: u64 = 1_500;
 const MAX_SEEN_CACHE: usize = 16_384;
 /// Refresh interval for the lock-free `watch` telemetry cache served to `/api/telemetry` & `/metrics`.
 const TELEMETRY_PUBLISH_INTERVAL_MS: u64 = 500;
-/// Maximum concurrent in-flight read-only JSON-RPC requests admitted by the RPC runtime.
-const MAX_INFLIGHT_RPC_READS: usize = 64;
-/// Maximum concurrent in-flight write/admin JSON-RPC requests admitted by the RPC runtime.
-const MAX_INFLIGHT_RPC_WRITES: usize = 32;
 /// Maximum queued consensus-priority overlay events before shedding excess traffic.
 const MAX_CONSENSUS_OVERLAY_QUEUE: usize = 2048;
 /// Maximum consecutive consensus overlay events processed before returning to `tokio::select!`.
@@ -118,615 +114,6 @@ impl<T: Eq + std::hash::Hash> RotatingSet<T> {
     }
 }
 
-/// Pre-serialized telemetry payload published off the validator loop onto a lock-free `watch`
-/// channel so unlimited HTTP dashboard / Prometheus readers incur zero consensus-loop load.
-#[derive(Debug)]
-pub(crate) struct CachedTelemetry {
-    pub json_bytes: Arc<Vec<u8>>,
-    pub prometheus_bytes: Arc<Vec<u8>>,
-}
-
-struct InflightGuard {
-    counter: Arc<RpcRuntimeMetrics>,
-    is_write: bool,
-}
-
-impl Drop for InflightGuard {
-    fn drop(&mut self) {
-        if self.is_write {
-            self.counter
-                .rpc_inflight_writes
-                .fetch_sub(1, Ordering::Relaxed);
-        } else {
-            self.counter
-                .rpc_inflight_reads
-                .fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Cohesive atomic publication of the validated tip, its immutable Bonneville snapshot,
-/// pre-serialized tip responses, and the durable persisted tip.
-///
-/// Keeping validated sequence, hash, header, snapshot, and durable tip in one `Arc`
-/// publication guarantees lock-free RPC readers never observe torn state across a ledger
-/// boundary.
-#[derive(Clone)]
-pub(crate) struct PublishedTip {
-    pub validated_seq: u32,
-    pub validated_hash: Hash256,
-    pub lcl_seq: u32,
-    pub lcl_hash: Hash256,
-    pub validated_header: Option<Arc<LedgerHeader>>,
-    pub validated_snapshot: Option<Arc<xrpl_bonneville::StateSnapshot>>,
-    pub durable_seq: u32,
-    pub durable_hash: Hash256,
-    pub ledger_closed_envelope: Arc<[u8]>,
-    pub ledger_header_envelope: Option<Arc<[u8]>>,
-    pub header_raw_hex: Option<Arc<str>>,
-    pub header_meta_json: Option<Arc<str>>,
-    pub tx_store: Arc<dyn xrpl_nodestore::NodeStore>,
-    pub recent_validated: Arc<[(u32, Hash256)]>,
-}
-
-impl std::fmt::Debug for PublishedTip {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PublishedTip")
-            .field("validated_seq", &self.validated_seq)
-            .field("validated_hash", &self.validated_hash)
-            .field("durable_seq", &self.durable_seq)
-            .finish_non_exhaustive()
-    }
-}
-
-fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTip> {
-    let (validated_seq, validated_hash) = ledger_mgr.validated();
-    let (lcl_seq, lcl_hash) = ledger_mgr.lcl();
-    let (durable_seq, durable_hash) = ledger_mgr.durable_validated();
-    let (validated_header, validated_snapshot) = match ledger_mgr.validated_state_snapshot() {
-        Some((hdr, snap)) => (Some(Arc::new(hdr)), Some(snap)),
-        None => (ledger_mgr.get_header(&validated_hash).map(Arc::new), None),
-    };
-    let ledger_closed_envelope: Arc<[u8]> = format!(
-        "{{\"result\":{{\"ledger_hash\":\"{validated_hash}\",\"ledger_index\":{validated_seq},\"status\":\"success\"}}}}"
-    )
-    .into_bytes()
-    .into();
-    let (ledger_header_envelope, header_raw_hex, header_meta_json) =
-        if let Some(hdr) = validated_header.as_deref() {
-            let hdr_env = crate::history_rpc::try_ledger_header_from_tip(hdr, true, &Value::Null)
-                .and_then(Result::ok)
-                .and_then(|res| serde_json::to_vec(&json!({ "result": res })).ok())
-                .map(Arc::<[u8]>::from);
-            let raw_hex: Arc<str> = Arc::from(hex::encode_upper(hdr.encode_raw(false)));
-            let meta_json: Arc<str> = Arc::from(format!(
-            ",\"ledger_hash\":\"{}\",\"ledger_index\":{},\"status\":\"success\",\"validated\":true",
-            hex::encode_upper(hdr.hash),
-            hdr.ledger_seq
-        ));
-            (hdr_env, Some(raw_hex), Some(meta_json))
-        } else {
-            (None, None, None)
-        };
-    let recent_validated: Arc<[(u32, Hash256)]> = ledger_mgr
-        .recent_validated_window(512)
-        .into_boxed_slice()
-        .into();
-    Arc::new(PublishedTip {
-        validated_seq,
-        validated_hash,
-        lcl_seq,
-        lcl_hash,
-        validated_header,
-        validated_snapshot,
-        durable_seq,
-        durable_hash,
-        ledger_closed_envelope,
-        ledger_header_envelope,
-        header_raw_hex,
-        header_meta_json,
-        tx_store: ledger_mgr.tx_store(),
-        recent_validated,
-    })
-}
-
-fn targets_published_validated_tip(params: &Value, tip: &PublishedTip) -> bool {
-    if let Some(hash_val) = params.get("ledger_hash") {
-        return hash_val
-            .as_str()
-            .and_then(|s| s.parse::<Hash256>().ok())
-            .is_some_and(|h| h == tip.validated_hash);
-    }
-    match params.get("ledger_index") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => {
-            s == "validated"
-                || (s == "closed"
-                    && tip.lcl_seq == tip.validated_seq
-                    && tip.lcl_hash == tip.validated_hash)
-        }
-        Some(Value::Number(n)) => n.as_u64() == Some(u64::from(tip.validated_seq)),
-        Some(_) => false,
-    }
-}
-
-/// Cloneable handle for querying and controlling a running [`ValidatorNode`].
-#[derive(Debug, Clone)]
-pub struct ValidatorHandle {
-    cmd_tx: mpsc::Sender<QueuedCommand>,
-    shutdown_tx: watch::Sender<bool>,
-    telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
-    validated_tip_rx: watch::Receiver<Arc<PublishedTip>>,
-    rpc_metrics: Arc<RpcRuntimeMetrics>,
-    rpc_read_sem: Arc<Semaphore>,
-    rpc_write_sem: Arc<Semaphore>,
-    account_json_cache: Arc<crate::history_rpc::AccountJsonCache>,
-    recent_tx_cache: Arc<crate::history_rpc::RecentTxCache>,
-    local_peer_addr: SocketAddr,
-    rpc_addr: Option<SocketAddr>,
-    node_public_key: NodePublicKey,
-    validator_public_key: Option<NodePublicKey>,
-}
-
-impl ValidatorHandle {
-    /// Returns the bound P2P overlay TCP socket address.
-    #[must_use]
-    pub const fn peer_addr(&self) -> SocketAddr {
-        self.local_peer_addr
-    }
-
-    /// Returns the bound HTTP JSON-RPC socket address, if enabled.
-    #[must_use]
-    pub const fn rpc_addr(&self) -> Option<SocketAddr> {
-        self.rpc_addr
-    }
-
-    /// Returns the local node's `n9...` public key.
-    #[must_use]
-    pub const fn node_public_key(&self) -> NodePublicKey {
-        self.node_public_key
-    }
-
-    /// Returns the configured validator public key, if validating.
-    #[must_use]
-    pub const fn validator_public_key(&self) -> Option<NodePublicKey> {
-        self.validator_public_key
-    }
-
-    /// Zero-DOM fast path writing the complete `{"result":{...}}` JSON envelope directly
-    /// into `out` for hot in-memory/cached read-only RPCs. Returns `None` when the method
-    /// or cold-disk cache miss should be handled by [`ValidatorHandle::call_rpc`].
-    pub(crate) fn call_rpc_raw(
-        &self,
-        method: &str,
-        params: &Value,
-        out: &mut Vec<u8>,
-    ) -> Option<Result<(), RpcError>> {
-        match method {
-            "ping" => {
-                self.rpc_metrics
-                    .rpc_requests_total
-                    .fetch_add(1, Ordering::Relaxed);
-                out.clear();
-                out.extend_from_slice(br#"{"result":{"status":"success"}}"#);
-                Some(Ok(()))
-            }
-            "ledger_closed" => {
-                self.rpc_metrics
-                    .rpc_requests_total
-                    .fetch_add(1, Ordering::Relaxed);
-                if self.cmd_tx.is_closed() {
-                    return Some(Err(RpcError::bad_syntax("validator node has shut down")));
-                }
-                let tip = self.validated_tip_rx.borrow();
-                out.clear();
-                out.extend_from_slice(&tip.ledger_closed_envelope);
-                Some(Ok(()))
-            }
-            "ledger" => {
-                let want_extra = params
-                    .get("transactions")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || params
-                        .get("expand")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    || params
-                        .get("accounts")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    || params.get("full").and_then(Value::as_bool).unwrap_or(false);
-                if want_extra || self.cmd_tx.is_closed() {
-                    return None;
-                }
-                let tip = self.validated_tip_rx.borrow();
-                if targets_published_validated_tip(params, &tip) {
-                    if let Some(env) = tip.ledger_header_envelope.as_deref() {
-                        self.rpc_metrics
-                            .rpc_requests_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        out.clear();
-                        out.extend_from_slice(env);
-                        return Some(Ok(()));
-                    }
-                }
-                None
-            }
-            "account_info" | "ledger_data" | "book_offers" => {
-                if self.cmd_tx.is_closed() {
-                    return None;
-                }
-                let tip = self.validated_tip_rx.borrow().clone();
-                if !targets_published_validated_tip(params, &tip) {
-                    return None;
-                }
-                let (Some(snap), Some(meta_json)) = (
-                    tip.validated_snapshot.as_deref(),
-                    tip.header_meta_json.as_deref(),
-                ) else {
-                    return None;
-                };
-                let res = match method {
-                    "account_info" => crate::history_rpc::try_account_info_raw_cached(
-                        meta_json,
-                        snap,
-                        &self.account_json_cache,
-                        params,
-                        out,
-                    ),
-                    "ledger_data" => {
-                        let raw_hex = tip.header_raw_hex.as_deref()?;
-                        crate::history_rpc::try_ledger_data_raw_cached(
-                            raw_hex, meta_json, snap, params, out,
-                        )
-                    }
-                    "book_offers" => {
-                        crate::history_rpc::try_book_offers_raw_cached(meta_json, snap, params, out)
-                    }
-                    _ => None,
-                }?;
-                self.rpc_metrics
-                    .rpc_requests_total
-                    .fetch_add(1, Ordering::Relaxed);
-                Some(res)
-            }
-            _ => None,
-        }
-    }
-
-    /// Executes a JSON-RPC method against the running node.
-    pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        self.rpc_metrics
-            .rpc_requests_total
-            .fetch_add(1, Ordering::Relaxed);
-        if method == "ping" {
-            return Ok(json!({ "status": "success" }));
-        }
-        if method == "ledger_closed" {
-            if self.cmd_tx.is_closed() {
-                return Err(RpcError::bad_syntax("validator node has shut down"));
-            }
-            let tip = self.validated_tip_rx.borrow().clone();
-            return Ok(json!({
-                "status": "success",
-                "ledger_hash": tip.validated_hash.to_string(),
-                "ledger_index": tip.validated_seq,
-            }));
-        }
-        let is_write = matches!(method, "submit" | "feature");
-        let sem = if is_write {
-            &self.rpc_write_sem
-        } else {
-            &self.rpc_read_sem
-        };
-        let Ok(_permit) = sem.try_acquire() else {
-            self.rpc_metrics
-                .rpc_requests_rejected_overload_total
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(RpcError::too_busy(
-                "RPC concurrency limit reached; try again shortly.",
-            ));
-        };
-        if is_write {
-            self.rpc_metrics
-                .rpc_inflight_writes
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.rpc_metrics
-                .rpc_inflight_reads
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        let _inflight_guard = InflightGuard {
-            counter: Arc::clone(&self.rpc_metrics),
-            is_write,
-        };
-
-        // Off-loop `tx` lookup directly against `RecentTxCache` (inline hit) and
-        // `TxLedgerStore` (lock-free positional `pread` on bounded read pool).
-        if method == "tx" {
-            if self.cmd_tx.is_closed() {
-                return Err(RpcError::bad_syntax("validator node has shut down"));
-            }
-            if let Some(res) =
-                crate::history_rpc::try_tx_lookup_cached(&self.recent_tx_cache, &params)
-            {
-                return res;
-            }
-            let tip = self.validated_tip_rx.borrow().clone();
-            if !tip.recent_validated.is_empty() {
-                let store = Arc::clone(&tip.tx_store);
-                let recent = Arc::clone(&tip.recent_validated);
-                let tx_cache = Arc::clone(&self.recent_tx_cache);
-                let params_owned = params;
-                return tokio::task::spawn_blocking(move || {
-                    crate::history_rpc::tx_lookup_from_store(
-                        store.as_ref(),
-                        &recent,
-                        tx_cache.as_ref(),
-                        &params_owned,
-                    )
-                })
-                .await
-                .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
-            }
-        }
-
-        // Lock-free `ledger` fast path (header-only inline, or `transactions: true` via
-        // `RecentTxCache` inline hit / `TxLedgerStore` off-loop without ever hydrating the
-        // 20M-object state SHAMap).
-        if method == "ledger" {
-            if self.cmd_tx.is_closed() {
-                return Err(RpcError::bad_syntax("validator node has shut down"));
-            }
-            let tip = self.validated_tip_rx.borrow().clone();
-            if targets_published_validated_tip(&params, &tip) {
-                if let Some(header) = tip.validated_header.as_deref() {
-                    if let Some(res) =
-                        crate::history_rpc::try_ledger_header_from_tip(header, true, &params)
-                    {
-                        return res;
-                    }
-                }
-            }
-            let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
-            let accounts = params
-                .get("accounts")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if !full && !accounts {
-                let target_hash = if targets_published_validated_tip(&params, &tip) {
-                    Some(tip.validated_hash)
-                } else if let Some(h_str) = params.get("ledger_hash").and_then(Value::as_str) {
-                    h_str
-                        .parse::<Hash256>()
-                        .ok()
-                        .filter(|h| tip.recent_validated.iter().any(|(_, rh)| rh == h))
-                } else if let Some(seq) = params
-                    .get("ledger_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
-                {
-                    tip.recent_validated
-                        .iter()
-                        .find(|(s, _)| *s == seq)
-                        .map(|(_, h)| *h)
-                } else {
-                    None
-                };
-                if let Some(ledger_hash) = target_hash {
-                    if let Some(res) = crate::history_rpc::try_ledger_with_txs_cached(
-                        &self.recent_tx_cache,
-                        &ledger_hash,
-                        true,
-                        &params,
-                    ) {
-                        return res;
-                    }
-                    let store = Arc::clone(&tip.tx_store);
-                    let tx_cache = Arc::clone(&self.recent_tx_cache);
-                    let params_owned = params.clone();
-                    if let Some(val) = tokio::task::spawn_blocking(move || {
-                        crate::history_rpc::ledger_with_txs_from_store(
-                            store.as_ref(),
-                            ledger_hash,
-                            tx_cache.as_ref(),
-                            true,
-                            &params_owned,
-                        )
-                    })
-                    .await
-                    .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))??
-                    {
-                        return Ok(val);
-                    }
-                }
-            }
-        }
-
-        // Lock-free Bonneville snapshot read path for read-only methods targeting the
-        // published validated tip (zero Mutex<FlatState>, zero consensus event loop hop).
-        // Pure-RAM RecordCache hits run inline with zero `spawn_blocking` thread hop;
-        // cold-disk misses automatically fall back to `spawn_blocking` so async workers
-        // never block on disk I/O.
-        if matches!(
-            method,
-            "account_info"
-                | "ledger_data"
-                | "book_offers"
-                | "ledger_entry"
-                | "account_objects"
-                | "account_lines"
-        ) {
-            if self.cmd_tx.is_closed() {
-                return Err(RpcError::bad_syntax("validator node has shut down"));
-            }
-            let tip = self.validated_tip_rx.borrow().clone();
-            if targets_published_validated_tip(&params, &tip) {
-                if let (Some(header), Some(snap)) =
-                    (tip.validated_header.clone(), tip.validated_snapshot.clone())
-                {
-                    let inline_hit = match method {
-                        "account_info" => crate::history_rpc::try_account_info_cached(
-                            &header, &snap, true, &params,
-                        ),
-                        "ledger_data" => crate::history_rpc::try_ledger_data_cached(
-                            &header, &snap, true, &params,
-                        ),
-                        "book_offers" => crate::history_rpc::try_book_offers_cached(
-                            &header, &snap, true, &params,
-                        ),
-                        "ledger_entry" => crate::history_rpc::try_ledger_entry_cached(
-                            &header, &snap, true, &params,
-                        ),
-                        _ => None,
-                    };
-                    if let Some(res) = inline_hit {
-                        return res;
-                    }
-                    let method_owned = method.to_owned();
-                    let params_owned = params;
-                    return tokio::task::spawn_blocking(move || match method_owned.as_str() {
-                        "account_info" => crate::history_rpc::account_info_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "ledger_data" => crate::history_rpc::ledger_data_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "book_offers" => crate::history_rpc::book_offers_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "ledger_entry" => crate::history_rpc::ledger_entry_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "account_objects" => crate::history_rpc::account_objects_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "account_lines" => crate::history_rpc::account_lines_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        _ => unreachable!(),
-                    })
-                    .await
-                    .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
-                }
-            }
-        }
-        let (tx, rx) = oneshot::channel();
-        let cmd = match method {
-            "server_info" => NodeCommand::ServerInfo(tx),
-            "server_state" => NodeCommand::ServerState(tx),
-            "consensus_info" => NodeCommand::ConsensusInfo(tx),
-            "fee" => NodeCommand::Fee(tx),
-            "ledger" => NodeCommand::Ledger { params, reply: tx },
-            "ledger_current" => NodeCommand::LedgerCurrent(tx),
-            "ledger_data" => NodeCommand::LedgerData { params, reply: tx },
-            "ledger_entry" => NodeCommand::LedgerEntry { params, reply: tx },
-            "tx" => NodeCommand::Tx { params, reply: tx },
-            "account_tx" => NodeCommand::AccountTx { params, reply: tx },
-            "account_info" => NodeCommand::AccountInfo { params, reply: tx },
-            "account_objects" => NodeCommand::AccountObjects { params, reply: tx },
-            "account_lines" => NodeCommand::AccountLines { params, reply: tx },
-            "book_offers" => NodeCommand::BookOffers { params, reply: tx },
-            "submit" => NodeCommand::Submit { params, reply: tx },
-            "feature" => NodeCommand::Feature { params, reply: tx },
-            _ => {
-                return Err(RpcError::unknown_cmd(format!("Unknown method `{method}`.")));
-            }
-        };
-        match self.cmd_tx.try_send(QueuedCommand {
-            enqueued_at: Instant::now(),
-            cmd,
-        }) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.rpc_metrics
-                    .rpc_requests_rejected_overload_total
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(RpcError::too_busy(
-                    "Node command queue is saturated; try again shortly.",
-                ));
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(RpcError::bad_syntax("validator node has shut down"));
-            }
-        }
-        rx.await
-            .map_err(|_| RpcError::bad_syntax("validator node dropped RPC reply"))?
-    }
-
-    /// Fetches a comprehensive ground-level runtime telemetry snapshot.
-    pub async fn telemetry(&self) -> Result<TelemetrySnapshot, RpcError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(QueuedCommand {
-                enqueued_at: Instant::now(),
-                cmd: NodeCommand::Telemetry(tx),
-            })
-            .await
-            .map_err(|_| RpcError::bad_syntax("validator node has shut down"))?;
-        rx.await
-            .map_err(|_| RpcError::bad_syntax("validator node dropped telemetry reply"))
-    }
-
-    /// Returns the shared HTTP/RPC runtime metrics handle.
-    #[must_use]
-    pub(crate) fn rpc_metrics(&self) -> Arc<RpcRuntimeMetrics> {
-        Arc::clone(&self.rpc_metrics)
-    }
-
-    /// Returns the latest pre-serialized telemetry snapshot without touching the validator loop.
-    #[must_use]
-    pub(crate) fn cached_telemetry(&self) -> Option<Arc<CachedTelemetry>> {
-        self.telemetry_rx.borrow().clone()
-    }
-
-    /// Subscribes to real-time pre-serialized telemetry updates (for SSE `/api/events`).
-    #[must_use]
-    pub(crate) fn subscribe_telemetry(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<Arc<CachedTelemetry>>> {
-        self.telemetry_rx.clone()
-    }
-
-    /// Dials an outbound peer address via the node's overlay manager.
-    pub async fn connect_peer(&self, addr: SocketAddr) -> Result<PeerId, ValidatorError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(QueuedCommand {
-                enqueued_at: Instant::now(),
-                cmd: NodeCommand::ConnectPeer { addr, reply: tx },
-            })
-            .await
-            .map_err(|_| ValidatorError::Startup("node shut down".to_owned()))?;
-        rx.await
-            .map_err(|_| ValidatorError::Startup("node dropped reply".to_owned()))?
-    }
-
-    /// Signals graceful shutdown to the validator node and RPC server.
-    pub fn trigger_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-    }
-}
-
 /// Running validator instance owning background tasks until [`RunningValidator::shutdown`] is awaited.
 #[derive(Debug)]
 pub struct RunningValidator {
@@ -757,68 +144,6 @@ impl RunningValidator {
             Err(e) => Err(ValidatorError::Startup(format!("node task panicked: {e}"))),
         }
     }
-}
-
-struct QueuedCommand {
-    enqueued_at: Instant,
-    cmd: NodeCommand,
-}
-
-enum NodeCommand {
-    ServerInfo(oneshot::Sender<Result<Value, RpcError>>),
-    ServerState(oneshot::Sender<Result<Value, RpcError>>),
-    ConsensusInfo(oneshot::Sender<Result<Value, RpcError>>),
-    Fee(oneshot::Sender<Result<Value, RpcError>>),
-    Telemetry(oneshot::Sender<TelemetrySnapshot>),
-    Ledger {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    LedgerCurrent(oneshot::Sender<Result<Value, RpcError>>),
-    LedgerData {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    LedgerEntry {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    Tx {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    AccountTx {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    AccountInfo {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    AccountObjects {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    AccountLines {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    BookOffers {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    Submit {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    Feature {
-        params: Value,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    ConnectPeer {
-        addr: SocketAddr,
-        reply: oneshot::Sender<Result<PeerId, ValidatorError>>,
-    },
 }
 
 /// Async XRPL validator node coordinator (`ValidatorNode`).
@@ -924,21 +249,16 @@ impl ValidatorNode {
         let (validated_tip_tx, validated_tip_rx) = watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
 
-        let mut handle = ValidatorHandle {
+        let mut handle = ValidatorHandle::new(
             cmd_tx,
-            shutdown_tx: shutdown_tx.clone(),
+            shutdown_tx.clone(),
             telemetry_rx,
             validated_tip_rx,
-            rpc_metrics: Arc::clone(&rpc_metrics),
-            rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
-            rpc_write_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_WRITES)),
-            account_json_cache: Arc::new(crate::history_rpc::AccountJsonCache::default()),
-            recent_tx_cache: Arc::new(crate::history_rpc::RecentTxCache::default()),
+            Arc::clone(&rpc_metrics),
             local_peer_addr,
-            rpc_addr: None,
-            node_public_key: cfg.node_public_key,
-            validator_public_key: validator_keys.map(|(pk, _)| pk),
-        };
+            cfg.node_public_key,
+            validator_keys.map(|(pk, _)| pk),
+        );
 
         let rpc_task = if let Some(rpc_bind) = cfg.rpc_addr {
             let (bound_rpc, task) = spawn_rpc_server(
@@ -948,7 +268,7 @@ impl ValidatorNode {
                 shutdown_rx.clone(),
             )
             .await?;
-            handle.rpc_addr = Some(bound_rpc);
+            handle.set_rpc_addr(bound_rpc);
             Some(task)
         } else {
             None
@@ -1050,15 +370,14 @@ impl ValidatorNode {
             event_loop_max_stall_ms: 0,
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
-            last_consensus_tick_ms: None,
             wrong_ledger_switches_total: 0,
         };
 
         let node_task = tokio::spawn(state.run());
         info!(
             peer_addr = %local_peer_addr,
-            rpc_addr = ?handle.rpc_addr,
-            pubkey = %handle.node_public_key,
+            rpc_addr = ?handle.rpc_addr(),
+            pubkey = %handle.node_public_key(),
             "xrpl-validator started"
         );
 
@@ -1123,7 +442,6 @@ struct NodeRuntime {
     event_loop_max_stall_ms: u64,
     event_loop_stalls: BTreeMap<String, u64>,
     last_close_ledger_ms: u64,
-    last_consensus_tick_ms: Option<u64>,
     wrong_ledger_switches_total: u64,
 }
 
@@ -1547,15 +865,9 @@ impl NodeRuntime {
             }
             return;
         }
-        let consensus_due = self
-            .last_consensus_tick_ms
-            .is_none_or(|prev| now_ms.saturating_sub(prev) >= CONSENSUS_TIMER_GRANULARITY_MS);
-        if consensus_due {
-            self.last_consensus_tick_ms = Some(now_ms);
-            self.refresh_flag_pseudo_txs();
-            let actions = self.engine.timer_entry(now_s, now_ms);
-            self.process_actions(actions).await;
-        }
+        self.refresh_flag_pseudo_txs();
+        let actions = self.engine.timer_entry(now_s, now_ms);
+        self.process_actions(actions).await;
         self.sync
             .poll_retries(now_ms, &self.ledger_mgr, &self.overlay)
             .await;
@@ -3114,58 +2426,15 @@ impl NodeRuntime {
         if transactions {
             let mut txs_json = Vec::new();
             for (key, payload) in snap.tx_map.iter() {
-                let tx_hash_hex = hex::encode_upper(key);
-                if !expand {
-                    txs_json.push(Value::String(tx_hash_hex));
-                    continue;
-                }
-                let (tx_bytes, meta_bytes_opt) =
-                    if snap.tx_map.kind() == SHAMapKind::TransactionWithMeta {
-                        let mut slice = payload;
-                        let txb = xrpl_codec::read_vl(&mut slice)
-                            .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
-                        let metab = xrpl_codec::read_vl(&mut slice)
-                            .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
-                        (txb, Some(metab))
-                    } else {
-                        (payload, None)
-                    };
-
-                if binary {
-                    let mut item = serde_json::Map::new();
-                    item.insert("hash".to_owned(), Value::String(tx_hash_hex));
-                    item.insert("ledger_index".to_owned(), json!(seq));
-                    item.insert("validated".to_owned(), Value::Bool(validated));
-                    item.insert(
-                        "tx_blob".to_owned(),
-                        Value::String(hex::encode_upper(tx_bytes)),
-                    );
-                    if let Some(mb) = meta_bytes_opt {
-                        item.insert("meta".to_owned(), Value::String(hex::encode_upper(mb)));
-                    }
-                    txs_json.push(Value::Object(item));
-                } else {
-                    let tx_obj =
-                        deserialize(tx_bytes).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
-                    let mut tx_json = stobject_to_json(&tx_obj)
-                        .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
-                    if let Some(m) = tx_json.as_object_mut() {
-                        m.insert("hash".to_owned(), Value::String(tx_hash_hex.clone()));
-                    }
-                    let mut item = serde_json::Map::new();
-                    item.insert("hash".to_owned(), Value::String(tx_hash_hex));
-                    item.insert("ledger_index".to_owned(), json!(seq));
-                    item.insert("validated".to_owned(), Value::Bool(validated));
-                    item.insert("tx_json".to_owned(), tx_json);
-                    if let Some(mb) = meta_bytes_opt {
-                        let meta_obj =
-                            deserialize(mb).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
-                        let meta_json = stobject_to_json(&meta_obj)
-                            .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
-                        item.insert("meta".to_owned(), meta_json);
-                    }
-                    txs_json.push(Value::Object(item));
-                }
+                txs_json.push(crate::history_rpc::format_ledger_tx_entry(
+                    key,
+                    payload,
+                    snap.tx_map.kind(),
+                    seq,
+                    validated,
+                    expand,
+                    binary,
+                )?);
             }
             ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
         }
@@ -4343,7 +3612,6 @@ mod tests {
             event_loop_max_stall_ms: 0,
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
-            last_consensus_tick_ms: None,
             wrong_ledger_switches_total: 0,
         }
     }
@@ -4507,7 +3775,7 @@ mod tests {
         rt.cmd_rx = cmd_rx;
         rt.shutdown_rx = shutdown_rx;
         rt.open_started -= Duration::from_millis(STANDALONE_IDLE_CLOSE_MS);
-        let (reply, result) = oneshot::channel();
+        let (reply, result) = tokio::sync::oneshot::channel();
         cmd_tx
             .send(QueuedCommand {
                 enqueued_at: Instant::now(),

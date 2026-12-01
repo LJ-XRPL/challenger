@@ -1,6 +1,7 @@
-//! Bounded history RPCs over complete local snapshots.
+//! Bounded history RPCs over complete local snapshots and lock-free read views.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value};
@@ -20,9 +21,211 @@ use xrpl_tx_engine::Keylet;
 
 use crate::{LedgerManager, RpcError};
 
+const MAX_BOOK_DIRS: usize = 256;
+
 fn syntax(e: impl std::fmt::Display) -> RpcError {
     RpcError::bad_syntax(e.to_string())
 }
+
+// ---------------------------------------------------------------------------
+// Unified state read abstraction across LedgerSnapshot & Bonneville snapshots
+// ---------------------------------------------------------------------------
+
+enum ReadErr {
+    CacheMiss,
+    Rpc(RpcError),
+}
+
+impl From<RpcError> for ReadErr {
+    fn from(e: RpcError) -> Self {
+        Self::Rpc(e)
+    }
+}
+
+fn unwrap_no_miss<T>(res: Result<T, ReadErr>) -> Result<T, RpcError> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(ReadErr::Rpc(e)) => Err(e),
+        Err(ReadErr::CacheMiss) => unreachable!("non-cached StateRead returned CacheMiss"),
+    }
+}
+
+fn into_cached<T>(res: Result<T, ReadErr>) -> Option<Result<T, RpcError>> {
+    match res {
+        Ok(v) => Some(Ok(v)),
+        Err(ReadErr::Rpc(e)) => Some(Err(e)),
+        Err(ReadErr::CacheMiss) => None,
+    }
+}
+
+enum RawBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl Deref for RawBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(v) => v,
+            Self::Shared(a) => a,
+        }
+    }
+}
+
+impl AsRef<[u8]> for RawBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+trait StateRead {
+    fn header(&self) -> &LedgerHeader;
+    fn validated(&self) -> bool;
+    fn get_raw(&self, key: &[u8; 32]) -> Result<Option<RawBytes<'_>>, ReadErr>;
+    fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Result<Option<[u8; 32]>, ReadErr>;
+    fn iter_leaves_after(
+        &self,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<(Vec<([u8; 32], RawBytes<'_>)>, bool), ReadErr>;
+
+    fn get_sle(&self, key: &[u8; 32]) -> Result<Option<STObject>, ReadErr> {
+        self.get_raw(key)?
+            .map(|raw| deserialize(&raw).map_err(|e| ReadErr::Rpc(syntax(e))))
+            .transpose()
+    }
+}
+
+impl StateRead for LedgerSnapshot {
+    fn header(&self) -> &LedgerHeader {
+        &self.header
+    }
+
+    fn validated(&self) -> bool {
+        self.header.validated
+    }
+
+    fn get_raw(&self, key: &[u8; 32]) -> Result<Option<RawBytes<'_>>, ReadErr> {
+        Ok(self.state_map.get(key).map(RawBytes::Borrowed))
+    }
+
+    fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Result<Option<[u8; 32]>, ReadErr> {
+        Ok(self.state_map.succ(key, limit))
+    }
+
+    fn iter_leaves_after(
+        &self,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<(Vec<([u8; 32], RawBytes<'_>)>, bool), ReadErr> {
+        let mut iter = self
+            .state_map
+            .iter()
+            .skip_while(|(k, _)| after.is_some_and(|m| *k <= m));
+        let items: Vec<([u8; 32], RawBytes<'_>)> = iter
+            .by_ref()
+            .take(limit)
+            .map(|(k, v)| (*k, RawBytes::Borrowed(v)))
+            .collect();
+        let has_more = iter.next().is_some();
+        Ok((items, has_more))
+    }
+}
+
+struct SnapshotView<'a>(&'a LedgerHeader, &'a StateSnapshot, bool);
+
+impl StateRead for SnapshotView<'_> {
+    fn header(&self) -> &LedgerHeader {
+        self.0
+    }
+
+    fn validated(&self) -> bool {
+        self.2
+    }
+
+    fn get_raw(&self, key: &[u8; 32]) -> Result<Option<RawBytes<'_>>, ReadErr> {
+        self.1
+            .get(key)
+            .map(|o| o.map(RawBytes::Owned))
+            .map_err(|e| ReadErr::Rpc(syntax(e)))
+    }
+
+    fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Result<Option<[u8; 32]>, ReadErr> {
+        self.1.succ(key, limit).map_err(|e| ReadErr::Rpc(syntax(e)))
+    }
+
+    fn iter_leaves_after(
+        &self,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<(Vec<([u8; 32], RawBytes<'_>)>, bool), ReadErr> {
+        let (items, has_more) = self
+            .1
+            .iter_leaves_after(after, limit)
+            .map_err(|e| ReadErr::Rpc(syntax(e)))?;
+        Ok((
+            items
+                .into_iter()
+                .map(|(k, v)| (k, RawBytes::Owned(v)))
+                .collect(),
+            has_more,
+        ))
+    }
+}
+
+struct CachedSnapshotView<'a>(&'a LedgerHeader, &'a StateSnapshot, bool);
+
+impl StateRead for CachedSnapshotView<'_> {
+    fn header(&self) -> &LedgerHeader {
+        self.0
+    }
+
+    fn validated(&self) -> bool {
+        self.2
+    }
+
+    fn get_raw(&self, key: &[u8; 32]) -> Result<Option<RawBytes<'_>>, ReadErr> {
+        match self.1.get_cached(key) {
+            None => Err(ReadErr::CacheMiss),
+            Some(Ok(opt)) => Ok(opt.map(RawBytes::Shared)),
+            Some(Err(e)) => Err(ReadErr::Rpc(syntax(e))),
+        }
+    }
+
+    fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Result<Option<[u8; 32]>, ReadErr> {
+        match self.1.succ_cached(key, limit) {
+            None => Err(ReadErr::CacheMiss),
+            Some(Ok(k)) => Ok(k),
+            Some(Err(e)) => Err(ReadErr::Rpc(syntax(e))),
+        }
+    }
+
+    fn iter_leaves_after(
+        &self,
+        after: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<(Vec<([u8; 32], RawBytes<'_>)>, bool), ReadErr> {
+        match self.1.iter_leaves_after_cached(after, limit) {
+            None => Err(ReadErr::CacheMiss),
+            Some(Ok((items, has_more))) => Ok((
+                items
+                    .into_iter()
+                    .map(|(k, v)| (k, RawBytes::Shared(v)))
+                    .collect(),
+                has_more,
+            )),
+            Some(Err(e)) => Err(ReadErr::Rpc(syntax(e))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared parameter parsers
+// ---------------------------------------------------------------------------
 
 fn limit(params: &Value, max: u64) -> Result<usize, RpcError> {
     match params.get("limit") {
@@ -44,201 +247,24 @@ fn flag(params: &Value, name: &str) -> Result<bool, RpcError> {
     }
 }
 
-pub(crate) fn ledger_data(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
-    if params.get("type").is_some() {
-        return Err(RpcError::invalid_params(
-            "ledger_data type filters are not supported",
-        ));
-    }
-    let binary = flag(params, "binary")?;
-    let limit = limit(params, if binary { 256 } else { 128 })?;
-    let marker = params
-        .get("marker")
-        .map(|v| {
-            v.as_str()
-                .and_then(|s| s.parse::<Hash256>().ok())
-                .ok_or_else(|| RpcError::invalid_params("marker must be a 256-bit hex key"))
-        })
-        .transpose()?;
-    let mut entries = snapshot
-        .state_map
-        .iter()
-        .skip_while(|(k, _)| marker.is_some_and(|m| **k <= m.0));
-    let mut state = Vec::new();
-    let mut last = None;
-    for (key, raw) in entries.by_ref().take(limit) {
-        let index = hex::encode_upper(key);
-        let entry = if binary {
-            json!({"index": index, "data": hex::encode_upper(raw)})
-        } else {
-            let mut entry = stobject_to_json(&deserialize(raw).map_err(syntax)?).map_err(syntax)?;
-            entry["index"] = json!(index);
-            entry
-        };
-        last = Some(index);
-        state.push(entry);
-    }
-    let header = &snapshot.header;
-    let mut result = json!({"status": "success", "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq, "validated": header.validated, "state": state});
-    if marker.is_none() {
-        result["ledger"] = if binary {
-            json!({"ledger_data": hex::encode_upper(header.encode_raw(false))})
-        } else {
-            json!({"ledger_hash": header.hash256().to_string(), "ledger_index": header.ledger_seq,
-                "account_hash": hex::encode_upper(header.account_hash), "parent_hash": hex::encode_upper(header.parent_hash),
-                "transaction_hash": hex::encode_upper(header.tx_hash), "close_time": header.close_time, "closed": true})
-        };
-    }
-    if entries.next().is_some() {
-        result["marker"] = json!(last);
-    }
-    Ok(result)
-}
-
-fn affects(meta: &STObject, account: AccountId) -> bool {
-    meta.get_array(&sf::AFFECTED_NODES)
-        .into_iter()
-        .flat_map(|arr| arr.iter())
-        .any(|(kind, node)| {
-            let field = if *kind == sf::CREATED_NODE {
-                sf::NEW_FIELDS
-            } else {
-                sf::FINAL_FIELDS
-            };
-            node.get_object(&field).is_some_and(|fields| {
-                fields.iter().any(|(field, value)| match value {
-                    STValue::Account(Some(id)) => *id == account,
-                    STValue::Amount(STAmount::Iou { issuer, .. })
-                        if [
-                            sf::LOW_LIMIT,
-                            sf::HIGH_LIMIT,
-                            sf::TAKER_PAYS,
-                            sf::TAKER_GETS,
-                        ]
-                        .contains(field) =>
-                    {
-                        *issuer == account
-                    }
-                    STValue::Hash192(id) if *field == sf::MPTOKEN_ISSUANCE_ID => {
-                        id.as_bytes()[4..] == account.as_bytes()[..]
-                    }
-                    _ => false,
-                })
-            })
-        })
-}
-
-pub(crate) fn account_tx(manager: &mut LedgerManager, params: &Value) -> Result<Value, RpcError> {
-    let address = params
-        .get("account")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::act_malformed("Missing account"))?;
-    let account = AccountId::from_base58(address)
-        .map_err(|_| RpcError::act_malformed("Malformed account"))?;
-    let binary = flag(params, "binary")?;
-    let forward = flag(params, "forward")?;
-    let limit = limit(params, 100)?;
-    let (oldest, latest) = manager.validated_seq_bounds();
-    if oldest == 0 {
-        return Err(RpcError::lgr_not_found("No validated ledger history"));
-    }
-    let bound = |name, fallback| -> Result<u32, RpcError> {
-        match params.get(name).map(Value::as_i64) {
-            None | Some(Some(-1)) => Ok(fallback),
-            Some(Some(n)) if n > 0 && n <= i64::from(u32::MAX) => Ok(n as u32),
-            _ => Err(RpcError::invalid_params("invalid ledger range")),
-        }
-    };
-    let end = bound("ledger_index_max", latest)?;
-    let start = bound("ledger_index_min", oldest.max(end.saturating_sub(255)))?;
-    if start > end || end - start >= 256 {
-        return Err(RpcError::invalid_params(
-            "account_tx requires a range of at most 256 ledgers",
-        ));
-    }
-    if (start..=end).any(|seq| !manager.is_seq_validated(seq)) {
-        return Err(RpcError::lgr_not_found(
-            "requested validated history is not complete locally",
-        ));
-    }
-    let marker = if let Some(m) = params.get("marker") {
-        let seq = m
-            .get("ledger")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| (start..=end).contains(n));
-        let index = m
-            .get("seq")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok());
-        Some(
-            seq.zip(index)
-                .ok_or_else(|| RpcError::invalid_params("invalid account_tx marker"))?,
-        )
-    } else {
-        None
-    };
-    let mut result = json!({"status": "success", "account": address, "ledger_index_min": start,
-        "ledger_index_max": end, "validated": true, "limit": limit});
-    let mut txs = Vec::new();
-    let mut last = None;
-    'ledgers: for step in 0..=end - start {
-        let seq = if forward { start + step } else { end - step };
-        if marker.is_some_and(|(s, _)| if forward { seq < s } else { seq > s }) {
-            continue;
-        }
-        let snap = manager
-            .get_snapshot_by_seq(seq)
-            .map_err(syntax)?
-            .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
-        let mut matches = Vec::new();
-        for (key, mut bytes) in snap.tx_map.iter() {
-            let tx = read_vl(&mut bytes).map_err(syntax)?;
-            let raw = read_vl(&mut bytes).map_err(syntax)?;
-            let meta = deserialize(raw).map_err(syntax)?;
-            let index = meta
-                .get_u32(&sf::TRANSACTION_INDEX)
-                .ok_or_else(|| syntax("missing transaction index"))?;
-            if marker
-                .is_some_and(|(s, i)| s == seq && if forward { index <= i } else { index >= i })
-                || !affects(&meta, account)
-            {
-                continue;
-            }
-            matches.push((index, key, tx, raw, meta));
-        }
-        matches.sort_unstable_by_key(|item| if forward { item.0 } else { !item.0 });
-        for (index, key, tx, raw, meta) in matches {
-            if txs.len() == limit {
-                result["marker"] = last.take().expect("at least one result");
-                break 'ledgers;
-            }
-            let hash = hex::encode_upper(key);
-            let mut entry = json!({"hash": hash, "ledger_index": seq, "validated": true});
-            if binary {
-                entry["tx_blob"] = json!(hex::encode_upper(tx));
-                entry["meta"] = json!(hex::encode_upper(raw));
-            } else {
-                let mut tx = stobject_to_json(&deserialize(tx).map_err(syntax)?).map_err(syntax)?;
-                tx["hash"] = json!(hash);
-                tx["ledger_index"] = json!(seq);
-                entry["tx"] = tx;
-                entry["meta"] = stobject_to_json(&meta).map_err(syntax)?;
-            }
-            txs.push(entry);
-            last = Some(json!({"ledger": seq, "seq": index}));
-        }
-    }
-    result["transactions"] = json!(txs);
-    Ok(result)
-}
-
 fn parse_account(val: Option<&Value>, field: &str) -> Result<AccountId, RpcError> {
     let s = val
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::act_malformed(format!("Missing `{field}`")))?;
     AccountId::from_base58(s).map_err(|_| RpcError::act_malformed(format!("Malformed `{field}`")))
+}
+
+fn parse_account_info_key(params: &Value) -> Result<Keylet, RpcError> {
+    let acct_str = params
+        .get("account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::act_malformed("Missing field 'account'."))?;
+    if acct_str.is_empty() {
+        return Err(RpcError::act_malformed("Malformed account."));
+    }
+    let account_id = AccountId::from_base58(acct_str)
+        .map_err(|_| RpcError::act_malformed("Account malformed."))?;
+    Ok(Keylet::account(&account_id))
 }
 
 fn parse_currency(s: &str) -> Result<Currency, RpcError> {
@@ -278,178 +304,6 @@ fn parse_issue(val: &Value, field: &str) -> Result<Issue, RpcError> {
     Ok(Issue::Iou { currency, issuer })
 }
 
-fn resolve_ledger_entry_key(params: &Value) -> Result<Hash256, RpcError> {
-    if let Some(idx) = params.get("index").and_then(Value::as_str) {
-        return idx
-            .parse::<Hash256>()
-            .map_err(|_| RpcError::invalid_params("index must be a 256-bit hex hash"));
-    }
-    if let Some(acct_val) = params.get("account_root") {
-        let acct = parse_account(Some(acct_val), "account_root")?;
-        return Ok(Keylet::account(&acct).key);
-    }
-    if let Some(offer) = params.get("offer") {
-        if let Some(s) = offer.as_str() {
-            return s
-                .parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("offer must be a 256-bit hex hash"));
-        }
-        let acct = parse_account(offer.get("account"), "offer.account")?;
-        let seq = offer
-            .get("seq")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| RpcError::invalid_params("offer.seq must be a u32"))?;
-        return Ok(Keylet::offer(&acct, seq).key);
-    }
-    if let Some(rs) = params.get("ripple_state") {
-        let accts = rs
-            .get("accounts")
-            .and_then(Value::as_array)
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| {
-                RpcError::invalid_params("ripple_state.accounts must be a 2-element array")
-            })?;
-        let a = parse_account(accts.first(), "ripple_state.accounts[0]")?;
-        let b = parse_account(accts.get(1), "ripple_state.accounts[1]")?;
-        let cur_str = rs
-            .get("currency")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::invalid_params("ripple_state.currency is required"))?;
-        let cur = parse_currency(cur_str)?;
-        return Ok(Keylet::ripple_state(&a, &b, &cur).key);
-    }
-    if let Some(ticket) = params.get("ticket") {
-        if let Some(s) = ticket.as_str() {
-            return s
-                .parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("ticket must be a 256-bit hex hash"));
-        }
-        let acct = parse_account(ticket.get("account"), "ticket.account")?;
-        let seq = ticket
-            .get("ticket_seq")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| RpcError::invalid_params("ticket.ticket_seq must be a u32"))?;
-        return Ok(Keylet::ticket(&acct, seq).key);
-    }
-    if let Some(escrow) = params.get("escrow") {
-        if let Some(s) = escrow.as_str() {
-            return s
-                .parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("escrow must be a 256-bit hex hash"));
-        }
-        let owner = parse_account(escrow.get("owner"), "escrow.owner")?;
-        let seq = escrow
-            .get("seq")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| RpcError::invalid_params("escrow.seq must be a u32"))?;
-        return Ok(Keylet::escrow(&owner, seq).key);
-    }
-    if let Some(amm) = params.get("amm") {
-        if let Some(s) = amm.as_str() {
-            return s
-                .parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("amm must be a 256-bit hex hash"));
-        }
-        let asset = parse_issue(
-            amm.get("asset")
-                .ok_or_else(|| RpcError::invalid_params("amm.asset is required"))?,
-            "amm.asset",
-        )?;
-        let asset2 = parse_issue(
-            amm.get("asset2")
-                .ok_or_else(|| RpcError::invalid_params("amm.asset2 is required"))?,
-            "amm.asset2",
-        )?;
-        return Ok(Keylet::amm(&asset, &asset2).key);
-    }
-    Err(RpcError::invalid_params(
-        "ledger_entry requires one of: index, account_root, offer, ripple_state, ticket, escrow, amm",
-    ))
-}
-
-/// Implements `ledger_entry` against a resolved ledger snapshot.
-pub(crate) fn ledger_entry(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
-    let key = resolve_ledger_entry_key(params)?;
-    let binary = flag(params, "binary")?;
-    let raw = snapshot
-        .state_map
-        .get(&key.0)
-        .ok_or_else(|| RpcError::entry_not_found("Entry not found."))?;
-    let index_hex = hex::encode_upper(key.as_bytes());
-    let header = &snapshot.header;
-    let mut result = json!({
-        "status": "success",
-        "index": index_hex,
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
-        "validated": header.validated,
-    });
-    if binary {
-        result["node_binary"] = json!(hex::encode_upper(raw));
-    } else {
-        let sle = deserialize(raw).map_err(syntax)?;
-        let mut node = stobject_to_json(&sle).map_err(syntax)?;
-        node["index"] = json!(index_hex);
-        result["node"] = node;
-    }
-    Ok(result)
-}
-
-/// Implements `tx` lookup by transaction hash across local validated ledger snapshots.
-pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<Value, RpcError> {
-    let tx_hex = params
-        .get("transaction")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::invalid_params("Missing `transaction` hash"))?;
-    let tx_hash = tx_hex
-        .parse::<Hash256>()
-        .map_err(|_| RpcError::invalid_params("Malformed `transaction` hash"))?;
-    let binary = flag(params, "binary")?;
-    let (oldest, latest) = manager.validated_seq_bounds();
-    if oldest == 0 {
-        return Err(RpcError::txn_not_found("Transaction not found."));
-    }
-    let scan_min = oldest.max(latest.saturating_sub(511));
-    for seq in (scan_min..=latest).rev() {
-        let Some(snap) = manager.get_snapshot_by_seq(seq).map_err(syntax)? else {
-            continue;
-        };
-        let Some(mut bytes) = snap.tx_map.get(&tx_hash.0) else {
-            continue;
-        };
-        let raw_tx = read_vl(&mut bytes).map_err(syntax)?;
-        let raw_meta = read_vl(&mut bytes).map_err(syntax)?;
-        let hash_str = hex::encode_upper(tx_hash.as_bytes());
-        if binary {
-            return Ok(json!({
-                "status": "success",
-                "hash": hash_str,
-                "ledger_index": seq,
-                "date": snap.header.close_time,
-                "tx": hex::encode_upper(raw_tx),
-                "meta": hex::encode_upper(raw_meta),
-                "validated": true,
-            }));
-        }
-        let tx_obj = deserialize(raw_tx).map_err(syntax)?;
-        let meta_obj = deserialize(raw_meta).map_err(syntax)?;
-        let mut out = stobject_to_json(&tx_obj).map_err(syntax)?;
-        out["status"] = json!("success");
-        out["hash"] = json!(hash_str);
-        out["ledger_index"] = json!(seq);
-        out["date"] = json!(snap.header.close_time);
-        out["meta"] = stobject_to_json(&meta_obj).map_err(syntax)?;
-        out["validated"] = json!(true);
-        return Ok(out);
-    }
-    Err(RpcError::txn_not_found("Transaction not found."))
-}
-
-const MAX_BOOK_DIRS: usize = 256;
-
 fn parse_type_filter(params: &Value) -> Result<Option<LedgerEntryType>, RpcError> {
     match params.get("type") {
         None | Some(Value::Null) => Ok(None),
@@ -476,45 +330,135 @@ fn parse_domain(params: &Value) -> Result<Option<Hash256>, RpcError> {
     }
 }
 
-fn walk_owner_directory(
-    snapshot: &LedgerSnapshot,
-    account: AccountId,
-    max_items: usize,
-) -> Result<Vec<(Hash256, STObject)>, RpcError> {
-    let root_key = Keylet::owner_dir(&account).key;
-    let mut page_idx = 0u64;
-    let mut visited = HashSet::new();
-    let mut out = Vec::new();
-    for _ in 0..256 {
-        if !visited.insert(page_idx) {
-            break;
-        }
-        let page_key = if page_idx == 0 {
-            root_key
-        } else {
-            Keylet::page(root_key, page_idx).key
-        };
-        let Some(raw_dir) = snapshot.state_map.get(&page_key.0) else {
-            break;
-        };
-        let dir = deserialize(raw_dir).map_err(syntax)?;
-        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-            for key in indexes {
-                if out.len() >= max_items {
-                    return Ok(out);
-                }
-                if let Some(raw_sle) = snapshot.state_map.get(&key.0) {
-                    let sle = deserialize(raw_sle).map_err(syntax)?;
-                    out.push((*key, sle));
-                }
-            }
-        }
-        match dir.get_u64(&sf::INDEX_NEXT) {
-            Some(next) if next != 0 => page_idx = next,
-            _ => break,
-        }
+fn parse_ledger_data_params(params: &Value) -> Result<(bool, usize, Option<Hash256>), RpcError> {
+    if params.get("type").is_some() {
+        return Err(RpcError::invalid_params(
+            "ledger_data type filters are not supported",
+        ));
     }
-    Ok(out)
+    let binary = flag(params, "binary")?;
+    let lim = limit(params, if binary { 256 } else { 128 })?;
+    let marker = params
+        .get("marker")
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<Hash256>().ok())
+                .ok_or_else(|| RpcError::invalid_params("marker must be a 256-bit hex key"))
+        })
+        .transpose()?;
+    Ok((binary, lim, marker))
+}
+
+fn parse_book_offers_params(params: &Value) -> Result<(Keylet, Keylet, usize), RpcError> {
+    let taker_gets = parse_issue(
+        params
+            .get("taker_gets")
+            .ok_or_else(|| RpcError::invalid_params("`taker_gets` is required"))?,
+        "taker_gets",
+    )?;
+    let taker_pays = parse_issue(
+        params
+            .get("taker_pays")
+            .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))?,
+        "taker_pays",
+    )?;
+    let domain = parse_domain(params)?;
+    let lim = limit(params, 400)?;
+    let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
+    let book_end = Keylet::next(&book_base);
+    Ok((book_base, book_end, lim))
+}
+
+fn parse_tx_lookup_params(params: &Value) -> Result<(Hash256, bool), RpcError> {
+    let tx_hex = params
+        .get("transaction")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("Missing `transaction` hash"))?;
+    let tx_hash = tx_hex
+        .parse::<Hash256>()
+        .map_err(|_| RpcError::invalid_params("Malformed `transaction` hash"))?;
+    let binary = flag(params, "binary")?;
+    Ok((tx_hash, binary))
+}
+
+fn parse_hash_or_acct_seq(
+    val: &Value,
+    name: &str,
+    acct_field: &str,
+    seq_field: &str,
+    keylet: fn(&AccountId, u32) -> Keylet,
+) -> Result<Hash256, RpcError> {
+    if let Some(s) = val.as_str() {
+        return s
+            .parse::<Hash256>()
+            .map_err(|_| RpcError::invalid_params(format!("{name} must be a 256-bit hex hash")));
+    }
+    let acct = parse_account(val.get(acct_field), &format!("{name}.{acct_field}"))?;
+    let seq = val
+        .get(seq_field)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| RpcError::invalid_params(format!("{name}.{seq_field} must be a u32")))?;
+    Ok(keylet(&acct, seq).key)
+}
+
+fn resolve_ledger_entry_key(params: &Value) -> Result<Hash256, RpcError> {
+    if let Some(idx) = params.get("index").and_then(Value::as_str) {
+        return idx
+            .parse::<Hash256>()
+            .map_err(|_| RpcError::invalid_params("index must be a 256-bit hex hash"));
+    }
+    if let Some(acct_val) = params.get("account_root") {
+        let acct = parse_account(Some(acct_val), "account_root")?;
+        return Ok(Keylet::account(&acct).key);
+    }
+    if let Some(offer) = params.get("offer") {
+        return parse_hash_or_acct_seq(offer, "offer", "account", "seq", Keylet::offer);
+    }
+    if let Some(rs) = params.get("ripple_state") {
+        let accts = rs
+            .get("accounts")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| {
+                RpcError::invalid_params("ripple_state.accounts must be a 2-element array")
+            })?;
+        let a = parse_account(accts.first(), "ripple_state.accounts[0]")?;
+        let b = parse_account(accts.get(1), "ripple_state.accounts[1]")?;
+        let cur_str = rs
+            .get("currency")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("ripple_state.currency is required"))?;
+        let cur = parse_currency(cur_str)?;
+        return Ok(Keylet::ripple_state(&a, &b, &cur).key);
+    }
+    if let Some(ticket) = params.get("ticket") {
+        return parse_hash_or_acct_seq(ticket, "ticket", "account", "ticket_seq", Keylet::ticket);
+    }
+    if let Some(escrow) = params.get("escrow") {
+        return parse_hash_or_acct_seq(escrow, "escrow", "owner", "seq", Keylet::escrow);
+    }
+    if let Some(amm) = params.get("amm") {
+        if let Some(s) = amm.as_str() {
+            return s
+                .parse::<Hash256>()
+                .map_err(|_| RpcError::invalid_params("amm must be a 256-bit hex hash"));
+        }
+        let asset = parse_issue(
+            amm.get("asset")
+                .ok_or_else(|| RpcError::invalid_params("amm.asset is required"))?,
+            "amm.asset",
+        )?;
+        let asset2 = parse_issue(
+            amm.get("asset2")
+                .ok_or_else(|| RpcError::invalid_params("amm.asset2 is required"))?,
+            "amm.asset2",
+        )?;
+        return Ok(Keylet::amm(&asset, &asset2).key);
+    }
+    Err(RpcError::invalid_params(
+        "ledger_entry requires one of: index, account_root, offer, ripple_state, ticket, escrow, amm",
+    ))
 }
 
 fn entry_type_filter(type_str: &str) -> Result<LedgerEntryType, RpcError> {
@@ -541,47 +485,6 @@ fn entry_type_filter(type_str: &str) -> Result<LedgerEntryType, RpcError> {
     }
 }
 
-/// Implements `account_objects` by walking the account's `OwnerDir` pages.
-pub(crate) fn account_objects(
-    snapshot: &LedgerSnapshot,
-    params: &Value,
-) -> Result<Value, RpcError> {
-    let account = parse_account(params.get("account"), "account")?;
-    if snapshot
-        .state_map
-        .get(&Keylet::account(&account).key.0)
-        .is_none()
-    {
-        return Err(RpcError::act_not_found("Account not found."));
-    }
-    let filter = parse_type_filter(params)?;
-    let lim = limit(params, 400)?;
-    let owned = walk_owner_directory(snapshot, account, lim.saturating_mul(2).max(400))?;
-    let mut objects = Vec::new();
-    for (key, sle) in owned {
-        if let Some(expected_type) = filter {
-            if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(expected_type.as_u16()) {
-                continue;
-            }
-        }
-        let mut obj = stobject_to_json(&sle).map_err(syntax)?;
-        obj["index"] = json!(hex::encode_upper(key.as_bytes()));
-        objects.push(obj);
-        if objects.len() >= lim {
-            break;
-        }
-    }
-    let header = &snapshot.header;
-    Ok(json!({
-        "status": "success",
-        "account": account.to_base58(),
-        "account_objects": objects,
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
-        "validated": header.validated,
-    }))
-}
-
 fn format_currency(c: &Currency) -> String {
     if *c == Currency::XRP {
         return "XRP".to_owned();
@@ -597,214 +500,11 @@ fn format_currency(c: &Currency) -> String {
     }
 }
 
-/// Implements `account_lines` by walking the account's `OwnerDir` for `RippleState` trustlines.
-pub(crate) fn account_lines(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
-    let account = parse_account(params.get("account"), "account")?;
-    if snapshot
-        .state_map
-        .get(&Keylet::account(&account).key.0)
-        .is_none()
-    {
-        return Err(RpcError::act_not_found("Account not found."));
-    }
-    let peer_filter = params
-        .get("peer")
-        .map(|v| parse_account(Some(v), "peer"))
-        .transpose()?;
-    let lim = limit(params, 400)?;
-    let owned = walk_owner_directory(snapshot, account, 2048)?;
-    let mut lines = Vec::new();
-    for (_key, sle) in owned {
-        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::RippleState.as_u16()) {
-            continue;
-        }
-        let Some(STAmount::Iou {
-            issuer: low_acct,
-            currency,
-            ..
-        }) = sle.get_amount(&sf::LOW_LIMIT)
-        else {
-            continue;
-        };
-        let Some(STAmount::Iou {
-            issuer: high_acct, ..
-        }) = sle.get_amount(&sf::HIGH_LIMIT)
-        else {
-            continue;
-        };
-        let is_low = low_acct == account;
-        let peer = if is_low { high_acct } else { low_acct };
-        if peer_filter.is_some_and(|p| p != peer) {
-            continue;
-        }
-        let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-        let balance_amt = sle.get_amount(&sf::BALANCE);
-        let balance_str = match balance_amt {
-            Some(amt) => {
-                let raw = amt.to_string();
-                if is_low || raw == "0" {
-                    raw
-                } else if let Some(stripped) = raw.strip_prefix('-') {
-                    stripped.to_owned()
-                } else {
-                    format!("-{raw}")
-                }
-            }
-            None => "0".to_owned(),
-        };
-        let limit_str = if is_low {
-            sle.get_amount(&sf::LOW_LIMIT)
-        } else {
-            sle.get_amount(&sf::HIGH_LIMIT)
-        }
-        .map_or_else(|| "0".to_owned(), |a| a.to_string());
-        let limit_peer_str = if is_low {
-            sle.get_amount(&sf::HIGH_LIMIT)
-        } else {
-            sle.get_amount(&sf::LOW_LIMIT)
-        }
-        .map_or_else(|| "0".to_owned(), |a| a.to_string());
-        let quality_in = sle
-            .get_u32(if is_low {
-                &sf::LOW_QUALITY_IN
-            } else {
-                &sf::HIGH_QUALITY_IN
-            })
-            .unwrap_or(0);
-        let quality_out = sle
-            .get_u32(if is_low {
-                &sf::LOW_QUALITY_OUT
-            } else {
-                &sf::HIGH_QUALITY_OUT
-            })
-            .unwrap_or(0);
-        let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
-        let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
-        let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
-        let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
-        let mut entry = json!({
-            "account": peer.to_base58(),
-            "balance": balance_str,
-            "currency": format_currency(&currency),
-            "limit": limit_str,
-            "limit_peer": limit_peer_str,
-            "quality_in": quality_in,
-            "quality_out": quality_out,
-        });
-        if no_ripple {
-            entry["no_ripple"] = json!(true);
-        }
-        if no_ripple_peer {
-            entry["no_ripple_peer"] = json!(true);
-        }
-        if freeze {
-            entry["freeze"] = json!(true);
-        }
-        if freeze_peer {
-            entry["freeze_peer"] = json!(true);
-        }
-        lines.push(entry);
-        if lines.len() >= lim {
-            break;
-        }
-    }
-    let header = &snapshot.header;
-    Ok(json!({
-        "status": "success",
-        "account": account.to_base58(),
-        "lines": lines,
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
-        "validated": header.validated,
-    }))
-}
-
-/// Implements `book_offers` by scanning `BookDirectory` pages in quality order.
-pub(crate) fn book_offers(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
-    let taker_gets = parse_issue(
-        params
-            .get("taker_gets")
-            .ok_or_else(|| RpcError::invalid_params("`taker_gets` is required"))?,
-        "taker_gets",
-    )?;
-    let taker_pays = parse_issue(
-        params
-            .get("taker_pays")
-            .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))?,
-        "taker_pays",
-    )?;
-    let domain = parse_domain(params)?;
-    let lim = limit(params, 400)?;
-    let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
-    let book_end = Keylet::next(&book_base);
-
-    let mut offers = Vec::new();
-    let mut dirs_scanned = 0usize;
-    for (dir_key, raw_dir) in snapshot.state_map.iter() {
-        if *dir_key < book_base.key.0 {
-            continue;
-        }
-        if *dir_key >= book_end.key.0 || dirs_scanned >= MAX_BOOK_DIRS {
-            break;
-        }
-        dirs_scanned += 1;
-        let dir = deserialize(raw_dir).map_err(syntax)?;
-        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
-            continue;
-        }
-        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-            for offer_key in indexes {
-                if offers.len() >= lim {
-                    break;
-                }
-                if let Some(raw_offer) = snapshot.state_map.get(&offer_key.0) {
-                    let offer = deserialize(raw_offer).map_err(syntax)?;
-                    let mut obj = stobject_to_json(&offer).map_err(syntax)?;
-                    obj["index"] = json!(hex::encode_upper(offer_key.as_bytes()));
-                    offers.push(obj);
-                }
-            }
-        }
-        if offers.len() >= lim {
-            break;
-        }
-    }
-    let header = &snapshot.header;
-    Ok(json!({
-        "status": "success",
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
-        "offers": offers,
-        "validated": header.validated,
-    }))
-}
-
-/// Lock-free `account_info` served directly from an immutable Bonneville [`StateSnapshot`].
-pub(crate) fn account_info_from_snapshot(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Result<Value, RpcError> {
-    let acct_str = params
-        .get("account")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::act_malformed("Missing field 'account'."))?;
-    if acct_str.is_empty() {
-        return Err(RpcError::act_malformed("Malformed account."));
-    }
-    let account_id = AccountId::from_base58(acct_str)
-        .map_err(|_| RpcError::act_malformed("Account malformed."))?;
-    let keylet = Keylet::account(&account_id);
-    let raw = snap
-        .get(&keylet.key.0)
-        .map_err(syntax)?
-        .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
-    let sle = deserialize(&raw).map_err(syntax)?;
+fn format_account_info(sle: &STObject, key: &Hash256) -> Result<(Value, Value), RpcError> {
     let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-    let mut acct_data = stobject_to_json(&sle).map_err(syntax)?;
+    let mut acct_data = stobject_to_json(sle).map_err(syntax)?;
     if let Some(m) = acct_data.as_object_mut() {
-        m.insert("index".to_owned(), Value::String(keylet.key.to_string()));
+        m.insert("index".to_owned(), Value::String(key.to_string()));
     }
     let account_flags = json!({
         "defaultRipple": (flags & LSF_DEFAULT_RIPPLE) != 0,
@@ -817,62 +517,184 @@ pub(crate) fn account_info_from_snapshot(
         "requireAuthorization": (flags & LSF_REQUIRE_AUTH) != 0,
         "requireDestinationTag": (flags & LSF_REQUIRE_DEST_TAG) != 0,
     });
+    Ok((acct_data, account_flags))
+}
+
+fn format_ripple_state(
+    sle: &STObject,
+    account: AccountId,
+    peer_filter: Option<AccountId>,
+) -> Option<Value> {
+    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::RippleState.as_u16()) {
+        return None;
+    }
+    let STAmount::Iou {
+        issuer: low_acct,
+        currency,
+        ..
+    } = sle.get_amount(&sf::LOW_LIMIT)?
+    else {
+        return None;
+    };
+    let STAmount::Iou {
+        issuer: high_acct, ..
+    } = sle.get_amount(&sf::HIGH_LIMIT)?
+    else {
+        return None;
+    };
+    let is_low = low_acct == account;
+    let peer = if is_low { high_acct } else { low_acct };
+    if peer_filter.is_some_and(|p| p != peer) {
+        return None;
+    }
+    let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+    let balance_str = match sle.get_amount(&sf::BALANCE) {
+        Some(amt) => {
+            let raw = amt.to_string();
+            if is_low || raw == "0" {
+                raw
+            } else if let Some(stripped) = raw.strip_prefix('-') {
+                stripped.to_owned()
+            } else {
+                format!("-{raw}")
+            }
+        }
+        None => "0".to_owned(),
+    };
+    let (limit_field, peer_limit_field, qin_field, qout_field) = if is_low {
+        (
+            &sf::LOW_LIMIT,
+            &sf::HIGH_LIMIT,
+            &sf::LOW_QUALITY_IN,
+            &sf::LOW_QUALITY_OUT,
+        )
+    } else {
+        (
+            &sf::HIGH_LIMIT,
+            &sf::LOW_LIMIT,
+            &sf::HIGH_QUALITY_IN,
+            &sf::HIGH_QUALITY_OUT,
+        )
+    };
+    let limit_str = sle
+        .get_amount(limit_field)
+        .map_or_else(|| "0".to_owned(), |a| a.to_string());
+    let limit_peer_str = sle
+        .get_amount(peer_limit_field)
+        .map_or_else(|| "0".to_owned(), |a| a.to_string());
+    let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
+    let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
+    let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
+    let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
+    let mut entry = json!({
+        "account": peer.to_base58(),
+        "balance": balance_str,
+        "currency": format_currency(&currency),
+        "limit": limit_str,
+        "limit_peer": limit_peer_str,
+        "quality_in": sle.get_u32(qin_field).unwrap_or(0),
+        "quality_out": sle.get_u32(qout_field).unwrap_or(0),
+    });
+    if no_ripple {
+        entry["no_ripple"] = json!(true);
+    }
+    if no_ripple_peer {
+        entry["no_ripple_peer"] = json!(true);
+    }
+    if freeze {
+        entry["freeze"] = json!(true);
+    }
+    if freeze_peer {
+        entry["freeze_peer"] = json!(true);
+    }
+    Some(entry)
+}
+
+// ---------------------------------------------------------------------------
+// Generic StateRead RPC implementations
+// ---------------------------------------------------------------------------
+
+fn walk_owner_directory_read<S: StateRead>(
+    state: &S,
+    account: AccountId,
+    max_items: usize,
+) -> Result<Vec<(Hash256, STObject)>, ReadErr> {
+    let root_key = Keylet::owner_dir(&account).key;
+    let mut page_idx = 0u64;
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    for _ in 0..256 {
+        if !visited.insert(page_idx) {
+            break;
+        }
+        let page_key = if page_idx == 0 {
+            root_key
+        } else {
+            Keylet::page(root_key, page_idx).key
+        };
+        let Some(dir) = state.get_sle(&page_key.0)? else {
+            break;
+        };
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            for key in indexes {
+                if out.len() >= max_items {
+                    return Ok(out);
+                }
+                if let Some(sle) = state.get_sle(&key.0)? {
+                    out.push((*key, sle));
+                }
+            }
+        }
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => page_idx = next,
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+fn account_info_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
+    let keylet = parse_account_info_key(params)?;
+    let sle = state
+        .get_sle(&keylet.key.0)?
+        .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+    let (acct_data, account_flags) = format_account_info(&sle, &keylet.key)?;
+    let header = state.header();
     Ok(json!({
         "status": "success",
         "account_data": acct_data,
         "account_flags": account_flags,
-        "validated": validated,
+        "validated": state.validated(),
         "ledger_index": header.ledger_seq,
         "ledger_hash": hex::encode_upper(header.hash),
     }))
 }
 
-/// Lock-free `ledger_data` served directly from an immutable Bonneville [`StateSnapshot`].
-pub(crate) fn ledger_data_from_snapshot(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Result<Value, RpcError> {
-    if params.get("type").is_some() {
-        return Err(RpcError::invalid_params(
-            "ledger_data type filters are not supported",
-        ));
-    }
-    let binary = flag(params, "binary")?;
-    let lim = limit(params, if binary { 256 } else { 128 })?;
-    let marker = params
-        .get("marker")
-        .map(|v| {
-            v.as_str()
-                .and_then(|s| s.parse::<Hash256>().ok())
-                .ok_or_else(|| RpcError::invalid_params("marker must be a 256-bit hex key"))
-        })
-        .transpose()?;
-    let (items, has_more) = snap
-        .iter_leaves_after(marker.as_ref().map(|m| &m.0), lim)
-        .map_err(syntax)?;
-    let mut state = Vec::with_capacity(items.len());
+fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
+    let (binary, lim, marker) = parse_ledger_data_params(params)?;
+    let (items, has_more) = state.iter_leaves_after(marker.as_ref().map(|m| &m.0), lim)?;
+    let mut result_state = Vec::with_capacity(items.len());
     let mut last = None;
     for (key, raw) in items {
         let index = hex::encode_upper(key);
         let entry = if binary {
-            json!({"index": index, "data": hex::encode_upper(raw)})
+            json!({"index": index, "data": hex::encode_upper(&raw)})
         } else {
-            let mut entry =
-                stobject_to_json(&deserialize(&raw).map_err(syntax)?).map_err(syntax)?;
+            let sle = deserialize(&raw).map_err(syntax)?;
+            let mut entry = stobject_to_json(&sle).map_err(syntax)?;
             entry["index"] = json!(index);
             entry
         };
         last = Some(index);
-        state.push(entry);
+        result_state.push(entry);
     }
+    let header = state.header();
     let mut result = json!({
         "status": "success",
         "ledger_hash": header.hash256().to_string(),
         "ledger_index": header.ledger_seq,
-        "validated": validated,
-        "state": state,
+        "validated": state.validated(),
+        "state": result_state,
     });
     if marker.is_none() {
         result["ledger"] = if binary {
@@ -895,29 +717,23 @@ pub(crate) fn ledger_data_from_snapshot(
     Ok(result)
 }
 
-/// Lock-free `ledger_entry` served directly from an immutable Bonneville [`StateSnapshot`].
-pub(crate) fn ledger_entry_from_snapshot(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Result<Value, RpcError> {
+fn ledger_entry_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
     let key = resolve_ledger_entry_key(params)?;
     let binary = flag(params, "binary")?;
-    let raw = snap
-        .get(&key.0)
-        .map_err(syntax)?
+    let raw = state
+        .get_raw(&key.0)?
         .ok_or_else(|| RpcError::entry_not_found("Entry not found."))?;
     let index_hex = hex::encode_upper(key.as_bytes());
+    let header = state.header();
     let mut result = json!({
         "status": "success",
         "index": index_hex,
         "ledger_hash": header.hash256().to_string(),
         "ledger_index": header.ledger_seq,
-        "validated": validated,
+        "validated": state.validated(),
     });
     if binary {
-        result["node_binary"] = json!(hex::encode_upper(raw));
+        result["node_binary"] = json!(hex::encode_upper(&raw));
     } else {
         let sle = deserialize(&raw).map_err(syntax)?;
         let mut node = stobject_to_json(&sle).map_err(syntax)?;
@@ -927,65 +743,14 @@ pub(crate) fn ledger_entry_from_snapshot(
     Ok(result)
 }
 
-fn walk_owner_directory_snapshot(
-    snap: &StateSnapshot,
-    account: AccountId,
-    max_items: usize,
-) -> Result<Vec<(Hash256, STObject)>, RpcError> {
-    let root_key = Keylet::owner_dir(&account).key;
-    let mut page_idx = 0u64;
-    let mut visited = HashSet::new();
-    let mut out = Vec::new();
-    for _ in 0..256 {
-        if !visited.insert(page_idx) {
-            break;
-        }
-        let page_key = if page_idx == 0 {
-            root_key
-        } else {
-            Keylet::page(root_key, page_idx).key
-        };
-        let Some(raw_dir) = snap.get(&page_key.0).map_err(syntax)? else {
-            break;
-        };
-        let dir = deserialize(&raw_dir).map_err(syntax)?;
-        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-            for key in indexes {
-                if out.len() >= max_items {
-                    return Ok(out);
-                }
-                if let Some(raw_sle) = snap.get(&key.0).map_err(syntax)? {
-                    let sle = deserialize(&raw_sle).map_err(syntax)?;
-                    out.push((*key, sle));
-                }
-            }
-        }
-        match dir.get_u64(&sf::INDEX_NEXT) {
-            Some(next) if next != 0 => page_idx = next,
-            _ => break,
-        }
-    }
-    Ok(out)
-}
-
-/// Lock-free `account_objects` served directly from an immutable Bonneville [`StateSnapshot`].
-pub(crate) fn account_objects_from_snapshot(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Result<Value, RpcError> {
+fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
     let account = parse_account(params.get("account"), "account")?;
-    if snap
-        .get(&Keylet::account(&account).key.0)
-        .map_err(syntax)?
-        .is_none()
-    {
-        return Err(RpcError::act_not_found("Account not found."));
+    if state.get_raw(&Keylet::account(&account).key.0)?.is_none() {
+        return Err(RpcError::act_not_found("Account not found.").into());
     }
     let filter = parse_type_filter(params)?;
     let lim = limit(params, 400)?;
-    let owned = walk_owner_directory_snapshot(snap, account, lim.saturating_mul(2).max(400))?;
+    let owned = walk_owner_directory_read(state, account, lim.saturating_mul(2).max(400))?;
     let mut objects = Vec::new();
     for (key, sle) in owned {
         if let Some(expected_type) = filter {
@@ -1000,172 +765,55 @@ pub(crate) fn account_objects_from_snapshot(
             break;
         }
     }
+    let header = state.header();
     Ok(json!({
         "status": "success",
         "account": account.to_base58(),
         "account_objects": objects,
         "ledger_hash": header.hash256().to_string(),
         "ledger_index": header.ledger_seq,
-        "validated": validated,
+        "validated": state.validated(),
     }))
 }
 
-/// Lock-free `account_lines` served directly from an immutable Bonneville [`StateSnapshot`].
-pub(crate) fn account_lines_from_snapshot(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Result<Value, RpcError> {
+fn account_lines_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
     let account = parse_account(params.get("account"), "account")?;
-    if snap
-        .get(&Keylet::account(&account).key.0)
-        .map_err(syntax)?
-        .is_none()
-    {
-        return Err(RpcError::act_not_found("Account not found."));
+    if state.get_raw(&Keylet::account(&account).key.0)?.is_none() {
+        return Err(RpcError::act_not_found("Account not found.").into());
     }
     let peer_filter = params
         .get("peer")
         .map(|v| parse_account(Some(v), "peer"))
         .transpose()?;
     let lim = limit(params, 400)?;
-    let owned = walk_owner_directory_snapshot(snap, account, 2048)?;
+    let owned = walk_owner_directory_read(state, account, 2048)?;
     let mut lines = Vec::new();
     for (_key, sle) in owned {
-        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::RippleState.as_u16()) {
-            continue;
-        }
-        let Some(STAmount::Iou {
-            issuer: low_acct,
-            currency,
-            ..
-        }) = sle.get_amount(&sf::LOW_LIMIT)
-        else {
-            continue;
-        };
-        let Some(STAmount::Iou {
-            issuer: high_acct, ..
-        }) = sle.get_amount(&sf::HIGH_LIMIT)
-        else {
-            continue;
-        };
-        let is_low = low_acct == account;
-        let peer = if is_low { high_acct } else { low_acct };
-        if peer_filter.is_some_and(|p| p != peer) {
-            continue;
-        }
-        let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-        let balance_amt = sle.get_amount(&sf::BALANCE);
-        let balance_str = match balance_amt {
-            Some(amt) => {
-                let raw = amt.to_string();
-                if is_low || raw == "0" {
-                    raw
-                } else if let Some(stripped) = raw.strip_prefix('-') {
-                    stripped.to_owned()
-                } else {
-                    format!("-{raw}")
-                }
+        if let Some(entry) = format_ripple_state(&sle, account, peer_filter) {
+            lines.push(entry);
+            if lines.len() >= lim {
+                break;
             }
-            None => "0".to_owned(),
-        };
-        let limit_str = if is_low {
-            sle.get_amount(&sf::LOW_LIMIT)
-        } else {
-            sle.get_amount(&sf::HIGH_LIMIT)
-        }
-        .map_or_else(|| "0".to_owned(), |a| a.to_string());
-        let limit_peer_str = if is_low {
-            sle.get_amount(&sf::HIGH_LIMIT)
-        } else {
-            sle.get_amount(&sf::LOW_LIMIT)
-        }
-        .map_or_else(|| "0".to_owned(), |a| a.to_string());
-        let quality_in = sle
-            .get_u32(if is_low {
-                &sf::LOW_QUALITY_IN
-            } else {
-                &sf::HIGH_QUALITY_IN
-            })
-            .unwrap_or(0);
-        let quality_out = sle
-            .get_u32(if is_low {
-                &sf::LOW_QUALITY_OUT
-            } else {
-                &sf::HIGH_QUALITY_OUT
-            })
-            .unwrap_or(0);
-        let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
-        let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
-        let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
-        let freeze_peer = (flags & if is_low { 0x0080_0000 } else { 0x0040_0000 }) != 0;
-        let mut entry = json!({
-            "account": peer.to_base58(),
-            "balance": balance_str,
-            "currency": format_currency(&currency),
-            "limit": limit_str,
-            "limit_peer": limit_peer_str,
-            "quality_in": quality_in,
-            "quality_out": quality_out,
-        });
-        if no_ripple {
-            entry["no_ripple"] = json!(true);
-        }
-        if no_ripple_peer {
-            entry["no_ripple_peer"] = json!(true);
-        }
-        if freeze {
-            entry["freeze"] = json!(true);
-        }
-        if freeze_peer {
-            entry["freeze_peer"] = json!(true);
-        }
-        lines.push(entry);
-        if lines.len() >= lim {
-            break;
         }
     }
+    let header = state.header();
     Ok(json!({
         "status": "success",
         "account": account.to_base58(),
         "lines": lines,
         "ledger_hash": header.hash256().to_string(),
         "ledger_index": header.ledger_seq,
-        "validated": validated,
+        "validated": state.validated(),
     }))
 }
 
-/// Lock-free `book_offers` served directly from an immutable Bonneville [`StateSnapshot`].
-pub(crate) fn book_offers_from_snapshot(
-    header: &LedgerHeader,
-    snap: &StateSnapshot,
-    validated: bool,
-    params: &Value,
-) -> Result<Value, RpcError> {
-    let taker_gets = parse_issue(
-        params
-            .get("taker_gets")
-            .ok_or_else(|| RpcError::invalid_params("`taker_gets` is required"))?,
-        "taker_gets",
-    )?;
-    let taker_pays = parse_issue(
-        params
-            .get("taker_pays")
-            .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))?,
-        "taker_pays",
-    )?;
-    let domain = parse_domain(params)?;
-    let lim = limit(params, 400)?;
-    let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
-    let book_end = Keylet::next(&book_base);
-
+fn book_offers_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
+    let (book_base, book_end, lim) = parse_book_offers_params(params)?;
     let mut offers = Vec::new();
-    let mut next_key = if snap.get(&book_base.key.0).map_err(syntax)?.is_some() {
+    let mut next_key = if state.get_raw(&book_base.key.0)?.is_some() {
         Some(book_base.key.0)
     } else {
-        snap.succ(&book_base.key.0, Some(&book_end.key.0))
-            .map_err(syntax)?
+        state.succ(&book_base.key.0, Some(&book_end.key.0))?
     };
     let mut dirs_scanned = 0usize;
     while let Some(dir_key) = next_key {
@@ -1173,8 +821,7 @@ pub(crate) fn book_offers_from_snapshot(
             break;
         }
         dirs_scanned += 1;
-        if let Some(raw_dir) = snap.get(&dir_key).map_err(syntax)? {
-            let dir = deserialize(&raw_dir).map_err(syntax)?;
+        if let Some(dir) = state.get_sle(&dir_key)? {
             if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode.as_u16())
             {
                 if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
@@ -1182,8 +829,7 @@ pub(crate) fn book_offers_from_snapshot(
                         if offers.len() >= lim {
                             break;
                         }
-                        if let Some(raw_offer) = snap.get(&offer_key.0).map_err(syntax)? {
-                            let offer = deserialize(&raw_offer).map_err(syntax)?;
+                        if let Some(offer) = state.get_sle(&offer_key.0)? {
                             let mut obj = stobject_to_json(&offer).map_err(syntax)?;
                             obj["index"] = json!(hex::encode_upper(offer_key.as_bytes()));
                             offers.push(obj);
@@ -1195,15 +841,107 @@ pub(crate) fn book_offers_from_snapshot(
         if offers.len() >= lim {
             break;
         }
-        next_key = snap.succ(&dir_key, Some(&book_end.key.0)).map_err(syntax)?;
+        next_key = state.succ(&dir_key, Some(&book_end.key.0))?;
     }
+    let header = state.header();
     Ok(json!({
         "status": "success",
         "ledger_hash": header.hash256().to_string(),
         "ledger_index": header.ledger_seq,
         "offers": offers,
-        "validated": validated,
+        "validated": state.validated(),
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points (LedgerSnapshot, StateSnapshot, and pure-RAM cached)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn ledger_data(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
+    unwrap_no_miss(ledger_data_read(snapshot, params))
+}
+
+/// Implements `ledger_entry` against a resolved ledger snapshot.
+pub(crate) fn ledger_entry(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
+    unwrap_no_miss(ledger_entry_read(snapshot, params))
+}
+
+/// Implements `account_objects` by walking the account's `OwnerDir` pages.
+pub(crate) fn account_objects(
+    snapshot: &LedgerSnapshot,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_objects_read(snapshot, params))
+}
+
+/// Implements `account_lines` by walking the account's `OwnerDir` for `RippleState` trustlines.
+pub(crate) fn account_lines(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_lines_read(snapshot, params))
+}
+
+/// Implements `book_offers` by scanning `BookDirectory` pages in quality order.
+pub(crate) fn book_offers(snapshot: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
+    unwrap_no_miss(book_offers_read(snapshot, params))
+}
+
+/// Lock-free `account_info` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn account_info_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_info_read(&SnapshotView(header, snap, validated), params))
+}
+
+/// Lock-free `ledger_data` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn ledger_data_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(ledger_data_read(&SnapshotView(header, snap, validated), params))
+}
+
+/// Lock-free `ledger_entry` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn ledger_entry_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(ledger_entry_read(&SnapshotView(header, snap, validated), params))
+}
+
+/// Lock-free `account_objects` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn account_objects_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_objects_read(&SnapshotView(header, snap, validated), params))
+}
+
+/// Lock-free `account_lines` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn account_lines_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(account_lines_read(&SnapshotView(header, snap, validated), params))
+}
+
+/// Lock-free `book_offers` served directly from an immutable Bonneville [`StateSnapshot`].
+pub(crate) fn book_offers_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    unwrap_no_miss(book_offers_read(&SnapshotView(header, snap, validated), params))
 }
 
 /// Pure-RAM cache-only `account_info`. Returns `None` on a cold-disk cache miss.
@@ -1213,52 +951,7 @@ pub(crate) fn try_account_info_cached(
     validated: bool,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    let acct_str = match params.get("account").and_then(Value::as_str) {
-        Some(s) if !s.is_empty() => s,
-        Some(_) => return Some(Err(RpcError::act_malformed("Malformed account."))),
-        None => return Some(Err(RpcError::act_malformed("Missing field 'account'."))),
-    };
-    let account_id = match AccountId::from_base58(acct_str) {
-        Ok(id) => id,
-        Err(_) => return Some(Err(RpcError::act_malformed("Account malformed."))),
-    };
-    let keylet = Keylet::account(&account_id);
-    let raw = match snap.get_cached(&keylet.key.0)? {
-        Ok(Some(b)) => b,
-        Ok(None) => return Some(Err(RpcError::act_not_found("Account not found."))),
-        Err(e) => return Some(Err(syntax(e))),
-    };
-    let sle = match deserialize(&raw) {
-        Ok(s) => s,
-        Err(e) => return Some(Err(syntax(e))),
-    };
-    let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-    let mut acct_data = match stobject_to_json(&sle) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(syntax(e))),
-    };
-    if let Some(m) = acct_data.as_object_mut() {
-        m.insert("index".to_owned(), Value::String(keylet.key.to_string()));
-    }
-    let account_flags = json!({
-        "defaultRipple": (flags & LSF_DEFAULT_RIPPLE) != 0,
-        "depositAuth": (flags & LSF_DEPOSIT_AUTH) != 0,
-        "disableMasterKey": (flags & LSF_DISABLE_MASTER) != 0,
-        "disallowIncomingXRP": (flags & LSF_DISALLOW_XRP) != 0,
-        "globalFreeze": (flags & LSF_GLOBAL_FREEZE) != 0,
-        "noFreeze": (flags & LSF_NO_FREEZE) != 0,
-        "passwordSpent": (flags & LSF_PASSWORD_SPENT) != 0,
-        "requireAuthorization": (flags & LSF_REQUIRE_AUTH) != 0,
-        "requireDestinationTag": (flags & LSF_REQUIRE_DEST_TAG) != 0,
-    });
-    Some(Ok(json!({
-        "status": "success",
-        "account_data": acct_data,
-        "account_flags": account_flags,
-        "validated": validated,
-        "ledger_index": header.ledger_seq,
-        "ledger_hash": hex::encode_upper(header.hash),
-    })))
+    into_cached(account_info_read(&CachedSnapshotView(header, snap, validated), params))
 }
 
 /// Pure-RAM cache-only `ledger_data`. Returns `None` on a cold-disk cache miss.
@@ -1268,83 +961,7 @@ pub(crate) fn try_ledger_data_cached(
     validated: bool,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    if params.get("type").is_some() {
-        return Some(Err(RpcError::invalid_params(
-            "ledger_data type filters are not supported",
-        )));
-    }
-    let binary = match flag(params, "binary") {
-        Ok(b) => b,
-        Err(e) => return Some(Err(e)),
-    };
-    let lim = match limit(params, if binary { 256 } else { 128 }) {
-        Ok(l) => l,
-        Err(e) => return Some(Err(e)),
-    };
-    let marker = match params
-        .get("marker")
-        .map(|v| {
-            v.as_str()
-                .and_then(|s| s.parse::<Hash256>().ok())
-                .ok_or_else(|| RpcError::invalid_params("marker must be a 256-bit hex key"))
-        })
-        .transpose()
-    {
-        Ok(m) => m,
-        Err(e) => return Some(Err(e)),
-    };
-    let (items, has_more) =
-        match snap.iter_leaves_after_cached(marker.as_ref().map(|m| &m.0), lim)? {
-            Ok(res) => res,
-            Err(e) => return Some(Err(syntax(e))),
-        };
-    let mut state = Vec::with_capacity(items.len());
-    let mut last = None;
-    for (key, raw) in items {
-        let index = hex::encode_upper(key);
-        let entry = if binary {
-            json!({"index": index, "data": hex::encode_upper(&raw)})
-        } else {
-            let sle = match deserialize(&raw) {
-                Ok(s) => s,
-                Err(e) => return Some(Err(syntax(e))),
-            };
-            let mut entry = match stobject_to_json(&sle) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(syntax(e))),
-            };
-            entry["index"] = json!(index);
-            entry
-        };
-        last = Some(index);
-        state.push(entry);
-    }
-    let mut result = json!({
-        "status": "success",
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
-        "validated": validated,
-        "state": state,
-    });
-    if marker.is_none() {
-        result["ledger"] = if binary {
-            json!({"ledger_data": hex::encode_upper(header.encode_raw(false))})
-        } else {
-            json!({
-                "ledger_hash": header.hash256().to_string(),
-                "ledger_index": header.ledger_seq,
-                "account_hash": hex::encode_upper(header.account_hash),
-                "parent_hash": hex::encode_upper(header.parent_hash),
-                "transaction_hash": hex::encode_upper(header.tx_hash),
-                "close_time": header.close_time,
-                "closed": true,
-            })
-        };
-    }
-    if has_more {
-        result["marker"] = json!(last);
-    }
-    Some(Ok(result))
+    into_cached(ledger_data_read(&CachedSnapshotView(header, snap, validated), params))
 }
 
 /// Pure-RAM cache-only `ledger_entry`. Returns `None` on a cold-disk cache miss.
@@ -1354,42 +971,7 @@ pub(crate) fn try_ledger_entry_cached(
     validated: bool,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    let key = match resolve_ledger_entry_key(params) {
-        Ok(k) => k,
-        Err(e) => return Some(Err(e)),
-    };
-    let binary = match flag(params, "binary") {
-        Ok(b) => b,
-        Err(e) => return Some(Err(e)),
-    };
-    let raw = match snap.get_cached(&key.0)? {
-        Ok(Some(b)) => b,
-        Ok(None) => return Some(Err(RpcError::entry_not_found("Entry not found."))),
-        Err(e) => return Some(Err(syntax(e))),
-    };
-    let index_hex = hex::encode_upper(key.as_bytes());
-    let mut result = json!({
-        "status": "success",
-        "index": index_hex,
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
-        "validated": validated,
-    });
-    if binary {
-        result["node_binary"] = json!(hex::encode_upper(&raw));
-    } else {
-        let sle = match deserialize(&raw) {
-            Ok(s) => s,
-            Err(e) => return Some(Err(syntax(e))),
-        };
-        let mut node = match stobject_to_json(&sle) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(syntax(e))),
-        };
-        node["index"] = json!(index_hex);
-        result["node"] = node;
-    }
-    Some(Ok(result))
+    into_cached(ledger_entry_read(&CachedSnapshotView(header, snap, validated), params))
 }
 
 /// Pure-RAM cache-only `book_offers`. Returns `None` on a cold-disk cache miss.
@@ -1399,150 +981,12 @@ pub(crate) fn try_book_offers_cached(
     validated: bool,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    let taker_gets = match params
-        .get("taker_gets")
-        .ok_or_else(|| RpcError::invalid_params("`taker_gets` is required"))
-        .and_then(|v| parse_issue(v, "taker_gets"))
-    {
-        Ok(i) => i,
-        Err(e) => return Some(Err(e)),
-    };
-    let taker_pays = match params
-        .get("taker_pays")
-        .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))
-        .and_then(|v| parse_issue(v, "taker_pays"))
-    {
-        Ok(i) => i,
-        Err(e) => return Some(Err(e)),
-    };
-    let domain = match parse_domain(params) {
-        Ok(d) => d,
-        Err(e) => return Some(Err(e)),
-    };
-    let lim = match limit(params, 400) {
-        Ok(l) => l,
-        Err(e) => return Some(Err(e)),
-    };
-    let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
-    let book_end = Keylet::next(&book_base);
-
-    let mut offers = Vec::new();
-    let mut next_key = match snap.get_cached(&book_base.key.0)? {
-        Ok(Some(_)) => Some(book_base.key.0),
-        Ok(None) => match snap.succ_cached(&book_base.key.0, Some(&book_end.key.0))? {
-            Ok(k) => k,
-            Err(e) => return Some(Err(syntax(e))),
-        },
-        Err(e) => return Some(Err(syntax(e))),
-    };
-    let mut dirs_scanned = 0usize;
-    while let Some(dir_key) = next_key {
-        if dir_key >= book_end.key.0 || offers.len() >= lim || dirs_scanned >= MAX_BOOK_DIRS {
-            break;
-        }
-        dirs_scanned += 1;
-        let raw_dir = match snap.get_cached(&dir_key)? {
-            Ok(opt) => opt,
-            Err(e) => return Some(Err(syntax(e))),
-        };
-        if let Some(raw_dir) = raw_dir {
-            let dir = match deserialize(&raw_dir) {
-                Ok(d) => d,
-                Err(e) => return Some(Err(syntax(e))),
-            };
-            if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode.as_u16())
-            {
-                if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-                    for offer_key in indexes {
-                        if offers.len() >= lim {
-                            break;
-                        }
-                        let raw_offer = match snap.get_cached(&offer_key.0)? {
-                            Ok(opt) => opt,
-                            Err(e) => return Some(Err(syntax(e))),
-                        };
-                        if let Some(raw_offer) = raw_offer {
-                            let offer = match deserialize(&raw_offer) {
-                                Ok(o) => o,
-                                Err(e) => return Some(Err(syntax(e))),
-                            };
-                            let mut obj = match stobject_to_json(&offer) {
-                                Ok(v) => v,
-                                Err(e) => return Some(Err(syntax(e))),
-                            };
-                            obj["index"] = json!(hex::encode_upper(offer_key.as_bytes()));
-                            offers.push(obj);
-                        }
-                    }
-                }
-            }
-        }
-        if offers.len() >= lim {
-            break;
-        }
-        next_key = match snap.succ_cached(&dir_key, Some(&book_end.key.0))? {
-            Ok(k) => k,
-            Err(e) => return Some(Err(syntax(e))),
-        };
-    }
-    Some(Ok(json!({
-        "status": "success",
-        "ledger_hash": header.hash256().to_string(),
-        "ledger_index": header.ledger_seq,
-        "offers": offers,
-        "validated": validated,
-    })))
+    into_cached(book_offers_read(&CachedSnapshotView(header, snap, validated), params))
 }
 
-/// Lock-free header-only `ledger` response served directly from a published tip header.
-/// Returns `None` when the request asks for `transactions`, `accounts`, or `expand` so
-/// the caller falls back to full ledger resolution.
-pub(crate) fn try_ledger_header_from_tip(
-    header: &LedgerHeader,
-    validated: bool,
-    params: &Value,
-) -> Option<Result<Value, RpcError>> {
-    let want_txs = params
-        .get("transactions")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let want_expand = params
-        .get("expand")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let want_accounts = params
-        .get("accounts")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let want_full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
-    if want_txs || want_expand || want_accounts || want_full {
-        return None;
-    }
-    let hash_hex = hex::encode_upper(header.hash);
-    Some(Ok(json!({
-        "status": "success",
-        "ledger": {
-            "accepted": header.accepted,
-            "account_hash": hex::encode_upper(header.account_hash),
-            "close_flags": header.close_flags,
-            "close_time": header.close_time,
-            "close_time_resolution": header.close_time_resolution,
-            "closed": true,
-            "hash": hash_hex,
-            "ledger_hash": hash_hex,
-            "ledger_index": header.ledger_seq.to_string(),
-            "parent_close_time": header.parent_close_time,
-            "parent_hash": hex::encode_upper(header.parent_hash),
-            "seqNum": header.ledger_seq.to_string(),
-            "totalCoins": header.drops.to_string(),
-            "total_coins": header.drops.to_string(),
-            "transaction_hash": hex::encode_upper(header.tx_hash),
-        },
-        "ledger_hash": hash_hex,
-        "ledger_index": header.ledger_seq,
-        "validated": validated,
-    })))
-}
+// ---------------------------------------------------------------------------
+// Zero-DOM pure-RAM fast paths + AccountJsonCache
+// ---------------------------------------------------------------------------
 
 const JSON_CACHE_SHARDS: usize = 64;
 const JSON_CACHE_SHARD_CAP: usize = 256;
@@ -1640,16 +1084,10 @@ pub(crate) fn try_account_info_raw_cached(
     params: &Value,
     out: &mut Vec<u8>,
 ) -> Option<Result<(), RpcError>> {
-    let acct_str = match params.get("account").and_then(Value::as_str) {
-        Some(s) if !s.is_empty() => s,
-        Some(_) => return Some(Err(RpcError::act_malformed("Malformed account."))),
-        None => return Some(Err(RpcError::act_malformed("Missing field 'account'."))),
+    let keylet = match parse_account_info_key(params) {
+        Ok(k) => k,
+        Err(e) => return Some(Err(e)),
     };
-    let account_id = match AccountId::from_base58(acct_str) {
-        Ok(id) => id,
-        Err(_) => return Some(Err(RpcError::act_malformed("Account malformed."))),
-    };
-    let keylet = Keylet::account(&account_id);
     let (loc, raw) = match snap.get_cached_with_loc(&keylet.key.0)? {
         Ok(Some(pair)) => pair,
         Ok(None) => return Some(Err(RpcError::act_not_found("Account not found."))),
@@ -1663,25 +1101,10 @@ pub(crate) fn try_account_info_raw_cached(
             Ok(s) => s,
             Err(e) => return Some(Err(syntax(e))),
         };
-        let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-        let mut acct_data = match stobject_to_json(&sle) {
+        let (acct_data, account_flags) = match format_account_info(&sle, &keylet.key) {
             Ok(v) => v,
-            Err(e) => return Some(Err(syntax(e))),
+            Err(e) => return Some(Err(e)),
         };
-        if let Some(m) = acct_data.as_object_mut() {
-            m.insert("index".to_owned(), Value::String(keylet.key.to_string()));
-        }
-        let account_flags = json!({
-            "defaultRipple": (flags & LSF_DEFAULT_RIPPLE) != 0,
-            "depositAuth": (flags & LSF_DEPOSIT_AUTH) != 0,
-            "disableMasterKey": (flags & LSF_DISABLE_MASTER) != 0,
-            "disallowIncomingXRP": (flags & LSF_DISALLOW_XRP) != 0,
-            "globalFreeze": (flags & LSF_GLOBAL_FREEZE) != 0,
-            "noFreeze": (flags & LSF_NO_FREEZE) != 0,
-            "passwordSpent": (flags & LSF_PASSWORD_SPENT) != 0,
-            "requireAuthorization": (flags & LSF_REQUIRE_AUTH) != 0,
-            "requireDestinationTag": (flags & LSF_REQUIRE_DEST_TAG) != 0,
-        });
         let acct_json = match serde_json::to_string(&acct_data) {
             Ok(s) => s,
             Err(e) => return Some(Err(syntax(e))),
@@ -1713,34 +1136,13 @@ pub(crate) fn try_ledger_data_raw_cached(
     params: &Value,
     out: &mut Vec<u8>,
 ) -> Option<Result<(), RpcError>> {
-    if params.get("type").is_some() {
-        return Some(Err(RpcError::invalid_params(
-            "ledger_data type filters are not supported",
-        )));
-    }
-    let binary = match flag(params, "binary") {
-        Ok(b) => b,
+    let (binary, lim, marker) = match parse_ledger_data_params(params) {
+        Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
     if !binary {
         return None;
     }
-    let lim = match limit(params, 256) {
-        Ok(l) => l,
-        Err(e) => return Some(Err(e)),
-    };
-    let marker = match params
-        .get("marker")
-        .map(|v| {
-            v.as_str()
-                .and_then(|s| s.parse::<Hash256>().ok())
-                .ok_or_else(|| RpcError::invalid_params("marker must be a 256-bit hex key"))
-        })
-        .transpose()
-    {
-        Ok(m) => m,
-        Err(e) => return Some(Err(e)),
-    };
     let (items, has_more) =
         match snap.iter_leaves_after_cached(marker.as_ref().map(|m| &m.0), lim)? {
             Ok(res) => res,
@@ -1786,32 +1188,10 @@ pub(crate) fn try_book_offers_raw_cached(
     params: &Value,
     out: &mut Vec<u8>,
 ) -> Option<Result<(), RpcError>> {
-    let taker_gets = match params
-        .get("taker_gets")
-        .ok_or_else(|| RpcError::invalid_params("`taker_gets` is required"))
-        .and_then(|v| parse_issue(v, "taker_gets"))
-    {
-        Ok(i) => i,
+    let (book_base, book_end, _lim) = match parse_book_offers_params(params) {
+        Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let taker_pays = match params
-        .get("taker_pays")
-        .ok_or_else(|| RpcError::invalid_params("`taker_pays` is required"))
-        .and_then(|v| parse_issue(v, "taker_pays"))
-    {
-        Ok(i) => i,
-        Err(e) => return Some(Err(e)),
-    };
-    let domain = match parse_domain(params) {
-        Ok(d) => d,
-        Err(e) => return Some(Err(e)),
-    };
-    if let Err(e) = limit(params, 400) {
-        return Some(Err(e));
-    }
-    let book_base = Keylet::book(&taker_pays, &taker_gets, domain);
-    let book_end = Keylet::next(&book_base);
-
     let has_entry = match snap.get_cached(&book_base.key.0)? {
         Ok(Some(_)) => true,
         Ok(None) => match snap.succ_cached(&book_base.key.0, Some(&book_end.key.0))? {
@@ -1829,6 +1209,342 @@ pub(crate) fn try_book_offers_raw_cached(
     out.extend_from_slice(header_meta_json.as_bytes());
     out.extend_from_slice(b"}}");
     Some(Ok(()))
+}
+
+// ---------------------------------------------------------------------------
+// Transaction history: account_tx, tx_lookup, ledger(transactions: true)
+// ---------------------------------------------------------------------------
+
+fn affects(meta: &STObject, account: AccountId) -> bool {
+    meta.get_array(&sf::AFFECTED_NODES)
+        .into_iter()
+        .flat_map(|arr| arr.iter())
+        .any(|(kind, node)| {
+            let field = if *kind == sf::CREATED_NODE {
+                sf::NEW_FIELDS
+            } else {
+                sf::FINAL_FIELDS
+            };
+            node.get_object(&field).is_some_and(|fields| {
+                fields.iter().any(|(field, value)| match value {
+                    STValue::Account(Some(id)) => *id == account,
+                    STValue::Amount(STAmount::Iou { issuer, .. })
+                        if [
+                            sf::LOW_LIMIT,
+                            sf::HIGH_LIMIT,
+                            sf::TAKER_PAYS,
+                            sf::TAKER_GETS,
+                        ]
+                        .contains(field) =>
+                    {
+                        *issuer == account
+                    }
+                    STValue::Hash192(id) if *field == sf::MPTOKEN_ISSUANCE_ID => {
+                        id.as_bytes()[4..] == account.as_bytes()[..]
+                    }
+                    _ => false,
+                })
+            })
+        })
+}
+
+struct AccountTxParams<'a> {
+    address: &'a str,
+    account: AccountId,
+    binary: bool,
+    forward: bool,
+    lim: usize,
+    start: u32,
+    end: u32,
+    marker: Option<(u32, u32)>,
+}
+
+fn parse_account_tx_params(
+    bounds: (u32, u32),
+    params: &Value,
+) -> Result<AccountTxParams<'_>, RpcError> {
+    let address = params
+        .get("account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::act_malformed("Missing account"))?;
+    let account = AccountId::from_base58(address)
+        .map_err(|_| RpcError::act_malformed("Malformed account"))?;
+    let binary = flag(params, "binary")?;
+    let forward = flag(params, "forward")?;
+    let lim = limit(params, 100)?;
+    let (oldest, latest) = bounds;
+    if oldest == 0 {
+        return Err(RpcError::lgr_not_found("No validated ledger history"));
+    }
+    let bound = |name, fallback| -> Result<u32, RpcError> {
+        match params.get(name).map(Value::as_i64) {
+            None | Some(Some(-1)) => Ok(fallback),
+            Some(Some(n)) if n > 0 && n <= i64::from(u32::MAX) => Ok(n as u32),
+            _ => Err(RpcError::invalid_params("invalid ledger range")),
+        }
+    };
+    let end = bound("ledger_index_max", latest)?;
+    let start = bound("ledger_index_min", oldest.max(end.saturating_sub(255)))?;
+    if start > end || end - start >= 256 {
+        return Err(RpcError::invalid_params(
+            "account_tx requires a range of at most 256 ledgers",
+        ));
+    }
+    let marker = if let Some(m) = params.get("marker") {
+        let seq = m
+            .get("ledger")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (start..=end).contains(n));
+        let index = m
+            .get("seq")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        Some(
+            seq.zip(index)
+                .ok_or_else(|| RpcError::invalid_params("invalid account_tx marker"))?,
+        )
+    } else {
+        None
+    };
+    Ok(AccountTxParams {
+        address,
+        account,
+        binary,
+        forward,
+        lim,
+        start,
+        end,
+        marker,
+    })
+}
+
+fn account_tx_scan<FLoad>(p: &AccountTxParams<'_>, mut load_tx_map: FLoad) -> Result<Value, RpcError>
+where
+    FLoad: FnMut(u32, &mut dyn FnMut(&SHAMap) -> Result<(), RpcError>) -> Result<(), RpcError>,
+{
+    let mut result = json!({"status": "success", "account": p.address, "ledger_index_min": p.start,
+        "ledger_index_max": p.end, "validated": true, "limit": p.lim});
+    let mut txs = Vec::new();
+    let mut last = None;
+    let mut hit_limit = false;
+    for step in 0..=p.end - p.start {
+        if hit_limit {
+            break;
+        }
+        let seq = if p.forward {
+            p.start + step
+        } else {
+            p.end - step
+        };
+        if p.marker
+            .is_some_and(|(s, _)| if p.forward { seq < s } else { seq > s })
+        {
+            continue;
+        }
+        load_tx_map(seq, &mut |tx_map| {
+            let mut matches = Vec::new();
+            for (key, mut bytes) in tx_map.iter() {
+                let tx = read_vl(&mut bytes).map_err(syntax)?;
+                let raw = read_vl(&mut bytes).map_err(syntax)?;
+                let meta = deserialize(raw).map_err(syntax)?;
+                let index = meta
+                    .get_u32(&sf::TRANSACTION_INDEX)
+                    .ok_or_else(|| syntax("missing transaction index"))?;
+                if p.marker.is_some_and(|(s, i)| {
+                    s == seq && if p.forward { index <= i } else { index >= i }
+                }) || !affects(&meta, p.account)
+                {
+                    continue;
+                }
+                matches.push((index, key, tx, raw, meta));
+            }
+            matches.sort_unstable_by_key(|item| if p.forward { item.0 } else { !item.0 });
+            for (index, key, tx, raw, meta) in matches {
+                if txs.len() == p.lim {
+                    result["marker"] = last.take().expect("at least one result");
+                    hit_limit = true;
+                    break;
+                }
+                let hash = hex::encode_upper(key);
+                let mut entry = json!({"hash": hash, "ledger_index": seq, "validated": true});
+                if p.binary {
+                    entry["tx_blob"] = json!(hex::encode_upper(tx));
+                    entry["meta"] = json!(hex::encode_upper(raw));
+                } else {
+                    let mut tx =
+                        stobject_to_json(&deserialize(tx).map_err(syntax)?).map_err(syntax)?;
+                    tx["hash"] = json!(hash);
+                    tx["ledger_index"] = json!(seq);
+                    entry["tx"] = tx;
+                    entry["meta"] = stobject_to_json(&meta).map_err(syntax)?;
+                }
+                txs.push(entry);
+                last = Some(json!({"ledger": seq, "seq": index}));
+            }
+            Ok(())
+        })?;
+    }
+    result["transactions"] = json!(txs);
+    Ok(result)
+}
+
+pub(crate) fn account_tx(manager: &mut LedgerManager, params: &Value) -> Result<Value, RpcError> {
+    let p = parse_account_tx_params(manager.validated_seq_bounds(), params)?;
+    if (p.start..=p.end).any(|seq| !manager.is_seq_validated(seq)) {
+        return Err(RpcError::lgr_not_found(
+            "requested validated history is not complete locally",
+        ));
+    }
+    account_tx_scan(&p, |seq, visit| {
+        let snap = manager
+            .get_snapshot_by_seq(seq)
+            .map_err(syntax)?
+            .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
+        visit(&snap.tx_map)
+    })
+}
+
+/// Off-loop `account_tx` served directly from `TxLedgerStore` (`&dyn NodeStore`) and
+/// [`RecentTxCache`] without touching the consensus loop or hydrating `state_map`.
+pub(crate) fn account_tx_from_store(
+    store: &dyn NodeStore,
+    cache: &RecentTxCache,
+    recent_validated: &[(u32, Hash256)],
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let seq_to_hash: HashMap<u32, Hash256> = recent_validated.iter().copied().collect();
+    let bounds = recent_validated
+        .iter()
+        .fold((0u32, 0u32), |(min, max), &(seq, _)| {
+            if min == 0 {
+                (seq, seq)
+            } else {
+                (min.min(seq), max.max(seq))
+            }
+        });
+    let p = parse_account_tx_params(bounds, params)?;
+    if (p.start..=p.end).any(|seq| !seq_to_hash.contains_key(&seq)) {
+        return Err(RpcError::lgr_not_found(
+            "requested validated history is not complete locally",
+        ));
+    }
+    account_tx_scan(&p, |seq, visit| {
+        let ledger_hash = *seq_to_hash
+            .get(&seq)
+            .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
+        let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
+            entry
+        } else {
+            let (header, tx_map) = load_ledger_header_and_tx_map(store, &ledger_hash.0)
+                .map_err(syntax)?
+                .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
+            cache.insert(ledger_hash, header, tx_map)
+        };
+        visit(&cached.tx_map)
+    })
+}
+
+fn format_tx_entry(
+    header: &LedgerHeader,
+    tx_hash: &Hash256,
+    mut bytes: &[u8],
+    binary: bool,
+) -> Result<Value, RpcError> {
+    let raw_tx = read_vl(&mut bytes).map_err(syntax)?;
+    let raw_meta = read_vl(&mut bytes).map_err(syntax)?;
+    let hash_str = hex::encode_upper(tx_hash.as_bytes());
+    let seq = header.ledger_seq;
+    if binary {
+        return Ok(json!({
+            "status": "success",
+            "hash": hash_str,
+            "ledger_index": seq,
+            "date": header.close_time,
+            "tx": hex::encode_upper(raw_tx),
+            "meta": hex::encode_upper(raw_meta),
+            "validated": true,
+        }));
+    }
+    let tx_obj = deserialize(raw_tx).map_err(syntax)?;
+    let meta_obj = deserialize(raw_meta).map_err(syntax)?;
+    let mut out = stobject_to_json(&tx_obj).map_err(syntax)?;
+    out["status"] = json!("success");
+    out["hash"] = json!(hash_str);
+    out["ledger_index"] = json!(seq);
+    out["date"] = json!(header.close_time);
+    out["meta"] = stobject_to_json(&meta_obj).map_err(syntax)?;
+    out["validated"] = json!(true);
+    Ok(out)
+}
+
+/// Implements `tx` lookup by transaction hash across local validated ledger snapshots.
+pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<Value, RpcError> {
+    let (tx_hash, binary) = parse_tx_lookup_params(params)?;
+    let (oldest, latest) = manager.validated_seq_bounds();
+    if oldest == 0 {
+        return Err(RpcError::txn_not_found("Transaction not found."));
+    }
+    let scan_min = oldest.max(latest.saturating_sub(511));
+    for seq in (scan_min..=latest).rev() {
+        let Some(snap) = manager.get_snapshot_by_seq(seq).map_err(syntax)? else {
+            continue;
+        };
+        if let Some(bytes) = snap.tx_map.get(&tx_hash.0) {
+            return format_tx_entry(&snap.header, &tx_hash, bytes, binary);
+        }
+    }
+    Err(RpcError::txn_not_found("Transaction not found."))
+}
+
+/// Lock-free header-only `ledger` response served directly from a published tip header.
+/// Returns `None` when the request asks for `transactions`, `accounts`, or `expand` so
+/// the caller falls back to full ledger resolution.
+pub(crate) fn try_ledger_header_from_tip(
+    header: &LedgerHeader,
+    validated: bool,
+    params: &Value,
+) -> Option<Result<Value, RpcError>> {
+    let want_txs = params
+        .get("transactions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let want_expand = params
+        .get("expand")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let want_accounts = params
+        .get("accounts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let want_full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
+    if want_txs || want_expand || want_accounts || want_full {
+        return None;
+    }
+    let hash_hex = hex::encode_upper(header.hash);
+    Some(Ok(json!({
+        "status": "success",
+        "ledger": {
+            "accepted": header.accepted,
+            "account_hash": hex::encode_upper(header.account_hash),
+            "close_flags": header.close_flags,
+            "close_time": header.close_time,
+            "close_time_resolution": header.close_time_resolution,
+            "closed": true,
+            "hash": hash_hex,
+            "ledger_hash": hash_hex,
+            "ledger_index": header.ledger_seq.to_string(),
+            "parent_close_time": header.parent_close_time,
+            "parent_hash": hex::encode_upper(header.parent_hash),
+            "seqNum": header.ledger_seq.to_string(),
+            "totalCoins": header.drops.to_string(),
+            "total_coins": header.drops.to_string(),
+            "transaction_hash": hex::encode_upper(header.tx_hash),
+        },
+        "ledger_hash": hash_hex,
+        "ledger_index": header.ledger_seq,
+        "validated": validated,
+    })))
 }
 
 const RECENT_TX_CACHE_CAP: usize = 128;
@@ -1923,34 +1639,10 @@ fn format_tx_from_cached(
     tx_hash: &Hash256,
     binary: bool,
 ) -> Result<Option<Value>, RpcError> {
-    let Some(mut bytes) = cached.tx_map.get(&tx_hash.0) else {
+    let Some(bytes) = cached.tx_map.get(&tx_hash.0) else {
         return Ok(None);
     };
-    let raw_tx = read_vl(&mut bytes).map_err(syntax)?;
-    let raw_meta = read_vl(&mut bytes).map_err(syntax)?;
-    let hash_str = hex::encode_upper(tx_hash.as_bytes());
-    let seq = cached.header.ledger_seq;
-    if binary {
-        return Ok(Some(json!({
-            "status": "success",
-            "hash": hash_str,
-            "ledger_index": seq,
-            "date": cached.header.close_time,
-            "tx": hex::encode_upper(raw_tx),
-            "meta": hex::encode_upper(raw_meta),
-            "validated": true,
-        })));
-    }
-    let tx_obj = deserialize(raw_tx).map_err(syntax)?;
-    let meta_obj = deserialize(raw_meta).map_err(syntax)?;
-    let mut out = stobject_to_json(&tx_obj).map_err(syntax)?;
-    out["status"] = json!("success");
-    out["hash"] = json!(hash_str);
-    out["ledger_index"] = json!(seq);
-    out["date"] = json!(cached.header.close_time);
-    out["meta"] = stobject_to_json(&meta_obj).map_err(syntax)?;
-    out["validated"] = json!(true);
-    Ok(Some(out))
+    format_tx_entry(&cached.header, tx_hash, bytes, binary).map(Some)
 }
 
 /// Pure-RAM O(1) `tx` lookup from [`RecentTxCache`]. Returns `None` on cache miss.
@@ -1958,20 +1650,8 @@ pub(crate) fn try_tx_lookup_cached(
     cache: &RecentTxCache,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    let tx_hex = match params.get("transaction").and_then(Value::as_str) {
-        Some(s) => s,
-        None => return Some(Err(RpcError::invalid_params("Missing `transaction` hash"))),
-    };
-    let tx_hash = match tx_hex.parse::<Hash256>() {
-        Ok(h) => h,
-        Err(_) => {
-            return Some(Err(RpcError::invalid_params(
-                "Malformed `transaction` hash",
-            )))
-        }
-    };
-    let binary = match flag(params, "binary") {
-        Ok(b) => b,
+    let (tx_hash, binary) = match parse_tx_lookup_params(params) {
+        Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
     let cached = cache.get_ledger_for_tx(&tx_hash.0)?;
@@ -1990,14 +1670,7 @@ pub(crate) fn tx_lookup_from_store(
     cache: &RecentTxCache,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    let tx_hex = params
-        .get("transaction")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::invalid_params("Missing `transaction` hash"))?;
-    let tx_hash = tx_hex
-        .parse::<Hash256>()
-        .map_err(|_| RpcError::invalid_params("Malformed `transaction` hash"))?;
-    let binary = flag(params, "binary")?;
+    let (tx_hash, binary) = parse_tx_lookup_params(params)?;
     if let Some(cached) = cache.get_ledger_for_tx(&tx_hash.0) {
         if let Some(val) = format_tx_from_cached(&cached, &tx_hash, binary)? {
             return Ok(val);
@@ -2032,6 +1705,61 @@ pub(crate) fn tx_lookup_from_store(
         }
     }
     Err(RpcError::txn_not_found("Transaction not found."))
+}
+
+/// Formats a single transaction entry for `ledger(transactions: true)` using `rippled`'s
+/// flat tx + `"metaData"` JSON schema (or hex hash / binary blob when requested).
+pub(crate) fn format_ledger_tx_entry(
+    key: &[u8; 32],
+    payload: &[u8],
+    tx_map_kind: SHAMapKind,
+    ledger_seq: u32,
+    validated: bool,
+    expand: bool,
+    binary: bool,
+) -> Result<Value, RpcError> {
+    let tx_hash_hex = hex::encode_upper(key);
+    if !expand {
+        return Ok(Value::String(tx_hash_hex));
+    }
+    let (tx_bytes, meta_bytes_opt) = if tx_map_kind == SHAMapKind::TransactionWithMeta {
+        let mut slice = payload;
+        let txb = read_vl(&mut slice).map_err(syntax)?;
+        let metab = read_vl(&mut slice).map_err(syntax)?;
+        (txb, Some(metab))
+    } else {
+        (payload, None)
+    };
+    if binary {
+        let mut item = serde_json::Map::new();
+        item.insert("hash".to_owned(), Value::String(tx_hash_hex));
+        item.insert("ledger_index".to_owned(), json!(ledger_seq));
+        item.insert("validated".to_owned(), Value::Bool(validated));
+        item.insert(
+            "tx_blob".to_owned(),
+            Value::String(hex::encode_upper(tx_bytes)),
+        );
+        if let Some(mb) = meta_bytes_opt {
+            item.insert("meta".to_owned(), Value::String(hex::encode_upper(mb)));
+        }
+        Ok(Value::Object(item))
+    } else {
+        let tx_obj = deserialize(tx_bytes).map_err(syntax)?;
+        let mut tx_json = stobject_to_json(&tx_obj).map_err(syntax)?;
+        if let Some(m) = tx_json.as_object_mut() {
+            m.insert("hash".to_owned(), Value::String(tx_hash_hex));
+            m.insert("ledger_index".to_owned(), json!(ledger_seq));
+            m.insert("validated".to_owned(), Value::Bool(validated));
+            if let Some(mb) = meta_bytes_opt {
+                let meta_obj = deserialize(mb).map_err(syntax)?;
+                m.insert(
+                    "metaData".to_owned(),
+                    stobject_to_json(&meta_obj).map_err(syntax)?,
+                );
+            }
+        }
+        Ok(tx_json)
+    }
 }
 
 fn format_ledger_with_txs(
@@ -2089,49 +1817,15 @@ fn format_ledger_with_txs(
     if transactions {
         let mut txs_json = Vec::new();
         for (key, payload) in tx_map.iter() {
-            let tx_hash_hex = hex::encode_upper(key);
-            if !expand {
-                txs_json.push(Value::String(tx_hash_hex));
-                continue;
-            }
-            let (tx_bytes, meta_bytes_opt) = if tx_map.kind() == SHAMapKind::TransactionWithMeta {
-                let mut slice = payload;
-                let txb = read_vl(&mut slice).map_err(syntax)?;
-                let metab = read_vl(&mut slice).map_err(syntax)?;
-                (txb, Some(metab))
-            } else {
-                (payload, None)
-            };
-            if binary {
-                let mut item = serde_json::Map::new();
-                item.insert("hash".to_owned(), Value::String(tx_hash_hex));
-                item.insert("ledger_index".to_owned(), json!(seq));
-                item.insert("validated".to_owned(), Value::Bool(validated));
-                item.insert(
-                    "tx_blob".to_owned(),
-                    Value::String(hex::encode_upper(tx_bytes)),
-                );
-                if let Some(mb) = meta_bytes_opt {
-                    item.insert("meta".to_owned(), Value::String(hex::encode_upper(mb)));
-                }
-                txs_json.push(Value::Object(item));
-            } else {
-                let tx_obj = deserialize(tx_bytes).map_err(syntax)?;
-                let mut tx_json = stobject_to_json(&tx_obj).map_err(syntax)?;
-                if let Some(m) = tx_json.as_object_mut() {
-                    m.insert("hash".to_owned(), Value::String(tx_hash_hex));
-                    m.insert("ledger_index".to_owned(), json!(seq));
-                    m.insert("validated".to_owned(), Value::Bool(validated));
-                    if let Some(mb) = meta_bytes_opt {
-                        let meta_obj = deserialize(mb).map_err(syntax)?;
-                        m.insert(
-                            "metaData".to_owned(),
-                            stobject_to_json(&meta_obj).map_err(syntax)?,
-                        );
-                    }
-                }
-                txs_json.push(tx_json);
-            }
+            txs_json.push(format_ledger_tx_entry(
+                key,
+                payload,
+                tx_map.kind(),
+                seq,
+                validated,
+                expand,
+                binary,
+            )?);
         }
         ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
     }
@@ -2181,4 +1875,154 @@ pub(crate) fn ledger_with_txs_from_store(
         cache.insert(ledger_hash, header, tx_map)
     };
     format_ledger_with_txs(&cached.header, &cached.tx_map, validated, params).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_codec::{serialize, write_vl, STArray, TransactionType};
+    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore};
+    use xrpl_shamap::compute_ledger_header_hash;
+
+    fn make_tx_with_meta(account: AccountId, tx_index: u32, seq: u32) -> ([u8; 32], Vec<u8>) {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, account).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_amount(
+            sf::FEE,
+            STAmount::Xrp {
+                drops: 10,
+                negative: false,
+            },
+        )
+        .unwrap();
+        let tx_bytes = serialize(&tx).unwrap();
+
+        let mut fields = STObject::new();
+        fields.set_account(sf::ACCOUNT, account).unwrap();
+        let mut node = STObject::new();
+        node.set_object(sf::FINAL_FIELDS, fields).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u32(sf::TRANSACTION_INDEX, tx_index).unwrap();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, STArray(vec![(sf::MODIFIED_NODE, node)]))
+            .unwrap();
+        let meta_bytes = serialize(&meta).unwrap();
+
+        let mut payload = Vec::new();
+        write_vl(&tx_bytes, &mut payload).unwrap();
+        write_vl(&meta_bytes, &mut payload).unwrap();
+        let mut key = [0u8; 32];
+        key[0] = tx_index as u8;
+        key[31] = seq as u8;
+        (key, payload)
+    }
+
+    #[test]
+    fn format_ledger_tx_entry_schemas() {
+        let acct = AccountId([0x11; 20]);
+        let (key, payload) = make_tx_with_meta(acct, 0, 1);
+
+        let hash_only = format_ledger_tx_entry(
+            &key,
+            &payload,
+            SHAMapKind::TransactionWithMeta,
+            42,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hash_only, Value::String(hex::encode_upper(key)));
+
+        let expanded = format_ledger_tx_entry(
+            &key,
+            &payload,
+            SHAMapKind::TransactionWithMeta,
+            42,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(expanded["TransactionType"], "AccountSet");
+        assert_eq!(expanded["ledger_index"], 42);
+        assert_eq!(expanded["validated"], true);
+        assert!(expanded["metaData"].is_object());
+
+        let binary = format_ledger_tx_entry(
+            &key,
+            &payload,
+            SHAMapKind::TransactionWithMeta,
+            42,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(binary["tx_blob"].is_string());
+        assert!(binary["meta"].is_string());
+        assert_eq!(binary["ledger_index"], 42);
+    }
+
+    #[test]
+    fn account_tx_from_store_roundtrip_and_pagination() {
+        let store = MemoryNodeStore::new();
+        let cache = RecentTxCache::default();
+        let acct = AccountId([0x22; 20]);
+
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        let (k0, p0) = make_tx_with_meta(acct, 0, 1);
+        let (k1, p1) = make_tx_with_meta(acct, 1, 2);
+        tx_map.put(k0, p0).unwrap();
+        tx_map.put(k1, p1).unwrap();
+        let tx_hash = tx_map.root_hash();
+
+        let mut header = LedgerHeader {
+            ledger_seq: 10,
+            drops: 100_000_000_000,
+            parent_hash: [0u8; 32],
+            tx_hash,
+            account_hash: [0u8; 32],
+            parent_close_time: 100,
+            close_time: 104,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            accepted: true,
+            validated: true,
+        };
+        header.hash = compute_ledger_header_hash(&header);
+        save_ledger_header_and_tx_map(&store, &header, &tx_map).unwrap();
+
+        let recent = vec![(10u32, Hash256(header.hash))];
+        let p1_res = account_tx_from_store(
+            &store,
+            &cache,
+            &recent,
+            &json!({"account": acct.to_base58(), "limit": 1, "forward": true}),
+        )
+        .unwrap();
+        assert_eq!(p1_res["transactions"].as_array().unwrap().len(), 1);
+        assert_eq!(p1_res["transactions"][0]["tx"]["Sequence"], 1);
+        assert_eq!(p1_res["marker"], json!({"ledger": 10, "seq": 0}));
+
+        let p2_res = account_tx_from_store(
+            &store,
+            &cache,
+            &recent,
+            &json!({
+                "account": acct.to_base58(),
+                "limit": 5,
+                "forward": true,
+                "marker": p1_res["marker"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(p2_res["transactions"].as_array().unwrap().len(), 1);
+        assert_eq!(p2_res["transactions"][0]["tx"]["Sequence"], 2);
+        assert!(p2_res.get("marker").is_none());
+    }
 }
