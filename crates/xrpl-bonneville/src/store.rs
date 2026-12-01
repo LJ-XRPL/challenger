@@ -28,7 +28,9 @@ use crate::{
 };
 
 /// Batches at least this large are resolved and hashed on the rayon pool.
-const PAR_MIN_OPS: usize = 128;
+const PAR_MIN_OPS: usize = 32;
+/// Minimum work items per rayon task when resolving hits and hashing leaves.
+const PAR_OPS_MIN_LEN: usize = 8;
 /// Bulk load: records hashed per parallel batch.
 const BULK_BATCH: usize = 1 << 15;
 /// Bulk load: blob bytes per parallel batch.
@@ -644,6 +646,9 @@ impl FlatState {
 
     /// Refreshes the arena and segment snapshots visible to [`NodeLookupHandle`] readers.
     pub(crate) fn refresh_lookup_snapshot(&self) {
+        if self.cfg.hash_index == HashIndexMode::Off {
+            return;
+        }
         let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
         guard.arena = self.arena.snapshot();
         guard.segments = self.log.snapshot();
@@ -863,24 +868,12 @@ impl FlatState {
             }
         }
 
-        let keys: Vec<Key> = order.iter().map(|&i| changes[i].0).collect();
-        let hits = self.resolve_hits(parent_root, &keys)?;
-        let hash_one = |&i: &usize| -> Option<Hash> {
-            let (key, value) = &changes[i];
-            value
-                .as_ref()
-                .map(|blob| compute_leaf_hash(SHAMapKind::State, key, blob))
-        };
-        let hashes: Vec<Option<Hash>> = if order.len() >= PAR_MIN_OPS {
-            order.par_iter().with_min_len(16).map(hash_one).collect()
-        } else {
-            order.iter().map(hash_one).collect()
-        };
+        let resolved = self.resolve_and_hash_changes(parent_root, changes, &order)?;
 
         // Dummy non-zero location for temporary preview leaves (freed immediately below).
         let dummy_loc = Loc::new(1, SEG_HEADER_LEN, padded_len(0));
         let mut ops: Vec<LeafOp> = Vec::with_capacity(order.len());
-        for ((&i, hit), hash) in order.iter().zip(&hits).zip(&hashes) {
+        for (&i, (hit, hash)) in order.iter().zip(&resolved) {
             let (key, value) = &changes[i];
             let prev = match hit {
                 Some((_, k, loc)) if k == key => Some(*loc),
@@ -1166,11 +1159,20 @@ impl FlatState {
             }
         }
         versions.push_back(version);
-        while versions.len() > cfg.retention as usize {
-            Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
+        if versions.len() > cfg.retention as usize {
+            // Release the old snapshot's Arc refs before freeing retired nodes so chunks
+            // not pinned by an external StateSnapshot mutate in place without CoW copies.
+            if cfg.hash_index != HashIndexMode::Off {
+                guard.arena = Arena::new().snapshot();
+            }
+            while versions.len() > cfg.retention as usize {
+                Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
+            }
         }
-        guard.arena = arena.snapshot();
-        guard.segments = log.snapshot();
+        if cfg.hash_index != HashIndexMode::Off {
+            guard.arena = arena.snapshot();
+            guard.segments = log.snapshot();
+        }
     }
 
     /// Publishes an incremental tree update produced by [`Arena::apply`].
@@ -1242,11 +1244,20 @@ impl FlatState {
             _ => {}
         }
         versions.push_back(version);
-        while versions.len() > cfg.retention as usize {
-            Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
+        if versions.len() > cfg.retention as usize {
+            // Release the old snapshot's Arc refs before freeing retired nodes so chunks
+            // not pinned by an external StateSnapshot mutate in place without CoW copies.
+            if cfg.hash_index != HashIndexMode::Off {
+                guard.arena = Arena::new().snapshot();
+            }
+            while versions.len() > cfg.retention as usize {
+                Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
+            }
         }
-        guard.arena = arena.snapshot();
-        guard.segments = log.snapshot();
+        if cfg.hash_index != HashIndexMode::Off {
+            guard.arena = arena.snapshot();
+            guard.segments = log.snapshot();
+        }
     }
 
     fn rollback_apply(&mut self, out: &UpdateOut, rolled_seg: Option<(u32, u32)>) {
@@ -1326,31 +1337,76 @@ impl FlatState {
             ..
         } = self;
         let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
+        if cfg.hash_index != HashIndexMode::Off {
+            guard.arena = Arena::new().snapshot();
+        }
         Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
-        guard.arena = arena.snapshot();
-        guard.segments = log.snapshot();
+        if cfg.hash_index != HashIndexMode::Off {
+            guard.arena = arena.snapshot();
+            guard.segments = log.snapshot();
+        }
     }
 
     /// Resolves, for each key, the leaf its walk ends on in the tree at `root`
-    /// together with that leaf's real key and location (one log read each).
+    /// together with that leaf's real key and location (served from the sharded
+    /// hot-record cache on hit, or `pread` + CRC32C on miss).
     pub(crate) fn resolve_hits(
         &self,
         root: u32,
         keys: &[Key],
     ) -> Result<Vec<Option<Hit>>, FlatStateError> {
+        let segments = self.log.snapshot();
         let one = |key: &Key| -> Result<Option<Hit>, FlatStateError> {
             match self.arena.find_leaf(root, key) {
                 None => Ok(None),
                 Some(l) => {
                     let loc = self.arena.leaf_loc(l);
-                    Ok(Some((l, self.log.read(loc)?.key, loc)))
+                    Ok(Some((l, segments.read_cached_or_disk(loc)?.key, loc)))
                 }
             }
         };
         if keys.len() >= PAR_MIN_OPS {
-            keys.par_iter().with_min_len(16).map(one).collect()
+            keys.par_iter()
+                .with_min_len(PAR_OPS_MIN_LEN)
+                .map(one)
+                .collect()
         } else {
             keys.iter().map(one).collect()
+        }
+    }
+
+    /// Fused single-pass hit resolution (via `RecordCache` / disk) and leaf
+    /// SHA-512Half hashing for `changes` in `order`.
+    #[allow(clippy::type_complexity)]
+    fn resolve_and_hash_changes(
+        &self,
+        root: u32,
+        changes: &[(Key, Option<Vec<u8>>)],
+        order: &[usize],
+    ) -> Result<Vec<(Option<Hit>, Option<Hash>)>, FlatStateError> {
+        let segments = self.log.snapshot();
+        let one = |&i: &usize| -> Result<(Option<Hit>, Option<Hash>), FlatStateError> {
+            let (key, value) = &changes[i];
+            let hit = match self.arena.find_leaf(root, key) {
+                None => None,
+                Some(l) => {
+                    let loc = self.arena.leaf_loc(l);
+                    Some((l, segments.read_cached_or_disk(loc)?.key, loc))
+                }
+            };
+            let hash = value
+                .as_ref()
+                .map(|blob| compute_leaf_hash(SHAMapKind::State, key, blob));
+            Ok((hit, hash))
+        };
+        if order.len() >= PAR_MIN_OPS {
+            order
+                .par_iter()
+                .with_min_len(PAR_OPS_MIN_LEN)
+                .map(one)
+                .collect()
+        } else {
+            order.iter().map(one).collect()
         }
     }
 
@@ -1428,25 +1484,13 @@ impl FlatState {
             }
         }
 
-        // Locate what each key currently maps to and hash the new blobs.
+        // Locate what each key currently maps to and hash the new blobs in one pass.
         let root = self.current_root();
-        let keys: Vec<Key> = order.iter().map(|&i| changes[i].0).collect();
-        let hits = self.resolve_hits(root, &keys)?;
-        let hash_one = |&i: &usize| -> Option<Hash> {
-            let (key, value) = &changes[i];
-            value
-                .as_ref()
-                .map(|blob| compute_leaf_hash(SHAMapKind::State, key, blob))
-        };
-        let hashes: Vec<Option<Hash>> = if order.len() >= PAR_MIN_OPS {
-            order.par_iter().with_min_len(16).map(hash_one).collect()
-        } else {
-            order.iter().map(hash_one).collect()
-        };
+        let resolved = self.resolve_and_hash_changes(root, changes, &order)?;
 
         // Lay the records out as one contiguous batch.
         let mut batch_len = 0u64;
-        for (&i, hit) in order.iter().zip(&hits) {
+        for (&i, (hit, _)) in order.iter().zip(&resolved) {
             let (key, value) = &changes[i];
             match value {
                 Some(blob) => batch_len += padded_len(blob.len()) as u64,
@@ -1464,7 +1508,7 @@ impl FlatState {
         let mut undo: Vec<(Key, Loc)> = Vec::with_capacity(order.len());
         let mut live_added = 0u64;
         let mut tomb_added = 0u64;
-        for ((&i, hit), hash) in order.iter().zip(&hits).zip(&hashes) {
+        for (&i, (hit, hash)) in order.iter().zip(&resolved) {
             let (key, value) = &changes[i];
             let prev = match hit {
                 Some((_, k, loc)) if k == key => Some(*loc),
@@ -2350,5 +2394,161 @@ mod tests {
 
         drop(flat);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn realistic_delta_benchmark_and_root_equivalence() {
+        use std::time::Instant;
+
+        fn det_key(seed: u64) -> Key {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            let mut k = [0u8; 32];
+            for chunk in k.chunks_exact_mut(8) {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                chunk.copy_from_slice(&x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_be_bytes());
+            }
+            k
+        }
+
+        // 1. Exact bit-for-bit Merkle root equivalence against reference SHAMap across
+        //    multi-level parallel updates, inserts, and deletes.
+        let eq_dir = std::env::temp_dir().join(format!(
+            "bonneville-opt1-equiv-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&eq_dir);
+        let mut eq_cfg = FlatStateConfig::new(&eq_dir);
+        eq_cfg.sync = SyncMode::Never;
+        eq_cfg.hash_index = HashIndexMode::Full;
+        eq_cfg.retention = 4;
+        eq_cfg.checkpoint_every = 0;
+
+        let mut eq_st = FlatState::create(eq_cfg).unwrap();
+        let mut reference = xrpl_shamap::SHAMap::new(SHAMapKind::State);
+        let mut base_items: Vec<(Key, Vec<u8>)> = (0..1_000u64)
+            .map(|i| (det_key(i), vec![(i & 0xFF) as u8; 160]))
+            .collect();
+        base_items.sort_unstable_by_key(|(k, _)| *k);
+        for (k, v) in &base_items {
+            reference.insert(*k, v.clone()).unwrap();
+        }
+        let r0 = eq_st
+            .bulk_load(1, &[], base_items.iter().cloned())
+            .unwrap();
+        assert_eq!(r0, reference.root_hash());
+
+        for step in 0..6u32 {
+            let mut changes = Vec::with_capacity(200);
+            // 140 updates
+            for j in 0..140u64 {
+                let idx = ((step as u64 * 137 + j * 7) % base_items.len() as u64) as usize;
+                let k = base_items[idx].0;
+                let v = vec![(step as u8).wrapping_add(j as u8); 180];
+                reference.update(k, v.clone()).unwrap();
+                changes.push((k, Some(v)));
+            }
+            // 30 inserts
+            for j in 0..30u64 {
+                let k = det_key(10_000 + step as u64 * 100 + j);
+                let v = vec![0x77; 140];
+                reference.insert(k, v.clone()).unwrap();
+                changes.push((k, Some(v)));
+            }
+            // 20 deletes (distinct from updates)
+            for j in 0..20u64 {
+                let k = det_key(10_000 + step.saturating_sub(1) as u64 * 100 + j);
+                if step > 0 {
+                    assert!(reference.delete(&k));
+                    changes.push((k, None));
+                }
+            }
+            // Deduplicate in case of overlap
+            changes.sort_unstable_by_key(|(k, _)| *k);
+            changes.dedup_by_key(|(k, _)| *k);
+
+            let actual = eq_st.apply_ledger(2 + step, &[], &changes).unwrap();
+            assert_eq!(
+                actual,
+                reference.root_hash(),
+                "root hash mismatch at step {step}"
+            );
+        }
+        drop(eq_st);
+        let _ = std::fs::remove_dir_all(&eq_dir);
+
+        // 2. Realistic Mainnet-like delta timing benchmark (50k objects, retention full,
+        //    HashIndexMode::Full, 150 state changes per ledger, RecordCache warmed).
+        let bench_dir = std::env::temp_dir().join(format!(
+            "bonneville-opt1-bench-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&bench_dir);
+        let mut cfg = FlatStateConfig::new(&bench_dir);
+        cfg.sync = SyncMode::Never;
+        cfg.hash_index = HashIndexMode::Full;
+        cfg.retention = 8;
+        cfg.checkpoint_every = 0;
+
+        let mut st = FlatState::create(cfg).unwrap();
+        let n_base = 50_000u64;
+        let mut items: Vec<(Key, Vec<u8>)> = (0..n_base)
+            .map(|i| (det_key(i), vec![(i & 0xFF) as u8; 200]))
+            .collect();
+        items.sort_unstable_by_key(|(k, _)| *k);
+        st.bulk_load(1, &[], items.iter().cloned()).unwrap();
+
+        let make_delta = |step: u32| -> Vec<(Key, Option<Vec<u8>>)> {
+            let mut changes = Vec::with_capacity(150);
+            for j in 0..120u64 {
+                let idx = ((step as u64 * 997 + j * 31) % n_base) as usize;
+                changes.push((items[idx].0, Some(vec![(step as u8).wrapping_add(j as u8); 200])));
+            }
+            for j in 0..20u64 {
+                let k = det_key(1_000_000 + step as u64 * 100 + j);
+                changes.push((k, Some(vec![0xAB; 180])));
+            }
+            if step > 0 {
+                for j in 0..10u64 {
+                    let k = det_key(1_000_000 + (step - 1) as u64 * 100 + j);
+                    changes.push((k, None));
+                }
+            }
+            changes.sort_unstable_by_key(|(k, _)| *k);
+            changes.dedup_by_key(|(k, _)| *k);
+            changes
+        };
+
+        // Warm up retention window so drop_oldest_inner fires on every measured ledger.
+        for step in 0..8u32 {
+            let changes = make_delta(step);
+            st.apply_ledger(2 + step, &[], &changes).unwrap();
+        }
+
+        let measured = 20u32;
+        let mut total_apply = std::time::Duration::ZERO;
+        for step in 8..(8 + measured) {
+            let changes = make_delta(step);
+            // Simulate tx execution warming RecordCache via StateSnapshot::get.
+            if let Some(snap) = st.snapshot() {
+                for (k, v) in &changes {
+                    if v.is_some() {
+                        let _ = snap.get(k).unwrap();
+                    }
+                }
+            }
+            let t0 = Instant::now();
+            st.apply_ledger(2 + step, &[], &changes).unwrap();
+            total_apply += t0.elapsed();
+        }
+        eprintln!(
+            "bonneville apply_ledger (50k tree, Full index, 150 ops, cache-warm): {measured} ledgers in {:?} ({:.2} ms/ledger)",
+            total_apply,
+            total_apply.as_secs_f64() * 1000.0 / f64::from(measured)
+        );
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&bench_dir);
     }
 }

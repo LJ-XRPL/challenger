@@ -64,12 +64,18 @@ impl HashPrefix {
     }
 }
 
+/// Stack buffer size for coalescing multi-chunk SHA-512Half inputs into a single
+/// contiguous `Sha512::digest` call. 640 bytes covers all 516-byte SHAMap inner nodes
+/// (allowing `sha2`'s x86_64 AVX2 backend to process 4 full 128-byte blocks in two
+/// 2-block AVX2 pairs instead of splitting across a 4-byte prefix boundary) as well as
+/// the vast majority of XRPL state leaf objects.
+const SHA512_COALESCE_MAX: usize = 640;
+
 /// Computes `SHA-512(data)[..32]`.
 #[must_use]
+#[inline]
 pub fn sha512_half(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha512::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
+    let digest = Sha512::digest(data);
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest[..32]);
     out
@@ -77,7 +83,31 @@ pub fn sha512_half(data: &[u8]) -> [u8; 32] {
 
 /// Computes `SHA-512(chunks[0] || chunks[1] || ...)[..32]`.
 #[must_use]
+#[inline]
 pub fn sha512_half_chunks(chunks: &[&[u8]]) -> [u8; 32] {
+    if let [only] = chunks {
+        return sha512_half(only);
+    }
+    let mut total_len = 0usize;
+    let mut fits = true;
+    for chunk in chunks {
+        match total_len.checked_add(chunk.len()) {
+            Some(n) if n <= SHA512_COALESCE_MAX => total_len = n,
+            _ => {
+                fits = false;
+                break;
+            }
+        }
+    }
+    if fits {
+        let mut buf = [0u8; SHA512_COALESCE_MAX];
+        let mut pos = 0usize;
+        for chunk in chunks {
+            buf[pos..pos + chunk.len()].copy_from_slice(chunk);
+            pos += chunk.len();
+        }
+        return sha512_half(&buf[..pos]);
+    }
     let mut hasher = Sha512::new();
     for chunk in chunks {
         hasher.update(chunk);
@@ -90,7 +120,29 @@ pub fn sha512_half_chunks(chunks: &[&[u8]]) -> [u8; 32] {
 
 /// Computes `SHA-512(prefix_be_4b || chunks[0] || ...)[..32]`.
 #[must_use]
+#[inline]
 pub fn sha512_half_prefixed(prefix: HashPrefix, chunks: &[&[u8]]) -> [u8; 32] {
+    let mut total_len = 4usize;
+    let mut fits = true;
+    for chunk in chunks {
+        match total_len.checked_add(chunk.len()) {
+            Some(n) if n <= SHA512_COALESCE_MAX => total_len = n,
+            _ => {
+                fits = false;
+                break;
+            }
+        }
+    }
+    if fits {
+        let mut buf = [0u8; SHA512_COALESCE_MAX];
+        buf[..4].copy_from_slice(&prefix.as_bytes());
+        let mut pos = 4usize;
+        for chunk in chunks {
+            buf[pos..pos + chunk.len()].copy_from_slice(chunk);
+            pos += chunk.len();
+        }
+        return sha512_half(&buf[..pos]);
+    }
     let mut hasher = Sha512::new();
     hasher.update(prefix.as_bytes());
     for chunk in chunks {
@@ -269,5 +321,106 @@ impl<'de> Deserialize<'de> for Hash256 {
             let bytes = <[u8; 32]>::deserialize(deserializer)?;
             Ok(Self(bytes))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_sha512_half(chunks: &[&[u8]]) -> [u8; 32] {
+        let mut h = Sha512::new();
+        for c in chunks {
+            h.update(c);
+        }
+        let d = h.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&d[..32]);
+        out
+    }
+
+    #[test]
+    fn sha512_half_matches_reference_across_all_boundaries() {
+        let data: Vec<u8> = (0..1200).map(|i| (i * 37 + 13) as u8).collect();
+        for len in 0..=1150 {
+            let slice = &data[..len];
+            assert_eq!(
+                sha512_half(slice),
+                reference_sha512_half(&[slice]),
+                "sha512_half mismatch at len={len}"
+            );
+            let pfx = HashPrefix::InnerNode.as_bytes();
+            assert_eq!(
+                sha512_half_prefixed(HashPrefix::InnerNode, &[slice]),
+                reference_sha512_half(&[&pfx, slice]),
+                "sha512_half_prefixed 1-chunk mismatch at len={len}"
+            );
+            let mid = len / 2;
+            let (a, b) = slice.split_at(mid);
+            assert_eq!(
+                sha512_half_chunks(&[a, b]),
+                reference_sha512_half(&[a, b]),
+                "sha512_half_chunks 2-chunk mismatch at len={len}"
+            );
+            assert_eq!(
+                sha512_half_prefixed(HashPrefix::LeafNode, &[a, b]),
+                reference_sha512_half(&[&HashPrefix::LeafNode.as_bytes(), a, b]),
+                "sha512_half_prefixed 2-chunk mismatch at len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn sha512_half_inner_node_timing() {
+        let payload = [0xABu8; 512];
+        let iters = 50_000u32;
+
+        // Warm up CPU frequency.
+        let mut warm = 0u8;
+        for i in 0..5_000u32 {
+            let mut buf = payload;
+            buf[0] = i as u8;
+            warm ^= sha512_half_prefixed(HashPrefix::InnerNode, &[&buf])[0];
+        }
+        std::hint::black_box(warm);
+
+        // 1. Optimized sha512_half_prefixed (coalesced single-call Sha512::digest)
+        let start = std::time::Instant::now();
+        let mut acc = 0u8;
+        for i in 0..iters {
+            let mut buf = payload;
+            buf[0] = i as u8;
+            buf[1] = (i >> 8) as u8;
+            let h = sha512_half_prefixed(HashPrefix::InnerNode, &[&buf]);
+            acc ^= h[0];
+        }
+        let elapsed = start.elapsed();
+        std::hint::black_box(acc);
+        eprintln!(
+            "sha512_half_prefixed(512B inner): {iters} iters in {:?} ({:.1} ns/hash)",
+            elapsed,
+            elapsed.as_nanos() as f64 / f64::from(iters)
+        );
+
+        // 2. Baseline Sha512::new() + 2 updates
+        let start = std::time::Instant::now();
+        let mut acc2 = 0u8;
+        for i in 0..iters {
+            let mut buf = payload;
+            buf[0] = i as u8;
+            buf[1] = (i >> 8) as u8;
+            let mut hasher = Sha512::new();
+            hasher.update(HashPrefix::InnerNode.as_bytes());
+            hasher.update(&buf);
+            let d = hasher.finalize();
+            acc2 ^= d[0];
+        }
+        let elapsed2 = start.elapsed();
+        std::hint::black_box(acc2);
+        eprintln!(
+            "baseline Sha512 2-update(512B inner): {iters} iters in {:?} ({:.1} ns/hash)",
+            elapsed2,
+            elapsed2.as_nanos() as f64 / f64::from(iters)
+        );
     }
 }

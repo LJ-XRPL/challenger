@@ -17,7 +17,15 @@ use crate::util::{common_nibbles, mask_key, nibble, set_nibble};
 use crate::{Hash, Key};
 
 /// Levels smaller than this are hashed on the calling thread.
-const PAR_HASH_MIN: usize = 192;
+///
+/// Each 516-byte `MIN\0` inner-node hash takes ~1.2–2.0 µs (including scattered
+/// child-hash loads from the arena), while rayon's fork-join overhead is ~5–10 µs.
+/// Setting the threshold to 32 parallelizes depths 2..8 on typical 50–100 tx Mainnet
+/// ledgers (where each level has 60–350 dirty nodes) while keeping depth 0 (root) and
+/// depth 1 (<=16 nodes) on the calling thread without fork-join overhead.
+const PAR_HASH_MIN: usize = 32;
+/// Minimum work items per rayon task during inner-node rehashing.
+const PAR_HASH_MIN_LEN: usize = 8;
 /// Upper bound on nodes hashed per parallel batch (bounds the temporary hash buffer).
 const PAR_HASH_BATCH: usize = 1 << 18;
 
@@ -34,7 +42,7 @@ pub(crate) struct LeafOp {
 }
 
 /// Everything a batched update produced.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct UpdateOut {
     /// New root (`NIL` for an empty tree).
     pub root: u32,
@@ -44,15 +52,21 @@ pub(crate) struct UpdateOut {
     pub garbage_inner: Vec<u32>,
     pub garbage_leaf: Vec<u32>,
     /// Newly created inner nodes by depth, awaiting their hash.
-    dirty: Vec<Vec<u32>>,
+    dirty: [Vec<u32>; 64],
+    /// Deepest depth that received at least one dirty inner node.
+    max_dirty_depth: usize,
 }
 
 impl UpdateOut {
-    fn new() -> Self {
+    fn with_capacity(ops_len: usize) -> Self {
         Self {
             root: NIL,
-            dirty: vec![Vec::new(); 64],
-            ..Self::default()
+            created_inner: Vec::with_capacity(ops_len.saturating_mul(4)),
+            created_leaf: Vec::with_capacity(ops_len),
+            garbage_inner: Vec::with_capacity(ops_len.saturating_mul(4)),
+            garbage_leaf: Vec::with_capacity(ops_len),
+            dirty: std::array::from_fn(|_| Vec::new()),
+            max_dirty_depth: 0,
         }
     }
 
@@ -229,7 +243,7 @@ impl Arena {
     /// Inner hashes of the new nodes are computed before returning.
     pub(crate) fn apply(&mut self, root: u32, ops: &[LeafOp]) -> UpdateOut {
         debug_assert!(ops.windows(2).all(|w| w[0].key < w[1].key));
-        let mut out = UpdateOut::new();
+        let mut out = UpdateOut::with_capacity(ops.len());
         let existing = if root == NIL {
             Slot::Empty
         } else {
@@ -240,8 +254,11 @@ impl Arena {
             Slot::Empty => NIL,
             Slot::Leaf(_) => unreachable!("the root is never a leaf"),
         };
-        let dirty = std::mem::take(&mut out.dirty);
-        self.rehash(&dirty);
+        if !out.created_inner.is_empty() {
+            let max_depth = out.max_dirty_depth;
+            let dirty = std::mem::replace(&mut out.dirty, std::array::from_fn(|_| Vec::new()));
+            self.rehash(&dirty[..=max_depth]);
+        }
         out
     }
 
@@ -305,6 +322,51 @@ impl Arena {
         ops: &[LeafOp],
         out: &mut UpdateOut,
     ) -> Slot {
+        // Zero-allocation fast path for the overwhelmingly common single-op branch.
+        if let [op] = ops {
+            return match existing {
+                None => match &op.new {
+                    Some((hash, loc)) => {
+                        let l = self.alloc_leaf(hash, *loc);
+                        out.created_leaf.push(l);
+                        Slot::Leaf(l)
+                    }
+                    None => Slot::Empty,
+                },
+                Some(el) => {
+                    let (hit, ek) = op
+                        .hit
+                        .expect("op reaching a leaf carries the leaf's key");
+                    debug_assert_eq!(hit, el, "op was resolved against a different leaf");
+                    if ek == op.key {
+                        out.garbage_leaf.push(el);
+                        match &op.new {
+                            Some((hash, loc)) => {
+                                let l = self.alloc_leaf(hash, *loc);
+                                out.created_leaf.push(l);
+                                Slot::Leaf(l)
+                            }
+                            None => Slot::Empty,
+                        }
+                    } else {
+                        match &op.new {
+                            None => Slot::Leaf(el),
+                            Some((hash, loc)) => {
+                                let l = self.alloc_leaf(hash, *loc);
+                                out.created_leaf.push(l);
+                                let pair = if ek < op.key {
+                                    [(ek, el), (op.key, l)]
+                                } else {
+                                    [(op.key, l), (ek, el)]
+                                };
+                                self.build(depth, &pair, out)
+                            }
+                        }
+                    }
+                }
+            };
+        }
+
         let mut entries: Vec<(Key, u32)> = Vec::with_capacity(ops.len() + 1);
         let existing = existing.map(|l| {
             let (hit, key) = ops[0]
@@ -383,13 +445,20 @@ impl Arena {
         let n = self.alloc_inner(slots);
         out.created_inner.push(n);
         out.dirty[depth].push(n);
+        if depth > out.max_dirty_depth {
+            out.max_dirty_depth = depth;
+        }
         Slot::Inner(n)
     }
 
     /// Computes the hashes of freshly created inner nodes, deepest level first,
-    /// in parallel for large levels.
+    /// in parallel for levels with at least [`PAR_HASH_MIN`] nodes.
     pub(crate) fn rehash(&mut self, dirty: &[Vec<u32>]) {
+        let mut hashes: Vec<Hash> = Vec::new();
         for level in dirty.iter().rev() {
+            if level.is_empty() {
+                continue;
+            }
             for batch in level.chunks(PAR_HASH_BATCH) {
                 if batch.len() < PAR_HASH_MIN {
                     for &n in batch {
@@ -398,11 +467,11 @@ impl Arena {
                     }
                 } else {
                     let arena: &Arena = self;
-                    let hashes: Vec<Hash> = batch
+                    batch
                         .par_iter()
-                        .with_min_len(32)
+                        .with_min_len(PAR_HASH_MIN_LEN)
                         .map(|&n| arena.compute_inner_hash(n))
-                        .collect();
+                        .collect_into_vec(&mut hashes);
                     for (&n, h) in batch.iter().zip(&hashes) {
                         self.set_inner_hash(n, h);
                     }
