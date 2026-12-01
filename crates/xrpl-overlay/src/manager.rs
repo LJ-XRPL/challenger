@@ -25,6 +25,7 @@ use crate::messages::{
 use crate::peer::{
     create_and_spawn_peer, send_event_or_shutdown, OverlayEvent, OverlayEventReceiver,
     OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable,
+    TxDedupFilter, DEFAULT_TX_DEDUP_CAPACITY,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
@@ -82,6 +83,14 @@ pub struct OverlayConfig {
     /// delivered with `sig_preverified = true`. Diagnostic tools such as `peer-probe`
     /// may disable this to inspect raw invalid frames.
     pub verify_consensus_signatures: bool,
+    /// Total capacity of the shared wire-level transaction deduplication filter across
+    /// all peer reader tasks (default `65_536`).
+    ///
+    /// Duplicate `TMTransaction` and `TMTransactions` entries matching a previously seen
+    /// canonical transaction ID (`sha512_half(TXN\0 || raw_transaction)`) are dropped in
+    /// the peer reader task before touching overlay channels or the consumer event loop.
+    /// Set to `0` to disable wire-level transaction deduplication.
+    pub tx_dedup_capacity: usize,
 }
 
 impl OverlayConfig {
@@ -112,6 +121,7 @@ impl OverlayConfig {
             supported_versions: vec![ProtocolVersion::V2_3, ProtocolVersion::V2_2],
             transport_mode: TransportMode::Plain,
             verify_consensus_signatures: true,
+            tx_dedup_capacity: DEFAULT_TX_DEDUP_CAPACITY,
         }
     }
 
@@ -147,6 +157,7 @@ struct OverlayInner {
     event_tx: OverlayEventSender,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    tx_dedup: Option<Arc<TxDedupFilter>>,
 }
 
 /// Entrypoint for starting the async XRPL P2P overlay subsystem.
@@ -184,6 +195,8 @@ impl OverlayManager {
         )));
 
         let max_pending_inbound = config.max_peers.clamp(8, 64);
+        let tx_dedup = (config.tx_dedup_capacity > 0)
+            .then(|| Arc::new(TxDedupFilter::new(config.tx_dedup_capacity)));
         let inner = Arc::new(OverlayInner {
             config,
             local_addr,
@@ -193,6 +206,7 @@ impl OverlayManager {
             event_tx,
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
+            tx_dedup,
         });
 
         let accept_inner = Arc::clone(&inner);
@@ -351,6 +365,18 @@ impl OverlayHandle {
     }
 
     fn broadcast_filtered(&self, exclude: Option<PeerId>, msg: &PeerMessage) -> usize {
+        if let Some(dedup) = &self.inner.tx_dedup {
+            match msg {
+                PeerMessage::Transaction(tx) => dedup.mark_seen(tx.transaction_id().0),
+                PeerMessage::Transactions(batch) => {
+                    for tx in &batch.transactions {
+                        dedup.mark_seen(tx.transaction_id().0);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut frame = BytesMut::new();
         if msg.encode_frame(&mut frame).is_err() {
             return 0;
@@ -437,6 +463,15 @@ impl OverlayHandle {
     pub async fn peer_count(&self) -> usize {
         let tbl = self.inner.table.read().expect("peer table lock poisoned");
         tbl.by_id.len()
+    }
+
+    /// Returns the total number of duplicate inbound transactions dropped at the peer edge.
+    #[must_use]
+    pub fn tx_dedup_dropped(&self) -> u64 {
+        self.inner
+            .tx_dedup
+            .as_ref()
+            .map_or(0, |d| d.dropped_duplicates())
     }
 
     /// Gracefully stops the listener and disconnects all active peers.
@@ -820,6 +855,7 @@ async fn register_authenticated_peer(
                 table: Arc::clone(&inner.table),
                 manager_shutdown_rx: inner.shutdown_tx.subscribe(),
                 verify_consensus_signatures: inner.config.verify_consensus_signatures,
+                tx_dedup: inner.tx_dedup.clone(),
             });
 
         tbl.by_pubkey.insert(initial_info.public_key, peer_id);
@@ -951,5 +987,121 @@ mod tests {
 
         srv_task.abort();
         node_a.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn overlay_manager_dedups_duplicate_transactions_across_two_peers() {
+        use crate::messages::TransactionStatus;
+
+        let (pk_hub, sk_hub) = Seed::from_passphrase("dedup-tcp-hub")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_p1, sk_p1) = Seed::from_passphrase("dedup-tcp-p1")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_p2, sk_p2) = Seed::from_passphrase("dedup-tcp-p2")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let (hub, mut hub_rx) = OverlayManager::start(OverlayConfig::new(
+            pk_hub,
+            sk_hub,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let (p1, _p1_rx) = OverlayManager::start(OverlayConfig::new(
+            pk_p1,
+            sk_p1,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let (p2, _p2_rx) = OverlayManager::start(OverlayConfig::new(
+            pk_p2,
+            sk_p2,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let p1_to_hub = p1.connect(hub.local_addr()).await.unwrap();
+        let p2_to_hub = p2.connect(hub.local_addr()).await.unwrap();
+
+        // Wait until hub observes both PeerConnected events.
+        let mut connected = 0;
+        while connected < 2 {
+            match tokio::time::timeout(Duration::from_secs(2), hub_rx.recv())
+                .await
+                .expect("timed out waiting for PeerConnected")
+                .expect("event stream closed")
+            {
+                OverlayEvent::PeerConnected(_) => connected += 1,
+                _ => {}
+            }
+        }
+
+        let shared_tx = TMTransaction {
+            raw_transaction: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: Some(100),
+            deferred: None,
+        };
+        let unique_p1 = TMTransaction {
+            raw_transaction: vec![0xAA, 0x01, 0x02, 0x03],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: Some(101),
+            deferred: None,
+        };
+        let unique_p2 = TMTransaction {
+            raw_transaction: vec![0xBB, 0x04, 0x05, 0x06],
+            status: TransactionStatus::TsNew,
+            receive_timestamp: Some(102),
+            deferred: None,
+        };
+
+        // Both peers send the exact same shared_tx plus their own unique tx.
+        p1.send_to(p1_to_hub, &PeerMessage::Transaction(shared_tx.clone()))
+            .await
+            .unwrap();
+        p2.send_to(p2_to_hub, &PeerMessage::Transaction(shared_tx.clone()))
+            .await
+            .unwrap();
+        p1.send_to(p1_to_hub, &PeerMessage::Transaction(unique_p1.clone()))
+            .await
+            .unwrap();
+        p2.send_to(p2_to_hub, &PeerMessage::Transaction(unique_p2.clone()))
+            .await
+            .unwrap();
+
+        let mut received = Vec::new();
+        while received.len() < 3 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), hub_rx.recv())
+                .await
+                .expect("timed out waiting for unique transactions")
+                .expect("event stream closed");
+            if let OverlayEvent::Message {
+                message: PeerMessage::Transaction(tx),
+                ..
+            } = ev
+            {
+                received.push(tx.raw_transaction);
+            }
+        }
+
+        // Wait briefly to ensure no 4th (duplicate) transaction arrives.
+        let extra = tokio::time::timeout(Duration::from_millis(100), hub_rx.recv()).await;
+        assert!(
+            extra.is_err(),
+            "duplicate TMTransaction should have been dropped at peer edge, got {extra:?}"
+        );
+        assert_eq!(hub.tx_dedup_dropped(), 1);
+        assert!(received.contains(&shared_tx.raw_transaction));
+        assert!(received.contains(&unique_p1.raw_transaction));
+        assert!(received.contains(&unique_p2.raw_transaction));
+
+        p1.shutdown().await;
+        p2.shutdown().await;
+        hub.shutdown().await;
     }
 }
