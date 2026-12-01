@@ -15,6 +15,7 @@ use xrpl_shamap::{compute_leaf_hash, SHAMapKind};
 use crate::arena::NIL;
 use crate::checkpoint::{self, Loaded, CHECKPOINT_FILE, CHECKPOINT_TMP};
 use crate::error::FlatStateError;
+use crate::hashindex::HashIndex;
 use crate::journal::{
     sync_dir, Entry, Journal, FLAG_RANGE_DROPPED, FLAG_UNDO_DROPPED, KIND_BULK_START, KIND_LEDGER,
 };
@@ -23,9 +24,14 @@ use crate::log::{
     MAX_BLOB_LEN, REC_HEADER_LEN, SEG_HEADER_LEN,
 };
 use crate::store::{lock_dir, parse_header, store_exists, FlatState, Version};
-use crate::tree::{BulkBuilder, LeafOp};
+use crate::tree::{BulkBuilder, LeafOp, UpdateOut};
 use crate::util::{le_u32, remove_if_exists};
 use crate::{FlatStateConfig, Hash, HashIndexMode, Key};
+
+/// Number of post-checkpoint journal entries pre-read and hashed in parallel per batch.
+const REPLAY_BATCH: usize = 64;
+/// Minimum records in one ledger before leaf hashing fans out onto the rayon pool.
+const PAR_HASH_MIN_RECORDS: usize = 64;
 
 type SegFiles = [(u32, PathBuf, u64)];
 
@@ -190,27 +196,6 @@ impl FlatState {
             }
         }
 
-        match self.cfg.hash_index {
-            HashIndexMode::Full => self.index_everything(),
-            HashIndexMode::Recent => {
-                let Self {
-                    arena,
-                    lookup,
-                    versions,
-                    ..
-                } = self;
-                let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
-                for v in versions.iter() {
-                    for &n in &v.created_inner {
-                        guard.index.insert_inner(arena, n);
-                    }
-                    for &l in &v.created_leaf {
-                        guard.index.insert_leaf(arena, l);
-                    }
-                }
-            }
-            HashIndexMode::Off => {}
-        }
         if self.cfg.hash_index != HashIndexMode::Recent {
             for v in &mut self.versions {
                 v.created_inner = Vec::new();
@@ -218,8 +203,10 @@ impl FlatState {
             }
         }
         // The configured retention may be smaller than when the checkpoint was written.
+        // Drop oldest versions without touching the by-hash index or arena snapshot yet;
+        // we build the index once after all post-checkpoint ledgers have been replayed.
         while self.versions.len() > self.cfg.retention as usize {
-            self.drop_oldest();
+            self.drop_oldest_unindexed();
         }
 
         let ckpt_root = self.root_hash();
@@ -297,23 +284,47 @@ impl FlatState {
         }
         let total_later = later.len() as u32;
         let mut replayed = 0u32;
-        for e in later {
-            if e.kind != KIND_LEDGER
-                || e.prev_seq != self.latest_seq()
-                || e.prev_root != self.root_hash()
-            {
-                return Err(FlatStateError::corrupt(format!(
-                    "journal entry {} does not follow ledger {}",
-                    e.seq,
-                    self.latest_seq()
-                )));
-            }
-            if !self.replay_entry(&e)? {
+        let mut later_iter = later.into_iter();
+        let mut stopped = false;
+        while !stopped {
+            let batch: Vec<Entry> = later_iter.by_ref().take(REPLAY_BATCH).collect();
+            if batch.is_empty() {
                 break;
             }
-            kept.push(e);
-            replayed += 1;
+            // Pre-read, CRC-verify and SHA-512Half hash records for already-open
+            // segments across the batch in parallel before applying sequentially.
+            let pre_reads: Vec<Option<Result<Option<Vec<RangeRecord>>, FlatStateError>>> =
+                if batch.len() > 1 {
+                    batch
+                        .par_iter()
+                        .map(|e| self.preread_ledger_range(e))
+                        .collect()
+                } else {
+                    (0..batch.len()).map(|_| None).collect()
+                };
+            for (e, pre) in batch.into_iter().zip(pre_reads) {
+                if e.kind != KIND_LEDGER
+                    || e.prev_seq != self.latest_seq()
+                    || e.prev_root != self.root_hash()
+                {
+                    return Err(FlatStateError::corrupt(format!(
+                        "journal entry {} does not follow ledger {}",
+                        e.seq,
+                        self.latest_seq()
+                    )));
+                }
+                if !self.replay_entry(&e, pre)? {
+                    stopped = true;
+                    break;
+                }
+                kept.push(e);
+                replayed += 1;
+            }
         }
+        // Build the by-hash index once on the final recovered arena (avoiding
+        // per-ledger HashTable updates and 50k+ Arc::clone arena snapshots
+        // during replay).
+        self.rebuild_hash_index_after_recovery();
         self.recovery.replayed_ledgers = replayed;
         self.recovery.discarded_ledgers = total_later - replayed;
         self.since_checkpoint = replayed;
@@ -323,6 +334,131 @@ impl FlatState {
             self.journal.truncate_to_len()?;
         }
         Ok(())
+    }
+
+    fn drop_oldest_unindexed(&mut self) {
+        let Some(old) = self.versions.pop_front() else {
+            return;
+        };
+        if self.cfg.hash_index == HashIndexMode::Recent {
+            let shared_root = match self.versions.front() {
+                Some(next) if next.root == old.root => old.root,
+                _ => NIL,
+            };
+            if shared_root != NIL {
+                for &n in &old.created_inner {
+                    if n == shared_root {
+                        self.versions
+                            .front_mut()
+                            .expect("next version")
+                            .created_inner
+                            .push(n);
+                    }
+                }
+            }
+        }
+        let (garbage_inner, garbage_leaf) = match self.versions.front_mut() {
+            Some(next) => (
+                std::mem::take(&mut next.garbage_inner),
+                std::mem::take(&mut next.garbage_leaf),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        for n in garbage_inner {
+            self.arena.free_inner(n);
+        }
+        for l in garbage_leaf {
+            let loc = self.arena.leaf_loc(l);
+            let size = match loc.len_hint() {
+                Some(n) => n,
+                None => self.log.read(loc).map(|r| r.padded_len()).unwrap_or(0),
+            };
+            if let Some(seg) = self.log.seg_mut(loc.seg()) {
+                seg.live_bytes = seg.live_bytes.saturating_sub(size as u64);
+            }
+            self.arena.free_leaf(l);
+        }
+    }
+
+    fn publish_update_unindexed(
+        &mut self,
+        seq: u32,
+        out: UpdateOut,
+        root_hash: Hash,
+        objects: u64,
+        inner_nodes: u64,
+        header: Vec<u8>,
+    ) {
+        let (created_inner, created_leaf) = if self.cfg.hash_index == HashIndexMode::Recent {
+            (out.created_inner, out.created_leaf)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.versions.push_back(Version {
+            seq,
+            root: out.root,
+            root_hash,
+            objects,
+            inner_nodes,
+            header,
+            garbage_inner: out.garbage_inner,
+            garbage_leaf: out.garbage_leaf,
+            created_inner,
+            created_leaf,
+        });
+        while self.versions.len() > self.cfg.retention as usize {
+            self.drop_oldest_unindexed();
+        }
+    }
+
+    fn rebuild_hash_index_after_recovery(&mut self) {
+        match self.cfg.hash_index {
+            HashIndexMode::Full => {
+                let index = HashIndex::rebuild_full(&self.arena);
+                let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
+                guard.index = index;
+            }
+            HashIndexMode::Recent => {
+                let Self {
+                    arena,
+                    lookup,
+                    versions,
+                    ..
+                } = self;
+                let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
+                let (inner_cnt, leaf_cnt) = versions.iter().fold((0usize, 0usize), |(i, l), v| {
+                    (i + v.created_inner.len(), l + v.created_leaf.len())
+                });
+                guard.index.reserve(arena, inner_cnt, leaf_cnt);
+                for v in versions.iter() {
+                    for &n in &v.created_inner {
+                        guard.index.insert_inner(arena, n);
+                    }
+                    for &l in &v.created_leaf {
+                        guard.index.insert_leaf(arena, l);
+                    }
+                }
+            }
+            HashIndexMode::Off => {}
+        }
+    }
+
+    /// Best-effort parallel pre-read of `e`'s log range when its segment is already open.
+    /// Returns `None` if `e` should be read on demand in `replay_entry` instead.
+    fn preread_ledger_range(
+        &self,
+        e: &Entry,
+    ) -> Option<Result<Option<Vec<RangeRecord>>, FlatStateError>> {
+        if e.kind != KIND_LEDGER
+            || e.flags & FLAG_RANGE_DROPPED != 0
+            || e.start == e.end
+            || e.start.0 != e.end.0
+            || e.end.1 < e.start.1
+            || self.log.seg(e.start.0).is_none()
+        {
+            return None;
+        }
+        Some(self.read_ledger_range(e))
     }
 
     /// Parses the records of ledger entry `e` from the log. `Ok(None)` means the
@@ -349,16 +485,20 @@ impl FlatState {
         }
         let mut bytes = vec![0u8; (end - start) as usize];
         seg.file().read_exact_at(&mut bytes, start)?;
-        let mut records = Vec::new();
+        struct RawRec<'a> {
+            key: Key,
+            blob: Option<&'a [u8]>,
+            loc: Loc,
+            padded: usize,
+        }
+        let mut raw = Vec::new();
         let mut pos = 0usize;
         while pos < bytes.len() {
             match parse_record(&bytes[pos..]) {
                 Parsed::Record(r) if r.seq == e.seq => {
-                    let hash = (!r.is_tombstone())
-                        .then(|| compute_leaf_hash(SHAMapKind::State, &r.key, r.blob));
-                    records.push(RangeRecord {
+                    raw.push(RawRec {
                         key: r.key,
-                        hash,
+                        blob: (!r.is_tombstone()).then_some(r.blob),
                         loc: Loc::new(seg_id, start + pos as u64, r.padded_len),
                         padded: r.padded_len,
                     });
@@ -367,12 +507,73 @@ impl FlatState {
                 _ => return Ok(None),
             }
         }
+        let records = if raw.len() >= PAR_HASH_MIN_RECORDS {
+            raw.par_iter()
+                .map(|r| RangeRecord {
+                    key: r.key,
+                    hash: r
+                        .blob
+                        .map(|b| compute_leaf_hash(SHAMapKind::State, &r.key, b)),
+                    loc: r.loc,
+                    padded: r.padded,
+                })
+                .collect()
+        } else {
+            raw.iter()
+                .map(|r| RangeRecord {
+                    key: r.key,
+                    hash: r
+                        .blob
+                        .map(|b| compute_leaf_hash(SHAMapKind::State, &r.key, b)),
+                    loc: r.loc,
+                    padded: r.padded,
+                })
+                .collect()
+        };
         Ok(Some(records))
+    }
+
+    /// Verifies that every record in ledger entry `e`'s log range is present on
+    /// disk with valid CRC32C and matching `seq`, without computing leaf hashes.
+    fn verify_ledger_range(&self, e: &Entry) -> Result<bool, FlatStateError> {
+        let (seg_id, start) = e.start;
+        let (end_seg, end) = e.end;
+        if seg_id != end_seg || end < start || e.flags & FLAG_RANGE_DROPPED != 0 {
+            return Err(FlatStateError::corrupt(format!(
+                "journal entry {} has an unusable log range",
+                e.seq
+            )));
+        }
+        if start == end {
+            return Ok(true);
+        }
+        let Some(seg) = self.log.seg(seg_id) else {
+            return Ok(false);
+        };
+        if seg.file().metadata()?.len() < end {
+            return Ok(false);
+        }
+        let mut bytes = vec![0u8; (end - start) as usize];
+        seg.file().read_exact_at(&mut bytes, start)?;
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            match parse_record(&bytes[pos..]) {
+                Parsed::Record(r) if r.seq == e.seq => {
+                    pos += r.padded_len;
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// Re-applies journal entry `e` from the log. `Ok(false)` means its records
     /// are not fully on disk: the ledger was never durably committed.
-    fn replay_entry(&mut self, e: &Entry) -> Result<bool, FlatStateError> {
+    fn replay_entry(
+        &mut self,
+        e: &Entry,
+        pre_read: Option<Result<Option<Vec<RangeRecord>>, FlatStateError>>,
+    ) -> Result<bool, FlatStateError> {
         let seg_id = e.start.0;
         // A ledger without records touches no segment at all.
         let has_records = e.start != e.end;
@@ -399,7 +600,11 @@ impl FlatState {
                 )));
             }
         }
-        let Some(mut records) = self.read_ledger_range(e)? else {
+        let records_opt = match pre_read {
+            Some(res) => res?,
+            None => self.read_ledger_range(e)?,
+        };
+        let Some(mut records) = records_opt else {
             if opened_here {
                 self.log.remove_segment(seg_id)?;
             }
@@ -469,7 +674,7 @@ impl FlatState {
             seg.tomb_bytes += tomb_added;
             self.log.active = seg_id;
         }
-        self.publish_update(
+        self.publish_update_unindexed(
             e.seq,
             out,
             root_hash,
@@ -511,7 +716,7 @@ impl FlatState {
         if first.kind == KIND_LEDGER
             && first.prev_seq == 0
             && first.flags & FLAG_RANGE_DROPPED == 0
-            && self.read_ledger_range(first)?.is_none()
+            && !self.verify_ledger_range(first)?
         {
             self.recovery.discarded_ledgers = entries.len() as u32;
             for id in self.log.ids() {
@@ -524,8 +729,34 @@ impl FlatState {
         self.recovery.rebuilt_from_log = true;
 
         // Newest ledger whose journal chain and log range are intact.
+        // Verify log ranges in parallel without SHA-512Half hashing, then walk
+        // sequentially so error precedence and torn-tail truncation are exact.
+        let range_checks: Vec<Option<Result<bool, FlatStateError>>> = if entries.len() > 2 {
+            entries[1..]
+                .par_iter()
+                .map(|e| {
+                    if e.flags & FLAG_RANGE_DROPPED == 0 {
+                        Some(self.verify_ledger_range(e))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            entries[1..]
+                .iter()
+                .map(|e| {
+                    if e.flags & FLAG_RANGE_DROPPED == 0 {
+                        Some(self.verify_ledger_range(e))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
         let mut target = 0usize;
-        for i in 1..entries.len() {
+        for (idx, check) in range_checks.into_iter().enumerate() {
+            let i = idx + 1;
             let (p, e) = (&entries[i - 1], &entries[i]);
             if e.kind != KIND_LEDGER || e.prev_seq != p.seq || e.prev_root != p.root {
                 return Err(FlatStateError::corrupt(format!(
@@ -533,8 +764,10 @@ impl FlatState {
                     e.seq, p.seq
                 )));
             }
-            if e.flags & FLAG_RANGE_DROPPED == 0 && self.read_ledger_range(e)?.is_none() {
-                break;
+            if let Some(res) = check {
+                if !res? {
+                    break;
+                }
             }
             target = i;
         }
@@ -786,5 +1019,275 @@ impl FlatState {
         }
         self.refresh_lookup_snapshot();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs::OpenOptions;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::SyncMode;
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "bonneville-recover-{prefix}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn key_for(i: u32) -> Key {
+        let mut k = [0u8; 32];
+        // Spread keys across all 16 top-level nibbles and deeper branches.
+        let h = i.wrapping_mul(2654435761);
+        k[0..4].copy_from_slice(&h.to_be_bytes());
+        k[4..8].copy_from_slice(&i.to_be_bytes());
+        k[31] = (i & 0xff) as u8;
+        k
+    }
+
+    fn val_for(seq: u32, i: u32) -> Vec<u8> {
+        let mut v = vec![0u8; 48];
+        v[0..4].copy_from_slice(&seq.to_le_bytes());
+        v[4..8].copy_from_slice(&i.to_le_bytes());
+        v
+    }
+
+    fn test_cfg(dir: PathBuf, mode: HashIndexMode, retention: u32) -> FlatStateConfig {
+        let mut cfg = FlatStateConfig::new(dir);
+        cfg.retention = retention;
+        cfg.sync = SyncMode::Never;
+        cfg.hash_index = mode;
+        cfg.checkpoint_every = 0;
+        cfg
+    }
+
+    fn collect_state(fs: &FlatState) -> BTreeMap<Key, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let snap = fs.snapshot().expect("non-empty snapshot");
+        snap.visit_leaves(|k, v| {
+            out.insert(k, v);
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn clean_close_checkpoint_matches_full_log_recovery() {
+        let dir = TestDir::new("clean-close");
+        let cfg = test_cfg(dir.0.clone(), HashIndexMode::Full, 16);
+        let mut fs = FlatState::create(cfg.clone()).unwrap();
+
+        // Insert > 2,500 keys so multiple leaf and inner chunks are written and loaded in parallel.
+        let mut expected = BTreeMap::new();
+        let initial: Vec<(Key, Option<Vec<u8>>)> = (0..2600u32)
+            .map(|i| {
+                let k = key_for(i);
+                let v = val_for(1, i);
+                expected.insert(k, v.clone());
+                (k, Some(v))
+            })
+            .collect();
+        fs.apply_ledger(1, &[], &initial).unwrap();
+
+        for seq in 2..=10u32 {
+            let mut batch: Vec<(Key, Option<Vec<u8>>)> = Vec::new();
+            for j in 0..80u32 {
+                let id = seq * 100 + j;
+                let k = key_for(id);
+                if j % 5 == 0 && expected.contains_key(&k) {
+                    expected.remove(&k);
+                    batch.push((k, None));
+                } else {
+                    let v = val_for(seq, id);
+                    expected.insert(k, v.clone());
+                    batch.push((k, Some(v)));
+                }
+            }
+            fs.apply_ledger(seq, &[], &batch).unwrap();
+        }
+        let expected_root = fs.root_hash();
+        let expected_seq = fs.latest_seq();
+        assert_eq!(expected_seq, 10);
+
+        // Clean shutdown writes the fast-boot checkpoint.
+        fs.close().unwrap();
+
+        // Fast reopen from checkpoint replays 0 ledgers.
+        let fast = FlatState::open(cfg.clone()).unwrap();
+        let rr = fast.recovery_report().clone();
+        assert!(!rr.rebuilt_from_log);
+        assert_eq!(rr.checkpoint_seq, Some(10));
+        assert_eq!(rr.replayed_ledgers, 0);
+        assert_eq!(fast.latest_seq(), expected_seq);
+        assert_eq!(fast.root_hash(), expected_root);
+        assert_eq!(fast.retained_range(), Some((1, 10)));
+        assert!(fast.node_by_hash(&expected_root).unwrap().is_some());
+        assert_eq!(collect_state(&fast), expected);
+        fast.verify_all().unwrap();
+        drop(fast);
+
+        // Removing checkpoint.bin forces full log rebuild; state must match identically.
+        std::fs::remove_file(dir.0.join(CHECKPOINT_FILE)).unwrap();
+        let rebuilt = FlatState::open(cfg).unwrap();
+        assert!(rebuilt.recovery_report().rebuilt_from_log);
+        assert_eq!(rebuilt.latest_seq(), expected_seq);
+        assert_eq!(rebuilt.root_hash(), expected_root);
+        assert_eq!(collect_state(&rebuilt), expected);
+        rebuilt.verify_all().unwrap();
+    }
+
+    #[test]
+    fn corrupted_checkpoint_falls_back_to_full_recovery() {
+        let dir = TestDir::new("corrupt-ckpt");
+        let cfg = test_cfg(dir.0.clone(), HashIndexMode::Full, 16);
+        let mut fs = FlatState::create(cfg.clone()).unwrap();
+
+        let mut expected = BTreeMap::new();
+        for seq in 1..=6u32 {
+            let mut batch = Vec::new();
+            for j in 0..300u32 {
+                let id = seq * 1000 + j;
+                let k = key_for(id);
+                let v = val_for(seq, id);
+                expected.insert(k, v.clone());
+                batch.push((k, Some(v)));
+            }
+            fs.apply_ledger(seq, &[], &batch).unwrap();
+        }
+        let expected_root = fs.root_hash();
+        let expected_seq = fs.latest_seq();
+        fs.close().unwrap();
+
+        let ckpt_path = dir.0.join(CHECKPOINT_FILE);
+        let orig = std::fs::read(&ckpt_path).unwrap();
+
+        // 1. Corrupt header magic.
+        let mut bad_magic = orig.clone();
+        bad_magic[0] ^= 0xff;
+        std::fs::write(&ckpt_path, &bad_magic).unwrap();
+        let fs = FlatState::open(cfg.clone()).unwrap();
+        assert!(fs.recovery_report().rebuilt_from_log);
+        assert_eq!((fs.latest_seq(), fs.root_hash()), (expected_seq, expected_root));
+        assert_eq!(collect_state(&fs), expected);
+        drop(fs);
+
+        // 2. Corrupt slab chunk payload (CRC32C mismatch).
+        let mut bad_chunk = orig.clone();
+        let mid = bad_chunk.len() / 2;
+        bad_chunk[mid] ^= 0x55;
+        std::fs::write(&ckpt_path, &bad_chunk).unwrap();
+        let fs = FlatState::open(cfg.clone()).unwrap();
+        assert!(fs.recovery_report().rebuilt_from_log);
+        assert_eq!((fs.latest_seq(), fs.root_hash()), (expected_seq, expected_root));
+        assert_eq!(collect_state(&fs), expected);
+        drop(fs);
+
+        // 3. Corrupt END marker.
+        let mut bad_end = orig.clone();
+        let last = bad_end.len() - 1;
+        bad_end[last] ^= 0xff;
+        std::fs::write(&ckpt_path, &bad_end).unwrap();
+        let fs = FlatState::open(cfg.clone()).unwrap();
+        assert!(fs.recovery_report().rebuilt_from_log);
+        assert_eq!((fs.latest_seq(), fs.root_hash()), (expected_seq, expected_root));
+        assert_eq!(collect_state(&fs), expected);
+        drop(fs);
+
+        // 4. Truncated checkpoint file.
+        let mut f = OpenOptions::new().write(true).open(&ckpt_path).unwrap();
+        f.set_len((orig.len() / 3) as u64).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        f.flush().unwrap();
+        drop(f);
+        let fs = FlatState::open(cfg).unwrap();
+        assert!(fs.recovery_report().rebuilt_from_log);
+        assert_eq!((fs.latest_seq(), fs.root_hash()), (expected_seq, expected_root));
+        assert_eq!(collect_state(&fs), expected);
+    }
+
+    #[test]
+    fn stale_checkpoint_parallel_batch_replay_matches_full_recovery() {
+        for mode in [HashIndexMode::Full, HashIndexMode::Recent] {
+            let dir = TestDir::new("stale-batch");
+            let cfg = test_cfg(dir.0.clone(), mode, 32);
+            let mut fs = FlatState::create(cfg.clone()).unwrap();
+
+            let mut expected = BTreeMap::new();
+            let base: Vec<(Key, Option<Vec<u8>>)> = (0..100u32)
+                .map(|i| {
+                    let k = key_for(i);
+                    let v = val_for(1, i);
+                    expected.insert(k, v.clone());
+                    (k, Some(v))
+                })
+                .collect();
+            fs.apply_ledger(1, &[], &base).unwrap();
+            // Write a checkpoint at seq 1, then advance 75 ledgers (> REPLAY_BATCH = 64).
+            fs.checkpoint().unwrap();
+
+            for seq in 2..=76u32 {
+                let mut batch = Vec::new();
+                for j in 0..8u32 {
+                    let id = (seq * 7 + j) % 250;
+                    let k = key_for(id);
+                    if j == 0 && expected.contains_key(&k) {
+                        expected.remove(&k);
+                        batch.push((k, None));
+                    } else {
+                        let v = val_for(seq, id);
+                        expected.insert(k, v.clone());
+                        batch.push((k, Some(v)));
+                    }
+                }
+                fs.apply_ledger(seq, &[], &batch).unwrap();
+            }
+            let expected_root = fs.root_hash();
+            // Drop without checkpointing to exercise stale-checkpoint parallel batch replay.
+            drop(fs);
+
+            let replayed = FlatState::open(cfg.clone()).unwrap();
+            let rr = replayed.recovery_report().clone();
+            assert!(!rr.rebuilt_from_log);
+            assert_eq!(rr.checkpoint_seq, Some(1));
+            assert_eq!(rr.replayed_ledgers, 75);
+            assert_eq!(replayed.latest_seq(), 76);
+            assert_eq!(replayed.root_hash(), expected_root);
+            assert_eq!(replayed.retained_range(), Some((45, 76)));
+            assert!(replayed.node_by_hash(&expected_root).unwrap().is_some());
+            assert_eq!(collect_state(&replayed), expected);
+            replayed.verify_all().unwrap();
+            drop(replayed);
+
+            // Compare against full log recovery.
+            std::fs::remove_file(dir.0.join(CHECKPOINT_FILE)).unwrap();
+            let rebuilt = FlatState::open(cfg).unwrap();
+            assert!(rebuilt.recovery_report().rebuilt_from_log);
+            assert_eq!(rebuilt.latest_seq(), 76);
+            assert_eq!(rebuilt.root_hash(), expected_root);
+            assert_eq!(collect_state(&rebuilt), expected);
+            rebuilt.verify_all().unwrap();
+        }
     }
 }

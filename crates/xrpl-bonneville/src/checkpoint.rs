@@ -16,10 +16,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::arena::{Arena, SlabMeta};
+use rayon::prelude::*;
+
+use crate::arena::{Arena, Slab, SlabMeta, NIL};
 use crate::error::FlatStateError;
 use crate::journal::{sync_dir, FLAG_RANGE_DROPPED, FLAG_UNDO_DROPPED, KIND_BULK_START};
 use crate::log::Loc;
@@ -32,6 +35,20 @@ const MAGIC: &[u8; 8] = b"XFSCKPT1";
 const END: &[u8; 8] = b"XFSCKEND";
 const FORMAT: u32 = 1;
 const MAX_META: u64 = 1 << 32;
+/// Entries per chunk in `Arena::leaves` (`1 << LEAF_CHUNK_SHIFT`).
+const LEAF_CHUNK_ENTRIES: usize = 1 << 10;
+/// Entries per chunk in `Arena::inner` (`1 << INNER_CHUNK_SHIFT`).
+const INNER_CHUNK_ENTRIES: usize = 1 << 8;
+/// Bit shift of the inner slab class inside a 32-bit inner node reference.
+const CLASS_SHIFT: u32 = 28;
+/// Target byte size of one parallel `pread` + CRC32C batch when loading a checkpoint.
+const LOAD_SUB_BATCH_BYTES: usize = 1 << 20;
+/// Maximum number of parallel 1 MiB sub-batches kept in RAM at once while streaming into slabs.
+const LOAD_SUPER_BATCH_SUBS: usize = 32;
+/// Number of inner node indices checked per parallel validation task.
+const VALIDATE_BLOCK: u32 = 4096;
+/// Buffer size for writing `checkpoint.bin`.
+const WRITE_BUF_BYTES: usize = 4 << 20;
 
 /// Segment bookkeeping stored in a checkpoint.
 #[derive(Clone, Copy, Debug)]
@@ -174,70 +191,287 @@ pub(crate) fn load(dir: &Path) -> Result<Option<Loaded>, FlatStateError> {
         Err(e) => return Err(e.into()),
     };
     let file_bytes = file.metadata()?.len();
-    // Small buffer: chunk-sized reads go straight into the arena.
-    let mut r = BufReader::with_capacity(64 << 10, file);
-    Ok(read_checkpoint(&mut r, file_bytes))
+    Ok(read_checkpoint_file(&file, file_bytes))
 }
 
-fn read_checkpoint(r: &mut impl Read, file_bytes: u64) -> Option<Loaded> {
+#[derive(Clone, Copy)]
+struct SubBatch {
+    file_off: u64,
+    start_chunk: usize,
+    end_chunk: usize,
+    total_bytes: usize,
+}
+
+#[inline]
+fn used_chunk_bytes(chunk_idx: usize, slab_len: u32, per: usize, entry: usize) -> usize {
+    let before = chunk_idx * per;
+    (slab_len as usize).saturating_sub(before).min(per) * entry
+}
+
+/// Streams verified chunks of one slab from `file`, loading up to
+/// [`LOAD_SUPER_BATCH_SUBS`] sub-batches in parallel via `pread` + CRC32C.
+struct ParallelSlabReader<'a> {
+    file: &'a File,
+    slab_len: u32,
+    per: usize,
+    entry: usize,
+    batches: Vec<SubBatch>,
+    next_batch: usize,
+    buffers: Vec<Vec<u8>>,
+    buf_idx: usize,
+    pos: usize,
+}
+
+impl<'a> ParallelSlabReader<'a> {
+    fn new(file: &'a File, slab_start: u64, slab_len: u32, per: usize, entry: usize) -> Self {
+        let n_chunks = (slab_len as usize).div_ceil(per);
+        let mut batches = Vec::new();
+        let mut off = slab_start;
+        let mut start = 0usize;
+        let mut acc = 0usize;
+        let mut batch_off = off;
+        for i in 0..n_chunks {
+            let chunk_total = used_chunk_bytes(i, slab_len, per, entry) + 4;
+            if acc > 0 && acc + chunk_total > LOAD_SUB_BATCH_BYTES {
+                batches.push(SubBatch {
+                    file_off: batch_off,
+                    start_chunk: start,
+                    end_chunk: i,
+                    total_bytes: acc,
+                });
+                start = i;
+                batch_off = off;
+                acc = 0;
+            }
+            acc += chunk_total;
+            off += chunk_total as u64;
+        }
+        if start < n_chunks {
+            batches.push(SubBatch {
+                file_off: batch_off,
+                start_chunk: start,
+                end_chunk: n_chunks,
+                total_bytes: acc,
+            });
+        }
+        Self {
+            file,
+            slab_len,
+            per,
+            entry,
+            batches,
+            next_batch: 0,
+            buffers: Vec::new(),
+            buf_idx: 0,
+            pos: 0,
+        }
+    }
+
+    fn refill(&mut self) -> Result<(), ()> {
+        let end = (self.next_batch + LOAD_SUPER_BATCH_SUBS).min(self.batches.len());
+        let slice = &self.batches[self.next_batch..end];
+        let file = self.file;
+        let slab_len = self.slab_len;
+        let per = self.per;
+        let entry = self.entry;
+        let load_one = |b: &SubBatch| -> Result<Vec<u8>, ()> {
+            let mut buf = vec![0u8; b.total_bytes];
+            file.read_exact_at(&mut buf, b.file_off).map_err(|_| ())?;
+            let mut pos = 0usize;
+            for c in b.start_chunk..b.end_chunk {
+                let used = used_chunk_bytes(c, slab_len, per, entry);
+                if crc32c::crc32c(&buf[pos..pos + used]) != le_u32(&buf[pos + used..pos + used + 4])
+                {
+                    return Err(());
+                }
+                pos += used + 4;
+            }
+            Ok(buf)
+        };
+        let buffers = if slice.len() > 1 {
+            slice
+                .par_iter()
+                .map(load_one)
+                .collect::<Result<Vec<_>, ()>>()?
+        } else {
+            slice.iter().map(load_one).collect::<Result<Vec<_>, ()>>()?
+        };
+        self.next_batch = end;
+        self.buffers = buffers;
+        self.buf_idx = 0;
+        self.pos = 0;
+        Ok(())
+    }
+
+    fn fill_chunk(&mut self, dst: &mut [u8]) -> Result<(), ()> {
+        if self.buf_idx >= self.buffers.len() {
+            self.refill()?;
+        }
+        let buf = &self.buffers[self.buf_idx];
+        let end = self.pos + dst.len();
+        if end + 4 > buf.len() {
+            return Err(());
+        }
+        dst.copy_from_slice(&buf[self.pos..end]);
+        self.pos = end + 4;
+        if self.pos == buf.len() {
+            self.buf_idx += 1;
+            self.pos = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Parallel version of [`Arena::validate_restored`] across all slabs and inner node blocks.
+fn validate_restored_par(arena: &Arena) -> bool {
+    let all_slabs: [&Slab; 17] = [
+        &arena.leaves,
+        &arena.inner[0],
+        &arena.inner[1],
+        &arena.inner[2],
+        &arena.inner[3],
+        &arena.inner[4],
+        &arena.inner[5],
+        &arena.inner[6],
+        &arena.inner[7],
+        &arena.inner[8],
+        &arena.inner[9],
+        &arena.inner[10],
+        &arena.inner[11],
+        &arena.inner[12],
+        &arena.inner[13],
+        &arena.inner[14],
+        &arena.inner[15],
+    ];
+    if !all_slabs.par_iter().all(|s| s.validate_free_list()) {
+        return false;
+    }
+    let mut blocks: Vec<(usize, u32, u32)> = Vec::new();
+    for (class, slab) in arena.inner.iter().enumerate() {
+        let len = slab.len();
+        let mut start = 0u32;
+        while start < len {
+            let end = start.saturating_add(VALIDATE_BLOCK).min(len);
+            blocks.push((class, start, end));
+            start = end;
+        }
+    }
+    blocks.into_par_iter().all(|(class, start, end)| {
+        let slab = &arena.inner[class];
+        let expected_children = (class + 1) as u32;
+        let class_bits = (class as u32) << CLASS_SHIFT;
+        for idx in start..end {
+            if slab.is_free(idx) {
+                continue;
+            }
+            let view = arena.inner(class_bits | idx);
+            let mask = view.mask();
+            let leaf_mask = view.leaf_mask();
+            if mask.count_ones() != expected_children || (leaf_mask & !mask) != 0 {
+                return false;
+            }
+            let mut bits = mask;
+            let mut i = 0usize;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                let bit = 1u16 << b;
+                let c = view.child(i);
+                i += 1;
+                if leaf_mask & bit != 0 {
+                    if !arena.is_valid_leaf_ref(c) {
+                        return false;
+                    }
+                } else if !arena.is_valid_inner_ref(c) {
+                    return false;
+                }
+                bits &= bits - 1;
+            }
+        }
+        true
+    })
+}
+
+fn read_checkpoint_file(file: &File, file_bytes: u64) -> Option<Loaded> {
+    if file_bytes < 16 + 4 + 8 {
+        return None;
+    }
     let mut head = [0u8; 16];
-    r.read_exact(&mut head).ok()?;
+    file.read_exact_at(&mut head, 0).ok()?;
     if &head[..8] != MAGIC {
         return None;
     }
     let meta_len = le_u64(&head[8..16]);
-    if meta_len > MAX_META || meta_len > file_bytes {
+    if meta_len > MAX_META || 16u64.checked_add(meta_len)?.checked_add(4 + 8)? > file_bytes {
         return None;
     }
-    let mut meta_bytes = vec![0u8; meta_len as usize];
-    r.read_exact(&mut meta_bytes).ok()?;
-    let mut crc = [0u8; 4];
-    r.read_exact(&mut crc).ok()?;
-    if crc32c::crc32c(&meta_bytes) != le_u32(&crc) {
+    let meta_len_usize = usize::try_from(meta_len).ok()?;
+    let mut meta_and_crc = vec![0u8; meta_len_usize + 4];
+    file.read_exact_at(&mut meta_and_crc, 16).ok()?;
+    let (meta_bytes, crc) = meta_and_crc.split_at(meta_len_usize);
+    if crc32c::crc32c(meta_bytes) != le_u32(crc) {
         return None;
     }
-    let meta = decode_meta(&meta_bytes)?;
+    let meta = decode_meta(meta_bytes)?;
 
     let mut arena = Arena::new();
+    let mut off = 16u64 + meta_len + 4;
+    let mut slab_starts = [0u64; 17];
     {
-        let mut slabs: Vec<&mut crate::arena::Slab> = Vec::with_capacity(17);
+        let mut slabs: Vec<&mut Slab> = Vec::with_capacity(17);
         slabs.push(&mut arena.leaves);
         slabs.extend(arena.inner.iter_mut());
-        for (slab, m) in slabs.into_iter().zip(&meta.slabs) {
+        for (slab_idx, (slab, m)) in slabs.iter().zip(&meta.slabs).enumerate() {
             if m.entry != slab.meta().entry || m.free_count > m.len {
                 return None;
             }
-            if m.free_head != crate::arena::NIL && m.free_head >= m.len {
+            if m.free_head != NIL && m.free_head >= m.len {
                 return None;
             }
             // Guard against absurd lengths before allocating.
-            if u64::from(m.len) * u64::from(m.entry) > file_bytes {
+            if u64::from(m.len).checked_mul(u64::from(m.entry))? > file_bytes {
                 return None;
             }
-            slab.restore(*m, |buf| {
-                r.read_exact(buf).map_err(|_| ())?;
-                let mut crc = [0u8; 4];
-                r.read_exact(&mut crc).map_err(|_| ())?;
-                if crc32c::crc32c(buf) == le_u32(&crc) {
-                    Ok(())
-                } else {
-                    Err(())
-                }
-            })
-            .ok()?;
+            slab_starts[slab_idx] = off;
+            let per = if slab_idx == 0 {
+                LEAF_CHUNK_ENTRIES
+            } else {
+                INNER_CHUNK_ENTRIES
+            };
+            let n_chunks = (m.len as usize).div_ceil(per);
+            let entry = m.entry as usize;
+            for i in 0..n_chunks {
+                let used = used_chunk_bytes(i, m.len, per, entry) as u64;
+                off = off.checked_add(used)?.checked_add(4)?;
+            }
+        }
+        if off.checked_add(8)? > file_bytes {
+            return None;
+        }
+        // Fail fast if the end marker is missing or corrupt before reading slab data.
+        let mut end = [0u8; 8];
+        file.read_exact_at(&mut end, off).ok()?;
+        if &end != END {
+            return None;
+        }
+
+        for (slab_idx, (slab, m)) in slabs.into_iter().zip(&meta.slabs).enumerate() {
+            let per = if slab_idx == 0 {
+                LEAF_CHUNK_ENTRIES
+            } else {
+                INNER_CHUNK_ENTRIES
+            };
+            let mut reader =
+                ParallelSlabReader::new(file, slab_starts[slab_idx], m.len, per, m.entry as usize);
+            slab.restore(*m, |buf| reader.fill_chunk(buf)).ok()?;
         }
     }
-    let mut end = [0u8; 8];
-    r.read_exact(&mut end).ok()?;
-    if &end != END {
+
+    if !validate_restored_par(&arena) {
         return None;
     }
-    if !arena.validate_restored() {
-        return None;
-    }
-    for v in &meta.versions {
-        if v.root != crate::arena::NIL && !arena.is_valid_inner_ref(v.root) {
-            return None;
+    let versions_ok = meta.versions.par_iter().all(|v| {
+        if v.root != NIL && !arena.is_valid_inner_ref(v.root) {
+            return false;
         }
         if !v
             .garbage_inner
@@ -245,16 +479,15 @@ fn read_checkpoint(r: &mut impl Read, file_bytes: u64) -> Option<Loaded> {
             .chain(v.created_inner.iter())
             .all(|&n| arena.is_valid_inner_ref(n))
         {
-            return None;
+            return false;
         }
-        if !v
-            .garbage_leaf
+        v.garbage_leaf
             .iter()
             .chain(v.created_leaf.iter())
             .all(|&l| arena.is_valid_leaf_ref(l))
-        {
-            return None;
-        }
+    });
+    if !versions_ok {
+        return None;
     }
     Some(Loaded {
         arena,
@@ -267,6 +500,23 @@ fn read_checkpoint(r: &mut impl Read, file_bytes: u64) -> Option<Loaded> {
 }
 
 impl FlatState {
+    /// Cleanly shuts down the store by writing a checkpoint at the latest
+    /// committed ledger (if any) and flushing all data to disk, so the next
+    /// [`FlatState::open`] loads the checkpoint directly with zero journal
+    /// replay.
+    ///
+    /// Dropping `FlatState` without calling `close` remains crash-safe; `open`
+    /// will replay any ledgers after the last checkpoint or rebuild from the
+    /// object log.
+    pub fn close(mut self) -> Result<(), FlatStateError> {
+        if !self.versions.is_empty() && self.checkpoint_seq != Some(self.latest_seq()) {
+            self.checkpoint()?;
+        } else if self.durable() {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
     /// Writes a checkpoint of the in-RAM tree (all retained versions) at the
     /// latest committed ledger, then prunes the journal to the retention
     /// window. Runs automatically every `checkpoint_every` ledgers, after
@@ -301,20 +551,47 @@ impl FlatState {
             .create(true)
             .truncate(true)
             .open(&tmp)?;
-        // Small buffer: chunk-sized writes go straight to the file.
-        let mut w = BufWriter::with_capacity(64 << 10, file);
+        let mut w = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
         let meta = encode_meta(self, exclude_segs);
+        let slabs: [&Slab; 17] = [
+            &self.arena.leaves,
+            &self.arena.inner[0],
+            &self.arena.inner[1],
+            &self.arena.inner[2],
+            &self.arena.inner[3],
+            &self.arena.inner[4],
+            &self.arena.inner[5],
+            &self.arena.inner[6],
+            &self.arena.inner[7],
+            &self.arena.inner[8],
+            &self.arena.inner[9],
+            &self.arena.inner[10],
+            &self.arena.inner[11],
+            &self.arena.inner[12],
+            &self.arena.inner[13],
+            &self.arena.inner[14],
+            &self.arena.inner[15],
+        ];
+        // Precompute all chunk CRC32C checksums in parallel across all cores.
+        let chunk_crcs: Vec<Vec<u32>> = slabs
+            .par_iter()
+            .map(|slab| {
+                (0..slab.chunk_count())
+                    .into_par_iter()
+                    .map(|i| crc32c::crc32c(slab.used_chunk(i)))
+                    .collect()
+            })
+            .collect();
         w.write_all(MAGIC)?;
         w.write_all(&(meta.len() as u64).to_le_bytes())?;
         w.write_all(&meta)?;
         w.write_all(&crc32c::crc32c(&meta).to_le_bytes())?;
         let mut total = 16 + meta.len() as u64 + 4;
-        let slabs = std::iter::once(&self.arena.leaves).chain(self.arena.inner.iter());
-        for slab in slabs {
-            for i in 0..slab.chunk_count() {
+        for (slab, crcs) in slabs.iter().zip(&chunk_crcs) {
+            for (i, &crc) in crcs.iter().enumerate() {
                 let chunk = slab.used_chunk(i);
                 w.write_all(chunk)?;
-                w.write_all(&crc32c::crc32c(chunk).to_le_bytes())?;
+                w.write_all(&crc.to_le_bytes())?;
                 total += chunk.len() as u64 + 4;
             }
         }
