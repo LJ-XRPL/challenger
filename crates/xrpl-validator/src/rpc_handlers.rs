@@ -1,0 +1,723 @@
+//! On-loop JSON-RPC and [`NodeCommand`] handlers for [`NodeRuntime`].
+
+use serde_json::{json, Value};
+use xrpl_codec::{deserialize, sf, stobject_to_json, transaction_id};
+use xrpl_consensus::ConsensusPhase;
+use xrpl_crypto::{AccountId, Hash256};
+use xrpl_nodestore::LedgerSnapshot;
+use xrpl_overlay::messages::{TMTransaction, TransactionStatus};
+use xrpl_tx_engine::flags::{
+    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
+    LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
+};
+use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TER};
+
+use crate::error::{RpcError, ValidatorError};
+use crate::handle::NodeCommand;
+use crate::node::{tx_account_seq, NodeRuntime, MAX_OPEN_TXS};
+
+impl NodeRuntime {
+    pub(crate) async fn handle_command(&mut self, cmd: NodeCommand) {
+        match cmd {
+            NodeCommand::ServerInfo(reply) => {
+                let _ = reply.send(Ok(self.build_server_info().await));
+            }
+            NodeCommand::ServerState(reply) => {
+                let _ = reply.send(Ok(self.build_server_state().await));
+            }
+            NodeCommand::ConsensusInfo(reply) => {
+                let _ = reply.send(Ok(self.build_consensus_info()));
+            }
+            NodeCommand::Fee(reply) => {
+                let _ = reply.send(Ok(self.build_fee_rpc()));
+            }
+            NodeCommand::Telemetry(reply) => {
+                let snap = self.build_telemetry().await;
+                let _ = reply.send(snap);
+            }
+            NodeCommand::Ledger { params, reply } => {
+                let _ = reply.send(self.handle_ledger_rpc(&params));
+            }
+            NodeCommand::LedgerCurrent(reply) => {
+                let _ = reply.send(Ok(json!({
+                    "status": "success",
+                    "ledger_current_index": self.open_view.seq(),
+                })));
+            }
+            NodeCommand::LedgerData { params, reply } => {
+                let result =
+                    self.resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, open, _)| {
+                            if open {
+                                return Err(RpcError::lgr_not_found(
+                                    "ledger_data requires a closed ledger",
+                                ));
+                            }
+                            crate::history_rpc::ledger_data(&snap, &params)
+                        });
+                let _ = reply.send(result);
+            }
+            NodeCommand::LedgerEntry { params, reply } => {
+                let result = self
+                    .resolve_target_ledger(&params, "validated")
+                    .and_then(|(snap, _, _)| crate::history_rpc::ledger_entry(&snap, &params));
+                let _ = reply.send(result);
+            }
+            NodeCommand::Tx { params, reply } => {
+                let _ = reply.send(crate::history_rpc::tx_lookup(&mut self.ledger_mgr, &params));
+            }
+            NodeCommand::AccountTx { params, reply } => {
+                let _ = reply.send(crate::history_rpc::account_tx(
+                    &mut self.ledger_mgr,
+                    &params,
+                ));
+            }
+            NodeCommand::AccountInfo { params, reply } => {
+                let _ = reply.send(self.handle_account_info_rpc(&params));
+            }
+            NodeCommand::AccountObjects { params, reply } => {
+                let result = self
+                    .resolve_target_ledger(&params, "validated")
+                    .and_then(|(snap, _, _)| crate::history_rpc::account_objects(&snap, &params));
+                let _ = reply.send(result);
+            }
+            NodeCommand::AccountLines { params, reply } => {
+                let result = self
+                    .resolve_target_ledger(&params, "validated")
+                    .and_then(|(snap, _, _)| crate::history_rpc::account_lines(&snap, &params));
+                let _ = reply.send(result);
+            }
+            NodeCommand::BookOffers { params, reply } => {
+                let result = self
+                    .resolve_target_ledger(&params, "validated")
+                    .and_then(|(snap, _, _)| crate::history_rpc::book_offers(&snap, &params));
+                let _ = reply.send(result);
+            }
+            NodeCommand::Submit { params, reply } => {
+                let res = if self.bootstrap.is_some() {
+                    Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
+                } else {
+                    self.handle_submit_rpc(&params).await
+                };
+                let _ = reply.send(res);
+            }
+            NodeCommand::Feature { params, reply } => {
+                let _ = reply.send(self.handle_feature_rpc(&params));
+            }
+            NodeCommand::ConnectPeer { addr, reply } => {
+                let res = self
+                    .overlay
+                    .connect(addr)
+                    .await
+                    .map_err(ValidatorError::from);
+                let _ = reply.send(res);
+            }
+        }
+    }
+
+    async fn build_server_info(&mut self) -> Value {
+        let peers = self.overlay.peer_count().await;
+        let (val_seq, val_hash) = self.ledger_mgr.validated();
+        let val_header = self.ledger_mgr.get_header(&val_hash);
+        let close_time = val_header.as_ref().map_or(0, |h| h.close_time);
+        let fees = self.ledger_mgr.fees();
+        let cinfo = self.engine.consensus_info();
+
+        let server_state = self.server_state_str(peers, val_seq);
+
+        let pubkey_validator = self
+            .cfg
+            .validator_keys
+            .as_ref()
+            .map(|vk| vk.public_key.to_base58())
+            .or_else(|| {
+                if self.cfg.standalone {
+                    Some(self.cfg.node_public_key.to_base58())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "none".to_owned());
+
+        let mut info = json!({
+            "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
+            "complete_ledgers": self.ledger_mgr.complete_ledgers(),
+            "hostid": "xrpl-validator",
+            "io_latency_ms": 0,
+            "last_close": {
+                "converge_time_s": (cinfo.prev_round_ms as f64) / 1000.0,
+                "proposers": cinfo.peer_proposals,
+            },
+            "peers": peers,
+            "pubkey_node": self.cfg.node_public_key.to_base58(),
+            "pubkey_validator": pubkey_validator,
+            "server_state": server_state,
+            "uptime": self.boot_instant.elapsed().as_secs(),
+            "validated_ledger": {
+                "age": self.now_s().saturating_sub(close_time),
+                "base_fee_xrp": (fees.base_drops as f64) / 1_000_000.0,
+                "close_time": close_time,
+                "hash": val_hash.to_string(),
+                "reserve_base_xrp": (fees.reserve_base_drops as f64) / 1_000_000.0,
+                "reserve_inc_xrp": (fees.reserve_increment_drops as f64) / 1_000_000.0,
+                "seq": val_seq,
+            },
+            "validation_quorum": self.engine.validation_tracker().quorum(),
+            "quorum": self.engine.validation_tracker().quorum(),
+        });
+        if let Some(nid) = self.cfg.network_id {
+            if let Some(obj) = info.as_object_mut() {
+                obj.insert("network_id".to_owned(), json!(nid));
+            }
+        }
+
+        json!({
+            "status": "success",
+            "info": info,
+        })
+    }
+
+    async fn build_server_state(&mut self) -> Value {
+        let peers = self.overlay.peer_count().await;
+        let (val_seq, val_hash) = self.ledger_mgr.validated();
+        let val_header = self.ledger_mgr.get_header(&val_hash);
+        let close_time = val_header.as_ref().map_or(0, |h| h.close_time);
+        let fees = self.ledger_mgr.fees();
+        let cinfo = self.engine.consensus_info();
+        let server_state = self.server_state_str(peers, val_seq);
+
+        let mut state = json!({
+            "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
+            "complete_ledgers": self.ledger_mgr.complete_ledgers(),
+            "io_latency_ms": 0,
+            "last_close": {
+                "converge_time": cinfo.prev_round_ms,
+                "proposers": cinfo.peer_proposals,
+            },
+            "load_base": 256,
+            "load_factor": 256,
+            "peers": peers,
+            "pubkey_node": self.cfg.node_public_key.to_base58(),
+            "server_state": server_state,
+            "uptime": self.boot_instant.elapsed().as_secs(),
+            "validated_ledger": {
+                "base_fee": fees.base_drops,
+                "close_time": close_time,
+                "hash": val_hash.to_string(),
+                "reserve_base": fees.reserve_base_drops,
+                "reserve_inc": fees.reserve_increment_drops,
+                "seq": val_seq,
+            },
+            "validation_quorum": self.engine.validation_tracker().quorum(),
+        });
+        if let Some(nid) = self.cfg.network_id {
+            if let Some(obj) = state.as_object_mut() {
+                obj.insert("network_id".to_owned(), json!(nid));
+            }
+        }
+        json!({
+            "status": "success",
+            "state": state,
+        })
+    }
+
+    fn build_fee_rpc(&self) -> Value {
+        let m = self.tx_queue.metrics(&self.open_view);
+        json!({
+            "status": "success",
+            "current_ledger_size": m.current_ledger_size.to_string(),
+            "current_queue_size": m.current_queue_size.to_string(),
+            "expected_ledger_size": m.expected_ledger_size.to_string(),
+            "max_queue_size": m.max_queue_size.to_string(),
+            "ledger_current_index": self.open_view.seq(),
+            "drops": {
+                "base_fee": m.base_fee.to_string(),
+                "median_fee": m.median_fee.to_string(),
+                "minimum_fee": m.minimum_fee.to_string(),
+                "open_ledger_fee": m.open_ledger_fee.to_string(),
+            },
+            "levels": {
+                "median_level": m.median_level.to_string(),
+                "minimum_level": m.minimum_level.to_string(),
+                "open_ledger_level": m.open_ledger_level.to_string(),
+                "reference_level": m.reference_level.to_string(),
+            },
+        })
+    }
+
+    pub(crate) fn build_consensus_info(&self) -> Value {
+        let cinfo = self.engine.consensus_info();
+        let (val_seq, _) = self.ledger_mgr.validated();
+        json!({
+            "status": "success",
+            "info": {
+                "phase": cinfo.phase.to_string(),
+                "mode": cinfo.mode.to_string(),
+                "proposing": cinfo.proposing,
+                "proposers": cinfo.peer_proposals,
+                "peer_proposals": cinfo.peer_proposals,
+                "previous_proposers": cinfo.prev_proposers,
+                "synched": cinfo.synched,
+                "validating": cinfo.proposing && cinfo.synched,
+                "ledger_seq": cinfo.ledger_seq,
+                "prev_ledger_hash": cinfo.prev_ledger_hash.to_string(),
+                "propose_seq": cinfo.propose_seq,
+                "disputed_txs": cinfo.disputed_txs,
+                "close_granularity": cinfo.close_resolution,
+                "close_resolution": cinfo.close_resolution,
+                "have_time_consensus": cinfo.have_time_consensus,
+                "converge_percent": cinfo.converge_percent,
+                "previous_mseconds": cinfo.prev_round_ms,
+                "validated_ledger_seq": val_seq,
+            }
+        })
+    }
+
+    fn resolve_target_ledger(
+        &mut self,
+        params: &Value,
+        default_label: &str,
+    ) -> Result<(LedgerSnapshot, bool, bool), RpcError> {
+        let has_hash = params.get("ledger_hash").is_some();
+        let has_index = params.get("ledger_index").is_some();
+        if has_hash && has_index {
+            return Err(RpcError::invalid_params(
+                "cannot specify both ledger_hash and ledger_index",
+            ));
+        }
+
+        if let Some(hash_val) = params.get("ledger_hash") {
+            let hash_str = hash_val
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("ledger_hash must be a string"))?;
+            let hash: Hash256 = hash_str
+                .parse()
+                .map_err(|_| RpcError::invalid_params("malformed ledger_hash"))?;
+            let snap = self
+                .ledger_mgr
+                .get_snapshot(&hash)
+                .map_err(|e| RpcError::lgr_not_found(e.to_string()))?
+                .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
+            let validated = snap.header.validated;
+            return Ok((snap, false, validated));
+        }
+
+        let idx_val = params.get("ledger_index");
+        match idx_val {
+            None => self.resolve_shortcut(default_label),
+            Some(Value::String(s)) => {
+                if let Ok(seq) = s.parse::<u32>() {
+                    self.resolve_seq_snapshot(seq)
+                } else {
+                    self.resolve_shortcut(s)
+                }
+            }
+            Some(Value::Number(num)) => {
+                if let Some(seq_u64) = num.as_u64() {
+                    let seq = u32::try_from(seq_u64).map_err(|_| {
+                        RpcError::lgr_idx_malformed("ledger_index out of u32 range")
+                    })?;
+                    self.resolve_seq_snapshot(seq)
+                } else {
+                    Err(RpcError::lgr_idx_malformed("ledger_index must be >= 0"))
+                }
+            }
+            Some(_) => Err(RpcError::lgr_idx_malformed("invalid ledger_index type")),
+        }
+    }
+
+    fn resolve_shortcut(
+        &mut self,
+        shortcut: &str,
+    ) -> Result<(LedgerSnapshot, bool, bool), RpcError> {
+        match shortcut {
+            "validated" => {
+                let snap = self
+                    .ledger_mgr
+                    .validated_snapshot()
+                    .map_err(|e| RpcError::lgr_not_found(e.to_string()))?;
+                Ok((snap, false, true))
+            }
+            "closed" => {
+                let snap = self
+                    .ledger_mgr
+                    .lcl_snapshot()
+                    .map_err(|e| RpcError::lgr_not_found(e.to_string()))?;
+                let validated = snap.header.validated;
+                Ok((snap, false, validated))
+            }
+            "current" => {
+                let snap = LedgerSnapshot {
+                    header: self.open_view.header().clone(),
+                    state_map: self.open_view.state_map().clone(),
+                    tx_map: self.open_view.tx_map().clone(),
+                };
+                Ok((snap, true, false))
+            }
+            _ => Err(RpcError::lgr_idx_malformed(format!(
+                "unknown ledger_index `{shortcut}`"
+            ))),
+        }
+    }
+
+    fn resolve_seq_snapshot(&mut self, seq: u32) -> Result<(LedgerSnapshot, bool, bool), RpcError> {
+        if seq == 0 {
+            return Err(RpcError::lgr_idx_malformed("ledger_index 0 is invalid"));
+        }
+        let snap = self
+            .ledger_mgr
+            .get_snapshot_by_seq(seq)
+            .map_err(|e| RpcError::lgr_not_found(e.to_string()))?
+            .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
+        let validated = snap.header.validated;
+        Ok((snap, false, validated))
+    }
+
+    fn handle_ledger_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let (snap, is_open, validated) = self.resolve_target_ledger(params, "current")?;
+        let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
+        let transactions = full
+            || params
+                .get("transactions")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let expand = full
+            || params
+                .get("expand")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let accounts = full
+            || params
+                .get("accounts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let binary = params
+            .get("binary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let seq = snap.header.ledger_seq;
+        let hash_hex = hex::encode_upper(snap.header.hash);
+
+        let mut ledger_map = serde_json::Map::new();
+        ledger_map.insert(
+            "account_hash".to_owned(),
+            Value::String(hex::encode_upper(snap.header.account_hash)),
+        );
+        ledger_map.insert("close_flags".to_owned(), json!(snap.header.close_flags));
+        ledger_map.insert("close_time".to_owned(), json!(snap.header.close_time));
+        ledger_map.insert(
+            "close_time_resolution".to_owned(),
+            json!(snap.header.close_time_resolution),
+        );
+        ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
+        ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
+        ledger_map.insert("ledger_index".to_owned(), json!(seq));
+        ledger_map.insert(
+            "parent_close_time".to_owned(),
+            json!(snap.header.parent_close_time),
+        );
+        ledger_map.insert(
+            "parent_hash".to_owned(),
+            Value::String(hex::encode_upper(snap.header.parent_hash)),
+        );
+        ledger_map.insert(
+            "total_coins".to_owned(),
+            Value::String(snap.header.drops.to_string()),
+        );
+        ledger_map.insert(
+            "transaction_hash".to_owned(),
+            Value::String(hex::encode_upper(snap.header.tx_hash)),
+        );
+
+        if transactions {
+            let mut txs_json = Vec::new();
+            for (key, payload) in snap.tx_map.iter() {
+                txs_json.push(crate::history_rpc::format_ledger_tx_entry(
+                    key,
+                    payload,
+                    snap.tx_map.kind(),
+                    seq,
+                    validated,
+                    expand,
+                    binary,
+                )?);
+            }
+            ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
+        }
+
+        if accounts {
+            let mut accts_json = Vec::new();
+            for (key, payload) in snap.state_map.iter() {
+                let key_hex = hex::encode_upper(key);
+                if !expand {
+                    accts_json.push(Value::String(key_hex));
+                } else if binary {
+                    accts_json.push(json!({
+                        "index": key_hex,
+                        "data": hex::encode_upper(payload),
+                    }));
+                } else {
+                    let sle =
+                        deserialize(payload).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+                    let mut sle_json =
+                        stobject_to_json(&sle).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+                    if let Some(m) = sle_json.as_object_mut() {
+                        m.insert("index".to_owned(), Value::String(key_hex));
+                    }
+                    accts_json.push(sle_json);
+                }
+            }
+            ledger_map.insert("accountState".to_owned(), Value::Array(accts_json));
+        }
+
+        let mut res = serde_json::Map::new();
+        res.insert("status".to_owned(), Value::String("success".to_owned()));
+        res.insert("validated".to_owned(), Value::Bool(validated));
+        if is_open {
+            res.insert("ledger_current_index".to_owned(), json!(seq));
+        } else {
+            res.insert("ledger_index".to_owned(), json!(seq));
+            res.insert("ledger_hash".to_owned(), Value::String(hash_hex));
+        }
+        res.insert("ledger".to_owned(), Value::Object(ledger_map));
+        Ok(Value::Object(res))
+    }
+
+    pub(crate) fn handle_account_info_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let acct_str = params
+            .get("account")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::act_malformed("Missing field 'account'."))?;
+        if acct_str.is_empty() {
+            return Err(RpcError::act_malformed("Malformed account."));
+        }
+        let account_id = AccountId::from_base58(acct_str)
+            .map_err(|_| RpcError::act_malformed("Account malformed."))?;
+
+        let (snap, is_open, validated) = self.resolve_target_ledger(params, "validated")?;
+        let rules = self
+            .ledger_mgr
+            .rules_for_snapshot(&snap)
+            .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+        let keylet = Keylet::account(&account_id);
+        let view = OpenView::from_maps(
+            snap.header.clone(),
+            snap.state_map,
+            snap.tx_map,
+            rules,
+            self.ledger_mgr.fees(),
+            is_open,
+        );
+        let sle = view
+            .read(&keylet)
+            .map_err(|e| RpcError::act_not_found(e.to_string()))?
+            .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+
+        let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+        let mut acct_data =
+            stobject_to_json(&sle).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+        if let Some(m) = acct_data.as_object_mut() {
+            m.insert("index".to_owned(), Value::String(keylet.key.to_string()));
+        }
+
+        let account_flags = json!({
+            "defaultRipple": (flags & LSF_DEFAULT_RIPPLE) != 0,
+            "depositAuth": (flags & LSF_DEPOSIT_AUTH) != 0,
+            "disableMasterKey": (flags & LSF_DISABLE_MASTER) != 0,
+            "disallowIncomingXRP": (flags & LSF_DISALLOW_XRP) != 0,
+            "globalFreeze": (flags & LSF_GLOBAL_FREEZE) != 0,
+            "noFreeze": (flags & LSF_NO_FREEZE) != 0,
+            "passwordSpent": (flags & LSF_PASSWORD_SPENT) != 0,
+            "requireAuthorization": (flags & LSF_REQUIRE_AUTH) != 0,
+            "requireDestinationTag": (flags & LSF_REQUIRE_DEST_TAG) != 0,
+        });
+
+        let mut res = serde_json::Map::new();
+        res.insert("status".to_owned(), Value::String("success".to_owned()));
+        res.insert("account_data".to_owned(), acct_data);
+        res.insert("account_flags".to_owned(), account_flags);
+        res.insert("validated".to_owned(), Value::Bool(validated));
+        if is_open {
+            res.insert(
+                "ledger_current_index".to_owned(),
+                json!(snap.header.ledger_seq),
+            );
+        } else {
+            res.insert("ledger_index".to_owned(), json!(snap.header.ledger_seq));
+            res.insert(
+                "ledger_hash".to_owned(),
+                Value::String(hex::encode_upper(snap.header.hash)),
+            );
+        }
+
+        if params
+            .get("signer_lists")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let mut list = Vec::new();
+            if let Ok(Some(sl_sle)) = view.read(&Keylet::signers(&account_id)) {
+                if let Ok(sl_json) = stobject_to_json(&sl_sle) {
+                    list.push(sl_json);
+                }
+            }
+            res.insert("signer_lists".to_owned(), Value::Array(list));
+        }
+
+        Ok(Value::Object(res))
+    }
+
+    pub(crate) async fn handle_submit_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let tx_blob_hex = params
+            .get("tx_blob")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("Missing field 'tx_blob'."))?;
+        if tx_blob_hex.is_empty() || !tx_blob_hex.len().is_multiple_of(2) {
+            return Err(RpcError::invalid_params("Invalid tx_blob hex."));
+        }
+        let raw_tx = hex::decode(tx_blob_hex)
+            .map_err(|_| RpcError::invalid_params("Invalid hex in tx_blob."))?;
+        let tx_obj = deserialize(&raw_tx)
+            .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction: {e}")))?;
+        let tx_id = transaction_id(&tx_obj)
+            .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction ID: {e}")))?;
+        let mut tx_json = stobject_to_json(&tx_obj)
+            .map_err(|e| RpcError::invalid_transaction(format!("Invalid transaction JSON: {e}")))?;
+        if let Some(m) = tx_json.as_object_mut() {
+            m.insert("hash".to_owned(), Value::String(tx_id.to_string()));
+        }
+
+        let fail_hard = params
+            .get("fail_hard")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let apply_flags = if fail_hard {
+            ApplyFlags::FAIL_HARD
+        } else {
+            ApplyFlags::NONE
+        };
+
+        let is_open_phase = self.engine.phase() == ConsensusPhase::Open;
+        let apply_res = self
+            .admit_transaction(tx_id, &raw_tx, &tx_obj, apply_flags)
+            .map_err(|e| RpcError::invalid_transaction(format!("Execution error: {e}")))?;
+
+        let mut broadcast = false;
+        let mut kept = apply_res.ter == TER::TerQueued;
+        let enforce_fail_hard = fail_hard && !apply_res.ter.is_tes_success();
+        if apply_res.applied && !enforce_fail_hard && self.deferred_txs.len() < MAX_OPEN_TXS {
+            self.seen_txs.insert(tx_id);
+            self.held_txs.remove(&tx_id);
+            let (acct, seq_proxy) = tx_account_seq(&tx_obj);
+            self.deferred_txs
+                .insert(tx_id, (raw_tx.clone(), acct, seq_proxy));
+            if is_open_phase {
+                let _ = self.engine.submit_open_tx(raw_tx.clone());
+            }
+            kept = true;
+            let sent = self
+                .overlay
+                .broadcast_transaction(TMTransaction {
+                    raw_transaction: raw_tx.clone(),
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: Some(u64::from(self.now_s())),
+                    deferred: Some(false),
+                })
+                .await;
+            self.inc_tx("mtTRANSACTION", sent as u64);
+            broadcast = sent > 0;
+        } else if !fail_hard && !kept && apply_res.ter.is_ter_retry() {
+            if self.held_txs.len() < 1024 {
+                self.held_txs
+                    .entry(tx_id)
+                    .or_insert_with(|| (raw_tx.clone(), 6));
+            }
+            kept = self.held_txs.contains_key(&tx_id);
+        }
+
+        let accepted = apply_res.applied || broadcast || kept;
+        let (val_seq, _) = self.ledger_mgr.validated();
+        Ok(json!({
+            "status": "success",
+            "engine_result": apply_res.ter.token(),
+            "engine_result_code": apply_res.ter.code(),
+            "engine_result_message": apply_res.ter.human(),
+            "tx_json": tx_json,
+            "tx_blob": hex::encode_upper(&raw_tx),
+            "accepted": accepted,
+            "applied": apply_res.applied,
+            "broadcast": broadcast,
+            "queued": apply_res.ter == TER::TerQueued,
+            "kept": kept,
+            "validated_ledger_index": val_seq,
+        }))
+    }
+
+    fn handle_feature_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
+        if let Some(vetoed_val) = params.get("vetoed") {
+            if !vetoed_val.is_boolean() {
+                return Err(RpcError::invalid_params("'vetoed' must be a boolean"));
+            }
+            if params.get("feature").is_none() {
+                return Err(RpcError::invalid_params(
+                    "'vetoed' requires 'feature' parameter",
+                ));
+            }
+        }
+
+        let Some(feat_val) = params.get("feature") else {
+            let mut res = self.ledger_mgr.amendment_table().feature_json(true);
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("status".to_owned(), Value::String("success".to_owned()));
+            }
+            return Ok(res);
+        };
+
+        let feat_str = feat_val
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("'feature' must be a string"))?;
+
+        let state = self
+            .ledger_mgr
+            .amendment_table()
+            .get_state(feat_str)
+            .cloned()
+            .ok_or_else(|| RpcError::bad_feature(format!("Feature '{feat_str}' unknown.")))?;
+
+        if let Some(vetoed) = params.get("vetoed").and_then(Value::as_bool) {
+            let tbl = self.ledger_mgr.amendment_table_mut();
+            if vetoed {
+                tbl.apply_veto(state.id, state.name.as_deref());
+            } else {
+                let _ = tbl.apply_unveto(&state.id);
+            }
+        }
+
+        let updated = self
+            .ledger_mgr
+            .amendment_table()
+            .get_state(feat_str)
+            .cloned()
+            .unwrap_or(state);
+
+        let full_map = self.ledger_mgr.amendment_table().feature_json(true);
+        let id_hex = updated.id.to_string();
+        let entry = full_map
+            .get("features")
+            .and_then(|f| f.get(&id_hex))
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "name": updated.name,
+                    "supported": updated.supported,
+                    "enabled": updated.enabled,
+                })
+            });
+
+        let mut res = serde_json::Map::new();
+        res.insert("status".to_owned(), Value::String("success".to_owned()));
+        res.insert(id_hex, entry);
+        Ok(Value::Object(res))
+    }
+}

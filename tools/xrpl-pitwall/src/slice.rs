@@ -14,14 +14,14 @@ use xrpl_codec::{deserialize, deserialize_with_options, sf, STObject, Transactio
 use xrpl_crypto::Hash256;
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 use xrpl_tx_engine::amendments::{read_enabled_amendments, retired_amendment_ids, Rules};
-use xrpl_tx_engine::{ApplyFlags, FeeSettings, Keylet, OpenView, ReadView, TransactionEngine, TER};
+use xrpl_tx_engine::{ApplyFlags, FeeSettings, Keylet, OpenView, TransactionEngine, TER};
 
 use crate::error::PitwallError;
 use crate::repro::{
     replay_reproducer, save_reproducer, FixtureProvenance, ReplayOutcome, TxReproducer,
     PITWALL_SCHEMA_ID,
 };
-use crate::rpc::{RippledLedger, RippledRpcClient, RippledTx};
+use crate::rpc::{RippledLedger, RippledRpcClient};
 
 /// Configuration for [`PitwallReplayer`].
 #[derive(Debug, Clone, Default)]
@@ -816,8 +816,3 @@ fn extract_payment_book_hops(tx_obj: &STObject) -> Vec<(serde_json::Value, serde
 
     hops
 }
-
-#[allow(dead_code)]
-fn _assert_read_view_used<T: ReadView>(_v: &T) {}
-#[allow(dead_code)]
-fn _assert_rippled_tx_used(_t: &RippledTx) {}

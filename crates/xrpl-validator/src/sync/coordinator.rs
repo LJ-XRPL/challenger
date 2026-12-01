@@ -400,12 +400,6 @@ impl FetchHandle {
         self.events.recv().await
     }
 
-    /// Worker threads in the pool.
-    #[allow(dead_code)]
-    pub(crate) const fn worker_count(&self) -> usize {
-        self.workers
-    }
-
     /// Commands waiting for the coordinator.
     pub(crate) fn queued_commands(&self) -> usize {
         self.queued.load(Ordering::Acquire)

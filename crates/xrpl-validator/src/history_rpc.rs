@@ -82,6 +82,8 @@ impl AsRef<[u8]> for RawBytes<'_> {
     }
 }
 
+type LeafPage<'a> = (Vec<([u8; 32], RawBytes<'a>)>, bool);
+
 trait StateRead {
     fn header(&self) -> &LedgerHeader;
     fn validated(&self) -> bool;
@@ -91,7 +93,7 @@ trait StateRead {
         &self,
         after: Option<&[u8; 32]>,
         limit: usize,
-    ) -> Result<(Vec<([u8; 32], RawBytes<'_>)>, bool), ReadErr>;
+    ) -> Result<LeafPage<'_>, ReadErr>;
 
     fn get_sle(&self, key: &[u8; 32]) -> Result<Option<STObject>, ReadErr> {
         self.get_raw(key)?
@@ -891,7 +893,10 @@ pub(crate) fn account_info_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    unwrap_no_miss(account_info_read(&SnapshotView(header, snap, validated), params))
+    unwrap_no_miss(account_info_read(
+        &SnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Lock-free `ledger_data` served directly from an immutable Bonneville [`StateSnapshot`].
@@ -901,7 +906,10 @@ pub(crate) fn ledger_data_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    unwrap_no_miss(ledger_data_read(&SnapshotView(header, snap, validated), params))
+    unwrap_no_miss(ledger_data_read(
+        &SnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Lock-free `ledger_entry` served directly from an immutable Bonneville [`StateSnapshot`].
@@ -911,7 +919,10 @@ pub(crate) fn ledger_entry_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    unwrap_no_miss(ledger_entry_read(&SnapshotView(header, snap, validated), params))
+    unwrap_no_miss(ledger_entry_read(
+        &SnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Lock-free `account_objects` served directly from an immutable Bonneville [`StateSnapshot`].
@@ -921,7 +932,10 @@ pub(crate) fn account_objects_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    unwrap_no_miss(account_objects_read(&SnapshotView(header, snap, validated), params))
+    unwrap_no_miss(account_objects_read(
+        &SnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Lock-free `account_lines` served directly from an immutable Bonneville [`StateSnapshot`].
@@ -931,7 +945,10 @@ pub(crate) fn account_lines_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    unwrap_no_miss(account_lines_read(&SnapshotView(header, snap, validated), params))
+    unwrap_no_miss(account_lines_read(
+        &SnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Lock-free `book_offers` served directly from an immutable Bonneville [`StateSnapshot`].
@@ -941,7 +958,10 @@ pub(crate) fn book_offers_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    unwrap_no_miss(book_offers_read(&SnapshotView(header, snap, validated), params))
+    unwrap_no_miss(book_offers_read(
+        &SnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Pure-RAM cache-only `account_info`. Returns `None` on a cold-disk cache miss.
@@ -951,7 +971,10 @@ pub(crate) fn try_account_info_cached(
     validated: bool,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    into_cached(account_info_read(&CachedSnapshotView(header, snap, validated), params))
+    into_cached(account_info_read(
+        &CachedSnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Pure-RAM cache-only `ledger_data`. Returns `None` on a cold-disk cache miss.
@@ -961,7 +984,10 @@ pub(crate) fn try_ledger_data_cached(
     validated: bool,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    into_cached(ledger_data_read(&CachedSnapshotView(header, snap, validated), params))
+    into_cached(ledger_data_read(
+        &CachedSnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Pure-RAM cache-only `ledger_entry`. Returns `None` on a cold-disk cache miss.
@@ -971,7 +997,10 @@ pub(crate) fn try_ledger_entry_cached(
     validated: bool,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    into_cached(ledger_entry_read(&CachedSnapshotView(header, snap, validated), params))
+    into_cached(ledger_entry_read(
+        &CachedSnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 /// Pure-RAM cache-only `book_offers`. Returns `None` on a cold-disk cache miss.
@@ -981,7 +1010,10 @@ pub(crate) fn try_book_offers_cached(
     validated: bool,
     params: &Value,
 ) -> Option<Result<Value, RpcError>> {
-    into_cached(book_offers_read(&CachedSnapshotView(header, snap, validated), params))
+    into_cached(book_offers_read(
+        &CachedSnapshotView(header, snap, validated),
+        params,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,7 +1351,10 @@ fn parse_account_tx_params(
     })
 }
 
-fn account_tx_scan<FLoad>(p: &AccountTxParams<'_>, mut load_tx_map: FLoad) -> Result<Value, RpcError>
+fn account_tx_scan<FLoad>(
+    p: &AccountTxParams<'_>,
+    mut load_tx_map: FLoad,
+) -> Result<Value, RpcError>
 where
     FLoad: FnMut(u32, &mut dyn FnMut(&SHAMap) -> Result<(), RpcError>) -> Result<(), RpcError>,
 {

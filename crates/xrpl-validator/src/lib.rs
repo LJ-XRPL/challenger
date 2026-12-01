@@ -10,6 +10,7 @@ pub mod node;
 pub mod ops;
 pub mod probe;
 pub mod rpc;
+mod rpc_handlers;
 pub mod sync;
 pub mod telemetry;
 mod tx_queue;
