@@ -820,6 +820,20 @@ impl Log {
         read_record_from_file(seg.id, seg.file(), seg.len, loc)
     }
 
+    /// Reads only the 32-byte key of the record at `loc`, checking the RAM
+    /// `RecordCache` first and falling back to a zero-alloc 32-byte header `pread`.
+    pub(crate) fn read_key(&self, loc: Loc) -> Result<Key, FlatStateError> {
+        if let Some(rec) = self.record_cache.get(loc) {
+            return Ok(rec.key);
+        }
+        let seg = self.seg(loc.seg()).ok_or_else(|| {
+            FlatStateError::corrupt(format!("location points at missing segment {}", loc.seg()))
+        })?;
+        let mut key = [0u8; 32];
+        read_exact_from_file(seg.id, seg.file(), seg.len, &mut key, loc.off() + 1)?;
+        Ok(key)
+    }
+
     /// `fdatasync`s every segment written since the last sync, and the
     /// directory if a segment file was created since then.
     pub(crate) fn sync_dirty(&self) -> io::Result<()> {

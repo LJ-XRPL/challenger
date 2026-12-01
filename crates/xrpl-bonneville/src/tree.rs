@@ -17,15 +17,9 @@ use crate::util::{common_nibbles, mask_key, nibble, set_nibble};
 use crate::{Hash, Key};
 
 /// Levels smaller than this are hashed on the calling thread.
-///
-/// Each 516-byte `MIN\0` inner-node hash takes ~1.2–2.0 µs (including scattered
-/// child-hash loads from the arena), while rayon's fork-join overhead is ~5–10 µs.
-/// Setting the threshold to 32 parallelizes depths 2..8 on typical 50–100 tx Mainnet
-/// ledgers (where each level has 60–350 dirty nodes) while keeping depth 0 (root) and
-/// depth 1 (<=16 nodes) on the calling thread without fork-join overhead.
-const PAR_HASH_MIN: usize = 32;
+const PAR_HASH_MIN: usize = 16;
 /// Minimum work items per rayon task during inner-node rehashing.
-const PAR_HASH_MIN_LEN: usize = 8;
+const PAR_HASH_MIN_LEN: usize = 4;
 /// Upper bound on nodes hashed per parallel batch (bounds the temporary hash buffer).
 const PAR_HASH_BATCH: usize = 1 << 18;
 

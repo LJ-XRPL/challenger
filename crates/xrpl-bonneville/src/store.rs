@@ -29,9 +29,9 @@ use crate::{
 };
 
 /// Batches at least this large are resolved and hashed on the rayon pool.
-const PAR_MIN_OPS: usize = 32;
+const PAR_MIN_OPS: usize = 16;
 /// Minimum work items per rayon task when resolving hits and hashing leaves.
-const PAR_OPS_MIN_LEN: usize = 8;
+const PAR_OPS_MIN_LEN: usize = 4;
 /// Bulk load: records hashed per parallel batch.
 const BULK_BATCH: usize = 1 << 15;
 /// Bulk load: blob bytes per parallel batch.
@@ -1370,13 +1370,12 @@ impl FlatState {
         root: u32,
         keys: &[Key],
     ) -> Result<Vec<Option<Hit>>, FlatStateError> {
-        let segments = self.log.snapshot();
         let one = |key: &Key| -> Result<Option<Hit>, FlatStateError> {
             match self.arena.find_leaf(root, key) {
                 None => Ok(None),
                 Some(l) => {
                     let loc = self.arena.leaf_loc(l);
-                    Ok(Some((l, segments.read_cached_or_disk(loc)?.key, loc)))
+                    Ok(Some((l, self.log.read_key(loc)?, loc)))
                 }
             }
         };
@@ -1399,14 +1398,13 @@ impl FlatState {
         changes: &[(Key, Option<Vec<u8>>)],
         order: &[usize],
     ) -> Result<Vec<(Option<Hit>, Option<Hash>)>, FlatStateError> {
-        let segments = self.log.snapshot();
         let one = |&i: &usize| -> Result<(Option<Hit>, Option<Hash>), FlatStateError> {
             let (key, value) = &changes[i];
             let hit = match self.arena.find_leaf(root, key) {
                 None => None,
                 Some(l) => {
                     let loc = self.arena.leaf_loc(l);
-                    Some((l, segments.read_cached_or_disk(loc)?.key, loc))
+                    Some((l, self.log.read_key(loc)?, loc))
                 }
             };
             let hash = value
