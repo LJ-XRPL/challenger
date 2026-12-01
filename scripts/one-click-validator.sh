@@ -400,6 +400,8 @@ launch_node() {
   else
     if [[ -f "${node_dir}/db/validated.dat" || -f "${node_dir}/db/journal.log" ]]; then
       run_args+=(--load)
+    else
+      run_args+=(--start)
     fi
     run_args+=(--net --online-delete "${ONLINE_DELETE}")
   fi
