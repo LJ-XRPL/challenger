@@ -1611,7 +1611,8 @@ impl Transactor for AMMDeposit {
                 if tokens_adj.is_zero() {
                     return Ok(TER::TecAmmInvalidTokens);
                 }
-                let frac = Number::from_amount(&tokens_adj) / Number::from_amount(&lpt_bal);
+                let frac_st = tokens_adj.div(&lpt_bal, Some(lpt_bal.issue()))?;
+                let frac = Number::from_amount(&frac_st);
                 let a1 = get_rounded_asset(&rules, &bal1, frac, IsDeposit::Yes)?;
                 let a2 = get_rounded_asset(&rules, &bal2, frac, IsDeposit::Yes)?;
                 let (a1, a2, tok) = adjust_amounts_by_lp_tokens(
@@ -2213,7 +2214,8 @@ impl Transactor for AMMWithdraw {
                 if tok == lpt_bal {
                     (bal1, Some(bal2), tok)
                 } else {
-                    let frac = Number::from_amount(&tok) / Number::from_amount(&lpt_bal);
+                    let frac_st = tok.div(&lpt_bal, Some(lpt_bal.issue()))?;
+                    let frac = Number::from_amount(&frac_st);
                     let a1 = get_rounded_asset(&rules, &bal1, frac, IsDeposit::No)?;
                     let a2 = get_rounded_asset(&rules, &bal2, frac, IsDeposit::No)?;
                     (a1, Some(a2), tok)
@@ -2233,7 +2235,8 @@ impl Transactor for AMMWithdraw {
                 if tok == lpt_bal {
                     (bal1, Some(bal2), tok)
                 } else {
-                    let frac = Number::from_amount(&tok) / Number::from_amount(&lpt_bal);
+                    let frac_st = tok.div(&lpt_bal, Some(lpt_bal.issue()))?;
+                    let frac = Number::from_amount(&frac_st);
                     let a1 = get_rounded_asset(&rules, &bal1, frac, IsDeposit::No)?;
                     let a2 = get_rounded_asset(&rules, &bal2, frac, IsDeposit::No)?;
                     let (a1, a2, tok_f) = adjust_amounts_by_lp_tokens(
@@ -2439,7 +2442,13 @@ impl Transactor for AMMWithdraw {
                 if tok_calc.is_zero() || tok_calc.is_negative() || tok_calc > lp_holds {
                     return Ok(TER::TecAmmInvalidTokens);
                 }
-                let a_out = amm_asset_out(&bal, &lpt_bal, &tok_calc, tfee, &rules)?;
+                let a_out = get_rounded_asset_cb(
+                    &rules,
+                    || Ok(Number::from_amount(&tok_calc) / ep_num),
+                    &amt_min,
+                    |rm| Number::from_amount(&tok_calc).div_round(ep_num, rm),
+                    IsDeposit::No,
+                )?;
                 if a_out.is_zero() || (!amt_min.is_zero() && a_out < amt_min) {
                     return Ok(TER::TecAmmFailed);
                 }
@@ -3337,7 +3346,8 @@ impl Transactor for AMMClawback {
                 if lp_holds == lpt_bal {
                     (bal1, bal2, lp_holds)
                 } else {
-                    let f_full = Number::from_amount(&lp_holds) / Number::from_amount(&lpt_bal);
+                    let f_full_st = lp_holds.div(&lpt_bal, Some(lpt_bal.issue()))?;
+                    let f_full = Number::from_amount(&f_full_st);
                     (
                         get_rounded_asset(&rules, &bal1, f_full, IsDeposit::No)?,
                         get_rounded_asset(&rules, &bal2, f_full, IsDeposit::No)?,
@@ -3369,7 +3379,8 @@ impl Transactor for AMMClawback {
         } else if lp_holds == lpt_bal {
             (bal1, bal2, lp_holds)
         } else {
-            let frac = Number::from_amount(&lp_holds) / Number::from_amount(&lpt_bal);
+            let frac_st = lp_holds.div(&lpt_bal, Some(lpt_bal.issue()))?;
+            let frac = Number::from_amount(&frac_st);
             let a1 = get_rounded_asset(&rules, &bal1, frac, IsDeposit::No)?;
             let a2 = get_rounded_asset(&rules, &bal2, frac, IsDeposit::No)?;
             (a1, a2, lp_holds)

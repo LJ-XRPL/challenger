@@ -31,8 +31,10 @@ const INNER_HEADER: usize = 36;
 /// Byte offset of the free marker word (zero = free) shared by leaf and inner layouts.
 const MARK_OFF: usize = 32;
 
-const LEAF_CHUNK_SHIFT: u32 = 14;
-const INNER_CHUNK_SHIFT: u32 = 12;
+/// 1,024 leaves per chunk (~40 KiB) and 256 inner nodes per chunk (~9-25 KiB) keep
+/// CoW `Arc::make_mut` copies small when `StateSnapshot` shares chunks with live commits.
+const LEAF_CHUNK_SHIFT: u32 = 10;
+const INNER_CHUNK_SHIFT: u32 = 8;
 const CLASS_SHIFT: u32 = 28;
 const INDEX_MASK: u32 = (1 << CLASS_SHIFT) - 1;
 
