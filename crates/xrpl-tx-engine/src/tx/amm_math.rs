@@ -1543,10 +1543,10 @@ pub fn adjust_lp_tokens(
     let issue = lpt_amm_balance.issue();
     let lpt = Number::from_amount(lpt_amm_balance);
     let tok = Number::from_amount(lp_tokens);
-    let rm = lp_rounding(is_deposit);
-    // In rippled, `(lptAMMBalance + lpTokens) - lptAMMBalance` uses `Downward`
-    // and `(lpTokens - lptAMMBalance) + lptAMMBalance` uses `Upward`, with the
-    // intermediate result quantized to 16-digit STAmount precision.
+    let rm = RoundingMode::Downward;
+    // In rippled (`AMMHelpers.cpp::adjustLPTokens`), both `(lptAMMBalance + lpTokens) - lptAMMBalance`
+    // and `(lpTokens - lptAMMBalance) + lptAMMBalance` force `Number::RoundingMode::Downward`,
+    // with the intermediate result quantized to 16-digit STAmount precision.
     let diff = match is_deposit {
         IsDeposit::Yes => {
             let sum_st = lpt.add_round(tok, rm)?.to_stamount(issue, rm)?;

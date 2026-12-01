@@ -445,7 +445,7 @@ impl PitwallReplayer {
                 rtx.tx_index
             );
 
-            let repro = TxReproducer {
+            let mut repro = TxReproducer {
                 schema: PITWALL_SCHEMA_ID.to_string(),
                 label: label.clone(),
                 network_id: self.opts.network_id,
@@ -477,7 +477,108 @@ impl PitwallReplayer {
                 }),
             };
 
-            let outcome = replay_reproducer(&repro)?;
+            let mut outcome = replay_reproducer(&repro)?;
+
+            // On-demand untouched-book seeding for multi-path Payments:
+            // `OpenView::succ()` on untouched alternative CLOB order books is not
+            // captured by `AffectedNodes` or `read_tracker`, yet a live alternative
+            // CLOB strand flips `ammContext.multiPath()` to `true` in `rippled`.
+            if !outcome.matched && tx_type == "Payment" {
+                let hops = extract_payment_book_hops(&tx_obj);
+                if !hops.is_empty() {
+                    let mut book_keys: Vec<Hash256> = Vec::new();
+                    for (tp, tg) in &hops {
+                        if let Ok(keys) = self.rpc.book_top_offer_keys(parent_seq, tp, tg).await {
+                            for k in keys {
+                                if !tx_pre_state.contains_key(&k) && !book_keys.contains(&k) {
+                                    book_keys.push(k);
+                                }
+                            }
+                        }
+                    }
+                    if !book_keys.is_empty() {
+                        let fetched = self
+                            .rpc
+                            .ledger_entries_binary_batch(parent_seq, &book_keys, BATCH_CONCURRENCY)
+                            .await?;
+                        rpc_entry_fetches += fetched.len();
+                        let mut added_any = false;
+                        for (k, v) in fetched {
+                            probed.insert(k);
+                            ledger_state.insert(k, v.clone());
+                            if let Some(bytes) = v {
+                                tx_pre_state.insert(k, bytes);
+                                added_any = true;
+                            }
+                        }
+                        if added_any {
+                            // Re-run read-tracking convergence to pull any owner/trustline
+                            // entries referenced by the newly seeded book offers.
+                            for _ in 0..16 {
+                                let (mut view, tracker) = build_tx_view(
+                                    &parent,
+                                    seq,
+                                    rtx.tx_index,
+                                    &tx_pre_state,
+                                    rules.clone(),
+                                    fees,
+                                )?;
+                                let mut engine = TransactionEngine::new();
+                                if let Some(nid) = self.opts.network_id {
+                                    engine = engine.with_network_id(nid);
+                                }
+                                let _ = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE);
+                                let missing: Vec<Hash256> = tracker
+                                    .lock()
+                                    .map(|g| g.iter().copied().collect::<Vec<_>>())
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|k| !probed.contains(k))
+                                    .collect();
+                                if missing.is_empty() {
+                                    final_view = Some(view);
+                                    break;
+                                }
+                                let mut to_fetch = Vec::new();
+                                for k in missing {
+                                    probed.insert(k);
+                                    match ledger_state.get(&k) {
+                                        Some(Some(bytes)) => {
+                                            tx_pre_state.insert(k, bytes.clone());
+                                        }
+                                        Some(None) => {}
+                                        None => to_fetch.push(k),
+                                    }
+                                }
+                                if !to_fetch.is_empty() {
+                                    let more = self
+                                        .rpc
+                                        .ledger_entries_binary_batch(
+                                            parent_seq,
+                                            &to_fetch,
+                                            BATCH_CONCURRENCY,
+                                        )
+                                        .await?;
+                                    rpc_entry_fetches += more.len();
+                                    for (k, v) in more {
+                                        ledger_state.insert(k, v.clone());
+                                        if let Some(bytes) = v {
+                                            tx_pre_state.insert(k, bytes);
+                                        }
+                                    }
+                                }
+                            }
+                            repro.pre_state = tx_pre_state
+                                .iter()
+                                .map(|(k, v)| {
+                                    (hex::encode_upper(k.as_bytes()), hex::encode_upper(v))
+                                })
+                                .collect();
+                            outcome = replay_reproducer(&repro)?;
+                        }
+                    }
+                }
+            }
 
             // Advance `ledger_state` for subsequent transactions in `seq`, including
             // mutations made by any inner transactions of a `Batch`.
@@ -638,6 +739,82 @@ fn extract_affected_keys(meta: &STObject) -> (Vec<(Hash256, bool)>, Vec<Hash256>
         }
     }
     (out, extra_pre)
+}
+
+/// Extracts candidate `(taker_pays, taker_gets)` CLOB book hops from a `Payment`
+/// transaction's `SendMax`, `Amount`, and `Paths` fields in `rippled` JSON format.
+fn extract_payment_book_hops(tx_obj: &STObject) -> Vec<(serde_json::Value, serde_json::Value)> {
+    let Ok(json) = xrpl_codec::stobject_to_json(tx_obj) else {
+        return Vec::new();
+    };
+    let amount_to_issue = |v: &serde_json::Value| -> Option<serde_json::Value> {
+        if v.is_string() {
+            Some(serde_json::json!({ "currency": "XRP" }))
+        } else if let Some(obj) = v.as_object() {
+            if let Some(mpt_id) = obj.get("mpt_issuance_id").and_then(|x| x.as_str()) {
+                Some(serde_json::json!({ "mpt_issuance_id": mpt_id }))
+            } else if let Some(cur) = obj.get("currency").and_then(|x| x.as_str()) {
+                if cur == "XRP" {
+                    Some(serde_json::json!({ "currency": "XRP" }))
+                } else {
+                    obj.get("issuer")
+                        .and_then(|x| x.as_str())
+                        .map(|iss| serde_json::json!({ "currency": cur, "issuer": iss }))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let Some(dest_issue) = json.get("Amount").and_then(amount_to_issue) else {
+        return Vec::new();
+    };
+    let send_issue = json
+        .get("SendMax")
+        .and_then(amount_to_issue)
+        .unwrap_or_else(|| dest_issue.clone());
+
+    let mut hops: Vec<(serde_json::Value, serde_json::Value)> = Vec::new();
+    let mut push_hop = |a: &serde_json::Value, b: &serde_json::Value| {
+        if a != b && !hops.iter().any(|(x, y)| x == a && y == b) {
+            hops.push((a.clone(), b.clone()));
+        }
+    };
+
+    push_hop(&send_issue, &dest_issue);
+
+    if let Some(paths) = json.get("Paths").and_then(|v| v.as_array()) {
+        for path in paths {
+            let Some(steps) = path.as_array() else {
+                continue;
+            };
+            let mut cur = send_issue.clone();
+            for step in steps {
+                let Some(obj) = step.as_object() else {
+                    continue;
+                };
+                if let Some(c) = obj.get("currency").and_then(|x| x.as_str()) {
+                    let next = if c == "XRP" {
+                        serde_json::json!({ "currency": "XRP" })
+                    } else if let Some(iss) = obj.get("issuer").and_then(|x| x.as_str()) {
+                        serde_json::json!({ "currency": c, "issuer": iss })
+                    } else if let Some(iss) = cur.get("issuer").and_then(|x| x.as_str()) {
+                        serde_json::json!({ "currency": c, "issuer": iss })
+                    } else {
+                        continue;
+                    };
+                    push_hop(&cur, &next);
+                    cur = next;
+                }
+            }
+            push_hop(&cur, &dest_issue);
+        }
+    }
+
+    hops
 }
 
 #[allow(dead_code)]
