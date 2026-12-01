@@ -572,6 +572,8 @@ pub struct SyncTelemetry {
     pub awaiting_base_count: usize,
     /// Pending ledgers holding metadata-only verified headers.
     pub header_only_count: usize,
+    /// Completed ledgers awaiting off-loop storage persistence (`AwaitingStorage`).
+    pub awaiting_storage_count: usize,
     /// Ledgers currently holding state and transaction trees (`Active` + `AwaitingStorage`).
     pub resident_trees_count: usize,
     /// Peer slots currently waiting on a wire reply (`Sent`).
@@ -1119,6 +1121,13 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
         "Pending ledgers holding verified headers only.",
         "gauge",
         snap.overlay.sync.header_only_count as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_sync_awaiting_storage",
+        "Completed ledgers awaiting off-loop storage persistence.",
+        "gauge",
+        snap.overlay.sync.awaiting_storage_count as u64,
     );
     write_metric_u64(
         &mut out,

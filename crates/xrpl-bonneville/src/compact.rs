@@ -19,10 +19,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use xrpl_shamap::{compute_leaf_hash, SHAMapKind};
 
+use crate::arena::ArenaSnapshot;
+use crate::checkpoint::{self, CHECKPOINT_FILE, CHECKPOINT_TMP};
 use crate::error::FlatStateError;
 use crate::log::{
     encode_record, encode_segment_header, padded_len, scan_records, segment_path, Loc, ScanEnd,
@@ -447,16 +450,17 @@ impl FlatState {
         }))
     }
 
-    /// Atomically commits a completed background [`CompactionOutput`] after verifying its
-    /// compaction generation.
+    /// Phase 1 of background compaction commit (in-RAM, under `Mutex<FlatState>`).
     ///
-    /// Replacement leaf locations are applied through the copy-on-write arena so active
-    /// [`crate::StateSnapshot`] readers remain completely unaffected. Superseded segments
-    /// are marked for unlink-on-drop only after the durable replacement checkpoint completes.
-    pub fn commit_compaction(
+    /// Verifies the compaction generation, attaches the new compacted segments,
+    /// repoints still-live leaves via the copy-on-write arena, builds the journal
+    /// undo remap table, and snapshots the CoW arena + checkpoint metadata so
+    /// [`PendingCompactionCommit::write_checkpoint_tmp`] can write and `sync_data()`
+    /// `checkpoint.tmp` completely off-lock.
+    pub fn prepare_compaction_commit(
         &mut self,
         output: CompactionOutput,
-    ) -> Result<CompactStats, FlatStateError> {
+    ) -> Result<PendingCompactionCommit, FlatStateError> {
         if output.generation != self.compaction_gen {
             for seg in output.new_segments {
                 let _ = crate::util::remove_if_exists(&seg.path);
@@ -465,6 +469,22 @@ impl FlatState {
                 "stale compaction generation {} (current {})",
                 output.generation, self.compaction_gen
             )));
+        }
+        if self.compaction_commit_in_flight.load(Ordering::Acquire) {
+            for seg in output.new_segments {
+                let _ = crate::util::remove_if_exists(&seg.path);
+            }
+            return Err(FlatStateError::invalid(
+                "compaction commit is already in flight",
+            ));
+        }
+        if self.versions.is_empty() {
+            for seg in output.new_segments {
+                let _ = crate::util::remove_if_exists(&seg.path);
+            }
+            return Err(FlatStateError::invalid(
+                "cannot commit compaction on an empty store",
+            ));
         }
 
         let before = self.log.total_bytes();
@@ -495,7 +515,8 @@ impl FlatState {
         }
 
         // Build undo_remap from the current journal (including ledgers committed while
-        // compaction ran off-lock) right before writing the replacement checkpoint.
+        // compaction ran off-lock). Any subsequent `apply_ledger` during Phase 2 will
+        // see the relocated leaf locations and never emit undo pointers into `sources`.
         let source_set: HashSet<u32> = output.source_ids.iter().copied().collect();
         let oldest = self.versions.front().map(|v| v.seq).unwrap_or(0);
         let wanted_undo = collect_wanted_undo(&self.journal.read_all()?, oldest, &source_set);
@@ -508,31 +529,160 @@ impl FlatState {
             }
         }
 
-        if self.durable() {
-            self.log.sync_dirty()?;
+        let durable = self.durable();
+        if durable {
+            // The checkpoint must never describe data that is not on disk yet.
+            self.sync()?;
         }
-        self.checkpoint_with(Some(&undo_remap), true, Some(&source_set))?;
-        self.compaction_gen = self.compaction_gen.wrapping_add(1);
+
+        let checkpoint_seq = self.latest_seq();
+        let checkpoint_root = self.root_hash();
+        let meta = checkpoint::encode_meta(self, Some(&source_set));
+        let arena = self.arena.snapshot();
+        let checkpoint_bytes = checkpoint::serialized_size(meta.len(), &arena);
+
+        self.compaction_commit_in_flight
+            .store(true, Ordering::Release);
+        Ok(PendingCompactionCommit {
+            generation: output.generation,
+            dir: self.cfg.dir.clone(),
+            durable,
+            checkpoint_seq,
+            checkpoint_root,
+            checkpoint_bytes,
+            meta,
+            arena,
+            source_ids: output.source_ids,
+            undo_remap,
+            stats: output.stats,
+            log_bytes_before: before,
+            in_flight: Arc::clone(&self.compaction_commit_in_flight),
+        })
+    }
+
+    /// Phase 3 of background compaction commit (short, under `Mutex<FlatState>`).
+    ///
+    /// Atomically publishes `checkpoint.tmp` -> `checkpoint.bin`, rewrites the journal
+    /// with remapped undo pointers while preserving any ledgers committed during Phase 2,
+    /// bumps the compaction generation, and arms deferred unlink on the retired source
+    /// segment handles.
+    pub fn finalize_compaction_commit(
+        &mut self,
+        pending: PendingCompactionCommit,
+    ) -> Result<CompactStats, FlatStateError> {
         let dir = self.cfg.dir.clone();
-        for id in &output.source_ids {
+        if pending.generation != self.compaction_gen {
+            let _ = crate::util::remove_if_exists(&dir.join(CHECKPOINT_TMP));
+            return Err(FlatStateError::invalid(format!(
+                "stale compaction generation {} (current {})",
+                pending.generation, self.compaction_gen
+            )));
+        }
+
+        let durable = self.durable();
+        std::fs::rename(dir.join(CHECKPOINT_TMP), dir.join(CHECKPOINT_FILE))?;
+        if durable {
+            crate::journal::sync_dir(&dir)?;
+        }
+        self.checkpoint_seq = Some(pending.checkpoint_seq);
+        self.checkpoint_bytes = pending.checkpoint_bytes;
+        self.since_checkpoint = self.latest_seq().saturating_sub(pending.checkpoint_seq);
+
+        self.prune_journal(
+            Some(&pending.undo_remap),
+            true,
+            pending.checkpoint_seq,
+            pending.checkpoint_root,
+        )?;
+
+        self.compaction_gen = self.compaction_gen.wrapping_add(1);
+        for id in &pending.source_ids {
             if let Some(handle) = self.log.forget_segment(*id) {
                 handle.mark_unlink_on_drop();
                 drop(handle);
             }
         }
         self.refresh_lookup_snapshot();
-        if self.durable() {
+        if durable {
             crate::journal::sync_dir(&dir)?;
         }
 
-        let mut stats = output.stats;
-        stats.segments_compacted = output.source_ids.len() as u32;
-        stats.log_bytes_before = before;
+        let mut stats = pending.stats;
+        stats.segments_compacted = pending.source_ids.len() as u32;
+        stats.log_bytes_before = pending.log_bytes_before;
         stats.log_bytes_after = self.log.total_bytes();
-        stats.bytes_reclaimed = before.saturating_sub(stats.log_bytes_after);
+        stats.bytes_reclaimed = pending
+            .log_bytes_before
+            .saturating_sub(stats.log_bytes_after);
         Ok(stats)
     }
+
+    /// Atomically commits a completed background [`CompactionOutput`] after verifying its
+    /// compaction generation.
+    ///
+    /// Equivalent to calling [`FlatState::prepare_compaction_commit`],
+    /// [`PendingCompactionCommit::write_checkpoint_tmp`], and
+    /// [`FlatState::finalize_compaction_commit`] in sequence. Callers that hold a lock
+    /// around `FlatState` can invoke those three phases directly to run checkpoint I/O
+    /// completely off-lock.
+    pub fn commit_compaction(
+        &mut self,
+        output: CompactionOutput,
+    ) -> Result<CompactStats, FlatStateError> {
+        let pending = self.prepare_compaction_commit(output)?;
+        pending.write_checkpoint_tmp()?;
+        self.finalize_compaction_commit(pending)
+    }
 }
+
+/// Prepared background compaction commit returned by [`FlatState::prepare_compaction_commit`].
+///
+/// Holds an immutable copy-on-write snapshot of the arena and pre-encoded checkpoint
+/// metadata so [`PendingCompactionCommit::write_checkpoint_tmp`] can write and `sync_data()`
+/// `checkpoint.tmp` completely off-lock without blocking concurrent readers or writers.
+pub struct PendingCompactionCommit {
+    generation: u64,
+    dir: PathBuf,
+    durable: bool,
+    checkpoint_seq: u32,
+    checkpoint_root: crate::Hash,
+    checkpoint_bytes: u64,
+    meta: Vec<u8>,
+    arena: ArenaSnapshot,
+    source_ids: Vec<u32>,
+    undo_remap: HashMap<Loc, Loc>,
+    stats: CompactStats,
+    log_bytes_before: u64,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl PendingCompactionCommit {
+    /// Phase 2 of background compaction commit (runs off-lock).
+    ///
+    /// Writes and `sync_data()`s `checkpoint.tmp` from the snapshotted copy-on-write arena
+    /// and checkpoint metadata.
+    pub fn write_checkpoint_tmp(&self) -> Result<(), FlatStateError> {
+        let written = checkpoint::write_tmp_from_snapshot(
+            &self.dir,
+            &self.meta,
+            &self.arena,
+            self.durable,
+        )?;
+        debug_assert_eq!(written, self.checkpoint_bytes);
+        Ok(())
+    }
+}
+
+impl Drop for PendingCompactionCommit {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<PendingCompactionCommit>();
+};
 
 /// Self-contained background compaction job produced by [`FlatState::begin_compaction`].
 pub struct CompactionJob {

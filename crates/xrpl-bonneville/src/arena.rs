@@ -62,6 +62,7 @@ pub(crate) struct Slab {
 pub(crate) struct SlabSnapshot {
     entry: usize,
     shift: u32,
+    len: u32,
     chunks: Arc<[Arc<Vec<u8>>]>,
 }
 
@@ -76,6 +77,17 @@ impl SlabSnapshot {
         let chunk = &self.chunks[(idx >> self.shift) as usize];
         let off = (idx as usize & (self.chunk_entries() - 1)) * self.entry;
         &chunk[off..off + self.entry]
+    }
+
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Used bytes of chunk `i` (the last chunk may be partially used).
+    pub(crate) fn used_chunk(&self, i: usize) -> &[u8] {
+        let per = self.chunk_entries();
+        let used = (self.len as usize).saturating_sub(i * per).min(per);
+        &self.chunks[i][..used * self.entry]
     }
 }
 
@@ -131,6 +143,7 @@ impl Slab {
         SlabSnapshot {
             entry: self.entry,
             shift: self.shift,
+            len: self.len,
             chunks: Arc::from(self.chunks.as_slice()),
         }
     }
@@ -197,20 +210,10 @@ impl Slab {
         }
     }
 
-    /// Used bytes of chunk `i` (the last chunk may be partially used).
-    pub(crate) fn used_chunk(&self, i: usize) -> &[u8] {
-        let used = self.used_in_chunk(i, self.len);
-        &self.chunks[i][..used * self.entry]
-    }
-
     fn used_in_chunk(&self, i: usize, len: u32) -> usize {
         let per = self.chunk_entries();
         let before = i * per;
         (len as usize).saturating_sub(before).min(per)
-    }
-
-    pub(crate) fn chunk_count(&self) -> usize {
-        self.chunks.len()
     }
 
     /// Rebuilds a slab from checkpoint metadata, pulling each chunk's used bytes
@@ -328,8 +331,8 @@ impl InnerView<'_> {
 /// Immutable point-in-time view of an [`Arena`] for lock-free concurrent reads.
 #[derive(Clone)]
 pub(crate) struct ArenaSnapshot {
-    leaves: SlabSnapshot,
-    inner: [SlabSnapshot; 16],
+    pub(crate) leaves: SlabSnapshot,
+    pub(crate) inner: [SlabSnapshot; 16],
 }
 
 impl ArenaSnapshot {

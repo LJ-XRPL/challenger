@@ -17,7 +17,9 @@ mod verify;
 
 use std::path::PathBuf;
 
-pub use compact::{CompactOptions, CompactStats, CompactionJob, CompactionOutput};
+pub use compact::{
+    CompactOptions, CompactStats, CompactionJob, CompactionOutput, PendingCompactionCommit,
+};
 pub use error::FlatStateError;
 pub use store::{FlatState, NodeLookupHandle, StateSnapshot};
 pub use verify::VerifyReport;

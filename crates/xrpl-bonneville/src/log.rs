@@ -17,7 +17,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use hashbrown::HashMap;
@@ -396,12 +396,16 @@ impl CacheShard {
 /// lock with zero syscalls and zero CRC recomputation.
 pub(crate) struct RecordCache {
     shards: [RwLock<CacheShard>; RECORD_CACHE_SHARDS],
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl RecordCache {
     pub(crate) fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| RwLock::new(CacheShard::new())),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
     }
 
@@ -412,8 +416,16 @@ impl RecordCache {
 
     #[inline]
     pub(crate) fn get(&self, loc: Loc) -> Option<Arc<CachedRecord>> {
-        let shard = self.shards[Self::shard_idx(loc)].read().ok()?;
-        shard.map.get(&loc).cloned()
+        let hit = self.shards[Self::shard_idx(loc)]
+            .read()
+            .ok()
+            .and_then(|shard| shard.map.get(&loc).cloned());
+        if hit.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
     }
 
     pub(crate) fn put(&self, loc: Loc, rec: Arc<CachedRecord>) {
@@ -423,6 +435,22 @@ impl RecordCache {
         if let Ok(mut shard) = self.shards[Self::shard_idx(loc)].write() {
             shard.insert(loc, rec);
         }
+    }
+
+    pub(crate) fn stats(&self) -> (u64, u64, usize, usize) {
+        let hits = self.hits.load(Ordering::Relaxed);
+        let misses = self.misses.load(Ordering::Relaxed);
+        let len: usize = self
+            .shards
+            .iter()
+            .map(|s| s.read().map(|g| g.map.len()).unwrap_or(0))
+            .sum();
+        (
+            hits,
+            misses,
+            len,
+            RECORD_CACHE_SHARDS * RECORD_CACHE_SHARD_CAP,
+        )
     }
 }
 
@@ -764,6 +792,11 @@ impl Log {
         seg.mark_dirty();
         seg.file().write_all_at(buf, off)?;
         Ok(())
+    }
+
+    /// Hot-record cache statistics `(hits, misses, len, capacity)`.
+    pub(crate) fn cache_stats(&self) -> (u64, u64, usize, usize) {
+        self.record_cache.stats()
     }
 
     /// Captures an immutable snapshot of all open segment handles and their committed lengths.

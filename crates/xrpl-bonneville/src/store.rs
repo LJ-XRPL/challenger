@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rayon::prelude::*;
@@ -412,6 +413,7 @@ pub struct FlatState {
     pub(crate) checkpoint_seq: Option<u32>,
     pub(crate) checkpoint_bytes: u64,
     pub(crate) compaction_gen: u64,
+    pub(crate) compaction_commit_in_flight: Arc<AtomicBool>,
     pub(crate) recovery: RecoveryReport,
     /// Exclusive advisory lock on the directory, held for the store's lifetime.
     _lock: File,
@@ -505,6 +507,7 @@ impl FlatState {
             checkpoint_seq: None,
             checkpoint_bytes: 0,
             compaction_gen: 0,
+            compaction_commit_in_flight: Arc::new(AtomicBool::new(false)),
             recovery: RecoveryReport::default(),
             _lock: lock,
         }
@@ -1109,6 +1112,18 @@ impl FlatState {
         }
     }
 
+    /// Hot-record cache statistics as `(hits, misses, len, capacity)`.
+    #[must_use]
+    pub fn cache_stats(&self) -> (u64, u64, usize, usize) {
+        self.log.cache_stats()
+    }
+
+    /// Number of live state objects (leaves) in the latest committed ledger.
+    #[must_use]
+    pub fn live_leaf_count(&self) -> usize {
+        self.latest().map_or(0, |v| v.objects as usize)
+    }
+
     /// Flushes everything written so far to stable storage (`fdatasync` on every
     /// dirty segment, then on the journal).
     pub fn sync(&self) -> Result<(), FlatStateError> {
@@ -1627,7 +1642,10 @@ impl FlatState {
         );
 
         self.since_checkpoint += 1;
-        if self.cfg.checkpoint_every > 0 && self.since_checkpoint >= self.cfg.checkpoint_every {
+        if self.cfg.checkpoint_every > 0
+            && self.since_checkpoint >= self.cfg.checkpoint_every
+            && !self.compaction_commit_in_flight.load(Ordering::Acquire)
+        {
             self.checkpoint()?;
         }
         Ok(root_hash)
@@ -2550,5 +2568,40 @@ mod tests {
 
         drop(st);
         let _ = std::fs::remove_dir_all(&bench_dir);
+    }
+
+    #[test]
+    fn cache_stats_and_live_leaf_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-cache-stats-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::Never;
+        let mut st = FlatState::create(cfg).unwrap();
+
+        assert_eq!(st.live_leaf_count(), 0);
+        let (hits, misses, len, cap) = st.cache_stats();
+        assert_eq!((hits, misses, len), (0, 0, 0));
+        assert!(cap > 0);
+
+        let k1 = [0x01u8; 32];
+        let k2 = [0x02u8; 32];
+        st.apply_ledger(
+            1,
+            &[],
+            &[(k1, Some(vec![0xAA; 64])), (k2, Some(vec![0xBB; 64]))],
+        )
+        .unwrap();
+        assert_eq!(st.live_leaf_count(), 2);
+
+        let snap = st.snapshot().unwrap();
+        assert_eq!(snap.get(&k1).unwrap().as_deref(), Some(&[0xAA; 64][..]));
+        assert_eq!(st.cache_stats(), (0, 1, 1, cap));
+        assert_eq!(snap.get(&k1).unwrap().as_deref(), Some(&[0xAA; 64][..]));
+        assert_eq!(st.cache_stats(), (1, 1, 1, cap));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

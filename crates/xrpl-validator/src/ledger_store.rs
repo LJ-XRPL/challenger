@@ -2229,25 +2229,32 @@ impl LedgerManager {
 
         if let Some(tx_store) = &self.tx_store {
             let dir = tx_store.dir();
-            let (bonn_objects, bonn_disk_bytes) = self
-                .flat
-                .as_ref()
-                .and_then(|f| f.lock().ok())
-                .map(|g| {
-                    let s = g.stats();
-                    (s.objects as usize, s.disk_bytes)
-                })
-                .unwrap_or((0, 0));
+            let (bonn_objects, bonn_disk_bytes, cache_hits, cache_misses, cache_len, cache_capacity) =
+                self.flat
+                    .as_ref()
+                    .and_then(|f| f.lock().ok())
+                    .map(|g| {
+                        let s = g.stats();
+                        let (hits, misses, len, cap) = g.cache_stats();
+                        (s.objects as usize, s.disk_bytes, hits, misses, len, cap)
+                    })
+                    .unwrap_or((0, 0, 0, 0, self.flat_tx_cache.len(), MAX_FLAT_TX_CACHE));
+            let cache_total = cache_hits.saturating_add(cache_misses);
+            let cache_hit_ratio = if cache_total == 0 {
+                1.0
+            } else {
+                cache_hits as f64 / cache_total as f64
+            };
             let tx_log_bytes = tx_store.log_bytes();
             NodeStoreTelemetry {
                 backend: "Bonneville".to_owned(),
                 path: Some(dir.display().to_string()),
                 object_count: bonn_objects.max(tx_store.len()),
-                cache_hits: 0,
-                cache_misses: 0,
-                cache_hit_ratio: 1.0,
-                cache_len: self.flat_tx_cache.len(),
-                cache_capacity: MAX_FLAT_TX_CACHE,
+                cache_hits,
+                cache_misses,
+                cache_hit_ratio,
+                cache_len,
+                cache_capacity,
                 log_bytes: bonn_disk_bytes,
                 idx_bytes: tx_log_bytes,
                 in_memory_snapshots: self.snapshots_by_hash.len(),
@@ -2308,9 +2315,19 @@ impl LedgerManager {
             .map_or(0, |parent| parent.drops.saturating_sub(header.drops))
     }
 
+    /// Returns the number of live state leaves in Bonneville `FlatState` (`0` if unavailable).
+    #[must_use]
+    pub fn flat_live_leaf_count(&self) -> usize {
+        self.flat
+            .as_ref()
+            .and_then(|f| f.lock().ok())
+            .map_or(0, |g| g.live_leaf_count())
+    }
+
     /// Returns up to `limit` recent closed ledgers (newest first) with SHAMap leaf counts
     /// and per-ledger burned drops.
     pub fn recent_ledger_history(&mut self, limit: usize) -> Vec<LedgerHistoryEntry> {
+        let flat_leaves = self.flat_live_leaf_count();
         let seqs: Vec<u32> = self.seq_to_hash.keys().rev().take(limit).copied().collect();
         let mut history = Vec::with_capacity(seqs.len());
         for seq in seqs {
@@ -2322,12 +2339,15 @@ impl LedgerManager {
             };
             // Avoid O(N) full-tree `SHAMap::len()` walks over 20M-entry Mainnet state
             // maps inside the 500ms telemetry tick (`tx_map` is tiny and safe to count).
-            let (state_leaf_count, tx_leaf_count) = self
+            let (mut state_leaf_count, tx_leaf_count) = self
                 .snapshots_by_hash
                 .get(&hash)
                 .map(|snap| (0, snap.tx_map.len()))
                 .or_else(|| self.flat_tx_cache.get(&hash).map(|(_, tx)| (0, tx.len())))
                 .unwrap_or((0, 0));
+            if state_leaf_count == 0 {
+                state_leaf_count = flat_leaves;
+            }
             let burned_drops = self.last_burned_drops(&header);
             history.push(LedgerHistoryEntry {
                 ledger_seq: header.ledger_seq,

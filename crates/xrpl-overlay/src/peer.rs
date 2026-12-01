@@ -490,6 +490,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) write_queue_capacity: usize,
     pub(crate) event_tx: OverlayEventSender,
     pub(crate) table: Arc<RwLock<PeerTable>>,
+    pub(crate) pings_sent: Arc<AtomicU64>,
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
     pub(crate) verify_consensus_signatures: bool,
     pub(crate) tx_dedup: Option<Arc<TxDedupFilter>>,
@@ -551,6 +552,7 @@ where
         args.table,
         args.verify_consensus_signatures,
         args.tx_dedup,
+        args.pings_sent,
     ));
 
     (handle, initial_info, ready_tx, join)
@@ -577,6 +579,7 @@ async fn run_peer_session<S>(
     table: Arc<RwLock<PeerTable>>,
     verify_consensus_signatures: bool,
     tx_dedup: Option<Arc<TxDedupFilter>>,
+    pings_sent: Arc<AtomicU64>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -658,6 +661,7 @@ async fn run_peer_session<S>(
         &write_tx,
         &event_tx,
         &table,
+        &pings_sent,
         &mut shutdown_rx,
         &mut manager_shutdown_rx,
         verify_consensus_signatures,
@@ -720,6 +724,7 @@ async fn run_peer_session<S>(
                             &write_tx,
                             &event_tx,
                             &table,
+                            &pings_sent,
                             &mut shutdown_rx,
                             &mut manager_shutdown_rx,
                             verify_consensus_signatures,
@@ -756,6 +761,7 @@ async fn run_peer_session<S>(
                     let mut frame = BytesMut::new();
                     if ping_msg.encode_frame(&mut frame).is_ok() {
                         if write_tx.try_send(frame.freeze()).is_ok() {
+                            pings_sent.fetch_add(1, Ordering::Relaxed);
                             let now = Instant::now();
                             pending_ping = Some((seq, now));
                             last_ping_sent = Some(now);
@@ -901,6 +907,7 @@ async fn process_buffered_frames(
     write_tx: &mpsc::Sender<Bytes>,
     event_tx: &OverlayEventSender,
     table: &Arc<RwLock<PeerTable>>,
+    pings_sent: &AtomicU64,
     shutdown_rx: &mut watch::Receiver<bool>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     verify_consensus_signatures: bool,
@@ -935,7 +942,9 @@ async fn process_buffered_frames(
                     if let Err(e) = pong.encode_frame(&mut frame) {
                         return Err(format!("pong encode error: {e}"));
                     }
-                    let _ = write_tx.try_send(frame.freeze());
+                    if write_tx.try_send(frame.freeze()).is_ok() {
+                        pings_sent.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 PingType::PtPong => {
                     if let Some((expected_seq, sent_at)) = *pending_ping {

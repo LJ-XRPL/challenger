@@ -401,3 +401,101 @@ fn background_compaction_remaps_concurrent_apply_ledger_undo() {
     assert!(reopened.recovery_report().restored_ledgers >= 1);
     reopened.verify_all().unwrap();
 }
+
+#[test]
+fn split_three_phase_compaction_commit_interleaved_with_concurrent_ledgers() {
+    let tmp = common::TempDir::new("split_3phase_compact");
+    let mut cfg = test_cfg(tmp.path().to_path_buf());
+    cfg.retention = 6;
+    let mut st = FlatState::create(cfg.clone()).unwrap();
+
+    let mut roots: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
+    for seq in 1..=8u32 {
+        let changes: Vec<(Key, Option<Vec<u8>>)> = (0..40u32)
+            .map(|i| (make_key(i), Some(make_blob(seq, i))))
+            .collect();
+        let r = st.apply_ledger(seq, &seq.to_le_bytes(), &changes).unwrap();
+        roots.insert(seq, r);
+    }
+
+    let job = st
+        .begin_compaction(CompactOptions {
+            min_dead_ratio: 0.0,
+            force_all: true,
+            ..CompactOptions::default()
+        })
+        .unwrap()
+        .expect("compaction job");
+    let output = job.execute().unwrap();
+
+    // Phase 1 (under lock): relocate leaves in-RAM and snapshot CoW arena + metadata.
+    let pending = st.prepare_compaction_commit(output).unwrap();
+
+    // Concurrent ledger 9 applied between Phase 1 and Phase 2 (modifies relocated keys + deletes one).
+    let mut changes_9: Vec<(Key, Option<Vec<u8>>)> = (0..20u32)
+        .map(|i| (make_key(i), Some(make_blob(9, i))))
+        .collect();
+    changes_9.push((make_key(39), None));
+    let r9 = st
+        .apply_ledger(9, &9u32.to_le_bytes(), &changes_9)
+        .unwrap();
+    roots.insert(9, r9);
+
+    // Phase 2 (off-lock on a background thread): write & sync_data checkpoint.tmp.
+    let pending = thread::spawn(move || {
+        pending.write_checkpoint_tmp().unwrap();
+        pending
+    })
+    .join()
+    .unwrap();
+
+    // Concurrent ledger 10 applied between Phase 2 and Phase 3 (large enough to roll if needed).
+    let changes_10: Vec<(Key, Option<Vec<u8>>)> = (10..35u32)
+        .map(|i| (make_key(i), Some(make_blob(10, i))))
+        .collect();
+    let r10 = st
+        .apply_ledger(10, &10u32.to_le_bytes(), &changes_10)
+        .unwrap();
+    roots.insert(10, r10);
+
+    // Phase 3 (under lock): atomic rename checkpoint.tmp -> checkpoint.bin, prune/remap journal, retire sources.
+    let stats = st.finalize_compaction_commit(pending).unwrap();
+    assert!(stats.segments_compacted >= 1);
+    assert_eq!(st.latest_seq(), 10);
+    assert_eq!(st.root_hash(), r10);
+    assert_eq!(st.live_leaf_count(), 39);
+    let expected_range = st.retained_range().unwrap();
+    st.verify_all().unwrap();
+    drop(st);
+
+    // Reopen from checkpoint.bin (at seq 8) + replayed journal entries (9 and 10).
+    let reopened = FlatState::open(cfg.clone()).unwrap();
+    assert_eq!(reopened.latest_seq(), 10);
+    assert_eq!(reopened.root_hash(), r10);
+    assert_eq!(reopened.retained_range(), Some(expected_range));
+    assert_eq!(reopened.recovery_report().checkpoint_seq, Some(8));
+    assert_eq!(reopened.recovery_report().replayed_ledgers, 2);
+    for seq in expected_range.0..=expected_range.1 {
+        assert_eq!(
+            reopened.root_at(seq),
+            Some(roots[&seq]),
+            "retained root mismatch at seq {seq}"
+        );
+    }
+    reopened.verify_all().unwrap();
+    drop(reopened);
+
+    // Also verify log-rebuild recovery after removing checkpoint.bin.
+    std::fs::remove_file(tmp.path().join("checkpoint.bin")).unwrap();
+    let rebuilt = FlatState::open(cfg).unwrap();
+    assert_eq!(rebuilt.latest_seq(), 10);
+    assert_eq!(rebuilt.root_hash(), r10);
+    for seq in expected_range.0..=expected_range.1 {
+        assert_eq!(
+            rebuilt.root_at(seq),
+            Some(roots[&seq]),
+            "rebuilt root mismatch at seq {seq}"
+        );
+    }
+    rebuilt.verify_all().unwrap();
+}

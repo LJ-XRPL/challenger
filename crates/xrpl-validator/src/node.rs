@@ -496,6 +496,15 @@ fn is_consensus_priority_event(ev: &OverlayEvent) -> bool {
 
 impl NodeRuntime {
     fn classify_overlay_event(&mut self, ev: OverlayEvent) {
+        if let OverlayEvent::Message {
+            message: PeerMessage::Transaction(ref tx_msg),
+            ..
+        } = ev
+        {
+            if self.seen_txs.contains(&tx_msg.transaction_id()) {
+                return;
+            }
+        }
         if is_consensus_priority_event(&ev) {
             if self.consensus_overlay_queue.len() < MAX_CONSENSUS_OVERLAY_QUEUE {
                 self.consensus_overlay_queue.push_back(ev);
@@ -862,6 +871,19 @@ impl NodeRuntime {
                             let output = job
                                 .execute()
                                 .map_err(|e| ValidatorError::Database(e.to_string()))?;
+                            let pending = {
+                                let mut guard = flat_lock.lock().map_err(|_| {
+                                    ValidatorError::Database(
+                                        "bonneville flat state lock poisoned".into(),
+                                    )
+                                })?;
+                                guard
+                                    .prepare_compaction_commit(output)
+                                    .map_err(|e| ValidatorError::Database(e.to_string()))?
+                            };
+                            pending
+                                .write_checkpoint_tmp()
+                                .map_err(|e| ValidatorError::Database(e.to_string()))?;
                             let stats = {
                                 let mut guard = flat_lock.lock().map_err(|_| {
                                     ValidatorError::Database(
@@ -869,7 +891,7 @@ impl NodeRuntime {
                                     )
                                 })?;
                                 guard
-                                    .commit_compaction(output)
+                                    .finalize_compaction_commit(pending)
                                     .map_err(|e| ValidatorError::Database(e.to_string()))?
                             };
                             Ok(Some(stats))
@@ -2236,10 +2258,21 @@ impl NodeRuntime {
             .map(|s| s.header.clone())
             .or_else(|| self.ledger_mgr.get_header(&val_hash));
 
-        let lcl_summary =
-            header_to_summary(lcl_seq, lcl_hash, lcl_header.as_ref(), lcl_snap.as_ref());
-        let val_summary =
-            header_to_summary(val_seq, val_hash, val_header.as_ref(), val_snap.as_ref());
+        let flat_leaves = self.ledger_mgr.flat_live_leaf_count();
+        let lcl_summary = header_to_summary(
+            lcl_seq,
+            lcl_hash,
+            lcl_header.as_ref(),
+            lcl_snap.as_ref(),
+            flat_leaves,
+        );
+        let val_summary = header_to_summary(
+            val_seq,
+            val_hash,
+            val_header.as_ref(),
+            val_snap.as_ref(),
+            flat_leaves,
+        );
 
         let last_burned_drops = lcl_header
             .as_ref()
@@ -2522,6 +2555,11 @@ impl NodeRuntime {
 
         let rx = self.overlay_rx_counts.clone();
         let mut tx = self.overlay_tx_counts.clone();
+        let pings_sent = self.overlay.pings_sent();
+        if pings_sent > 0 {
+            let entry = tx.entry("mtPING".to_owned()).or_insert(0);
+            *entry = entry.saturating_add(pings_sent);
+        }
         let sync_gets = self.sync.sent_get_ledger_count();
         if sync_gets > 0 {
             let entry = tx.entry("mtGET_LEDGER".to_owned()).or_insert(0);
@@ -2673,6 +2711,7 @@ fn header_to_summary(
     hash: Hash256,
     header: Option<&LedgerHeader>,
     snap: Option<&LedgerSnapshot>,
+    flat_leaves: usize,
 ) -> LedgerSummary {
     match header {
         Some(h) => LedgerSummary {
@@ -2689,8 +2728,8 @@ fn header_to_summary(
             accepted: h.accepted,
             validated: h.validated,
             // Avoid O(N) full-tree `SHAMap::len()` walks over 20M-entry Mainnet state
-            // maps inside the 500ms telemetry tick.
-            state_leaf_count: 0,
+            // maps inside the 500ms telemetry tick; use Bonneville's O(1) live leaf count.
+            state_leaf_count: flat_leaves,
             tx_leaf_count: snap.map_or(0, |s| s.tx_map.len()),
         },
         None => LedgerSummary {

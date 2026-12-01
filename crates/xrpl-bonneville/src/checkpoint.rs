@@ -22,7 +22,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
-use crate::arena::{Arena, Slab, SlabMeta, NIL};
+use crate::arena::{Arena, ArenaSnapshot, SlabMeta, NIL};
 use crate::error::FlatStateError;
 use crate::journal::{sync_dir, FLAG_RANGE_DROPPED, FLAG_UNDO_DROPPED, KIND_BULK_START};
 use crate::log::Loc;
@@ -69,7 +69,7 @@ pub(crate) struct Loaded {
     pub file_bytes: u64,
 }
 
-fn encode_meta(st: &FlatState, exclude_segs: Option<&HashSet<u32>>) -> Vec<u8> {
+pub(crate) fn encode_meta(st: &FlatState, exclude_segs: Option<&HashSet<u32>>) -> Vec<u8> {
     let mut e = Enc::default();
     e.u32(FORMAT);
     e.u32(st.latest_seq());
@@ -499,6 +499,86 @@ fn read_checkpoint_file(file: &File, file_bytes: u64) -> Option<Loaded> {
     })
 }
 
+/// Exact serialized byte length of a checkpoint built from `meta_len` and `arena`.
+pub(crate) fn serialized_size(meta_len: usize, arena: &ArenaSnapshot) -> u64 {
+    let mut total = 16 + meta_len as u64 + 4;
+    let slabs = std::iter::once(&arena.leaves).chain(arena.inner.iter());
+    for slab in slabs {
+        for i in 0..slab.chunk_count() {
+            total += slab.used_chunk(i).len() as u64 + 4;
+        }
+    }
+    total + END.len() as u64
+}
+
+/// Writes and optionally `sync_data()`s `checkpoint.tmp` from a CoW [`ArenaSnapshot`]
+/// and pre-encoded checkpoint metadata. Safe to run completely off-lock.
+pub(crate) fn write_tmp_from_snapshot(
+    dir: &Path,
+    meta: &[u8],
+    arena: &ArenaSnapshot,
+    durable: bool,
+) -> Result<u64, FlatStateError> {
+    let tmp = dir.join(CHECKPOINT_TMP);
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    let mut w = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
+    let slabs = [
+        &arena.leaves,
+        &arena.inner[0],
+        &arena.inner[1],
+        &arena.inner[2],
+        &arena.inner[3],
+        &arena.inner[4],
+        &arena.inner[5],
+        &arena.inner[6],
+        &arena.inner[7],
+        &arena.inner[8],
+        &arena.inner[9],
+        &arena.inner[10],
+        &arena.inner[11],
+        &arena.inner[12],
+        &arena.inner[13],
+        &arena.inner[14],
+        &arena.inner[15],
+    ];
+    // Precompute all chunk CRC32C checksums in parallel across all cores.
+    let chunk_crcs: Vec<Vec<u32>> = slabs
+        .par_iter()
+        .map(|slab| {
+            (0..slab.chunk_count())
+                .into_par_iter()
+                .map(|i| crc32c::crc32c(slab.used_chunk(i)))
+                .collect()
+        })
+        .collect();
+    w.write_all(MAGIC)?;
+    w.write_all(&(meta.len() as u64).to_le_bytes())?;
+    w.write_all(meta)?;
+    w.write_all(&crc32c::crc32c(meta).to_le_bytes())?;
+    let mut total = 16 + meta.len() as u64 + 4;
+    for (slab, crcs) in slabs.iter().zip(&chunk_crcs) {
+        for (i, &crc) in crcs.iter().enumerate() {
+            let chunk = slab.used_chunk(i);
+            w.write_all(chunk)?;
+            w.write_all(&crc.to_le_bytes())?;
+            total += chunk.len() as u64 + 4;
+        }
+    }
+    w.write_all(END)?;
+    total += END.len() as u64;
+    let file = w
+        .into_inner()
+        .map_err(|e| FlatStateError::Io(e.into_error()))?;
+    if durable {
+        file.sync_data()?;
+    }
+    Ok(total)
+}
+
 impl FlatState {
     /// Cleanly shuts down the store by writing a checkpoint at the latest
     /// committed ledger (if any) and flushing all data to disk, so the next
@@ -545,99 +625,60 @@ impl FlatState {
             self.sync()?;
         }
         let dir = self.cfg.dir.clone();
-        let tmp = dir.join(CHECKPOINT_TMP);
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        let mut w = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
         let meta = encode_meta(self, exclude_segs);
-        let slabs: [&Slab; 17] = [
-            &self.arena.leaves,
-            &self.arena.inner[0],
-            &self.arena.inner[1],
-            &self.arena.inner[2],
-            &self.arena.inner[3],
-            &self.arena.inner[4],
-            &self.arena.inner[5],
-            &self.arena.inner[6],
-            &self.arena.inner[7],
-            &self.arena.inner[8],
-            &self.arena.inner[9],
-            &self.arena.inner[10],
-            &self.arena.inner[11],
-            &self.arena.inner[12],
-            &self.arena.inner[13],
-            &self.arena.inner[14],
-            &self.arena.inner[15],
-        ];
-        // Precompute all chunk CRC32C checksums in parallel across all cores.
-        let chunk_crcs: Vec<Vec<u32>> = slabs
-            .par_iter()
-            .map(|slab| {
-                (0..slab.chunk_count())
-                    .into_par_iter()
-                    .map(|i| crc32c::crc32c(slab.used_chunk(i)))
-                    .collect()
-            })
-            .collect();
-        w.write_all(MAGIC)?;
-        w.write_all(&(meta.len() as u64).to_le_bytes())?;
-        w.write_all(&meta)?;
-        w.write_all(&crc32c::crc32c(&meta).to_le_bytes())?;
-        let mut total = 16 + meta.len() as u64 + 4;
-        for (slab, crcs) in slabs.iter().zip(&chunk_crcs) {
-            for (i, &crc) in crcs.iter().enumerate() {
-                let chunk = slab.used_chunk(i);
-                w.write_all(chunk)?;
-                w.write_all(&crc.to_le_bytes())?;
-                total += chunk.len() as u64 + 4;
-            }
-        }
-        w.write_all(END)?;
-        total += END.len() as u64;
-        let file = w
-            .into_inner()
-            .map_err(|e| FlatStateError::Io(e.into_error()))?;
-        if durable {
-            file.sync_all()?;
-        }
-        drop(file);
-        std::fs::rename(&tmp, dir.join(CHECKPOINT_FILE))?;
+        let snap = self.arena.snapshot();
+        let total = write_tmp_from_snapshot(&dir, &meta, &snap, durable)?;
+        std::fs::rename(dir.join(CHECKPOINT_TMP), dir.join(CHECKPOINT_FILE))?;
         if durable {
             sync_dir(&dir)?;
         }
-        self.checkpoint_seq = Some(self.latest_seq());
+        let ckpt_seq = self.latest_seq();
+        let ckpt_root = self.root_hash();
+        self.checkpoint_seq = Some(ckpt_seq);
         self.checkpoint_bytes = total;
         self.since_checkpoint = 0;
-        self.prune_journal(remap, ranges_stale)
+        self.prune_journal(remap, ranges_stale, ckpt_seq, ckpt_root)
     }
 
-    /// Rewrites the journal keeping only entries inside the retention window.
+    /// Rewrites the journal keeping only entries inside the retention window
+    /// (and any entries at or after `ckpt_seq` needed to replay from the
+    /// checkpoint).
     ///
-    /// The oldest retained entry loses its undo list: it points at the version
-    /// before the window, whose records compaction is free to drop.
-    fn prune_journal(
+    /// The oldest kept entry loses its undo list: it points at the version
+    /// before the window, whose records compaction is free to drop. When
+    /// `ranges_stale` is set, only entries at or before `(ckpt_seq, ckpt_root)`
+    /// are marked `FLAG_RANGE_DROPPED`, preserving replayable ranges for any
+    /// newer ledgers committed while a background checkpoint was being written.
+    pub(crate) fn prune_journal(
         &mut self,
         remap: Option<&HashMap<Loc, Loc>>,
         ranges_stale: bool,
+        ckpt_seq: u32,
+        ckpt_root: crate::Hash,
     ) -> Result<(), FlatStateError> {
         let Some(oldest) = self.versions.front().map(|v| v.seq) else {
             return Ok(());
         };
+        let keep_from = oldest.min(ckpt_seq);
         let mut entries = self.journal.read_all()?;
-        entries.retain(|e| e.seq >= oldest && e.kind != KIND_BULK_START);
+        entries.retain(|e| e.seq >= keep_from && e.kind != KIND_BULK_START);
+        let ckpt_idx = entries
+            .iter()
+            .position(|e| e.seq == ckpt_seq && e.root == ckpt_root);
         let mut saw_oldest = false;
-        for e in &mut entries {
-            if e.seq == oldest && !saw_oldest {
+        for (idx, e) in entries.iter_mut().enumerate() {
+            if e.seq == keep_from && !saw_oldest {
                 saw_oldest = true;
                 if !e.undo.is_empty() {
                     e.undo = Vec::new();
                     e.flags |= FLAG_UNDO_DROPPED;
                 }
             }
-            if ranges_stale {
+            let at_or_before_ckpt = match ckpt_idx {
+                Some(ci) => idx <= ci,
+                None => e.seq <= ckpt_seq,
+            };
+            if ranges_stale && at_or_before_ckpt {
                 e.flags |= FLAG_RANGE_DROPPED;
             }
             if let Some(remap) = remap {

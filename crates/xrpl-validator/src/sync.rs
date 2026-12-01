@@ -348,12 +348,15 @@ impl SyncEngine {
     pub fn telemetry(&self) -> SyncTelemetry {
         let mut awaiting_base_count = 0usize;
         let mut header_only_count = 0usize;
+        let mut awaiting_storage_count = 0usize;
         let mut resident_trees_count = 0usize;
         for entry in self.pending_ledgers.values() {
             match entry.stage {
                 LedgerSyncStage::AwaitingBase => awaiting_base_count += 1,
                 LedgerSyncStage::HeaderOnly { .. } => header_only_count += 1,
-                LedgerSyncStage::Active { .. } | LedgerSyncStage::AwaitingStorage => {
+                LedgerSyncStage::Active { .. } => resident_trees_count += 1,
+                LedgerSyncStage::AwaitingStorage => {
+                    awaiting_storage_count += 1;
                     resident_trees_count += 1;
                 }
             }
@@ -372,6 +375,7 @@ impl SyncEngine {
             pending_tx_sets_count: self.pending_tx_sets.len(),
             awaiting_base_count,
             header_only_count,
+            awaiting_storage_count,
             resident_trees_count,
             peer_slots_sent,
             peer_slots_applying,

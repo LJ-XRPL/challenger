@@ -2,6 +2,7 @@
 //! broadcasts, and ledger synchronization.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -153,6 +154,7 @@ struct OverlayInner {
     local_addr: SocketAddr,
     tls: Option<TlsMaterial>,
     table: Arc<RwLock<PeerTable>>,
+    pings_sent: Arc<AtomicU64>,
     inbound_sem: Arc<Semaphore>,
     event_tx: OverlayEventSender,
     shutdown_tx: watch::Sender<bool>,
@@ -202,6 +204,7 @@ impl OverlayManager {
             local_addr,
             tls,
             table,
+            pings_sent: Arc::new(AtomicU64::new(0)),
             inbound_sem: Arc::new(Semaphore::new(max_pending_inbound)),
             event_tx,
             shutdown_tx,
@@ -240,6 +243,12 @@ impl OverlayHandle {
     #[must_use]
     pub fn transport_mode(&self) -> TransportMode {
         self.inner.config.transport_mode
+    }
+
+    /// Returns the total number of outbound `MtPing` frames (pings and pong replies) enqueued.
+    #[must_use]
+    pub fn pings_sent(&self) -> u64 {
+        self.inner.pings_sent.load(Ordering::Relaxed)
     }
 
     /// Dials `addr` using the manager's configured [`TransportMode`], performs the
@@ -351,7 +360,11 @@ impl OverlayHandle {
         tx.try_send(bytes).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => OverlayError::WriteQueueFull,
             mpsc::error::TrySendError::Closed(_) => OverlayError::ChannelClosed,
-        })
+        })?;
+        if matches!(msg, PeerMessage::Ping(_)) {
+            self.inner.pings_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Broadcasts `msg` to all active peers, returning the number of peers queued.
@@ -397,6 +410,11 @@ impl OverlayHandle {
             if handle.try_send_bytes(bytes.clone()).is_ok() {
                 sent += 1;
             }
+        }
+        if sent > 0 && matches!(msg, PeerMessage::Ping(_)) {
+            self.inner
+                .pings_sent
+                .fetch_add(sent as u64, Ordering::Relaxed);
         }
         sent
     }
@@ -853,6 +871,7 @@ async fn register_authenticated_peer(
                 write_queue_capacity: inner.config.write_queue_capacity,
                 event_tx: inner.event_tx.clone(),
                 table: Arc::clone(&inner.table),
+                pings_sent: Arc::clone(&inner.pings_sent),
                 manager_shutdown_rx: inner.shutdown_tx.subscribe(),
                 verify_consensus_signatures: inner.config.verify_consensus_signatures,
                 tx_dedup: inner.tx_dedup.clone(),
@@ -1103,5 +1122,51 @@ mod tests {
         p1.shutdown().await;
         p2.shutdown().await;
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pings_sent_counts_keepalive_pings_and_pongs() {
+        let (pk_a, sk_a) = Seed::from_passphrase("pings-sent-a")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (pk_b, sk_b) = Seed::from_passphrase("pings-sent-b")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut cfg_a = OverlayConfig::new(pk_a, sk_a, "127.0.0.1:0".parse().unwrap());
+        cfg_a.ping_interval = Duration::from_millis(30);
+        cfg_a.ping_timeout = Duration::from_secs(5);
+        let mut cfg_b = OverlayConfig::new(pk_b, sk_b, "127.0.0.1:0".parse().unwrap());
+        cfg_b.ping_interval = Duration::from_secs(60);
+
+        let (node_a, mut rx_a) = OverlayManager::start(cfg_a).await.unwrap();
+        let (node_b, rx_b) = OverlayManager::start(cfg_b).await.unwrap();
+        assert_eq!(node_a.pings_sent(), 0);
+        assert_eq!(node_b.pings_sent(), 0);
+
+        let _ = node_a.connect(node_b.local_addr()).await.unwrap();
+
+        // Wait for node_a to receive a PtPong reply to its keepalive PtPing.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = rx_a.recv().await {
+                if let OverlayEvent::Message {
+                    message: PeerMessage::Ping(p),
+                    ..
+                } = ev
+                {
+                    if p.ping_type == PingType::PtPong {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for PtPong");
+
+        assert!(node_a.pings_sent() >= 1);
+        assert!(node_b.pings_sent() >= 1);
+        drop(rx_b);
+        node_a.shutdown().await;
+        node_b.shutdown().await;
     }
 }
