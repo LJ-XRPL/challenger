@@ -14,13 +14,15 @@ if [[ -z "${CARGO_BIN}" && -x "${HOME}/.cargo/bin/cargo" ]]; then
   CARGO_BIN="${HOME}/.cargo/bin/cargo"
 fi
 
-DATA_DIR="${REPO_ROOT}/target/validator-run"
+DATA_DIR=""
+NETWORK="local"
 CLUSTER_SIZE=1
 RPC_PORT=5005
 PEER_PORT=51235
 PEER_TLS="tls"
+ONLINE_DELETE=256
 STANDALONE=0
-RELEASE_MODE=0
+RELEASE_MODE=""
 NO_BUILD=0
 FORCE_INIT=0
 NO_TUI=0
@@ -29,20 +31,27 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Build, initialize, and launch an xrpl-rs validator (or local TLS 1.3 cluster)
-with the live XRP Brand Toolkit 2026 telemetry dashboard.
+Build, initialize, and launch a Challenger XRPL node (local private validator,
+local TLS 1.3 cluster, or live Mainnet/Testnet/Devnet node) with the live
+terminal TUI and web telemetry dashboard.
 
 Options:
-  -d, --dir <PATH>        Data directory (default: ${REPO_ROOT}/target/validator-run)
-  --cluster [N]           Launch N-validator local TLS mesh cluster (default 5 if bare)
+  -n, --network <NET>     Network: local | mainnet | testnet | devnet (default: local)
+  --mainnet               Shortcut for --network mainnet
+  --testnet               Shortcut for --network testnet
+  --devnet                Shortcut for --network devnet
+  -d, --dir <PATH>        Data directory (default: ${REPO_ROOT}/target/validator-<network>)
+  --cluster [N]           Launch N-validator local TLS mesh cluster (default 5 if bare; local only)
   --rpc-port <PORT>       Base HTTP/RPC/Dashboard port (default: 5005)
   --peer-port <PORT>      Base P2P overlay port (default: 51235)
   --peer-tls <MODE>       Peer TLS mode: plain | tls | auto (default: tls)
-  -a, --standalone        Run single node in standalone mode
-  --release               Build release binary instead of debug
+  --online-delete <N>     Ledger retention window for public networks (default: 256)
+  -a, --standalone        Run single local node in standalone mode
+  --release               Build release binary (default for mainnet/testnet/devnet)
+  --debug                 Build debug binary (default for local)
   --no-build              Skip cargo build (use existing binary)
   --no-tui                Disable interactive terminal TUI (print URLs and wait)
-  -f, --force             Re-initialize xrpld.cfg and fresh genesis state
+  -f, --force             Re-initialize xrpld.cfg and fresh state
   -h, --help              Show this help and exit
 
 Dashboard URL format:
@@ -55,6 +64,27 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       usage
       exit 0
+      ;;
+    -n|--network)
+      [[ $# -ge 2 ]] || { echo "Error: missing network after $1" >&2; exit 1; }
+      NETWORK="$2"
+      shift 2
+      ;;
+    --network=*)
+      NETWORK="${1#--network=}"
+      shift
+      ;;
+    --mainnet)
+      NETWORK="mainnet"
+      shift
+      ;;
+    --testnet)
+      NETWORK="testnet"
+      shift
+      ;;
+    --devnet)
+      NETWORK="devnet"
+      shift
       ;;
     -d|--dir)
       [[ $# -ge 2 ]] || { echo "Error: missing path after $1" >&2; exit 1; }
@@ -105,12 +135,25 @@ while [[ $# -gt 0 ]]; do
       PEER_TLS="${1#--peer-tls=}"
       shift
       ;;
+    --online-delete)
+      [[ $# -ge 2 ]] || { echo "Error: missing ledger count after $1" >&2; exit 1; }
+      ONLINE_DELETE="$2"
+      shift 2
+      ;;
+    --online-delete=*)
+      ONLINE_DELETE="${1#--online-delete=}"
+      shift
+      ;;
     -a|--standalone)
       STANDALONE=1
       shift
       ;;
     --release)
       RELEASE_MODE=1
+      shift
+      ;;
+    --debug)
+      RELEASE_MODE=0
       shift
       ;;
     --no-build)
@@ -132,6 +175,35 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+case "${NETWORK}" in
+  local|mainnet|testnet|devnet) ;;
+  *)
+    echo "Error: unknown network '${NETWORK}' (expected: local | mainnet | testnet | devnet)" >&2
+    exit 1
+    ;;
+esac
+
+if [[ -z "${DATA_DIR}" ]]; then
+  if [[ "${NETWORK}" == "local" ]]; then
+    DATA_DIR="${REPO_ROOT}/target/validator-run"
+  else
+    DATA_DIR="${REPO_ROOT}/target/validator-${NETWORK}"
+  fi
+fi
+
+if [[ -z "${RELEASE_MODE}" ]]; then
+  if [[ "${NETWORK}" == "local" ]]; then
+    RELEASE_MODE=0
+  else
+    RELEASE_MODE=1
+  fi
+fi
+
+if [[ "${NETWORK}" != "local" && "${CLUSTER_SIZE}" -gt 1 ]]; then
+  echo "Error: --cluster is only supported with --network local" >&2
+  exit 1
+fi
 
 if ! [[ "${CLUSTER_SIZE}" =~ ^[0-9]+$ ]] || [[ "${CLUSTER_SIZE}" -lt 1 ]]; then
   echo "Error: --cluster must be an integer >= 1 (got '${CLUSTER_SIZE}')" >&2
@@ -162,6 +234,82 @@ if [[ ! -x "${BIN_PATH}" ]]; then
   exit 1
 fi
 
+write_public_network_cfg() {
+  local net="$1"
+  local dir="$2"
+  local cfg="${dir}/xrpld.cfg"
+  local net_id=""
+  local ips_block=""
+  local vl_site=""
+  local vl_key=""
+
+  case "${net}" in
+    mainnet)
+      net_id="0"
+      ips_block=$'r.ripple.com 51235\ns1.ripple.com 51235\ns2.ripple.com 51235'
+      vl_site="https://vl.ripple.com"
+      vl_key="ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734"
+      ;;
+    testnet)
+      net_id="1"
+      ips_block="s.altnet.rippletest.net 51235"
+      vl_site="https://vl.altnet.rippletest.net"
+      vl_key="ED264807102805220DA0F312E71FC2C69E1552C9C5790F6C25E3729DEB573D5860"
+      ;;
+    devnet)
+      net_id="2"
+      ips_block="s.devnet.rippletest.net 51235"
+      vl_site="https://vl.devnet.rippletest.net"
+      vl_key="EDBB54B0D9AEE071BB37784AF5A9E7CC49AC7A0EFCE868C54532BCB966B9CFC13B"
+      ;;
+  esac
+
+  mkdir -p "${dir}/db"
+  if [[ "${FORCE_INIT}" -eq 1 ]]; then
+    rm -rf "${dir}/db"
+    mkdir -p "${dir}/db"
+  fi
+
+  cat >"${cfg}" <<EOF
+# Challenger ${net} observing node configuration
+[server]
+port_rpc_admin_local
+port_peer
+
+[port_rpc_admin_local]
+port = ${RPC_PORT}
+ip = 127.0.0.1
+admin = 127.0.0.1
+protocol = http
+
+[port_peer]
+port = ${PEER_PORT}
+ip = 0.0.0.0
+protocol = peer
+
+[node_db]
+type=bonneville
+path=${dir}/db
+online_delete=${ONLINE_DELETE}
+
+[debug_logfile]
+${dir}/debug.log
+
+[network_id]
+${net_id}
+
+[ips]
+${ips_block}
+
+[validator_list_sites]
+${vl_site}
+
+[validator_list_keys]
+${vl_key}
+EOF
+  echo "Initialized ${net} node config at ${cfg} (online_delete=${ONLINE_DELETE})"
+}
+
 NEED_INIT=0
 if [[ "${FORCE_INIT}" -eq 1 ]]; then
   NEED_INIT=1
@@ -173,22 +321,26 @@ fi
 
 START_GENESIS=0
 if [[ "${NEED_INIT}" -eq 1 ]]; then
-  INIT_CMD=(
-    "${BIN_PATH}" init
-    --dir "${DATA_DIR}"
-    --rpc-port "${RPC_PORT}"
-    --peer-port "${PEER_PORT}"
-    --peer-tls "${PEER_TLS}"
-    --cluster "${CLUSTER_SIZE}"
-  )
-  if [[ "${STANDALONE}" -eq 1 && "${CLUSTER_SIZE}" -eq 1 ]]; then
-    INIT_CMD+=(--standalone)
+  if [[ "${NETWORK}" == "local" ]]; then
+    INIT_CMD=(
+      "${BIN_PATH}" init
+      --dir "${DATA_DIR}"
+      --rpc-port "${RPC_PORT}"
+      --peer-port "${PEER_PORT}"
+      --peer-tls "${PEER_TLS}"
+      --cluster "${CLUSTER_SIZE}"
+    )
+    if [[ "${STANDALONE}" -eq 1 && "${CLUSTER_SIZE}" -eq 1 ]]; then
+      INIT_CMD+=(--standalone)
+    fi
+    if [[ "${FORCE_INIT}" -eq 1 ]]; then
+      INIT_CMD+=(--force)
+    fi
+    "${INIT_CMD[@]}"
+    START_GENESIS=1
+  else
+    write_public_network_cfg "${NETWORK}" "${DATA_DIR}"
   fi
-  if [[ "${FORCE_INIT}" -eq 1 ]]; then
-    INIT_CMD+=(--force)
-  fi
-  "${INIT_CMD[@]}"
-  START_GENESIS=1
 fi
 
 PIDS=()
@@ -238,11 +390,18 @@ launch_node() {
   local log_file="${node_dir}/stdout.log"
 
   local run_args=(--conf "${cfg_path}")
-  if [[ "${START_GENESIS}" -eq 1 ]] || [[ ! -f "${node_dir}/db/nudb/nodes.log" && ! -f "${node_dir}/db/nudb/validated.dat" && ! -d "${node_dir}/db/nudb/flat_state" ]]; then
-    run_args+=(--start)
-  fi
-  if [[ "${STANDALONE}" -eq 1 && "${CLUSTER_SIZE}" -eq 1 ]]; then
-    run_args+=(--standalone)
+  if [[ "${NETWORK}" == "local" ]]; then
+    if [[ "${START_GENESIS}" -eq 1 ]] || [[ ! -f "${node_dir}/db/nudb/nodes.log" && ! -f "${node_dir}/db/nudb/validated.dat" && ! -d "${node_dir}/db/nudb/flat_state" ]]; then
+      run_args+=(--start)
+    fi
+    if [[ "${STANDALONE}" -eq 1 && "${CLUSTER_SIZE}" -eq 1 ]]; then
+      run_args+=(--standalone)
+    fi
+  else
+    if [[ -f "${node_dir}/db/validated.dat" || -f "${node_dir}/db/journal.log" ]]; then
+      run_args+=(--load)
+    fi
+    run_args+=(--net --online-delete "${ONLINE_DELETE}")
   fi
 
   "${BIN_PATH}" "${run_args[@]}" >"${log_file}" 2>&1 &

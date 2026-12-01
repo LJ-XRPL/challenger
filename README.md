@@ -15,7 +15,7 @@ cd challenger
 ./scripts/one-click-validator.sh
 ```
 
-That builds the validator, generates keys and config for a single node, starts it locally, and prints its dashboard URL. Pass `--cluster 5` to spin up a five-node local TLS 1.3 mesh instead. Ctrl-C stops everything.
+That builds the validator, generates keys and config for a single local node, starts it with the live terminal TUI, and serves its web dashboard at `http://127.0.0.1:5005/dashboard`. Pass `--mainnet`, `--testnet`, or `--devnet` (or `--network <name>`) to connect to a live XRPL network, or `--cluster 5` to spin up a five-node local TLS 1.3 mesh. Press `q` or `Ctrl-C` to stop cleanly.
 
 Then talk to it:
 
