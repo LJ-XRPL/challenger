@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use xrpl_crypto::{KeyType, NodePublicKey, Seed};
@@ -19,9 +18,9 @@ pub const DASHBOARD_HOST_ENV: &str = "XRPL_DASHBOARD_HOST";
 
 /// Host shown in operator dashboard URLs.
 ///
-/// Resolution order: the [`DASHBOARD_HOST_ENV`] environment variable, then this machine's
-/// Tailscale DNS name (when the `tailscale` CLI is installed and logged in), then `127.0.0.1`.
-/// This only affects printed URLs; it never changes which address the server binds.
+/// Resolution order: the [`DASHBOARD_HOST_ENV`] environment variable if set and non-empty,
+/// otherwise `127.0.0.1`. This only affects printed URLs; it never changes which address
+/// the server binds.
 #[must_use]
 pub fn dashboard_host() -> String {
     static HOST: OnceLock<String> = OnceLock::new();
@@ -30,29 +29,9 @@ pub fn dashboard_host() -> String {
             .ok()
             .map(|h| h.trim().to_owned())
             .filter(|h| !h.is_empty())
-            .or_else(tailscale_dns_name)
             .unwrap_or_else(|| "127.0.0.1".to_owned())
     })
     .clone()
-}
-
-fn tailscale_dns_name() -> Option<String> {
-    let out = Command::new("tailscale")
-        .args(["status", "--self", "--json"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let status: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let name = status
-        .get("Self")?
-        .get("DNSName")?
-        .as_str()?
-        .trim_end_matches('.');
-    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Metadata for one initialized validator directory.

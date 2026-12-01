@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 use xrpl_validator::{
-    dashboard_host, run_init, run_peer_probe, CliArgs, CliCommand, InitArgs, PeerProbeArgs,
-    ValidatorConfig, ValidatorNode,
+    dashboard_host, run_init, run_peer_probe, run_tui, CliArgs, CliCommand, InitArgs,
+    PeerProbeArgs, TuiArgs, ValidatorConfig, ValidatorNode,
 };
 
 #[cfg(all(unix, not(target_env = "msvc")))]
@@ -15,11 +15,17 @@ use xrpl_validator::{
 static GLOBAL_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 // Aggressively return freed CoW slab chunks (160 KB–640 KB) and RPC buffers to the OS
-// via jemalloc's background decay threads instead of pinning gigabytes in glibc arenas.
-#[cfg(all(unix, not(target_env = "msvc")))]
+// via jemalloc's background decay threads on Linux (macOS does not support jemalloc
+// background_thread and prints a warning if set).
+#[cfg(target_os = "linux")]
 #[allow(non_upper_case_globals)]
 #[export_name = "_rjem_malloc_conf"]
 pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true\0";
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_env = "msvc")))]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:1000\0";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -67,6 +73,19 @@ async fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
+        }
+        CliCommand::Tui(tui_args) => {
+            if tui_args.help {
+                print!("{}", TuiArgs::help_text());
+                return ExitCode::SUCCESS;
+            }
+            return match run_tui(&tui_args).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("challenger tui error: {e}");
+                    ExitCode::from(1)
+                }
+            };
         }
         CliCommand::PeerProbe(probe_args) => {
             if probe_args.help {

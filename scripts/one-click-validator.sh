@@ -4,21 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Host shown in printed dashboard URLs: XRPL_DASHBOARD_HOST, else this machine's
-# Tailscale DNS name, else 127.0.0.1. It never changes what the validator binds to.
-detect_dashboard_host() {
-  if [[ -n "${XRPL_DASHBOARD_HOST:-}" ]]; then
-    printf '%s' "${XRPL_DASHBOARD_HOST}"
-    return
-  fi
-  local ts_name=""
-  if command -v tailscale >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    ts_name="$(tailscale status --self --json 2>/dev/null \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)"
-  fi
-  printf '%s' "${ts_name:-127.0.0.1}"
-}
-DASHBOARD_HOST="$(detect_dashboard_host)"
+# Host shown in printed dashboard URLs: XRPL_DASHBOARD_HOST if explicitly set,
+# otherwise 127.0.0.1 (matching challenger init's default bind address).
+DASHBOARD_HOST="${XRPL_DASHBOARD_HOST:-127.0.0.1}"
 export XRPL_DASHBOARD_HOST="${DASHBOARD_HOST}"
 
 CARGO_BIN="$(command -v cargo || true)"
@@ -35,6 +23,7 @@ STANDALONE=0
 RELEASE_MODE=0
 NO_BUILD=0
 FORCE_INIT=0
+NO_TUI=0
 
 usage() {
   cat <<EOF
@@ -52,6 +41,7 @@ Options:
   -a, --standalone        Run single node in standalone mode
   --release               Build release binary instead of debug
   --no-build              Skip cargo build (use existing binary)
+  --no-tui                Disable interactive terminal TUI (print URLs and wait)
   -f, --force             Re-initialize xrpld.cfg and fresh genesis state
   -h, --help              Show this help and exit
 
@@ -127,6 +117,10 @@ while [[ $# -gt 0 ]]; do
       NO_BUILD=1
       shift
       ;;
+    --no-tui)
+      NO_TUI=1
+      shift
+      ;;
     -f|--force)
       FORCE_INIT=1
       shift
@@ -151,7 +145,8 @@ if [[ "${RELEASE_MODE}" -eq 1 ]]; then
   CARGO_FLAGS+=(--release)
 fi
 
-BIN_PATH="${REPO_ROOT}/target/${PROFILE_DIR}/challenger"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+BIN_PATH="${TARGET_DIR}/${PROFILE_DIR}/challenger"
 
 if [[ "${NO_BUILD}" -eq 0 ]]; then
   if [[ -z "${CARGO_BIN}" ]]; then
@@ -197,8 +192,13 @@ if [[ "${NEED_INIT}" -eq 1 ]]; then
 fi
 
 PIDS=()
+CLEANED_UP=0
 cleanup() {
   local code=$?
+  if [[ "${CLEANED_UP}" -eq 1 ]]; then
+    exit "${code}"
+  fi
+  CLEANED_UP=1
   if [[ ${#PIDS[@]} -gt 0 ]]; then
     echo ""
     echo "Shutting down validator process(es)..."
@@ -268,10 +268,12 @@ launch_node() {
   fi
 }
 
+TUI_ARGS=(tui)
 echo ""
 echo "Launching ${CLUSTER_SIZE} validator node(s) (peer_tls=${PEER_TLS})..."
 if [[ "${CLUSTER_SIZE}" -eq 1 ]]; then
   launch_node "${DATA_DIR}/xrpld.cfg" "${DATA_DIR}" "${RPC_PORT}"
+  TUI_ARGS+=(--rpc "http://127.0.0.1:${RPC_PORT}" --log "${DATA_DIR}/stdout.log")
   echo "  node0 (pid=${PIDS[0]}):"
   echo "    Dashboard : http://${DASHBOARD_HOST}:${RPC_PORT}/dashboard"
   echo "    Telemetry : http://${DASHBOARD_HOST}:${RPC_PORT}/api/telemetry"
@@ -281,11 +283,17 @@ else
     node_dir="${DATA_DIR}/node${i}"
     node_rpc=$((RPC_PORT + i))
     launch_node "${node_dir}/xrpld.cfg" "${node_dir}" "${node_rpc}"
+    TUI_ARGS+=(--rpc "http://127.0.0.1:${node_rpc}" --log "${node_dir}/stdout.log")
     echo "  node${i} (pid=${PIDS[$i]}):"
     echo "    Dashboard : http://${DASHBOARD_HOST}:${node_rpc}/dashboard"
     echo "    Telemetry : http://${DASHBOARD_HOST}:${node_rpc}/api/telemetry"
     echo "    Metrics   : http://${DASHBOARD_HOST}:${node_rpc}/metrics"
   done
+fi
+
+if [[ -t 1 && "${NO_TUI}" -eq 0 ]]; then
+  "${BIN_PATH}" "${TUI_ARGS[@]}" || true
+  exit 0
 fi
 
 echo ""

@@ -14,6 +14,7 @@ use xrpl_tx_engine::{parse_amendments_cfg, FeeSettings};
 
 use crate::error::ValidatorError;
 use crate::probe::PeerProbeArgs;
+use crate::tui::TuiArgs;
 
 /// Parsed command-line arguments for `xrpl-validator`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -145,6 +146,7 @@ impl CliArgs {
     pub fn help_text() -> &'static str {
         "Usage: xrpl-validator [OPTIONS]\n\
          \x20      xrpl-validator init [INIT_OPTIONS]\n\
+         \x20      xrpl-validator tui [TUI_OPTIONS]\n\
          \x20      xrpl-validator peer-probe <host:port> [PROBE_OPTIONS]\n\n\
          Run Options:\n\
          \x20 --conf <path>     Path to xrpld.cfg (alias: --config)\n\
@@ -357,13 +359,15 @@ impl InitArgs {
     }
 }
 
-/// Top-level CLI dispatch command (`Run`, `Init`, `PeerProbe`, or `Ops`).
+/// Top-level CLI dispatch command (`Run`, `Init`, `Tui`, `PeerProbe`, or `Ops`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Run a validator node.
     Run(CliArgs),
     /// Initialize validator keypair(s), `xrpld.cfg`, and `db/nudb` directories.
     Init(InitArgs),
+    /// Launch the built-in live terminal telemetry dashboard.
+    Tui(TuiArgs),
     /// Dial one peer over TLS with a throwaway key and report what it sends.
     PeerProbe(PeerProbeArgs),
     /// Operator tooling subcommands (`doctor`, `keys`, `watch`, `shadow`, `amendments`, `snapshot`, `upgrade`).
@@ -385,6 +389,7 @@ impl CliCommand {
         let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
         match items.first().map(String::as_str) {
             Some("init") => Ok(Self::Init(InitArgs::parse_from(&items[1..])?)),
+            Some("tui") => Ok(Self::Tui(TuiArgs::parse_from(&items[1..])?)),
             Some("peer-probe") => Ok(Self::PeerProbe(PeerProbeArgs::parse_from(&items[1..])?)),
             Some(
                 sub @ ("doctor" | "keys" | "watch" | "shadow" | "amendments" | "snapshot"
