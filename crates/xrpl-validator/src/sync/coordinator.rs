@@ -236,12 +236,49 @@ enum Inbox {
     Worker(WorkerMsg),
 }
 
+/// Lock-free-on-hot-path cancellation registry shared between the event loop,
+/// coordinator thread, and shard workers so an aborted acquisition immediately
+/// halts in-flight `local_node_source` scans and skips queued stale commands.
+struct CancelRegistry {
+    epoch: AtomicU64,
+    aborted: std::sync::RwLock<HashSet<u64>>,
+}
+
+impl CancelRegistry {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            aborted: std::sync::RwLock::new(HashSet::new()),
+        }
+    }
+
+    fn abort(&self, acq: u64) {
+        if let Ok(mut set) = self.aborted.write() {
+            set.insert(acq);
+            if set.len() > 2048 {
+                let cutoff = acq.saturating_sub(1024);
+                set.retain(|&id| id > cutoff);
+            }
+        }
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    fn is_aborted(&self, acq: u64) -> bool {
+        self.aborted.read().is_ok_and(|set| set.contains(&acq))
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+}
+
 /// The node loop's end of the coordinator.
 pub(crate) struct FetchHandle {
     inbox: Sender<Inbox>,
     queued: Arc<AtomicUsize>,
     local_hits: Arc<AtomicU64>,
     local_neg_cache_hits: Arc<AtomicU64>,
+    cancel: Arc<CancelRegistry>,
     events: tokio_mpsc::Receiver<FetchEvent>,
     thread: Option<JoinHandle<()>>,
     workers: usize,
@@ -268,6 +305,7 @@ impl FetchHandle {
         let queued = Arc::new(AtomicUsize::new(0));
         let local_hits = Arc::new(AtomicU64::new(0));
         let local_neg_cache_hits = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(CancelRegistry::new());
 
         let mut links = Vec::with_capacity(workers);
         for index in 0..workers {
@@ -275,6 +313,7 @@ impl FetchHandle {
             let out = inbox_tx.clone();
             let worker_hits = Arc::clone(&local_hits);
             let worker_neg = Arc::clone(&local_neg_cache_hits);
+            let worker_cancel = Arc::clone(&cancel);
             #[cfg(test)]
             let probe = options.before_apply.clone();
             let thread = std::thread::Builder::new()
@@ -285,6 +324,7 @@ impl FetchHandle {
                         &out,
                         &worker_hits,
                         &worker_neg,
+                        &worker_cancel,
                         #[cfg(test)]
                         probe,
                     );
@@ -300,6 +340,7 @@ impl FetchHandle {
             inbox: inbox_rx,
             events: event_tx,
             queued: Arc::clone(&queued),
+            cancel: Arc::clone(&cancel),
             workers: links,
             fetches: HashMap::new(),
             stopped: false,
@@ -314,6 +355,7 @@ impl FetchHandle {
             queued,
             local_hits,
             local_neg_cache_hits,
+            cancel,
             events: event_rx,
             thread: Some(thread),
             workers,
@@ -332,6 +374,9 @@ impl FetchHandle {
 
     /// Queues a start or a stop. There is one of each per fetch, so these are not refused.
     pub(crate) fn submit_control(&self, cmd: Command) {
+        if let Command::Abort { acq } = cmd {
+            self.cancel.abort(acq);
+        }
         self.queued.fetch_add(1, Ordering::AcqRel);
         let _ = self.push(cmd);
     }
@@ -450,16 +495,31 @@ const fn worker_for(map: MapKind, branch: u8, workers: usize) -> usize {
 }
 
 fn shard_frontier(
+    acq: u64,
     shard: &mut SyncShard,
     local: Option<&LocalSource>,
     checked_missing: &mut HashSet<[u8; 32]>,
     local_hits: &AtomicU64,
     local_neg_cache_hits: &AtomicU64,
+    cancel: &CancelRegistry,
 ) -> ShardFrontier {
     match local {
         Some(source) => {
             let missed = std::cell::RefCell::new(checked_missing);
+            let last_epoch = std::cell::Cell::new(cancel.epoch());
+            let aborted = std::cell::Cell::new(cancel.is_aborted(acq));
             let lookup = |hash: &[u8; 32]| {
+                if aborted.get() {
+                    return None;
+                }
+                let ep = cancel.epoch();
+                if ep != last_epoch.get() {
+                    last_epoch.set(ep);
+                    if cancel.is_aborted(acq) {
+                        aborted.set(true);
+                        return None;
+                    }
+                }
                 if missed.borrow().contains(hash) {
                     local_neg_cache_hits.fetch_add(1, Ordering::Relaxed);
                     return None;
@@ -493,6 +553,7 @@ fn worker_main(
     out: &Sender<Inbox>,
     local_hits: &AtomicU64,
     local_neg_cache_hits: &AtomicU64,
+    cancel: &CancelRegistry,
     #[cfg(test)] probe: Option<ApplyProbe>,
 ) {
     let mut shards: HashMap<(u64, MapKind, u8), WorkerShard> = HashMap::new();
@@ -504,16 +565,26 @@ fn worker_main(
                 shard,
                 local,
             } => {
+                if cancel.is_aborted(acq) {
+                    shards.retain(|&(a, _, _), _| a != acq);
+                    continue;
+                }
                 let mut shard = *shard;
                 let branch = shard.branch();
                 let mut checked_missing = HashSet::new();
                 let frontier = shard_frontier(
+                    acq,
                     &mut shard,
                     local.as_ref(),
                     &mut checked_missing,
                     local_hits,
                     local_neg_cache_hits,
+                    cancel,
                 );
+                if cancel.is_aborted(acq) {
+                    shards.retain(|&(a, _, _), _| a != acq);
+                    continue;
+                }
                 shards.insert(
                     (acq, map, branch),
                     WorkerShard {
@@ -538,6 +609,10 @@ fn worker_main(
                 reply,
                 nodes,
             } => {
+                if cancel.is_aborted(acq) {
+                    shards.retain(|&(a, _, _), _| a != acq);
+                    continue;
+                }
                 let node_count = nodes.len();
                 let Some(entry) = shards.get_mut(&(acq, map, branch)) else {
                     if out
@@ -567,12 +642,18 @@ fn worker_main(
                     .apply(nodes, NodeEncoding::Wire)
                     .map_err(|e| (e, node_count));
                 let frontier = Some(shard_frontier(
+                    acq,
                     &mut entry.shard,
                     entry.local.as_ref(),
                     &mut entry.checked_missing,
                     local_hits,
                     local_neg_cache_hits,
+                    cancel,
                 ));
+                if cancel.is_aborted(acq) {
+                    shards.retain(|&(a, _, _), _| a != acq);
+                    continue;
+                }
                 WorkerMsg::Report {
                     acq,
                     map,
@@ -607,11 +688,13 @@ fn worker_main(
                     Err(SealError::Incomplete(shard)) => {
                         let mut shard = *shard;
                         let frontier = shard_frontier(
+                            acq,
                             &mut shard,
                             local.as_ref(),
                             &mut checked_missing,
                             local_hits,
                             local_neg_cache_hits,
+                            cancel,
                         );
                         shards.insert(
                             (acq, map, branch),
@@ -1204,6 +1287,7 @@ struct Coordinator {
     inbox: Receiver<Inbox>,
     events: tokio_mpsc::Sender<FetchEvent>,
     queued: Arc<AtomicUsize>,
+    cancel: Arc<CancelRegistry>,
     workers: Vec<WorkerLink>,
     fetches: HashMap<u64, Acquisition>,
     stopped: bool,
@@ -1220,15 +1304,31 @@ impl Coordinator {
                     self.queued.fetch_sub(1, Ordering::AcqRel);
                     match cmd {
                         Command::Shutdown => break,
-                        Command::Begin(begin) => self.begin(*begin),
-                        Command::Reply(job) => self.reply(*job),
+                        Command::Begin(begin) => {
+                            if self.cancel.is_aborted(begin.acq) {
+                                continue;
+                            }
+                            self.begin(*begin);
+                        }
+                        Command::Reply(job) => {
+                            if self.cancel.is_aborted(job.acq) {
+                                continue;
+                            }
+                            self.reply(*job);
+                        }
                         Command::Want { acq, window } => {
+                            if self.cancel.is_aborted(acq) {
+                                continue;
+                            }
                             if let Some(fetch) = self.fetches.get_mut(&acq) {
                                 fetch.window = window;
                             }
                             self.advance(acq);
                         }
                         Command::ReleaseBatch { acq, batch } => {
+                            if self.cancel.is_aborted(acq) {
+                                continue;
+                            }
                             if let Some(fetch) = self.fetches.get_mut(&acq) {
                                 fetch.release_batch(Some(batch));
                             }
@@ -1237,7 +1337,15 @@ impl Coordinator {
                         Command::Abort { acq } => self.discard(acq),
                     }
                 }
-                Inbox::Worker(msg) => self.on_worker(msg),
+                Inbox::Worker(msg) => {
+                    let msg_acq = match &msg {
+                        WorkerMsg::Report { acq, .. } | WorkerMsg::Sealed { acq, .. } => *acq,
+                    };
+                    if self.cancel.is_aborted(msg_acq) {
+                        continue;
+                    }
+                    self.on_worker(msg);
+                }
             }
         }
         // Closing a worker's queue ends its loop; the shards it holds go with it.
