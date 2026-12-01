@@ -65,7 +65,31 @@ export class ChallengerLightClient {
     this._closed = false;
     this._initialized = false;
     this._unlRefreshTimer = 0;
+    this._listeners = new Map();
     this._resetReadyPromise();
+  }
+
+  /** Subscribe to client events (`relay_status`, `hello`, `peers`, `clients`, `verifier_ready`, `unl`, `unl_error`, `validation`, `proposal`, `header`, `relay_error`, `worker_error`). */
+  on(event, fn) {
+    let set = this._listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this._listeners.set(event, set);
+    }
+    set.add(fn);
+    return () => set.delete(fn);
+  }
+
+  _emit(event, payload) {
+    const set = this._listeners.get(event);
+    if (!set) return;
+    for (const fn of set) {
+      try {
+        fn(payload);
+      } catch (err) {
+        console.error(`[challenger-light] listener error (${event}):`, err);
+      }
+    }
   }
 
   _resetReadyPromise() {
@@ -139,6 +163,15 @@ export class ChallengerLightClient {
     conn.ws = ws;
     ws.binaryType = "arraybuffer";
 
+    ws.onopen = () => {
+      this._emit("relay_status", {
+        relay: conn.relay,
+        state: "open",
+        error: null,
+        openCount: this._openConns().length,
+      });
+    };
+
     ws.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
         if (this.worker) this.worker.postMessage({ type: "bin", buf: event.data }, [event.data]);
@@ -155,6 +188,12 @@ export class ChallengerLightClient {
         const pinned = this.pinnedPublisherKey || PINNED_PUBLISHER_KEYS[net];
         if (!pinned) {
           conn.lastError = `Unknown network '${net}' without explicit publisherKey`;
+          this._emit("relay_status", {
+            relay: conn.relay,
+            state: "rejected",
+            error: conn.lastError,
+            openCount: this._openConns().length,
+          });
           ws.close();
           if (!this._initialized) this._failReady(new Error(conn.lastError));
           return;
@@ -162,11 +201,23 @@ export class ChallengerLightClient {
         if (msg.publisher_key && String(msg.publisher_key).trim().toUpperCase() !== pinned) {
           conn.lastError = `Relay publisher_key mismatch for ${net}`;
           console.warn(`[challenger-light] ${conn.lastError} (${conn.relay.httpBase})`);
+          this._emit("relay_status", {
+            relay: conn.relay,
+            state: "rejected",
+            error: conn.lastError,
+            openCount: this._openConns().length,
+          });
           ws.close();
           return;
         }
         conn.peers = msg.peers || 0;
         conn.lastError = null;
+        this._emit("hello", {
+          network: net,
+          peers: conn.peers,
+          activeClients: msg.active_clients,
+          relay: conn.relay,
+        });
         if (!this._initialized) {
           this._initialized = true;
           this.network = net;
@@ -174,17 +225,34 @@ export class ChallengerLightClient {
         }
       } else if (msg.type === "peers") {
         conn.peers = msg.count || 0;
+        this._emit("peers", { count: conn.peers, relay: conn.relay });
+      } else if (msg.type === "clients") {
+        this._emit("clients", { active: msg.active, relay: conn.relay });
       } else if (msg.type === "proof_res") {
         this._handleProofRes(msg);
       } else if (msg.type === "submit_res") {
         this._handleSubmitRes(conn, msg);
+      } else if (msg.type === "error") {
+        this._emit("relay_error", { message: msg.message, relay: conn.relay });
       }
     };
 
     ws.onerror = () => {
       conn.lastError = "WebSocket error";
+      this._emit("relay_status", {
+        relay: conn.relay,
+        state: "error",
+        error: conn.lastError,
+        openCount: this._openConns().length,
+      });
     };
     ws.onclose = () => {
+      this._emit("relay_status", {
+        relay: conn.relay,
+        state: "closed",
+        error: conn.lastError,
+        openCount: this._openConns().length,
+      });
       if (!this._closed) {
         conn.reconnectTimer = setTimeout(() => this._openRelaySocket(conn), 3000);
       }
@@ -295,7 +363,7 @@ export class ChallengerLightClient {
       }
       case "account_info": {
         if (!req.account) throw new Error("account_info requires 'account'");
-        const targetHash = this.latestQuorumHash;
+        const targetHash = this._bestQuorumLedgerHash();
         if (!targetHash) throw new Error("Waiting for first quorum-validated ledger header");
         const proof = await this._requestVerifiedAccount(req.account, targetHash);
         if (!proof.included) {
@@ -304,6 +372,15 @@ export class ChallengerLightClient {
               status: "error",
               error: "actNotFound",
               error_message: "Account not found (cryptographically proven absent)",
+              ledger_index: proof.ledger_seq,
+              ledger_hash: proof.ledger_hash.toUpperCase(),
+              challenger_proof: {
+                verified_locally: true,
+                quorum_validated: proof.quorum_validated,
+                account_hash: proof.account_hash.toUpperCase(),
+                shamap_depth: proof.path_depth,
+                verify_ms: proof.verify_ms,
+              },
             },
           };
         }
@@ -327,6 +404,8 @@ export class ChallengerLightClient {
               quorum_validated: proof.quorum_validated,
               account_hash: proof.account_hash.toUpperCase(),
               shamap_depth: proof.path_depth,
+              balance_xrp: proof.balance_xrp,
+              verify_ms: proof.verify_ms,
             },
           },
         };
@@ -360,6 +439,10 @@ export class ChallengerLightClient {
                     quorum_validated: proof.quorum_validated,
                     transaction_hash: proof.transaction_hash,
                     shamap_depth: proof.path_depth,
+                    tx_type: proof.tx_type,
+                    tx_result: proof.tx_result,
+                    tx_json: proof.tx_json,
+                    verify_ms: proof.verify_ms,
                   },
                 },
               };
@@ -387,6 +470,17 @@ export class ChallengerLightClient {
 
   _openConns() {
     return this.connections.filter((c) => c.ws && c.ws.readyState === WebSocket.OPEN);
+  }
+
+  _bestQuorumLedgerHash() {
+    if (this.latestQuorumHash && this.headers.has(this.latestQuorumHash)) {
+      return this.latestQuorumHash;
+    }
+    let best = null;
+    for (const h of this.headers.values()) {
+      if (h.quorum_validated && (!best || h.ledger_seq > best.ledger_seq)) best = h;
+    }
+    return best ? best.hash : this.latestQuorumHash;
   }
 
   _sendProofWithFailover(item) {
@@ -582,6 +676,7 @@ export class ChallengerLightClient {
       }
     }
     const err = new Error(`Failed to fetch signed UNL from any relay: ${lastErr}`);
+    this._emit("unl_error", { error: err.message });
     if (isInitial) {
       this._failReady(err);
     } else {
@@ -592,6 +687,7 @@ export class ChallengerLightClient {
   async _onWorkerMessage(msg) {
     switch (msg.type) {
       case "verifier_ready": {
+        this._emit("verifier_ready", { ms: msg.ms });
         await this._fetchAndIngestUnl(true);
         break;
       }
@@ -600,6 +696,7 @@ export class ChallengerLightClient {
         if (!this._unlRefreshTimer && !this._closed) {
           this._unlRefreshTimer = setInterval(() => this._fetchAndIngestUnl(false), UNL_REFRESH_MS);
         }
+        this._emit("unl", { summary: msg.summary, ms: msg.ms });
         if (this._readyResolve) {
           const resolve = this._readyResolve;
           this._readyResolve = null;
@@ -615,12 +712,14 @@ export class ChallengerLightClient {
             this.latestQuorumHash = msg.res.ledger_hash;
           }
         }
+        this._emit("validation", { res: msg.res, us: msg.us });
         break;
       case "proposal_verified":
         if (msg.res.valid_sig) {
           this.verifiedProposals = msg.res.total_verified_proposals;
           if (msg.res.in_unl) this.latestProposalRound = msg.res;
         }
+        this._emit("proposal", { res: msg.res, us: msg.us });
         break;
       case "header_verified":
         this.headers.set(msg.res.hash, msg.res);
@@ -635,6 +734,11 @@ export class ChallengerLightClient {
           }
           this.headers.delete(oldest);
         }
+        if (msg.res.quorum_validated && msg.res.ledger_seq >= this.latestQuorumSeq) {
+          this.latestQuorumHash = msg.res.hash;
+          this.latestQuorumSeq = msg.res.ledger_seq;
+        }
+        this._emit("header", { res: msg.res, us: msg.us });
         break;
       case "keylet_result": {
         const item = this.pending.get(msg.id);
@@ -652,10 +756,11 @@ export class ChallengerLightClient {
           item.reject(new Error("Proof header is not quorum-validated"));
           break;
         }
-        item.resolve(msg.res);
+        item.resolve({ ...msg.res, verify_ms: msg.ms });
         break;
       }
       case "worker_error": {
+        this._emit("worker_error", { error: msg.error, id: msg.id });
         const item = msg.id ? this.pending.get(msg.id) : null;
         if (item) {
           this.pending.delete(msg.id);
@@ -685,7 +790,7 @@ function formatSubmitOk(group, txBlob) {
   };
 }
 
-function normalizeRelay(input) {
+export function normalizeRelay(input) {
   let clean = String(input).trim().replace(/\/+$/, "");
   if (clean.endsWith("/ws")) clean = clean.slice(0, -3);
   if (!/^https?:\/\/|^wss?:\/\//i.test(clean)) {
@@ -699,5 +804,6 @@ function normalizeRelay(input) {
   return {
     httpBase: `${httpProto}//${url.host}${path}`,
     wsBase: `${wsProto}//${url.host}${path}/ws`,
+    display: url.host,
   };
 }
