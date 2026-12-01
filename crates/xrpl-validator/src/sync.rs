@@ -52,6 +52,20 @@ const SYNC_FETCH_DEPTH: u32 = 1;
 /// All other pending ledgers are hashes or verified headers only.
 const MAX_RESIDENT_SYNC_TREES: usize = 1;
 
+/// Picks `query_depth` for delta state sync (`has_state_base = true`): keeps `0` on
+/// wide batches to avoid descendant amplification, but descends 1–2 extra levels on
+/// small batches (`<= 16` / `<= 4` node IDs) so 1–5 ledger catch-ups over high-RTT
+/// links finish in 2–3 RTTs instead of 6–8 RTTs.
+const fn delta_fetch_depth(batch_len: usize) -> u32 {
+    if batch_len <= 4 {
+        2
+    } else if batch_len <= 16 {
+        1
+    } else {
+        0
+    }
+}
+
 /// Picks `query_depth` so small/shallow and 128-id batches descend multiple tree
 /// levels per RTT while staying safely under a rippled peer's 8,192-node reply cap.
 const fn adaptive_fetch_depth(batch_len: usize) -> u32 {
@@ -2040,7 +2054,7 @@ impl SyncEngine {
                 MapKind::Tx => TMLedgerInfoType::LiTxNode,
             };
             let query_depth = match batch.map {
-                MapKind::State if has_state_base => 0,
+                MapKind::State if has_state_base => delta_fetch_depth(batch.ids.len()),
                 MapKind::State | MapKind::Tx => adaptive_fetch_depth(batch.ids.len()),
             };
             let req = TMGetLedger {
