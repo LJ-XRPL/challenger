@@ -2,6 +2,7 @@
 //! active ledger catchup, ancestor backfill, and `WrongLedger` fork recovery.
 
 mod coordinator;
+mod peer_model;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -18,6 +19,7 @@ use self::coordinator::{
     AskBatch, BeginFetch, Command, FetchHandle, FetchOptions, MapKind, ReplyJob,
 };
 pub(crate) use self::coordinator::{FetchEvent, FinishedFetch};
+use self::peer_model::{PeerContext, PeerDecisionModel};
 use crate::error::ValidatorError;
 use crate::ledger_store::LedgerManager;
 use crate::telemetry::SyncTelemetry;
@@ -288,6 +290,8 @@ pub struct SyncEngine {
     stalled_peers: HashMap<PeerId, u64>,
     /// Per-peer EWMA reply latency in milliseconds; fastest peers get batches first.
     peer_rtt_ms: HashMap<PeerId, u64>,
+    /// Online contextual-bandit peer decision model (scores peers & adapts slot timeouts).
+    peer_model: PeerDecisionModel,
     peer_versions: HashMap<PeerId, ProtocolVersion>,
     peer_ledger_seqs: HashMap<PeerId, u32>,
     sent_get_ledger_count: u64,
@@ -325,6 +329,7 @@ impl SyncEngine {
             base_slots: HashMap::new(),
             stalled_peers: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
+            peer_model: PeerDecisionModel::new(),
             peer_versions: HashMap::new(),
             peer_ledger_seqs: HashMap::new(),
             sent_get_ledger_count: 0,
@@ -453,6 +458,7 @@ impl SyncEngine {
         self.peer_ledger_seqs.remove(&peer_id);
         self.stalled_peers.remove(&peer_id);
         self.peer_rtt_ms.remove(&peer_id);
+        self.peer_model.remove_peer(peer_id);
         self.base_slots.remove(&peer_id);
         if let Some(slot) = self.peer_slots.remove(&peer_id) {
             if slot.state == PeerSlotState::Sent {
@@ -1031,6 +1037,7 @@ impl SyncEngine {
                     Err(e) => {
                         warn!(%hash, error = %e, "ignoring malformed LiBase response");
                         self.stalled_peers.insert(peer_id, now_ms);
+                        self.peer_model.record_reply(peer_id, 100, 0, 1, true, false);
                         self.send_base_request(hash, now_ms, overlay).await;
                         return Ok(None);
                     }
@@ -1165,18 +1172,21 @@ impl SyncEngine {
                 }
                 // Only clear the peer's slot if this ack matches the exact active request;
                 // a stale acknowledgement must never clear a newer slot.
-                let matches_slot = self.peer_slots.get(&peer).is_some_and(|slot| {
-                    slot.request == request
-                        && matches!(slot.kind, PeerSlotKind::Nodes { acq: slot_acq, .. } if slot_acq == acq)
+                let matched_slot = self.peer_slots.get(&peer).and_then(|slot| {
+                    (slot.request == request
+                        && matches!(slot.kind, PeerSlotKind::Nodes { acq: slot_acq, .. } if slot_acq == acq))
+                        .then_some(slot.sent_ms)
                 });
-                if matches_slot {
+                if let Some(sent_ms) = matched_slot {
                     self.nodes_applied_total =
                         self.nodes_applied_total.saturating_add(applied as u64);
                     self.nodes_unused_total = self.nodes_unused_total.saturating_add(unused as u64);
-                    if applied > 0 {
-                        if let Some(entry) = self.pending_ledgers.values_mut().find(|entry| {
-                            matches!(entry.stage, LedgerSyncStage::Active { acq: a, .. } if a == acq)
-                        }) {
+                    let mut is_backfill = false;
+                    if let Some(entry) = self.pending_ledgers.values_mut().find(|entry| {
+                        matches!(entry.stage, LedgerSyncStage::Active { acq: a, .. } if a == acq)
+                    }) {
+                        is_backfill = entry.is_backfill;
+                        if applied > 0 {
                             entry.attempts = 0;
                             if let LedgerSyncStage::Active {
                                 last_progress_ms, ..
@@ -1186,12 +1196,23 @@ impl SyncEngine {
                             }
                         }
                     }
+                    self.peer_model.record_reply(
+                        peer,
+                        now_ms.saturating_sub(sent_ms),
+                        applied,
+                        unused,
+                        bad_peer,
+                        is_backfill,
+                    );
                     debug!(
                         ?peer,
                         acq, request, applied, unused, "peer reply acknowledged"
                     );
                     self.peer_slots.remove(&peer);
                 } else {
+                    if bad_peer {
+                        self.peer_model.record_reply(peer, 100, 0, 1, true, false);
+                    }
                     self.stale_acks_ignored_total = self.stale_acks_ignored_total.saturating_add(1);
                     debug!(
                         ?peer,
@@ -1577,37 +1598,44 @@ impl SyncEngine {
     }
 
     fn expire_stalled_slots(&mut self, now_ms: u64) {
-        let expired_base: Vec<PeerId> = self
+        let expired_base: Vec<(PeerId, u64)> = self
             .base_slots
             .iter()
             .filter_map(|(&peer, slot)| {
-                (slot.state == PeerSlotState::Sent
-                    && now_ms.saturating_sub(slot.sent_ms) >= slot.kind.stall_ms())
-                .then_some(peer)
+                let elapsed = now_ms.saturating_sub(slot.sent_ms);
+                let timeout = self.peer_model.slot_timeout_ms(peer, slot.kind.stall_ms());
+                (slot.state == PeerSlotState::Sent && elapsed >= timeout)
+                    .then_some((peer, elapsed))
             })
             .collect();
-        for peer in expired_base {
+        for (peer, elapsed) in expired_base {
             self.base_slots.remove(&peer);
             self.stalled_peers.insert(peer, now_ms);
+            self.peer_model.record_timeout(peer, elapsed, false);
             self.peer_slot_timeouts_total = self.peer_slot_timeouts_total.saturating_add(1);
         }
 
-        let expired: Vec<(PeerId, PeerSlotKind)> = self
+        let expired: Vec<(PeerId, PeerSlotKind, Hash256, u64)> = self
             .peer_slots
             .iter()
             .filter_map(|(&peer, slot)| {
-                if slot.state == PeerSlotState::Sent
-                    && now_ms.saturating_sub(slot.sent_ms) >= slot.kind.stall_ms()
-                {
-                    Some((peer, slot.kind))
+                let elapsed = now_ms.saturating_sub(slot.sent_ms);
+                let timeout = self.peer_model.slot_timeout_ms(peer, slot.kind.stall_ms());
+                if slot.state == PeerSlotState::Sent && elapsed >= timeout {
+                    Some((peer, slot.kind, slot.hash, elapsed))
                 } else {
                     None
                 }
             })
             .collect();
-        for (peer, kind) in expired {
+        for (peer, kind, hash, elapsed) in expired {
             self.peer_slots.remove(&peer);
             self.stalled_peers.insert(peer, now_ms);
+            let is_backfill = self
+                .pending_ledgers
+                .get(&hash)
+                .is_some_and(|e| e.is_backfill);
+            self.peer_model.record_timeout(peer, elapsed, is_backfill);
             self.peer_slot_timeouts_total = self.peer_slot_timeouts_total.saturating_add(1);
             if let PeerSlotKind::Nodes { acq, batch, .. } = kind {
                 self.fetch
@@ -1857,6 +1885,7 @@ impl SyncEngine {
         peers: &[xrpl_overlay::PeerInfo],
         min_seq: Option<u32>,
         base_lane: bool,
+        is_backfill: bool,
     ) -> Vec<PeerId> {
         let peer_meta: HashMap<PeerId, (Option<u32>, u64)> = peers
             .iter()
@@ -1878,21 +1907,32 @@ impl SyncEngine {
         if free.is_empty() {
             return free;
         }
-        // Rotate first to break ties fairly among peers with unknown/equal RTT, then sort by
-        // (stalled, seq_rank, effective_rtt_ms) so proven converged low-RTT peers always go
-        // first and unknown/unconverged inbound peers never preempt them.
+        // Rotate first to break ties fairly among peers with equal score, then sort by
+        // descending contextual-bandit UCB score (combining RTT, useful-node ratio,
+        // timeout rate, sequence lag, backfill history, and exploration bonus).
         let rot = self.next_peer_cursor % free.len();
         free.rotate_left(rot);
-        free.sort_by_key(|id| {
-            let stalled = self.stalled_peers.contains_key(id);
-            let (peer_seq, rtt) = peer_meta.get(id).copied().unwrap_or((None, 120));
-            let seq_rank: u8 = match (min_seq, peer_seq) {
-                (Some(req), Some(have)) if have >= req => 0,
-                (None, Some(_)) => 0,
-                (_, None) => 1,
-                (Some(_), Some(_)) => 2,
+        free.sort_by(|a, b| {
+            let score_of = |id: &PeerId| {
+                let stalled = self.stalled_peers.contains_key(id);
+                let (peer_seq, rtt) = peer_meta.get(id).copied().unwrap_or((None, 120));
+                let seq_lag = match (min_seq, peer_seq) {
+                    (Some(req), Some(have)) if have >= req => 0.0,
+                    (None, Some(_)) => 0.0,
+                    (_, None) => 0.5,
+                    (Some(_), Some(_)) => 1.0,
+                };
+                self.peer_model.score(
+                    *id,
+                    PeerContext {
+                        overlay_rtt_ms: rtt,
+                        seq_lag,
+                        is_backfill,
+                        stalled,
+                    },
+                )
             };
-            (stalled, seq_rank, rtt)
+            score_of(b).total_cmp(&score_of(a))
         });
         free
     }
@@ -1905,12 +1945,14 @@ impl SyncEngine {
             return;
         }
 
-        let ledger_seq = match self.pending_ledgers.get(&hash) {
-            Some(entry) if matches!(entry.stage, LedgerSyncStage::AwaitingBase) => entry.ledger_seq,
+        let (ledger_seq, is_backfill) = match self.pending_ledgers.get(&hash) {
+            Some(entry) if matches!(entry.stage, LedgerSyncStage::AwaitingBase) => {
+                (entry.ledger_seq, entry.is_backfill)
+            }
             _ => return,
         };
 
-        let ordered = self.ordered_free_peers(&peers, ledger_seq, true);
+        let ordered = self.ordered_free_peers(&peers, ledger_seq, true, is_backfill);
         let Some(&target_peer) = ordered.first() else {
             return;
         };
@@ -1954,7 +1996,7 @@ impl SyncEngine {
             return;
         }
 
-        let Some((hash, acq, seq, has_state_base)) =
+        let Some((hash, acq, seq, has_state_base, is_backfill)) =
             self.pending_ledgers.iter().find_map(|(&h, entry)| {
                 if let LedgerSyncStage::Active {
                     acq,
@@ -1963,7 +2005,7 @@ impl SyncEngine {
                     ..
                 } = &entry.stage
                 {
-                    Some((h, *acq, header.ledger_seq, *has_state_base))
+                    Some((h, *acq, header.ledger_seq, *has_state_base, entry.is_backfill))
                 } else {
                     None
                 }
@@ -1972,7 +2014,7 @@ impl SyncEngine {
             return;
         };
 
-        let free_peers = self.ordered_free_peers(&peers, Some(seq), false);
+        let free_peers = self.ordered_free_peers(&peers, Some(seq), false, is_backfill);
         if free_peers.is_empty() {
             return;
         }
@@ -3013,9 +3055,9 @@ mod tests {
             },
         );
         // Bulk lane is occupied, but fast LiBase lane is still free for this peer.
-        assert!(sync.ordered_free_peers(&peers, Some(100), false).is_empty());
+        assert!(sync.ordered_free_peers(&peers, Some(100), false, false).is_empty());
         assert_eq!(
-            sync.ordered_free_peers(&peers, Some(100), true),
+            sync.ordered_free_peers(&peers, Some(100), true, false),
             vec![peer_id]
         );
     }
