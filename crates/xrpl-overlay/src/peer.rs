@@ -1,8 +1,9 @@
 //! Async Tokio peer state machine, ping/pong keepalive, and framed I/O session loop.
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -381,6 +382,100 @@ impl PeerHandle {
     }
 }
 
+/// Default total capacity of the shared wire-level transaction deduplication filter.
+pub const DEFAULT_TX_DEDUP_CAPACITY: usize = 65_536;
+
+const TX_DEDUP_SHARDS: usize = 16;
+
+/// Two-generation rotating hash set for a single shard of [`TxDedupFilter`].
+#[derive(Debug)]
+struct RotatingHashSet {
+    current: HashSet<[u8; 32]>,
+    previous: HashSet<[u8; 32]>,
+    max_gen: usize,
+}
+
+impl RotatingHashSet {
+    fn new(shard_capacity: usize) -> Self {
+        Self {
+            current: HashSet::new(),
+            previous: HashSet::new(),
+            max_gen: (shard_capacity / 2).max(1),
+        }
+    }
+
+    /// Inserts `hash` if not already present in `current` or `previous`.
+    /// Returns `true` if `hash` is newly seen, or `false` if it is a duplicate.
+    fn insert(&mut self, hash: [u8; 32]) -> bool {
+        if self.current.contains(&hash) || self.previous.contains(&hash) {
+            return false;
+        }
+        if self.current.len() >= self.max_gen {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(hash)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+}
+
+/// Shared, sharded wire-level transaction deduplication filter owned by
+/// [`crate::OverlayManager`] and passed to every per-peer reader task.
+///
+/// Keyed by the 32-byte canonical XRPL transaction ID
+/// (`sha512_half(TXN\0 || raw_transaction)`), partitioned across 16 striped
+/// `Mutex<RotatingHashSet>` shards by the first hash byte to minimize contention
+/// across concurrent peer reader tasks.
+#[derive(Debug)]
+pub(crate) struct TxDedupFilter {
+    shards: [std::sync::Mutex<RotatingHashSet>; TX_DEDUP_SHARDS],
+    dropped_duplicates: AtomicU64,
+}
+
+impl TxDedupFilter {
+    pub(crate) fn new(total_capacity: usize) -> Self {
+        let shard_cap = (total_capacity / TX_DEDUP_SHARDS).max(2);
+        let shards =
+            std::array::from_fn(|_| std::sync::Mutex::new(RotatingHashSet::new(shard_cap)));
+        Self {
+            shards,
+            dropped_duplicates: AtomicU64::new(0),
+        }
+    }
+
+    /// Checks whether `tx_hash` has already been seen; if new, records it and returns `true`.
+    /// If already seen, increments the dropped-duplicate counter and returns `false`.
+    pub(crate) fn check_and_insert(&self, tx_hash: [u8; 32]) -> bool {
+        let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
+        let is_new = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tx_hash);
+        if !is_new {
+            self.dropped_duplicates.fetch_add(1, Ordering::Relaxed);
+        }
+        is_new
+    }
+
+    /// Marks `tx_hash` as seen without incrementing the inbound duplicate drop counter
+    /// (used when the local node broadcasts a transaction so peer echoes are dropped).
+    pub(crate) fn mark_seen(&self, tx_hash: [u8; 32]) {
+        let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
+        let _ = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tx_hash);
+    }
+
+    /// Returns the total number of duplicate inbound transactions dropped at the peer edge.
+    pub(crate) fn dropped_duplicates(&self) -> u64 {
+        self.dropped_duplicates.load(Ordering::Relaxed)
+    }
+}
+
 pub(crate) struct PeerSessionArgs<S> {
     pub(crate) peer_id: PeerId,
     pub(crate) addr: SocketAddr,
@@ -397,6 +492,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) table: Arc<RwLock<PeerTable>>,
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
     pub(crate) verify_consensus_signatures: bool,
+    pub(crate) tx_dedup: Option<Arc<TxDedupFilter>>,
 }
 
 /// Builds a [`PeerHandle`] and spawns the split reader/writer tasks for an authenticated peer.
@@ -454,6 +550,7 @@ where
         args.event_tx,
         args.table,
         args.verify_consensus_signatures,
+        args.tx_dedup,
     ));
 
     (handle, initial_info, ready_tx, join)
@@ -479,6 +576,7 @@ async fn run_peer_session<S>(
     event_tx: OverlayEventSender,
     table: Arc<RwLock<PeerTable>>,
     verify_consensus_signatures: bool,
+    tx_dedup: Option<Arc<TxDedupFilter>>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -563,6 +661,7 @@ async fn run_peer_session<S>(
         &mut shutdown_rx,
         &mut manager_shutdown_rx,
         verify_consensus_signatures,
+        tx_dedup.as_deref(),
     )
     .await
     {
@@ -624,6 +723,7 @@ async fn run_peer_session<S>(
                             &mut shutdown_rx,
                             &mut manager_shutdown_rx,
                             verify_consensus_signatures,
+                            tx_dedup.as_deref(),
                         ).await {
                             disconnect_reason = reason;
                             break;
@@ -804,6 +904,7 @@ async fn process_buffered_frames(
     shutdown_rx: &mut watch::Receiver<bool>,
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     verify_consensus_signatures: bool,
+    tx_dedup: Option<&TxDedupFilter>,
 ) -> Result<(), String> {
     loop {
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
@@ -875,6 +976,39 @@ async fn process_buffered_frames(
                     }
                     if let Some(prev) = status.ledger_hash_previous {
                         guard.previous_ledger = Some(prev);
+                    }
+                }
+            }
+            PeerMessage::Transaction(tx) => {
+                if let Some(dedup) = tx_dedup {
+                    let tx_id = tx.transaction_id();
+                    if !dedup.check_and_insert(tx_id.0) {
+                        tracing::trace!(
+                            %peer_id,
+                            %tx_id,
+                            "dropping duplicate TMTransaction at peer edge"
+                        );
+                        continue;
+                    }
+                }
+            }
+            PeerMessage::Transactions(batch) => {
+                if let Some(dedup) = tx_dedup {
+                    let before = batch.transactions.len();
+                    batch
+                        .transactions
+                        .retain(|tx| dedup.check_and_insert(tx.transaction_id().0));
+                    let dropped = before - batch.transactions.len();
+                    if dropped > 0 {
+                        tracing::trace!(
+                            %peer_id,
+                            dropped,
+                            remaining = batch.transactions.len(),
+                            "filtered duplicate transactions from TMTransactions batch at peer edge"
+                        );
+                    }
+                    if before > 0 && batch.transactions.is_empty() {
+                        continue;
                     }
                 }
             }
@@ -1364,6 +1498,7 @@ mod tests {
             &mut peer_sd_rx,
             &mut mgr_sd_rx,
             true,
+            None,
         )
         .await
         .expect("process_buffered_frames should succeed");
@@ -1410,5 +1545,246 @@ mod tests {
             );
             assert!(v.verify_signature().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn peer_edge_dedups_duplicate_transactions_across_multiple_peers_and_batches() {
+        use crate::messages::TMTransactions;
+
+        let dedup = Arc::new(TxDedupFilter::new(1024));
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let (event_tx, mut event_rx) = OverlayEventSender::channel(64, 64);
+
+        let make_peer_info = |id: u64, pk: NodePublicKey| {
+            Arc::new(RwLock::new(PeerInfo {
+                id: PeerId(id),
+                addr: "127.0.0.1:51235".parse().unwrap(),
+                direction: PeerDirection::Outbound,
+                tls: false,
+                tls_version: None,
+                user_agent: None,
+                state: PeerState::Active,
+                protocol_version: ProtocolVersion::V2_3,
+                public_key: pk,
+                closed_ledger: None,
+                previous_ledger: None,
+                ledger_seq: None,
+                node_status: None,
+                tracking: TrackingState::Unknown,
+                latency: None,
+            }))
+        };
+
+        let tx_a = vec![0x11, 0x22, 0x33, 0x44];
+        let tx_b = vec![0x55, 0x66, 0x77, 0x88];
+        let tx_c = vec![0x99, 0xAA, 0xBB, 0xCC];
+        let tx_d = vec![0xDD, 0xEE, 0xFF, 0x00];
+
+        // Peer 1 sends tx_a, tx_b, and a duplicate of tx_a with a different status/timestamp.
+        let pk1 = test_pubkey();
+        let info1 = make_peer_info(1, pk1);
+        let (wtx1, _wrx1) = mpsc::channel::<Bytes>(8);
+        let (_psd1_tx, mut psd1_rx) = watch::channel(false);
+        let (_msd_tx, mut msd_rx) = watch::channel(false);
+        let mut ping1 = None;
+        let mut buf1 = BytesMut::new();
+        for (raw, status, ts) in [
+            (tx_a.clone(), TransactionStatus::TsNew, Some(100)),
+            (tx_b.clone(), TransactionStatus::TsCurrent, Some(101)),
+            (tx_a.clone(), TransactionStatus::TsCurrent, Some(102)),
+        ] {
+            PeerMessage::Transaction(TMTransaction {
+                raw_transaction: raw,
+                status,
+                receive_timestamp: ts,
+                deferred: None,
+            })
+            .encode_frame(&mut buf1)
+            .unwrap();
+        }
+        process_buffered_frames(
+            PeerId(1),
+            pk1,
+            &mut buf1,
+            &mut ping1,
+            &info1,
+            &wtx1,
+            &event_tx,
+            &table,
+            &mut psd1_rx,
+            &mut msd_rx,
+            true,
+            Some(&dedup),
+        )
+        .await
+        .expect("peer 1 frames should succeed");
+
+        // Peer 2 gossips duplicates of tx_a and tx_b, plus unique tx_c, plus a mixed
+        // TMTransactions batch [tx_b (dup), tx_d (new), tx_c (dup)], plus an all-dup batch.
+        let pk2 = Seed::from_passphrase("overlay-dedup-peer-2")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0;
+        let info2 = make_peer_info(2, pk2);
+        let (wtx2, _wrx2) = mpsc::channel::<Bytes>(8);
+        let (_psd2_tx, mut psd2_rx) = watch::channel(false);
+        let mut ping2 = None;
+        let mut buf2 = BytesMut::new();
+        for raw in [tx_a.clone(), tx_b.clone(), tx_c.clone()] {
+            PeerMessage::Transaction(TMTransaction {
+                raw_transaction: raw,
+                status: TransactionStatus::TsNew,
+                receive_timestamp: Some(200),
+                deferred: None,
+            })
+            .encode_frame(&mut buf2)
+            .unwrap();
+        }
+        PeerMessage::Transactions(TMTransactions {
+            transactions: vec![
+                TMTransaction {
+                    raw_transaction: tx_b.clone(),
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: None,
+                    deferred: None,
+                },
+                TMTransaction {
+                    raw_transaction: tx_d.clone(),
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: None,
+                    deferred: None,
+                },
+                TMTransaction {
+                    raw_transaction: tx_c.clone(),
+                    status: TransactionStatus::TsNew,
+                    receive_timestamp: None,
+                    deferred: None,
+                },
+            ],
+        })
+        .encode_frame(&mut buf2)
+        .unwrap();
+        PeerMessage::Transactions(TMTransactions {
+            transactions: vec![
+                TMTransaction {
+                    raw_transaction: tx_a.clone(),
+                    status: TransactionStatus::TsCurrent,
+                    receive_timestamp: None,
+                    deferred: None,
+                },
+                TMTransaction {
+                    raw_transaction: tx_d.clone(),
+                    status: TransactionStatus::TsCurrent,
+                    receive_timestamp: None,
+                    deferred: None,
+                },
+            ],
+        })
+        .encode_frame(&mut buf2)
+        .unwrap();
+
+        process_buffered_frames(
+            PeerId(2),
+            pk2,
+            &mut buf2,
+            &mut ping2,
+            &info2,
+            &wtx2,
+            &event_tx,
+            &table,
+            &mut psd2_rx,
+            &mut msd_rx,
+            true,
+            Some(&dedup),
+        )
+        .await
+        .expect("peer 2 frames should succeed");
+        drop(event_tx);
+
+        let mut forwarded_singles = Vec::new();
+        let mut forwarded_batches = Vec::new();
+        while let Some(ev) = event_rx.recv().await {
+            match ev {
+                OverlayEvent::Message {
+                    peer_id,
+                    message: PeerMessage::Transaction(t),
+                    ..
+                } => forwarded_singles.push((peer_id, t.raw_transaction)),
+                OverlayEvent::Message {
+                    peer_id,
+                    message: PeerMessage::Transactions(b),
+                    ..
+                } => forwarded_batches.push((
+                    peer_id,
+                    b.transactions
+                        .into_iter()
+                        .map(|t| t.raw_transaction)
+                        .collect::<Vec<_>>(),
+                )),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            forwarded_singles,
+            vec![
+                (PeerId(1), tx_a),
+                (PeerId(1), tx_b),
+                (PeerId(2), tx_c),
+            ],
+            "only the first occurrence of each single TMTransaction should pass"
+        );
+        assert_eq!(
+            forwarded_batches,
+            vec![(PeerId(2), vec![tx_d])],
+            "mixed batch should keep only unique tx_d and all-duplicate batch should be dropped"
+        );
+        // Dropped: peer1 tx_a dup (1) + peer2 tx_a, tx_b dups (2) + mixed batch tx_b, tx_c (2) + all-dup batch tx_a, tx_d (2) = 7
+        assert_eq!(dedup.dropped_duplicates(), 7);
+    }
+
+    #[test]
+    fn tx_dedup_filter_rotating_eviction_and_sharding() {
+        // Total capacity 64 => 16 shards of capacity 4 => max_gen = 2 per shard.
+        let filter = TxDedupFilter::new(64);
+
+        // Craft hashes that all land in shard 3 (first byte = 0x03).
+        let hash = |n: u8| -> [u8; 32] {
+            let mut h = [0u8; 32];
+            h[0] = 0x03;
+            h[1] = n;
+            h
+        };
+
+        // Gen 1: insert 1, 2 -> current = {1, 2}, previous = {}
+        assert!(filter.check_and_insert(hash(1)));
+        assert!(filter.check_and_insert(hash(2)));
+        assert!(!filter.check_and_insert(hash(1)));
+        assert!(!filter.check_and_insert(hash(2)));
+        assert_eq!(filter.dropped_duplicates(), 2);
+
+        // Gen 2: insert 3 -> rotates {1, 2} to previous, current = {3}; insert 4 -> current = {3, 4}
+        assert!(filter.check_and_insert(hash(3)));
+        assert!(filter.check_and_insert(hash(4)));
+        // All 4 are still deduplicated (1, 2 in previous; 3, 4 in current).
+        for n in 1..=4 {
+            assert!(!filter.check_and_insert(hash(n)));
+        }
+        assert_eq!(filter.shards[3].lock().unwrap().len(), 4);
+
+        // Gen 3: insert 5 -> rotates {3, 4} to previous (evicting {1, 2}), current = {5}.
+        assert!(filter.check_and_insert(hash(5)));
+        // 3, 4, 5 are still deduplicated.
+        for n in 3..=5 {
+            assert!(!filter.check_and_insert(hash(n)));
+        }
+        // 1 was evicted, so it is treated as new again!
+        assert!(filter.check_and_insert(hash(1)));
+        // Meanwhile an unrelated shard (shard 7) is unaffected.
+        let mut other_shard = [0u8; 32];
+        other_shard[0] = 0x07;
+        assert!(filter.check_and_insert(other_shard));
+        assert!(!filter.check_and_insert(other_shard));
+        assert_eq!(filter.shards[7].lock().unwrap().len(), 1);
     }
 }
