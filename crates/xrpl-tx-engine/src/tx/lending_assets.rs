@@ -501,6 +501,16 @@ pub(crate) fn can_transfer(
     from: &AccountId,
     to: &AccountId,
 ) -> Result<TER, TxEngineError> {
+    can_transfer_depth(view, asset, from, to, 0)
+}
+
+fn can_transfer_depth(
+    view: &dyn ReadView,
+    asset: &Issue,
+    from: &AccountId,
+    to: &AccountId,
+    depth: u8,
+) -> Result<TER, TxEngineError> {
     match asset {
         Issue::Xrp => Ok(TER::TesSuccess),
         Issue::Iou { currency, issuer } => {
@@ -538,10 +548,24 @@ pub(crate) fn can_transfer(
             if !iss.is_flag(LSF_MPT_CAN_TRANSFER) {
                 return Ok(TER::TecNoAuth);
             }
-            if view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0)
-                && iss.contains(&sf::REFERENCE_HOLDING)
-            {
-                return Err(share_asset_unsupported());
+            if view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0) {
+                if let Some(ref_holding) = iss.get_h256(&sf::REFERENCE_HOLDING) {
+                    if depth >= crate::helpers::MAX_ASSET_CHECK_DEPTH {
+                        return Ok(TER::TecInternal);
+                    }
+                    let Some(sle_holding) = view.read(&Keylet::unchecked(ref_holding))? else {
+                        return Ok(TER::TefInternal);
+                    };
+                    let Some(vault_pseudo) = issuer else {
+                        return Ok(TER::TefInternal);
+                    };
+                    let Some(underlying) =
+                        crate::helpers::asset_of_holding(&vault_pseudo, &sle_holding)
+                    else {
+                        return Ok(TER::TefInternal);
+                    };
+                    return can_transfer_depth(view, &underlying, from, to, depth + 1);
+                }
             }
             Ok(TER::TesSuccess)
         }

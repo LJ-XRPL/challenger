@@ -1014,13 +1014,13 @@ pub fn is_mpt_individual_frozen(
         .is_some_and(|sle| sle.is_flag(crate::flags::lsf_mptoken::LSF_MPT_LOCKED)))
 }
 
-/// Maximum recursion depth for vault-share underlying asset freeze checks
+/// Maximum recursion depth for vault-share underlying asset checks
 /// (`rippled` `kMaxAssetCheckDepth = 10`).
-const MAX_ASSET_CHECK_DEPTH: u8 = 10;
+pub(crate) const MAX_ASSET_CHECK_DEPTH: u8 = 10;
 
 /// Derives the underlying [`Issue`] from a vault share's `sfReferenceHolding` SLE
 /// (`MPToken` or `RippleState`), matching `rippled`'s `assetOfHolding`.
-fn asset_of_holding(vault_pseudo: &AccountId, sle_holding: &STObject) -> Option<Issue> {
+pub(crate) fn asset_of_holding(vault_pseudo: &AccountId, sle_holding: &STObject) -> Option<Issue> {
     let letype = sle_holding
         .get_u16(&sf::LEDGER_ENTRY_TYPE)
         .and_then(LedgerEntryType::from_u16);
