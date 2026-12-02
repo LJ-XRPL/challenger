@@ -88,8 +88,9 @@ impl DirectStep {
         }
         // In ReadView without PaymentSandbox adjustments, balance is read directly.
         // Callers inside rev/fwd use `debt_direction_apply`.
-        let mut bal = credit_balance(sb, &self.dst, &self.src, &self.currency)?;
-        bal = bal.neg();
+        // `credit_balance(sb, dst, src, currency)` returns how much `dst` owes `src`,
+        // matching `rippled` `DirectStepI::debtDirection` (`accountHolds(src, dst)`).
+        let bal = credit_balance(sb, &self.dst, &self.src, &self.currency)?;
         if !bal.is_zero() && !bal.is_negative() {
             Ok(DebtDirection::Redeems)
         } else {

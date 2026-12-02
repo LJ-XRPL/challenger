@@ -267,6 +267,7 @@ impl NumberScaleGuard {
     /// Sets an explicit [`MantissaScale`] until this guard drops.
     #[must_use]
     pub fn set_scale(scale: MantissaScale) -> Self {
+        xrpl_codec::set_small_number_mantissa(scale == MantissaScale::Small);
         Self {
             prev: MANTISSA_SCALE.with(|c| c.replace(scale)),
         }
@@ -287,6 +288,7 @@ impl Drop for NumberScaleGuard {
     fn drop(&mut self) {
         let prev = self.prev;
         MANTISSA_SCALE.with(|c| c.set(prev));
+        xrpl_codec::set_small_number_mantissa(prev == MantissaScale::Small);
     }
 }
 

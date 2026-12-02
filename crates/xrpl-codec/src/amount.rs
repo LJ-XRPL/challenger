@@ -58,9 +58,32 @@ const K_ISO_CHAR_SET: &[u8] =
 const TEN_TO_14: u128 = 100_000_000_000_000;
 const TEN_TO_14_M1: u128 = TEN_TO_14 - 1;
 const TEN_TO_17: u128 = 100_000_000_000_000_000;
+const SMALL_MIN_NUM_MANTISSA: u128 = 1_000_000_000_000_000; // 10^15
+const SMALL_MAX_NUM_MANTISSA: u128 = 9_999_999_999_999_999; // 10^16 - 1
+const TEN_TO_16: u128 = 10_000_000_000_000_000;
 const MIN_NUM_MANTISSA: u128 = 1_000_000_000_000_000_000; // 10^18
 const MAX_NUM_MANTISSA: u128 = 9_999_999_999_999_999_999; // 10^19 - 1
 const TEN_TO_19: u128 = 10_000_000_000_000_000_000;
+
+std::thread_local! {
+    static SMALL_NUMBER_MANTISSA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Switches `STAmount` internal `DecimalNumber` arithmetic between `rippled`'s
+/// 16-digit `MantissaScale::Small` (`true`) and 19-digit `Large` (`false`),
+/// returning the previous setting.
+pub fn set_small_number_mantissa(small: bool) -> bool {
+    SMALL_NUMBER_MANTISSA.with(|c| c.replace(small))
+}
+
+#[inline]
+fn num_mantissa_bounds() -> (u128, u128, i64, u128) {
+    if SMALL_NUMBER_MANTISSA.with(std::cell::Cell::get) {
+        (SMALL_MIN_NUM_MANTISSA, SMALL_MAX_NUM_MANTISSA, 15, TEN_TO_16)
+    } else {
+        (MIN_NUM_MANTISSA, MAX_NUM_MANTISSA, 18, TEN_TO_19)
+    }
+}
 
 /// Rounding mode matching `rippled`'s `Number::RoundingMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,9 +459,10 @@ impl DecimalNumber {
         if mantissa == 0 && last_dropped == 0 && !sticky {
             return Ok(Self::ZERO);
         }
+        let (min_m, max_m, log_m, _) = num_mantissa_bounds();
 
         if mantissa > 0 {
-            while mantissa < MIN_NUM_MANTISSA {
+            while mantissa < min_m {
                 mantissa *= 10;
                 if last_dropped != 0 {
                     mantissa += u128::from(last_dropped);
@@ -446,7 +470,7 @@ impl DecimalNumber {
                 }
                 exponent = exponent.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
             }
-            while mantissa > MAX_NUM_MANTISSA {
+            while mantissa > max_m {
                 sticky |= last_dropped != 0;
                 last_dropped = (mantissa % 10) as u8;
                 mantissa /= 10;
@@ -457,11 +481,13 @@ impl DecimalNumber {
         let round_away = should_round_away(negative, mantissa, last_dropped, sticky, mode);
         if round_away {
             if mantissa == 0 {
-                mantissa = MIN_NUM_MANTISSA;
-                exponent = exponent.checked_sub(18).ok_or(CodecError::AmountOverflow)?;
+                mantissa = min_m;
+                exponent = exponent
+                    .checked_sub(log_m)
+                    .ok_or(CodecError::AmountOverflow)?;
             } else {
                 mantissa += 1;
-                if mantissa > MAX_NUM_MANTISSA {
+                if mantissa > max_m {
                     mantissa /= 10;
                     exponent = exponent.checked_add(1).ok_or(CodecError::AmountOverflow)?;
                 }
@@ -571,8 +597,9 @@ impl DecimalNumber {
                 let last_dropped = (m % 10) as u8;
                 m /= 10;
                 exp = exp.checked_add(1).ok_or(CodecError::AmountOverflow)?;
-                if m < MIN_NUM_MANTISSA {
-                    m = MAX_NUM_MANTISSA;
+                let (min_m, max_m, _, _) = num_mantissa_bounds();
+                if m < min_m {
+                    m = max_m;
                     exp = exp.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
                 }
                 return Self::from_parts_with_round(big.negative, m, exp, last_dropped, true, mode);
@@ -663,16 +690,17 @@ impl DecimalNumber {
             return Ok(Self::ZERO);
         }
         let neg = self.negative != other.negative;
-        let scaled = self.mantissa * TEN_TO_19; // < 10^38 < u128::MAX
+        let (_, max_m, log_m, ten_to_log_p1) = num_mantissa_bounds();
+        let scaled = self.mantissa * ten_to_log_p1; // < 10^38 < u128::MAX
         let mut q = scaled / other.mantissa;
         let rem = scaled % other.mantissa;
         let mut exp = self
             .exponent
             .checked_sub(other.exponent)
-            .and_then(|v| v.checked_sub(19))
+            .and_then(|v| v.checked_sub(log_m + 1))
             .ok_or(CodecError::AmountOverflow)?;
 
-        let (last_dropped, sticky) = if q > MAX_NUM_MANTISSA {
+        let (last_dropped, sticky) = if q > max_m {
             let ld = (q % 10) as u8;
             q /= 10;
             exp = exp.checked_add(1).ok_or(CodecError::AmountOverflow)?;

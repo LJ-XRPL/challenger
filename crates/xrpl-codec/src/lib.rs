@@ -14,9 +14,9 @@ pub mod value;
 pub mod vl;
 
 pub use amount::{
-    canonicalize_iou, Currency, IouValue, Issue, RoundingMode, STAmount, K_ISSUED_CURRENCY,
-    K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE, K_MAX_NATIVE_N, K_MP_TOKEN, K_POSITIVE, K_VALUE_MASK,
-    MAX_IOU_EXP, MAX_IOU_MANTISSA, MIN_IOU_EXP, MIN_IOU_MANTISSA,
+    canonicalize_iou, set_small_number_mantissa, Currency, IouValue, Issue, RoundingMode, STAmount,
+    K_ISSUED_CURRENCY, K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE, K_MAX_NATIVE_N, K_MP_TOKEN, K_POSITIVE,
+    K_VALUE_MASK, MAX_IOU_EXP, MAX_IOU_MANTISSA, MIN_IOU_EXP, MIN_IOU_MANTISSA,
 };
 pub use error::CodecError;
 pub use field::{
