@@ -78,11 +78,17 @@ pub struct LedgerReplaySummary {
     pub reports: Vec<TxReplayReport>,
 }
 
-/// Stateful Pitwall replayer with golden-harvest deduplication across ledgers.
+/// Maximum number of SLE entries retained across consecutive ledgers in [`PitwallReplayer`].
+const MAX_CACHED_SLES: usize = 16_384;
+
+/// Stateful Pitwall replayer with golden-harvest deduplication and cross-ledger SLE caching.
 pub struct PitwallReplayer {
     rpc: RippledRpcClient,
     opts: PitwallOptions,
     harvested_kinds: HashSet<(String, String)>,
+    cached_seq: Option<u32>,
+    cached_header: Option<crate::rpc::RippledLedger>,
+    cached_state: HashMap<Hash256, Option<Vec<u8>>>,
 }
 
 impl PitwallReplayer {
@@ -93,6 +99,9 @@ impl PitwallReplayer {
             rpc,
             opts,
             harvested_kinds: HashSet::new(),
+            cached_seq: None,
+            cached_header: None,
+            cached_state: HashMap::new(),
         }
     }
 
@@ -103,22 +112,60 @@ impl PitwallReplayer {
             return Err(PitwallError::InvalidArg("ledger_seq must be >= 1".into()));
         }
         let parent_seq = seq - 1;
-        let amendments_key_hex = hex::encode_upper(Keylet::amendments().key.as_bytes());
-        let fees_key_hex = hex::encode_upper(Keylet::fees().key.as_bytes());
+        let amendments_key = Keylet::amendments().key;
+        let fees_key = Keylet::fees().key;
 
-        let (parent, cur, am_bytes, fee_bytes) = tokio::try_join!(
-            self.rpc.ledger_header(parent_seq),
+        // Reuse the post-state SLE cache only on strictly consecutive ledgers (`parent_seq == cached_seq`).
+        let mut ledger_state = if self.cached_seq == Some(parent_seq) {
+            std::mem::take(&mut self.cached_state)
+        } else {
+            self.cached_seq = None;
+            self.cached_header = None;
+            self.cached_state.clear();
+            HashMap::new()
+        };
+        let cached_parent = self.cached_header.take().filter(|h| h.ledger_seq == parent_seq);
+        let cached_am = ledger_state.get(&amendments_key).cloned();
+        let cached_fee = ledger_state.get(&fees_key).cloned();
+        let amendments_key_hex = hex::encode_upper(amendments_key.as_bytes());
+        let fees_key_hex = hex::encode_upper(fees_key.as_bytes());
+
+        let (parent, cur, am_res, fee_res) = tokio::try_join!(
+            async {
+                match cached_parent {
+                    Some(h) => Ok(h),
+                    None => self.rpc.ledger_header(parent_seq).await,
+                }
+            },
             self.rpc.ledger_expanded_binary(seq),
-            self.rpc
-                .ledger_entry_binary(parent_seq, &amendments_key_hex),
-            self.rpc.ledger_entry_binary(parent_seq, &fees_key_hex),
+            async {
+                match cached_am {
+                    Some(v) => Ok((v, false)),
+                    None => self
+                        .rpc
+                        .ledger_entry_binary(parent_seq, &amendments_key_hex)
+                        .await
+                        .map(|v| (v, true)),
+                }
+            },
+            async {
+                match cached_fee {
+                    Some(v) => Ok((v, false)),
+                    None => self
+                        .rpc
+                        .ledger_entry_binary(parent_seq, &fees_key_hex)
+                        .await
+                        .map(|v| (v, true)),
+                }
+            },
         )?;
+        let (am_bytes, am_fetched) = am_res;
+        let (fee_bytes, fee_fetched) = fee_res;
 
-        let mut rpc_entry_fetches = 0usize;
-        let enabled_amendments: Vec<String> = match am_bytes {
+        let mut rpc_entry_fetches = usize::from(am_fetched) + usize::from(fee_fetched);
+        let enabled_amendments: Vec<String> = match &am_bytes {
             Some(bytes) => {
-                rpc_entry_fetches += 1;
-                let sle = deserialize(&bytes)?;
+                let sle = deserialize(bytes)?;
                 read_enabled_amendments(&sle)
                     .into_iter()
                     .map(|h| hex::encode_upper(h.as_bytes()))
@@ -127,14 +174,15 @@ impl PitwallReplayer {
             None => Vec::new(),
         };
 
-        let fees = match fee_bytes {
+        let fees = match &fee_bytes {
             Some(bytes) => {
-                rpc_entry_fetches += 1;
-                let sle = deserialize(&bytes)?;
+                let sle = deserialize(bytes)?;
                 FeeSettings::from_sle(&sle)?
             }
             None => FeeSettings::default(),
         };
+        ledger_state.insert(amendments_key, am_bytes);
+        ledger_state.insert(fees_key, fee_bytes);
 
         let mut rule_ids: Vec<Hash256> = Vec::with_capacity(enabled_amendments.len() + 64);
         for id_hex in &enabled_amendments {
@@ -167,9 +215,12 @@ impl PitwallReplayer {
             parsed_metas.push((meta_obj, touched, extra_pre_seeds));
         }
 
-        // Batch-prefetch all parent pre-state keys + optional post-state keys concurrently!
+        // Batch-prefetch only uncached parent pre-state keys + optional post-state keys concurrently!
         const BATCH_CONCURRENCY: usize = 6;
-        let pre_keys_vec: Vec<Hash256> = initial_pre_keys.into_iter().collect();
+        let pre_keys_vec: Vec<Hash256> = initial_pre_keys
+            .into_iter()
+            .filter(|k| !ledger_state.contains_key(k))
+            .collect();
         let post_keys_vec: Vec<Hash256> = if self.opts.check_post_state {
             last_touch_tx_idx.keys().copied().collect()
         } else {
@@ -183,8 +234,7 @@ impl PitwallReplayer {
         )?;
         rpc_entry_fetches += prefetched_pre.len() + prefetched_post.len();
 
-        let mut ledger_state: HashMap<Hash256, Option<Vec<u8>>> =
-            prefetched_pre.into_iter().collect();
+        ledger_state.extend(prefetched_pre);
         let post_state_map: HashMap<Hash256, Option<Vec<u8>>> =
             prefetched_post.into_iter().collect();
 
@@ -716,6 +766,28 @@ impl PitwallReplayer {
                 outcome,
                 saved_path,
             });
+        }
+
+        // Carry validated post-state forward to `seq + 1` when every tx matched cleanly.
+        if diverged_txs == 0 {
+            if ledger_state.len() > MAX_CACHED_SLES {
+                ledger_state.retain(|k, _| {
+                    *k == amendments_key
+                        || *k == fees_key
+                        || last_touch_tx_idx.contains_key(k)
+                        || post_state_map.contains_key(k)
+                });
+            }
+            self.cached_seq = Some(seq);
+            self.cached_header = Some(crate::rpc::RippledLedger {
+                txs: Vec::new(),
+                ..cur
+            });
+            self.cached_state = ledger_state;
+        } else {
+            self.cached_seq = None;
+            self.cached_header = None;
+            self.cached_state.clear();
         }
 
         info!(
