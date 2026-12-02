@@ -1078,6 +1078,17 @@ impl NodeRuntime {
     async fn handle_overlay_event(&mut self, ev: OverlayEvent) {
         match ev {
             OverlayEvent::PeerConnected(info) => {
+                let peer_count = self.overlay.peer_count().await;
+                info!(
+                    peer = %info.addr,
+                    dir = ?info.direction,
+                    tls = info
+                        .tls_version
+                        .as_deref()
+                        .unwrap_or(if info.tls { "TLS" } else { "plain" }),
+                    peers = peer_count,
+                    "peer connected"
+                );
                 self.sync
                     .on_peer_connected(info.id, info.protocol_version, info.ledger_seq);
                 self.sync
@@ -1151,8 +1162,17 @@ impl NodeRuntime {
                     }
                 }
             }
-            OverlayEvent::PeerDisconnected { peer_id, .. } => {
+            OverlayEvent::PeerDisconnected {
+                peer_id, reason, ..
+            } => {
                 self.sync.on_peer_disconnected(peer_id);
+                let peer_count = self.overlay.peer_count().await;
+                info!(
+                    peer_id = %peer_id,
+                    reason = %reason,
+                    peers = peer_count,
+                    "peer disconnected"
+                );
             }
             OverlayEvent::Message {
                 peer_id,

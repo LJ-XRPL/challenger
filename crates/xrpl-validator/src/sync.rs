@@ -48,6 +48,8 @@ const ACTIVE_HARD_STALL_MS: u64 = 20_000;
 const STALLED_PEER_DECAY_MS: u64 = 15_000;
 /// Default `query_depth` for wide node batches (stays under the peer's 8,192-node cap).
 const SYNC_FETCH_DEPTH: u32 = 1;
+/// Interval for periodic `INFO` sync progress logs while an `Active` ledger is downloading.
+const SYNC_PROGRESS_LOG_INTERVAL_MS: u64 = 5_000;
 /// At most one ledger holds trees (active in coordinator or awaiting storage).
 /// All other pending ledgers are hashes or verified headers only.
 const MAX_RESIDENT_SYNC_TREES: usize = 1;
@@ -315,6 +317,8 @@ pub struct SyncEngine {
     nodes_applied_total: u64,
     nodes_unused_total: u64,
     last_ledger_acquire_ms: u64,
+    last_progress_log_ms: u64,
+    last_progress_log_nodes: u64,
 }
 
 impl Default for SyncEngine {
@@ -353,6 +357,8 @@ impl SyncEngine {
             nodes_applied_total: 0,
             nodes_unused_total: 0,
             last_ledger_acquire_ms: 0,
+            last_progress_log_ms: 0,
+            last_progress_log_nodes: 0,
         }
     }
 
@@ -1487,6 +1493,8 @@ impl SyncEngine {
                 has_state_base,
             };
         }
+        self.last_progress_log_ms = now_ms;
+        self.last_progress_log_nodes = self.nodes_applied_total;
         self.fetch
             .submit_control(Command::Begin(Box::new(BeginFetch {
                 acq,
@@ -1727,6 +1735,51 @@ impl SyncEngine {
         }
 
         self.dispatch_active_asks(now_ms, overlay).await;
+
+        if let Some((seq, started_ms)) = self.pending_ledgers.values().find_map(|p| {
+            if let LedgerSyncStage::Active {
+                header, started_ms, ..
+            } = &p.stage
+            {
+                Some((header.ledger_seq, *started_ms))
+            } else {
+                None
+            }
+        }) {
+            if self.last_progress_log_ms == 0 {
+                self.last_progress_log_ms = started_ms.min(now_ms);
+                self.last_progress_log_nodes = self.nodes_applied_total;
+            }
+            let dt_ms = now_ms.saturating_sub(self.last_progress_log_ms);
+            if dt_ms >= SYNC_PROGRESS_LOG_INTERVAL_MS {
+                let delta_nodes = self
+                    .nodes_applied_total
+                    .saturating_sub(self.last_progress_log_nodes);
+                let rate_per_s = delta_nodes.saturating_mul(1_000) / dt_ms.max(1);
+                let mut slots_sent = 0usize;
+                let mut slots_applying = 0usize;
+                for slot in self.peer_slots.values().chain(self.base_slots.values()) {
+                    match slot.state {
+                        PeerSlotState::Sent => slots_sent += 1,
+                        PeerSlotState::Applying => slots_applying += 1,
+                    }
+                }
+                let peers = self.peer_versions.len();
+                let elapsed_s = now_ms.saturating_sub(started_ms) / 1_000;
+                info!(
+                    seq,
+                    nodes_applied = self.nodes_applied_total,
+                    rate_per_s,
+                    slots_sent,
+                    slots_applying,
+                    peers,
+                    elapsed_s,
+                    "syncing ledger progress"
+                );
+                self.last_progress_log_ms = now_ms;
+                self.last_progress_log_nodes = self.nodes_applied_total;
+            }
+        }
 
         let mut stalled_bases: Vec<(bool, Hash256)> = self
             .pending_ledgers

@@ -116,7 +116,8 @@ pub struct RuntimeTelemetry {
     pub overlay_bulk_dropped_total: u64,
 }
 
-/// Reads `(rss_bytes, vsz_bytes)` from `/proc/self/statm` on Linux (`(0, 0)` elsewhere).
+/// Reads `(rss_bytes, vsz_bytes)` from `/proc/self/statm` on Linux or `ps` on macOS
+/// (cached for 2s on macOS; `(0, 0)` on other platforms).
 #[must_use]
 pub fn read_process_memory_bytes() -> (u64, u64) {
     #[cfg(target_os = "linux")]
@@ -139,10 +140,53 @@ pub fn read_process_memory_bytes() -> (u64, u64) {
             vsz_pages.saturating_mul(page_size),
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        static CACHE: OnceLock<Mutex<(Instant, (u64, u64))>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new((
+                Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or_else(Instant::now),
+                (0, 0),
+            ))
+        });
+
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if now.duration_since(guard.0) < Duration::from_secs(2) && guard.1 != (0, 0) {
+            return guard.1;
+        }
+
+        let pid = std::process::id().to_string();
+        let sampled = Command::new("ps")
+            .args(["-o", "rss=,vsz=", "-p", &pid])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| parse_ps_rss_vsz_kib(&s))
+            .unwrap_or((0, 0));
+
+        *guard = (now, sampled);
+        sampled
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         (0, 0)
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_ps_rss_vsz_kib(output: &str) -> Option<(u64, u64)> {
+    let mut parts = output.split_whitespace();
+    let rss_kib = parts.next()?.parse::<u64>().ok()?;
+    let vsz_kib = parts.next()?.parse::<u64>().ok()?;
+    Some((rss_kib.saturating_mul(1024), vsz_kib.saturating_mul(1024)))
 }
 
 /// Node identity and status metadata.
@@ -1292,5 +1336,15 @@ mod tests {
             escape_prom_label("mt\"test\\\nline"),
             "mt\\\"test\\\\\\nline"
         );
+    }
+
+    #[test]
+    fn parse_ps_rss_vsz_kib_parses_standard_ps_output() {
+        assert_eq!(
+            parse_ps_rss_vsz_kib("  131072 4194304\n"),
+            Some((131_072 * 1024, 4_194_304 * 1024))
+        );
+        assert_eq!(parse_ps_rss_vsz_kib(""), None);
+        assert_eq!(parse_ps_rss_vsz_kib("invalid 123"), None);
     }
 }

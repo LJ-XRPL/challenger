@@ -35,6 +35,7 @@ const WHITE: &str = "\x1b[38;2;248;250;252m"; // #f8fafc
 const SOFT: &str = "\x1b[38;2;203;213;225m"; // #cbd5e1
 
 const SPARK_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPARK_HISTORY_CAP: usize = 24;
 const RIPPLE_EPOCH_UNIX: u64 = 946_684_800;
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -384,16 +385,22 @@ pub struct NodeState {
     pub last_error: Option<String>,
     /// Rolling history of `runtime.last_close_ledger_ms` samples (up to 24).
     pub close_ms_history: VecDeque<u64>,
+    /// Rolling history of overlay RX messages/sec samples (up to 24).
+    pub rx_rate_history: VecDeque<u64>,
     /// Previous overlay RX total for rate calculation.
     prev_rx_total: Option<u64>,
     /// Previous overlay TX total for rate calculation.
     prev_tx_total: Option<u64>,
+    /// Previous `overlay.sync.nodes_applied_total` for sync rate calculation.
+    prev_nodes_applied: Option<u64>,
     /// Timestamp of previous successful snapshot.
     prev_sample_at: Option<Instant>,
     /// Computed overlay RX messages/sec.
     pub rx_rate_per_s: f64,
     /// Computed overlay TX messages/sec.
     pub tx_rate_per_s: f64,
+    /// Computed sync nodes applied per second.
+    pub nodes_applied_rate: f64,
     /// Recent log lines (only populated if `log_path` is set).
     pub log_tail: Vec<String>,
 }
@@ -415,11 +422,14 @@ impl NodeState {
             snapshot: None,
             last_error: None,
             close_ms_history: VecDeque::with_capacity(SPARK_HISTORY_CAP),
+            rx_rate_history: VecDeque::with_capacity(SPARK_HISTORY_CAP),
             prev_rx_total: None,
             prev_tx_total: None,
+            prev_nodes_applied: None,
             prev_sample_at: None,
             rx_rate_per_s: 0.0,
             tx_rate_per_s: 0.0,
+            nodes_applied_rate: 0.0,
             log_tail: Vec::new(),
         }
     }
@@ -434,6 +444,7 @@ impl NodeState {
 
         let rx_total = json_u64(&snap, &["overlay", "message_counters", "rx_total"]);
         let tx_total = json_u64(&snap, &["overlay", "message_counters", "tx_total"]);
+        let nodes_applied = json_u64(&snap, &["overlay", "sync", "nodes_applied_total"]);
         if let (Some(prev_rx), Some(prev_tx), Some(prev_at)) =
             (self.prev_rx_total, self.prev_tx_total, self.prev_sample_at)
         {
@@ -441,10 +452,19 @@ impl NodeState {
             if dt >= 0.05 {
                 self.rx_rate_per_s = rx_total.saturating_sub(prev_rx) as f64 / dt;
                 self.tx_rate_per_s = tx_total.saturating_sub(prev_tx) as f64 / dt;
+                if self.rx_rate_history.len() >= SPARK_HISTORY_CAP {
+                    self.rx_rate_history.pop_front();
+                }
+                self.rx_rate_history
+                    .push_back(self.rx_rate_per_s.round() as u64);
+                if let Some(prev_nodes) = self.prev_nodes_applied {
+                    self.nodes_applied_rate = nodes_applied.saturating_sub(prev_nodes) as f64 / dt;
+                }
             }
         }
         self.prev_rx_total = Some(rx_total);
         self.prev_tx_total = Some(tx_total);
+        self.prev_nodes_applied = Some(nodes_applied);
         self.prev_sample_at = Some(now);
         self.snapshot = Some(snap);
         self.last_error = None;
@@ -467,7 +487,7 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
         return Vec::new();
     };
     let len = meta.len();
-    let tail_window = 16 * 1024u64;
+    let tail_window = if max_lines > 20 { 64 * 1024u64 } else { 16 * 1024u64 };
     if len > tail_window {
         use std::io::Seek;
         let _ = file.seek(io::SeekFrom::Start(len - tail_window));
@@ -577,6 +597,69 @@ fn open_in_browser(url: &str) {
         .spawn();
 }
 
+/// Log severity filter for the TUI log panel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LogFilter {
+    /// Show all log lines (`ALL`).
+    #[default]
+    All,
+    /// Show `INFO`, `WARN`, and `ERROR` lines (`INFO+`).
+    InfoPlus,
+    /// Show `WARN` and `ERROR` lines (`WARN+`).
+    WarnPlus,
+    /// Show `ERROR` lines only (`ERROR`).
+    ErrorOnly,
+}
+
+impl LogFilter {
+    /// Cycles `ALL -> WARN+ -> ERROR -> ALL`.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::All | Self::InfoPlus => Self::WarnPlus,
+            Self::WarnPlus => Self::ErrorOnly,
+            Self::ErrorOnly => Self::All,
+        }
+    }
+
+    /// Short badge label for the log card title (`None` for `All`).
+    #[must_use]
+    pub const fn badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::InfoPlus => Some("INFO+"),
+            Self::WarnPlus => Some("WARN+"),
+            Self::ErrorOnly => Some("ERROR"),
+        }
+    }
+
+    /// Display name for status toasts.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::InfoPlus => "INFO+",
+            Self::WarnPlus => "WARN+",
+            Self::ErrorOnly => "ERROR",
+        }
+    }
+
+    /// Returns `true` if `line` passes this severity filter.
+    #[must_use]
+    pub fn matches(self, line: &str) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        let level = parse_tracing_log_line(line).map(|p| p.level);
+        match self {
+            Self::All => true,
+            Self::InfoPlus => matches!(level, Some("INFO" | "WARN" | "ERROR")),
+            Self::WarnPlus => matches!(level, Some("WARN" | "ERROR")),
+            Self::ErrorOnly => matches!(level, Some("ERROR")),
+        }
+    }
+}
+
 /// Interactive TUI display toggles controlled by hotkeys.
 #[derive(Debug, Clone, Default)]
 pub struct TuiViewState {
@@ -584,8 +667,14 @@ pub struct TuiViewState {
     pub paused: bool,
     /// Full-screen live log tail view (`l`).
     pub full_logs: bool,
+    /// Connected peers inspector table (`n`).
+    pub show_peers: bool,
     /// Show hotkey reference card (`?`).
     pub show_help: bool,
+    /// Active log severity filter (`f` / `w` / `e` / `a`).
+    pub log_filter: LogFilter,
+    /// Monotonic render/poll tick counter for spinner & activity animations.
+    pub tick_count: usize,
     /// Transient status toast shown in the bottom bar (e.g. `Opened dashboard`).
     pub toast: Option<String>,
 }
@@ -689,7 +778,11 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
 
     loop {
         let now = Instant::now();
-        let log_lines = if view.full_logs { 40 } else { 5 };
+        let log_lines = if view.full_logs || view.log_filter != LogFilter::All {
+            200
+        } else {
+            5
+        };
         if force_poll || (!view.paused && now >= next_poll) {
             // Allow SIGINT/SIGTERM to interrupt an in-flight telemetry poll immediately.
             let cancelled = {
@@ -715,6 +808,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
             if cancelled {
                 break;
             }
+            view.tick_count = view.tick_count.wrapping_add(1);
             force_poll = false;
             need_redraw = true;
             next_poll = Instant::now() + poll_interval;
@@ -769,13 +863,47 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                         }
                         b'l' | b'L' => {
                             view.full_logs = !view.full_logs;
+                            view.show_peers = false;
                             view.show_help = false;
                             view.toast = None;
                             force_poll = true;
                             need_redraw = true;
                         }
+                        b'n' | b'N' => {
+                            view.show_peers = !view.show_peers;
+                            view.full_logs = false;
+                            view.show_help = false;
+                            view.toast = None;
+                            need_redraw = true;
+                        }
+                        b'f' | b'F' => {
+                            view.log_filter = view.log_filter.cycle();
+                            view.toast = Some(format!("Logs: {}", view.log_filter.name()));
+                            force_poll = true;
+                            need_redraw = true;
+                        }
+                        b'w' | b'W' => {
+                            view.log_filter = LogFilter::WarnPlus;
+                            view.toast = Some("Logs: WARN+".to_owned());
+                            force_poll = true;
+                            need_redraw = true;
+                        }
+                        b'e' | b'E' => {
+                            view.log_filter = LogFilter::ErrorOnly;
+                            view.toast = Some("Logs: ERROR".to_owned());
+                            force_poll = true;
+                            need_redraw = true;
+                        }
+                        b'a' | b'A' => {
+                            view.log_filter = LogFilter::All;
+                            view.toast = Some("Logs: ALL".to_owned());
+                            force_poll = true;
+                            need_redraw = true;
+                        }
                         b'?' | b'h' | b'H' => {
                             view.show_help = !view.show_help;
+                            view.show_peers = false;
+                            view.full_logs = false;
                             view.toast = None;
                             need_redraw = true;
                         }
@@ -890,9 +1018,12 @@ pub fn render_frame_with_state(
 
     if view.show_help {
         out_lines.extend(render_help_card(nodes.len() > 1, width));
+    } else if view.show_peers {
+        let max_peer_rows = rows.saturating_sub(out_lines.len() + 6).clamp(6, 40);
+        out_lines.extend(render_peers_card(node, width, max_peer_rows));
     } else if view.full_logs {
         let max_log_lines = rows.saturating_sub(out_lines.len() + 4).clamp(6, 40);
-        out_lines.extend(render_log_card(node, width, max_log_lines));
+        out_lines.extend(render_log_card(node, view.log_filter, width, max_log_lines));
     } else {
         // Side-by-side column geometry (2-col gap between cards)
         let gap = 2usize;
@@ -906,13 +1037,13 @@ pub fn render_frame_with_state(
 
         // 3. Row 2: OVERLAY & NETWORK | SYNC & RECENT LEDGERS
         let overlay_card = render_overlay_card(node, left_w);
-        let sync_card = render_sync_recent_card(node, right_w);
+        let sync_card = render_sync_recent_card(node, view, right_w);
         out_lines.extend(join_side_by_side(overlay_card, sync_card, left_w, right_w, gap));
 
         // 4. Optional Log Tail card when `--log` is provided and terminal is tall enough
         if node.log_path.is_some() && rows >= out_lines.len() + 6 {
             let max_log_lines = (rows.saturating_sub(out_lines.len() + 4)).clamp(2, 5);
-            out_lines.extend(render_log_card(node, width, max_log_lines));
+            out_lines.extend(render_log_card(node, view.log_filter, width, max_log_lines));
         }
     }
 
@@ -943,7 +1074,12 @@ fn render_banner(nodes: &[NodeState], active_idx: usize, width: usize) -> Vec<St
     };
 
     let title_left = format!("{BOLD}{WHITE}CHALLENGER{RESET} {CYAN}·{RESET} {SOFT}XRPL RUST VALIDATOR{RESET}");
-    let title_right = format!("{BOLD}{badge_color}{badge_text}{RESET}");
+    let title_right = if let Some(snap) = &node.snapshot {
+        let (net_color, net_label) = network_badge(snap);
+        format!("{BOLD}{net_color}[{net_label}]{RESET}  {BOLD}{badge_color}{badge_text}{RESET}")
+    } else {
+        format!("{BOLD}{badge_color}{badge_text}{RESET}")
+    };
     let line1 = split_left_right(&title_left, &title_right, inner);
 
     let line2 = if let Some(snap) = &node.snapshot {
@@ -1148,6 +1284,13 @@ fn render_performance_card(node: &NodeState, width: usize) -> Vec<String> {
     };
 
     let close_ms = json_u64(snap, &["runtime", "last_close_ledger_ms"]);
+    let close_color = if close_ms < 100 {
+        EMERALD
+    } else if close_ms < 300 {
+        AMBER
+    } else {
+        RED
+    };
     let spark_w = if inner >= 46 { 18 } else { 12 };
     let spark = render_sparkline(&node.close_ms_history, spark_w);
 
@@ -1181,7 +1324,7 @@ fn render_performance_card(node: &NodeState, width: usize) -> Vec<String> {
     let rows = vec![
         kv_row(
             "Close Ledger",
-            &format!("{BOLD}{WHITE}{close_ms}ms{RESET} {CYAN}{spark}{RESET}"),
+            &format!("{BOLD}{WHITE}{close_ms}ms{RESET} {close_color}{spark}{RESET}"),
             inner,
         ),
         kv_row(
@@ -1252,6 +1395,11 @@ fn render_overlay_card(node: &NodeState, width: usize) -> Vec<String> {
     let rpc_total = json_u64(snap, &["runtime", "rpc_requests_total"]);
     let http_active = json_u64(snap, &["runtime", "http_connections_active"]);
 
+    let rx_spark_w = if inner >= 44 { 8 } else { 6 };
+    let rx_spark = render_sparkline(&node.rx_rate_history, rx_spark_w);
+    let rx_rate_s = format_rate(node.rx_rate_per_s);
+    let tx_rate_s = format_rate(node.tx_rate_per_s);
+
     let rows = vec![
         kv_row(
             "Peers",
@@ -1261,8 +1409,7 @@ fn render_overlay_card(node: &NodeState, width: usize) -> Vec<String> {
         kv_row(
             "Msg Rate",
             &format!(
-                "{CYAN}RX {:.1}/s{RESET} {SLATE}·{RESET} {EMERALD}TX {:.1}/s{RESET}",
-                node.rx_rate_per_s, node.tx_rate_per_s
+                "{CYAN}RX {rx_rate_s}/s {rx_spark}{RESET} {SLATE}·{RESET} {EMERALD}TX {tx_rate_s}/s{RESET}"
             ),
             inner,
         ),
@@ -1296,7 +1443,7 @@ fn render_overlay_card(node: &NodeState, width: usize) -> Vec<String> {
     render_titled_card("OVERLAY & NETWORK", CYAN, &rows, width)
 }
 
-fn render_sync_recent_card(node: &NodeState, width: usize) -> Vec<String> {
+fn render_sync_recent_card(node: &NodeState, view: &TuiViewState, width: usize) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let Some(snap) = &node.snapshot else {
         return render_titled_card(
@@ -1322,6 +1469,7 @@ fn render_sync_recent_card(node: &NodeState, width: usize) -> Vec<String> {
     let slots_sent = json_u64(snap, &["overlay", "sync", "peer_slots_sent"]);
     let slots_app = json_u64(snap, &["overlay", "sync", "peer_slots_applying"]);
     let local_hits = json_u64(snap, &["overlay", "sync", "local_hits_total"]);
+    let nodes_applied = json_u64(snap, &["overlay", "sync", "nodes_applied_total"]);
 
     let mut rows = vec![
         kv_row(
@@ -1342,22 +1490,41 @@ fn render_sync_recent_card(node: &NodeState, width: usize) -> Vec<String> {
         format!("{BORDER}{}{RESET}", "─".repeat(inner)),
     ];
 
-    let hash_chars = if inner >= 46 { 10 } else { 8 };
-    rows.push(format!(
-        "{SLATE}{:<10} {:>4}  {:^8}  {}{RESET}",
-        "LEDGER", "TXS", "CLOSE", "HASH"
-    ));
-
     let history = snap
         .get("ledger")
         .and_then(|l| l.get("history"))
         .and_then(Value::as_array);
+    let has_history = history.is_some_and(|e| !e.is_empty());
 
-    if let Some(entries) = history {
-        if entries.is_empty() {
-            rows.push(format!("{SLATE}No closed ledgers yet{RESET}"));
+    if pending > 0 {
+        let spin = SPINNER_FRAMES[view.tick_count % SPINNER_FRAMES.len()];
+        let rate_str = if node.nodes_applied_rate >= 1.0 {
+            format!(" (+{}/s)", format_count(node.nodes_applied_rate.round() as u64))
         } else {
-            for entry in entries.iter().take(5) {
+            String::new()
+        };
+        rows.push(format!(
+            "{CYAN}{spin}{RESET} {BOLD}{WHITE}Syncing ledger{RESET} {SOFT}nodes {}{rate_str}{RESET} {SLATE}· slots {slots_sent}/{slots_app}{RESET}",
+            format_count(nodes_applied),
+        ));
+        if !has_history {
+            let bar_w = inner.clamp(12, 32);
+            rows.push(format!(
+                "  {}",
+                render_activity_bar(view.tick_count, bar_w, CYAN)
+            ));
+        }
+    }
+
+    if has_history {
+        let hash_chars = if inner >= 46 { 10 } else { 8 };
+        rows.push(format!(
+            "{SLATE}{:<10} {:>4}  {:^8}  {}{RESET}",
+            "LEDGER", "TXS", "CLOSE", "HASH"
+        ));
+        let max_entries = if pending > 0 { 4 } else { 5 };
+        if let Some(entries) = history {
+            for entry in entries.iter().take(max_entries) {
                 let seq = entry.get("ledger_seq").and_then(Value::as_u64).unwrap_or(0);
                 let txs = entry
                     .get("tx_leaf_count")
@@ -1390,32 +1557,164 @@ fn render_sync_recent_card(node: &NodeState, width: usize) -> Vec<String> {
                 ));
             }
         }
-    } else {
-        rows.push(format!("{SLATE}No ledger history available{RESET}"));
+    } else if pending == 0 {
+        rows.push(format!(
+            "{SLATE}{:<10} {:>4}  {:^8}  {}{RESET}",
+            "LEDGER", "TXS", "CLOSE", "HASH"
+        ));
+        rows.push(format!("{SLATE}No closed ledgers yet{RESET}"));
     }
 
     render_titled_card("SYNC & RECENT LEDGERS", AMBER, &rows, width)
 }
 
-fn render_log_card(node: &NodeState, width: usize, max_lines: usize) -> Vec<String> {
+fn render_peers_card(node: &NodeState, width: usize, max_rows: usize) -> Vec<String> {
     let inner = width.saturating_sub(4);
+    let Some(snap) = &node.snapshot else {
+        return render_titled_card(
+            "CONNECTED PEERS",
+            CYAN,
+            &[format!("{SLATE}Awaiting overlay telemetry...{RESET}")],
+            width,
+        );
+    };
+
+    let peers = snap
+        .get("overlay")
+        .and_then(|o| o.get("peers"))
+        .and_then(Value::as_array);
+    let peer_count = peers.map_or(0, Vec::len);
+    let title = format!("CONNECTED PEERS ({peer_count})");
+
+    let Some(entries) = peers else {
+        return render_titled_card(
+            &title,
+            CYAN,
+            &[format!("{SLATE}No peer table available{RESET}")],
+            width,
+        );
+    };
+    if entries.is_empty() {
+        return render_titled_card(
+            &title,
+            CYAN,
+            &[format!("{SLATE}No connected peers{RESET}")],
+            width,
+        );
+    }
+
+    let addr_w = if inner >= 92 { 24 } else { 20 };
+    let mut rows = Vec::with_capacity(max_rows.min(entries.len()) + 2);
+    rows.push(format!(
+        "{SLATE}{:<addr_w$}  {:<3}  {:<7}  {:>6}  {:<11}  {}{RESET}",
+        "PEER ADDRESS", "DIR", "TLS", "RTT", "LEDGER SEQ", "STATUS"
+    ));
+    rows.push(format!("{BORDER}{}{RESET}", "─".repeat(inner)));
+
+    for peer in entries.iter().take(max_rows) {
+        let addr = truncate_plain(
+            peer.get("addr").and_then(Value::as_str).unwrap_or("-"),
+            addr_w,
+        );
+        let dir_raw = peer
+            .get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (dir_color, dir_label) = if dir_raw.eq_ignore_ascii_case("inbound") {
+            (CYAN, "IN")
+        } else if dir_raw.eq_ignore_ascii_case("outbound") {
+            (EMERALD, "OUT")
+        } else {
+            (SLATE, "-")
+        };
+
+        let is_tls = peer.get("tls").and_then(Value::as_bool).unwrap_or(false);
+        let tls_ver = peer
+            .get("tls_version")
+            .and_then(Value::as_str)
+            .unwrap_or(if is_tls { "TLS" } else { "plain" });
+        let tls_color = if is_tls { EMERALD } else { AMBER };
+
+        let rtt_ms = peer.get("latency_ms").and_then(Value::as_u64);
+        let (rtt_color, rtt_str) = match rtt_ms {
+            Some(ms) if ms < 100 => (EMERALD, format!("{ms}ms")),
+            Some(ms) if ms < 250 => (AMBER, format!("{ms}ms")),
+            Some(ms) => (RED, format!("{ms}ms")),
+            None => (SLATE, "-".to_owned()),
+        };
+
+        let seq_str = peer
+            .get("ledger_seq")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "-".to_owned(), |s| format!("#{s}"));
+
+        let status = peer
+            .get("tracking")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+            .or_else(|| peer.get("node_status").and_then(Value::as_str))
+            .or_else(|| peer.get("state").and_then(Value::as_str))
+            .unwrap_or("-");
+        let status_color = match status.to_ascii_lowercase().as_str() {
+            "converged" | "active" | "proposing" | "validating" => EMERALD,
+            "diverged" => RED,
+            _ => SOFT,
+        };
+
+        rows.push(format!(
+            "{WHITE}{:<addr_w$}{RESET}  {dir_color}{:<3}{RESET}  {tls_color}{:<7}{RESET}  {rtt_color}{:>6}{RESET}  {CYAN}{:<11}{RESET}  {status_color}{}{RESET}",
+            addr, dir_label, tls_ver, rtt_str, seq_str, status
+        ));
+    }
+
+    render_titled_card(&title, CYAN, &rows, width)
+}
+
+fn render_log_card(
+    node: &NodeState,
+    filter: LogFilter,
+    width: usize,
+    max_lines: usize,
+) -> Vec<String> {
+    let inner = width.saturating_sub(4);
+    let title = match filter.badge_label() {
+        Some(badge) => format!("RECENT LOGS · {badge}"),
+        None => "RECENT LOGS".to_owned(),
+    };
+    let accent = match filter {
+        LogFilter::ErrorOnly => RED,
+        LogFilter::WarnPlus => AMBER,
+        LogFilter::InfoPlus => CYAN,
+        LogFilter::All => SLATE,
+    };
+    let filtered: Vec<&String> = node
+        .log_tail
+        .iter()
+        .filter(|line| filter.matches(line))
+        .collect();
     let mut rows = Vec::with_capacity(max_lines);
-    if node.log_tail.is_empty() {
-        rows.push(format!("{SLATE}(no recent log lines){RESET}"));
+    if filtered.is_empty() {
+        let msg = match filter.badge_label() {
+            Some(badge) => format!("(no matching {badge} log lines)"),
+            None => "(no recent log lines)".to_owned(),
+        };
+        rows.push(format!("{SLATE}{msg}{RESET}"));
     } else {
-        let start = node.log_tail.len().saturating_sub(max_lines);
-        for line in &node.log_tail[start..] {
-            rows.push(format!("{SOFT}{}{RESET}", truncate_plain(line, inner)));
+        let start = filtered.len().saturating_sub(max_lines);
+        for line in &filtered[start..] {
+            rows.push(format_log_line(line, inner));
         }
     }
-    render_titled_card("RECENT LOGS", SLATE, &rows, width)
+    render_titled_card(&title, accent, &rows, width)
 }
 
 fn render_help_card(multi_node: bool, width: usize) -> Vec<String> {
     let mut rows = vec![
         format!("{BOLD}{WHITE}q / Esc / Ctrl-C{RESET}   {SOFT}Quit TUI and stop validator cleanly{RESET}"),
         format!("{BOLD}{WHITE}o{RESET}                  {SOFT}Open web dashboard in default browser{RESET}"),
+        format!("{BOLD}{WHITE}n{RESET}                  {SOFT}Toggle connected peers inspector table{RESET}"),
         format!("{BOLD}{WHITE}l{RESET}                  {SOFT}Toggle full-screen live log view{RESET}"),
+        format!("{BOLD}{WHITE}f / w / e / a{RESET}      {SOFT}Filter logs: cycle / WARN+ / ERROR / ALL{RESET}"),
         format!("{BOLD}{WHITE}p{RESET}                  {SOFT}Pause / resume live telemetry polling{RESET}"),
         format!("{BOLD}{WHITE}r{RESET}                  {SOFT}Force immediate telemetry refresh{RESET}"),
     ];
@@ -1438,25 +1737,74 @@ fn render_bottom_bar(
 ) -> String {
     let pause_label = if view.paused { "resume" } else { "pause" };
     let log_label = if view.full_logs { "dash" } else { "logs" };
-    let mut nav = format!(
-        "{BOLD}{WHITE}q{RESET}{SLATE}/Esc/Ctrl-C quit · {RESET}{BOLD}{WHITE}o{RESET}{SLATE} web · {RESET}{BOLD}{WHITE}l{RESET}{SLATE} {log_label} · {RESET}{BOLD}{WHITE}p{RESET}{SLATE} {pause_label} · {RESET}{BOLD}{WHITE}r{RESET}{SLATE} refresh · {RESET}{BOLD}{WHITE}?{RESET}{SLATE} help{RESET}"
-    );
-    if multi_node {
+    let peers_label = if view.show_peers { "dash" } else { "peers" };
+    let compact = width < 108;
+
+    let mut nav = if compact {
+        format!(
+            "{BOLD}{WHITE}q{RESET}{SLATE} quit · {RESET}{BOLD}{WHITE}o{RESET}{SLATE} web · {RESET}{BOLD}{WHITE}n{RESET}{SLATE} {peers_label} · {RESET}{BOLD}{WHITE}l{RESET}{SLATE} {log_label} · {RESET}{BOLD}{WHITE}p{RESET}{SLATE} {pause_label}{RESET}"
+        )
+    } else {
+        format!(
+            "{BOLD}{WHITE}q{RESET}{SLATE}/Esc quit · {RESET}{BOLD}{WHITE}o{RESET}{SLATE} web · {RESET}{BOLD}{WHITE}n{RESET}{SLATE} {peers_label} · {RESET}{BOLD}{WHITE}l{RESET}{SLATE} {log_label} · {RESET}{BOLD}{WHITE}p{RESET}{SLATE} {pause_label} · {RESET}{BOLD}{WHITE}r{RESET}{SLATE} refresh{RESET}"
+        )
+    };
+    if view.full_logs {
+        nav.push_str(&format!(
+            "{SLATE} · {RESET}{BOLD}{WHITE}f{RESET}{SLATE} filter{RESET}"
+        ));
+    }
+    nav.push_str(&format!(
+        "{SLATE} · {RESET}{BOLD}{WHITE}?{RESET}{SLATE} help{RESET}"
+    ));
+    if multi_node && !compact {
         nav.push_str(&format!(
             "{SLATE} · {RESET}{BOLD}{WHITE}1-9/Tab{RESET}{SLATE} node{RESET}"
         ));
     }
+
     let right = if let Some(toast) = &view.toast {
         format!("{AMBER}{}{RESET}", truncate_plain(toast, width / 3))
     } else if view.paused {
         format!("{AMBER}PAUSED{RESET}")
     } else if let Some(err) = &node.last_error {
         format!("{RED}{}{RESET}", truncate_plain(err, width / 2))
+    } else if compact {
+        format!("{CYAN}{}{RESET}", node.dashboard_url)
     } else {
         format!("{SLATE}Dashboard: {RESET}{CYAN}{}{RESET}", node.dashboard_url)
     };
+
     let inner = width.saturating_sub(2);
-    format!(" {} ", split_left_right(&nav, &right, inner))
+    format!(" {} ", split_bar_with_divider(&nav, &right, inner))
+}
+
+fn split_bar_with_divider(left: &str, right: &str, width: usize) -> String {
+    let sep = format!(" {BORDER}│{RESET} ");
+    let sep_w = 3usize;
+    let lw = visible_width(left);
+    let rw = visible_width(right);
+    if lw + sep_w + rw <= width {
+        let extra = width - lw - sep_w - rw;
+        let pad_left = extra / 2;
+        let pad_right = extra - pad_left;
+        format!(
+            "{left}{}{sep}{}{right}",
+            " ".repeat(pad_left),
+            " ".repeat(pad_right)
+        )
+    } else if lw + sep_w + 4 <= width {
+        let avail_r = width - lw - sep_w;
+        let r_trunc = truncate_visible(right, avail_r);
+        let pad = width.saturating_sub(lw + sep_w + visible_width(&r_trunc));
+        format!("{left}{sep}{}{r_trunc}", " ".repeat(pad))
+    } else if rw + sep_w + 8 <= width {
+        let avail_l = width - rw - sep_w;
+        let l_trunc = truncate_visible(left, avail_l);
+        format!("{l_trunc}{sep}{right}")
+    } else {
+        truncate_visible(left, width)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1786,6 +2134,193 @@ fn format_complete_ledgers(raw: &str, gaps: u64, max_chars: usize) -> String {
     }
 }
 
+fn format_rate(rate: f64) -> String {
+    if rate >= 100.0 {
+        format!("{:.0}", rate)
+    } else if rate >= 10.0 {
+        format!("{:.0}", rate)
+    } else {
+        format!("{:.1}", rate)
+    }
+}
+
+fn network_badge(snap: &Value) -> (&'static str, &'static str) {
+    let unl_size = json_u64(snap, &["consensus", "unl_size"]);
+    let network_id = json_get(snap, &["node", "network_id"]).and_then(Value::as_u64);
+    let standalone = json_get(snap, &["node", "standalone"])
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if unl_size >= 20 {
+        (EMERALD, "MAINNET")
+    } else if network_id == Some(1) {
+        (CYAN, "TESTNET")
+    } else if network_id == Some(2) {
+        (AMBER, "DEVNET")
+    } else if standalone || unl_size <= 5 {
+        (SLATE, "LOCAL")
+    } else if network_id == Some(0) {
+        (EMERALD, "MAINNET")
+    } else {
+        (CYAN, "CUSTOM")
+    }
+}
+
+fn render_activity_bar(tick: usize, width: usize, color: &str) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let pulse_w = (width / 4).clamp(3, 6).min(width);
+    let travel = width.saturating_sub(pulse_w);
+    let pos = if travel == 0 {
+        0
+    } else {
+        let cycle = travel * 2;
+        let step = tick % cycle;
+        if step <= travel {
+            step
+        } else {
+            cycle - step
+        }
+    };
+    let left_empty = pos;
+    let right_empty = width.saturating_sub(pos + pulse_w);
+    format!(
+        "{BORDER}{}{RESET}{color}{}{RESET}{BORDER}{}{RESET}",
+        "─".repeat(left_empty),
+        "━".repeat(pulse_w),
+        "─".repeat(right_empty)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedLogLine<'a> {
+    timestamp_hms: Option<&'a str>,
+    level: &'a str,
+    module: Option<&'a str>,
+    message: &'a str,
+}
+
+fn parse_tracing_log_line(line: &str) -> Option<ParsedLogLine<'_>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Split first token (often ISO-8601 timestamp or date) and remainder.
+    let (first, rest_after_first) = split_first_token(trimmed);
+    let (timestamp_hms, level, rest_after_level) = if is_log_level(first) {
+        (None, first, rest_after_first)
+    } else {
+        let (second, rest_after_second) = split_first_token(rest_after_first);
+        if !is_log_level(second) {
+            return None;
+        }
+        let hms = extract_hms(first);
+        (hms, second, rest_after_second)
+    };
+
+    let (maybe_mod, after_mod) = split_first_token(rest_after_level);
+    let (module, message) = if let Some(target) = maybe_mod.strip_suffix(':') {
+        if !target.is_empty()
+            && target
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+        {
+            (Some(target), after_mod)
+        } else {
+            (None, rest_after_level)
+        }
+    } else {
+        (None, rest_after_level)
+    };
+
+    Some(ParsedLogLine {
+        timestamp_hms,
+        level,
+        module,
+        message,
+    })
+}
+
+fn split_first_token(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+        None => (s, ""),
+    }
+}
+
+fn is_log_level(token: &str) -> bool {
+    matches!(token, "INFO" | "WARN" | "ERROR" | "DEBUG" | "TRACE")
+}
+
+fn extract_hms(ts: &str) -> Option<&str> {
+    if let Some((_, time_part)) = ts.split_once('T') {
+        let hms = time_part.get(..8)?;
+        if hms.as_bytes().get(2) == Some(&b':') && hms.as_bytes().get(5) == Some(&b':') {
+            return Some(hms);
+        }
+    }
+    if ts.len() >= 8 && ts.as_bytes().get(2) == Some(&b':') && ts.as_bytes().get(5) == Some(&b':') {
+        return ts.get(..8);
+    }
+    None
+}
+
+fn shorten_log_module(module: &str) -> &str {
+    match module {
+        "xrpl_validator::sync" => "sync",
+        "xrpl_validator::node" => "node",
+        "xrpl_consensus::engine" => "consensus",
+        "xrpl_validator::ledger_store" => "store",
+        "challenger" => "challenger",
+        other => {
+            if other.starts_with("xrpl_validator::sync::") {
+                "sync"
+            } else if other.starts_with("xrpl_consensus::") {
+                "consensus"
+            } else if other.starts_with("xrpl_overlay::") {
+                "overlay"
+            } else if other.starts_with("xrpl_rpc::") {
+                "rpc"
+            } else {
+                other.rsplit("::").next().unwrap_or(other)
+            }
+        }
+    }
+}
+
+/// Formats a tracing log line into a compact, colorized single-line entry for the TUI log card.
+#[must_use]
+pub fn format_log_line(line: &str, max_width: usize) -> String {
+    let Some(parsed) = parse_tracing_log_line(line) else {
+        return format!("{SOFT}{}{RESET}", truncate_plain(line.trim(), max_width));
+    };
+
+    let (level_color, msg_color) = match parsed.level {
+        "ERROR" => (format!("{BOLD}{RED}"), WHITE),
+        "WARN" => (AMBER.to_owned(), WHITE),
+        "INFO" => (CYAN.to_owned(), SOFT),
+        _ => (SLATE.to_owned(), SLATE),
+    };
+
+    let mut formatted = String::with_capacity(line.len() + 48);
+    if let Some(hms) = parsed.timestamp_hms {
+        let _ = write!(formatted, "{SLATE}{hms}{RESET} ");
+    }
+    let _ = write!(formatted, "{level_color}{}{RESET}", parsed.level);
+    if let Some(module) = parsed.module {
+        let short = shorten_log_module(module);
+        let _ = write!(formatted, " {SLATE}{short}:{RESET}");
+    }
+    if !parsed.message.is_empty() {
+        let _ = write!(formatted, " {msg_color}{}{RESET}", parsed.message);
+    }
+
+    truncate_visible(&formatted, max_width)
+}
+
 // ---------------------------------------------------------------------------
 // JSON Accessors
 // ---------------------------------------------------------------------------
@@ -2099,6 +2634,192 @@ mod tests {
         assert!(log_frame.contains("PAUSED"));
         for line in log_frame.lines() {
             assert!(visible_width(line) <= 100);
+        }
+    }
+
+    #[test]
+    fn format_log_line_compacts_timestamp_colors_level_and_shortens_module() {
+        let info_line =
+            "2026-12-02T01:44:21.725838Z  INFO xrpl_validator::sync: syncing ledger progress seq=128";
+        let formatted = format_log_line(info_line, 120);
+        assert!(formatted.contains("01:44:21"));
+        assert!(!formatted.contains("2026-12-02T"));
+        assert!(formatted.contains(&format!("{CYAN}INFO{RESET}")));
+        assert!(formatted.contains("sync:"));
+        assert!(!formatted.contains("xrpl_validator::sync"));
+        assert!(formatted.contains("syncing ledger progress seq=128"));
+
+        let warn_line =
+            "2026-12-02T01:44:22.100000Z  WARN xrpl_consensus::engine: peer stalled";
+        let warn_fmt = format_log_line(warn_line, 120);
+        assert!(warn_fmt.contains(&format!("{AMBER}WARN{RESET}")));
+        assert!(warn_fmt.contains("consensus:"));
+
+        let err_line =
+            "2026-12-02T01:44:23.500000Z ERROR xrpl_validator::ledger_store: disk write failed";
+        let err_fmt = format_log_line(err_line, 120);
+        assert!(err_fmt.contains(&format!("{BOLD}{RED}ERROR{RESET}")));
+        assert!(err_fmt.contains("store:"));
+
+        let debug_line = "2026-12-02T01:44:24.000000Z DEBUG xrpl_validator::node: tick";
+        let debug_fmt = format_log_line(debug_line, 120);
+        assert!(debug_fmt.contains(&format!("{SLATE}DEBUG{RESET}")));
+        assert!(debug_fmt.contains("node:"));
+
+        let plain = "plain unformatted startup banner";
+        let plain_fmt = format_log_line(plain, 120);
+        assert!(plain_fmt.contains(plain));
+    }
+
+    #[test]
+    fn log_filter_modes_filter_lines_and_update_card_title() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        node.apply_snapshot(mock_telemetry(), Instant::now());
+        node.log_tail = vec![
+            "2026-12-02T01:44:20.000Z DEBUG xrpl_validator::node: verbose debug".to_owned(),
+            "2026-12-02T01:44:21.000Z  INFO xrpl_validator::sync: normal info".to_owned(),
+            "2026-12-02T01:44:22.000Z  WARN xrpl_consensus::engine: minor warning".to_owned(),
+            "2026-12-02T01:44:23.000Z ERROR xrpl_validator::ledger_store: fatal error".to_owned(),
+        ];
+
+        assert_eq!(LogFilter::All.cycle(), LogFilter::WarnPlus);
+        assert_eq!(LogFilter::WarnPlus.cycle(), LogFilter::ErrorOnly);
+        assert_eq!(LogFilter::ErrorOnly.cycle(), LogFilter::All);
+
+        let warn_state = TuiViewState {
+            full_logs: true,
+            log_filter: LogFilter::WarnPlus,
+            ..TuiViewState::default()
+        };
+        let warn_frame = render_frame_with_state(&[node.clone()], 0, 100, 32, &warn_state);
+        assert!(warn_frame.contains("RECENT LOGS · WARN+"));
+        assert!(warn_frame.contains("minor warning"));
+        assert!(warn_frame.contains("fatal error"));
+        assert!(!warn_frame.contains("normal info"));
+        assert!(!warn_frame.contains("verbose debug"));
+        assert!(warn_frame.contains("filter"));
+
+        let err_state = TuiViewState {
+            full_logs: true,
+            log_filter: LogFilter::ErrorOnly,
+            ..TuiViewState::default()
+        };
+        let err_frame = render_frame_with_state(&[node], 0, 100, 32, &err_state);
+        assert!(err_frame.contains("RECENT LOGS · ERROR"));
+        assert!(err_frame.contains("fatal error"));
+        assert!(!err_frame.contains("minor warning"));
+    }
+
+    #[test]
+    fn show_peers_view_renders_connected_peers_table() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        let mut snap = mock_telemetry();
+        snap["overlay"]["peers"] = json!([
+            {
+                "id": "peer-1",
+                "addr": "52.14.88.10:51235",
+                "direction": "outbound",
+                "tls": true,
+                "tls_version": "TLSv1.3",
+                "state": "Active",
+                "ledger_seq": 94500123,
+                "tracking": "Converged",
+                "latency_ms": 42
+            },
+            {
+                "id": "peer-2",
+                "addr": "198.51.100.7:51235",
+                "direction": "inbound",
+                "tls": false,
+                "tls_version": null,
+                "state": "Active",
+                "ledger_seq": 94500122,
+                "tracking": "Diverged",
+                "latency_ms": 280
+            }
+        ]);
+        node.apply_snapshot(snap, Instant::now());
+
+        let view = TuiViewState {
+            show_peers: true,
+            ..TuiViewState::default()
+        };
+        for width in [80usize, 100usize, 120usize] {
+            let frame = render_frame_with_state(&[node.clone()], 0, width, 32, &view);
+            assert!(frame.contains("CONNECTED PEERS (2)"));
+            assert!(frame.contains("PEER ADDRESS"));
+            assert!(frame.contains("52.14.88.10:51235"));
+            assert!(frame.contains("OUT"));
+            assert!(frame.contains("TLSv1.3"));
+            assert!(frame.contains("42ms"));
+            assert!(frame.contains("#94500123"));
+            assert!(frame.contains("Converged"));
+            assert!(frame.contains("198.51.100.7:51235"));
+            assert!(frame.contains("IN"));
+            assert!(frame.contains("plain"));
+            for line in frame.lines() {
+                assert!(
+                    visible_width(line) <= width,
+                    "peers view exceeded width {width}: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rx_sparkline_sync_spinner_network_pill_and_bottom_bar_separation() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        let t0 = Instant::now();
+
+        let mut snap1 = mock_telemetry();
+        snap1["consensus"]["unl_size"] = json!(35);
+        snap1["ledger"]["history"] = json!([]);
+        snap1["overlay"]["sync"]["pending_ledgers_count"] = json!(1);
+        snap1["overlay"]["sync"]["peer_slots_sent"] = json!(2);
+        snap1["overlay"]["sync"]["peer_slots_applying"] = json!(0);
+        snap1["overlay"]["sync"]["nodes_applied_total"] = json!(38_700);
+        snap1["overlay"]["message_counters"]["rx_total"] = json!(1_000);
+        snap1["overlay"]["message_counters"]["tx_total"] = json!(500);
+        node.apply_snapshot(snap1, t0);
+
+        let mut snap2 = mock_telemetry();
+        snap2["consensus"]["unl_size"] = json!(35);
+        snap2["ledger"]["history"] = json!([]);
+        snap2["overlay"]["sync"]["pending_ledgers_count"] = json!(1);
+        snap2["overlay"]["sync"]["peer_slots_sent"] = json!(2);
+        snap2["overlay"]["sync"]["peer_slots_applying"] = json!(0);
+        snap2["overlay"]["sync"]["nodes_applied_total"] = json!(42_100);
+        snap2["overlay"]["message_counters"]["rx_total"] = json!(1_120);
+        snap2["overlay"]["message_counters"]["tx_total"] = json!(520);
+        node.apply_snapshot(snap2, t0 + Duration::from_secs(1));
+
+        assert!(!node.rx_rate_history.is_empty());
+        assert!((node.nodes_applied_rate - 3400.0).abs() < 1.0);
+
+        let view = TuiViewState {
+            tick_count: 3,
+            ..TuiViewState::default()
+        };
+
+        for width in [80usize, 100usize, 120usize] {
+            let frame = render_frame_with_state(&[node.clone()], 0, width, 32, &view);
+            assert!(frame.contains("[MAINNET]"));
+            assert!(frame.contains("Syncing ledger"));
+            assert!(frame.contains("42.1k"));
+            assert!(frame.contains(SPINNER_FRAMES[3]));
+            // Bottom bar must cleanly separate left hotkeys from right dashboard URL with `│`
+            let bottom = frame.lines().last().expect("bottom bar");
+            assert!(
+                bottom.contains('│'),
+                "expected clean divider in bottom bar at {width} cols: {bottom}"
+            );
+            for line in frame.lines() {
+                let vis = visible_width(line);
+                assert!(
+                    vis <= width,
+                    "line exceeded width {width} (got {vis}): {line}"
+                );
+            }
         }
     }
 }
