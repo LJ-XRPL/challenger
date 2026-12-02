@@ -121,7 +121,7 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         recent_validated
             .iter()
             .rev()
-            .take(8)
+            .take(16)
             .filter_map(|&(_, h)| {
                 ledger_mgr
                     .state_snapshot_for_hash(&h)

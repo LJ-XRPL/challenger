@@ -338,8 +338,8 @@ fn read_record_from_file(
 
 /// Number of lock shards in [`RecordCache`] (power of two).
 const RECORD_CACHE_SHARDS: usize = 64;
-/// Maximum cached records per shard (`64 * 512 = 32,768` hot records total).
-const RECORD_CACHE_SHARD_CAP: usize = 512;
+/// Maximum cached records per shard (`64 * 2048 = 131,072` hot records total).
+const RECORD_CACHE_SHARD_CAP: usize = 2048;
 /// Maximum blob size admitted into [`RecordCache`] to keep RAM strictly bounded.
 const RECORD_CACHE_MAX_BLOB_BYTES: usize = 64 * 1024;
 
