@@ -226,7 +226,9 @@ impl Transactor for MPTokenIssuanceCreate {
             sle.set_u64(sf::MAXIMUM_AMOUNT, max_amt)?;
         }
         if let Some(scale) = ctx.tx.get_u8(&sf::ASSET_SCALE) {
-            sle.set_u8(sf::ASSET_SCALE, scale)?;
+            if scale != 0 {
+                sle.set_u8(sf::ASSET_SCALE, scale)?;
+            }
         }
         if let Some(fee) = ctx.tx.get_u16(&sf::TRANSFER_FEE) {
             if fee != 0 {
