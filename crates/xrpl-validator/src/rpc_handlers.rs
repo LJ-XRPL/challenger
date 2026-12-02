@@ -45,23 +45,43 @@ impl NodeRuntime {
                 })));
             }
             NodeCommand::LedgerData { params, reply } => {
-                let result =
-                    self.resolve_target_ledger(&params, "validated")
-                        .and_then(|(snap, open, _)| {
-                            if open {
-                                return Err(RpcError::lgr_not_found(
-                                    "ledger_data requires a closed ledger",
-                                ));
-                            }
-                            crate::history_rpc::ledger_data(&snap, &params)
-                        });
-                let _ = reply.send(result);
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reply.send(crate::history_rpc::ledger_data_from_snapshot(
+                            &header, &snap, validated, &params,
+                        ));
+                    });
+                } else {
+                    let result =
+                        self.resolve_target_ledger(&params, "validated")
+                            .and_then(|(snap, open, _)| {
+                                if open {
+                                    return Err(RpcError::lgr_not_found(
+                                        "ledger_data requires a closed ledger",
+                                    ));
+                                }
+                                crate::history_rpc::ledger_data(&snap, &params)
+                            });
+                    let _ = reply.send(result);
+                }
             }
             NodeCommand::LedgerEntry { params, reply } => {
-                let result = self
-                    .resolve_target_ledger(&params, "validated")
-                    .and_then(|(snap, _, _)| crate::history_rpc::ledger_entry(&snap, &params));
-                let _ = reply.send(result);
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reply.send(crate::history_rpc::ledger_entry_from_snapshot(
+                            &header, &snap, validated, &params,
+                        ));
+                    });
+                } else {
+                    let result = self
+                        .resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, _, _)| crate::history_rpc::ledger_entry(&snap, &params));
+                    let _ = reply.send(result);
+                }
             }
             NodeCommand::Tx { params, reply } => {
                 let _ = reply.send(crate::history_rpc::tx_lookup(&mut self.ledger_mgr, &params));
@@ -73,25 +93,65 @@ impl NodeRuntime {
                 ));
             }
             NodeCommand::AccountInfo { params, reply } => {
-                let _ = reply.send(self.handle_account_info_rpc(&params));
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reply.send(crate::history_rpc::account_info_from_snapshot(
+                            &header, &snap, validated, &params,
+                        ));
+                    });
+                } else {
+                    let _ = reply.send(self.handle_account_info_rpc(&params));
+                }
             }
             NodeCommand::AccountObjects { params, reply } => {
-                let result = self
-                    .resolve_target_ledger(&params, "validated")
-                    .and_then(|(snap, _, _)| crate::history_rpc::account_objects(&snap, &params));
-                let _ = reply.send(result);
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reply.send(crate::history_rpc::account_objects_from_snapshot(
+                            &header, &snap, validated, &params,
+                        ));
+                    });
+                } else {
+                    let result = self
+                        .resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, _, _)| crate::history_rpc::account_objects(&snap, &params));
+                    let _ = reply.send(result);
+                }
             }
             NodeCommand::AccountLines { params, reply } => {
-                let result = self
-                    .resolve_target_ledger(&params, "validated")
-                    .and_then(|(snap, _, _)| crate::history_rpc::account_lines(&snap, &params));
-                let _ = reply.send(result);
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reply.send(crate::history_rpc::account_lines_from_snapshot(
+                            &header, &snap, validated, &params,
+                        ));
+                    });
+                } else {
+                    let result = self
+                        .resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, _, _)| crate::history_rpc::account_lines(&snap, &params));
+                    let _ = reply.send(result);
+                }
             }
             NodeCommand::BookOffers { params, reply } => {
-                let result = self
-                    .resolve_target_ledger(&params, "validated")
-                    .and_then(|(snap, _, _)| crate::history_rpc::book_offers(&snap, &params));
-                let _ = reply.send(result);
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reply.send(crate::history_rpc::book_offers_from_snapshot(
+                            &header, &snap, validated, &params,
+                        ));
+                    });
+                } else {
+                    let result = self
+                        .resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, _, _)| crate::history_rpc::book_offers(&snap, &params));
+                    let _ = reply.send(result);
+                }
             }
             NodeCommand::Submit { params, reply } => {
                 let res = if self.bootstrap.is_some() {
@@ -271,6 +331,56 @@ impl NodeRuntime {
                 "validated_ledger_seq": val_seq,
             }
         })
+    }
+
+    /// Resolves a closed/historical ledger directly to a lock-free Bonneville `StateSnapshot`
+    /// so read-only RPCs (`ledger_entry`, `book_offers`, `account_info`, etc.) can execute
+    /// off-loop without hydrating a full `SHAMap`.
+    fn try_resolve_bonneville_snapshot(
+        &self,
+        params: &Value,
+        default_label: &str,
+    ) -> Option<(
+        xrpl_shamap::LedgerHeader,
+        std::sync::Arc<xrpl_bonneville::StateSnapshot>,
+        bool,
+    )> {
+        let has_hash = params.get("ledger_hash").is_some();
+        let has_index = params.get("ledger_index").is_some();
+        if has_hash && has_index {
+            return None;
+        }
+        let (header, snap) = if let Some(hash_str) = params.get("ledger_hash").and_then(Value::as_str)
+        {
+            let hash: Hash256 = hash_str.parse().ok()?;
+            self.ledger_mgr.state_snapshot_for_hash(&hash)?
+        } else {
+            match params.get("ledger_index") {
+                None => match default_label {
+                    "validated" => self.ledger_mgr.validated_state_snapshot()?,
+                    "closed" => self.ledger_mgr.state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?,
+                    _ => return None,
+                },
+                Some(Value::Number(num)) => {
+                    let seq = u32::try_from(num.as_u64()?).ok()?;
+                    self.ledger_mgr.state_snapshot_for_seq(seq)?
+                }
+                Some(Value::String(s)) => {
+                    if let Ok(seq) = s.parse::<u32>() {
+                        self.ledger_mgr.state_snapshot_for_seq(seq)?
+                    } else if s == "validated" {
+                        self.ledger_mgr.validated_state_snapshot()?
+                    } else if s == "closed" {
+                        self.ledger_mgr.state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?
+                    } else {
+                        return None;
+                    }
+                }
+                Some(_) => return None,
+            }
+        };
+        let validated = header.validated;
+        Some((header, snap, validated))
     }
 
     fn resolve_target_ledger(

@@ -1231,15 +1231,13 @@ impl LedgerManager {
     }
 
     /// Captures an immutable, lock-free Bonneville [`xrpl_bonneville::StateSnapshot`] for the
-    /// current validated tip if Bonneville retains it and its root matches the validated header.
+    /// ledger identified by `hash` if Bonneville retains it and its root matches the header.
     #[must_use]
-    pub fn validated_state_snapshot(
+    pub fn state_snapshot_for_hash(
         &self,
+        hash: &Hash256,
     ) -> Option<(LedgerHeader, Arc<xrpl_bonneville::StateSnapshot>)> {
-        let header = self.get_header(&self.validated_hash)?;
-        if header.ledger_seq != self.validated_seq {
-            return None;
-        }
+        let header = self.get_header(hash)?;
         let flat_lock = self.flat.as_ref()?;
         let guard = flat_lock.lock().ok()?;
         let snap = guard.snapshot_at(header.ledger_seq)?;
@@ -1247,6 +1245,26 @@ impl LedgerManager {
             return None;
         }
         Some((header, snap))
+    }
+
+    /// Captures an immutable, lock-free Bonneville [`xrpl_bonneville::StateSnapshot`] for `seq`.
+    #[must_use]
+    pub fn state_snapshot_for_seq(
+        &self,
+        seq: u32,
+    ) -> Option<(LedgerHeader, Arc<xrpl_bonneville::StateSnapshot>)> {
+        let hash = self.hash_for_seq(seq)?;
+        self.state_snapshot_for_hash(&hash)
+    }
+
+    /// Captures an immutable, lock-free Bonneville [`xrpl_bonneville::StateSnapshot`] for the
+    /// current validated tip if Bonneville retains it and its root matches the validated header.
+    #[must_use]
+    pub fn validated_state_snapshot(
+        &self,
+    ) -> Option<(LedgerHeader, Arc<xrpl_bonneville::StateSnapshot>)> {
+        let (header, snap) = self.state_snapshot_for_hash(&self.validated_hash)?;
+        (header.ledger_seq == self.validated_seq).then_some((header, snap))
     }
 
     /// Returns `true` if Bonneville flat state storage is enabled on this manager.
