@@ -748,7 +748,7 @@ impl NodeRuntime {
                     let started = Instant::now();
                     match compact_res {
                         Ok(Some(stats)) => {
-                            self.publish_validated_tip();
+                            self.publish_validated_tip_force();
                             info!(
                                 segments = stats.segments_compacted,
                                 bytes_reclaimed = stats.bytes_reclaimed,
@@ -987,21 +987,58 @@ impl NodeRuntime {
     }
 
     fn publish_validated_tip(&self) {
-        let next = build_published_tip(&self.ledger_mgr);
-        self.validated_tip_tx.send_if_modified(|published| {
-            let same = published.validated_seq == next.validated_seq
-                && published.validated_hash == next.validated_hash
-                && published.lcl_seq == next.lcl_seq
-                && published.lcl_hash == next.lcl_hash
-                && published.durable_seq == next.durable_seq
-                && published.durable_hash == next.durable_hash
-                && published.validated_snapshot.is_some() == next.validated_snapshot.is_some();
-            if same {
-                return false;
-            }
-            *published = next;
-            true
-        });
+        self.publish_validated_tip_inner(false);
+    }
+
+    fn publish_validated_tip_force(&self) {
+        self.publish_validated_tip_inner(true);
+    }
+
+    fn publish_validated_tip_inner(&self, force_refresh: bool) {
+        let (validated_seq, validated_hash) = self.ledger_mgr.validated();
+        let (lcl_seq, lcl_hash) = self.ledger_mgr.lcl();
+        let (durable_seq, durable_hash) = self.ledger_mgr.durable_validated();
+        let has_flat = self.ledger_mgr.has_bonneville();
+
+        let prev = self.validated_tip_tx.borrow().clone();
+        let validated_unchanged = !force_refresh
+            && prev.validated_seq == validated_seq
+            && prev.validated_hash == validated_hash
+            && (prev.validated_snapshot.is_some() || !has_flat);
+
+        if validated_unchanged
+            && prev.lcl_seq == lcl_seq
+            && prev.lcl_hash == lcl_hash
+            && prev.durable_seq == durable_seq
+            && prev.durable_hash == durable_hash
+        {
+            return;
+        }
+
+        let next = if validated_unchanged {
+            // Only lcl or durable tip moved; reuse the immutable validated snapshot,
+            // recent_snapshots, and pre-serialized envelopes without touching flat_lock.
+            Arc::new(PublishedTip {
+                validated_seq: prev.validated_seq,
+                validated_hash: prev.validated_hash,
+                lcl_seq,
+                lcl_hash,
+                validated_header: prev.validated_header.clone(),
+                validated_snapshot: prev.validated_snapshot.clone(),
+                durable_seq,
+                durable_hash,
+                ledger_closed_envelope: Arc::clone(&prev.ledger_closed_envelope),
+                ledger_header_envelope: prev.ledger_header_envelope.clone(),
+                header_raw_hex: prev.header_raw_hex.clone(),
+                header_meta_json: prev.header_meta_json.clone(),
+                tx_store: prev.tx_store.clone(),
+                recent_validated: Arc::clone(&prev.recent_validated),
+                recent_snapshots: Arc::clone(&prev.recent_snapshots),
+            })
+        } else {
+            build_published_tip(&self.ledger_mgr)
+        };
+        let _ = self.validated_tip_tx.send(next);
     }
 
     async fn finish_bootstrap(&mut self, header: LedgerHeader) -> Result<(), ValidatorError> {

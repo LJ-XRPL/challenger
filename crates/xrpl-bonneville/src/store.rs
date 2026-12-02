@@ -75,7 +75,7 @@ pub struct StateSnapshot {
     root: u32,
     root_hash: Hash,
     header: Arc<[u8]>,
-    arena: ArenaSnapshot,
+    arena: Arc<ArenaSnapshot>,
     segments: Arc<SegmentTable>,
 }
 
@@ -306,7 +306,7 @@ impl StateSnapshot {
 pub(crate) struct NodeLookupInner {
     pub(crate) mode: HashIndexMode,
     pub(crate) index: HashIndex,
-    pub(crate) arena: ArenaSnapshot,
+    pub(crate) arena: Arc<ArenaSnapshot>,
     pub(crate) segments: Arc<SegmentTable>,
 }
 
@@ -492,7 +492,7 @@ impl FlatState {
         let lookup = Arc::new(RwLock::new(NodeLookupInner {
             mode: cfg.hash_index,
             index: HashIndex::default(),
-            arena: arena.snapshot(),
+            arena: Arc::new(arena.snapshot()),
             segments: log.snapshot(),
         }));
         Self {
@@ -610,17 +610,26 @@ impl FlatState {
         self.compaction_gen
     }
 
+    fn snapshot_components(&self) -> (Arc<ArenaSnapshot>, Arc<SegmentTable>) {
+        if self.cfg.hash_index != HashIndexMode::Off {
+            let guard = self.lookup.read().unwrap_or_else(|e| e.into_inner());
+            return (Arc::clone(&guard.arena), Arc::clone(&guard.segments));
+        }
+        (Arc::new(self.arena.snapshot()), self.log.snapshot())
+    }
+
     /// Captures an immutable, lock-free [`StateSnapshot`] of the latest committed ledger.
     #[must_use]
     pub fn snapshot(&self) -> Option<Arc<StateSnapshot>> {
         let v = self.latest()?;
+        let (arena, segments) = self.snapshot_components();
         Some(Arc::new(StateSnapshot {
             seq: v.seq,
             root: v.root,
             root_hash: v.root_hash,
             header: Arc::from(v.header.as_slice()),
-            arena: self.arena.snapshot(),
-            segments: self.log.snapshot(),
+            arena,
+            segments,
         }))
     }
 
@@ -628,14 +637,38 @@ impl FlatState {
     #[must_use]
     pub fn snapshot_at(&self, seq: u32) -> Option<Arc<StateSnapshot>> {
         let v = self.version(seq)?;
+        let (arena, segments) = self.snapshot_components();
         Some(Arc::new(StateSnapshot {
             seq: v.seq,
             root: v.root,
             root_hash: v.root_hash,
             header: Arc::from(v.header.as_slice()),
-            arena: self.arena.snapshot(),
-            segments: self.log.snapshot(),
+            arena,
+            segments,
         }))
+    }
+
+    /// Captures immutable, lock-free [`StateSnapshot`]s for multiple retained ledger
+    /// sequences in one pass, sharing a single [`ArenaSnapshot`] and [`SegmentTable`]
+    /// across all returned snapshots.
+    #[must_use]
+    pub fn snapshots_at(&self, seqs: &[u32]) -> Vec<Option<Arc<StateSnapshot>>> {
+        let mut shared: Option<(Arc<ArenaSnapshot>, Arc<SegmentTable>)> = None;
+        seqs.iter()
+            .map(|&seq| {
+                let v = self.version(seq)?;
+                let (arena, segments) =
+                    shared.get_or_insert_with(|| self.snapshot_components());
+                Some(Arc::new(StateSnapshot {
+                    seq: v.seq,
+                    root: v.root,
+                    root_hash: v.root_hash,
+                    header: Arc::from(v.header.as_slice()),
+                    arena: Arc::clone(arena),
+                    segments: Arc::clone(segments),
+                }))
+            })
+            .collect()
     }
 
     /// Returns a concurrent [`NodeLookupHandle`] for by-hash SHAMap node lookups
@@ -653,7 +686,7 @@ impl FlatState {
             return;
         }
         let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
-        guard.arena = self.arena.snapshot();
+        guard.arena = Arc::new(self.arena.snapshot());
         guard.segments = self.log.snapshot();
     }
 
@@ -1178,14 +1211,14 @@ impl FlatState {
             // Release the old snapshot's Arc refs before freeing retired nodes so chunks
             // not pinned by an external StateSnapshot mutate in place without CoW copies.
             if cfg.hash_index != HashIndexMode::Off {
-                guard.arena = Arena::new().snapshot();
+                guard.arena = Arc::new(Arena::new().snapshot());
             }
             while versions.len() > cfg.retention as usize {
                 Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
             }
         }
         if cfg.hash_index != HashIndexMode::Off {
-            guard.arena = arena.snapshot();
+            guard.arena = Arc::new(arena.snapshot());
             guard.segments = log.snapshot();
         }
     }
@@ -1263,14 +1296,14 @@ impl FlatState {
             // Release the old snapshot's Arc refs before freeing retired nodes so chunks
             // not pinned by an external StateSnapshot mutate in place without CoW copies.
             if cfg.hash_index != HashIndexMode::Off {
-                guard.arena = Arena::new().snapshot();
+                guard.arena = Arc::new(Arena::new().snapshot());
             }
             while versions.len() > cfg.retention as usize {
                 Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
             }
         }
         if cfg.hash_index != HashIndexMode::Off {
-            guard.arena = arena.snapshot();
+            guard.arena = Arc::new(arena.snapshot());
             guard.segments = log.snapshot();
         }
     }
@@ -1354,11 +1387,11 @@ impl FlatState {
         } = self;
         let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
         if cfg.hash_index != HashIndexMode::Off {
-            guard.arena = Arena::new().snapshot();
+            guard.arena = Arc::new(Arena::new().snapshot());
         }
         Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
         if cfg.hash_index != HashIndexMode::Off {
-            guard.arena = arena.snapshot();
+            guard.arena = Arc::new(arena.snapshot());
             guard.segments = log.snapshot();
         }
     }
@@ -1444,7 +1477,38 @@ impl FlatState {
         header_raw: &[u8],
         changes: &[(Key, Option<Vec<u8>>)],
     ) -> Result<Hash, FlatStateError> {
-        self.apply_ledger_inner(seq, header_raw, changes, false)
+        let expected_root = check_header(seq, header_raw)?;
+        self.apply_ledger_core(seq, changes, false, Some(expected_root), |_| {
+            Ok(header_raw.to_vec())
+        })
+    }
+
+    /// Computes the new state root from `changes` on top of the latest committed ledger,
+    /// invokes `build_header(root_hash)` to obtain the encoded ledger header bytes, and
+    /// commits the already-computed tree update in a single pass without hashing or
+    /// applying twice.
+    pub fn apply_ledger_with_header<F>(
+        &mut self,
+        seq: u32,
+        changes: &[(Key, Option<Vec<u8>>)],
+        build_header: F,
+    ) -> Result<Hash, FlatStateError>
+    where
+        F: FnOnce(Hash) -> Vec<u8>,
+    {
+        self.apply_ledger_core(seq, changes, false, None, |root_hash| {
+            let header_raw = build_header(root_hash);
+            if let Some(expected) = check_header(seq, &header_raw)? {
+                if expected != root_hash {
+                    return Err(FlatStateError::RootMismatch {
+                        seq,
+                        expected,
+                        actual: root_hash,
+                    });
+                }
+            }
+            Ok(header_raw)
+        })
     }
 
     /// Replaces the latest committed ledger at `seq == latest_seq()` with an
@@ -1456,16 +1520,23 @@ impl FlatState {
         header_raw: &[u8],
         changes: &[(Key, Option<Vec<u8>>)],
     ) -> Result<Hash, FlatStateError> {
-        self.apply_ledger_inner(seq, header_raw, changes, true)
+        let expected_root = check_header(seq, header_raw)?;
+        self.apply_ledger_core(seq, changes, true, Some(expected_root), |_| {
+            Ok(header_raw.to_vec())
+        })
     }
 
-    fn apply_ledger_inner(
+    fn apply_ledger_core<F>(
         &mut self,
         seq: u32,
-        header_raw: &[u8],
         changes: &[(Key, Option<Vec<u8>>)],
         allow_same_seq: bool,
-    ) -> Result<Hash, FlatStateError> {
+        prechecked_expected_root: Option<Option<Hash>>,
+        resolve_header: F,
+    ) -> Result<Hash, FlatStateError>
+    where
+        F: FnOnce(Hash) -> Result<Vec<u8>, FlatStateError>,
+    {
         let prev_seq = self.latest_seq();
         let bad_seq = if allow_same_seq {
             seq == 0 || (!self.versions.is_empty() && seq < prev_seq)
@@ -1477,7 +1548,6 @@ impl FlatState {
                 "ledger sequence {seq} is not above the latest committed sequence {prev_seq}"
             )));
         }
-        let expected_root = check_header(seq, header_raw)?;
 
         // Sort by key; reject duplicates and unusable blobs.
         let mut order: Vec<usize> = (0..changes.len()).collect();
@@ -1559,7 +1629,7 @@ impl FlatState {
         // New tree version in RAM (the previous one is untouched).
         let out = self.arena.apply(root, &ops);
         let root_hash = self.hash_of_root(out.root);
-        if let Some(expected) = expected_root {
+        if let Some(Some(expected)) = prechecked_expected_root {
             if expected != root_hash {
                 self.rollback_apply(&out, rolled_seg);
                 return Err(FlatStateError::RootMismatch {
@@ -1569,6 +1639,13 @@ impl FlatState {
                 });
             }
         }
+        let header = match resolve_header(root_hash) {
+            Ok(h) => h,
+            Err(e) => {
+                self.rollback_apply(&out, rolled_seg);
+                return Err(e);
+            }
+        };
         let (prev_objects, prev_inner, prev_root_hash) =
             self.latest().map_or((0, 0, ZERO_HASH), |v| {
                 (v.objects, v.inner_nodes, v.root_hash)
@@ -1587,7 +1664,7 @@ impl FlatState {
             inner_nodes,
             start: (seg, start),
             end: (seg, end),
-            header: header_raw.to_vec(),
+            header: header.clone(),
             undo,
         };
         let journal_mark = self.journal.len;
@@ -1631,14 +1708,7 @@ impl FlatState {
             s.live_bytes += live_added;
             s.tomb_bytes += tomb_added;
         }
-        self.publish_update(
-            seq,
-            out,
-            root_hash,
-            objects,
-            inner_nodes,
-            header_raw.to_vec(),
-        );
+        self.publish_update(seq, out, root_hash, objects, inner_nodes, header);
 
         self.since_checkpoint += 1;
         if self.cfg.checkpoint_every > 0
@@ -1865,7 +1935,7 @@ impl FlatState {
     pub(crate) fn index_everything(&mut self) {
         let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
         Self::index_everything_into(&self.arena, &mut guard.index);
-        guard.arena = self.arena.snapshot();
+        guard.arena = Arc::new(self.arena.snapshot());
         guard.segments = self.log.snapshot();
     }
 
@@ -1895,7 +1965,7 @@ impl FlatState {
         {
             let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
             guard.index.clear();
-            guard.arena = self.arena.snapshot();
+            guard.arena = Arc::new(self.arena.snapshot());
         }
         remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
         for id in self.log.ids() {
@@ -2600,5 +2670,95 @@ mod tests {
         assert_eq!(st.cache_stats(), (1, 1, 1, cap));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_ledger_with_header_commits_single_pass_and_rolls_back_on_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-apply-with-header-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::Never;
+        let mut st = FlatState::create(cfg).unwrap();
+
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        st.apply_ledger(1, &[], &[(k1, Some(vec![0xAA; 32]))])
+            .unwrap();
+
+        let changes = vec![(k1, Some(vec![0xBB; 32])), (k2, Some(vec![0xCC; 48]))];
+        let expected_root = st.preview_root_at(1, &changes).unwrap().unwrap();
+
+        // Build a canonical 118-byte ledger header with seq=2 and account_hash=root.
+        let make_header = |seq: u32, account_hash: Hash| -> Vec<u8> {
+            let mut h = vec![0u8; 118];
+            h[0..4].copy_from_slice(&seq.to_be_bytes());
+            h[76..108].copy_from_slice(&account_hash);
+            h
+        };
+
+        // Bad header root must roll back cleanly without advancing latest_seq.
+        let bad = st.apply_ledger_with_header(2, &changes, |_| make_header(2, [0xFF; 32]));
+        assert!(matches!(bad, Err(FlatStateError::RootMismatch { seq: 2, .. })));
+        assert_eq!(st.latest_seq(), 1);
+        assert_eq!(st.get(&k1).unwrap().as_deref(), Some(&[0xAA; 32][..]));
+        assert_eq!(st.get(&k2).unwrap(), None);
+
+        // Matching header commits in one pass with identical state root.
+        let committed_root = st
+            .apply_ledger_with_header(2, &changes, |root| make_header(2, root))
+            .unwrap();
+        assert_eq!(committed_root, expected_root);
+        assert_eq!(st.latest_seq(), 2);
+        assert_eq!(st.root_hash(), expected_root);
+        assert_eq!(st.get(&k1).unwrap().as_deref(), Some(&[0xBB; 32][..]));
+        assert_eq!(st.get(&k2).unwrap().as_deref(), Some(&[0xCC; 48][..]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshots_at_shares_single_arena_snapshot_across_retained_versions() {
+        for mode in [HashIndexMode::Off, HashIndexMode::Recent] {
+            let dir = std::env::temp_dir().join(format!(
+                "bonneville-snapshots-at-{mode:?}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = FlatStateConfig::new(&dir);
+            cfg.sync = SyncMode::Never;
+            cfg.retention = 8;
+            cfg.hash_index = mode;
+            let mut st = FlatState::create(cfg).unwrap();
+
+            let k1 = [0x01u8; 32];
+            st.apply_ledger(1, &[], &[(k1, Some(vec![1u8; 32]))])
+                .unwrap();
+            st.apply_ledger(2, &[], &[(k1, Some(vec![2u8; 32]))])
+                .unwrap();
+            st.apply_ledger(3, &[], &[(k1, Some(vec![3u8; 32]))])
+                .unwrap();
+
+            let snaps = st.snapshots_at(&[3, 2, 1, 99]);
+            assert_eq!(snaps.len(), 4);
+            let s3 = snaps[0].as_ref().expect("seq 3 retained");
+            let s2 = snaps[1].as_ref().expect("seq 2 retained");
+            let s1 = snaps[2].as_ref().expect("seq 1 retained");
+            assert!(snaps[3].is_none());
+
+            // All snapshots in the batch share the exact same Arc<ArenaSnapshot> and SegmentTable.
+            assert!(Arc::ptr_eq(&s3.arena, &s2.arena));
+            assert!(Arc::ptr_eq(&s2.arena, &s1.arena));
+            assert!(Arc::ptr_eq(&s3.segments, &s1.segments));
+
+            // Each snapshot still sees its own historical version of k1.
+            assert_eq!(s1.get(&k1).unwrap().as_deref(), Some(&[1u8; 32][..]));
+            assert_eq!(s2.get(&k1).unwrap().as_deref(), Some(&[2u8; 32][..]));
+            assert_eq!(s3.get(&k1).unwrap().as_deref(), Some(&[3u8; 32][..]));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

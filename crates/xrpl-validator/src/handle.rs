@@ -88,10 +88,55 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
     let (validated_seq, validated_hash) = ledger_mgr.validated();
     let (lcl_seq, lcl_hash) = ledger_mgr.lcl();
     let (durable_seq, durable_hash) = ledger_mgr.durable_validated();
-    let (validated_header, validated_snapshot) = match ledger_mgr.validated_state_snapshot() {
-        Some((hdr, snap)) => (Some(Arc::new(hdr)), Some(snap)),
-        None => (ledger_mgr.get_header(&validated_hash).map(Arc::new), None),
+    let recent_validated: Arc<[(u32, Hash256)]> = ledger_mgr
+        .recent_validated_window(512)
+        .into_boxed_slice()
+        .into();
+
+    // Capture the validated tip snapshot and up to 64 recent snapshots in a single
+    // Bonneville lock acquisition sharing one ArenaSnapshot.
+    let mut batch_entries: Vec<(u32, Hash256)> = recent_validated
+        .iter()
+        .rev()
+        .take(64)
+        .copied()
+        .collect();
+    let tip_in_recent = batch_entries
+        .first()
+        .is_some_and(|&(s, h)| s == validated_seq && h == validated_hash);
+    if !tip_in_recent && validated_seq > 0 {
+        batch_entries.push((validated_seq, validated_hash));
+    }
+    let mut batch_snaps = ledger_mgr.state_snapshots_for_entries(&batch_entries);
+    let extra_tip_snap = if !tip_in_recent && validated_seq > 0 {
+        batch_snaps.pop().flatten()
+    } else {
+        None
     };
+    let recent_snapshots: Arc<[(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)]> =
+        batch_snaps
+            .into_iter()
+            .flatten()
+            .map(|(hdr, snap)| (Arc::new(hdr), snap))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .into();
+
+    let (validated_header, validated_snapshot) = if tip_in_recent {
+        match recent_snapshots.first() {
+            Some((hdr, snap))
+                if hdr.ledger_seq == validated_seq && hdr.hash == validated_hash.0 =>
+            {
+                (Some(Arc::clone(hdr)), Some(Arc::clone(snap)))
+            }
+            _ => (ledger_mgr.get_header(&validated_hash).map(Arc::new), None),
+        }
+    } else if let Some((hdr, snap)) = extra_tip_snap {
+        (Some(Arc::new(hdr)), Some(snap))
+    } else {
+        (ledger_mgr.get_header(&validated_hash).map(Arc::new), None)
+    };
+
     let ledger_closed_envelope: Arc<[u8]> = format!(
         "{{\"result\":{{\"ledger_hash\":\"{validated_hash}\",\"ledger_index\":{validated_seq},\"status\":\"success\"}}}}"
     )
@@ -113,23 +158,6 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         } else {
             (None, None, None)
         };
-    let recent_validated: Arc<[(u32, Hash256)]> = ledger_mgr
-        .recent_validated_window(512)
-        .into_boxed_slice()
-        .into();
-    let recent_snapshots: Arc<[(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)]> =
-        recent_validated
-            .iter()
-            .rev()
-            .take(64)
-            .filter_map(|&(_, h)| {
-                ledger_mgr
-                    .state_snapshot_for_hash(&h)
-                    .map(|(hdr, snap)| (Arc::new(hdr), snap))
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-            .into();
     Arc::new(PublishedTip {
         validated_seq,
         validated_hash,

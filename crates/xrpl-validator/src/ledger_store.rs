@@ -1230,6 +1230,56 @@ impl LedgerManager {
         (self.durable_validated_seq, self.durable_validated_hash)
     }
 
+    /// Captures immutable, lock-free Bonneville [`xrpl_bonneville::StateSnapshot`]s for
+    /// multiple `(seq, hash)` entries in a single lock acquisition, sharing one
+    /// [`ArenaSnapshot`] across all returned snapshots and decoding headers from RAM.
+    #[must_use]
+    pub fn state_snapshots_for_entries(
+        &self,
+        entries: &[(u32, Hash256)],
+    ) -> Vec<Option<(LedgerHeader, Arc<xrpl_bonneville::StateSnapshot>)>> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let Some(flat_lock) = self.flat.as_ref() else {
+            return vec![None; entries.len()];
+        };
+        let seqs: Vec<u32> = entries.iter().map(|&(seq, _)| seq).collect();
+        let snaps = {
+            let Ok(guard) = flat_lock.lock() else {
+                return vec![None; entries.len()];
+            };
+            guard.snapshots_at(&seqs)
+        };
+        entries
+            .iter()
+            .zip(snaps)
+            .map(|(&(seq, hash), snap_opt)| {
+                let snap = snap_opt?;
+                let mut header = if let Some(cached) = self
+                    .snapshots_by_hash
+                    .get(&hash)
+                    .or_else(|| self.pending_persist.get(&hash))
+                {
+                    cached.header.clone()
+                } else if let Some((hdr, _)) = self.flat_tx_cache.get(&hash) {
+                    hdr.clone()
+                } else {
+                    LedgerHeader::decode_raw(snap.header(), false).ok()?
+                };
+                if header.ledger_seq != seq
+                    || header.hash != hash.0
+                    || snap.root_hash() != header.account_hash
+                {
+                    return None;
+                }
+                header.accepted = true;
+                header.validated = self.is_hash_validated(seq, &hash);
+                Some((header, snap))
+            })
+            .collect()
+    }
+
     /// Captures an immutable, lock-free Bonneville [`xrpl_bonneville::StateSnapshot`] for the
     /// ledger identified by `hash` if Bonneville retains it and its root matches the header.
     #[must_use]
@@ -3089,62 +3139,71 @@ impl CloseLedgerJob {
                 let flat_lock = flat.as_ref().ok_or_else(|| {
                     ConsensusError::ExecutionFailed("bonneville flat state missing".into())
                 })?;
-                let started = Instant::now();
-                let account_hash = {
-                    let mut flat = flat_lock.lock().map_err(|_| {
-                        ConsensusError::ExecutionFailed(
-                            "bonneville flat state lock poisoned".into(),
-                        )
-                    })?;
-                    flat.preview_root_at(req.parent_header.ledger_seq, &changes)
-                        .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
-                        .ok_or_else(|| {
-                            ConsensusError::ExecutionFailed(format!(
-                                "parent seq {} evicted from Bonneville before close",
-                                req.parent_header.ledger_seq
-                            ))
-                        })?
-                };
-                let header = view.close_with_account_hash(
-                    req.close_time,
-                    req.close_time_resolution,
-                    close_flags,
-                    account_hash,
-                );
-                let closed_seq = header.ledger_seq;
-
-                let mut tx_map = view.tx_map().clone();
-                tx_map.set_immutable();
-
                 let diff_count = changes.len();
-                let header_raw = header.encode_raw(false);
-                {
+                let closed_seq = req.parent_header.ledger_seq.saturating_add(1);
+                let started = Instant::now();
+                let header = {
                     let mut flat = flat_lock.lock().map_err(|_| {
                         ConsensusError::ExecutionFailed(
                             "bonneville flat state lock poisoned".into(),
                         )
                     })?;
-                    if flat.root_at(closed_seq) == Some(header.account_hash) {
-                        // Already present in Bonneville with the exact same account_hash.
-                    } else if flat.latest_seq() == req.parent_header.ledger_seq
+                    let header = if flat.latest_seq() == req.parent_header.ledger_seq
                         && flat.root_hash() == req.parent_header.account_hash
                     {
-                        flat.apply_ledger(closed_seq, &header_raw, &changes)
-                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                    } else if flat.latest_seq() == closed_seq {
-                        if flat.root_hash() != header.account_hash {
-                            flat.replace_latest_ledger(closed_seq, &header_raw, &changes)
-                                .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
-                        }
+                        // Fast path (normal ledger close): single-pass hash, tree update,
+                        // header finalization, and durable commit without preview+rollback.
+                        let mut built_header = None;
+                        flat.apply_ledger_with_header(closed_seq, &changes, |account_hash| {
+                            let hdr = view.close_with_account_hash(
+                                req.close_time,
+                                req.close_time_resolution,
+                                close_flags,
+                                account_hash,
+                            );
+                            let raw = hdr.encode_raw(false);
+                            built_header = Some(hdr);
+                            raw
+                        })
+                        .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                        built_header.expect("apply_ledger_with_header invokes header builder")
                     } else {
-                        return Err(ConsensusError::ExecutionFailed(format!(
-                            "bonneville tip diverged before close: tip seq {} root {}, expected parent seq {} root {}",
-                            flat.latest_seq(),
-                            hex::encode_upper(flat.root_hash()),
-                            req.parent_header.ledger_seq,
-                            hex::encode_upper(req.parent_header.account_hash),
-                        )));
-                    }
+                        // Fallback (already-applied or same-seq fork replacement): preview
+                        // against parent_seq, then verify or replace the tip.
+                        let account_hash = flat
+                            .preview_root_at(req.parent_header.ledger_seq, &changes)
+                            .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?
+                            .ok_or_else(|| {
+                                ConsensusError::ExecutionFailed(format!(
+                                    "parent seq {} evicted from Bonneville before close",
+                                    req.parent_header.ledger_seq
+                                ))
+                            })?;
+                        let header = view.close_with_account_hash(
+                            req.close_time,
+                            req.close_time_resolution,
+                            close_flags,
+                            account_hash,
+                        );
+                        let header_raw = header.encode_raw(false);
+                        if flat.root_at(closed_seq) == Some(header.account_hash) {
+                            // Already present in Bonneville with the exact same account_hash.
+                        } else if flat.latest_seq() == closed_seq {
+                            if flat.root_hash() != header.account_hash {
+                                flat.replace_latest_ledger(closed_seq, &header_raw, &changes)
+                                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                            }
+                        } else {
+                            return Err(ConsensusError::ExecutionFailed(format!(
+                                "bonneville tip diverged before close: tip seq {} root {}, expected parent seq {} root {}",
+                                flat.latest_seq(),
+                                hex::encode_upper(flat.root_hash()),
+                                req.parent_header.ledger_seq,
+                                hex::encode_upper(req.parent_header.account_hash),
+                            )));
+                        }
+                        header
+                    };
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     store_metrics
@@ -3156,7 +3215,10 @@ impl CloseLedgerJob {
                     store_metrics
                         .bonneville_last_diff_entries
                         .store(diff_count, Ordering::Relaxed);
-                }
+                    header
+                };
+                let mut tx_map = view.tx_map().clone();
+                tx_map.set_immutable();
                 (header, tx_map, None)
             } else {
                 let parent_snap = parent_snap_opt.expect("SHAMap path always loads parent_snap");
