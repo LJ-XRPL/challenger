@@ -25,6 +25,13 @@ use crate::ledger_store::LedgerManager;
 use crate::telemetry::SyncTelemetry;
 
 const SYNC_RETRY_INTERVAL_MS: u64 = 600;
+/// Tail-latency hedge delay for unanswered `LiBase` header requests: ask a second
+/// healthy peer after 200ms without expiring the first slot until `SYNC_RETRY_INTERVAL_MS`.
+const SYNC_BASE_HEDGE_MS: u64 = 200;
+/// Default tail-latency hedge delay for unanswered `LiAsNode`/`LiTxNode` batches:
+/// hedge to an idle healthy peer after 350ms (tightened down to 250ms for fast peers)
+/// so a single slow peer never drags ledger acquisition to the 2.5s hard stall timeout.
+const SYNC_NODE_HEDGE_MS: u64 = 350;
 /// Tail-latency hedge interval for live consensus candidate `TxSet`s:
 /// send 1 request immediately to the fastest `have_peer`, then hedge to another peer
 /// every 100ms if no progress arrives (or immediately on `TMReplyError`).
@@ -301,6 +308,11 @@ pub struct SyncEngine {
     /// Dedicated fast-lane per-peer slot for tiny `LiBase` header requests so live
     /// consensus headers are never starved behind bulk state-node fetches.
     base_slots: HashMap<PeerId, PeerSlot>,
+    /// Wire node IDs for currently in-flight `(acq, batch)` asks, retained so slow
+    /// slots can be hedged to an idle healthy peer without a coordinator round-trip.
+    in_flight_batch_ids: HashMap<(u64, u64), Vec<[u8; 33]>>,
+    /// `(acq, batch)` keys that have already been hedged once (bounds replication to 2x).
+    hedged_batches: HashSet<(u64, u64)>,
     /// Peers whose last request timed out or errored (`peer_id -> stalled_at_ms`),
     /// deprioritized until they answer or `STALLED_PEER_DECAY_MS` elapses.
     stalled_peers: HashMap<PeerId, u64>,
@@ -345,6 +357,8 @@ impl SyncEngine {
             pending_tx_sets: HashMap::new(),
             peer_slots: HashMap::new(),
             base_slots: HashMap::new(),
+            in_flight_batch_ids: HashMap::new(),
+            hedged_batches: HashSet::new(),
             stalled_peers: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
             peer_model: PeerDecisionModel::new(),
@@ -483,10 +497,80 @@ impl SyncEngine {
         if let Some(slot) = self.peer_slots.remove(&peer_id) {
             if slot.state == PeerSlotState::Sent {
                 if let PeerSlotKind::Nodes { acq, batch, .. } = slot.kind {
-                    self.fetch
-                        .submit_control(Command::ReleaseBatch { acq, batch });
+                    self.release_batch_if_unowned(acq, batch);
                 }
             }
+        }
+    }
+
+    fn is_peer_backed_off(&self, peer_id: PeerId, now_ms: u64) -> bool {
+        self.stalled_peers.contains_key(&peer_id) || self.peer_model.is_backed_off(peer_id, now_ms)
+    }
+
+    fn has_other_slot_for_batch(&self, acq: u64, batch: u64) -> bool {
+        self.peer_slots.values().any(|s| {
+            matches!(
+                s.kind,
+                PeerSlotKind::Nodes {
+                    acq: a,
+                    batch: b,
+                    ..
+                } if a == acq && b == batch
+            )
+        })
+    }
+
+    fn release_batch_if_unowned(&mut self, acq: u64, batch: u64) {
+        if !self.has_other_slot_for_batch(acq, batch) {
+            self.in_flight_batch_ids.remove(&(acq, batch));
+            self.hedged_batches.remove(&(acq, batch));
+            self.fetch
+                .submit_control(Command::ReleaseBatch { acq, batch });
+        }
+    }
+
+    fn cancel_hedged_node_slots(&mut self, acq: u64, batch: u64, winner: PeerId, now_ms: u64) {
+        let losers: Vec<(PeerId, u64)> = self
+            .peer_slots
+            .iter()
+            .filter_map(|(&peer, slot)| {
+                if peer != winner
+                    && slot.state == PeerSlotState::Sent
+                    && matches!(
+                        slot.kind,
+                        PeerSlotKind::Nodes {
+                            acq: a,
+                            batch: b,
+                            ..
+                        } if a == acq && b == batch
+                    )
+                {
+                    Some((peer, slot.sent_ms))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (peer, sent_ms) in losers {
+            self.peer_slots.remove(&peer);
+            self.peer_model
+                .record_hedge_loss(peer, now_ms.saturating_sub(sent_ms));
+        }
+    }
+
+    fn cancel_hedged_base_slots(&mut self, hash: Hash256, now_ms: u64) {
+        let losers: Vec<(PeerId, u64)> = self
+            .base_slots
+            .iter()
+            .filter_map(|(&peer, slot)| {
+                (slot.state == PeerSlotState::Sent && slot.hash == hash)
+                    .then_some((peer, slot.sent_ms))
+            })
+            .collect();
+        for (peer, sent_ms) in losers {
+            self.base_slots.remove(&peer);
+            self.peer_model
+                .record_hedge_loss(peer, now_ms.saturating_sub(sent_ms));
         }
     }
 
@@ -1003,15 +1087,20 @@ impl SyncEngine {
                 Self::slot_matches_reply(slot, hash, ldata.info_type, ldata.request_cookie)
             });
             if matched {
+                let removed = slots.remove(&peer_id);
                 self.stalled_peers.insert(peer_id, now_ms);
-                if let Some(slot) = slots.remove(&peer_id) {
+                let is_backfill = self
+                    .pending_ledgers
+                    .get(&hash)
+                    .is_some_and(|e| e.is_backfill);
+                self.peer_model.record_error(peer_id, is_backfill);
+                if let Some(slot) = removed {
                     match slot.kind {
                         PeerSlotKind::Base => {
                             self.send_base_request(hash, now_ms, overlay).await;
                         }
                         PeerSlotKind::Nodes { acq, batch, .. } => {
-                            self.fetch
-                                .submit_control(Command::ReleaseBatch { acq, batch });
+                            self.release_batch_if_unowned(acq, batch);
                         }
                     }
                 }
@@ -1064,6 +1153,7 @@ impl SyncEngine {
                     }
                 };
                 self.stalled_peers.remove(&peer_id);
+                self.cancel_hedged_base_slots(hash, now_ms);
                 let state_root = state_root_wire.map(ToOwned::to_owned);
                 let tx_root = tx_root_wire.map(ToOwned::to_owned);
 
@@ -1157,8 +1247,9 @@ impl SyncEngine {
                     {
                         self.peer_slots.remove(&peer_id);
                     }
-                    self.fetch
-                        .submit_control(Command::ReleaseBatch { acq, batch });
+                    self.release_batch_if_unowned(acq, batch);
+                } else {
+                    self.cancel_hedged_node_slots(acq, batch, peer_id, now_ms);
                 }
                 Ok(None)
             }
@@ -1194,11 +1285,23 @@ impl SyncEngine {
                 // Only clear the peer's slot if this ack matches the exact active request;
                 // a stale acknowledgement must never clear a newer slot.
                 let matched_slot = self.peer_slots.get(&peer).and_then(|slot| {
-                    (slot.request == request
-                        && matches!(slot.kind, PeerSlotKind::Nodes { acq: slot_acq, .. } if slot_acq == acq))
-                        .then_some(slot.sent_ms)
+                    if slot.request == request {
+                        if let PeerSlotKind::Nodes {
+                            acq: slot_acq,
+                            batch,
+                            ..
+                        } = slot.kind
+                        {
+                            if slot_acq == acq {
+                                return Some((slot.sent_ms, batch));
+                            }
+                        }
+                    }
+                    None
                 });
-                if let Some(sent_ms) = matched_slot {
+                if let Some((sent_ms, batch)) = matched_slot {
+                    self.in_flight_batch_ids.remove(&(acq, batch));
+                    self.hedged_batches.remove(&(acq, batch));
                     self.nodes_applied_total =
                         self.nodes_applied_total.saturating_add(applied as u64);
                     self.nodes_unused_total = self.nodes_unused_total.saturating_add(unused as u64);
@@ -1314,6 +1417,8 @@ impl SyncEngine {
         self.peer_slots.retain(|_, slot| {
             !matches!(slot.kind, PeerSlotKind::Nodes { acq: slot_acq, .. } if slot_acq == acq)
         });
+        self.in_flight_batch_ids.retain(|&(a, _), _| a != acq);
+        self.hedged_batches.retain(|&(a, _)| a != acq);
     }
 
     /// Immediately yields the single resident slot if a historical backfill ledger is `Active`,
@@ -1636,7 +1741,7 @@ impl SyncEngine {
         for (peer, elapsed) in expired_base {
             self.base_slots.remove(&peer);
             self.stalled_peers.insert(peer, now_ms);
-            self.peer_model.record_timeout(peer, elapsed, false);
+            self.peer_model.record_timeout(peer, elapsed, false, now_ms);
             self.peer_slot_timeouts_total = self.peer_slot_timeouts_total.saturating_add(1);
         }
 
@@ -1660,11 +1765,11 @@ impl SyncEngine {
                 .pending_ledgers
                 .get(&hash)
                 .is_some_and(|e| e.is_backfill);
-            self.peer_model.record_timeout(peer, elapsed, is_backfill);
+            self.peer_model
+                .record_timeout(peer, elapsed, is_backfill, now_ms);
             self.peer_slot_timeouts_total = self.peer_slot_timeouts_total.saturating_add(1);
             if let PeerSlotKind::Nodes { acq, batch, .. } = kind {
-                self.fetch
-                    .submit_control(Command::ReleaseBatch { acq, batch });
+                self.release_batch_if_unowned(acq, batch);
             }
         }
         self.stalled_peers
@@ -1788,9 +1893,17 @@ impl SyncEngine {
             .pending_ledgers
             .iter()
             .filter_map(|(&h, p)| {
-                if matches!(p.stage, LedgerSyncStage::AwaitingBase)
-                    && now_ms.saturating_sub(p.last_request_ms) >= SYNC_RETRY_INTERVAL_MS
-                {
+                if !matches!(p.stage, LedgerSyncStage::AwaitingBase) {
+                    return None;
+                }
+                let elapsed = now_ms.saturating_sub(p.last_request_ms);
+                let in_flight_for_hash = self
+                    .base_slots
+                    .values()
+                    .filter(|s| s.state == PeerSlotState::Sent && s.hash == h)
+                    .count();
+                let should_hedge = elapsed >= SYNC_BASE_HEDGE_MS && in_flight_for_hash < 2;
+                if elapsed >= SYNC_RETRY_INTERVAL_MS || should_hedge {
                     Some((p.is_backfill, h))
                 } else {
                     None
@@ -1949,13 +2062,14 @@ impl SyncEngine {
 
     /// Orders free peers for either the fast `LiBase` header lane (`base_lane = true`) or the
     /// bulk `LiAsNode`/`LiTxNode` lane (`base_lane = false`), ranking responsive, seq-covering,
-    /// lowest-RTT peers first.
+    /// lowest-RTT peers first and skipping backed-off peers while any healthy peer exists.
     fn ordered_free_peers(
         &mut self,
         peers: &[xrpl_overlay::PeerInfo],
         min_seq: Option<u32>,
         base_lane: bool,
         is_backfill: bool,
+        now_ms: u64,
     ) -> Vec<PeerId> {
         let peer_meta: HashMap<PeerId, (Option<u32>, u64)> = peers
             .iter()
@@ -1977,6 +2091,14 @@ impl SyncEngine {
         if free.is_empty() {
             return free;
         }
+        // Avoid dispatching fresh work to stalled/backed-off peers whenever at least one
+        // healthy peer is connected (even if busy); fall back if all peers are backed off.
+        if peers.iter().any(|p| !self.is_peer_backed_off(p.id, now_ms)) {
+            free.retain(|id| !self.is_peer_backed_off(*id, now_ms));
+            if free.is_empty() {
+                return free;
+            }
+        }
         // Rotate first to break ties fairly among peers with equal score, then sort by
         // descending contextual-bandit UCB score (combining RTT, useful-node ratio,
         // timeout rate, sequence lag, backfill history, and exploration bonus).
@@ -1984,7 +2106,7 @@ impl SyncEngine {
         free.rotate_left(rot);
         free.sort_by(|a, b| {
             let score_of = |id: &PeerId| {
-                let stalled = self.stalled_peers.contains_key(id);
+                let stalled = self.is_peer_backed_off(*id, now_ms);
                 let (peer_seq, rtt) = peer_meta.get(id).copied().unwrap_or((None, 120));
                 let seq_lag = match (min_seq, peer_seq) {
                     (Some(req), Some(have)) if have >= req => 0.0,
@@ -2022,7 +2144,7 @@ impl SyncEngine {
             _ => return,
         };
 
-        let ordered = self.ordered_free_peers(&peers, ledger_seq, true, is_backfill);
+        let ordered = self.ordered_free_peers(&peers, ledger_seq, true, is_backfill, now_ms);
         let Some(&target_peer) = ordered.first() else {
             return;
         };
@@ -2055,6 +2177,100 @@ impl SyncEngine {
             }
             self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
         }
+    }
+
+    /// Hedges slow unanswered `LiAsNode`/`LiTxNode` batches for `acq` onto idle healthy
+    /// peers so a single stalled peer cannot drag ledger acquisition to `SYNC_FETCH_STALL_MS`.
+    #[allow(clippy::too_many_arguments)]
+    async fn hedge_slow_node_slots(
+        &mut self,
+        hash: Hash256,
+        acq: u64,
+        seq: u32,
+        has_state_base: bool,
+        free_peers: &[PeerId],
+        now_ms: u64,
+        overlay: &OverlayHandle,
+    ) -> bool {
+        let mut candidates: Vec<(u64, u64, MapKind)> = self
+            .peer_slots
+            .iter()
+            .filter_map(|(&peer, slot)| {
+                if slot.state != PeerSlotState::Sent {
+                    return None;
+                }
+                let PeerSlotKind::Nodes {
+                    acq: slot_acq,
+                    batch,
+                    map,
+                } = slot.kind
+                else {
+                    return None;
+                };
+                if slot_acq != acq || self.hedged_batches.contains(&(acq, batch)) {
+                    return None;
+                }
+                let elapsed = now_ms.saturating_sub(slot.sent_ms);
+                let delay = self.peer_model.hedge_delay_ms(peer, SYNC_NODE_HEDGE_MS);
+                (elapsed >= delay && self.in_flight_batch_ids.contains_key(&(acq, batch)))
+                    .then_some((slot.sent_ms, batch, map))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.sort_by_key(|&(sent_ms, _, _)| sent_ms);
+
+        let mut sent_any = false;
+        let eligible_peers: Vec<PeerId> = free_peers
+            .iter()
+            .copied()
+            .filter(|p| !self.peer_slots.contains_key(p) && !self.is_peer_backed_off(*p, now_ms))
+            .collect();
+        let mut peer_iter = eligible_peers.into_iter();
+        for (_, batch, map) in candidates {
+            let Some(hedge_peer) = peer_iter.next() else {
+                break;
+            };
+            let Some(node_ids) = self.in_flight_batch_ids.get(&(acq, batch)).cloned() else {
+                continue;
+            };
+            let cookie = self.alloc_cookie();
+            let itype = match map {
+                MapKind::State => TMLedgerInfoType::LiAsNode,
+                MapKind::Tx => TMLedgerInfoType::LiTxNode,
+            };
+            let query_depth = match map {
+                MapKind::State if has_state_base => delta_fetch_depth(node_ids.len()),
+                MapKind::State | MapKind::Tx => adaptive_fetch_depth(node_ids.len()),
+            };
+            let req = TMGetLedger {
+                itype,
+                ltype: Some(TMLedgerType::LtClosed),
+                ledger_hash: Some(hash),
+                ledger_seq: Some(seq),
+                node_ids,
+                request_cookie: Some(u64::from(cookie)),
+                query_type: None,
+                query_depth: Some(query_depth),
+            };
+            if overlay.request_ledger(hedge_peer, req).await.is_ok() {
+                self.hedged_batches.insert((acq, batch));
+                self.peer_slots.insert(
+                    hedge_peer,
+                    PeerSlot {
+                        request: cookie,
+                        hash,
+                        kind: PeerSlotKind::Nodes { acq, batch, map },
+                        sent_ms: now_ms,
+                        state: PeerSlotState::Sent,
+                    },
+                );
+                self.sent_get_ledger_count = self.sent_get_ledger_count.saturating_add(1);
+                sent_any = true;
+            }
+        }
+        sent_any
     }
 
     /// Dispatches queued coordinator [`AskBatch`]es to globally-free peers,
@@ -2090,7 +2306,7 @@ impl SyncEngine {
             return;
         };
 
-        let free_peers = self.ordered_free_peers(&peers, Some(seq), false, is_backfill);
+        let free_peers = self.ordered_free_peers(&peers, Some(seq), false, is_backfill, now_ms);
         if free_peers.is_empty() {
             return;
         }
@@ -2130,6 +2346,7 @@ impl SyncEngine {
                 query_depth: Some(query_depth),
             };
             if overlay.request_ledger(*peer, req).await.is_ok() {
+                self.in_flight_batch_ids.insert((acq, batch.id), batch.ids);
                 self.peer_slots.insert(
                     *peer,
                     PeerSlot {
@@ -2159,12 +2376,18 @@ impl SyncEngine {
             }
         }
 
-        // If peers are still idle and no batches are queued, ask the coordinator for more.
-        let still_free = peers.iter().any(|p| !self.peer_slots.contains_key(&p.id));
         let queue_empty = self
             .pending_ledgers
             .get(&hash)
             .is_some_and(|entry| matches!(&entry.stage, LedgerSyncStage::Active { queued_batches, .. } if queued_batches.is_empty()));
+        if queue_empty {
+            sent_any |= self
+                .hedge_slow_node_slots(hash, acq, seq, has_state_base, &free_peers, now_ms, overlay)
+                .await;
+        }
+
+        // If peers are still idle and no batches are queued, ask the coordinator for more.
+        let still_free = peers.iter().any(|p| !self.peer_slots.contains_key(&p.id));
         if still_free && queue_empty && !sent_any {
             let _ = self.fetch.try_submit(Command::Want {
                 acq,
@@ -3132,12 +3355,130 @@ mod tests {
         );
         // Bulk lane is occupied, but fast LiBase lane is still free for this peer.
         assert!(sync
-            .ordered_free_peers(&peers, Some(100), false, false)
+            .ordered_free_peers(&peers, Some(100), false, false, 1_000)
             .is_empty());
         assert_eq!(
-            sync.ordered_free_peers(&peers, Some(100), true, false),
+            sync.ordered_free_peers(&peers, Some(100), true, false, 1_000),
             vec![peer_id]
         );
+    }
+
+    #[test]
+    fn ordered_free_peers_skips_backed_off_peers_while_healthy_peer_exists() {
+        let mut sync = SyncEngine::new();
+        let (pk, _) = Seed::from_passphrase("backoff-filter-test")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let make_peer = |id: u64, rtt_ms: u64| xrpl_overlay::PeerInfo {
+            id: PeerId(id),
+            addr: "127.0.0.1:51235".parse().unwrap(),
+            direction: xrpl_overlay::PeerDirection::Outbound,
+            tls: false,
+            tls_version: None,
+            user_agent: None,
+            state: xrpl_overlay::PeerState::Active,
+            protocol_version: ProtocolVersion::V2_3,
+            public_key: pk,
+            closed_ledger: None,
+            previous_ledger: None,
+            ledger_seq: Some(100),
+            node_status: None,
+            tracking: xrpl_overlay::TrackingState::Unknown,
+            latency: Some(std::time::Duration::from_millis(rtt_ms)),
+        };
+        let healthy = PeerId(1);
+        let flaky = PeerId(2);
+        let peers = vec![make_peer(1, 50), make_peer(2, 15)];
+
+        // Put `flaky` into exponential backoff via timeout at t=1_000 (15s backoff -> 16_000).
+        sync.peer_model.record_timeout(flaky, 2_500, false, 1_000);
+
+        // Even when `healthy` is busy, `flaky` is skipped while backed off.
+        sync.peer_slots.insert(
+            healthy,
+            PeerSlot {
+                request: 1,
+                hash: Hash256([0xBB; 32]),
+                kind: PeerSlotKind::Nodes {
+                    acq: 1,
+                    batch: 1,
+                    map: MapKind::State,
+                },
+                sent_ms: 1_000,
+                state: PeerSlotState::Sent,
+            },
+        );
+        assert!(sync
+            .ordered_free_peers(&peers, Some(100), false, false, 5_000)
+            .is_empty());
+
+        // Once all peers are backed off, fall back so sync never deadlocks.
+        sync.peer_model.record_timeout(healthy, 2_500, false, 5_000);
+        assert_eq!(
+            sync.ordered_free_peers(&peers, Some(100), false, false, 5_000),
+            vec![flaky]
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_node_slot_hedges_to_idle_peer_and_cancels_loser_without_timeout() {
+        let mut sync = SyncEngine::new();
+        let hash = Hash256([0x42; 32]);
+        let slow_peer = PeerId(10);
+        let fast_peer = PeerId(11);
+        let acq = 7;
+        let batch = 99;
+        let node_id = [0x01u8; 33];
+
+        // Slow peer holds batch 99 sent at t=1_000.
+        sync.in_flight_batch_ids.insert((acq, batch), vec![node_id]);
+        sync.peer_slots.insert(
+            slow_peer,
+            PeerSlot {
+                request: 1,
+                hash,
+                kind: PeerSlotKind::Nodes {
+                    acq,
+                    batch,
+                    map: MapKind::State,
+                },
+                sent_ms: 1_000,
+                state: PeerSlotState::Sent,
+            },
+        );
+
+        // Simulate hedge dispatched to fast_peer at t=1_350 (SYNC_NODE_HEDGE_MS).
+        sync.hedged_batches.insert((acq, batch));
+        sync.peer_slots.insert(
+            fast_peer,
+            PeerSlot {
+                request: 2,
+                hash,
+                kind: PeerSlotKind::Nodes {
+                    acq,
+                    batch,
+                    map: MapKind::State,
+                },
+                sent_ms: 1_350,
+                state: PeerSlotState::Sent,
+            },
+        );
+
+        // Fast peer wins at t=1_390 -> slow_peer's slot is cancelled with 0 timeouts.
+        sync.cancel_hedged_node_slots(acq, batch, fast_peer, 1_390);
+        assert!(!sync.peer_slots.contains_key(&slow_peer));
+        assert!(sync.peer_slots.contains_key(&fast_peer));
+        assert_eq!(sync.telemetry().peer_slot_timeouts_total, 0);
+
+        // Slow peer's hedge loss lowers its ranking below an equally fast peer.
+        let ctx = PeerContext {
+            overlay_rtt_ms: 40,
+            seq_lag: 0.0,
+            is_backfill: false,
+            stalled: false,
+        };
+        sync.peer_model.record_reply(fast_peer, 40, 16, 0, false, false);
+        assert!(sync.peer_model.score(fast_peer, ctx) > sync.peer_model.score(slow_peer, ctx));
     }
 
     #[tokio::test]

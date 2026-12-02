@@ -19,8 +19,16 @@ const SGD_LR: f64 = 0.05;
 const L2_DECAY: f64 = 0.002;
 /// UCB exploration coefficient so newly connected peers get probed quickly.
 const UCB_ALPHA: f64 = 0.35;
-/// Minimum adaptive slot timeout (ms) once a peer's latency distribution is known.
-const MIN_ADAPTIVE_TIMEOUT_MS: u64 = 350;
+/// Minimum adaptive hard slot timeout (ms) once a peer's latency distribution is known.
+/// High enough that healthy fast peers serving large 128-ID batches from disk aren't
+/// falsely expired; tail latency is handled earlier by hedging (`MIN_HEDGE_DELAY_MS`).
+const MIN_ADAPTIVE_TIMEOUT_MS: u64 = 900;
+/// Minimum delay (ms) before hedging an unanswered request to another healthy idle peer.
+const MIN_HEDGE_DELAY_MS: u64 = 250;
+/// Base cooldown (ms) after a peer's first consecutive slot timeout; doubles per timeout.
+const STALLED_BACKOFF_BASE_MS: u64 = 15_000;
+/// Maximum exponential backoff cooldown (ms) for repeatedly timing-out peers.
+const STALLED_BACKOFF_MAX_MS: u64 = 240_000;
 
 /// Context describing a candidate `(peer, ask)` pair.
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +53,8 @@ struct PeerStats {
     backfill_useful_ewma: f64,
     timeout_ewma: f64,
     bad_replies: u32,
+    consecutive_timeouts: u32,
+    backoff_until_ms: u64,
 }
 
 impl PeerStats {
@@ -58,11 +68,15 @@ impl PeerStats {
             backfill_useful_ewma: 0.65,
             timeout_ewma: 0.0,
             bad_replies: 0,
+            consecutive_timeouts: 0,
+            backoff_until_ms: 0,
         }
     }
 
     fn is_toxic(&self) -> bool {
-        self.bad_replies >= 2 || (self.obs >= 6 && self.timeout_ewma > 0.70)
+        self.bad_replies >= 2
+            || self.consecutive_timeouts >= 3
+            || (self.obs >= 6 && self.timeout_ewma > 0.70)
     }
 }
 
@@ -94,8 +108,8 @@ impl PeerDecisionModel {
         self.peers.remove(&peer);
     }
 
-    /// Returns an adaptive slot timeout for `peer` based on its EWMA latency distribution
-    /// (`μ + 2.5σ`, clamped to `[MIN_ADAPTIVE_TIMEOUT_MS, default_stall_ms]`).
+    /// Returns an adaptive hard slot timeout for `peer` based on its EWMA latency distribution
+    /// (`max(μ + 4σ, 3μ)`, clamped to `[MIN_ADAPTIVE_TIMEOUT_MS, default_stall_ms]`).
     pub(super) fn slot_timeout_ms(&self, peer: PeerId, default_stall_ms: u64) -> u64 {
         let Some(st) = self.peers.get(&peer) else {
             return default_stall_ms;
@@ -103,11 +117,33 @@ impl PeerDecisionModel {
         if st.replies < 3 {
             return default_stall_ms;
         }
-        let adaptive = (st.rtt_ewma_ms + 2.5 * st.rtt_dev_ms).round() as u64;
+        let adaptive = (st.rtt_ewma_ms + 4.0 * st.rtt_dev_ms)
+            .max(st.rtt_ewma_ms * 3.0)
+            .round() as u64;
         adaptive.clamp(
             MIN_ADAPTIVE_TIMEOUT_MS.min(default_stall_ms),
             default_stall_ms,
         )
+    }
+
+    /// Returns the delay (ms) after which an unanswered request to `peer` should be hedged
+    /// to another healthy idle peer (`μ + 2.5σ`, clamped to `[MIN_HEDGE_DELAY_MS, default_hedge_ms]`).
+    pub(super) fn hedge_delay_ms(&self, peer: PeerId, default_hedge_ms: u64) -> u64 {
+        let Some(st) = self.peers.get(&peer) else {
+            return default_hedge_ms;
+        };
+        if st.replies < 3 {
+            return default_hedge_ms;
+        }
+        let adaptive = (st.rtt_ewma_ms + 2.5 * st.rtt_dev_ms).round() as u64;
+        adaptive.clamp(MIN_HEDGE_DELAY_MS.min(default_hedge_ms), default_hedge_ms)
+    }
+
+    /// Returns `true` while `peer` is in exponential backoff after one or more slot timeouts.
+    pub(super) fn is_backed_off(&self, peer: PeerId, now_ms: u64) -> bool {
+        self.peers
+            .get(&peer)
+            .is_some_and(|st| st.backoff_until_ms > 0 && now_ms < st.backoff_until_ms)
     }
 
     /// Scores `peer` in `ctx` (higher is better) using `w · x + UCB(n) - penalties`.
@@ -186,11 +222,19 @@ impl PeerDecisionModel {
                     (1.0 - EWMA_ALPHA) * st.backfill_useful_ewma + EWMA_ALPHA * useful_ratio;
             }
             st.timeout_ewma *= 1.0 - EWMA_ALPHA;
+            st.consecutive_timeouts = 0;
+            st.backoff_until_ms = 0;
         }
     }
 
-    /// Updates peer statistics and bandit weights on a slot timeout.
-    pub(super) fn record_timeout(&mut self, peer: PeerId, elapsed_ms: u64, is_backfill: bool) {
+    /// Updates peer statistics, bandit weights, and exponential backoff on a slot timeout.
+    pub(super) fn record_timeout(
+        &mut self,
+        peer: PeerId,
+        elapsed_ms: u64,
+        is_backfill: bool,
+        now_ms: u64,
+    ) {
         let ctx = PeerContext {
             overlay_rtt_ms: elapsed_ms,
             seq_lag: 0.0,
@@ -202,18 +246,59 @@ impl PeerDecisionModel {
             .entry(peer)
             .or_insert_with(|| PeerStats::new(elapsed_ms as f64));
         let x = Self::features(st, ctx);
-        Self::sgd_update(&mut self.weights, &x, 0.0);
+        Self::sgd_update(&mut self.weights, &x, -0.5);
 
         st.obs = st.obs.saturating_add(1);
+        st.consecutive_timeouts = st.consecutive_timeouts.saturating_add(1);
         st.timeout_ewma = (1.0 - EWMA_ALPHA) * st.timeout_ewma + EWMA_ALPHA;
+        st.useful_ewma *= 1.0 - EWMA_ALPHA;
         if is_backfill {
             st.backfill_useful_ewma *= 1.0 - EWMA_ALPHA;
+        }
+        if st.replies == 0 {
+            st.rtt_ewma_ms = st.rtt_ewma_ms.max((elapsed_ms as f64).clamp(10.0, 2_000.0));
+        }
+        let shift = st.consecutive_timeouts.saturating_sub(1).min(4);
+        let backoff_ms = (STALLED_BACKOFF_BASE_MS << shift).min(STALLED_BACKOFF_MAX_MS);
+        st.backoff_until_ms = now_ms.saturating_add(backoff_ms);
+    }
+
+    /// Records a protocol-level `TMReplyError` (e.g. `ReNoLedger`/`ReNoNode`) so peers
+    /// lacking requested data rank below responsive peers without counting as corrupt.
+    pub(super) fn record_error(&mut self, peer: PeerId, is_backfill: bool) {
+        let st = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerStats::new(120.0));
+        st.obs = st.obs.saturating_add(1);
+        if is_backfill {
+            st.backfill_useful_ewma *= 1.0 - EWMA_ALPHA;
+        } else {
+            st.useful_ewma *= 1.0 - EWMA_ALPHA;
+        }
+    }
+
+    /// Records that another peer answered a hedged request faster than `peer`, nudging
+    /// `peer`'s latency estimate upward without counting a hard slot timeout.
+    pub(super) fn record_hedge_loss(&mut self, peer: PeerId, elapsed_ms: u64) {
+        let lat = (elapsed_ms as f64).clamp(10.0, 2_500.0);
+        let st = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerStats::new(lat));
+        if st.replies == 0 {
+            st.obs = st.obs.saturating_add(1);
+            st.rtt_ewma_ms = st.rtt_ewma_ms.max(lat);
+        } else if lat > st.rtt_ewma_ms {
+            st.rtt_ewma_ms = (1.0 - EWMA_ALPHA) * st.rtt_ewma_ms + EWMA_ALPHA * lat;
         }
     }
 
     fn features(st: &PeerStats, ctx: PeerContext) -> [f64; NUM_FEATURES] {
         let rtt_ms = if st.replies > 0 {
             st.rtt_ewma_ms
+        } else if st.obs > 0 {
+            st.rtt_ewma_ms.max(ctx.overlay_rtt_ms as f64)
         } else {
             ctx.overlay_rtt_ms as f64
         };
@@ -258,10 +343,10 @@ mod tests {
         let slow_to = PeerId(3);
         let corrupt = PeerId(4);
 
-        for _ in 0..8 {
+        for i in 0..8u64 {
             model.record_reply(fast, 40, 24, 0, false, false);
             model.record_reply(noisy, 60, 2, 22, false, false);
-            model.record_timeout(slow_to, 2_000, false);
+            model.record_timeout(slow_to, 2_000, false, 1_000 + i * 30_000);
         }
         model.record_reply(corrupt, 30, 0, 16, true, false);
         model.record_reply(corrupt, 30, 0, 16, true, false);
@@ -290,10 +375,15 @@ mod tests {
         for _ in 0..5 {
             model.record_reply(fast, 45, 16, 0, false, false);
         }
-        let t = model.slot_timeout_ms(fast, 2_000);
+        let t = model.slot_timeout_ms(fast, 2_500);
         assert!(
-            (MIN_ADAPTIVE_TIMEOUT_MS..=700).contains(&t),
+            (MIN_ADAPTIVE_TIMEOUT_MS..=1_200).contains(&t),
             "expected tightened timeout for 45ms peer, got {t}"
+        );
+        let h = model.hedge_delay_ms(fast, 350);
+        assert!(
+            (MIN_HEDGE_DELAY_MS..=350).contains(&h),
+            "expected tightened hedge delay for 45ms peer, got {h}"
         );
     }
 
@@ -302,8 +392,8 @@ mod tests {
         let mut model = PeerDecisionModel::new();
         let degraded = PeerId(20);
         let fresh = PeerId(21);
-        for _ in 0..5 {
-            model.record_timeout(degraded, 1_500, false);
+        for i in 0..5u64 {
+            model.record_timeout(degraded, 1_500, false, 1_000 + i * 30_000);
         }
         let ctx = PeerContext {
             overlay_rtt_ms: 120,
@@ -312,5 +402,31 @@ mod tests {
             stalled: false,
         };
         assert!(model.score(fresh, ctx) > model.score(degraded, ctx));
+    }
+
+    #[test]
+    fn exponential_backoff_grows_on_consecutive_timeouts_and_resets_on_reply() {
+        let mut model = PeerDecisionModel::new();
+        let flaky = PeerId(30);
+        assert!(!model.is_backed_off(flaky, 1_000));
+
+        // 1st timeout -> 15s backoff
+        model.record_timeout(flaky, 2_500, false, 1_000);
+        assert!(model.is_backed_off(flaky, 15_999));
+        assert!(!model.is_backed_off(flaky, 16_000));
+
+        // 2nd consecutive timeout -> 30s backoff
+        model.record_timeout(flaky, 2_500, false, 16_000);
+        assert!(model.is_backed_off(flaky, 45_999));
+        assert!(!model.is_backed_off(flaky, 46_000));
+
+        // 3rd consecutive timeout -> 60s backoff
+        model.record_timeout(flaky, 2_500, false, 46_000);
+        assert!(model.is_backed_off(flaky, 105_999));
+        assert!(!model.is_backed_off(flaky, 106_000));
+
+        // A valid reply resets backoff immediately
+        model.record_reply(flaky, 40, 16, 0, false, false);
+        assert!(!model.is_backed_off(flaky, 106_000));
     }
 }
