@@ -5,7 +5,7 @@
 //! using Unicode box-drawing and ANSI truecolor, and restores terminal state
 //! via an RAII drop guard on exit, Ctrl-C, or panic.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use crate::error::ValidatorError;
 
 // ---------------------------------------------------------------------------
-// ANSI Truecolor Palette (XRP Brand 2026 dark terminal aesthetic)
+// ANSI Truecolor Palette & Live Color Themes
 // ---------------------------------------------------------------------------
 
 const RESET: &str = "\x1b[0m";
@@ -34,9 +34,277 @@ const BORDER: &str = "\x1b[38;2;51;65;85m"; // #334155
 const WHITE: &str = "\x1b[38;2;248;250;252m"; // #f8fafc
 const SOFT: &str = "\x1b[38;2;203;213;225m"; // #cbd5e1
 
+/// Resolved ANSI color palette for a [`TuiTheme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    /// Primary healthy / highlight color (default: emerald).
+    pub primary: &'static str,
+    /// Secondary accent color (default: cyan).
+    pub accent: &'static str,
+    /// Warning / caution color (default: amber).
+    pub warn: &'static str,
+    /// Error / critical color (default: red).
+    pub danger: &'static str,
+    /// Muted label / metadata color (default: slate).
+    pub muted: &'static str,
+    /// Card border / divider color.
+    pub border: &'static str,
+    /// High-contrast foreground text.
+    pub bright: &'static str,
+    /// Secondary readable foreground text.
+    pub soft: &'static str,
+}
+
+/// Interactive color themes cycled via the `t` hotkey.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuiTheme {
+    /// Default XRP Pitwall dark terminal theme (emerald + cyan).
+    #[default]
+    PitwallEmerald,
+    /// Retro mainframe phosphor amber CRT theme.
+    AmberCrt,
+    /// High-contrast neon magenta + electric cyan synthwave theme.
+    SynthwaveNeon,
+    /// Crisp high-contrast monochrome theme inspired by reMarkable Paper Pro e-ink.
+    PaperProMono,
+}
+
+impl TuiTheme {
+    /// All supported TUI themes in cycle order.
+    pub const ALL: [Self; 4] = [
+        Self::PitwallEmerald,
+        Self::AmberCrt,
+        Self::SynthwaveNeon,
+        Self::PaperProMono,
+    ];
+
+    /// Cycles to the next theme.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::PitwallEmerald => Self::AmberCrt,
+            Self::AmberCrt => Self::SynthwaveNeon,
+            Self::SynthwaveNeon => Self::PaperProMono,
+            Self::PaperProMono => Self::PitwallEmerald,
+        }
+    }
+
+    /// Human-readable display name for status toasts.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PitwallEmerald => "Pitwall Emerald",
+            Self::AmberCrt => "Amber CRT",
+            Self::SynthwaveNeon => "Synthwave Neon",
+            Self::PaperProMono => "Paper Pro Mono",
+        }
+    }
+
+    /// Returns the ANSI color palette for this theme.
+    #[must_use]
+    pub const fn palette(self) -> ThemePalette {
+        match self {
+            Self::PitwallEmerald => ThemePalette {
+                primary: EMERALD,
+                accent: CYAN,
+                warn: AMBER,
+                danger: RED,
+                muted: SLATE,
+                border: BORDER,
+                bright: WHITE,
+                soft: SOFT,
+            },
+            Self::AmberCrt => ThemePalette {
+                primary: "\x1b[38;5;214m", // warm phosphor amber
+                accent: "\x1b[38;5;220m",  // gold
+                warn: "\x1b[38;5;226m",    // bright yellow
+                danger: "\x1b[38;5;196m",  // CRT crimson
+                muted: "\x1b[38;5;136m",   // dim ochre
+                border: "\x1b[38;5;94m",   // dim brown/ochre border
+                bright: "\x1b[38;5;229m",  // bright yellow highlight
+                soft: "\x1b[38;5;222m",    // soft amber
+            },
+            Self::SynthwaveNeon => ThemePalette {
+                primary: "\x1b[38;5;201m", // hot magenta
+                accent: "\x1b[38;5;51m",   // electric cyan
+                warn: "\x1b[38;5;226m",    // neon yellow
+                danger: "\x1b[38;5;197m",  // neon crimson
+                muted: "\x1b[38;5;141m",   // lavender slate
+                border: "\x1b[38;5;93m",   // violet border
+                bright: "\x1b[38;5;231m",  // pure white
+                soft: "\x1b[38;5;195m",    // icy cyan
+            },
+            Self::PaperProMono => ThemePalette {
+                primary: "\x1b[38;2;248;250;252m", // crisp bright white
+                accent: "\x1b[38;2;226;232;240m",  // light e-ink gray
+                warn: "\x1b[38;2;203;213;225m",    // soft gray
+                danger: "\x1b[38;2;255;255;255m",  // pure white contrast
+                muted: "\x1b[38;2;148;163;184m",   // dim slate
+                border: "\x1b[38;2;100;116;139m",  // slate border
+                bright: "\x1b[38;2;255;255;255m",  // pure white
+                soft: "\x1b[38;2;203;213;225m",    // soft gray
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Unicode Braille (U+2800..U+28FF) 2x4 Sub-Pixel Canvas
+// ---------------------------------------------------------------------------
+
+/// High-resolution 2×4 dot-per-cell Unicode Braille canvas for sub-pixel waveforms.
+#[derive(Debug, Clone)]
+pub struct BrailleCanvas {
+    char_cols: usize,
+    char_rows: usize,
+    cells: Vec<u8>,
+}
+
+impl BrailleCanvas {
+    /// Creates an empty Braille canvas of `char_cols` × `char_rows` terminal cells
+    /// (`char_cols * 2` × `char_rows * 4` sub-pixels).
+    #[must_use]
+    pub fn new(char_cols: usize, char_rows: usize) -> Self {
+        Self {
+            char_cols,
+            char_rows,
+            cells: vec![0u8; char_cols.saturating_mul(char_rows)],
+        }
+    }
+
+    /// Horizontal sub-pixel resolution (`char_cols * 2`).
+    #[must_use]
+    pub const fn pixel_width(&self) -> usize {
+        self.char_cols.saturating_mul(2)
+    }
+
+    /// Vertical sub-pixel resolution (`char_rows * 4`).
+    #[must_use]
+    pub const fn pixel_height(&self) -> usize {
+        self.char_rows.saturating_mul(4)
+    }
+
+    /// Lights sub-pixel `(px, py)` (origin top-left). Out-of-bounds coordinates are ignored.
+    pub fn set(&mut self, px: usize, py: usize) {
+        if px >= self.pixel_width() || py >= self.pixel_height() {
+            return;
+        }
+        let cx = px / 2;
+        let cy = py / 4;
+        let dx = px % 2;
+        let dy = py % 4;
+        let bit = if dx == 0 {
+            const COL0: [u8; 4] = [0x01, 0x02, 0x04, 0x40];
+            COL0[dy]
+        } else {
+            const COL1: [u8; 4] = [0x08, 0x10, 0x20, 0x80];
+            COL1[dy]
+        };
+        if let Some(cell) = self.cells.get_mut(cy * self.char_cols + cx) {
+            *cell |= bit;
+        }
+    }
+
+    /// Draws an integer Bresenham line between `(x0, y0)` and `(x1, y1)`.
+    pub fn draw_line(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
+        let mut x = x0 as isize;
+        let mut y = y0 as isize;
+        let x_end = x1 as isize;
+        let y_end = y1 as isize;
+        let dx = (x_end - x).abs();
+        let sx = if x < x_end { 1 } else { -1 };
+        let dy = -(y_end - y).abs();
+        let sy = if y < y_end { 1 } else { -1 };
+        let mut err = dx + dy;
+
+        loop {
+            if x >= 0 && y >= 0 {
+                self.set(x as usize, y as usize);
+            }
+            if x == x_end && y == y_end {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    /// Plots a time series left-to-right across the canvas with connected line segments.
+    pub fn plot_series(&mut self, samples: &VecDeque<u64>) {
+        let pw = self.pixel_width();
+        let ph = self.pixel_height();
+        if pw == 0 || ph == 0 || samples.is_empty() {
+            return;
+        }
+
+        let max_v = samples.iter().copied().max().unwrap_or(0);
+        let min_v = samples.iter().copied().min().unwrap_or(0);
+        let span = max_v.saturating_sub(min_v);
+        let bottom_y = ph - 1;
+
+        let map_y = |v: u64| -> usize {
+            if span == 0 {
+                if v == 0 {
+                    bottom_y
+                } else {
+                    ph / 2
+                }
+            } else {
+                let norm = ((v - min_v) * (bottom_y as u64)) / span;
+                bottom_y.saturating_sub(norm as usize)
+            }
+        };
+
+        let n = samples.len();
+        if n == 1 {
+            let y = map_y(samples[0]);
+            self.set(pw - 1, y);
+            return;
+        }
+
+        let mut prev: Option<(usize, usize)> = None;
+        for (i, &val) in samples.iter().enumerate() {
+            let x = (i * (pw - 1)) / (n - 1);
+            let y = map_y(val);
+            if let Some((px, py)) = prev {
+                self.draw_line(px, py, x, y);
+            } else {
+                self.set(x, y);
+            }
+            prev = Some((x, y));
+        }
+    }
+
+    /// Renders each character row of the canvas wrapped in `color` .. `RESET`.
+    #[must_use]
+    pub fn render_rows(&self, color: &str) -> Vec<String> {
+        let mut rows = Vec::with_capacity(self.char_rows);
+        for cy in 0..self.char_rows {
+            let mut line = String::with_capacity(self.char_cols * 3 + color.len() + RESET.len());
+            line.push_str(color);
+            for cx in 0..self.char_cols {
+                let bits = self.cells[cy * self.char_cols + cx];
+                let ch = char::from_u32(0x2800 + u32::from(bits)).unwrap_or('\u{2800}');
+                line.push(ch);
+            }
+            line.push_str(RESET);
+            rows.push(line);
+        }
+        rows
+    }
+}
+
 const SPARK_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SPARK_HISTORY_CAP: usize = 24;
+const SCOPE_HISTORY_CAP: usize = 60;
+const HEARTBEAT_HISTORY_CAP: usize = 24;
 const RIPPLE_EPOCH_UNIX: u64 = 946_684_800;
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_RPC_URL: &str = "http://127.0.0.1:5005";
@@ -154,8 +422,11 @@ impl TuiArgs {
          \x20 --once                Render a single frame to stdout without raw mode / alt screen\n\
          \x20 -h, --help            Show tui help\n\n\
          Controls:\n\
-         \x20 q / Ctrl-C            Quit\n\
-         \x20 r                     Refresh immediately\n\
+         \x20 u                     Toggle 35-validator UNL quorum grid\n\
+         \x20 g                     Toggle Braille telemetry oscilloscope\n\
+         \x20 t                     Cycle live color theme\n\
+         \x20 n / l / o / p / r     Peers / Logs / Web / Pause / Refresh\n\
+         \x20 ? / q / Ctrl-C        Help / Quit\n\
          \x20 1-9 / Tab             Switch active node in multi-node mode\n"
     }
 }
@@ -383,10 +654,20 @@ pub struct NodeState {
     pub snapshot: Option<Value>,
     /// Most recent fetch error, if the last poll failed.
     pub last_error: Option<String>,
-    /// Rolling history of `runtime.last_close_ledger_ms` samples (up to 24).
+    /// Rolling history of `runtime.last_close_ledger_ms` samples (up to 60).
     pub close_ms_history: VecDeque<u64>,
-    /// Rolling history of overlay RX messages/sec samples (up to 24).
+    /// Rolling history of overlay RX messages/sec samples (up to 60).
     pub rx_rate_history: VecDeque<u64>,
+    /// Rolling history of transactions per closed ledger (up to 60).
+    pub tx_per_ledger_history: VecDeque<u64>,
+    /// Best (minimum positive) ledger close latency observed in ms ("PB").
+    pub best_close_ms: Option<u64>,
+    /// Remaining redraw ticks to highlight the Ledger & Consensus card border on new validated ledger.
+    pub close_flash_ticks: u8,
+    /// Rolling heartbeat pulse history (`1` = new validated ledger on tick, `0` = idle).
+    pub heartbeat_history: VecDeque<u8>,
+    /// Previously observed `ledger.validated.ledger_seq` for edge detection.
+    prev_validated_seq: Option<u64>,
     /// Previous overlay RX total for rate calculation.
     prev_rx_total: Option<u64>,
     /// Previous overlay TX total for rate calculation.
@@ -421,8 +702,13 @@ impl NodeState {
             log_path,
             snapshot: None,
             last_error: None,
-            close_ms_history: VecDeque::with_capacity(SPARK_HISTORY_CAP),
-            rx_rate_history: VecDeque::with_capacity(SPARK_HISTORY_CAP),
+            close_ms_history: VecDeque::with_capacity(SCOPE_HISTORY_CAP),
+            rx_rate_history: VecDeque::with_capacity(SCOPE_HISTORY_CAP),
+            tx_per_ledger_history: VecDeque::with_capacity(SCOPE_HISTORY_CAP),
+            best_close_ms: None,
+            close_flash_ticks: 0,
+            heartbeat_history: VecDeque::with_capacity(HEARTBEAT_HISTORY_CAP),
+            prev_validated_seq: None,
             prev_rx_total: None,
             prev_tx_total: None,
             prev_nodes_applied: None,
@@ -437,10 +723,47 @@ impl NodeState {
     /// Updates this node's rolling metrics from a newly fetched JSON snapshot.
     pub fn apply_snapshot(&mut self, snap: Value, now: Instant) {
         let close_ms = json_u64(&snap, &["runtime", "last_close_ledger_ms"]);
-        if self.close_ms_history.len() >= SPARK_HISTORY_CAP {
+        if self.close_ms_history.len() >= SCOPE_HISTORY_CAP {
             self.close_ms_history.pop_front();
         }
         self.close_ms_history.push_back(close_ms);
+        if close_ms > 0 {
+            self.best_close_ms = Some(
+                self.best_close_ms
+                    .map_or(close_ms, |best| best.min(close_ms)),
+            );
+        }
+
+        let tx_count = json_get(&snap, &["ledger", "lcl", "tx_leaf_count"])
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                snap.get("ledger")
+                    .and_then(|l| l.get("history"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|e| e.get("tx_leaf_count"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or_else(|| json_u64(&snap, &["ledger", "open", "candidate_tx_count"]));
+        if self.tx_per_ledger_history.len() >= SCOPE_HISTORY_CAP {
+            self.tx_per_ledger_history.pop_front();
+        }
+        self.tx_per_ledger_history.push_back(tx_count);
+
+        let validated_seq = json_u64(&snap, &["ledger", "validated", "ledger_seq"]);
+        let ledger_advanced = self
+            .prev_validated_seq
+            .is_some_and(|prev| validated_seq > prev);
+        if ledger_advanced {
+            self.close_flash_ticks = 2;
+        }
+        if self.heartbeat_history.len() >= HEARTBEAT_HISTORY_CAP {
+            self.heartbeat_history.pop_front();
+        }
+        self.heartbeat_history.push_back(u8::from(ledger_advanced));
+        if validated_seq > 0 {
+            self.prev_validated_seq = Some(validated_seq);
+        }
 
         let rx_total = json_u64(&snap, &["overlay", "message_counters", "rx_total"]);
         let tx_total = json_u64(&snap, &["overlay", "message_counters", "tx_total"]);
@@ -452,7 +775,7 @@ impl NodeState {
             if dt >= 0.05 {
                 self.rx_rate_per_s = rx_total.saturating_sub(prev_rx) as f64 / dt;
                 self.tx_rate_per_s = tx_total.saturating_sub(prev_tx) as f64 / dt;
-                if self.rx_rate_history.len() >= SPARK_HISTORY_CAP {
+                if self.rx_rate_history.len() >= SCOPE_HISTORY_CAP {
                     self.rx_rate_history.pop_front();
                 }
                 self.rx_rate_history
@@ -669,8 +992,14 @@ pub struct TuiViewState {
     pub full_logs: bool,
     /// Connected peers inspector table (`n`).
     pub show_peers: bool,
+    /// Live 35-validator UNL quorum grid (`u`).
+    pub show_unl: bool,
+    /// High-res Braille telemetry oscilloscope (`g`).
+    pub show_scope: bool,
     /// Show hotkey reference card (`?`).
     pub show_help: bool,
+    /// Active live color theme (`t`).
+    pub theme: TuiTheme,
     /// Active log severity filter (`f` / `w` / `e` / `a`).
     pub log_filter: LogFilter,
     /// Monotonic render/poll tick counter for spinner & activity animations.
@@ -776,6 +1105,65 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
 
     let mut key_buf = [0u8; 32];
 
+    // 0.5s (5 x 100ms frames) sleek animated Challenger Pitwall boot splash,
+    // immediately skippable by pressing any key or Ctrl-C.
+    {
+        const SPLASH_FRAMES: usize = 5;
+        let palette = view.theme.palette();
+        let mut abort_from_splash = false;
+        'splash: for frame_idx in 0..SPLASH_FRAMES {
+            let (cols, rows) = query_terminal_size();
+            let splash = render_boot_splash_frame(frame_idx, SPLASH_FRAMES, cols, rows, palette);
+            {
+                let mut stdout = io::stdout().lock();
+                let _ = stdout.write_all(b"\x1b[H");
+                for (i, line) in splash.lines().enumerate() {
+                    if i > 0 {
+                        let _ = stdout.write_all(b"\r\n");
+                    }
+                    let _ = stdout.write_all(line.as_bytes());
+                    let _ = stdout.write_all(b"\x1b[K");
+                }
+                let _ = stdout.write_all(b"\x1b[J");
+                let _ = stdout.flush();
+            }
+
+            // Sleep 100ms in 20ms slices so keypresses skip the splash instantaneously.
+            for _ in 0..5 {
+                if let Ok(n) = io::stdin().read(&mut key_buf) {
+                    if n > 0 {
+                        if key_buf[..n].contains(&0x03) {
+                            abort_from_splash = true;
+                        }
+                        break 'splash;
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    let got_sig = tokio::select! {
+                        biased;
+                        _ = async {
+                            if let Some(ref mut s) = sigint { s.recv().await; } else { std::future::pending::<()>().await; }
+                        } => true,
+                        _ = async {
+                            if let Some(ref mut s) = sigterm { s.recv().await; } else { std::future::pending::<()>().await; }
+                        } => true,
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => false,
+                    };
+                    if got_sig {
+                        abort_from_splash = true;
+                        break 'splash;
+                    }
+                }
+                #[cfg(not(unix))]
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        if abort_from_splash {
+            return Ok(());
+        }
+    }
+
     loop {
         let now = Instant::now();
         let log_lines = if view.full_logs || view.log_filter != LogFilter::All {
@@ -828,6 +1216,9 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
             }
             let _ = stdout.write_all(b"\x1b[J");
             let _ = stdout.flush();
+            if let Some(node) = nodes.get_mut(active_idx) {
+                node.close_flash_ticks = node.close_flash_ticks.saturating_sub(1);
+            }
             need_redraw = false;
         }
 
@@ -861,9 +1252,34 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                             }
                             need_redraw = true;
                         }
+                        b't' | b'T' => {
+                            view.theme = view.theme.cycle();
+                            view.toast = Some(format!("Theme: {}", view.theme.name()));
+                            need_redraw = true;
+                        }
+                        b'u' | b'U' => {
+                            view.show_unl = !view.show_unl;
+                            view.show_scope = false;
+                            view.show_peers = false;
+                            view.full_logs = false;
+                            view.show_help = false;
+                            view.toast = None;
+                            need_redraw = true;
+                        }
+                        b'g' | b'G' => {
+                            view.show_scope = !view.show_scope;
+                            view.show_unl = false;
+                            view.show_peers = false;
+                            view.full_logs = false;
+                            view.show_help = false;
+                            view.toast = None;
+                            need_redraw = true;
+                        }
                         b'l' | b'L' => {
                             view.full_logs = !view.full_logs;
                             view.show_peers = false;
+                            view.show_unl = false;
+                            view.show_scope = false;
                             view.show_help = false;
                             view.toast = None;
                             force_poll = true;
@@ -872,6 +1288,8 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                         b'n' | b'N' => {
                             view.show_peers = !view.show_peers;
                             view.full_logs = false;
+                            view.show_unl = false;
+                            view.show_scope = false;
                             view.show_help = false;
                             view.toast = None;
                             need_redraw = true;
@@ -903,6 +1321,8 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                         b'?' | b'h' | b'H' => {
                             view.show_help = !view.show_help;
                             view.show_peers = false;
+                            view.show_unl = false;
+                            view.show_scope = false;
                             view.full_logs = false;
                             view.toast = None;
                             need_redraw = true;
@@ -996,7 +1416,7 @@ pub fn render_frame(nodes: &[NodeState], active_idx: usize, cols: usize, rows: u
 }
 
 /// Renders a complete TUI frame honoring interactive [`TuiViewState`] toggles
-/// (`paused`, `full_logs`, `show_help`, and status `toast`).
+/// (`paused`, `full_logs`, `show_peers`, `show_unl`, `show_scope`, `show_help`, `theme`, and `toast`).
 #[must_use]
 pub fn render_frame_with_state(
     nodes: &[NodeState],
@@ -1006,24 +1426,35 @@ pub fn render_frame_with_state(
     view: &TuiViewState,
 ) -> String {
     let width = cols.clamp(76, 180);
+    let palette = view.theme.palette();
     let active = nodes.get(active_idx).or_else(|| nodes.first());
     let mut out_lines: Vec<String> = Vec::with_capacity(rows.max(32));
 
     let Some(node) = active else {
-        return format!("{RED}No validator RPC endpoints configured.{RESET}");
+        return format!("{}No validator RPC endpoints configured.{RESET}", palette.danger);
     };
 
     // 1. Top Banner
-    out_lines.extend(render_banner(nodes, active_idx, width));
+    out_lines.extend(render_banner(nodes, active_idx, width, palette));
 
     if view.show_help {
-        out_lines.extend(render_help_card(nodes.len() > 1, width));
+        out_lines.extend(render_help_card(nodes.len() > 1, width, palette));
+    } else if view.show_unl {
+        out_lines.extend(render_unl_grid_card(node, width, palette));
+    } else if view.show_scope {
+        out_lines.extend(render_scope_card(node, width, palette));
     } else if view.show_peers {
         let max_peer_rows = rows.saturating_sub(out_lines.len() + 6).clamp(6, 40);
-        out_lines.extend(render_peers_card(node, width, max_peer_rows));
+        out_lines.extend(render_peers_card(node, width, max_peer_rows, palette));
     } else if view.full_logs {
         let max_log_lines = rows.saturating_sub(out_lines.len() + 4).clamp(6, 40);
-        out_lines.extend(render_log_card(node, view.log_filter, width, max_log_lines));
+        out_lines.extend(render_log_card(
+            node,
+            view.log_filter,
+            width,
+            max_log_lines,
+            palette,
+        ));
     } else {
         // Side-by-side column geometry (2-col gap between cards)
         let gap = 2usize;
@@ -1031,51 +1462,148 @@ pub fn render_frame_with_state(
         let right_w = width - gap - left_w;
 
         // 2. Row 1: LEDGER & CONSENSUS | PERFORMANCE & ENGINE
-        let ledger_card = render_ledger_consensus_card(node, left_w);
-        let perf_card = render_performance_card(node, right_w);
-        out_lines.extend(join_side_by_side(ledger_card, perf_card, left_w, right_w, gap));
+        let ledger_border = if node.close_flash_ticks > 0 {
+            palette.primary
+        } else {
+            palette.border
+        };
+        let ledger_card = render_ledger_consensus_card(node, left_w, palette, ledger_border);
+        let perf_card = render_performance_card(node, right_w, palette);
+        out_lines.extend(join_side_by_side(
+            ledger_card,
+            perf_card,
+            left_w,
+            right_w,
+            gap,
+            ledger_border,
+            palette.border,
+        ));
 
         // 3. Row 2: OVERLAY & NETWORK | SYNC & RECENT LEDGERS
-        let overlay_card = render_overlay_card(node, left_w);
-        let sync_card = render_sync_recent_card(node, view, right_w);
-        out_lines.extend(join_side_by_side(overlay_card, sync_card, left_w, right_w, gap));
+        let overlay_card = render_overlay_card(node, left_w, palette);
+        let sync_card = render_sync_recent_card(node, view, right_w, palette);
+        out_lines.extend(join_side_by_side(
+            overlay_card,
+            sync_card,
+            left_w,
+            right_w,
+            gap,
+            palette.border,
+            palette.border,
+        ));
 
         // 4. Optional Log Tail card when `--log` is provided and terminal is tall enough
         if node.log_path.is_some() && rows >= out_lines.len() + 6 {
             let max_log_lines = (rows.saturating_sub(out_lines.len() + 4)).clamp(2, 5);
-            out_lines.extend(render_log_card(node, view.log_filter, width, max_log_lines));
+            out_lines.extend(render_log_card(
+                node,
+                view.log_filter,
+                width,
+                max_log_lines,
+                palette,
+            ));
         }
     }
 
     // 5. Bottom Control Bar
-    out_lines.push(render_bottom_bar(node, nodes.len() > 1, view, width));
+    out_lines.push(render_bottom_bar(node, nodes.len() > 1, view, width, palette));
 
     out_lines.join("\n")
 }
 
-fn render_banner(nodes: &[NodeState], active_idx: usize, width: usize) -> Vec<String> {
+/// Renders a single animation frame of the 0.5s Challenger Pitwall ASCII boot splash.
+#[must_use]
+pub fn render_boot_splash_frame(
+    frame_idx: usize,
+    total_frames: usize,
+    cols: usize,
+    rows: usize,
+    palette: ThemePalette,
+) -> String {
+    let width = cols.clamp(76, 180);
+    let pct = (((frame_idx + 1) * 100) / total_frames.max(1)).min(100) as u64;
+    let bar_w = (width / 3).clamp(16, 40);
+    let bar = render_progress_bar(pct, bar_w, palette.primary, palette);
+    let spin = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
+
+    let art = [
+        format!(
+            "{BOLD}{}╲    ╱{RESET}   {BOLD}{}C H A L L E N G E R{RESET}",
+            palette.primary, palette.bright
+        ),
+        format!(
+            "{BOLD}{} ╲  ╱ {RESET}   {}XRPL RUST VALIDATOR · PITWALL TELEMETRY{RESET}",
+            palette.primary, palette.soft
+        ),
+        format!(
+            "{BOLD}{} ╱  ╲ {RESET}   {bar} {BOLD}{}{pct:>3}%{RESET}",
+            palette.accent, palette.bright
+        ),
+        format!(
+            "{BOLD}{}╱    ╲{RESET}   {}{spin} Initializing live telemetry link... (press any key to skip){RESET}",
+            palette.accent, palette.muted
+        ),
+    ];
+
+    let inner = width.saturating_sub(4);
+    let mut centered_rows = Vec::with_capacity(art.len() + 2);
+    centered_rows.push(String::new());
+    for line in art {
+        let vis = visible_width(&line);
+        let left_pad = inner.saturating_sub(vis) / 2;
+        centered_rows.push(format!("{}{line}", " ".repeat(left_pad)));
+    }
+    centered_rows.push(String::new());
+
+    let card = render_card_plain(&centered_rows, width, palette.primary);
+    let top_pad = rows.saturating_sub(card.len()) / 2;
+    let mut out = Vec::with_capacity(top_pad + card.len());
+    for _ in 0..top_pad {
+        out.push(String::new());
+    }
+    out.extend(card);
+    out.join("\n")
+}
+
+fn render_banner(
+    nodes: &[NodeState],
+    active_idx: usize,
+    width: usize,
+    palette: ThemePalette,
+) -> Vec<String> {
     let node = &nodes[active_idx];
     let inner = width.saturating_sub(4);
+    let wide_emblem = width >= 106;
 
     let (badge_color, badge_text) = match (&node.snapshot, &node.last_error) {
         (Some(snap), None) => {
             let state = json_str(snap, &["node", "server_state"]).to_ascii_lowercase();
             match state.as_str() {
-                "validating" => (EMERALD, "● VALIDATING".to_owned()),
-                "proposing" => (CYAN, "● PROPOSING".to_owned()),
-                "full" => (EMERALD, "● FULL".to_owned()),
-                "connected" => (AMBER, "● SYNCING".to_owned()),
-                other if !other.is_empty() => (AMBER, format!("● {}", other.to_ascii_uppercase())),
-                _ => (AMBER, "● SYNCING".to_owned()),
+                "validating" => (palette.primary, "● VALIDATING".to_owned()),
+                "proposing" => (palette.accent, "● PROPOSING".to_owned()),
+                "full" => (palette.primary, "● FULL".to_owned()),
+                "connected" => (palette.warn, "● SYNCING".to_owned()),
+                other if !other.is_empty() => {
+                    (palette.warn, format!("● {}", other.to_ascii_uppercase()))
+                }
+                _ => (palette.warn, "● SYNCING".to_owned()),
             }
         }
-        (Some(_), Some(_)) => (AMBER, "● STALE".to_owned()),
-        (None, _) => (RED, "● CONNECTING".to_owned()),
+        (Some(_), Some(_)) => (palette.warn, "● STALE".to_owned()),
+        (None, _) => (palette.danger, "● CONNECTING".to_owned()),
     };
 
-    let title_left = format!("{BOLD}{WHITE}CHALLENGER{RESET} {CYAN}·{RESET} {SOFT}XRPL RUST VALIDATOR{RESET}");
+    let title_core = format!(
+        "{BOLD}{}CHALLENGER{RESET} {}·{RESET} {}XRPL RUST VALIDATOR{RESET}",
+        palette.bright, palette.accent, palette.soft
+    );
+    let title_left = if wide_emblem {
+        format!("{BOLD}{}╲╱{RESET}  {title_core}", palette.primary)
+    } else {
+        title_core
+    };
     let title_right = if let Some(snap) = &node.snapshot {
-        let (net_color, net_label) = network_badge(snap);
+        let (net_color, net_label) = network_badge(snap, palette);
         format!("{BOLD}{net_color}[{net_label}]{RESET}  {BOLD}{badge_color}{badge_text}{RESET}")
     } else {
         format!("{BOLD}{badge_color}{badge_text}{RESET}")
@@ -1091,25 +1619,38 @@ fn render_banner(nodes: &[NodeState], active_idx: usize, width: usize) -> Vec<St
         let uptime = format_duration(json_u64(snap, &["node", "uptime_s"]));
         let tls = json_str(snap, &["node", "transport_mode"]);
         let tls_badge = if tls.eq_ignore_ascii_case("tls") {
-            format!("{EMERALD}TLS{RESET}")
+            format!("{}TLS{RESET}", palette.primary)
         } else {
-            format!("{AMBER}{tls}{RESET}")
+            format!("{}{tls}{RESET}", palette.warn)
         };
         let sep = if inner >= 92 { "  ·  " } else { " · " };
-        let meta_left = format!(
-            "{SLATE}Key{RESET} {SOFT}{pubkey}{RESET}{SLATE}{sep}Up{RESET} {WHITE}{uptime}{RESET}{SLATE}{sep}Peer{RESET} {tls_badge}"
+        let meta_core = format!(
+            "{}Key{RESET} {}{pubkey}{RESET}{}{sep}Up{RESET} {}{uptime}{RESET}{}{sep}Peer{RESET} {tls_badge}",
+            palette.muted, palette.soft, palette.muted, palette.bright, palette.muted
         );
-        let meta_right = format!("{CYAN}{}{RESET}", node.dashboard_url);
+        let meta_left = if wide_emblem {
+            format!("{BOLD}{}╱╲{RESET}  {meta_core}", palette.accent)
+        } else {
+            meta_core
+        };
+        let meta_right = format!("{}{}{RESET}", palette.accent, node.dashboard_url);
         split_left_right(&meta_left, &meta_right, inner)
     } else {
         let msg = node
             .last_error
             .as_deref()
             .unwrap_or("Waiting for telemetry...");
+        let prefix = if wide_emblem {
+            format!("{BOLD}{}╱╲{RESET}  ", palette.accent)
+        } else {
+            String::new()
+        };
         format!(
-            "{AMBER}Connecting to {}{RESET}  {SLATE}({}){RESET}",
+            "{prefix}{}Connecting to {}{RESET}  {}({}){RESET}",
+            palette.warn,
             node.rpc_url,
-            truncate_plain(msg, inner.saturating_sub(36))
+            palette.muted,
+            truncate_plain(msg, inner.saturating_sub(40))
         )
     };
 
@@ -1122,22 +1663,26 @@ fn render_banner(nodes: &[NodeState], active_idx: usize, width: usize) -> Vec<St
                 tabs.push_str("  ");
             }
             let dot = match (&n.snapshot, &n.last_error) {
-                (Some(_), None) => format!("{EMERALD}●{RESET}"),
-                (Some(_), Some(_)) => format!("{AMBER}●{RESET}"),
-                (None, _) => format!("{RED}●{RESET}"),
+                (Some(_), None) => format!("{}●{RESET}", palette.primary),
+                (Some(_), Some(_)) => format!("{}●{RESET}", palette.warn),
+                (None, _) => format!("{}●{RESET}", palette.danger),
             };
             if i == active_idx {
                 let _ = write!(
                     tabs,
-                    "{BOLD}{CYAN}[{}]{RESET} {dot} {BOLD}{WHITE}{}{RESET}",
+                    "{BOLD}{}[{}]{RESET} {dot} {BOLD}{}{}{RESET}",
+                    palette.accent,
                     i + 1,
+                    palette.bright,
                     n.label
                 );
             } else {
                 let _ = write!(
                     tabs,
-                    "{SLATE}[{}]{RESET} {dot} {SLATE}{}{RESET}",
+                    "{}[{}]{RESET} {dot} {}{}{RESET}",
+                    palette.muted,
                     i + 1,
+                    palette.muted,
                     n.label
                 );
             }
@@ -1145,17 +1690,23 @@ fn render_banner(nodes: &[NodeState], active_idx: usize, width: usize) -> Vec<St
         body.push(tabs);
     }
 
-    render_card_plain(&body, width)
+    render_card_plain(&body, width, palette.border)
 }
 
-fn render_ledger_consensus_card(node: &NodeState, width: usize) -> Vec<String> {
+fn render_ledger_consensus_card(
+    node: &NodeState,
+    width: usize,
+    palette: ThemePalette,
+    border_color: &str,
+) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let Some(snap) = &node.snapshot else {
-        return render_titled_card(
+        return render_titled_card_with_border(
             "LEDGER & CONSENSUS",
-            CYAN,
+            palette.accent,
+            border_color,
             &[
-                format!("{SLATE}Awaiting telemetry snapshot...{RESET}"),
+                format!("{}Awaiting telemetry snapshot...{RESET}", palette.muted),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1173,21 +1724,22 @@ fn render_ledger_consensus_card(node: &NodeState, width: usize) -> Vec<String> {
     let complete_raw = json_str(snap, &["node", "complete_ledgers"]);
     let gaps = json_u64(snap, &["runtime", "complete_ledgers_gaps"]);
 
-    let complete_summary = format_complete_ledgers(complete_raw, gaps, inner.saturating_sub(18));
+    let complete_summary =
+        format_complete_ledgers(complete_raw, gaps, inner.saturating_sub(18), palette);
 
     let phase = json_str(snap, &["consensus", "phase"]);
     let mode = json_str(snap, &["consensus", "mode"]);
     let phase_color = match phase.to_ascii_lowercase().as_str() {
-        "open" => CYAN,
-        "establish" => AMBER,
-        "processing" | "accepted" => EMERALD,
-        _ => SOFT,
+        "open" => palette.accent,
+        "establish" => palette.warn,
+        "processing" | "accepted" => palette.primary,
+        _ => palette.soft,
     };
     let mode_color = match mode.to_ascii_lowercase().as_str() {
-        "proposing" => EMERALD,
-        "observing" => CYAN,
-        "wrongledger" | "switchedledger" => RED,
-        _ => SOFT,
+        "proposing" => palette.primary,
+        "observing" => palette.accent,
+        "wrongledger" | "switchedledger" => palette.danger,
+        _ => palette.soft,
     };
 
     let round_elapsed = json_u64(snap, &["consensus", "round_elapsed_ms"]);
@@ -1198,80 +1750,120 @@ fn render_ledger_consensus_card(node: &NodeState, width: usize) -> Vec<String> {
     } else {
         ((round_elapsed.saturating_mul(100)) / prev_round).min(100)
     };
-    let bar_w = if inner >= 46 { 12 } else { 8 };
-    let bar = render_progress_bar(pct, bar_w, phase_color);
+    let bar_w = if inner >= 46 { 10 } else { 7 };
+    let bar = render_progress_bar(pct, bar_w, phase_color, palette);
+    let ekg_w = if inner >= 48 { 12 } else { 6 };
+    let ekg = render_heartbeat_ekg(&node.heartbeat_history, ekg_w, palette);
 
     let lcl_vals = json_u64(snap, &["consensus", "lcl_validations_count"]);
     let unl_quorum = json_u64(snap, &["consensus", "unl_quorum"]);
     let unl_size = json_u64(snap, &["consensus", "unl_size"]);
     let quorum_color = if lcl_vals >= unl_quorum && unl_quorum > 0 {
-        EMERALD
+        palette.primary
     } else {
-        AMBER
+        palette.warn
     };
 
     let proposers = json_u64(snap, &["consensus", "peer_proposals_count"]);
     let disputes = json_u64(snap, &["consensus", "disputed_txs_count"]);
-    let dispute_color = if disputes == 0 { EMERALD } else { AMBER };
+    let dispute_color = if disputes == 0 {
+        palette.primary
+    } else {
+        palette.warn
+    };
 
     let am_enabled = json_u64(snap, &["amendments", "summary", "enabled"]);
     let am_total = json_u64(snap, &["amendments", "summary", "total"]);
     let next_flag = json_u64(snap, &["amendments", "flag_ledger", "next_flag_seq"]);
     let until_flag = json_u64(snap, &["amendments", "flag_ledger", "ledgers_until_flag"]);
 
+    let pulse_dot = if node.close_flash_ticks > 0 {
+        format!("{}●{RESET} ", palette.primary)
+    } else {
+        String::new()
+    };
+
     let rows = vec![
         kv_row(
             "Validated",
-            &format!("{BOLD}{WHITE}#{val_seq}{RESET} {SLATE}{val_hash}{RESET}"),
+            &format!(
+                "{pulse_dot}{BOLD}{}#{val_seq}{RESET} {}{val_hash}{RESET}",
+                palette.bright, palette.muted
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "LCL / Range",
-            &format!("{WHITE}#{lcl_seq}{RESET} {SLATE}·{RESET} {complete_summary}"),
+            &format!(
+                "{}#{lcl_seq}{RESET} {}·{RESET} {complete_summary}",
+                palette.bright, palette.muted
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "RCPA Phase",
-            &format!("{BOLD}{phase_color}{phase}{RESET} {SLATE}/{RESET} {mode_color}{mode}{RESET}"),
+            &format!(
+                "{BOLD}{phase_color}{phase}{RESET} {}/{RESET} {mode_color}{mode}{RESET}",
+                palette.muted
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "Round Timer",
-            &format!("{bar} {WHITE}{round_elapsed}ms{RESET}"),
+            &format!("{bar} {}{round_elapsed}ms{RESET} {ekg}", palette.bright),
             inner,
+            palette,
         ),
         kv_row(
             "UNL Quorum",
-            &format!("{BOLD}{quorum_color}{lcl_vals} / {unl_quorum}{RESET} {SLATE}(UNL {unl_size}){RESET}"),
+            &format!(
+                "{BOLD}{quorum_color}{lcl_vals} / {unl_quorum}{RESET} {}(UNL {unl_size}){RESET}",
+                palette.muted
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "Proposers",
-            &format!("{WHITE}{proposers}{RESET} active {SLATE}·{RESET} {dispute_color}{disputes}{RESET} disputes"),
+            &format!(
+                "{}{proposers}{RESET} active {}·{RESET} {dispute_color}{disputes}{RESET} disputes",
+                palette.bright, palette.muted
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "Amendments",
             &if inner >= 40 {
-                format!("{EMERALD}{am_enabled}{RESET}{SLATE}/{am_total} · Flag #{next_flag} (-{until_flag}){RESET}")
+                format!(
+                    "{}{am_enabled}{RESET}{}/{am_total} · Flag #{next_flag} (-{until_flag}){RESET}",
+                    palette.primary, palette.muted
+                )
             } else {
-                format!("{EMERALD}{am_enabled}{RESET}{SLATE}/{am_total} · #{next_flag} (-{until_flag}){RESET}")
+                format!(
+                    "{}{am_enabled}{RESET}{}/{am_total} · #{next_flag} (-{until_flag}){RESET}",
+                    palette.primary, palette.muted
+                )
             },
             inner,
+            palette,
         ),
     ];
 
-    render_titled_card("LEDGER & CONSENSUS", CYAN, &rows, width)
+    render_titled_card_with_border("LEDGER & CONSENSUS", palette.accent, border_color, &rows, width)
 }
 
-fn render_performance_card(node: &NodeState, width: usize) -> Vec<String> {
+fn render_performance_card(node: &NodeState, width: usize, palette: ThemePalette) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let Some(snap) = &node.snapshot else {
         return render_titled_card(
             "PERFORMANCE & ENGINE",
-            EMERALD,
+            palette.primary,
             &[
-                format!("{SLATE}Awaiting runtime metrics...{RESET}"),
+                format!("{}Awaiting runtime metrics...{RESET}", palette.muted),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1280,28 +1872,43 @@ fn render_performance_card(node: &NodeState, width: usize) -> Vec<String> {
                 String::new(),
             ],
             width,
+            palette,
         );
     };
 
     let close_ms = json_u64(snap, &["runtime", "last_close_ledger_ms"]);
     let close_color = if close_ms < 100 {
-        EMERALD
+        palette.primary
     } else if close_ms < 300 {
-        AMBER
+        palette.warn
     } else {
-        RED
+        palette.danger
     };
-    let spark_w = if inner >= 46 { 18 } else { 12 };
-    let spark = render_sparkline(&node.close_ms_history, spark_w);
+    let wave_w = if inner >= 46 { 18 } else { 11 };
+    let close_wave = render_compact_braille_wave(&node.close_ms_history, wave_w, close_color);
+
+    let avg_close_ms = if node.close_ms_history.is_empty() {
+        close_ms
+    } else {
+        let sum: u64 = node.close_ms_history.iter().copied().sum();
+        sum / (node.close_ms_history.len() as u64)
+    };
+    let pb_str = match node.best_close_ms {
+        Some(pb) => format!("{BOLD}{}{pb}ms{RESET}", palette.primary),
+        None => format!("{}-{RESET}", palette.muted),
+    };
 
     let persist_ms = json_u64(snap, &["runtime", "last_store_persist_ms"]);
+    let bonneville_ms = json_u64(snap, &["nodestore", "bonneville_last_apply_ms"]);
+    let sector_str = render_sector_bar(close_ms, persist_ms, bonneville_ms, inner, palette);
+
     let stall_ms = json_u64(snap, &["runtime", "event_loop_max_stall_ms"]);
     let stall_color = if stall_ms < 50 {
-        EMERALD
+        palette.primary
     } else if stall_ms < 200 {
-        AMBER
+        palette.warn
     } else {
-        RED
+        palette.danger
     };
 
     let open_txs = json_u64(snap, &["ledger", "open", "candidate_tx_count"]);
@@ -1324,48 +1931,66 @@ fn render_performance_card(node: &NodeState, width: usize) -> Vec<String> {
     let rows = vec![
         kv_row(
             "Close Ledger",
-            &format!("{BOLD}{WHITE}{close_ms}ms{RESET} {close_color}{spark}{RESET}"),
+            &format!("{BOLD}{}{close_ms}ms{RESET} {close_wave}", palette.bright),
             inner,
+            palette,
         ),
         kv_row(
-            "Store Persist",
-            &format!("{WHITE}{persist_ms} ms{RESET}"),
+            "Lap Timer",
+            &format!(
+                "{}PB{RESET} {pb_str} {}· Avg{RESET} {}{avg_close_ms}ms{RESET} {}· Last{RESET} {}{close_ms}ms{RESET}",
+                palette.muted, palette.muted, palette.soft, palette.muted, palette.bright
+            ),
             inner,
+            palette,
         ),
+        kv_row("Sector Bar", &sector_str, inner, palette),
         kv_row(
             "Loop Max Stall",
             &format!("{BOLD}{stall_color}{stall_ms} ms{RESET}"),
             inner,
+            palette,
         ),
         kv_row(
             "Open Ledger",
-            &format!("{WHITE}{open_txs} txs{RESET} {SLATE}· fee {base_fee} drops{RESET}"),
+            &format!(
+                "{}{open_txs} txs{RESET} {}· fee {base_fee} drops{RESET}",
+                palette.bright, palette.muted
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "Ledger Acquire",
-            &format!("{WHITE}{acquire_ms} ms{RESET} {SLATE}· lag {tip_lag}{RESET}"),
+            &format!(
+                "{}{acquire_ms} ms{RESET} {}· lag {tip_lag}{RESET}",
+                palette.bright, palette.muted
+            ),
             inner,
+            palette,
         ),
-        kv_row("RSS Memory", &format!("{WHITE}{rss_str}{RESET}"), inner),
         kv_row(
-            "NodeStore",
-            &format!("{SOFT}{backend}{RESET} {SLATE}· {disk_str}{RESET}"),
+            "RSS / Store",
+            &format!(
+                "{}{rss_str}{RESET} {}·{RESET} {}{backend}{RESET} {}({disk_str}){RESET}",
+                palette.bright, palette.muted, palette.soft, palette.muted
+            ),
             inner,
+            palette,
         ),
     ];
 
-    render_titled_card("PERFORMANCE & ENGINE", EMERALD, &rows, width)
+    render_titled_card("PERFORMANCE & ENGINE", palette.primary, &rows, width, palette)
 }
 
-fn render_overlay_card(node: &NodeState, width: usize) -> Vec<String> {
+fn render_overlay_card(node: &NodeState, width: usize, palette: ThemePalette) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let Some(snap) = &node.snapshot else {
         return render_titled_card(
             "OVERLAY & NETWORK",
-            CYAN,
+            palette.accent,
             &[
-                format!("{SLATE}Awaiting overlay telemetry...{RESET}"),
+                format!("{}Awaiting overlay telemetry...{RESET}", palette.muted),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1374,12 +1999,17 @@ fn render_overlay_card(node: &NodeState, width: usize) -> Vec<String> {
                 String::new(),
             ],
             width,
+            palette,
         );
     };
 
     let peers = json_u64(snap, &["overlay", "peer_count"]);
     let tls_peers = json_u64(snap, &["overlay", "tls_peer_count"]);
-    let peer_color = if peers > 0 { EMERALD } else { SLATE };
+    let peer_color = if peers > 0 {
+        palette.primary
+    } else {
+        palette.muted
+    };
 
     let rx_total = json_u64(snap, &["overlay", "message_counters", "rx_total"]);
     let tx_total = json_u64(snap, &["overlay", "message_counters", "tx_total"]);
@@ -1390,7 +2020,11 @@ fn render_overlay_card(node: &NodeState, width: usize) -> Vec<String> {
     let ledger_data = msg_counter_sum(snap, "mtLEDGER_DATA");
 
     let bulk_drops = json_u64(snap, &["runtime", "overlay_bulk_dropped_total"]);
-    let drop_color = if bulk_drops == 0 { EMERALD } else { AMBER };
+    let drop_color = if bulk_drops == 0 {
+        palette.primary
+    } else {
+        palette.warn
+    };
 
     let rpc_total = json_u64(snap, &["runtime", "rpc_requests_total"]);
     let http_active = json_u64(snap, &["runtime", "http_connections_active"]);
@@ -1403,54 +2037,96 @@ fn render_overlay_card(node: &NodeState, width: usize) -> Vec<String> {
     let rows = vec![
         kv_row(
             "Peers",
-            &format!("{BOLD}{peer_color}{peers}{RESET} {SLATE}({tls_peers} TLS){RESET}"),
+            &format!(
+                "{BOLD}{peer_color}{peers}{RESET} {}({tls_peers} TLS){RESET}",
+                palette.muted
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "Msg Rate",
             &format!(
-                "{CYAN}RX {rx_rate_s}/s {rx_spark}{RESET} {SLATE}·{RESET} {EMERALD}TX {tx_rate_s}/s{RESET}"
+                "{}RX {rx_rate_s}/s {rx_spark}{RESET} {}·{RESET} {}TX {tx_rate_s}/s{RESET}",
+                palette.accent, palette.muted, palette.primary
             ),
             inner,
+            palette,
         ),
         kv_row(
             "Totals",
-            &format!("{SOFT}RX {}{RESET} {SLATE}·{RESET} {SOFT}TX {}{RESET}", format_count(rx_total), format_count(tx_total)),
+            &format!(
+                "{}RX {}{RESET} {}·{RESET} {}TX {}{RESET}",
+                palette.soft,
+                format_count(rx_total),
+                palette.muted,
+                palette.soft,
+                format_count(tx_total)
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "PROPOSE / VAL",
-            &format!("{WHITE}{}{RESET} {SLATE}/{RESET} {WHITE}{}{RESET}", format_count(propose), format_count(validation)),
+            &format!(
+                "{}{}{RESET} {}/{RESET} {}{}{RESET}",
+                palette.bright,
+                format_count(propose),
+                palette.muted,
+                palette.bright,
+                format_count(validation)
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "TX / LGR_DATA",
-            &format!("{WHITE}{}{RESET} {SLATE}/{RESET} {WHITE}{}{RESET}", format_count(tx_msg), format_count(ledger_data)),
+            &format!(
+                "{}{}{RESET} {}/{RESET} {}{}{RESET}",
+                palette.bright,
+                format_count(tx_msg),
+                palette.muted,
+                palette.bright,
+                format_count(ledger_data)
+            ),
             inner,
+            palette,
         ),
         kv_row(
             "Bulk Drops",
             &format!("{BOLD}{drop_color}{bulk_drops}{RESET}"),
             inner,
+            palette,
         ),
         kv_row(
             "HTTP / RPC",
-            &format!("{WHITE}{} reqs{RESET} {SLATE}· {http_active} active{RESET}", format_count(rpc_total)),
+            &format!(
+                "{}{} reqs{RESET} {}· {http_active} active{RESET}",
+                palette.bright,
+                format_count(rpc_total),
+                palette.muted
+            ),
             inner,
+            palette,
         ),
     ];
 
-    render_titled_card("OVERLAY & NETWORK", CYAN, &rows, width)
+    render_titled_card("OVERLAY & NETWORK", palette.accent, &rows, width, palette)
 }
 
-fn render_sync_recent_card(node: &NodeState, view: &TuiViewState, width: usize) -> Vec<String> {
+fn render_sync_recent_card(
+    node: &NodeState,
+    view: &TuiViewState,
+    width: usize,
+    palette: ThemePalette,
+) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let Some(snap) = &node.snapshot else {
         return render_titled_card(
             "SYNC & RECENT LEDGERS",
-            AMBER,
+            palette.warn,
             &[
-                format!("{SLATE}Awaiting ledger history...{RESET}"),
+                format!("{}Awaiting ledger history...{RESET}", palette.muted),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -1459,6 +2135,7 @@ fn render_sync_recent_card(node: &NodeState, view: &TuiViewState, width: usize) 
                 String::new(),
             ],
             width,
+            palette,
         );
     };
 
@@ -1475,19 +2152,24 @@ fn render_sync_recent_card(node: &NodeState, view: &TuiViewState, width: usize) 
         kv_row(
             "Sync Queue",
             &format!(
-                "{WHITE}pend {pending}{RESET} {SLATE}· hdr {hdr_only} · res {resident}{RESET}"
+                "{}pend {pending}{RESET} {}· hdr {hdr_only} · res {resident}{RESET}",
+                palette.bright, palette.muted
             ),
             inner,
+            palette,
         ),
         kv_row(
             "Pipeline",
             &format!(
-                "{WHITE}q {q_depth}{RESET} {SLATE}· slots {slots_sent}/{slots_app} · hits {}{RESET}",
+                "{}q {q_depth}{RESET} {}· slots {slots_sent}/{slots_app} · hits {}{RESET}",
+                palette.bright,
+                palette.muted,
                 format_count(local_hits)
             ),
             inner,
+            palette,
         ),
-        format!("{BORDER}{}{RESET}", "─".repeat(inner)),
+        format!("{}{}{RESET}", palette.border, "─".repeat(inner)),
     ];
 
     let history = snap
@@ -1499,19 +2181,26 @@ fn render_sync_recent_card(node: &NodeState, view: &TuiViewState, width: usize) 
     if pending > 0 {
         let spin = SPINNER_FRAMES[view.tick_count % SPINNER_FRAMES.len()];
         let rate_str = if node.nodes_applied_rate >= 1.0 {
-            format!(" (+{}/s)", format_count(node.nodes_applied_rate.round() as u64))
+            format!(
+                " (+{}/s)",
+                format_count(node.nodes_applied_rate.round() as u64)
+            )
         } else {
             String::new()
         };
         rows.push(format!(
-            "{CYAN}{spin}{RESET} {BOLD}{WHITE}Syncing ledger{RESET} {SOFT}nodes {}{rate_str}{RESET} {SLATE}· slots {slots_sent}/{slots_app}{RESET}",
+            "{}{spin}{RESET} {BOLD}{}Syncing ledger{RESET} {}nodes {}{rate_str}{RESET} {}· slots {slots_sent}/{slots_app}{RESET}",
+            palette.accent,
+            palette.bright,
+            palette.soft,
             format_count(nodes_applied),
+            palette.muted,
         ));
         if !has_history {
             let bar_w = inner.clamp(12, 32);
             rows.push(format!(
                 "  {}",
-                render_activity_bar(view.tick_count, bar_w, CYAN)
+                render_activity_bar(view.tick_count, bar_w, palette.accent, palette)
             ));
         }
     }
@@ -1519,8 +2208,8 @@ fn render_sync_recent_card(node: &NodeState, view: &TuiViewState, width: usize) 
     if has_history {
         let hash_chars = if inner >= 46 { 10 } else { 8 };
         rows.push(format!(
-            "{SLATE}{:<10} {:>4}  {:^8}  {}{RESET}",
-            "LEDGER", "TXS", "CLOSE", "HASH"
+            "{}{:<10} {:>4}  {:^8}  {}{RESET}",
+            palette.muted, "LEDGER", "TXS", "CLOSE", "HASH"
         ));
         let max_entries = if pending > 0 { 4 } else { 5 };
         if let Some(entries) = history {
@@ -1543,39 +2232,308 @@ fn render_sync_recent_card(node: &NodeState, view: &TuiViewState, width: usize) 
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let mark = if validated {
-                    format!("{EMERALD}✓{RESET}")
+                    format!("{}✓{RESET}", palette.primary)
                 } else {
-                    format!("{SLATE}·{RESET}")
+                    format!("{}·{RESET}", palette.muted)
                 };
                 let seq_str = format!("#{seq}");
                 rows.push(format!(
-                    "{mark} {BOLD}{WHITE}{:<8}{RESET} {CYAN}{:>4}{RESET}  {SOFT}{}{RESET}  {SLATE}{}{RESET}",
+                    "{mark} {BOLD}{}{:<8}{RESET} {}{:>4}{RESET}  {}{}{RESET}  {}{}{RESET}",
+                    palette.bright,
                     seq_str,
+                    palette.accent,
                     txs,
+                    palette.soft,
                     format_ripple_hms(close_time),
+                    palette.muted,
                     short_hash(hash, hash_chars)
                 ));
             }
         }
     } else if pending == 0 {
         rows.push(format!(
-            "{SLATE}{:<10} {:>4}  {:^8}  {}{RESET}",
-            "LEDGER", "TXS", "CLOSE", "HASH"
+            "{}{:<10} {:>4}  {:^8}  {}{RESET}",
+            palette.muted, "LEDGER", "TXS", "CLOSE", "HASH"
         ));
-        rows.push(format!("{SLATE}No closed ledgers yet{RESET}"));
+        rows.push(format!("{}No closed ledgers yet{RESET}", palette.muted));
     }
 
-    render_titled_card("SYNC & RECENT LEDGERS", AMBER, &rows, width)
+    render_titled_card("SYNC & RECENT LEDGERS", palette.warn, &rows, width, palette)
 }
 
-fn render_peers_card(node: &NodeState, width: usize, max_rows: usize) -> Vec<String> {
+/// Renders the live 5-column UNL Quorum Grid view (`u` hotkey).
+fn render_unl_grid_card(node: &NodeState, width: usize, palette: ThemePalette) -> Vec<String> {
+    let inner = width.saturating_sub(4);
+    let Some(snap) = &node.snapshot else {
+        return render_titled_card(
+            "UNL QUORUM GRID",
+            palette.primary,
+            &[format!("{}Awaiting consensus telemetry...{RESET}", palette.muted)],
+            width,
+            palette,
+        );
+    };
+
+    let lcl_seq = json_u64(snap, &["ledger", "lcl", "ledger_seq"]);
+    let unl_size_cfg = json_u64(snap, &["consensus", "unl_size"]);
+    let unl_quorum_cfg = json_u64(snap, &["consensus", "unl_quorum"]);
+    let lcl_vals_cfg = json_u64(snap, &["consensus", "lcl_validations_count"]);
+    let disputes = json_u64(snap, &["consensus", "disputed_txs_count"]);
+
+    // Collect active proposers (node_id and public_key)
+    let mut proposers: HashSet<String> = HashSet::new();
+    if let Some(props) = json_get(snap, &["consensus", "proposals"]).and_then(Value::as_array) {
+        for p in props {
+            let is_bow_out = p.get("is_bow_out").and_then(Value::as_bool).unwrap_or(false);
+            if is_bow_out {
+                continue;
+            }
+            if let Some(nid) = p.get("node_id").and_then(Value::as_str) {
+                proposers.insert(nid.to_owned());
+            }
+            if let Some(pk) = p.get("public_key").and_then(Value::as_str) {
+                proposers.insert(pk.to_owned());
+            }
+        }
+    }
+
+    // Collect LCL validators from `validations_received` (or `validations` alias)
+    let mut lcl_validators: HashSet<String> = HashSet::new();
+    for key in ["validations_received", "validations"] {
+        if let Some(vals) = json_get(snap, &["consensus", key]).and_then(Value::as_array) {
+            for v in vals {
+                let seq = v.get("ledger_seq").and_then(Value::as_u64).unwrap_or(0);
+                if lcl_seq == 0 || seq >= lcl_seq {
+                    if let Some(nid) = v.get("node_id").and_then(Value::as_str) {
+                        lcl_validators.insert(nid.to_owned());
+                    }
+                    if let Some(pk) = v.get("signer_pub_key").and_then(Value::as_str) {
+                        lcl_validators.insert(pk.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let trusted = json_get(snap, &["consensus", "trusted_validators"])
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let total_unl = if !trusted.is_empty() {
+        trusted.len() as u64
+    } else {
+        unl_size_cfg
+    };
+    let required = if unl_quorum_cfg > 0 {
+        unl_quorum_cfg
+    } else {
+        (total_unl.saturating_mul(4)).div_ceil(5)
+    };
+
+    let mut online_count = 0u64;
+    let mut validated_count = 0u64;
+    let mut tiles: Vec<(char, &'static str, String)> = Vec::with_capacity(trusted.len());
+
+    for tv in trusted {
+        let node_id = tv.get("node_id").and_then(Value::as_str).unwrap_or("");
+        let pubkey = tv.get("public_key").and_then(Value::as_str).unwrap_or(node_id);
+        let online = tv.get("online").and_then(Value::as_bool).unwrap_or(false);
+        let latest_seq = tv.get("latest_seq").and_then(Value::as_u64);
+        let on_nunl = tv
+            .get("negative_unl")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if online {
+            online_count += 1;
+        }
+
+        let validated_lcl = (online
+            && latest_seq.is_some_and(|s| lcl_seq > 0 && s >= lcl_seq))
+            || (!node_id.is_empty() && lcl_validators.contains(node_id))
+            || (!pubkey.is_empty() && lcl_validators.contains(pubkey));
+        let proposed = (!node_id.is_empty() && proposers.contains(node_id))
+            || (!pubkey.is_empty() && proposers.contains(pubkey));
+        let lagging = on_nunl
+            || (online && latest_seq.is_some_and(|s| lcl_seq > 1 && s + 1 < lcl_seq));
+
+        let (glyph, color) = if validated_lcl {
+            validated_count += 1;
+            ('●', palette.primary)
+        } else if lagging {
+            ('✕', palette.warn)
+        } else if proposed {
+            ('◉', palette.accent)
+        } else {
+            ('○', palette.muted)
+        };
+        tiles.push((glyph, color, pubkey.to_owned()));
+    }
+
+    let lcl_vals = if lcl_vals_cfg > 0 {
+        lcl_vals_cfg
+    } else {
+        validated_count
+    };
+    let quorum_pct = if total_unl > 0 {
+        ((lcl_vals.saturating_mul(100)) / total_unl).min(100)
+    } else {
+        0
+    };
+    let quorum_color = if lcl_vals >= required && required > 0 {
+        palette.primary
+    } else {
+        palette.warn
+    };
+
+    let mut rows = Vec::new();
+    let bar_w = if inner >= 96 { 28 } else { 16 };
+    let quorum_bar = render_progress_bar(quorum_pct, bar_w, quorum_color, palette);
+    let dispute_color = if disputes == 0 {
+        palette.primary
+    } else {
+        palette.warn
+    };
+    rows.push(format!(
+        "{quorum_bar}  {BOLD}{quorum_color}{lcl_vals} / {required}{RESET} {}required ·{RESET} {}{online_count}{RESET} {}online ·{RESET} {dispute_color}{disputes}{RESET} {}disputes{RESET}",
+        palette.muted, palette.bright, palette.muted, palette.muted
+    ));
+    rows.push(format!(
+        "{}●{RESET} {}validated{RESET}   {}◉{RESET} {}proposing{RESET}   {}○{RESET} {}waiting{RESET}   {}✕{RESET} {}lagging/nUNL{RESET}",
+        palette.primary,
+        palette.soft,
+        palette.accent,
+        palette.soft,
+        palette.muted,
+        palette.soft,
+        palette.warn,
+        palette.soft
+    ));
+    rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
+
+    if tiles.is_empty() {
+        rows.push(format!(
+            "{}No trusted UNL validators reported in telemetry snapshot.{RESET}",
+            palette.muted
+        ));
+    } else {
+        let grid_cols = 5usize;
+        let gap = if inner >= 92 { 2 } else { 1 };
+        let tile_w = inner
+            .saturating_sub(gap * (grid_cols - 1))
+            .checked_div(grid_cols)
+            .unwrap_or(12);
+        let (head, tail) = if tile_w >= 16 { (6, 3) } else { (4, 2) };
+        let gap_str = " ".repeat(gap);
+
+        for chunk in tiles.chunks(grid_cols) {
+            let mut line = String::new();
+            for (idx, (glyph, color, pk)) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    line.push_str(&gap_str);
+                }
+                let short_pk = short_middle(pk, head, tail);
+                let text_color = if *glyph == '○' {
+                    palette.muted
+                } else {
+                    palette.soft
+                };
+                let tile = format!("{color}{glyph}{RESET} {text_color}{short_pk}{RESET}");
+                line.push_str(&pad_visible(&tile, tile_w));
+            }
+            rows.push(line);
+        }
+    }
+
+    let title = format!("UNL QUORUM GRID ({total_unl} VALIDATORS)");
+    render_titled_card(&title, palette.primary, &rows, width, palette)
+}
+
+/// Renders the full-width Braille sub-pixel Telemetry Oscilloscope view (`g` hotkey).
+fn render_scope_card(node: &NodeState, width: usize, palette: ThemePalette) -> Vec<String> {
+    let inner = width.saturating_sub(4);
+    let chart_w = inner.max(16);
+    let mut rows = Vec::with_capacity(20);
+
+    // 1. Close Latency (ms)
+    let close_last = node.close_ms_history.back().copied().unwrap_or(0);
+    let close_max = node.close_ms_history.iter().copied().max().unwrap_or(0);
+    let close_avg = if node.close_ms_history.is_empty() {
+        0
+    } else {
+        node.close_ms_history.iter().copied().sum::<u64>() / (node.close_ms_history.len() as u64)
+    };
+    let pb_label = node
+        .best_close_ms
+        .map_or_else(|| "-".to_owned(), |v| format!("{v}ms"));
+    rows.push(split_left_right(
+        &format!("{BOLD}{}1. CLOSE LATENCY (ms){RESET}", palette.primary),
+        &format!(
+            "{}PB{RESET} {BOLD}{}{pb_label}{RESET} {}· AVG{RESET} {}{close_avg}ms{RESET} {}· MAX{RESET} {}{close_max}ms{RESET} {}· LAST{RESET} {}{close_last}ms{RESET}",
+            palette.muted,
+            palette.primary,
+            palette.muted,
+            palette.soft,
+            palette.muted,
+            palette.warn,
+            palette.muted,
+            palette.bright
+        ),
+        inner,
+    ));
+    let mut c_close = BrailleCanvas::new(chart_w, 4);
+    c_close.plot_series(&node.close_ms_history);
+    rows.extend(c_close.render_rows(palette.primary));
+    rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
+
+    // 2. Network RX Rate (msg/s)
+    let rx_peak = node.rx_rate_history.iter().copied().max().unwrap_or(0);
+    let rx_now = format_rate(node.rx_rate_per_s);
+    rows.push(split_left_right(
+        &format!("{BOLD}{}2. NETWORK RX RATE (msg/s){RESET}", palette.accent),
+        &format!(
+            "{}PEAK{RESET} {BOLD}{}{rx_peak}/s{RESET} {}· NOW{RESET} {}{rx_now}/s{RESET}",
+            palette.muted, palette.accent, palette.muted, palette.bright
+        ),
+        inner,
+    ));
+    let mut c_rx = BrailleCanvas::new(chart_w, 4);
+    c_rx.plot_series(&node.rx_rate_history);
+    rows.extend(c_rx.render_rows(palette.accent));
+    rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
+
+    // 3. Transactions / Ledger
+    let tx_peak = node.tx_per_ledger_history.iter().copied().max().unwrap_or(0);
+    let tx_last = node.tx_per_ledger_history.back().copied().unwrap_or(0);
+    rows.push(split_left_right(
+        &format!("{BOLD}{}3. TRANSACTIONS / LEDGER{RESET}", palette.warn),
+        &format!(
+            "{}PEAK{RESET} {BOLD}{}{tx_peak}{RESET} {}· LAST{RESET} {}{tx_last}{RESET}",
+            palette.muted, palette.warn, palette.muted, palette.bright
+        ),
+        inner,
+    ));
+    let mut c_tx = BrailleCanvas::new(chart_w, 4);
+    c_tx.plot_series(&node.tx_per_ledger_history);
+    rows.extend(c_tx.render_rows(palette.warn));
+
+    render_titled_card("TELEMETRY OSCILLOSCOPE", palette.accent, &rows, width, palette)
+}
+
+fn render_peers_card(
+    node: &NodeState,
+    width: usize,
+    max_rows: usize,
+    palette: ThemePalette,
+) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let Some(snap) = &node.snapshot else {
         return render_titled_card(
             "CONNECTED PEERS",
-            CYAN,
-            &[format!("{SLATE}Awaiting overlay telemetry...{RESET}")],
+            palette.accent,
+            &[format!("{}Awaiting overlay telemetry...{RESET}", palette.muted)],
             width,
+            palette,
         );
     };
 
@@ -1589,27 +2547,29 @@ fn render_peers_card(node: &NodeState, width: usize, max_rows: usize) -> Vec<Str
     let Some(entries) = peers else {
         return render_titled_card(
             &title,
-            CYAN,
-            &[format!("{SLATE}No peer table available{RESET}")],
+            palette.accent,
+            &[format!("{}No peer table available{RESET}", palette.muted)],
             width,
+            palette,
         );
     };
     if entries.is_empty() {
         return render_titled_card(
             &title,
-            CYAN,
-            &[format!("{SLATE}No connected peers{RESET}")],
+            palette.accent,
+            &[format!("{}No connected peers{RESET}", palette.muted)],
             width,
+            palette,
         );
     }
 
     let addr_w = if inner >= 92 { 24 } else { 20 };
     let mut rows = Vec::with_capacity(max_rows.min(entries.len()) + 2);
     rows.push(format!(
-        "{SLATE}{:<addr_w$}  {:<3}  {:<7}  {:>6}  {:<11}  {}{RESET}",
-        "PEER ADDRESS", "DIR", "TLS", "RTT", "LEDGER SEQ", "STATUS"
+        "{}{:<addr_w$}  {:<3}  {:<7}  {:>6}  {:<11}  {}{RESET}",
+        palette.muted, "PEER ADDRESS", "DIR", "TLS", "RTT", "LEDGER SEQ", "STATUS"
     ));
-    rows.push(format!("{BORDER}{}{RESET}", "─".repeat(inner)));
+    rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
 
     for peer in entries.iter().take(max_rows) {
         let addr = truncate_plain(
@@ -1621,11 +2581,11 @@ fn render_peers_card(node: &NodeState, width: usize, max_rows: usize) -> Vec<Str
             .and_then(Value::as_str)
             .unwrap_or("");
         let (dir_color, dir_label) = if dir_raw.eq_ignore_ascii_case("inbound") {
-            (CYAN, "IN")
+            (palette.accent, "IN")
         } else if dir_raw.eq_ignore_ascii_case("outbound") {
-            (EMERALD, "OUT")
+            (palette.primary, "OUT")
         } else {
-            (SLATE, "-")
+            (palette.muted, "-")
         };
 
         let is_tls = peer.get("tls").and_then(Value::as_bool).unwrap_or(false);
@@ -1633,14 +2593,14 @@ fn render_peers_card(node: &NodeState, width: usize, max_rows: usize) -> Vec<Str
             .get("tls_version")
             .and_then(Value::as_str)
             .unwrap_or(if is_tls { "TLS" } else { "plain" });
-        let tls_color = if is_tls { EMERALD } else { AMBER };
+        let tls_color = if is_tls { palette.primary } else { palette.warn };
 
         let rtt_ms = peer.get("latency_ms").and_then(Value::as_u64);
         let (rtt_color, rtt_str) = match rtt_ms {
-            Some(ms) if ms < 100 => (EMERALD, format!("{ms}ms")),
-            Some(ms) if ms < 250 => (AMBER, format!("{ms}ms")),
-            Some(ms) => (RED, format!("{ms}ms")),
-            None => (SLATE, "-".to_owned()),
+            Some(ms) if ms < 100 => (palette.primary, format!("{ms}ms")),
+            Some(ms) if ms < 250 => (palette.warn, format!("{ms}ms")),
+            Some(ms) => (palette.danger, format!("{ms}ms")),
+            None => (palette.muted, "-".to_owned()),
         };
 
         let seq_str = peer
@@ -1656,18 +2616,18 @@ fn render_peers_card(node: &NodeState, width: usize, max_rows: usize) -> Vec<Str
             .or_else(|| peer.get("state").and_then(Value::as_str))
             .unwrap_or("-");
         let status_color = match status.to_ascii_lowercase().as_str() {
-            "converged" | "active" | "proposing" | "validating" => EMERALD,
-            "diverged" => RED,
-            _ => SOFT,
+            "converged" | "active" | "proposing" | "validating" => palette.primary,
+            "diverged" => palette.danger,
+            _ => palette.soft,
         };
 
         rows.push(format!(
-            "{WHITE}{:<addr_w$}{RESET}  {dir_color}{:<3}{RESET}  {tls_color}{:<7}{RESET}  {rtt_color}{:>6}{RESET}  {CYAN}{:<11}{RESET}  {status_color}{}{RESET}",
-            addr, dir_label, tls_ver, rtt_str, seq_str, status
+            "{}{:<addr_w$}{RESET}  {dir_color}{:<3}{RESET}  {tls_color}{:<7}{RESET}  {rtt_color}{:>6}{RESET}  {}{:<11}{RESET}  {status_color}{}{RESET}",
+            palette.bright, addr, dir_label, tls_ver, rtt_str, palette.accent, seq_str, status
         ));
     }
 
-    render_titled_card(&title, CYAN, &rows, width)
+    render_titled_card(&title, palette.accent, &rows, width, palette)
 }
 
 fn render_log_card(
@@ -1675,6 +2635,7 @@ fn render_log_card(
     filter: LogFilter,
     width: usize,
     max_lines: usize,
+    palette: ThemePalette,
 ) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let title = match filter.badge_label() {
@@ -1682,10 +2643,10 @@ fn render_log_card(
         None => "RECENT LOGS".to_owned(),
     };
     let accent = match filter {
-        LogFilter::ErrorOnly => RED,
-        LogFilter::WarnPlus => AMBER,
-        LogFilter::InfoPlus => CYAN,
-        LogFilter::All => SLATE,
+        LogFilter::ErrorOnly => palette.danger,
+        LogFilter::WarnPlus => palette.warn,
+        LogFilter::InfoPlus => palette.accent,
+        LogFilter::All => palette.muted,
     };
     let filtered: Vec<&String> = node
         .log_tail
@@ -1698,35 +2659,70 @@ fn render_log_card(
             Some(badge) => format!("(no matching {badge} log lines)"),
             None => "(no recent log lines)".to_owned(),
         };
-        rows.push(format!("{SLATE}{msg}{RESET}"));
+        rows.push(format!("{}{msg}{RESET}", palette.muted));
     } else {
         let start = filtered.len().saturating_sub(max_lines);
         for line in &filtered[start..] {
-            rows.push(format_log_line(line, inner));
+            rows.push(format_log_line_themed(line, inner, palette));
         }
     }
-    render_titled_card(&title, accent, &rows, width)
+    render_titled_card(&title, accent, &rows, width, palette)
 }
 
-fn render_help_card(multi_node: bool, width: usize) -> Vec<String> {
+fn render_help_card(multi_node: bool, width: usize, palette: ThemePalette) -> Vec<String> {
     let mut rows = vec![
-        format!("{BOLD}{WHITE}q / Esc / Ctrl-C{RESET}   {SOFT}Quit TUI and stop validator cleanly{RESET}"),
-        format!("{BOLD}{WHITE}o{RESET}                  {SOFT}Open web dashboard in default browser{RESET}"),
-        format!("{BOLD}{WHITE}n{RESET}                  {SOFT}Toggle connected peers inspector table{RESET}"),
-        format!("{BOLD}{WHITE}l{RESET}                  {SOFT}Toggle full-screen live log view{RESET}"),
-        format!("{BOLD}{WHITE}f / w / e / a{RESET}      {SOFT}Filter logs: cycle / WARN+ / ERROR / ALL{RESET}"),
-        format!("{BOLD}{WHITE}p{RESET}                  {SOFT}Pause / resume live telemetry polling{RESET}"),
-        format!("{BOLD}{WHITE}r{RESET}                  {SOFT}Force immediate telemetry refresh{RESET}"),
+        format!(
+            "{BOLD}{}u{RESET}                  {}Toggle live 35-validator UNL quorum grid{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}g{RESET}                  {}Toggle Braille sub-pixel telemetry oscilloscope{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}t{RESET}                  {}Cycle color theme (Emerald / Amber CRT / Synthwave / Paper Pro){RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}n{RESET}                  {}Toggle connected peers inspector table{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}l{RESET}                  {}Toggle full-screen live log view{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}f / w / e / a{RESET}      {}Filter logs: cycle / WARN+ / ERROR / ALL{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}o{RESET}                  {}Open web dashboard in default browser{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}p{RESET}                  {}Pause / resume live telemetry polling{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}r{RESET}                  {}Force immediate telemetry refresh{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}q / Esc / Ctrl-C{RESET}   {}Quit TUI cleanly{RESET}",
+            palette.bright, palette.soft
+        ),
     ];
     if multi_node {
         rows.push(format!(
-            "{BOLD}{WHITE}1-9 / Tab{RESET}          {SOFT}Switch active node in cluster mode{RESET}"
+            "{BOLD}{}1-9 / Tab{RESET}          {}Switch active node in cluster mode{RESET}",
+            palette.bright, palette.soft
         ));
     }
     rows.push(format!(
-        "{BOLD}{WHITE}? / h{RESET}              {SOFT}Toggle this hotkey reference{RESET}"
+        "{BOLD}{}? / h{RESET}              {}Toggle this hotkey reference{RESET}",
+        palette.bright, palette.soft
     ));
-    render_titled_card("KEYBOARD SHORTCUTS", CYAN, &rows, width)
+    render_titled_card("KEYBOARD SHORTCUTS", palette.accent, &rows, width, palette)
 }
 
 fn render_bottom_bar(
@@ -1734,53 +2730,51 @@ fn render_bottom_bar(
     multi_node: bool,
     view: &TuiViewState,
     width: usize,
+    palette: ThemePalette,
 ) -> String {
-    let pause_label = if view.paused { "resume" } else { "pause" };
-    let log_label = if view.full_logs { "dash" } else { "logs" };
+    let unl_label = if view.show_unl { "dash" } else { "unl" };
+    let scope_label = if view.show_scope { "dash" } else { "scope" };
     let peers_label = if view.show_peers { "dash" } else { "peers" };
-    let compact = width < 108;
+    let log_label = if view.full_logs { "dash" } else { "logs" };
+    let pause_label = if view.paused { "resume" } else { "pause" };
+    let compact = width < 118;
 
+    let b = palette.bright;
+    let m = palette.muted;
     let mut nav = if compact {
         format!(
-            "{BOLD}{WHITE}q{RESET}{SLATE} quit · {RESET}{BOLD}{WHITE}o{RESET}{SLATE} web · {RESET}{BOLD}{WHITE}n{RESET}{SLATE} {peers_label} · {RESET}{BOLD}{WHITE}l{RESET}{SLATE} {log_label} · {RESET}{BOLD}{WHITE}p{RESET}{SLATE} {pause_label}{RESET}"
+            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}g{RESET}{m} {scope_label} · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
         )
     } else {
         format!(
-            "{BOLD}{WHITE}q{RESET}{SLATE}/Esc quit · {RESET}{BOLD}{WHITE}o{RESET}{SLATE} web · {RESET}{BOLD}{WHITE}n{RESET}{SLATE} {peers_label} · {RESET}{BOLD}{WHITE}l{RESET}{SLATE} {log_label} · {RESET}{BOLD}{WHITE}p{RESET}{SLATE} {pause_label} · {RESET}{BOLD}{WHITE}r{RESET}{SLATE} refresh{RESET}"
+            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}g{RESET}{m} {scope_label} · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}o{RESET}{m} web · {RESET}{BOLD}{b}p{RESET}{m} {pause_label} · {RESET}{BOLD}{b}r{RESET}{m} refresh · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
         )
     };
     if view.full_logs {
-        nav.push_str(&format!(
-            "{SLATE} · {RESET}{BOLD}{WHITE}f{RESET}{SLATE} filter{RESET}"
-        ));
+        nav.push_str(&format!("{m} · {RESET}{BOLD}{b}f{RESET}{m} filter{RESET}"));
     }
-    nav.push_str(&format!(
-        "{SLATE} · {RESET}{BOLD}{WHITE}?{RESET}{SLATE} help{RESET}"
-    ));
     if multi_node && !compact {
-        nav.push_str(&format!(
-            "{SLATE} · {RESET}{BOLD}{WHITE}1-9/Tab{RESET}{SLATE} node{RESET}"
-        ));
+        nav.push_str(&format!("{m} · {RESET}{BOLD}{b}1-9/Tab{RESET}{m} node{RESET}"));
     }
 
     let right = if let Some(toast) = &view.toast {
-        format!("{AMBER}{}{RESET}", truncate_plain(toast, width / 3))
+        format!("{}{}{RESET}", palette.warn, truncate_plain(toast, width / 3))
     } else if view.paused {
-        format!("{AMBER}PAUSED{RESET}")
+        format!("{}PAUSED{RESET}", palette.warn)
     } else if let Some(err) = &node.last_error {
-        format!("{RED}{}{RESET}", truncate_plain(err, width / 2))
+        format!("{}{}{RESET}", palette.danger, truncate_plain(err, width / 2))
     } else if compact {
-        format!("{CYAN}{}{RESET}", node.dashboard_url)
+        format!("{}{}{RESET}", palette.accent, node.dashboard_url)
     } else {
-        format!("{SLATE}Dashboard: {RESET}{CYAN}{}{RESET}", node.dashboard_url)
+        format!("{m}Dashboard: {RESET}{}{}{RESET}", palette.accent, node.dashboard_url)
     };
 
     let inner = width.saturating_sub(2);
-    format!(" {} ", split_bar_with_divider(&nav, &right, inner))
+    format!(" {} ", split_bar_with_divider(&nav, &right, inner, palette))
 }
 
-fn split_bar_with_divider(left: &str, right: &str, width: usize) -> String {
-    let sep = format!(" {BORDER}│{RESET} ");
+fn split_bar_with_divider(left: &str, right: &str, width: usize, palette: ThemePalette) -> String {
+    let sep = format!(" {}│{RESET} ", palette.border);
     let sep_w = 3usize;
     let lw = visible_width(left);
     let rw = visible_width(right);
@@ -1811,40 +2805,60 @@ fn split_bar_with_divider(left: &str, right: &str, width: usize) -> String {
 // Box-Drawing & ANSI-Aware Layout Helpers
 // ---------------------------------------------------------------------------
 
-fn render_card_plain(rows: &[String], width: usize) -> Vec<String> {
+fn render_card_plain(rows: &[String], width: usize, border_color: &str) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let mut out = Vec::with_capacity(rows.len() + 2);
     out.push(format!(
-        "{BORDER}╭{}╮{RESET}",
+        "{border_color}╭{}╮{RESET}",
         "─".repeat(width.saturating_sub(2))
     ));
     for row in rows {
         let content = pad_visible(row, inner);
-        out.push(format!("{BORDER}│{RESET} {content} {BORDER}│{RESET}"));
+        out.push(format!(
+            "{border_color}│{RESET} {content} {border_color}│{RESET}"
+        ));
     }
     out.push(format!(
-        "{BORDER}╰{}╯{RESET}",
+        "{border_color}╰{}╯{RESET}",
         "─".repeat(width.saturating_sub(2))
     ));
     out
 }
 
-fn render_titled_card(title: &str, accent: &str, rows: &[String], width: usize) -> Vec<String> {
+fn render_titled_card(
+    title: &str,
+    accent: &str,
+    rows: &[String],
+    width: usize,
+    palette: ThemePalette,
+) -> Vec<String> {
+    render_titled_card_with_border(title, accent, palette.border, rows, width)
+}
+
+fn render_titled_card_with_border(
+    title: &str,
+    accent: &str,
+    border_color: &str,
+    rows: &[String],
+    width: usize,
+) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let title_vis = title.chars().count();
     // ╭─ TITLE ────╮  -> 1 + 1 + 1 + title + 1 + dashes + 1 = width
     let dashes = width.saturating_sub(title_vis + 5);
     let mut out = Vec::with_capacity(rows.len() + 2);
     out.push(format!(
-        "{BORDER}╭─{RESET} {BOLD}{accent}{title}{RESET} {BORDER}{}╮{RESET}",
+        "{border_color}╭─{RESET} {BOLD}{accent}{title}{RESET} {border_color}{}╮{RESET}",
         "─".repeat(dashes)
     ));
     for row in rows {
         let content = pad_visible(row, inner);
-        out.push(format!("{BORDER}│{RESET} {content} {BORDER}│{RESET}"));
+        out.push(format!(
+            "{border_color}│{RESET} {content} {border_color}│{RESET}"
+        ));
     }
     out.push(format!(
-        "{BORDER}╰{}╯{RESET}",
+        "{border_color}╰{}╯{RESET}",
         "─".repeat(width.saturating_sub(2))
     ));
     out
@@ -1856,11 +2870,13 @@ fn join_side_by_side(
     left_w: usize,
     right_w: usize,
     gap: usize,
+    left_border: &str,
+    right_border: &str,
 ) -> Vec<String> {
     // Pad the shorter card by inserting blank interior rows right before its bottom border.
     let target_h = left.len().max(right.len());
-    pad_card_height(&mut left, left_w, target_h);
-    pad_card_height(&mut right, right_w, target_h);
+    pad_card_height(&mut left, left_w, target_h, left_border);
+    pad_card_height(&mut right, right_w, target_h, right_border);
 
     let spacer = " ".repeat(gap);
     left.into_iter()
@@ -1869,13 +2885,13 @@ fn join_side_by_side(
         .collect()
 }
 
-fn pad_card_height(card: &mut Vec<String>, width: usize, target_h: usize) {
+fn pad_card_height(card: &mut Vec<String>, width: usize, target_h: usize, border_color: &str) {
     if card.len() >= target_h || card.len() < 2 {
         return;
     }
     let bottom = card.pop().expect("card has bottom border");
     let blank = format!(
-        "{BORDER}│{RESET} {} {BORDER}│{RESET}",
+        "{border_color}│{RESET} {} {border_color}│{RESET}",
         " ".repeat(width.saturating_sub(4))
     );
     while card.len() + 1 < target_h {
@@ -1884,8 +2900,8 @@ fn pad_card_height(card: &mut Vec<String>, width: usize, target_h: usize) {
     card.push(bottom);
 }
 
-fn kv_row(label: &str, value: &str, inner_width: usize) -> String {
-    let left = format!("{SLATE}{label}{RESET}");
+fn kv_row(label: &str, value: &str, inner_width: usize, palette: ThemePalette) -> String {
+    let left = format!("{}{label}{RESET}", palette.muted);
     split_left_right(&left, value, inner_width)
 }
 
@@ -2022,16 +3038,165 @@ pub fn render_sparkline(samples: &VecDeque<u64>, width: usize) -> String {
     out
 }
 
-fn render_progress_bar(pct: u64, width: usize, color: &str) -> String {
+fn render_progress_bar(pct: u64, width: usize, color: &str, palette: ThemePalette) -> String {
     let clamped = pct.min(100);
     let filled = ((clamped as usize) * width + 50) / 100;
     let filled = filled.min(width);
     let empty = width.saturating_sub(filled);
     format!(
-        "{color}{}{RESET}{BORDER}{}{RESET}",
+        "{color}{}{RESET}{}{}{RESET}",
         "━".repeat(filled),
+        palette.border,
         "─".repeat(empty)
     )
+}
+
+/// Renders a compact single-row Unicode Braille waveform for inline card metrics.
+fn render_compact_braille_wave(samples: &VecDeque<u64>, width: usize, color: &str) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if samples.is_empty() {
+        return format!("{color}{}{RESET}", "·".repeat(width));
+    }
+    let slice: VecDeque<u64> = if samples.len() > width * 2 {
+        samples
+            .iter()
+            .skip(samples.len() - width * 2)
+            .copied()
+            .collect()
+    } else {
+        samples.clone()
+    };
+    let mut canvas = BrailleCanvas::new(width, 1);
+    canvas.plot_series(&slice);
+    canvas
+        .render_rows(color)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// Renders a compact Heartbeat EKG (`──╱╲───╱╲──`) from `heartbeat_history` (`1` = pulse, `0` = flat).
+fn render_heartbeat_ekg(history: &VecDeque<u8>, width: usize, palette: ThemePalette) -> String {
+    if width < 2 {
+        return String::new();
+    }
+    // Select newest beats from the right that fit in `width` (pulse = 2 cols, flat = 1 col).
+    let mut selected: Vec<u8> = Vec::with_capacity(width);
+    let mut used = 0usize;
+    for &beat in history.iter().rev() {
+        let cost = if beat > 0 { 2 } else { 1 };
+        if used + cost > width {
+            break;
+        }
+        selected.push(beat);
+        used += cost;
+    }
+    selected.reverse();
+
+    let mut out = String::with_capacity(width * 6);
+    let lead = width.saturating_sub(used);
+    if lead > 0 {
+        let _ = write!(out, "{}{}{RESET}", palette.border, "─".repeat(lead));
+    }
+    for beat in selected {
+        if beat > 0 {
+            let _ = write!(out, "{BOLD}{}╱╲{RESET}", palette.primary);
+        } else {
+            let _ = write!(out, "{}─{RESET}", palette.muted);
+        }
+    }
+    out
+}
+
+/// Renders an F1 Pitwall stacked Sector Bar breaking `last_close_ledger_ms` into
+/// `Exec` + `Persist` (+ `Bonneville` when `bonneville_ms > 0`).
+fn render_sector_bar(
+    close_ms: u64,
+    persist_ms: u64,
+    bonneville_ms: u64,
+    inner_width: usize,
+    palette: ThemePalette,
+) -> String {
+    let exec_ms = close_ms.saturating_sub(persist_ms);
+    let total = exec_ms
+        .saturating_add(persist_ms)
+        .saturating_add(bonneville_ms)
+        .max(1);
+
+    let bar_w: usize = if inner_width >= 48 { 10 } else { 6 };
+    let mut exec_w = ((exec_ms as usize) * bar_w + (total as usize) / 2) / (total as usize);
+    let mut pers_w = ((persist_ms as usize) * bar_w + (total as usize) / 2) / (total as usize);
+    let mut bonn_w = if bonneville_ms > 0 {
+        ((bonneville_ms as usize) * bar_w + (total as usize) / 2) / (total as usize)
+    } else {
+        0
+    };
+
+    if exec_ms > 0 && exec_w == 0 {
+        exec_w = 1;
+    }
+    if persist_ms > 0 && pers_w == 0 {
+        pers_w = 1;
+    }
+    if bonneville_ms > 0 && bonn_w == 0 {
+        bonn_w = 1;
+    }
+
+    // Clamp total segment width to bar_w
+    while exec_w + pers_w + bonn_w > bar_w {
+        if exec_w >= pers_w && exec_w >= bonn_w && exec_w > 0 {
+            exec_w -= 1;
+        } else if pers_w >= bonn_w && pers_w > 0 {
+            pers_w -= 1;
+        } else if bonn_w > 0 {
+            bonn_w -= 1;
+        } else {
+            break;
+        }
+    }
+    let rem = bar_w.saturating_sub(exec_w + pers_w + bonn_w);
+
+    let mut bar = String::new();
+    if exec_w > 0 {
+        let _ = write!(bar, "{}{}{RESET}", palette.primary, "━".repeat(exec_w));
+    }
+    if pers_w > 0 {
+        let _ = write!(bar, "{}{}{RESET}", palette.accent, "━".repeat(pers_w));
+    }
+    if bonn_w > 0 {
+        let _ = write!(bar, "{}{}{RESET}", palette.warn, "━".repeat(bonn_w));
+    }
+    if rem > 0 {
+        let _ = write!(bar, "{}{}{RESET}", palette.border, "─".repeat(rem));
+    }
+
+    let legend = if inner_width >= 48 {
+        if bonneville_ms > 0 {
+            format!(
+                "{}Exec {exec_ms}ms{RESET} {}·{RESET} {}Pers {persist_ms}ms{RESET} {}·{RESET} {}Bonn {bonneville_ms}ms{RESET}",
+                palette.primary, palette.muted, palette.accent, palette.muted, palette.warn
+            )
+        } else {
+            format!(
+                "{}Exec {exec_ms}ms{RESET} {}·{RESET} {}Pers {persist_ms}ms{RESET}",
+                palette.primary, palette.muted, palette.accent
+            )
+        }
+    } else if bonneville_ms > 0 {
+        format!(
+            "{}E:{exec_ms}{RESET} {}P:{persist_ms}{RESET} {}B:{bonneville_ms}{RESET}",
+            palette.primary, palette.accent, palette.warn
+        )
+    } else {
+        format!(
+            "{}E:{exec_ms}ms{RESET} {}P:{persist_ms}ms{RESET}",
+            palette.primary, palette.accent
+        )
+    };
+
+    format!("{bar} {legend}")
 }
 
 /// Formats a byte count into a compact human-readable string (`B`, `KB`, `MB`, `GB`).
@@ -2109,14 +3274,19 @@ fn short_middle(s: &str, head: usize, tail: usize) -> String {
     format!("{left}…{right}")
 }
 
-fn format_complete_ledgers(raw: &str, gaps: u64, max_chars: usize) -> String {
+fn format_complete_ledgers(
+    raw: &str,
+    gaps: u64,
+    max_chars: usize,
+    palette: ThemePalette,
+) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "empty" {
-        return format!("{SLATE}empty{RESET}");
+        return format!("{}empty{RESET}", palette.muted);
     }
     if gaps == 0 {
         let compact = truncate_plain(trimmed, max_chars.max(8));
-        format!("{EMERALD}{compact}{RESET}")
+        format!("{}{compact}{RESET}", palette.primary)
     } else {
         let suffix = format!(" ({gaps}g)");
         let budget = max_chars.saturating_sub(suffix.len()).max(6);
@@ -2130,7 +3300,7 @@ fn format_complete_ledgers(raw: &str, gaps: u64, max_chars: usize) -> String {
                 truncate_plain(trimmed, budget)
             }
         };
-        format!("{AMBER}{compact}{suffix}{RESET}")
+        format!("{}{compact}{suffix}{RESET}", palette.warn)
     }
 }
 
@@ -2144,7 +3314,7 @@ fn format_rate(rate: f64) -> String {
     }
 }
 
-fn network_badge(snap: &Value) -> (&'static str, &'static str) {
+fn network_badge(snap: &Value, palette: ThemePalette) -> (&'static str, &'static str) {
     let unl_size = json_u64(snap, &["consensus", "unl_size"]);
     let network_id = json_get(snap, &["node", "network_id"]).and_then(Value::as_u64);
     let standalone = json_get(snap, &["node", "standalone"])
@@ -2152,21 +3322,26 @@ fn network_badge(snap: &Value) -> (&'static str, &'static str) {
         .unwrap_or(false);
 
     if unl_size >= 20 {
-        (EMERALD, "MAINNET")
+        (palette.primary, "MAINNET")
     } else if network_id == Some(1) {
-        (CYAN, "TESTNET")
+        (palette.accent, "TESTNET")
     } else if network_id == Some(2) {
-        (AMBER, "DEVNET")
+        (palette.warn, "DEVNET")
     } else if standalone || unl_size <= 5 {
-        (SLATE, "LOCAL")
+        (palette.muted, "LOCAL")
     } else if network_id == Some(0) {
-        (EMERALD, "MAINNET")
+        (palette.primary, "MAINNET")
     } else {
-        (CYAN, "CUSTOM")
+        (palette.accent, "CUSTOM")
     }
 }
 
-fn render_activity_bar(tick: usize, width: usize, color: &str) -> String {
+fn render_activity_bar(
+    tick: usize,
+    width: usize,
+    color: &str,
+    palette: ThemePalette,
+) -> String {
     if width == 0 {
         return String::new();
     }
@@ -2186,9 +3361,11 @@ fn render_activity_bar(tick: usize, width: usize, color: &str) -> String {
     let left_empty = pos;
     let right_empty = width.saturating_sub(pos + pulse_w);
     format!(
-        "{BORDER}{}{RESET}{color}{}{RESET}{BORDER}{}{RESET}",
+        "{}{}{RESET}{color}{}{RESET}{}{}{RESET}",
+        palette.border,
         "─".repeat(left_empty),
         "━".repeat(pulse_w),
+        palette.border,
         "─".repeat(right_empty)
     )
 }
@@ -2294,25 +3471,33 @@ fn shorten_log_module(module: &str) -> &str {
 /// Formats a tracing log line into a compact, colorized single-line entry for the TUI log card.
 #[must_use]
 pub fn format_log_line(line: &str, max_width: usize) -> String {
+    format_log_line_themed(line, max_width, TuiTheme::PitwallEmerald.palette())
+}
+
+fn format_log_line_themed(line: &str, max_width: usize, palette: ThemePalette) -> String {
     let Some(parsed) = parse_tracing_log_line(line) else {
-        return format!("{SOFT}{}{RESET}", truncate_plain(line.trim(), max_width));
+        return format!(
+            "{}{}{RESET}",
+            palette.soft,
+            truncate_plain(line.trim(), max_width)
+        );
     };
 
     let (level_color, msg_color) = match parsed.level {
-        "ERROR" => (format!("{BOLD}{RED}"), WHITE),
-        "WARN" => (AMBER.to_owned(), WHITE),
-        "INFO" => (CYAN.to_owned(), SOFT),
-        _ => (SLATE.to_owned(), SLATE),
+        "ERROR" => (format!("{BOLD}{}", palette.danger), palette.bright),
+        "WARN" => (palette.warn.to_owned(), palette.bright),
+        "INFO" => (palette.accent.to_owned(), palette.soft),
+        _ => (palette.muted.to_owned(), palette.muted),
     };
 
     let mut formatted = String::with_capacity(line.len() + 48);
     if let Some(hms) = parsed.timestamp_hms {
-        let _ = write!(formatted, "{SLATE}{hms}{RESET} ");
+        let _ = write!(formatted, "{}{hms}{RESET} ", palette.muted);
     }
     let _ = write!(formatted, "{level_color}{}{RESET}", parsed.level);
     if let Some(module) = parsed.module {
         let short = shorten_log_module(module);
-        let _ = write!(formatted, " {SLATE}{short}:{RESET}");
+        let _ = write!(formatted, " {}{short}:{RESET}", palette.muted);
     }
     if !parsed.message.is_empty() {
         let _ = write!(formatted, " {msg_color}{}{RESET}", parsed.message);
@@ -2818,6 +4003,261 @@ mod tests {
                 assert!(
                     vis <= width,
                     "line exceeded width {width} (got {vis}): {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn braille_canvas_dot_bit_mapping_and_rendering() {
+        // Verify exact Unicode Braille bit mapping for all 8 sub-pixels in a 1x1 cell:
+        // col0: (0x01, 0x02, 0x04, 0x40), col1: (0x08, 0x10, 0x20, 0x80)
+        let expected_bits: [(usize, usize, u8); 8] = [
+            (0, 0, 0x01),
+            (0, 1, 0x02),
+            (0, 2, 0x04),
+            (0, 3, 0x40),
+            (1, 0, 0x08),
+            (1, 1, 0x10),
+            (1, 2, 0x20),
+            (1, 3, 0x80),
+        ];
+        for (px, py, bit) in expected_bits {
+            let mut canvas = BrailleCanvas::new(1, 1);
+            canvas.set(px, py);
+            let rows = canvas.render_rows(EMERALD);
+            assert_eq!(rows.len(), 1);
+            let expected_char = char::from_u32(0x2800 + u32::from(bit)).unwrap();
+            assert_eq!(rows[0], format!("{EMERALD}{expected_char}{RESET}"));
+        }
+
+        // All 8 dots set -> U+28FF ('⣿')
+        let mut full = BrailleCanvas::new(1, 1);
+        for px in 0..2 {
+            for py in 0..4 {
+                full.set(px, py);
+            }
+        }
+        assert_eq!(full.render_rows(CYAN), vec![format!("{CYAN}⣿{RESET}")]);
+
+        // Series plotting produces exact row/col dimensions and non-empty Braille glyphs
+        let mut wave = BrailleCanvas::new(16, 4);
+        let series = VecDeque::from([10, 45, 22, 80, 15, 60, 95, 30]);
+        wave.plot_series(&series);
+        let rows = wave.render_rows(EMERALD);
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            assert_eq!(visible_width(row), 16);
+        }
+        assert!(rows.iter().any(|r| r.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))));
+    }
+
+    #[test]
+    fn all_four_tui_themes_cycle_and_apply_palettes() {
+        assert_eq!(TuiTheme::PitwallEmerald.cycle(), TuiTheme::AmberCrt);
+        assert_eq!(TuiTheme::AmberCrt.cycle(), TuiTheme::SynthwaveNeon);
+        assert_eq!(TuiTheme::SynthwaveNeon.cycle(), TuiTheme::PaperProMono);
+        assert_eq!(TuiTheme::PaperProMono.cycle(), TuiTheme::PitwallEmerald);
+
+        assert_eq!(TuiTheme::AmberCrt.palette().primary, "\x1b[38;5;214m");
+        assert_eq!(TuiTheme::AmberCrt.palette().accent, "\x1b[38;5;220m");
+        assert_eq!(TuiTheme::SynthwaveNeon.palette().primary, "\x1b[38;5;201m");
+        assert_eq!(TuiTheme::SynthwaveNeon.palette().accent, "\x1b[38;5;51m");
+
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        node.apply_snapshot(mock_telemetry(), Instant::now());
+
+        for theme in TuiTheme::ALL {
+            let pal = theme.palette();
+            let view = TuiViewState {
+                theme,
+                toast: Some(format!("Theme: {}", theme.name())),
+                ..TuiViewState::default()
+            };
+            let frame = render_frame_with_state(&[node.clone()], 0, 120, 32, &view);
+            assert!(frame.contains(pal.primary), "missing primary for {:?}", theme);
+            assert!(frame.contains(pal.border), "missing border for {:?}", theme);
+            assert!(frame.contains(theme.name()), "missing toast for {:?}", theme);
+            for line in frame.lines() {
+                assert!(visible_width(line) <= 120);
+            }
+        }
+    }
+
+    #[test]
+    fn show_unl_35_validator_grid_renders_cleanly_at_all_widths() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        let mut snap = mock_telemetry();
+        snap["consensus"]["unl_size"] = json!(35);
+        snap["consensus"]["unl_quorum"] = json!(28);
+        snap["consensus"]["lcl_validations_count"] = json!(30);
+        snap["consensus"]["disputed_txs_count"] = json!(0);
+
+        let mut trusted = Vec::with_capacity(35);
+        let mut proposals = Vec::new();
+        for i in 0..35usize {
+            let pk = format!("nH9a{:02X}ValidatorKeyDemo{:04}f{i:X}", i, i * 17);
+            let nid = format!("{i:040X}");
+            let (online, latest_seq, neg_unl) = if i < 30 {
+                (true, Some(128u64), false)
+            } else if i < 32 {
+                // Proposing this round, not yet validated LCL
+                proposals.push(json!({
+                    "node_id": nid,
+                    "public_key": pk,
+                    "is_bow_out": false
+                }));
+                (true, Some(127u64), false)
+            } else if i == 32 {
+                // Lagging / negative UNL
+                (true, Some(120u64), true)
+            } else {
+                // Idle / offline
+                (false, None, false)
+            };
+            trusted.push(json!({
+                "node_id": nid,
+                "public_key": pk,
+                "online": online,
+                "latest_seq": latest_seq,
+                "negative_unl": neg_unl
+            }));
+        }
+        snap["consensus"]["trusted_validators"] = Value::Array(trusted);
+        snap["consensus"]["proposals"] = Value::Array(proposals);
+        node.apply_snapshot(snap, Instant::now());
+
+        let view = TuiViewState {
+            show_unl: true,
+            ..TuiViewState::default()
+        };
+        for width in [80usize, 100usize, 120usize, 140usize] {
+            let frame = render_frame_with_state(&[node.clone()], 0, width, 32, &view);
+            assert!(frame.contains("UNL QUORUM GRID (35 VALIDATORS)"));
+            assert!(frame.contains("30 / 28"));
+            assert!(frame.contains("33")); // 33 online
+            assert!(frame.contains("0")); // 0 disputes
+            assert!(frame.contains('●'));
+            assert!(frame.contains('◉'));
+            assert!(frame.contains('○'));
+            assert!(frame.contains('✕'));
+            for line in frame.lines() {
+                let vis = visible_width(line);
+                assert!(
+                    vis <= width,
+                    "UNL grid exceeded width {width} (got {vis}): {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn show_scope_braille_oscilloscope_renders_three_waveforms_within_bounds() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        let t0 = Instant::now();
+        for i in 0..15u64 {
+            let mut snap = mock_telemetry();
+            snap["runtime"]["last_close_ledger_ms"] = json!(8 + (i % 7) * 5);
+            snap["overlay"]["message_counters"]["rx_total"] = json!(1_000 + i * 250);
+            snap["overlay"]["message_counters"]["tx_total"] = json!(500 + i * 80);
+            snap["ledger"]["lcl"]["tx_leaf_count"] = json!(5 + i * 3);
+            node.apply_snapshot(snap, t0 + Duration::from_millis(i * 500));
+        }
+
+        let view = TuiViewState {
+            show_scope: true,
+            ..TuiViewState::default()
+        };
+        for width in [80usize, 100usize, 120usize, 140usize] {
+            let frame = render_frame_with_state(&[node.clone()], 0, width, 36, &view);
+            assert!(frame.contains("TELEMETRY OSCILLOSCOPE"));
+            assert!(frame.contains("1. CLOSE LATENCY (ms)"));
+            assert!(frame.contains("2. NETWORK RX RATE (msg/s)"));
+            assert!(frame.contains("3. TRANSACTIONS / LEDGER"));
+            assert!(frame.contains("PB"));
+            assert!(frame.contains("AVG"));
+            assert!(frame.contains("PEAK"));
+            assert!(
+                frame
+                    .chars()
+                    .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
+                "expected Braille glyphs in oscilloscope"
+            );
+            for line in frame.lines() {
+                let vis = visible_width(line);
+                assert!(
+                    vis <= width,
+                    "scope view exceeded width {width} (got {vis}): {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f1_lap_timer_sector_bar_border_pulse_ekg_wide_emblem_and_boot_splash() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        let t0 = Instant::now();
+
+        let mut snap1 = mock_telemetry();
+        snap1["ledger"]["validated"]["ledger_seq"] = json!(128);
+        snap1["runtime"]["last_close_ledger_ms"] = json!(14);
+        snap1["runtime"]["last_store_persist_ms"] = json!(5);
+        snap1["nodestore"]["bonneville_last_apply_ms"] = json!(3);
+        node.apply_snapshot(snap1, t0);
+        assert_eq!(node.best_close_ms, Some(14));
+        assert_eq!(node.close_flash_ticks, 0);
+
+        // Advance validated_seq -> triggers close_flash_ticks = 2, PB = 9ms, EKG heartbeat pulse
+        let mut snap2 = mock_telemetry();
+        snap2["ledger"]["validated"]["ledger_seq"] = json!(129);
+        snap2["runtime"]["last_close_ledger_ms"] = json!(9);
+        snap2["runtime"]["last_store_persist_ms"] = json!(4);
+        snap2["nodestore"]["bonneville_last_apply_ms"] = json!(2);
+        node.apply_snapshot(snap2, t0 + Duration::from_secs(1));
+        assert_eq!(node.best_close_ms, Some(9));
+        assert_eq!(node.close_flash_ticks, 2);
+        assert_eq!(node.heartbeat_history.back(), Some(&1));
+
+        let view = TuiViewState::default();
+        let pal = view.theme.palette();
+
+        for width in [80usize, 100usize, 120usize, 140usize] {
+            let frame = render_frame_with_state(&[node.clone()], 0, width, 34, &view);
+            // F1 Lap Timer & Sector Bar
+            assert!(frame.contains("Lap Timer"));
+            assert!(frame.contains("9ms"));
+            assert!(frame.contains("Sector Bar"));
+            // Heartbeat EKG spike
+            assert!(frame.contains("╱╲"), "expected EKG spike at {width} cols");
+            // Border pulse uses primary theme color on LEDGER & CONSENSUS top border
+            assert!(
+                frame.contains(&format!("{}╭─{RESET} {BOLD}{}LEDGER & CONSENSUS", pal.primary, pal.accent)),
+                "expected pulsed primary border on LEDGER & CONSENSUS"
+            );
+
+            // Geometric XRP X emblem appears on wide banners (width >= 106)
+            if width >= 106 {
+                assert!(frame.contains("╲╱"), "expected top X emblem at {width} cols");
+            } else {
+                assert!(!frame.contains("╲╱"), "did not expect wide X emblem at {width} cols");
+            }
+
+            for line in frame.lines() {
+                let vis = visible_width(line);
+                assert!(
+                    vis <= width,
+                    "dashboard exceeded width {width} (got {vis}): {line}"
+                );
+            }
+
+            // Boot splash width bounds
+            let splash = render_boot_splash_frame(2, 5, width, 32, pal);
+            assert!(splash.contains("C H A L L E N G E R"));
+            for line in splash.lines() {
+                let vis = visible_width(line);
+                assert!(
+                    vis <= width,
+                    "boot splash exceeded width {width} (got {vis}): {line}"
                 );
             }
         }
