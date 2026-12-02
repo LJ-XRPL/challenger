@@ -1,7 +1,7 @@
 //! Async Tokio peer state machine, ping/pong keepalive, and framed I/O session loop.
 
 use core::fmt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -387,33 +387,86 @@ pub const DEFAULT_TX_DEDUP_CAPACITY: usize = 65_536;
 
 const TX_DEDUP_SHARDS: usize = 16;
 
-/// Two-generation rotating hash set for a single shard of [`TxDedupFilter`].
+/// Compact inline set of peer IDs known to already hold a given transaction.
+/// Avoids extra per-transaction heap allocations while suppressing echo-backs
+/// to peers that sent duplicates concurrently before relay.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SeenPeers {
+    peers: [u64; 8],
+    len: u8,
+}
+
+impl SeenPeers {
+    fn with_peer(peer_id: PeerId) -> Self {
+        let mut s = Self::default();
+        s.peers[0] = peer_id.0;
+        s.len = 1;
+        s
+    }
+
+    fn insert(&mut self, peer_id: PeerId) {
+        let len = usize::from(self.len);
+        if self.peers[..len].contains(&peer_id.0) {
+            return;
+        }
+        if len < self.peers.len() {
+            self.peers[len] = peer_id.0;
+            self.len += 1;
+        }
+    }
+
+    pub(crate) fn contains(&self, peer_id: PeerId) -> bool {
+        self.peers[..usize::from(self.len)].contains(&peer_id.0)
+    }
+}
+
+/// Two-generation rotating hash map for a single shard of [`TxDedupFilter`],
+/// mapping each seen transaction hash to the peers known to hold it.
 #[derive(Debug)]
-struct RotatingHashSet {
-    current: HashSet<[u8; 32]>,
-    previous: HashSet<[u8; 32]>,
+struct RotatingTxMap {
+    current: HashMap<[u8; 32], SeenPeers>,
+    previous: HashMap<[u8; 32], SeenPeers>,
     max_gen: usize,
 }
 
-impl RotatingHashSet {
+impl RotatingTxMap {
     fn new(shard_capacity: usize) -> Self {
         Self {
-            current: HashSet::new(),
-            previous: HashSet::new(),
+            current: HashMap::new(),
+            previous: HashMap::new(),
             max_gen: (shard_capacity / 2).max(1),
         }
     }
 
-    /// Inserts `hash` if not already present in `current` or `previous`.
-    /// Returns `true` if `hash` is newly seen, or `false` if it is a duplicate.
-    fn insert(&mut self, hash: [u8; 32]) -> bool {
-        if self.current.contains(&hash) || self.previous.contains(&hash) {
+    /// Records `hash` (and optional `peer_id`). Returns `true` if `hash` is newly seen,
+    /// or `false` if already present in `current` or `previous` (still recording `peer_id`).
+    fn insert(&mut self, hash: [u8; 32], peer_id: Option<PeerId>) -> bool {
+        if let Some(seen) = self.current.get_mut(&hash) {
+            if let Some(pid) = peer_id {
+                seen.insert(pid);
+            }
+            return false;
+        }
+        if let Some(seen) = self.previous.get_mut(&hash) {
+            if let Some(pid) = peer_id {
+                seen.insert(pid);
+            }
             return false;
         }
         if self.current.len() >= self.max_gen {
             self.previous = std::mem::take(&mut self.current);
         }
-        self.current.insert(hash)
+        let seen = peer_id.map(SeenPeers::with_peer).unwrap_or_default();
+        self.current.insert(hash, seen);
+        true
+    }
+
+    fn known_peers(&self, hash: &[u8; 32]) -> SeenPeers {
+        self.current
+            .get(hash)
+            .or_else(|| self.previous.get(hash))
+            .copied()
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -427,11 +480,12 @@ impl RotatingHashSet {
 ///
 /// Keyed by the 32-byte canonical XRPL transaction ID
 /// (`sha512_half(TXN\0 || raw_transaction)`), partitioned across 16 striped
-/// `Mutex<RotatingHashSet>` shards by the first hash byte to minimize contention
-/// across concurrent peer reader tasks.
+/// `Mutex<RotatingTxMap>` shards by the first hash byte to minimize contention
+/// across concurrent peer reader tasks. Also records which peers have already
+/// sent each transaction so outbound relays never echo back to them.
 #[derive(Debug)]
 pub(crate) struct TxDedupFilter {
-    shards: [std::sync::Mutex<RotatingHashSet>; TX_DEDUP_SHARDS],
+    shards: [std::sync::Mutex<RotatingTxMap>; TX_DEDUP_SHARDS],
     dropped_duplicates: AtomicU64,
 }
 
@@ -439,21 +493,35 @@ impl TxDedupFilter {
     pub(crate) fn new(total_capacity: usize) -> Self {
         let shard_cap = (total_capacity / TX_DEDUP_SHARDS).max(2);
         let shards =
-            std::array::from_fn(|_| std::sync::Mutex::new(RotatingHashSet::new(shard_cap)));
+            std::array::from_fn(|_| std::sync::Mutex::new(RotatingTxMap::new(shard_cap)));
         Self {
             shards,
             dropped_duplicates: AtomicU64::new(0),
         }
     }
 
-    /// Checks whether `tx_hash` has already been seen; if new, records it and returns `true`.
-    /// If already seen, increments the dropped-duplicate counter and returns `false`.
+    /// Checks whether `tx_hash` has already been seen; if new, records it (along with
+    /// `peer_id`) and returns `true`. If already seen, still records `peer_id` for
+    /// outbound relay suppression, increments the dropped-duplicate counter, and returns `false`.
+    pub(crate) fn check_and_insert_from(&self, tx_hash: [u8; 32], peer_id: PeerId) -> bool {
+        let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
+        let is_new = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tx_hash, Some(peer_id));
+        if !is_new {
+            self.dropped_duplicates.fetch_add(1, Ordering::Relaxed);
+        }
+        is_new
+    }
+
+    #[cfg(test)]
     pub(crate) fn check_and_insert(&self, tx_hash: [u8; 32]) -> bool {
         let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
         let is_new = self.shards[shard_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tx_hash);
+            .insert(tx_hash, None);
         if !is_new {
             self.dropped_duplicates.fetch_add(1, Ordering::Relaxed);
         }
@@ -467,7 +535,16 @@ impl TxDedupFilter {
         let _ = self.shards[shard_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tx_hash);
+            .insert(tx_hash, None);
+    }
+
+    /// Returns the set of peers already known to hold `tx_hash`.
+    pub(crate) fn known_peers(&self, tx_hash: &[u8; 32]) -> SeenPeers {
+        let shard_idx = (tx_hash[0] as usize) & (TX_DEDUP_SHARDS - 1);
+        self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .known_peers(tx_hash)
     }
 
     /// Returns the total number of duplicate inbound transactions dropped at the peer edge.
@@ -991,7 +1068,7 @@ async fn process_buffered_frames(
             PeerMessage::Transaction(tx) => {
                 if let Some(dedup) = tx_dedup {
                     let tx_id = tx.transaction_id();
-                    if !dedup.check_and_insert(tx_id.0) {
+                    if !dedup.check_and_insert_from(tx_id.0, peer_id) {
                         tracing::trace!(
                             %peer_id,
                             %tx_id,
@@ -1006,7 +1083,7 @@ async fn process_buffered_frames(
                     let before = batch.transactions.len();
                     batch
                         .transactions
-                        .retain(|tx| dedup.check_and_insert(tx.transaction_id().0));
+                        .retain(|tx| dedup.check_and_insert_from(tx.transaction_id().0, peer_id));
                     let dropped = before - batch.transactions.len();
                     if dropped > 0 {
                         tracing::trace!(

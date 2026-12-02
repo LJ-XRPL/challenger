@@ -1651,16 +1651,16 @@ impl NodeRuntime {
             let _ = self.engine.submit_open_tx(tx_msg.raw_transaction.clone());
         }
 
-        let relay = PeerMessage::Transaction(TMTransaction {
+        let relay = TMTransaction {
             raw_transaction: tx_msg.raw_transaction,
             status: TransactionStatus::TsCurrent,
             receive_timestamp: Some(u64::from(self.now_s())),
             deferred: Some(false),
-        });
-        let sent = if let Some(pid) = from_peer {
-            self.overlay.broadcast_except(pid, &relay).await
+        };
+        let sent = if from_peer.is_some() {
+            self.overlay.relay_transaction(from_peer, relay).await
         } else {
-            self.overlay.broadcast(&relay).await
+            self.overlay.broadcast_transaction(relay).await
         };
         self.inc_tx("mtTRANSACTION", sent as u64);
     }
@@ -1728,15 +1728,20 @@ impl NodeRuntime {
                     self.inc_tx("mtPROPOSE_LEDGER", sent as u64);
                 }
                 ConsensusAction::ShareDisputedTx { tx_id, raw_tx } => {
-                    self.seen_txs.insert(tx_id);
+                    if !self.seen_txs.insert(tx_id) {
+                        continue;
+                    }
                     let sent = self
                         .overlay
-                        .broadcast_transaction(TMTransaction {
-                            raw_transaction: raw_tx,
-                            status: TransactionStatus::TsCurrent,
-                            receive_timestamp: Some(u64::from(now_s)),
-                            deferred: Some(false),
-                        })
+                        .relay_transaction(
+                            origin_peer,
+                            TMTransaction {
+                                raw_transaction: raw_tx,
+                                status: TransactionStatus::TsCurrent,
+                                receive_timestamp: Some(u64::from(now_s)),
+                                deferred: Some(false),
+                            },
+                        )
                         .await;
                     self.inc_tx("mtTRANSACTION", sent as u64);
                 }
@@ -2095,12 +2100,15 @@ impl NodeRuntime {
         for (_tx_id, raw_tx) in promoted {
             let sent = self
                 .overlay
-                .broadcast_transaction(TMTransaction {
-                    raw_transaction: raw_tx,
-                    status: TransactionStatus::TsCurrent,
-                    receive_timestamp: Some(u64::from(now_s)),
-                    deferred: Some(false),
-                })
+                .relay_transaction(
+                    None,
+                    TMTransaction {
+                        raw_transaction: raw_tx,
+                        status: TransactionStatus::TsCurrent,
+                        receive_timestamp: Some(u64::from(now_s)),
+                        deferred: Some(false),
+                    },
+                )
                 .await;
             self.inc_tx("mtTRANSACTION", sent as u64);
         }
@@ -2218,9 +2226,9 @@ impl NodeRuntime {
                 }
                 if let Ok(res) = engine.apply(&mut self.open_view, &cand.tx_obj, ApplyFlags::NONE) {
                     if res.applied {
-                        self.seen_txs.insert(cand.tx_id);
+                        let newly_seen = self.seen_txs.insert(cand.tx_id);
                         let _ = self.engine.submit_open_tx(cand.raw_tx.clone());
-                        if cand.held_ttl.is_some() {
+                        if cand.held_ttl.is_some() && newly_seen {
                             promoted.push((cand.tx_id, cand.raw_tx.clone()));
                         }
                         self.deferred_txs
@@ -2259,9 +2267,11 @@ impl NodeRuntime {
             match engine.apply(&mut self.open_view, &tx, ApplyFlags::NONE) {
                 Ok(res) if res.applied => {
                     self.held_txs.remove(&id);
-                    self.seen_txs.insert(id);
+                    let newly_seen = self.seen_txs.insert(id);
                     let _ = self.engine.submit_open_tx(item.raw.clone());
-                    promoted.push((id, item.raw.clone()));
+                    if newly_seen {
+                        promoted.push((id, item.raw.clone()));
+                    }
                     let (acct, seq_proxy) = tx_account_seq(&tx);
                     self.deferred_txs.insert(id, (item.raw, acct, seq_proxy));
                 }
@@ -3688,6 +3698,57 @@ mod tests {
         assert!(!rt.held_txs.contains_key(&tx_id));
         assert!(!rt.seen_txs.contains(&tx_id));
 
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn share_disputed_tx_suppresses_already_seen_tx() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+
+        // Connect one peer so any outbound mtTRANSACTION broadcast increments overlay_tx_counts.
+        let (peer_pk, peer_sk) = Seed::from_passphrase("share-disputed-peer")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut peer_cfg =
+            OverlayConfig::new(peer_pk, peer_sk, "127.0.0.1:0".parse().unwrap());
+        peer_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let (peer, _peer_rx) = OverlayManager::start(peer_cfg).await.unwrap();
+        let _ = peer.connect(rt.overlay.local_addr()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rt.overlay.peer_count().await < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("peer did not connect to runtime");
+
+        let raw_tx = vec![0xDE, 0xAD, 0x01, 0x02, 0x03];
+        let tx_id = Hash256([0x42; 32]);
+
+        // First ShareDisputedTx for an unseen tx relays once and marks it seen.
+        rt.process_actions(vec![ConsensusAction::ShareDisputedTx {
+            tx_id,
+            raw_tx: raw_tx.clone(),
+        }])
+        .await;
+        assert!(rt.seen_txs.contains(&tx_id));
+        assert_eq!(
+            rt.overlay_tx_counts.get("mtTRANSACTION").copied().unwrap_or(0),
+            1
+        );
+
+        // Second ShareDisputedTx for the same already-seen tx must be suppressed (0 additional sends).
+        rt.process_actions(vec![ConsensusAction::ShareDisputedTx { tx_id, raw_tx }])
+            .await;
+        assert_eq!(
+            rt.overlay_tx_counts.get("mtTRANSACTION").copied().unwrap_or(0),
+            1,
+            "already-seen tx must not be re-broadcast by ShareDisputedTx"
+        );
+
+        peer.shutdown().await;
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }

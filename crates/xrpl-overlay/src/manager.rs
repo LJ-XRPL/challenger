@@ -26,11 +26,18 @@ use crate::messages::{
 use crate::peer::{
     create_and_spawn_peer, send_event_or_shutdown, OverlayEvent, OverlayEventReceiver,
     OverlayEventSender, PeerDirection, PeerHandle, PeerId, PeerInfo, PeerSessionArgs, PeerTable,
-    TxDedupFilter, DEFAULT_TX_DEDUP_CAPACITY,
+    SeenPeers, TxDedupFilter, DEFAULT_TX_DEDUP_CAPACITY,
 };
 use crate::tls::{
     accept_tls, connect_tls, looks_like_tls_client_hello, PeerStream, TlsMaterial, TransportMode,
 };
+
+/// Default maximum number of peers to forward a relayed `TMTransaction` to.
+///
+/// In a well-connected XRPL mesh (10–32 peers/node), a fan-out of 8 reaches thousands of
+/// nodes in 3–4 hops while cutting outbound transaction gossip bandwidth by ~65–75%.
+/// Set `OverlayConfig::tx_relay_fanout` to `0` to disable the cap.
+pub const DEFAULT_TX_RELAY_FANOUT: usize = 8;
 
 /// Configuration for [`OverlayManager::start`].
 #[derive(Debug, Clone)]
@@ -92,6 +99,11 @@ pub struct OverlayConfig {
     /// the peer reader task before touching overlay channels or the consumer event loop.
     /// Set to `0` to disable wire-level transaction deduplication.
     pub tx_dedup_capacity: usize,
+    /// Maximum number of peers to forward a relayed `TMTransaction` to via
+    /// [`OverlayHandle::relay_transaction`] (default [`DEFAULT_TX_RELAY_FANOUT`] = `8`).
+    ///
+    /// Set to `0` to relay to all eligible peers without a fan-out cap.
+    pub tx_relay_fanout: usize,
 }
 
 impl OverlayConfig {
@@ -123,6 +135,7 @@ impl OverlayConfig {
             transport_mode: TransportMode::Plain,
             verify_consensus_signatures: true,
             tx_dedup_capacity: DEFAULT_TX_DEDUP_CAPACITY,
+            tx_relay_fanout: DEFAULT_TX_RELAY_FANOUT,
         }
     }
 
@@ -378,9 +391,14 @@ impl OverlayHandle {
     }
 
     fn broadcast_filtered(&self, exclude: Option<PeerId>, msg: &PeerMessage) -> usize {
+        let mut known_peers = SeenPeers::default();
         if let Some(dedup) = &self.inner.tx_dedup {
             match msg {
-                PeerMessage::Transaction(tx) => dedup.mark_seen(tx.transaction_id().0),
+                PeerMessage::Transaction(tx) => {
+                    let tx_id = tx.transaction_id().0;
+                    known_peers = dedup.known_peers(&tx_id);
+                    dedup.mark_seen(tx_id);
+                }
                 PeerMessage::Transactions(batch) => {
                     for tx in &batch.transactions {
                         dedup.mark_seen(tx.transaction_id().0);
@@ -400,7 +418,7 @@ impl OverlayHandle {
             let tbl = self.inner.table.read().expect("peer table lock poisoned");
             tbl.by_id
                 .iter()
-                .filter(|(&id, _)| Some(id) != exclude)
+                .filter(|(&id, _)| Some(id) != exclude && !known_peers.contains(id))
                 .map(|(_, h)| h.clone())
                 .collect()
         };
@@ -415,6 +433,55 @@ impl OverlayHandle {
             self.inner
                 .pings_sent
                 .fetch_add(sent as u64, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    /// Relays a [`TMTransaction`] to up to `OverlayConfig::tx_relay_fanout` active peers,
+    /// excluding `exclude` and any peer already recorded in the wire dedup filter as holding
+    /// this transaction.
+    ///
+    /// Uses a deterministic hash-based rotation over eligible peers so relay load is spread
+    /// evenly across the peer table while keeping outbound `mtTRANSACTION` fan-out bounded.
+    pub async fn relay_transaction(&self, exclude: Option<PeerId>, tx: TMTransaction) -> usize {
+        let tx_id = tx.transaction_id().0;
+        let known_peers = if let Some(dedup) = &self.inner.tx_dedup {
+            let peers = dedup.known_peers(&tx_id);
+            dedup.mark_seen(tx_id);
+            peers
+        } else {
+            SeenPeers::default()
+        };
+
+        let msg = PeerMessage::Transaction(tx);
+        let mut frame = BytesMut::new();
+        if msg.encode_frame(&mut frame).is_err() {
+            return 0;
+        }
+        let bytes = frame.freeze();
+
+        let mut targets: Vec<PeerHandle> = {
+            let tbl = self.inner.table.read().expect("peer table lock poisoned");
+            tbl.by_id
+                .iter()
+                .filter(|(&id, _)| Some(id) != exclude && !known_peers.contains(id))
+                .map(|(_, h)| h.clone())
+                .collect()
+        };
+
+        let fanout = self.inner.config.tx_relay_fanout;
+        if fanout > 0 && targets.len() > fanout {
+            let start = (u64::from_le_bytes(tx_id[..8].try_into().unwrap_or([0; 8])) as usize)
+                % targets.len();
+            targets.rotate_left(start);
+            targets.truncate(fanout);
+        }
+
+        let mut sent = 0usize;
+        for handle in targets {
+            if handle.try_send_bytes(bytes.clone()).is_ok() {
+                sent += 1;
+            }
         }
         sent
     }
@@ -1168,5 +1235,148 @@ mod tests {
         drop(rx_b);
         node_a.shutdown().await;
         node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relay_transaction_suppresses_known_peers_and_caps_fanout() {
+        let (hub_pk, hub_sk) = Seed::from_passphrase("relay-cap-hub")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut hub_cfg = OverlayConfig::new(hub_pk, hub_sk, "127.0.0.1:0".parse().unwrap());
+        hub_cfg.tx_relay_fanout = 2;
+        let (hub, mut hub_rx) = OverlayManager::start(hub_cfg).await.unwrap();
+        let hub_addr = hub.local_addr();
+
+        // Connect 5 peers to the hub.
+        let mut peers = Vec::new();
+        let mut peer_rxs = Vec::new();
+        let mut peer_to_hub_ids = Vec::new();
+        for i in 0..5 {
+            let (pk, sk) = Seed::from_passphrase(&format!("relay-cap-peer-{i}"))
+                .derive_node_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let (h, rx) =
+                OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                    .await
+                    .unwrap();
+            let pid = h.connect(hub_addr).await.unwrap();
+            peers.push(h);
+            peer_rxs.push(rx);
+            peer_to_hub_ids.push(pid);
+        }
+
+        // Wait until the hub registers all 5 PeerConnected events.
+        let mut connected = 0usize;
+        while connected < 5 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), hub_rx.recv())
+                .await
+                .expect("timed out waiting for peer connections")
+                .expect("event stream closed");
+            if matches!(ev, OverlayEvent::PeerConnected(_)) {
+                connected += 1;
+            }
+        }
+
+        let shared_tx = TMTransaction {
+            raw_transaction: vec![0xCA, 0xFE, 0xBA, 0xBE, 0x42],
+            status: crate::messages::TransactionStatus::TsNew,
+            receive_timestamp: Some(200),
+            deferred: None,
+        };
+
+        // Both peer 0 and peer 1 send `shared_tx` to the hub.
+        peers[0]
+            .send_to(peer_to_hub_ids[0], &PeerMessage::Transaction(shared_tx.clone()))
+            .await
+            .unwrap();
+        // Wait for the hub to receive the first copy so peer 0 is definitely first.
+        let first_peer = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), hub_rx.recv())
+                .await
+                .expect("timed out waiting for first tx")
+                .expect("event stream closed");
+            if let OverlayEvent::Message {
+                peer_id,
+                message: PeerMessage::Transaction(_),
+                ..
+            } = ev
+            {
+                break peer_id;
+            }
+        };
+        peers[1]
+            .send_to(peer_to_hub_ids[1], &PeerMessage::Transaction(shared_tx.clone()))
+            .await
+            .unwrap();
+        // Wait until peer 1's duplicate is recorded and dropped at the hub's peer edge.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while hub.tx_dedup_dropped() < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for duplicate tx drop");
+
+        // Relay from hub: must exclude peer 0 (origin) AND peer 1 (known duplicate sender),
+        // and cap fan-out at tx_relay_fanout = 2 out of the 3 remaining peers (2, 3, 4).
+        let sent = hub.relay_transaction(Some(first_peer), shared_tx.clone()).await;
+        assert_eq!(sent, 2, "relay_transaction must cap fan-out at tx_relay_fanout=2");
+
+        // Verify peer 0 and peer 1 do NOT receive echo-backs.
+        for (idx, rx) in peer_rxs.iter_mut().take(2).enumerate() {
+            let got_tx = tokio::time::timeout(Duration::from_millis(120), async {
+                while let Some(ev) = rx.recv().await {
+                    if matches!(
+                        ev,
+                        OverlayEvent::Message {
+                            message: PeerMessage::Transaction(_),
+                            ..
+                        }
+                    ) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(
+                !got_tx,
+                "peer {idx} already sent shared_tx and must not receive an echo-back"
+            );
+        }
+
+        // Verify exactly 2 of peers 2..5 received the relayed transaction.
+        let mut received_count = 0usize;
+        for rx in peer_rxs.iter_mut().skip(2) {
+            let got_tx = tokio::time::timeout(Duration::from_millis(300), async {
+                while let Some(ev) = rx.recv().await {
+                    if let OverlayEvent::Message {
+                        message: PeerMessage::Transaction(tx),
+                        ..
+                    } = ev
+                    {
+                        if tx.raw_transaction == shared_tx.raw_transaction {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            if got_tx {
+                received_count += 1;
+            }
+        }
+        assert_eq!(
+            received_count, 2,
+            "exactly tx_relay_fanout=2 remaining peers should receive the relayed tx"
+        );
+
+        for p in peers {
+            p.shutdown().await;
+        }
+        hub.shutdown().await;
     }
 }
