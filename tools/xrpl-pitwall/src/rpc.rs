@@ -2,7 +2,7 @@
 //! (`http://` and `https://` over `tokio` + `tokio-openssl`).
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use openssl::ssl::{SslConnector, SslMethod};
@@ -51,6 +51,20 @@ pub struct RippledTx {
     pub tx_index: u32,
 }
 
+enum PooledStream {
+    Plain(TcpStream),
+    Tls(Box<SslStream<TcpStream>>),
+}
+
+impl std::fmt::Debug for PooledStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plain(_) => f.write_str("PooledStream::Plain"),
+            Self::Tls(_) => f.write_str("PooledStream::Tls"),
+        }
+    }
+}
+
 /// Async JSON-RPC client for querying a `rippled` node over HTTP or HTTPS.
 #[derive(Debug, Clone)]
 pub struct RippledRpcClient {
@@ -59,6 +73,7 @@ pub struct RippledRpcClient {
     port: u16,
     path: String,
     request_timeout: Duration,
+    pool: Arc<Mutex<Vec<PooledStream>>>,
 }
 
 impl RippledRpcClient {
@@ -121,7 +136,29 @@ impl RippledRpcClient {
             port,
             path,
             request_timeout: Duration::from_secs(20),
+            pool: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    async fn open_stream(&self) -> Result<PooledStream, PitwallError> {
+        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let _ = tcp.set_nodelay(true);
+        if let Some(connector) = &self.tls {
+            let ssl = connector
+                .configure()
+                .map_err(|e| PitwallError::Tls(e.to_string()))?
+                .into_ssl(&self.host)
+                .map_err(|e| PitwallError::Tls(e.to_string()))?;
+            let mut stream =
+                SslStream::new(ssl, tcp).map_err(|e| PitwallError::Tls(e.to_string()))?;
+            Pin::new(&mut stream)
+                .connect()
+                .await
+                .map_err(|e| PitwallError::Tls(e.to_string()))?;
+            Ok(PooledStream::Tls(Box::new(stream)))
+        } else {
+            Ok(PooledStream::Plain(tcp))
+        }
     }
 
     /// Executes a raw `rippled` JSON-RPC call and returns the `"result"` object,
@@ -142,7 +179,7 @@ impl RippledRpcClient {
         };
 
         let req_bytes = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
             self.path,
             host_header,
             body.len()
@@ -150,31 +187,32 @@ impl RippledRpcClient {
 
         const MAX_ATTEMPTS: u32 = 7;
         for attempt in 0..MAX_ATTEMPTS {
+            let pooled = self.pool.lock().ok().and_then(|mut g| g.pop());
+            let from_pool = pooled.is_some();
             let io_res = timeout(self.request_timeout, async {
-                let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
-                if let Some(connector) = &self.tls {
-                    let ssl = connector
-                        .configure()
-                        .map_err(|e| PitwallError::Tls(e.to_string()))?
-                        .into_ssl(&self.host)
-                        .map_err(|e| PitwallError::Tls(e.to_string()))?;
-                    let mut stream =
-                        SslStream::new(ssl, tcp).map_err(|e| PitwallError::Tls(e.to_string()))?;
-                    Pin::new(&mut stream)
-                        .connect()
-                        .await
-                        .map_err(|e| PitwallError::Tls(e.to_string()))?;
-                    exchange_http(&mut stream, req_bytes.as_bytes(), &body).await
-                } else {
-                    let mut stream = tcp;
-                    exchange_http(&mut stream, req_bytes.as_bytes(), &body).await
-                }
+                let mut stream = match pooled {
+                    Some(s) => s,
+                    None => self.open_stream().await?,
+                };
+                let (raw, keep_alive) = match &mut stream {
+                    PooledStream::Plain(s) => {
+                        exchange_http_keepalive(s, req_bytes.as_bytes(), &body).await?
+                    }
+                    PooledStream::Tls(s) => {
+                        exchange_http_keepalive(s.as_mut(), req_bytes.as_bytes(), &body).await?
+                    }
+                };
+                Ok::<_, PitwallError>((raw, keep_alive.then_some(stream)))
             })
             .await;
 
-            let raw_resp = match io_res {
-                Ok(Ok(bytes)) => bytes,
+            let (raw_resp, return_stream) = match io_res {
+                Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => {
+                    if from_pool && attempt + 1 < MAX_ATTEMPTS {
+                        // Pooled socket closed by peer; immediately retry on a fresh socket.
+                        continue;
+                    }
                     if attempt + 1 < MAX_ATTEMPTS {
                         let backoff_ms = 500u64 * (1u64 << attempt.min(4));
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -193,6 +231,15 @@ impl RippledRpcClient {
             };
 
             let status = parse_http_status(&raw_resp);
+            if let Some(stream) = return_stream {
+                if !matches!(status, Some(429 | 500..=599)) {
+                    if let Ok(mut g) = self.pool.lock() {
+                        if g.len() < 16 {
+                            g.push(stream);
+                        }
+                    }
+                }
+            }
             if matches!(status, Some(429 | 502 | 503 | 504)) && attempt + 1 < MAX_ATTEMPTS {
                 let backoff_ms = 1000u64 * (1u64 << attempt.min(4));
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -394,17 +441,102 @@ impl RippledRpcClient {
     }
 }
 
-async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
+async fn exchange_http_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     head: &[u8],
     body: &[u8],
-) -> Result<Vec<u8>, PitwallError> {
+) -> Result<(Vec<u8>, bool), PitwallError> {
     stream.write_all(head).await?;
     stream.write_all(body).await?;
     stream.flush().await?;
+
     let mut buf = Vec::with_capacity(16 * 1024);
+    let mut tmp = [0u8; 8192];
+    let sep = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(PitwallError::Rpc("unexpected EOF reading HTTP headers".into()));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let headers = std::str::from_utf8(&buf[..sep])
+        .map_err(|_| PitwallError::Rpc("non-UTF8 HTTP headers".into()))?;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut server_close = false;
+    for line in headers.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if k.eq_ignore_ascii_case("connection")
+                && v.to_ascii_lowercase().contains("close")
+            {
+                server_close = true;
+            }
+        }
+    }
+
+    let body_start = sep + 4;
+    if let Some(len) = content_length {
+        let total = body_start + len;
+        while buf.len() < total {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(PitwallError::Rpc("unexpected EOF reading HTTP body".into()));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        buf.truncate(total);
+        return Ok((buf, !server_close));
+    }
+    if is_chunked {
+        loop {
+            if chunked_complete(&buf[body_start..]) {
+                return Ok((buf, !server_close));
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(PitwallError::Rpc("unexpected EOF reading chunked body".into()));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
     stream.read_to_end(&mut buf).await?;
-    Ok(buf)
+    Ok((buf, false))
+}
+
+fn chunked_complete(body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let Some(rel_end) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(line) = std::str::from_utf8(&body[pos..pos + rel_end]) else {
+            return false;
+        };
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_str, 16) else {
+            return false;
+        };
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            return body[pos..].starts_with(b"\r\n");
+        }
+        if pos + chunk_len + 2 > body.len() {
+            return false;
+        }
+        pos += chunk_len + 2;
+    }
+    false
 }
 
 fn parse_http_status(raw: &[u8]) -> Option<u16> {
