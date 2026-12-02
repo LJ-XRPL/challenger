@@ -387,17 +387,11 @@ pub fn account_reserve_apply(view: &dyn ApplyView, sle: &STObject, owner_delta: 
         );
     }
     let raw_count = sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
-    let adjusted = if owner_delta >= 0 {
-        raw_count.saturating_add(owner_delta as u32)
-    } else {
-        raw_count.saturating_sub(owner_delta.unsigned_abs())
-    };
-    let hooked = if let Some(acct) = sle.get_account(&sf::ACCOUNT) {
-        view.owner_count_hook(&acct, adjusted)
-    } else {
-        adjusted
-    };
-    view.fees().account_reserve(hooked, 1)
+    let hooked = sle
+        .get_account(&sf::ACCOUNT)
+        .map_or(raw_count, |acct| view.owner_count_hook(&acct, raw_count));
+    view.fees()
+        .account_reserve(hooked.saturating_add_signed(owner_delta), 1)
 }
 
 /// Computes spendable XRP drops above reserve (`xrpLiquid`) from a [`ReadView`].
