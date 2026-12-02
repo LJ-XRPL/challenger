@@ -487,23 +487,75 @@ impl PitwallReplayer {
             if !outcome.matched && matches!(tx_type.as_str(), "Payment" | "OfferCreate") {
                 let hops = extract_book_hops(&tx_obj, &tx_type);
                 if !hops.is_empty() {
-                    let book_limit = ledger_state.len().clamp(8, 64);
+                    let domain_id = tx_obj.get_h256(&sf::DOMAIN_ID);
+                    let book_limit = ledger_state.len().clamp(16, 64);
                     let mut book_keys: Vec<Hash256> = Vec::new();
                     let mut added_any = false;
                     for (tp, tg) in &hops {
+                        // 1) Seed any live same-ledger BookDirectorys + Offers already in
+                        // `ledger_state` (created/modified by earlier txs in `seq` and thus
+                        // invisible to `book_offers` at `parent_seq`).
+                        if let (Some(tp_iss), Some(tg_iss)) =
+                            (json_issue_to_issue(tp), json_issue_to_issue(tg))
+                        {
+                            let book_base = xrpl_tx_engine::Keylet::book(&tp_iss, &tg_iss, domain_id);
+                            let book_end = xrpl_tx_engine::Keylet::next(&book_base).key;
+                            let dir_entries: Vec<(Hash256, Vec<u8>)> = ledger_state
+                                .iter()
+                                .filter_map(|(&k, v)| {
+                                    (k >= book_base.key && k < book_end)
+                                        .then(|| v.as_ref().map(|b| (k, b.clone())))
+                                        .flatten()
+                                })
+                                .collect();
+                            for (dir_k, dir_bytes) in dir_entries {
+                                if let std::collections::btree_map::Entry::Vacant(e) =
+                                    tx_pre_state.entry(dir_k)
+                                {
+                                    probed.insert(dir_k);
+                                    e.insert(dir_bytes.clone());
+                                    added_any = true;
+                                }
+                                if let Ok(dir_obj) = deserialize(&dir_bytes) {
+                                    if let Some(indexes) = dir_obj.get_vector256(&sf::INDEXES) {
+                                        for &offer_k in indexes {
+                                            if tx_pre_state.contains_key(&offer_k) {
+                                                continue;
+                                            }
+                                            match ledger_state.get(&offer_k) {
+                                                Some(Some(bytes)) => {
+                                                    probed.insert(offer_k);
+                                                    tx_pre_state.insert(offer_k, bytes.clone());
+                                                    added_any = true;
+                                                }
+                                                Some(None) => {}
+                                                None if !book_keys.contains(&offer_k) => {
+                                                    book_keys.push(offer_k);
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // 2) Seed up to 16 live top-of-book offers from `parent_seq`, skipping
+                        // offers deleted earlier in this ledger and reading modified ones from
+                        // `ledger_state` rather than overwriting with stale `parent_seq` bytes.
                         if let Ok(offers) = self
                             .rpc
                             .book_top_offer_keys(parent_seq, tp, tg, book_limit)
                             .await
                         {
-                            // Skip offers already in `tx_pre_state` or deleted earlier in this
-                            // ledger (`ledger_state.get(idx) == Some(None)`). For offers modified
-                            // earlier in this ledger, seed from `ledger_state` rather than
-                            // overwriting with stale `parent_seq` bytes.
-                            if let Some((idx, dir)) = offers.into_iter().find(|(idx, _)| {
-                                !tx_pre_state.contains_key(idx)
-                                    && !matches!(ledger_state.get(idx), Some(None))
-                            }) {
+                            let live_offers: Vec<_> = offers
+                                .into_iter()
+                                .filter(|(idx, _)| {
+                                    !tx_pre_state.contains_key(idx)
+                                        && !matches!(ledger_state.get(idx), Some(None))
+                                })
+                                .take(16)
+                                .collect();
+                            for (idx, dir) in live_offers {
                                 for k in std::iter::once(idx).chain(dir) {
                                     if tx_pre_state.contains_key(&k) {
                                         continue;
@@ -762,6 +814,26 @@ fn extract_affected_keys(meta: &STObject) -> (Vec<(Hash256, bool)>, Vec<Hash256>
         }
     }
     (out, extra_pre)
+}
+
+/// Converts a `rippled` JSON issue object (`{"currency":"XRP"}`, IOU, or MPT)
+/// into an [`xrpl_codec::Issue`].
+fn json_issue_to_issue(v: &serde_json::Value) -> Option<xrpl_codec::Issue> {
+    if let Some(mpt_hex) = v.get("mpt_issuance_id").and_then(|x| x.as_str()) {
+        let raw = hex::decode(mpt_hex).ok()?;
+        let arr: [u8; 24] = raw.try_into().ok()?;
+        return Some(xrpl_codec::Issue::Mpt { mpt_id: arr });
+    }
+    let cur = v.get("currency").and_then(|x| x.as_str())?;
+    if cur == "XRP" {
+        return Some(xrpl_codec::Issue::Xrp);
+    }
+    let currency: xrpl_codec::Currency = cur.parse().ok()?;
+    let issuer = v
+        .get("issuer")
+        .and_then(|x| x.as_str())
+        .and_then(|s| xrpl_crypto::AccountId::from_base58(s).ok())?;
+    Some(xrpl_codec::Issue::Iou { currency, issuer })
 }
 
 /// Extracts candidate `(taker_pays, taker_gets)` CLOB book hops from a `Payment`
