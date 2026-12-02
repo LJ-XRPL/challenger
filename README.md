@@ -2,8 +2,8 @@
 
 A Rust implementation of the XRP Ledger validator server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, the Bonneville flat-state engine, the Pitwall differential execution oracle, and the `challenger` validator binary that ties them together.
 
-> **Status: active alpha — running live on XRPL Devnet and Mainnet, not yet externally audited.**
-> Challenger has followed live XRPL Devnet (`xrpld-3.5.0-rc6`, 6,500+ contiguous ledgers over mutual TLS with 5/5 UNL agreement and `1–13 ms` closes) and **XRPL Mainnet** (running live on Mainnet P2P + 50 consecutive Mainnet ledgers / 2,185 real transactions verified **100.00% byte-for-byte** on `TER`, `TxMeta`, and post-state SLEs against `rippled` via [`xrpl-pitwall`](tools/xrpl-pitwall/README.md)). It has **not** yet had an external security audit; see [docs/STATUS.md](docs/STATUS.md) for exact verification scope and remaining items.
+> **Status: experimental alpha — not externally audited and not ready for production Mainnet keys or real funds.**
+> See [SECURITY.md](SECURITY.md) for security boundaries and [docs/STATUS.md](docs/STATUS.md) for the single source of truth on what is verified offline in this repository (workspace tests, `rippled` vectors, 136 E2E tests, and 62 committed [`xrpl-pitwall`](tools/xrpl-pitwall/README.md) golden fixtures including 10 Mainnet) versus open gaps.
 
 ## Try it
 
@@ -56,7 +56,7 @@ Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, 
 | [`xrpl-nodestore`](crates/xrpl-nodestore) | Content-addressed object store (memory and append-only file) and ledger persistence |
 | [`xrpl-overlay`](crates/xrpl-overlay) | Peer framing, protobuf wire codec, `XRPL/2.2` and `XRPL/2.3` handshake, TLS 1.2/1.3 transport, peer manager |
 | [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
-| [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 72 transaction types, invariant checks, the amendment table |
+| [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 78 transaction types, invariant checks, the amendment table |
 | [`xrpl-validator`](crates/xrpl-validator) | The `challenger` node binary: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
 | [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
 | [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
@@ -79,23 +79,23 @@ The four middle crates do not depend on each other. In particular consensus know
 
 ## What is verified vs. what is not there yet
 
-The short version of [docs/STATUS.md](docs/STATUS.md):
+[docs/STATUS.md](docs/STATUS.md) is the single source of truth for verification scope and known gaps. In short:
 
-- **Live XRPL Devnet & Mainnet verified (both outbound & inbound `rippled` TLS).** Challenger connects over mutual TLS (`XRPL/2.3`) to live `rippled` Devnet and Mainnet hubs, accepts inbound `xrpld-3.4.1` TLS 1.3 peer dials (`tls_finished_verified`), fetches validator lists, discovers peers via `mtENDPOINTS`, syncs & validates ledgers, closes ledgers independently (`1–13 ms`), and has passed live differential verification byte-for-byte (TER + `TxMeta` + post-state SLEs) against `rippled` on both Devnet and Mainnet (2,185/2,185 Mainnet txs across 50 consecutive ledgers) via `xrpl-pitwall`.
-- **Measured throughput:** `29.5 ms` hot-path close (`33,921 TPS`) / `32.1 ms` with NodeStore persist (`31,202 TPS`) on 1,000 Ed25519 Payment transactions (8 vCPU AMD EPYC, bit-for-bit identical ledger/state/tx hashes).
+- **Offline reproducible verification:** Workspace unit & integration tests, `rippled` crypto/codec/SHAMap vectors, 136 black-box E2E tests (`e2e/run_e2e.py --tier all`), and the committed `xrpl-pitwall` golden fixture corpus (62 fixtures, 10 Mainnet) verified offline via `cargo run -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures`.
+- **Measured local throughput:** `29.5 ms` hot-path close (`33,921 TPS`) / `32.1 ms` with NodeStore persist (`31,202 TPS`) on 1,000 Ed25519 Payment transactions (8 vCPU AMD EPYC, bit-for-bit identical ledger/state/tx hashes).
 - **18 JSON-RPC methods + RFC 6455 WebSocket RPC server** (`ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `ledger`, `ledger_closed`, `ledger_current`, `ledger_data`, `ledger_entry`, `tx`, `account_info`, `account_tx`, `account_objects`, `account_lines`, `book_offers`, `submit`, `feature`, plus `GET /ws` with `subscribe` `ledgerClosed` events), real-time SSE telemetry (`GET /api/events`), interactive dashboard (`GET /dashboard`), and Prometheus metrics (`GET /metrics`). Path-finding RPC is not yet implemented.
-- **Live fee queue & `fee` RPC** aligned with Mainnet `rippled` (`reference_level=256`, `median_level=128000`, `median_fee=5000` drops).
 - **Bonneville + FileNodeStore:** State objects go to `xrpl-bonneville`; the transaction tree uses the local append-only log (`nodes.log`). A `rippled` NuDB or RocksDB directory is not opened.
-- **HTTP security:** Read/write timeouts and a 64-connection cap are enforced; no password on the HTTP port. Admin methods require the client IP to be on the allowlist (loopback-only by default; empty list denies all). No external security audit yet.
+- **Security:** Read/write timeouts and a 64-connection cap are enforced; no password on the HTTP port. Admin methods require the client IP to be on the allowlist (loopback-only by default; empty list denies all). No external security audit yet; see [SECURITY.md](SECURITY.md).
 
 ## Verify it yourself
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace                 # 332 tests
-cargo build -p xrpl-validator
-python3 e2e/run_e2e.py --tier all -v   # 136 black-box tests, about 12 minutes
+cargo test --workspace --locked
+cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures
+cargo build --locked -p xrpl-validator
+python3 e2e/run_e2e.py --tier all --bin target/debug/challenger -v
 ```
 
 The end-to-end suite drives the compiled binary only through its config file, HTTP port and peer port, using an independent Python implementation of the codec and crypto. It needs `python3` with the `cryptography` package. [docs/TESTING.md](docs/TESTING.md) explains what each layer covers and what is not tested.

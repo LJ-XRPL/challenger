@@ -172,10 +172,11 @@ class ValidatorNodeConfig:
     ips_fixed: list[tuple[str, int]] = field(default_factory=list)
     ips: list[tuple[str, int]] = field(default_factory=list)
     amendments: list[tuple[str, str]] = field(default_factory=list)
-    node_db_type: str = "NuDB"
+    node_db_type: str = "bonneville"
     online_delete: int = 512
     advisory_delete: int = 0
     ssl_verify: int = 0
+    peer_tls: str = "plain"
     standalone: bool = False
     start_fresh: bool = True
     quorum: int | None = None
@@ -267,6 +268,9 @@ class ValidatorNodeConfig:
                 "",
             ]
         )
+
+        if "peer_tls" not in self.extra_sections:
+            lines.extend(["[peer_tls]", self.peer_tls, ""])
 
         if self.validation_seed:
             lines.extend(["[validation_seed]", self.validation_seed, ""])

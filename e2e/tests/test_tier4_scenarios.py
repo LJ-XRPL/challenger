@@ -700,7 +700,8 @@ class TestTier4Scenarios(E2ELiveTestCase):
                 },
                 [(s1.classic_address, s1), (s2.classic_address, s2)],
             )
-            self.assertEqual(vtx_esc_a["meta"]["TransactionResult"], "tesSUCCESS")
+            meta_a = vtx_esc_a.get("meta") or vtx_esc_a.get("metaData") or {}
+            self.assertEqual(meta_a["TransactionResult"], "tesSUCCESS")
             total_fees += 30
 
             cur_b = int(rpc.ledger(ledger_index="validated")["ledger"].get("close_time", 0))
@@ -722,7 +723,8 @@ class TestTier4Scenarios(E2ELiveTestCase):
                 },
                 reg_key,
             )
-            self.assertEqual(vtx_esc_b["meta"]["TransactionResult"], "tesSUCCESS")
+            meta_b = vtx_esc_b.get("meta") or vtx_esc_b.get("metaData") or {}
+            self.assertEqual(meta_b["TransactionResult"], "tesSUCCESS")
             total_fees += 10
 
             # Reusing t1 -> tefNO_TICKET

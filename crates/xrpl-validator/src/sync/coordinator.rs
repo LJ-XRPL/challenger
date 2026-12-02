@@ -498,8 +498,7 @@ type ExtBaseKey = (u8, [u8; 32], [u8; 32]);
 /// re-lock `FlatState` or re-walk Bonneville's arena for already-checked subtrees.
 fn wrap_external_base_with_cache(ext: &xrpl_shamap::ExternalBase) -> xrpl_shamap::ExternalBase {
     let ext = Arc::clone(ext);
-    let cache: std::sync::Mutex<HashMap<ExtBaseKey, bool>> =
-        std::sync::Mutex::new(HashMap::new());
+    let cache: std::sync::Mutex<HashMap<ExtBaseKey, bool>> = std::sync::Mutex::new(HashMap::new());
     Arc::new(move |depth: u8, path: &[u8; 32], hash: &[u8; 32]| {
         let key = (depth, *path, *hash);
         if let Ok(guard) = cache.lock() {

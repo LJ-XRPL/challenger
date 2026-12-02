@@ -2432,10 +2432,8 @@ mod tests {
 
         // 1. Exact bit-for-bit Merkle root equivalence against reference SHAMap across
         //    multi-level parallel updates, inserts, and deletes.
-        let eq_dir = std::env::temp_dir().join(format!(
-            "bonneville-opt1-equiv-{}",
-            std::process::id()
-        ));
+        let eq_dir =
+            std::env::temp_dir().join(format!("bonneville-opt1-equiv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&eq_dir);
         let mut eq_cfg = FlatStateConfig::new(&eq_dir);
         eq_cfg.sync = SyncMode::Never;
@@ -2452,9 +2450,7 @@ mod tests {
         for (k, v) in &base_items {
             reference.insert(*k, v.clone()).unwrap();
         }
-        let r0 = eq_st
-            .bulk_load(1, &[], base_items.iter().cloned())
-            .unwrap();
+        let r0 = eq_st.bulk_load(1, &[], base_items.iter().cloned()).unwrap();
         assert_eq!(r0, reference.root_hash());
 
         for step in 0..6u32 {
@@ -2498,10 +2494,8 @@ mod tests {
 
         // 2. Realistic Mainnet-like delta timing benchmark (50k objects, retention full,
         //    HashIndexMode::Full, 150 state changes per ledger, RecordCache warmed).
-        let bench_dir = std::env::temp_dir().join(format!(
-            "bonneville-opt1-bench-{}",
-            std::process::id()
-        ));
+        let bench_dir =
+            std::env::temp_dir().join(format!("bonneville-opt1-bench-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&bench_dir);
         let mut cfg = FlatStateConfig::new(&bench_dir);
         cfg.sync = SyncMode::Never;
@@ -2521,7 +2515,10 @@ mod tests {
             let mut changes = Vec::with_capacity(150);
             for j in 0..120u64 {
                 let idx = ((step as u64 * 997 + j * 31) % n_base) as usize;
-                changes.push((items[idx].0, Some(vec![(step as u8).wrapping_add(j as u8); 200])));
+                changes.push((
+                    items[idx].0,
+                    Some(vec![(step as u8).wrapping_add(j as u8); 200]),
+                ));
             }
             for j in 0..20u64 {
                 let k = det_key(1_000_000 + step as u64 * 100 + j);

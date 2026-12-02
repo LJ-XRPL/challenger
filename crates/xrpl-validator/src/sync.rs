@@ -1057,7 +1057,8 @@ impl SyncEngine {
                     Err(e) => {
                         warn!(%hash, error = %e, "ignoring malformed LiBase response");
                         self.stalled_peers.insert(peer_id, now_ms);
-                        self.peer_model.record_reply(peer_id, 100, 0, 1, true, false);
+                        self.peer_model
+                            .record_reply(peer_id, 100, 0, 1, true, false);
                         self.send_base_request(hash, now_ms, overlay).await;
                         return Ok(None);
                     }
@@ -1465,7 +1466,10 @@ impl SyncEngine {
     ) {
         let acq = self.alloc_acq();
         let (base, external_base) = if ledger_mgr.uses_bonneville_only_state() {
-            (None, Self::bonneville_external_base(ledger_mgr, header.ledger_seq))
+            (
+                None,
+                Self::bonneville_external_base(ledger_mgr, header.ledger_seq),
+            )
         } else {
             let base = ledger_mgr
                 .resident_base_state(header.ledger_seq)
@@ -1626,8 +1630,7 @@ impl SyncEngine {
             .filter_map(|(&peer, slot)| {
                 let elapsed = now_ms.saturating_sub(slot.sent_ms);
                 let timeout = self.peer_model.slot_timeout_ms(peer, slot.kind.stall_ms());
-                (slot.state == PeerSlotState::Sent && elapsed >= timeout)
-                    .then_some((peer, elapsed))
+                (slot.state == PeerSlotState::Sent && elapsed >= timeout).then_some((peer, elapsed))
             })
             .collect();
         for (peer, elapsed) in expired_base {
@@ -2072,7 +2075,13 @@ impl SyncEngine {
                     ..
                 } = &entry.stage
                 {
-                    Some((h, *acq, header.ledger_seq, *has_state_base, entry.is_backfill))
+                    Some((
+                        h,
+                        *acq,
+                        header.ledger_seq,
+                        *has_state_base,
+                        entry.is_backfill,
+                    ))
                 } else {
                     None
                 }
@@ -3122,7 +3131,9 @@ mod tests {
             },
         );
         // Bulk lane is occupied, but fast LiBase lane is still free for this peer.
-        assert!(sync.ordered_free_peers(&peers, Some(100), false, false).is_empty());
+        assert!(sync
+            .ordered_free_peers(&peers, Some(100), false, false)
+            .is_empty());
         assert_eq!(
             sync.ordered_free_peers(&peers, Some(100), true, false),
             vec![peer_id]
@@ -3628,7 +3639,8 @@ mod tests {
             assert!(!map.is_empty(), "expected local source probes");
             for (h, &count) in map.iter() {
                 assert_eq!(
-                    count, 1,
+                    count,
+                    1,
                     "hash {:02x?} was probed {count} times in local source instead of once",
                     &h[..4]
                 );
@@ -3727,8 +3739,7 @@ mod tests {
 
         // Counting ExternalBase backed by `base_map`.
         type ProbeKey = (u8, [u8; 32], [u8; 32]);
-        let ext_probes: Arc<Mutex<HashMap<ProbeKey, usize>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let ext_probes: Arc<Mutex<HashMap<ProbeKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
         let ext_probes_ref = Arc::clone(&ext_probes);
         let base_arc = Arc::new(base_map);
         let external_base: xrpl_shamap::ExternalBase =
@@ -3779,7 +3790,11 @@ mod tests {
                 break batches.remove(0);
             }
         };
-        assert_eq!(first_batch.ids.len(), 1, "unchanged branch 1 must be pruned");
+        assert_eq!(
+            first_batch.ids.len(),
+            1,
+            "unchanged branch 1 must be pruned"
+        );
 
         // Reply 1: send depth-1 inner node for branch 0 (query_depth = 0).
         // 14 of its 16 children match `external_base`; only 0x00 and 0x01 remain missing.
@@ -3920,8 +3935,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bonneville_external_base_prunes_same_seq_and_historical_backfill_without_full_hydration()
-    {
+    async fn bonneville_external_base_prunes_same_seq_and_historical_backfill_without_full_hydration(
+    ) {
         use std::time::Duration;
         use xrpl_shamap::SHAMapNodeID;
 
@@ -3973,7 +3988,9 @@ mod tests {
         let mut fork_state = snap3.state_map.snapshot();
         let mut fork_key = [0xAB; 32];
         fork_key[0] = 0xF0;
-        fork_state.insert(fork_key, vec![0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        fork_state
+            .insert(fork_key, vec![0xDE, 0xAD, 0xBE, 0xEF])
+            .unwrap();
         fork_state.set_immutable();
 
         let mut fork_hdr = cur_hdr.clone();

@@ -1189,7 +1189,10 @@ mod tests {
         std::fs::write(&ckpt_path, &bad_magic).unwrap();
         let fs = FlatState::open(cfg.clone()).unwrap();
         assert!(fs.recovery_report().rebuilt_from_log);
-        assert_eq!((fs.latest_seq(), fs.root_hash()), (expected_seq, expected_root));
+        assert_eq!(
+            (fs.latest_seq(), fs.root_hash()),
+            (expected_seq, expected_root)
+        );
         assert_eq!(collect_state(&fs), expected);
         drop(fs);
 
@@ -1200,7 +1203,10 @@ mod tests {
         std::fs::write(&ckpt_path, &bad_chunk).unwrap();
         let fs = FlatState::open(cfg.clone()).unwrap();
         assert!(fs.recovery_report().rebuilt_from_log);
-        assert_eq!((fs.latest_seq(), fs.root_hash()), (expected_seq, expected_root));
+        assert_eq!(
+            (fs.latest_seq(), fs.root_hash()),
+            (expected_seq, expected_root)
+        );
         assert_eq!(collect_state(&fs), expected);
         drop(fs);
 
@@ -1211,7 +1217,10 @@ mod tests {
         std::fs::write(&ckpt_path, &bad_end).unwrap();
         let fs = FlatState::open(cfg.clone()).unwrap();
         assert!(fs.recovery_report().rebuilt_from_log);
-        assert_eq!((fs.latest_seq(), fs.root_hash()), (expected_seq, expected_root));
+        assert_eq!(
+            (fs.latest_seq(), fs.root_hash()),
+            (expected_seq, expected_root)
+        );
         assert_eq!(collect_state(&fs), expected);
         drop(fs);
 
@@ -1223,7 +1232,10 @@ mod tests {
         drop(f);
         let fs = FlatState::open(cfg).unwrap();
         assert!(fs.recovery_report().rebuilt_from_log);
-        assert_eq!((fs.latest_seq(), fs.root_hash()), (expected_seq, expected_root));
+        assert_eq!(
+            (fs.latest_seq(), fs.root_hash()),
+            (expected_seq, expected_root)
+        );
         assert_eq!(collect_state(&fs), expected);
     }
 

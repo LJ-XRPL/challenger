@@ -602,7 +602,14 @@ impl Transactor for TrustSet {
                     let _ = adjust_owner_count(ctx.view, &acct, -1)?;
                     adjust_owner_count_sponsored(ctx.view, &acct, Some(&sp), 1)?;
                     if let Some(mut rs) = ctx.view.peek(&line_keylet)? {
-                        rs.set_account(if b_high { sf::HIGH_SPONSOR } else { sf::LOW_SPONSOR }, sp)?;
+                        rs.set_account(
+                            if b_high {
+                                sf::HIGH_SPONSOR
+                            } else {
+                                sf::LOW_SPONSOR
+                            },
+                            sp,
+                        )?;
                         ctx.view.update(line_keylet.key, rs)?;
                     }
                 }

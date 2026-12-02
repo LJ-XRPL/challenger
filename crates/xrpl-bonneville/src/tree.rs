@@ -328,9 +328,7 @@ impl Arena {
                     None => Slot::Empty,
                 },
                 Some(el) => {
-                    let (hit, ek) = op
-                        .hit
-                        .expect("op reaching a leaf carries the leaf's key");
+                    let (hit, ek) = op.hit.expect("op reaching a leaf carries the leaf's key");
                     debug_assert_eq!(hit, el, "op was resolved against a different leaf");
                     if ek == op.key {
                         out.garbage_leaf.push(el);

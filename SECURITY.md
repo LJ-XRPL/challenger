@@ -29,7 +29,7 @@ Defects in this repository, including:
 - signature, multisign, or key-derivation bugs
 - overlay handshake or framing bugs that bypass peer authentication
 - JSON-RPC or dashboard bugs that allow unintended submission or disclosure, beyond the missing authentication already documented in [docs/STATUS.md](docs/STATUS.md)
-- secret material left in logs, config written by `xrpl-validator init`, or crash output
+- secret material left in logs, config written by `challenger init`, or crash output
 
 The HTTP server does not authenticate clients and does not apply the `admin` allow-list. That is a known gap, not a new finding, as long as the report does not show a worse consequence than "anyone who can reach the port can call `submit`". A report that shows a further issue (for example, memory corruption or key disclosure) is in scope.
 

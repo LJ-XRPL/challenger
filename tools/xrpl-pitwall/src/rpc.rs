@@ -458,7 +458,9 @@ async fn exchange_http_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Err(PitwallError::Rpc("unexpected EOF reading HTTP headers".into()));
+            return Err(PitwallError::Rpc(
+                "unexpected EOF reading HTTP headers".into(),
+            ));
         }
         buf.extend_from_slice(&tmp[..n]);
     };
@@ -504,7 +506,9 @@ async fn exchange_http_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
             }
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                return Err(PitwallError::Rpc("unexpected EOF reading chunked body".into()));
+                return Err(PitwallError::Rpc(
+                    "unexpected EOF reading chunked body".into(),
+                ));
             }
             buf.extend_from_slice(&tmp[..n]);
         }

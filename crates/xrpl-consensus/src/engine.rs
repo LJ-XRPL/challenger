@@ -3040,16 +3040,16 @@ mod tests {
         let acts_l2 = engine.on_ledger_acquired(105, 5_000, l2.clone());
         assert_eq!(engine.mode(), ConsensusMode::WrongLedger);
         assert_eq!(engine.prev_ledger().ledger_seq, 10);
-        assert!(acts_l2
-            .iter()
-            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l2.hash256())));
+        assert!(acts_l2.iter().any(
+            |a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l2.hash256())
+        ));
 
         // Now l3 arrives quickly (tiny delta from l2): exits WrongLedger -> SwitchedLedger.
         let acts_l3 = engine.on_ledger_acquired(106, 6_000, l3.clone());
         assert_eq!(engine.mode(), ConsensusMode::SwitchedLedger);
         assert_eq!(engine.prev_ledger().ledger_seq, 11);
-        assert!(acts_l3
-            .iter()
-            .any(|a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l3.hash256())));
+        assert!(acts_l3.iter().any(
+            |a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l3.hash256())
+        ));
     }
 }

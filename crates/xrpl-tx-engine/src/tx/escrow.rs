@@ -5,8 +5,7 @@
 //! `Condition.cpp`, `Fulfillment.cpp`, `PreimageSha256.h`, and `utils.h`.
 
 use xrpl_codec::{
-    sf, Currency, Issue, LedgerEntryType, STAmount, STObject, K_MAX_MP_TOKEN_AMOUNT,
-    K_MAX_NATIVE_N,
+    sf, Currency, Issue, LedgerEntryType, STAmount, STObject, K_MAX_MP_TOKEN_AMOUNT, K_MAX_NATIVE_N,
 };
 use xrpl_crypto::AccountId;
 
@@ -24,7 +23,9 @@ use crate::ter::TER;
 use crate::transactor::{
     default_base_fee, ApplyContext, PreclaimContext, PreflightContext, Transactor,
 };
-use crate::tx::lending_assets::{self, can_transfer, mptoken_holder_create, require_auth, AuthType};
+use crate::tx::lending_assets::{
+    self, can_transfer, mptoken_holder_create, require_auth, AuthType,
+};
 use crate::tx::sponsor::{
     adjust_owner_count_sponsored, check_new_object_reserve_with_delta, effective_tx_reserve_sponsor,
 };
@@ -492,7 +493,8 @@ fn can_add_iou(a: &STAmount, b: &STAmount) -> bool {
         issuer: AccountId::NO_ACCOUNT,
     };
     let check = || -> Result<bool, xrpl_codec::CodecError> {
-        let one = STAmount::iou_from_u64(1, 0, false, Currency::NO_CURRENCY, AccountId::NO_ACCOUNT)?;
+        let one =
+            STAmount::iou_from_u64(1, 0, false, Currency::NO_CURRENCY, AccountId::NO_ACCOUNT)?;
         let max_loss =
             STAmount::iou_from_u64(1, -4, false, Currency::NO_CURRENCY, AccountId::NO_ACCOUNT)?;
         let lhs = a.sub(b)?.add(b)?.div(a, Some(no_issue))?.sub(&one)?;
@@ -567,7 +569,9 @@ fn escrow_lock_preclaim(
             let Some(iss_sle) = view.read(&iss_k)? else {
                 return Ok(TER::TecObjectNotFound);
             };
-            if !iss_sle.is_flag(LSF_MPT_CAN_ESCROW) || iss_sle.get_account(&sf::ISSUER) != Some(issuer) {
+            if !iss_sle.is_flag(LSF_MPT_CAN_ESCROW)
+                || iss_sle.get_account(&sf::ISSUER) != Some(issuer)
+            {
                 return Ok(TER::TecNoPermission);
             }
             if !view.exists(&Keylet::mptoken(&iss_k.key, account))? {
@@ -1894,11 +1898,15 @@ mod tests {
             let (alice_pk, alice_sk, alice) = kp(2);
             let (_, _, bob) = kp(3);
             let usd = Currency::from_iso("USD").unwrap();
-            let mut v = make_view(&[(issuer, 100 * XRP), (alice, 100 * XRP), (bob, 100 * XRP)], 10);
+            let mut v = make_view(
+                &[(issuer, 100 * XRP), (alice, 100 * XRP), (bob, 100 * XRP)],
+                10,
+            );
 
             // Set lsfAllowTrustLineLocking + TransferRate = 1.1 on issuer.
             modify_sle(&mut v, &Keylet::account(&issuer), |iss| {
-                iss.set_u32(sf::FLAGS, LSF_ALLOW_TRUST_LINE_LOCKING).unwrap();
+                iss.set_u32(sf::FLAGS, LSF_ALLOW_TRUST_LINE_LOCKING)
+                    .unwrap();
                 iss.set_u32(sf::TRANSFER_RATE, 1_100_000_000).unwrap();
             });
 
@@ -1980,7 +1988,8 @@ mod tests {
                 10,
             );
             modify_sle(&mut v, &Keylet::account(&issuer), |iss| {
-                iss.set_u32(sf::FLAGS, LSF_ALLOW_TRUST_LINE_LOCKING).unwrap();
+                iss.set_u32(sf::FLAGS, LSF_ALLOW_TRUST_LINE_LOCKING)
+                    .unwrap();
                 iss.set_u32(sf::TRANSFER_RATE, 1_200_000_000).unwrap(); // 20% at create
             });
 
@@ -2066,7 +2075,10 @@ mod tests {
             let (_, _, issuer) = kp(1);
             let (alice_pk, alice_sk, alice) = kp(2);
             let (bob_pk, bob_sk, bob) = kp(3);
-            let mut v = make_view(&[(issuer, 100 * XRP), (alice, 100 * XRP), (bob, 100 * XRP)], 10);
+            let mut v = make_view(
+                &[(issuer, 100 * XRP), (alice, 100 * XRP), (bob, 100 * XRP)],
+                10,
+            );
 
             let mut mpt_id = [0u8; 24];
             mpt_id[0..4].copy_from_slice(&1u32.to_be_bytes());
@@ -2109,7 +2121,10 @@ mod tests {
             tx.set_amount(sf::AMOUNT, STAmount::mpt(110, false, mpt_id).unwrap())
                 .unwrap();
             tx.set_u32(sf::FINISH_AFTER, 20).unwrap();
-            assert_eq!(run(&mut v, tx.clone(), &alice_pk, &alice_sk), TER::TecNoAuth);
+            assert_eq!(
+                run(&mut v, tx.clone(), &alice_pk, &alice_sk),
+                TER::TecNoAuth
+            );
 
             // Enable LSF_MPT_CAN_TRANSFER and create escrow of 110 MPT.
             modify_sle(&mut v, &iss_k, |iss_sle| {

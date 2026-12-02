@@ -18,10 +18,10 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
     ports:
-      # RPC & Dashboard strictly bound to host loopback (use Tailscale Serve / SSH tunnel)
+      # Safe default: loopback-only RPC & peer ports.
+      # To join a network explicitly, override command with `--load --net` and expose peer port.
       - "127.0.0.1:5095:5095"
-      # Native XRPL mutual-TLS P2P peer port
-      - "51295:51295"
+      - "127.0.0.1:51235:51235"
     volumes:
       - ${CHALLENGER_DATA_DIR:-./data}:/data:rw
-    command: ["--conf", "/data/xrpld.cfg", "--load", "--net", "--fg"]
+    command: ["--conf", "/data/xrpld.cfg", "--standalone", "--fg"]

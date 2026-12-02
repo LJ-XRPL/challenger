@@ -1,12 +1,19 @@
 # Status
 
-Verified against this repository's workspace tests, `rippled` test vectors, local multi-node TLS clusters, **live XRPL Devnet (`xrpld-3.5.0-rc6`)**, and **live XRPL Mainnet differential execution (`xrpl-pitwall`)**. On Devnet (2026-11-29), `challenger` synced and validated 6,500+ contiguous ledgers over mutual TLS with 5/5 UNL agreement and closed ledgers independently in `1–13 ms`. On Mainnet (2026-11-29), `xrpl-pitwall` differential-replayed 50 consecutive live Mainnet ledgers (`#108,656,336`–`#108,656,385`, **2,185 transactions** including `Batch` + multi-hop DEX/AMM arbitrage, `OfferCreate` with `OfferSequence`, `NFToken*`, `OracleSet`, `CheckCreate`, `TrustSet`, `TicketCreate`) with **2,185/2,185 (100.00%)** exact byte-for-byte `TER`, `TxMeta`, and post-state SLE parity against `rippled` (after catching and fixing an `OfferCreate` + `OfferSequence` reserve-hook edge case on `#108,656,359`). There has been no external security audit; not yet recommended for production Mainnet validator keys or real funds.
+This document is the single source of truth for what is verified offline from this repository versus what remains unverified. Challenger is experimental software and has **not** had an external security audit; it is not ready for production Mainnet validator keys or real funds. See [SECURITY.md](../SECURITY.md).
+
+Offline verification reproducible directly from a clean checkout:
+- Workspace quality gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `cargo doc --workspace --no-deps`).
+- Committed `xrpl-pitwall` golden fixture corpus (**62 committed fixtures, 10 Mainnet**) verified offline with `cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures`.
+- End-to-end black-box suite (`python3 e2e/run_e2e.py --tier all --bin target/debug/challenger`): 22 harness self-tests + 114 live local-cluster tests (136 total).
+
+*(Note: historical live Devnet peering runs and multi-ledger Mainnet `xrpl-pitwall` follow sessions are not yet packaged as an offline corpus in this repository and should be treated as unreproduced until a packaged corpus with SHA256SUMS is committed.)*
 
 **Measured local benchmark (release, 8 vCPU AMD EPYC Genoa, 1,000 Ed25519 Payment txs):** `29.48 ms` hot-path `close_only` (**33,921 TPS**) / `32.05 ms` including NodeStore persist (**31,202 TPS**), bit-for-bit identical ledger, state, and transaction hashes against serial execution.
 
 ## What is implemented
 
-Eight crates, workspace edition 2021, version `0.1.0`. The composition binary is `xrpl-validator`.
+14 workspace crates (plus 3 excluded crates: `bench`, `crates/xrpl-light-wasm`, `crates/xrpl-light-ffi`), workspace edition 2021, `rust-version = "1.89"`, version `0.1.0`. The node binary is `challenger` (from the `xrpl-validator` crate).
 
 ### `xrpl-crypto`
 
@@ -55,8 +62,8 @@ The node process (`crates/xrpl-validator/src/main.rs`, `src/node.rs`):
 - Overlay plus consensus loop, signed validations, flag-ledger amendment voting, and a sync engine that can fetch a ledger or tx-set by hash from already-connected peers and backfill missing ancestors (`src/sync.rs`).
 - JSON-RPC (HTTP `POST /`) and RFC 6455 WebSocket RPC (`GET /ws` & `GET /` with `Upgrade: websocket`, including `subscribe`/`unsubscribe` for `streams: ["ledger"]` `ledgerClosed` events) on `[port_rpc_admin_local]`: 18 methods (`ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `ledger`, `ledger_closed`, `ledger_current`, `ledger_data`, `ledger_entry`, `tx`, `account_info`, `account_tx`, `account_objects`, `account_lines`, `book_offers`, `submit`, `feature`; `ValidatorHandle::call_rpc` in `src/node.rs`). `ledger_data` refuses an open ledger. There is no `sign` or path-finding RPC method.
 - On that same HTTP port: `GET /` and `GET /dashboard` (HTML), `GET /api/telemetry`, `GET /api/events` (real-time SSE stream), `GET /metrics` (`src/rpc.rs`).
-- `xrpl-validator init` writes a config and key material for one node or a local mesh (`src/init.rs`).
-- `xrpl-validator peer-probe <host:port>` dials one peer over TLS with a throwaway node key, listens, and reports the handshake, message counts, decode errors, and signature checks (`src/probe.rs`). It is a diagnostic. It does not sync, relay, or submit.
+- `challenger init` writes a config and key material for one node or a local mesh (`src/init.rs`).
+- `challenger peer-probe <host:port>` dials one peer over TLS with a throwaway node key, listens, and reports the handshake, message counts, decode errors, and signature checks (`src/probe.rs`). It is a diagnostic. It does not sync, relay, or submit.
 
 Outbound peers are the addresses in `[ips]` and `[ips_fixed]`, redialed by `run_peer_connector`. When the node is not standalone, an `mtENDPOINTS` version 2 message from a connected peer can add up to 32 more addresses (`handle_peer_message` in `src/node.rs`).
 
@@ -66,18 +73,19 @@ The following matrix combines workspace tests, `rippled` vectors, live Devnet & 
 
 | Check | What it covers |
 |---|---|
-| `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo doc --workspace --no-deps` | Workspace quality gate. Over 320 Rust tests. |
+| `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `cargo doc --workspace --no-deps` | Workspace quality gate (enforced in `.github/workflows/ci.yml`). |
+| `cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures` | Offline golden conformance corpus: 62 committed fixtures (10 Mainnet). |
 | `crates/xrpl-crypto/tests/rippled_vectors.rs`, `crates/xrpl-codec/tests/rippled_vectors.rs`, `crates/xrpl-shamap/tests/rippled_vectors.rs` | Vectors the test files attribute to `rippled` unit tests (hashes, keys, canonical DER, SHAMap cumulative hashes, ledger header). Not a live `rippled` process. |
 | `crates/xrpl-tx-engine/tests/foundation_vectors.rs` | The 96 amendment names and `sha512_half` ids match `fixtures/mainnet-features.txt` and `fixtures/xrpld.cfg`. |
 | `crates/xrpl-consensus/tests/multi_validator.rs` | In-process multi-validator RCPA, including avalanche and wrong-ledger recovery signals. |
 | `crates/xrpl-overlay/tests/tls_overlay.rs` | The OpenSSL transport against peers written with the `openssl` crate directly: TLS 1.0 and 1.1 refused, TLS 1.2 and 1.3 accepted, plaintext refused in `Tls` mode, and `Session-Signature` rejected when it covers anything but the Finished-message cookie of that session (inbound, outbound, and through a TLS-terminating proxy). |
 | `crates/xrpl-validator/tests/validator_cluster.rs` | Several processes of this binary: standalone submit, five-node agreement, restart, fork recovery, flag-ledger votes, TLS between these nodes. |
-| `python3 e2e/run_e2e.py --tier all` | 22 harness self-tests plus 114 live tests (tiers 1–4) against `target/debug/xrpl-validator`. Opaque-box only. Roughly 12 minutes. |
-| `xrpl-validator peer-probe`, verified live against testnet and devnet on 2026-11-28 | One outbound TLS peer connection per network to a public `rippled` hub, 200 seconds each. Handshake, keepalive, decoding of relayed traffic, and signature checks on it. Details and limits under gap (a). |
+| `python3 e2e/run_e2e.py --tier all --bin target/debug/challenger` | 22 harness self-tests plus 114 live tests (tiers 1–4) against `target/debug/challenger`. Opaque-box only. Roughly 12 minutes. |
+| `challenger peer-probe`, verified live against testnet and devnet on 2026-11-28 | One outbound TLS peer connection per network to a public `rippled` hub, 200 seconds each. Handshake, keepalive, decoding of relayed traffic, and signature checks on it. Details and limits under gap (a). |
 
 ## What has not been verified
 
-- Multi-day/multi-month Mainnet validator operation and Mainnet network partitions/disputes (50 consecutive live Mainnet ledgers / 2,185 txs have been differential-verified byte-for-byte via `xrpl-pitwall`, and `challenger-light` runs live against Mainnet hubs).
+- Multi-day/multi-month Mainnet validator operation and Mainnet network partitions/disputes (reproducible offline Pitwall coverage is currently the 62 committed golden fixtures, 10 Mainnet; multi-ledger live Mainnet runs are not yet packaged in the repository).
 - TLS 1.2 against `rippled` (live outbound & inbound sessions negotiated TLS 1.3) and LZ4-compressed overlay frames from `rippled`.
 - Path-finding RPC (`ripple_path_find` / `path_find`) and admin/signing RPCs beyond the 18 implemented JSON-RPC + WebSocket methods.
 - Opening a `rippled` NuDB or RocksDB directory (Challenger uses `xrpl-bonneville` for state objects and `FileNodeStore` for the transaction tree).
@@ -141,8 +149,8 @@ To repeat the run:
 
 ```bash
 cargo build -p xrpl-validator
-target/debug/xrpl-validator peer-probe s.altnet.rippletest.net:51235 --network-id 1 --seconds 200
-target/debug/xrpl-validator peer-probe s.devnet.rippletest.net:51235 --network-id 2 --seconds 200
+target/debug/challenger peer-probe s.altnet.rippletest.net:51235 --network-id 1 --seconds 200
+target/debug/challenger peer-probe s.devnet.rippletest.net:51235 --network-id 2 --seconds 200
 ```
 
 ### (b) Validator list fetch and manifests — present, tested locally only

@@ -326,7 +326,9 @@ fn round_to_posterior_vault_scale(
     };
     let posterior = total.add_round(Number::from_amount(&amount), NEAREST)?;
     let scale = match vault_version(vault) {
-        VaultVersion::Legacy | VaultVersion::CashBasis => rails::scale_of(posterior, asset, NEAREST)?,
+        VaultVersion::Legacy | VaultVersion::CashBasis => {
+            rails::scale_of(posterior, asset, NEAREST)?
+        }
         VaultVersion::FixedPrecision => {
             rails::live_scale(posterior, asset, rails::fixed_base_scale(vault)?)?
         }

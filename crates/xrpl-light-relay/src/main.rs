@@ -958,12 +958,23 @@ struct ClientSlotGuard {
 impl ClientSlotGuard {
     fn try_acquire(state: Arc<AppState>) -> Option<Self> {
         let max = state.config.max_clients;
-        let prev = state
-            .active_clients
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < max).then_some(cur + 1)
-            })
-            .ok()?;
+        let prev = {
+            let mut cur = state.active_clients.load(Ordering::Acquire);
+            loop {
+                if cur >= max {
+                    return None;
+                }
+                match state.active_clients.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(prev) => break prev,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         let active = prev + 1;
         if let Ok(json) = serde_json::to_string(&ServerMsg::Clients { active }) {
             let _ = state.broadcast_tx.send(BroadcastItem::Text(Arc::new(json)));

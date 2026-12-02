@@ -359,7 +359,8 @@ async fn main() {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
-                match xrpl_overlay::http::fetch_https_body(&st.config.unl_url, MAX_UNL_BYTES).await {
+                match xrpl_overlay::http::fetch_https_body(&st.config.unl_url, MAX_UNL_BYTES).await
+                {
                     Ok(body) => {
                         let now = ripple_epoch_now();
                         match st.verifier.write().await.ingest_unl(&body, now) {

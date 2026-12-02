@@ -2247,16 +2247,23 @@ impl LedgerManager {
 
         if let Some(tx_store) = &self.tx_store {
             let dir = tx_store.dir();
-            let (bonn_objects, bonn_disk_bytes, cache_hits, cache_misses, cache_len, cache_capacity) =
-                self.flat
-                    .as_ref()
-                    .and_then(|f| f.lock().ok())
-                    .map(|g| {
-                        let s = g.stats();
-                        let (hits, misses, len, cap) = g.cache_stats();
-                        (s.objects as usize, s.disk_bytes, hits, misses, len, cap)
-                    })
-                    .unwrap_or((0, 0, 0, 0, self.flat_tx_cache.len(), MAX_FLAT_TX_CACHE));
+            let (
+                bonn_objects,
+                bonn_disk_bytes,
+                cache_hits,
+                cache_misses,
+                cache_len,
+                cache_capacity,
+            ) = self
+                .flat
+                .as_ref()
+                .and_then(|f| f.lock().ok())
+                .map(|g| {
+                    let s = g.stats();
+                    let (hits, misses, len, cap) = g.cache_stats();
+                    (s.objects as usize, s.disk_bytes, hits, misses, len, cap)
+                })
+                .unwrap_or((0, 0, 0, 0, self.flat_tx_cache.len(), MAX_FLAT_TX_CACHE));
             let cache_total = cache_hits.saturating_add(cache_misses);
             let cache_hit_ratio = if cache_total == 0 {
                 1.0
@@ -2510,10 +2517,9 @@ fn extract_tx_prefetch_keys(tx_obj: &STObject, keys: &mut Vec<[u8; 32]>) {
         ) => {
             push_amount_iou(keys, &sf::AMOUNT);
             push_amount_iou(keys, &sf::AMOUNT2);
-            if let (Some(asset1), Some(asset2)) = (
-                tx_obj.get_issue(&sf::ASSET),
-                tx_obj.get_issue(&sf::ASSET2),
-            ) {
+            if let (Some(asset1), Some(asset2)) =
+                (tx_obj.get_issue(&sf::ASSET), tx_obj.get_issue(&sf::ASSET2))
+            {
                 keys.push(Keylet::amm(&asset1, &asset2).key.0);
                 for asset in [&asset1, &asset2] {
                     if let xrpl_codec::Issue::Iou { currency, issuer } = asset {
@@ -2909,8 +2915,7 @@ impl CloseLedgerJob {
                                                 };
                                                 let read_tracker =
                                                     Arc::new(Mutex::new(BTreeSet::new()));
-                                                let succ_tracker =
-                                                    Arc::new(AtomicBool::new(false));
+                                                let succ_tracker = Arc::new(AtomicBool::new(false));
                                                 let mut spec_view = view.fork_speculative(
                                                     Arc::clone(&base_overlay),
                                                     Arc::clone(&read_tracker),
@@ -5293,9 +5298,7 @@ mod tests {
                 tx
             };
 
-        let make_trust_set = |acct: AccountId,
-                              limit: xrpl_codec::STAmount,
-                              seq: u32| {
+        let make_trust_set = |acct: AccountId, limit: xrpl_codec::STAmount, seq: u32| {
             let mut tx = STObject::new();
             tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
                 .unwrap();
@@ -5365,12 +5368,16 @@ mod tests {
         let mut gen_seq = 1u32;
         for (pk, _) in &accounts {
             let tx = make_xrp_payment(gen_id, pk.account_id(), 200_000_000, gen_seq);
-            fund_set.insert_raw(sign_raw(tx, &gen_pk, &gen_sk).1).unwrap();
+            fund_set
+                .insert_raw(sign_raw(tx, &gen_pk, &gen_sk).1)
+                .unwrap();
             gen_seq += 1;
         }
         for id in [usd_id, eur_id, hub_id] {
             let tx = make_xrp_payment(gen_id, id, 200_000_000, gen_seq);
-            fund_set.insert_raw(sign_raw(tx, &gen_pk, &gen_sk).1).unwrap();
+            fund_set
+                .insert_raw(sign_raw(tx, &gen_pk, &gen_sk).1)
+                .unwrap();
             gen_seq += 1;
         }
         let fund_req = CloseLedgerRequest {
@@ -5422,13 +5429,17 @@ mod tests {
                 xrpl_codec::STAmount::iou_from_u64(100_000, 0, false, usd, usd_id).unwrap(),
                 hub_s,
             );
-            setup_set.insert_raw(sign_raw(ts_usd, &hub_pk, &hub_sk).1).unwrap();
+            setup_set
+                .insert_raw(sign_raw(ts_usd, &hub_pk, &hub_sk).1)
+                .unwrap();
             let ts_eur = make_trust_set(
                 hub_id,
                 xrpl_codec::STAmount::iou_from_u64(100_000, 0, false, eur, eur_id).unwrap(),
                 hub_s + 1,
             );
-            setup_set.insert_raw(sign_raw(ts_eur, &hub_pk, &hub_sk).1).unwrap();
+            setup_set
+                .insert_raw(sign_raw(ts_eur, &hub_pk, &hub_sk).1)
+                .unwrap();
         }
         let usd_iss_base = acct_seq(&mgr_seq, &l2_seq, &usd_id);
         let eur_iss_base = acct_seq(&mgr_seq, &l2_seq, &eur_id);
@@ -5440,7 +5451,9 @@ mod tests {
                 xrpl_codec::STAmount::iou_from_u64(500, 0, false, usd, usd_id).unwrap(),
                 usd_iss_base + idx as u32,
             );
-            setup_set.insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1).unwrap();
+            setup_set
+                .insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1)
+                .unwrap();
 
             let p_eur = make_iou_payment(
                 eur_id,
@@ -5448,7 +5461,9 @@ mod tests {
                 xrpl_codec::STAmount::iou_from_u64(500, 0, false, eur, eur_id).unwrap(),
                 eur_iss_base + idx as u32,
             );
-            setup_set.insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1).unwrap();
+            setup_set
+                .insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1)
+                .unwrap();
         }
         let setup_req = CloseLedgerRequest {
             parent_header: l2_seq.clone(),
@@ -5552,7 +5567,9 @@ mod tests {
                 xrpl_codec::STAmount::iou_from_u64(15, 0, false, eur, eur_id).unwrap(),
                 eur_s,
             );
-            tx_set.insert_raw(sign_raw(tx2, &eur_pk, &eur_sk).1).unwrap();
+            tx_set
+                .insert_raw(sign_raw(tx2, &eur_pk, &eur_sk).1)
+                .unwrap();
             eur_s += 1;
         }
 
@@ -5577,7 +5594,9 @@ mod tests {
                 xrpl_codec::STAmount::iou_from_u64(50, 0, false, usd, usd_id).unwrap(),
                 usd_s,
             );
-            tx_set.insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1).unwrap();
+            tx_set
+                .insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1)
+                .unwrap();
             usd_s += 1;
 
             let p_eur = make_iou_payment(
@@ -5586,7 +5605,9 @@ mod tests {
                 xrpl_codec::STAmount::iou_from_u64(50, 0, false, eur, eur_id).unwrap(),
                 eur_s,
             );
-            tx_set.insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1).unwrap();
+            tx_set
+                .insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1)
+                .unwrap();
             eur_s += 1;
         }
 
@@ -5613,9 +5634,7 @@ mod tests {
         let (res_seq, prep_seq) = mgr_seq
             .close_ledger_deferred_with_mode(&req, false)
             .unwrap();
-        let (res_par, prep_par) = mgr_par
-            .close_ledger_deferred_with_mode(&req, true)
-            .unwrap();
+        let (res_par, prep_par) = mgr_par.close_ledger_deferred_with_mode(&req, true).unwrap();
 
         assert_eq!(res_seq.applied_txs.len(), 109);
         assert_eq!(res_seq.retried_txs.len(), 5);

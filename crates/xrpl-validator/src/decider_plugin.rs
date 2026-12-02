@@ -82,7 +82,11 @@ impl DeciderPlugin {
                 pending_syncs: _pending_syncs,
             });
             if d.value {
-                debug!(prob = d.prob, confidence = d.confidence, "decider deferred compaction");
+                debug!(
+                    prob = d.prob,
+                    confidence = d.confidence,
+                    "decider deferred compaction"
+                );
             }
             d.value
         }
@@ -98,7 +102,8 @@ impl DeciderPlugin {
         #[cfg(feature = "decider")]
         {
             let now = Instant::now();
-            self.peer_stats.retain(|id, _| _peers.iter().any(|p| p.id == *id));
+            self.peer_stats
+                .retain(|id, _| _peers.iter().any(|p| p.id == *id));
             for p in _peers {
                 self.peer_stats.entry(p.id).or_insert((now, 0));
             }
@@ -140,7 +145,9 @@ impl DeciderPlugin {
                 // Online System-1 feedback on clear observed outcomes.
                 if p.tracking == TrackingState::Converged && rtt_ms < 250.0 && first_seen > 0 {
                     self.model.update_peer_outcome(&features, PeerAction::Keep);
-                } else if p.tracking == TrackingState::Diverged && rtt_ms > 1500.0 && first_seen == 0
+                } else if p.tracking == TrackingState::Diverged
+                    && rtt_ms > 1500.0
+                    && first_seen == 0
                 {
                     self.model.update_peer_outcome(&features, PeerAction::Evict);
                 }
@@ -161,7 +168,12 @@ impl DeciderPlugin {
             }
             if let Some((peer_id, confidence, action)) = best {
                 self.last_eviction = Some(now);
-                info!(?peer_id, ?action, confidence, "decider evicting low-utility peer");
+                info!(
+                    ?peer_id,
+                    ?action,
+                    confidence,
+                    "decider evicting low-utility peer"
+                );
                 return Some(peer_id);
             }
             None

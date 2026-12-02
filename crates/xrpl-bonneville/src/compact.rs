@@ -662,12 +662,8 @@ impl PendingCompactionCommit {
     /// Writes and `sync_data()`s `checkpoint.tmp` from the snapshotted copy-on-write arena
     /// and checkpoint metadata.
     pub fn write_checkpoint_tmp(&self) -> Result<(), FlatStateError> {
-        let written = checkpoint::write_tmp_from_snapshot(
-            &self.dir,
-            &self.meta,
-            &self.arena,
-            self.durable,
-        )?;
+        let written =
+            checkpoint::write_tmp_from_snapshot(&self.dir, &self.meta, &self.arena, self.durable)?;
         debug_assert_eq!(written, self.checkpoint_bytes);
         Ok(())
     }

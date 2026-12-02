@@ -441,9 +441,10 @@ fn normalize_rpc_url(raw: &str) -> Result<String, ValidatorError> {
 }
 
 fn parse_interval_ms(raw: &str) -> Result<u64, ValidatorError> {
-    let ms: u64 = raw.trim().parse().map_err(|_| {
-        ValidatorError::Config(format!("invalid --interval-ms value `{raw}`"))
-    })?;
+    let ms: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| ValidatorError::Config(format!("invalid --interval-ms value `{raw}`")))?;
     if ms < 50 {
         return Err(ValidatorError::Config(
             "--interval-ms must be >= 50".to_owned(),
@@ -533,10 +534,13 @@ async fn fetch_telemetry_json(url: &str) -> Result<Value, String> {
         ep.host_header
     );
 
-    tokio::time::timeout(Duration::from_millis(1000), stream.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| "write timeout".to_owned())?
-        .map_err(|e| format!("write error: {e}"))?;
+    tokio::time::timeout(
+        Duration::from_millis(1000),
+        stream.write_all(req.as_bytes()),
+    )
+    .await
+    .map_err(|_| "write timeout".to_owned())?
+    .map_err(|e| format!("write error: {e}"))?;
 
     let mut raw = Vec::with_capacity(16 * 1024);
     let mut buf = [0u8; 8192];
@@ -596,8 +600,7 @@ async fn fetch_telemetry_json(url: &str) -> Result<Value, String> {
         body_bytes.to_vec()
     };
 
-    serde_json::from_slice::<Value>(&decoded)
-        .map_err(|e| format!("invalid telemetry JSON: {e}"))
+    serde_json::from_slice::<Value>(&decoded).map_err(|e| format!("invalid telemetry JSON: {e}"))
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -612,8 +615,8 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
         let Some(crlf) = find_subsequence(data, b"\r\n") else {
             return Err("truncated chunked HTTP body".to_owned());
         };
-        let size_line = std::str::from_utf8(&data[..crlf])
-            .map_err(|_| "non-UTF8 chunk size".to_owned())?;
+        let size_line =
+            std::str::from_utf8(&data[..crlf]).map_err(|_| "non-UTF8 chunk size".to_owned())?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| format!("invalid chunk size `{size_hex}`"))?;
@@ -805,7 +808,11 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
         return Vec::new();
     };
     let len = meta.len();
-    let tail_window = if max_lines > 20 { 64 * 1024u64 } else { 16 * 1024u64 };
+    let tail_window = if max_lines > 20 {
+        64 * 1024u64
+    } else {
+        16 * 1024u64
+    };
     if len > tail_window {
         use std::io::Seek;
         let _ = file.seek(io::SeekFrom::Start(len - tail_window));
@@ -863,7 +870,10 @@ fn run_stty(args: &[&str]) -> Option<std::process::Output> {
     #[cfg(target_os = "macos")]
     {
         let mut cmd = Command::new("stty");
-        cmd.arg("-f").arg("/dev/tty").args(args).stderr(Stdio::null());
+        cmd.arg("-f")
+            .arg("/dev/tty")
+            .args(args)
+            .stderr(Stdio::null());
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 return Some(out);
@@ -873,7 +883,10 @@ fn run_stty(args: &[&str]) -> Option<std::process::Output> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut cmd = Command::new("stty");
-        cmd.arg("-F").arg("/dev/tty").args(args).stderr(Stdio::null());
+        cmd.arg("-F")
+            .arg("/dev/tty")
+            .args(args)
+            .stderr(Stdio::null());
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 return Some(out);
@@ -1095,8 +1108,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     #[cfg(unix)]
-    let mut sigint =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
     let mut key_buf = [0u8; 32];
 
@@ -1382,7 +1394,9 @@ async fn poll_all_nodes(nodes: &mut [NodeState], max_log_lines: usize) {
     let urls: Vec<String> = nodes.iter().map(|n| n.rpc_url.clone()).collect();
     let mut handles = Vec::with_capacity(urls.len());
     for url in urls {
-        handles.push(tokio::spawn(async move { fetch_telemetry_json(&url).await }));
+        handles.push(tokio::spawn(
+            async move { fetch_telemetry_json(&url).await },
+        ));
     }
 
     let now = Instant::now();
@@ -1426,7 +1440,10 @@ pub fn render_frame_with_state(
     let mut out_lines: Vec<String> = Vec::with_capacity(rows.max(32));
 
     let Some(node) = active else {
-        return format!("{}No validator RPC endpoints configured.{RESET}", palette.danger);
+        return format!(
+            "{}No validator RPC endpoints configured.{RESET}",
+            palette.danger
+        );
     };
 
     // 1. Top Banner
@@ -1501,7 +1518,13 @@ pub fn render_frame_with_state(
     }
 
     // 5. Bottom Control Bar
-    out_lines.push(render_bottom_bar(node, nodes.len() > 1, view, width, palette));
+    out_lines.push(render_bottom_bar(
+        node,
+        nodes.len() > 1,
+        view,
+        width,
+        palette,
+    ));
 
     out_lines.join("\n")
 }
@@ -1848,7 +1871,13 @@ fn render_ledger_consensus_card(
         ),
     ];
 
-    render_titled_card_with_border("LEDGER & CONSENSUS", palette.accent, border_color, &rows, width)
+    render_titled_card_with_border(
+        "LEDGER & CONSENSUS",
+        palette.accent,
+        border_color,
+        &rows,
+        width,
+    )
 }
 
 fn render_performance_card(node: &NodeState, width: usize, palette: ThemePalette) -> Vec<String> {
@@ -1975,7 +2004,13 @@ fn render_performance_card(node: &NodeState, width: usize, palette: ThemePalette
         ),
     ];
 
-    render_titled_card("PERFORMANCE & ENGINE", palette.primary, &rows, width, palette)
+    render_titled_card(
+        "PERFORMANCE & ENGINE",
+        palette.primary,
+        &rows,
+        width,
+        palette,
+    )
 }
 
 fn render_overlay_card(node: &NodeState, width: usize, palette: ThemePalette) -> Vec<String> {
@@ -2214,10 +2249,8 @@ fn render_sync_recent_card(
                     .get("tx_leaf_count")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let close_time = entry
-                    .get("close_time")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
+                let close_time =
+                    entry.get("close_time").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let hash = entry
                     .get("ledger_hash")
                     .and_then(Value::as_str)
@@ -2263,7 +2296,10 @@ fn render_unl_grid_card(node: &NodeState, width: usize, palette: ThemePalette) -
         return render_titled_card(
             "UNL QUORUM GRID",
             palette.primary,
-            &[format!("{}Awaiting consensus telemetry...{RESET}", palette.muted)],
+            &[format!(
+                "{}Awaiting consensus telemetry...{RESET}",
+                palette.muted
+            )],
             width,
             palette,
         );
@@ -2279,7 +2315,10 @@ fn render_unl_grid_card(node: &NodeState, width: usize, palette: ThemePalette) -
     let mut proposers: HashSet<String> = HashSet::new();
     if let Some(props) = json_get(snap, &["consensus", "proposals"]).and_then(Value::as_array) {
         for p in props {
-            let is_bow_out = p.get("is_bow_out").and_then(Value::as_bool).unwrap_or(false);
+            let is_bow_out = p
+                .get("is_bow_out")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if is_bow_out {
                 continue;
             }
@@ -2332,7 +2371,10 @@ fn render_unl_grid_card(node: &NodeState, width: usize, palette: ThemePalette) -
 
     for tv in trusted {
         let node_id = tv.get("node_id").and_then(Value::as_str).unwrap_or("");
-        let pubkey = tv.get("public_key").and_then(Value::as_str).unwrap_or(node_id);
+        let pubkey = tv
+            .get("public_key")
+            .and_then(Value::as_str)
+            .unwrap_or(node_id);
         let online = tv.get("online").and_then(Value::as_bool).unwrap_or(false);
         let latest_seq = tv.get("latest_seq").and_then(Value::as_u64);
         let on_nunl = tv
@@ -2343,14 +2385,13 @@ fn render_unl_grid_card(node: &NodeState, width: usize, palette: ThemePalette) -
             online_count += 1;
         }
 
-        let validated_lcl = (online
-            && latest_seq.is_some_and(|s| lcl_seq > 0 && s >= lcl_seq))
+        let validated_lcl = (online && latest_seq.is_some_and(|s| lcl_seq > 0 && s >= lcl_seq))
             || (!node_id.is_empty() && lcl_validators.contains(node_id))
             || (!pubkey.is_empty() && lcl_validators.contains(pubkey));
         let proposed = (!node_id.is_empty() && proposers.contains(node_id))
             || (!pubkey.is_empty() && proposers.contains(pubkey));
-        let lagging = on_nunl
-            || (online && latest_seq.is_some_and(|s| lcl_seq > 1 && s + 1 < lcl_seq));
+        let lagging =
+            on_nunl || (online && latest_seq.is_some_and(|s| lcl_seq > 1 && s + 1 < lcl_seq));
 
         let (glyph, color) = if validated_lcl {
             validated_count += 1;
@@ -2497,7 +2538,12 @@ fn render_scope_card(node: &NodeState, width: usize, palette: ThemePalette) -> V
     rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
 
     // 3. Transactions / Ledger
-    let tx_peak = node.tx_per_ledger_history.iter().copied().max().unwrap_or(0);
+    let tx_peak = node
+        .tx_per_ledger_history
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
     let tx_last = node.tx_per_ledger_history.back().copied().unwrap_or(0);
     rows.push(split_left_right(
         &format!("{BOLD}{}3. TRANSACTIONS / LEDGER{RESET}", palette.warn),
@@ -2511,7 +2557,13 @@ fn render_scope_card(node: &NodeState, width: usize, palette: ThemePalette) -> V
     c_tx.plot_series(&node.tx_per_ledger_history);
     rows.extend(c_tx.render_rows(palette.warn));
 
-    render_titled_card("TELEMETRY OSCILLOSCOPE", palette.accent, &rows, width, palette)
+    render_titled_card(
+        "TELEMETRY OSCILLOSCOPE",
+        palette.accent,
+        &rows,
+        width,
+        palette,
+    )
 }
 
 fn render_peers_card(
@@ -2525,7 +2577,10 @@ fn render_peers_card(
         return render_titled_card(
             "CONNECTED PEERS",
             palette.accent,
-            &[format!("{}Awaiting overlay telemetry...{RESET}", palette.muted)],
+            &[format!(
+                "{}Awaiting overlay telemetry...{RESET}",
+                palette.muted
+            )],
             width,
             palette,
         );
@@ -2570,10 +2625,7 @@ fn render_peers_card(
             peer.get("addr").and_then(Value::as_str).unwrap_or("-"),
             addr_w,
         );
-        let dir_raw = peer
-            .get("direction")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let dir_raw = peer.get("direction").and_then(Value::as_str).unwrap_or("");
         let (dir_color, dir_label) = if dir_raw.eq_ignore_ascii_case("inbound") {
             (palette.accent, "IN")
         } else if dir_raw.eq_ignore_ascii_case("outbound") {
@@ -2587,7 +2639,11 @@ fn render_peers_card(
             .get("tls_version")
             .and_then(Value::as_str)
             .unwrap_or(if is_tls { "TLS" } else { "plain" });
-        let tls_color = if is_tls { palette.primary } else { palette.warn };
+        let tls_color = if is_tls {
+            palette.primary
+        } else {
+            palette.warn
+        };
 
         let rtt_ms = peer.get("latency_ms").and_then(Value::as_u64);
         let (rtt_color, rtt_str) = match rtt_ms {
@@ -2748,19 +2804,32 @@ fn render_bottom_bar(
         nav.push_str(&format!("{m} · {RESET}{BOLD}{b}f{RESET}{m} filter{RESET}"));
     }
     if multi_node && !compact {
-        nav.push_str(&format!("{m} · {RESET}{BOLD}{b}1-9/Tab{RESET}{m} node{RESET}"));
+        nav.push_str(&format!(
+            "{m} · {RESET}{BOLD}{b}1-9/Tab{RESET}{m} node{RESET}"
+        ));
     }
 
     let right = if let Some(toast) = &view.toast {
-        format!("{}{}{RESET}", palette.warn, truncate_plain(toast, width / 3))
+        format!(
+            "{}{}{RESET}",
+            palette.warn,
+            truncate_plain(toast, width / 3)
+        )
     } else if view.paused {
         format!("{}PAUSED{RESET}", palette.warn)
     } else if let Some(err) = &node.last_error {
-        format!("{}{}{RESET}", palette.danger, truncate_plain(err, width / 2))
+        format!(
+            "{}{}{RESET}",
+            palette.danger,
+            truncate_plain(err, width / 2)
+        )
     } else if compact {
         format!("{}{}{RESET}", palette.accent, node.dashboard_url)
     } else {
-        format!("{m}Dashboard: {RESET}{}{}{RESET}", palette.accent, node.dashboard_url)
+        format!(
+            "{m}Dashboard: {RESET}{}{}{RESET}",
+            palette.accent, node.dashboard_url
+        )
     };
 
     let inner = width.saturating_sub(2);
@@ -3010,7 +3079,11 @@ pub fn render_sparkline(samples: &VecDeque<u64>, width: usize) -> String {
     }
 
     let slice: Vec<u64> = if samples.len() > width {
-        samples.iter().skip(samples.len() - width).copied().collect()
+        samples
+            .iter()
+            .skip(samples.len() - width)
+            .copied()
+            .collect()
     } else {
         samples.iter().copied().collect()
     };
@@ -3328,12 +3401,7 @@ fn network_badge(snap: &Value, palette: ThemePalette) -> (&'static str, &'static
     }
 }
 
-fn render_activity_bar(
-    tick: usize,
-    width: usize,
-    color: &str,
-    palette: ThemePalette,
-) -> String {
+fn render_activity_bar(tick: usize, width: usize, color: &str, palette: ThemePalette) -> String {
     if width == 0 {
         return String::new();
     }
@@ -3826,8 +3894,7 @@ mod tests {
         assert!(!formatted.contains("xrpl_validator::sync"));
         assert!(formatted.contains("syncing ledger progress seq=128"));
 
-        let warn_line =
-            "2026-12-02T01:44:22.100000Z  WARN xrpl_consensus::engine: peer stalled";
+        let warn_line = "2026-12-02T01:44:22.100000Z  WARN xrpl_consensus::engine: peer stalled";
         let warn_fmt = format_log_line(warn_line, 120);
         assert!(warn_fmt.contains(&format!("{AMBER}WARN{RESET}")));
         assert!(warn_fmt.contains("consensus:"));
@@ -4041,7 +4108,9 @@ mod tests {
         for row in &rows {
             assert_eq!(visible_width(row), 16);
         }
-        assert!(rows.iter().any(|r| r.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))));
+        assert!(rows
+            .iter()
+            .any(|r| r.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))));
     }
 
     #[test]
@@ -4067,9 +4136,17 @@ mod tests {
                 ..TuiViewState::default()
             };
             let frame = render_frame_with_state(&[node.clone()], 0, 120, 32, &view);
-            assert!(frame.contains(pal.primary), "missing primary for {:?}", theme);
+            assert!(
+                frame.contains(pal.primary),
+                "missing primary for {:?}",
+                theme
+            );
             assert!(frame.contains(pal.border), "missing border for {:?}", theme);
-            assert!(frame.contains(theme.name()), "missing toast for {:?}", theme);
+            assert!(
+                frame.contains(theme.name()),
+                "missing toast for {:?}",
+                theme
+            );
             for line in frame.lines() {
                 assert!(visible_width(line) <= 120);
             }
@@ -4223,15 +4300,24 @@ mod tests {
             assert!(frame.contains("╱╲"), "expected EKG spike at {width} cols");
             // Border pulse uses primary theme color on LEDGER & CONSENSUS top border
             assert!(
-                frame.contains(&format!("{}╭─{RESET} {BOLD}{}LEDGER & CONSENSUS", pal.primary, pal.accent)),
+                frame.contains(&format!(
+                    "{}╭─{RESET} {BOLD}{}LEDGER & CONSENSUS",
+                    pal.primary, pal.accent
+                )),
                 "expected pulsed primary border on LEDGER & CONSENSUS"
             );
 
             // Geometric XRP X emblem appears on wide banners (width >= 106)
             if width >= 106 {
-                assert!(frame.contains("╲╱"), "expected top X emblem at {width} cols");
+                assert!(
+                    frame.contains("╲╱"),
+                    "expected top X emblem at {width} cols"
+                );
             } else {
-                assert!(!frame.contains("╲╱"), "did not expect wide X emblem at {width} cols");
+                assert!(
+                    !frame.contains("╲╱"),
+                    "did not expect wide X emblem at {width} cols"
+                );
             }
 
             for line in frame.lines() {

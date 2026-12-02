@@ -105,10 +105,10 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
                 .map(Arc::<[u8]>::from);
             let raw_hex: Arc<str> = Arc::from(hex::encode_upper(hdr.encode_raw(false)));
             let meta_json: Arc<str> = Arc::from(format!(
-                ",\"ledger_hash\":\"{}\",\"ledger_index\":{},\"status\":\"success\",\"validated\":true",
-                hex::encode_upper(hdr.hash),
-                hdr.ledger_seq
-            ));
+            ",\"ledger_hash\":\"{}\",\"ledger_index\":{},\"status\":\"success\",\"validated\":true",
+            hex::encode_upper(hdr.hash),
+            hdr.ledger_seq
+        ));
             (hdr_env, Some(raw_hex), Some(meta_json))
         } else {
             (None, None, None)
@@ -642,67 +642,55 @@ impl ValidatorHandle {
             }
             let tip = self.validated_tip_rx.borrow().clone();
             if let Some((header, snap)) = resolve_published_snapshot(&params, &tip) {
-                    let inline_hit = match method {
-                        "account_info" => {
-                            history_rpc::try_account_info_cached(&header, &snap, true, &params)
-                        }
-                        "ledger_data" => {
-                            history_rpc::try_ledger_data_cached(&header, &snap, true, &params)
-                        }
-                        "book_offers" => {
-                            history_rpc::try_book_offers_cached(&header, &snap, true, &params)
-                        }
-                        "ledger_entry" => {
-                            history_rpc::try_ledger_entry_cached(&header, &snap, true, &params)
-                        }
-                        _ => None,
-                    };
-                    if let Some(res) = inline_hit {
-                        return res;
+                let inline_hit = match method {
+                    "account_info" => {
+                        history_rpc::try_account_info_cached(&header, &snap, true, &params)
                     }
-                    let method_owned = method.to_owned();
-                    let params_owned = params;
-                    return tokio::task::spawn_blocking(move || match method_owned.as_str() {
-                        "account_info" => history_rpc::account_info_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "ledger_data" => history_rpc::ledger_data_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "book_offers" => history_rpc::book_offers_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "ledger_entry" => history_rpc::ledger_entry_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "account_objects" => history_rpc::account_objects_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        "account_lines" => history_rpc::account_lines_from_snapshot(
-                            &header,
-                            &snap,
-                            true,
-                            &params_owned,
-                        ),
-                        _ => unreachable!(),
-                    })
-                    .await
-                    .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
+                    "ledger_data" => {
+                        history_rpc::try_ledger_data_cached(&header, &snap, true, &params)
+                    }
+                    "book_offers" => {
+                        history_rpc::try_book_offers_cached(&header, &snap, true, &params)
+                    }
+                    "ledger_entry" => {
+                        history_rpc::try_ledger_entry_cached(&header, &snap, true, &params)
+                    }
+                    _ => None,
+                };
+                if let Some(res) = inline_hit {
+                    return res;
+                }
+                let method_owned = method.to_owned();
+                let params_owned = params;
+                return tokio::task::spawn_blocking(move || match method_owned.as_str() {
+                    "account_info" => {
+                        history_rpc::account_info_from_snapshot(&header, &snap, true, &params_owned)
+                    }
+                    "ledger_data" => {
+                        history_rpc::ledger_data_from_snapshot(&header, &snap, true, &params_owned)
+                    }
+                    "book_offers" => {
+                        history_rpc::book_offers_from_snapshot(&header, &snap, true, &params_owned)
+                    }
+                    "ledger_entry" => {
+                        history_rpc::ledger_entry_from_snapshot(&header, &snap, true, &params_owned)
+                    }
+                    "account_objects" => history_rpc::account_objects_from_snapshot(
+                        &header,
+                        &snap,
+                        true,
+                        &params_owned,
+                    ),
+                    "account_lines" => history_rpc::account_lines_from_snapshot(
+                        &header,
+                        &snap,
+                        true,
+                        &params_owned,
+                    ),
+                    _ => unreachable!(),
+                })
+                .await
+                .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
             }
         }
         let (tx, rx) = oneshot::channel();

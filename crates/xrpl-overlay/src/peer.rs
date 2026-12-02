@@ -1741,11 +1741,7 @@ mod tests {
 
         assert_eq!(
             forwarded_singles,
-            vec![
-                (PeerId(1), tx_a),
-                (PeerId(1), tx_b),
-                (PeerId(2), tx_c),
-            ],
+            vec![(PeerId(1), tx_a), (PeerId(1), tx_b), (PeerId(2), tx_c),],
             "only the first occurrence of each single TMTransaction should pass"
         );
         assert_eq!(

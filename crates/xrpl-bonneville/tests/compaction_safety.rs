@@ -436,9 +436,7 @@ fn split_three_phase_compaction_commit_interleaved_with_concurrent_ledgers() {
         .map(|i| (make_key(i), Some(make_blob(9, i))))
         .collect();
     changes_9.push((make_key(39), None));
-    let r9 = st
-        .apply_ledger(9, &9u32.to_le_bytes(), &changes_9)
-        .unwrap();
+    let r9 = st.apply_ledger(9, &9u32.to_le_bytes(), &changes_9).unwrap();
     roots.insert(9, r9);
 
     // Phase 2 (off-lock on a background thread): write & sync_data checkpoint.tmp.

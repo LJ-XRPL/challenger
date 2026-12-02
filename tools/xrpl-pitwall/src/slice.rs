@@ -538,69 +538,67 @@ impl PitwallReplayer {
                         }
                     }
                     if added_any {
-                            // Re-run read-tracking convergence to pull any owner/trustline
-                            // entries referenced by the newly seeded book offers.
-                            for _ in 0..16 {
-                                let (mut view, tracker) = build_tx_view(
-                                    &parent,
-                                    seq,
-                                    rtx.tx_index,
-                                    &tx_pre_state,
-                                    rules.clone(),
-                                    fees,
-                                )?;
-                                let mut engine = TransactionEngine::new();
-                                if let Some(nid) = self.opts.network_id {
-                                    engine = engine.with_network_id(nid);
-                                }
-                                let _ = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE);
-                                let missing: Vec<Hash256> = tracker
-                                    .lock()
-                                    .map(|g| g.iter().copied().collect::<Vec<_>>())
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .filter(|k| !probed.contains(k))
-                                    .collect();
-                                if missing.is_empty() {
-                                    final_view = Some(view);
-                                    break;
-                                }
-                                let mut to_fetch = Vec::new();
-                                for k in missing {
-                                    probed.insert(k);
-                                    match ledger_state.get(&k) {
-                                        Some(Some(bytes)) => {
-                                            tx_pre_state.insert(k, bytes.clone());
-                                        }
-                                        Some(None) => {}
-                                        None => to_fetch.push(k),
+                        // Re-run read-tracking convergence to pull any owner/trustline
+                        // entries referenced by the newly seeded book offers.
+                        for _ in 0..16 {
+                            let (mut view, tracker) = build_tx_view(
+                                &parent,
+                                seq,
+                                rtx.tx_index,
+                                &tx_pre_state,
+                                rules.clone(),
+                                fees,
+                            )?;
+                            let mut engine = TransactionEngine::new();
+                            if let Some(nid) = self.opts.network_id {
+                                engine = engine.with_network_id(nid);
+                            }
+                            let _ = engine.apply(&mut view, &tx_obj, ApplyFlags::NONE);
+                            let missing: Vec<Hash256> = tracker
+                                .lock()
+                                .map(|g| g.iter().copied().collect::<Vec<_>>())
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|k| !probed.contains(k))
+                                .collect();
+                            if missing.is_empty() {
+                                final_view = Some(view);
+                                break;
+                            }
+                            let mut to_fetch = Vec::new();
+                            for k in missing {
+                                probed.insert(k);
+                                match ledger_state.get(&k) {
+                                    Some(Some(bytes)) => {
+                                        tx_pre_state.insert(k, bytes.clone());
                                     }
+                                    Some(None) => {}
+                                    None => to_fetch.push(k),
                                 }
-                                if !to_fetch.is_empty() {
-                                    let more = self
-                                        .rpc
-                                        .ledger_entries_binary_batch(
-                                            parent_seq,
-                                            &to_fetch,
-                                            BATCH_CONCURRENCY,
-                                        )
-                                        .await?;
-                                    rpc_entry_fetches += more.len();
-                                    for (k, v) in more {
-                                        ledger_state.insert(k, v.clone());
-                                        if let Some(bytes) = v {
-                                            tx_pre_state.insert(k, bytes);
-                                        }
+                            }
+                            if !to_fetch.is_empty() {
+                                let more = self
+                                    .rpc
+                                    .ledger_entries_binary_batch(
+                                        parent_seq,
+                                        &to_fetch,
+                                        BATCH_CONCURRENCY,
+                                    )
+                                    .await?;
+                                rpc_entry_fetches += more.len();
+                                for (k, v) in more {
+                                    ledger_state.insert(k, v.clone());
+                                    if let Some(bytes) = v {
+                                        tx_pre_state.insert(k, bytes);
                                     }
                                 }
                             }
-                            repro.pre_state = tx_pre_state
-                                .iter()
-                                .map(|(k, v)| {
-                                    (hex::encode_upper(k.as_bytes()), hex::encode_upper(v))
-                                })
-                                .collect();
-                            outcome = replay_reproducer(&repro)?;
+                        }
+                        repro.pre_state = tx_pre_state
+                            .iter()
+                            .map(|(k, v)| (hex::encode_upper(k.as_bytes()), hex::encode_upper(v)))
+                            .collect();
+                        outcome = replay_reproducer(&repro)?;
                     }
                 }
             }

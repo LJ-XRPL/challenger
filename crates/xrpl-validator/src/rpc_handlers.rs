@@ -54,16 +54,16 @@ impl NodeRuntime {
                         ));
                     });
                 } else {
-                    let result =
-                        self.resolve_target_ledger(&params, "validated")
-                            .and_then(|(snap, open, _)| {
-                                if open {
-                                    return Err(RpcError::lgr_not_found(
-                                        "ledger_data requires a closed ledger",
-                                    ));
-                                }
-                                crate::history_rpc::ledger_data(&snap, &params)
-                            });
+                    let result = self.resolve_target_ledger(&params, "validated").and_then(
+                        |(snap, open, _)| {
+                            if open {
+                                return Err(RpcError::lgr_not_found(
+                                    "ledger_data requires a closed ledger",
+                                ));
+                            }
+                            crate::history_rpc::ledger_data(&snap, &params)
+                        },
+                    );
                     let _ = reply.send(result);
                 }
             }
@@ -115,9 +115,9 @@ impl NodeRuntime {
                         ));
                     });
                 } else {
-                    let result = self
-                        .resolve_target_ledger(&params, "validated")
-                        .and_then(|(snap, _, _)| crate::history_rpc::account_objects(&snap, &params));
+                    let result = self.resolve_target_ledger(&params, "validated").and_then(
+                        |(snap, _, _)| crate::history_rpc::account_objects(&snap, &params),
+                    );
                     let _ = reply.send(result);
                 }
             }
@@ -350,35 +350,38 @@ impl NodeRuntime {
         if has_hash && has_index {
             return None;
         }
-        let (header, snap) = if let Some(hash_str) = params.get("ledger_hash").and_then(Value::as_str)
-        {
-            let hash: Hash256 = hash_str.parse().ok()?;
-            self.ledger_mgr.state_snapshot_for_hash(&hash)?
-        } else {
-            match params.get("ledger_index") {
-                None => match default_label {
-                    "validated" => self.ledger_mgr.validated_state_snapshot()?,
-                    "closed" => self.ledger_mgr.state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?,
-                    _ => return None,
-                },
-                Some(Value::Number(num)) => {
-                    let seq = u32::try_from(num.as_u64()?).ok()?;
-                    self.ledger_mgr.state_snapshot_for_seq(seq)?
-                }
-                Some(Value::String(s)) => {
-                    if let Ok(seq) = s.parse::<u32>() {
+        let (header, snap) =
+            if let Some(hash_str) = params.get("ledger_hash").and_then(Value::as_str) {
+                let hash: Hash256 = hash_str.parse().ok()?;
+                self.ledger_mgr.state_snapshot_for_hash(&hash)?
+            } else {
+                match params.get("ledger_index") {
+                    None => match default_label {
+                        "validated" => self.ledger_mgr.validated_state_snapshot()?,
+                        "closed" => self
+                            .ledger_mgr
+                            .state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?,
+                        _ => return None,
+                    },
+                    Some(Value::Number(num)) => {
+                        let seq = u32::try_from(num.as_u64()?).ok()?;
                         self.ledger_mgr.state_snapshot_for_seq(seq)?
-                    } else if s == "validated" {
-                        self.ledger_mgr.validated_state_snapshot()?
-                    } else if s == "closed" {
-                        self.ledger_mgr.state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?
-                    } else {
-                        return None;
                     }
+                    Some(Value::String(s)) => {
+                        if let Ok(seq) = s.parse::<u32>() {
+                            self.ledger_mgr.state_snapshot_for_seq(seq)?
+                        } else if s == "validated" {
+                            self.ledger_mgr.validated_state_snapshot()?
+                        } else if s == "closed" {
+                            self.ledger_mgr
+                                .state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?
+                        } else {
+                            return None;
+                        }
+                    }
+                    Some(_) => return None,
                 }
-                Some(_) => return None,
-            }
-        };
+            };
         let validated = header.validated;
         Some((header, snap, validated))
     }

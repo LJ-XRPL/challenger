@@ -1,7 +1,7 @@
-# Multi-stage hardened production image for Challenger (XRPL Rust Validator).
-# Final stage is ~25 MB distroless non-root (UID 65532), no shell, no package manager.
+# Multi-stage hardened image for Challenger (XRPL Rust Validator).
+# Final stage is minimal non-root (UID 65532) Debian slim.
 
-FROM rust:1.86-bookworm AS builder
+FROM rust:1.89-bookworm AS builder
 WORKDIR /src
 
 # Build dependencies for vendored OpenSSL (perl, make, gcc)
@@ -12,7 +12,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY tools ./tools
-COPY bench ./bench
 COPY fixtures ./fixtures
 
 RUN cargo build --release --locked -p xrpl-validator \
@@ -30,4 +29,5 @@ WORKDIR /data
 EXPOSE 5095 51235
 
 ENTRYPOINT ["/usr/local/bin/challenger"]
-CMD ["--conf", "/data/xrpld.cfg", "--load", "--net", "--fg"]
+# Safe default: standalone loopback mode. Opt in to networking explicitly with `--net`.
+CMD ["--conf", "/data/xrpld.cfg", "--standalone", "--fg"]

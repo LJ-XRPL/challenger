@@ -79,7 +79,12 @@ pub fn set_small_number_mantissa(small: bool) -> bool {
 #[inline]
 fn num_mantissa_bounds() -> (u128, u128, i64, u128) {
     if SMALL_NUMBER_MANTISSA.with(std::cell::Cell::get) {
-        (SMALL_MIN_NUM_MANTISSA, SMALL_MAX_NUM_MANTISSA, 15, TEN_TO_16)
+        (
+            SMALL_MIN_NUM_MANTISSA,
+            SMALL_MAX_NUM_MANTISSA,
+            15,
+            TEN_TO_16,
+        )
     } else {
         (MIN_NUM_MANTISSA, MAX_NUM_MANTISSA, 18, TEN_TO_19)
     }

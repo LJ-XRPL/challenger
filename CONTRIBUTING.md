@@ -14,11 +14,11 @@ From the repository root:
 cargo build -p xrpl-validator
 ```
 
-The binary is `target/debug/xrpl-validator`. Release builds are `cargo build -p xrpl-validator --release`.
+The binary is `target/debug/challenger` (crate `xrpl-validator`). Release builds are `cargo build -p xrpl-validator --release`.
 
-Rust edition is 2021 (`Cargo.toml`). The repository does not pin a toolchain file. Use a current stable `rustc` that can build the workspace as written.
+Rust edition is 2021 with `rust-version = "1.89"` (`Cargo.toml`) and a `rust-toolchain.toml` specifying the `stable` channel with `rustfmt` and `clippy`.
 
-Runtime entry points are the `xrpl-validator` CLI (`--conf`, `--start`, `--standalone`, `--quorum`, `--peer-tls`, `init`). Flags are listed by `xrpl-validator --help` and in `CliArgs::help_text` (`crates/xrpl-validator/src/config.rs`).
+Runtime entry points are the `challenger` CLI (`--conf`, `--start`, `--standalone`, `--quorum`, `--peer-tls`, `init`, `tui`, `peer-probe`). Flags are listed by `challenger --help` and in `CliArgs::help_text` (`crates/xrpl-validator/src/config.rs`).
 
 ## Quality gate
 
