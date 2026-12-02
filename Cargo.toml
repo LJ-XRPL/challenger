@@ -15,6 +15,7 @@ members = [
     "crates/xrpl-light-relay",
     "crates/xrpl-light-client",
     "tools/xrpl-pitwall",
+    "tools/xrpl-decider-xrpld",
 ]
 exclude = ["bench", "crates/xrpl-light-wasm", "crates/xrpl-light-ffi"]
 

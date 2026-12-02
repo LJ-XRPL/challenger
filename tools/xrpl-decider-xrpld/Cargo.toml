@@ -1,0 +1,13 @@
+[package]
+name = "xrpl-decider-xrpld"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Standalone mini-Jev AI peering sidecar for stock xrpld / rippled nodes"
+
+[dependencies]
+xrpl-decider.workspace = true
+serde_json.workspace = true
