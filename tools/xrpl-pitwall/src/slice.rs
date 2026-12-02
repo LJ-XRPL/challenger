@@ -484,21 +484,21 @@ impl PitwallReplayer {
             // offers sitting behind consumed top-of-book offers) is not captured by
             // `AffectedNodes` or `read_tracker`, yet a live alternative CLOB strand flips
             // `ammContext.multiPath()` to `true` in `rippled`.
-            if !outcome.matched && matches!(tx_type.as_str(), "Payment" | "OfferCreate") {
+            if !outcome.matched && matches!(tx_type.as_str(), "Payment" | "OfferCreate" | "Batch") {
                 let hops = extract_book_hops(&tx_obj, &tx_type);
                 if !hops.is_empty() {
-                    let domain_id = tx_obj.get_h256(&sf::DOMAIN_ID);
                     let book_limit = ledger_state.len().clamp(16, 64);
                     let mut book_keys: Vec<Hash256> = Vec::new();
                     let mut added_any = false;
-                    for (tp, tg) in &hops {
+                    for (tp, tg, domain_id) in &hops {
                         // 1) Seed any live same-ledger BookDirectorys + Offers already in
                         // `ledger_state` (created/modified by earlier txs in `seq` and thus
                         // invisible to `book_offers` at `parent_seq`).
                         if let (Some(tp_iss), Some(tg_iss)) =
                             (json_issue_to_issue(tp), json_issue_to_issue(tg))
                         {
-                            let book_base = xrpl_tx_engine::Keylet::book(&tp_iss, &tg_iss, domain_id);
+                            let book_base =
+                                xrpl_tx_engine::Keylet::book(&tp_iss, &tg_iss, *domain_id);
                             let book_end = xrpl_tx_engine::Keylet::next(&book_base).key;
                             let dir_entries: Vec<(Hash256, Vec<u8>)> = ledger_state
                                 .iter()
@@ -836,15 +836,38 @@ fn json_issue_to_issue(v: &serde_json::Value) -> Option<xrpl_codec::Issue> {
     Some(xrpl_codec::Issue::Iou { currency, issuer })
 }
 
-/// Extracts candidate `(taker_pays, taker_gets)` CLOB book hops from a `Payment`
-/// or `OfferCreate` transaction in `rippled` JSON format.
+/// Extracts candidate `(taker_pays, taker_gets, domain_id)` CLOB book hops from a `Payment`,
+/// `OfferCreate`, or `Batch` transaction in `rippled` JSON format.
 fn extract_book_hops(
     tx_obj: &STObject,
     tx_type: &str,
-) -> Vec<(serde_json::Value, serde_json::Value)> {
+) -> Vec<(serde_json::Value, serde_json::Value, Option<Hash256>)> {
+    if tx_type == "Batch" {
+        let mut hops = Vec::new();
+        if let Some(raw_txns) = tx_obj.get_array(&sf::RAW_TRANSACTIONS) {
+            for (_, inner_tx) in raw_txns.iter() {
+                let inner_type = match inner_tx
+                    .get_u16(&sf::TRANSACTION_TYPE)
+                    .and_then(TransactionType::from_u16)
+                {
+                    Some(TransactionType::Payment) => "Payment",
+                    Some(TransactionType::OfferCreate) => "OfferCreate",
+                    _ => continue,
+                };
+                for hop in extract_book_hops(inner_tx, inner_type) {
+                    if !hops.contains(&hop) {
+                        hops.push(hop);
+                    }
+                }
+            }
+        }
+        return hops;
+    }
+
     let Ok(json) = xrpl_codec::stobject_to_json(tx_obj) else {
         return Vec::new();
     };
+    let domain_id = tx_obj.get_h256(&sf::DOMAIN_ID);
     let amount_to_issue = |v: &serde_json::Value| -> Option<serde_json::Value> {
         if v.is_string() {
             Some(serde_json::json!({ "currency": "XRP" }))
@@ -867,10 +890,10 @@ fn extract_book_hops(
         }
     };
 
-    let mut hops: Vec<(serde_json::Value, serde_json::Value)> = Vec::new();
+    let mut hops: Vec<(serde_json::Value, serde_json::Value, Option<Hash256>)> = Vec::new();
     let mut push_hop = |a: &serde_json::Value, b: &serde_json::Value| {
-        if a != b && !hops.iter().any(|(x, y)| x == a && y == b) {
-            hops.push((a.clone(), b.clone()));
+        if a != b && !hops.iter().any(|(x, y, d)| x == a && y == b && *d == domain_id) {
+            hops.push((a.clone(), b.clone(), domain_id));
         }
     };
 
