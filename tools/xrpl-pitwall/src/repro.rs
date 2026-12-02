@@ -145,6 +145,14 @@ pub struct ExecResponse {
 /// Executes a [`TxReproducer`] through Challenger's built-in `xrpl-tx-engine` and returns
 /// an [`ExecResponse`] (used both by [`replay_reproducer`] and `xrpl-pitwall eval`).
 pub fn eval_builtin(repro: &TxReproducer) -> Result<ExecResponse, PitwallError> {
+    eval_builtin_with_view(repro).map(|(resp, _)| resp)
+}
+
+/// Executes a [`TxReproducer`] through Challenger's built-in `xrpl-tx-engine` and returns
+/// both the [`ExecResponse`] and the resulting post-execution [`OpenView`].
+pub fn eval_builtin_with_view(
+    repro: &TxReproducer,
+) -> Result<(ExecResponse, OpenView), PitwallError> {
     let mut parent_hash = [0u8; 32];
     if !repro.parent_hash.is_empty() {
         let raw = hex::decode(&repro.parent_hash)?;
@@ -213,11 +221,14 @@ pub fn eval_builtin(repro: &TxReproducer) -> Result<ExecResponse, PitwallError> 
         post_state.insert(k_hex.clone(), actual_opt);
     }
 
-    Ok(ExecResponse {
-        ter: actual_ter,
-        meta_blob: hex::encode_upper(&actual_meta_bytes),
-        post_state,
-    })
+    Ok((
+        ExecResponse {
+            ter: actual_ter,
+            meta_blob: hex::encode_upper(&actual_meta_bytes),
+            post_state,
+        },
+        view,
+    ))
 }
 
 /// Compares any client's [`ExecResponse`] byte-for-byte against a [`TxReproducer`]'s
@@ -310,6 +321,16 @@ pub fn compare_exec_response(
 pub fn replay_reproducer(repro: &TxReproducer) -> Result<ReplayOutcome, PitwallError> {
     let actual = eval_builtin(repro)?;
     compare_exec_response(repro, &actual)
+}
+
+/// Like [`replay_reproducer`], also returning the exact post-execution [`OpenView`] that
+/// produced the verified [`ReplayOutcome`].
+pub fn replay_reproducer_with_view(
+    repro: &TxReproducer,
+) -> Result<(ReplayOutcome, OpenView), PitwallError> {
+    let (actual, view) = eval_builtin_with_view(repro)?;
+    let outcome = compare_exec_response(repro, &actual)?;
+    Ok((outcome, view))
 }
 
 /// Loads a [`TxReproducer`] JSON file from disk.

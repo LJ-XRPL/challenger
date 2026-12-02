@@ -18,7 +18,7 @@ use xrpl_tx_engine::{ApplyFlags, FeeSettings, Keylet, OpenView, TransactionEngin
 
 use crate::error::PitwallError;
 use crate::repro::{
-    replay_reproducer, save_reproducer, FixtureProvenance, ReplayOutcome, TxReproducer,
+    replay_reproducer_with_view, save_reproducer, FixtureProvenance, ReplayOutcome, TxReproducer,
     PITWALL_SCHEMA_ID,
 };
 use crate::rpc::{RippledLedger, RippledRpcClient};
@@ -353,7 +353,6 @@ impl PitwallReplayer {
             }
 
             // Lazy read-tracking discovery loop: converge on the exact minimal pre-state slice.
-            let mut final_view: Option<OpenView> = None;
             for pass in 0..64 {
                 let (mut view, tracker) = build_tx_view(
                     &parent,
@@ -379,7 +378,6 @@ impl PitwallReplayer {
                     .collect();
                 if missing.is_empty() || pass == 63 {
                     let _ = apply_res?;
-                    final_view = Some(view);
                     break;
                 }
                 let mut to_fetch: Vec<Hash256> = Vec::new();
@@ -472,7 +470,8 @@ impl PitwallReplayer {
                 }
             }
 
-            // Optional post-state SLE verification (already batch-prefetched!).
+            // Optional post-state SLE verification (already batch-prefetched!), including
+            // mutations made by committed inner `Batch` transactions.
             let mut expected_post_state: BTreeMap<String, Option<String>> = BTreeMap::new();
             if self.opts.check_post_state {
                 for (key, _) in touched_keys {
@@ -480,6 +479,16 @@ impl PitwallReplayer {
                         let k_hex = hex::encode_upper(key.as_bytes());
                         let post_opt = post_state_map.get(key).and_then(|o| o.as_ref());
                         expected_post_state.insert(k_hex, post_opt.map(hex::encode_upper));
+                    }
+                }
+                for &child_idx in &child_indices {
+                    let (_, child_touched, _) = &parsed_metas[child_idx];
+                    for (key, _) in child_touched {
+                        if last_touch_tx_idx.get(key) == Some(&child_idx) {
+                            let k_hex = hex::encode_upper(key.as_bytes());
+                            let post_opt = post_state_map.get(key).and_then(|o| o.as_ref());
+                            expected_post_state.insert(k_hex, post_opt.map(hex::encode_upper));
+                        }
                     }
                 }
             }
@@ -527,7 +536,7 @@ impl PitwallReplayer {
                 }),
             };
 
-            let mut outcome = replay_reproducer(&repro)?;
+            let (mut outcome, mut validated_view) = replay_reproducer_with_view(&repro)?;
 
             // On-demand untouched-book seeding for multi-path Payments and OfferCreates:
             // `OpenView::succ()` on untouched alternative CLOB order books (or untouched
@@ -664,7 +673,6 @@ impl PitwallReplayer {
                                 .filter(|k| !probed.contains(k))
                                 .collect();
                             if missing.is_empty() {
-                                final_view = Some(view);
                                 break;
                             }
                             let mut to_fetch = Vec::new();
@@ -700,22 +708,20 @@ impl PitwallReplayer {
                             .iter()
                             .map(|(k, v)| (hex::encode_upper(k.as_bytes()), hex::encode_upper(v)))
                             .collect();
-                        outcome = replay_reproducer(&repro)?;
+                        (outcome, validated_view) = replay_reproducer_with_view(&repro)?;
                     }
                 }
             }
 
-            // Advance `ledger_state` for subsequent transactions in `seq`, including
-            // mutations made by any inner transactions of a `Batch`.
-            if let Some(view) = final_view {
-                for key in &all_touched_keys {
-                    let next_bytes = view
-                        .state_map()
-                        .try_get(key.as_bytes())
-                        .map_err(|e| PitwallError::TxEngine(e.into()))?
-                        .map(ToOwned::to_owned);
-                    ledger_state.insert(*key, next_bytes);
-                }
+            // Advance `ledger_state` from the exact post-execution view validated by
+            // `replay_reproducer_with_view`, including mutations made by any inner Batch txs.
+            for key in &all_touched_keys {
+                let next_bytes = validated_view
+                    .state_map()
+                    .try_get(key.as_bytes())
+                    .map_err(|e| PitwallError::TxEngine(e.into()))?
+                    .map(ToOwned::to_owned);
+                ledger_state.insert(*key, next_bytes);
             }
 
             let mut saved_path = None;
