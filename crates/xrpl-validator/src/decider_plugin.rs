@@ -2,12 +2,14 @@
 //! Zero-sized no-op when the `decider` feature is disabled.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use xrpl_overlay::{PeerId, PeerInfo};
 
 #[cfg(feature = "decider")]
 use std::{
     collections::HashMap,
     net::IpAddr,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 #[cfg(feature = "decider")]
@@ -25,6 +27,10 @@ const MIN_TENURE: Duration = Duration::from_secs(300);
 const EVICTION_COOLDOWN: Duration = Duration::from_secs(300);
 #[cfg(feature = "decider")]
 const MIN_EVICT_CONFIDENCE: f32 = 0.65;
+#[cfg(feature = "decider")]
+const MIN_KEEP_CONFIDENCE: f32 = 0.85;
+#[cfg(feature = "decider")]
+const MAX_PREFERRED_PEERS: usize = 8;
 
 pub(crate) struct DeciderPlugin {
     #[cfg(feature = "decider")]
@@ -32,17 +38,45 @@ pub(crate) struct DeciderPlugin {
     #[cfg(feature = "decider")]
     peer_stats: HashMap<PeerId, (Instant, u64)>,
     #[cfg(feature = "decider")]
+    preferred_peers: Vec<SocketAddr>,
+    #[cfg(feature = "decider")]
+    persist_path: Option<PathBuf>,
+    #[cfg(feature = "decider")]
     last_eviction: Option<Instant>,
 }
 
 impl DeciderPlugin {
     #[inline]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(_db_dir: Option<&Path>) -> Self {
+        #[cfg(feature = "decider")]
+        let (persist_path, preferred_peers) = match _db_dir {
+            Some(dir) => {
+                let path = dir.join("decider_peers.txt");
+                let loaded = std::fs::read_to_string(&path)
+                    .ok()
+                    .map(|s| {
+                        s.lines()
+                            .filter_map(|l| l.trim().parse::<SocketAddr>().ok())
+                            .take(MAX_PREFERRED_PEERS)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if !loaded.is_empty() {
+                    info!(count = loaded.len(), "decider loaded preferred peers from disk");
+                }
+                (Some(path), loaded)
+            }
+            None => (None, Vec::new()),
+        };
         Self {
             #[cfg(feature = "decider")]
             model: MiniJevDecider::new(),
             #[cfg(feature = "decider")]
             peer_stats: HashMap::new(),
+            #[cfg(feature = "decider")]
+            preferred_peers,
+            #[cfg(feature = "decider")]
+            persist_path,
             #[cfg(feature = "decider")]
             last_eviction: None,
         }
@@ -82,11 +116,7 @@ impl DeciderPlugin {
                 pending_syncs: _pending_syncs,
             });
             if d.value {
-                debug!(
-                    prob = d.prob,
-                    confidence = d.confidence,
-                    "decider deferred compaction"
-                );
+                debug!(prob = d.prob, confidence = d.confidence, "decider deferred compaction");
             }
             d.value
         }
@@ -94,16 +124,16 @@ impl DeciderPlugin {
         false
     }
 
+    /// Evaluates active peers: returns `(peer_to_evict, preferred_addrs_to_redial)`.
     pub(crate) fn maybe_evaluate_peers(
         &mut self,
         _peers: &[PeerInfo],
         _ips_fixed: &[SocketAddr],
-    ) -> Option<PeerId> {
+    ) -> (Option<PeerId>, Vec<SocketAddr>) {
         #[cfg(feature = "decider")]
         {
             let now = Instant::now();
-            self.peer_stats
-                .retain(|id, _| _peers.iter().any(|p| p.id == *id));
+            self.peer_stats.retain(|id, _| _peers.iter().any(|p| p.id == *id));
             for p in _peers {
                 self.peer_stats.entry(p.id).or_insert((now, 0));
             }
@@ -113,7 +143,8 @@ impl DeciderPlugin {
                     .is_some_and(|t| now.duration_since(t) < EVICTION_COOLDOWN);
             let total_first_seen: u64 = self.peer_stats.values().map(|(_, c)| *c).sum();
 
-            let mut best: Option<(PeerId, f32, PeerAction)> = None;
+            let mut best_evict: Option<(PeerId, f32, PeerAction)> = None;
+            let mut good_candidates: Vec<(SocketAddr, f32, f32, u64)> = Vec::new();
             for p in _peers {
                 let (connected_at, first_seen) = self.peer_stats[&p.id];
                 let tenure = now.duration_since(connected_at);
@@ -142,14 +173,19 @@ impl DeciderPlugin {
                     tenure_secs: tenure.as_secs_f32(),
                     is_inbound: p.direction == PeerDirection::Inbound,
                 };
-                // Online System-1 feedback on clear observed outcomes.
                 if p.tracking == TrackingState::Converged && rtt_ms < 250.0 && first_seen > 0 {
                     self.model.update_peer_outcome(&features, PeerAction::Keep);
-                } else if p.tracking == TrackingState::Diverged
-                    && rtt_ms > 1500.0
-                    && first_seen == 0
+                } else if p.tracking == TrackingState::Diverged && rtt_ms > 1500.0 && first_seen == 0
                 {
                     self.model.update_peer_outcome(&features, PeerAction::Evict);
+                }
+                let d = self.model.classify_peer(&features);
+                if d.value == PeerAction::Keep
+                    && d.confidence >= MIN_KEEP_CONFIDENCE
+                    && p.direction == PeerDirection::Outbound
+                    && first_seen > 0
+                {
+                    good_candidates.push((p.addr, d.confidence, rtt_ms, first_seen));
                 }
                 if !can_evict
                     || _ips_fixed
@@ -158,28 +194,65 @@ impl DeciderPlugin {
                 {
                     continue;
                 }
-                let d = self.model.classify_peer(&features);
                 if matches!(d.value, PeerAction::Evict | PeerAction::Ban)
                     && d.confidence >= MIN_EVICT_CONFIDENCE
-                    && best.is_none_or(|(_, c, _)| d.confidence > c)
+                    && best_evict.is_none_or(|(_, c, _)| d.confidence > c)
                 {
-                    best = Some((p.id, d.confidence, d.value));
+                    best_evict = Some((p.id, d.confidence, d.value));
                 }
             }
-            if let Some((peer_id, confidence, action)) = best {
-                self.last_eviction = Some(now);
-                info!(
-                    ?peer_id,
-                    ?action,
-                    confidence,
-                    "decider evicting low-utility peer"
-                );
-                return Some(peer_id);
+
+            // Promote top high-confidence outbound peers and persist for warm restarts.
+            good_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut changed = false;
+            for (addr, confidence, rtt_ms, first_seen) in
+                good_candidates.into_iter().take(MAX_PREFERRED_PEERS)
+            {
+                if !self.preferred_peers.contains(&addr) {
+                    if self.preferred_peers.len() >= MAX_PREFERRED_PEERS {
+                        self.preferred_peers.pop();
+                    }
+                    self.preferred_peers.insert(0, addr);
+                    changed = true;
+                    info!(
+                        %addr,
+                        rtt_ms = rtt_ms.round(),
+                        first_seen,
+                        confidence,
+                        "decider promoted high-utility peer"
+                    );
+                }
             }
-            None
+            if changed {
+                if let Some(path) = &self.persist_path {
+                    let body = self
+                        .preferred_peers
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let _ = std::fs::write(path, body);
+                }
+            }
+
+            // Redial up to 2 preferred peers if they dropped.
+            let redial: Vec<SocketAddr> = self
+                .preferred_peers
+                .iter()
+                .copied()
+                .filter(|addr| !_peers.iter().any(|p| p.addr == *addr || p.addr.ip() == addr.ip()))
+                .take(2)
+                .collect();
+
+            let evict = best_evict.map(|(peer_id, confidence, action)| {
+                self.last_eviction = Some(now);
+                info!(?peer_id, ?action, confidence, "decider evicting low-utility peer");
+                peer_id
+            });
+            (evict, redial)
         }
         #[cfg(not(feature = "decider"))]
-        None
+        (None, Vec::new())
     }
 }
 

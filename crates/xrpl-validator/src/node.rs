@@ -325,6 +325,7 @@ impl ValidatorNode {
             mpsc::channel::<Result<Option<xrpl_bonneville::CompactStats>, ValidatorError>>(1);
         let (close_tx, close_rx) = mpsc::channel::<CompletedLedgerClose>(4);
 
+        let decider = DeciderPlugin::new(cfg.node_db.path.as_deref());
         let state = NodeRuntime {
             tx_queue,
             cfg,
@@ -377,7 +378,7 @@ impl ValidatorNode {
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
             wrong_ledger_switches_total: 0,
-            decider: DeciderPlugin::new(),
+            decider,
         };
 
         let node_task = tokio::spawn(state.run());
@@ -921,11 +922,14 @@ impl NodeRuntime {
             self.gossip_endpoints().await;
             if self.decider.is_enabled() {
                 let peers = self.overlay.peers().await;
-                if let Some(evict_id) = self
+                let (evict_id, redial_addrs) = self
                     .decider
-                    .maybe_evaluate_peers(&peers, &self.cfg.ips_fixed)
-                {
+                    .maybe_evaluate_peers(&peers, &self.cfg.ips_fixed);
+                if let Some(evict_id) = evict_id {
                     let _ = self.overlay.disconnect(evict_id).await;
+                }
+                for addr in redial_addrs {
+                    let _ = self.overlay.connect(addr).await;
                 }
             }
         }
@@ -3104,6 +3108,7 @@ mod tests {
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
         let (compact_tx, compact_rx) = mpsc::channel(1);
         let (_close_tx, close_rx) = mpsc::channel(4);
+        let decider = DeciderPlugin::new(cfg.node_db.path.as_deref());
         NodeRuntime {
             tx_queue: TxQueue::new(standalone),
             static_unl: cfg.validators.clone(),
@@ -3156,7 +3161,7 @@ mod tests {
             event_loop_stalls: BTreeMap::new(),
             last_close_ledger_ms: 0,
             wrong_ledger_switches_total: 0,
-            decider: DeciderPlugin::new(),
+            decider,
         }
     }
 
