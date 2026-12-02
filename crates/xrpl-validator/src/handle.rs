@@ -71,6 +71,7 @@ pub(crate) struct PublishedTip {
     pub header_meta_json: Option<Arc<str>>,
     pub tx_store: Arc<dyn xrpl_nodestore::NodeStore>,
     pub recent_validated: Arc<[(u32, Hash256)]>,
+    pub recent_snapshots: Arc<[(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)]>,
 }
 
 impl std::fmt::Debug for PublishedTip {
@@ -116,6 +117,19 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         .recent_validated_window(512)
         .into_boxed_slice()
         .into();
+    let recent_snapshots: Arc<[(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)]> =
+        recent_validated
+            .iter()
+            .rev()
+            .take(8)
+            .filter_map(|&(_, h)| {
+                ledger_mgr
+                    .state_snapshot_for_hash(&h)
+                    .map(|(hdr, snap)| (Arc::new(hdr), snap))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .into();
     Arc::new(PublishedTip {
         validated_seq,
         validated_hash,
@@ -131,7 +145,43 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         header_meta_json,
         tx_store: ledger_mgr.tx_store(),
         recent_validated,
+        recent_snapshots,
     })
+}
+
+fn resolve_published_snapshot(
+    params: &Value,
+    tip: &PublishedTip,
+) -> Option<(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)> {
+    if params.get("ledger_hash").is_some() && params.get("ledger_index").is_some() {
+        return None;
+    }
+    if targets_published_validated_tip(params, tip) {
+        return Some((
+            tip.validated_header.clone()?,
+            tip.validated_snapshot.clone()?,
+        ));
+    }
+    if let Some(hash) = params
+        .get("ledger_hash")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Hash256>().ok())
+    {
+        return tip
+            .recent_snapshots
+            .iter()
+            .find(|(h, _)| h.hash256() == hash)
+            .cloned();
+    }
+    let seq = match params.get("ledger_index") {
+        Some(Value::Number(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Some(Value::String(s)) => s.parse::<u32>().ok(),
+        _ => None,
+    }?;
+    tip.recent_snapshots
+        .iter()
+        .find(|(h, _)| h.ledger_seq == seq)
+        .cloned()
 }
 
 fn targets_published_validated_tip(params: &Value, tip: &PublishedTip) -> bool {
@@ -591,10 +641,7 @@ impl ValidatorHandle {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
             }
             let tip = self.validated_tip_rx.borrow().clone();
-            if targets_published_validated_tip(&params, &tip) {
-                if let (Some(header), Some(snap)) =
-                    (tip.validated_header.clone(), tip.validated_snapshot.clone())
-                {
+            if let Some((header, snap)) = resolve_published_snapshot(&params, &tip) {
                     let inline_hit = match method {
                         "account_info" => {
                             history_rpc::try_account_info_cached(&header, &snap, true, &params)
@@ -656,7 +703,6 @@ impl ValidatorHandle {
                     })
                     .await
                     .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
-                }
             }
         }
         let (tx, rx) = oneshot::channel();

@@ -250,15 +250,10 @@ impl BrailleCanvas {
         let bottom_y = ph - 1;
 
         let map_y = |v: u64| -> usize {
-            if span == 0 {
-                if v == 0 {
-                    bottom_y
-                } else {
-                    ph / 2
-                }
-            } else {
-                let norm = ((v - min_v) * (bottom_y as u64)) / span;
-                bottom_y.saturating_sub(norm as usize)
+            match ((v - min_v) * (bottom_y as u64)).checked_div(span) {
+                Some(norm) => bottom_y.saturating_sub(norm as usize),
+                None if v == 0 => bottom_y,
+                None => ph / 2,
             }
         };
 
@@ -2375,11 +2370,10 @@ fn render_unl_grid_card(node: &NodeState, width: usize, palette: ThemePalette) -
     } else {
         validated_count
     };
-    let quorum_pct = if total_unl > 0 {
-        ((lcl_vals.saturating_mul(100)) / total_unl).min(100)
-    } else {
-        0
-    };
+    let quorum_pct = lcl_vals
+        .saturating_mul(100)
+        .checked_div(total_unl)
+        .map_or(0, |p| p.min(100));
     let quorum_color = if lcl_vals >= required && required > 0 {
         palette.primary
     } else {
@@ -3305,9 +3299,7 @@ fn format_complete_ledgers(
 }
 
 fn format_rate(rate: f64) -> String {
-    if rate >= 100.0 {
-        format!("{:.0}", rate)
-    } else if rate >= 10.0 {
+    if rate >= 10.0 {
         format!("{:.0}", rate)
     } else {
         format!("{:.1}", rate)
