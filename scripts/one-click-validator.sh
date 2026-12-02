@@ -408,7 +408,22 @@ cleanup() {
         kill -TERM "${pid}" 2>/dev/null || true
       fi
     done
+    # Wait up to 5s for graceful Bonneville flush, then force-kill any straggler.
+    for _ in $(seq 1 20); do
+      local alive=0
+      for pid in "${PIDS[@]}"; do
+        if kill -0 "${pid}" 2>/dev/null; then
+          alive=1
+          break
+        fi
+      done
+      [[ "${alive}" -eq 0 ]] && break
+      sleep 0.25
+    done
     for pid in "${PIDS[@]}"; do
+      if kill -0 "${pid}" 2>/dev/null; then
+        kill -KILL "${pid}" 2>/dev/null || true
+      fi
       wait "${pid}" 2>/dev/null || true
     done
   fi

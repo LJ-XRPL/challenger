@@ -495,21 +495,13 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
 /// Queries `(cols, rows)` via `stty size`, falling back to `COLUMNS`/`LINES` or `(100, 32)`.
 #[must_use]
 pub fn query_terminal_size() -> (usize, usize) {
-    if let Ok(output) = Command::new("stty")
-        .arg("size")
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if output.status.success() {
-            if let Ok(text) = std::str::from_utf8(&output.stdout) {
-                let mut parts = text.split_whitespace();
-                if let (Some(rows_s), Some(cols_s)) = (parts.next(), parts.next()) {
-                    if let (Ok(rows), Ok(cols)) = (rows_s.parse::<usize>(), cols_s.parse::<usize>())
-                    {
-                        if cols >= 40 && rows >= 10 {
-                            return (cols, rows);
-                        }
+    if let Some(output) = run_stty(&["size"]) {
+        if let Ok(text) = std::str::from_utf8(&output.stdout) {
+            let mut parts = text.split_whitespace();
+            if let (Some(rows_s), Some(cols_s)) = (parts.next(), parts.next()) {
+                if let (Ok(rows), Ok(cols)) = (rows_s.parse::<usize>(), cols_s.parse::<usize>()) {
+                    if cols >= 40 && rows >= 10 {
+                        return (cols, rows);
                     }
                 }
             }
@@ -529,6 +521,75 @@ pub fn query_terminal_size() -> (usize, usize) {
     (cols, rows)
 }
 
+fn run_stty(args: &[&str]) -> Option<std::process::Output> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("stty");
+        cmd.arg("-f").arg("/dev/tty").args(args).stderr(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Some(out);
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = Command::new("stty");
+        cmd.arg("-F").arg("/dev/tty").args(args).stderr(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Some(out);
+            }
+        }
+    }
+    Command::new("stty")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(not(unix))]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Interactive TUI display toggles controlled by hotkeys.
+#[derive(Debug, Clone, Default)]
+pub struct TuiViewState {
+    /// Pause periodic polling (`p`).
+    pub paused: bool,
+    /// Full-screen live log tail view (`l`).
+    pub full_logs: bool,
+    /// Show hotkey reference card (`?`).
+    pub show_help: bool,
+    /// Transient status toast shown in the bottom bar (e.g. `Opened dashboard`).
+    pub toast: Option<String>,
+}
+
 /// RAII guard that enters alternate screen + non-blocking cbreak mode and
 /// unconditionally restores the terminal on drop (normal exit, Ctrl-C, or panic).
 struct TerminalGuard {
@@ -538,23 +599,14 @@ struct TerminalGuard {
 
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
-        let saved_stty = Command::new("stty")
-            .arg("-g")
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
+        let saved_stty = run_stty(&["-g"])
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let _ = Command::new("stty")
-            .args(["-icanon", "-echo", "-isig", "min", "0", "time", "0"])
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Keep `isig` enabled so Ctrl-C always delivers SIGINT immediately on both
+        // macOS and Linux even while an HTTP poll is in flight.
+        let _ = run_stty(&["-icanon", "-echo", "min", "0", "time", "0"]);
 
         let mut stdout = io::stdout().lock();
         stdout.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")?;
@@ -576,12 +628,7 @@ impl Drop for TerminalGuard {
             self.alt_screen_active = false;
         }
         if let Some(ref saved) = self.saved_stty {
-            let _ = Command::new("stty")
-                .arg(saved)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = run_stty(&[saved.as_str()]);
         }
     }
 }
@@ -607,7 +654,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
         .collect();
 
     if args.once {
-        poll_all_nodes(&mut nodes).await;
+        poll_all_nodes(&mut nodes, 5).await;
         let (cols, rows) = query_terminal_size();
         let frame = render_frame(&nodes, 0, cols, rows);
         let mut stdout = io::stdout().lock();
@@ -625,23 +672,58 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
         .map_err(|e| ValidatorError::Config(format!("failed to initialize terminal: {e}")))?;
 
     let mut active_idx: usize = 0;
+    let mut view = TuiViewState::default();
     let poll_interval = Duration::from_millis(args.interval_ms.max(50));
     let mut next_poll = Instant::now();
+    let mut force_poll = true;
+    let mut need_redraw = true;
 
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let mut sigint =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
     let mut key_buf = [0u8; 32];
 
     loop {
         let now = Instant::now();
-        if now >= next_poll {
-            poll_all_nodes(&mut nodes).await;
+        let log_lines = if view.full_logs { 40 } else { 5 };
+        if force_poll || (!view.paused && now >= next_poll) {
+            // Allow SIGINT/SIGTERM to interrupt an in-flight telemetry poll immediately.
+            let cancelled = {
+                #[cfg(unix)]
+                {
+                    tokio::select! {
+                        biased;
+                        _ = async {
+                            if let Some(ref mut s) = sigint { s.recv().await; } else { std::future::pending::<()>().await; }
+                        } => true,
+                        _ = async {
+                            if let Some(ref mut s) = sigterm { s.recv().await; } else { std::future::pending::<()>().await; }
+                        } => true,
+                        _ = poll_all_nodes(&mut nodes, log_lines) => false,
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    poll_all_nodes(&mut nodes, log_lines).await;
+                    false
+                }
+            };
+            if cancelled {
+                break;
+            }
+            force_poll = false;
+            need_redraw = true;
+            next_poll = Instant::now() + poll_interval;
+        }
+
+        if need_redraw {
             let (cols, rows) = query_terminal_size();
-            let frame = render_frame(&nodes, active_idx, cols, rows);
+            let frame = render_frame_with_state(&nodes, active_idx, cols, rows, &view);
             let mut stdout = io::stdout().lock();
-            // Move home, clear to end of screen after drawing each line cleanly.
             let _ = stdout.write_all(b"\x1b[H");
             for (i, line) in frame.lines().enumerate() {
                 if i > 0 {
@@ -652,34 +734,75 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
             }
             let _ = stdout.write_all(b"\x1b[J");
             let _ = stdout.flush();
-            next_poll = Instant::now() + poll_interval;
+            need_redraw = false;
         }
 
         // Poll keyboard input (non-blocking due to `stty min 0 time 0`).
         let mut quit = false;
-        let mut force_refresh = false;
         if let Ok(n) = io::stdin().read(&mut key_buf) {
-            for &b in &key_buf[..n] {
-                match b {
-                    b'q' | b'Q' | 0x03 => {
-                        quit = true;
-                        break;
-                    }
-                    b'r' | b'R' => {
-                        force_refresh = true;
-                    }
-                    b'\t' if nodes.len() > 1 => {
-                        active_idx = (active_idx + 1) % nodes.len();
-                        force_refresh = true;
-                    }
-                    b'1'..=b'9' => {
-                        let idx = (b - b'1') as usize;
-                        if idx < nodes.len() {
-                            active_idx = idx;
-                            force_refresh = true;
+            let slice = &key_buf[..n];
+            // Treat a lone ESC byte as quit (ignore multi-byte arrow/CSI escape sequences).
+            if slice == [0x1b] {
+                quit = true;
+            } else {
+                for &b in slice {
+                    match b {
+                        b'q' | b'Q' | 0x03 => {
+                            quit = true;
+                            break;
                         }
+                        b'r' | b'R' => {
+                            view.toast = Some("Refreshed".to_owned());
+                            force_poll = true;
+                        }
+                        b'p' | b'P' => {
+                            view.paused = !view.paused;
+                            view.toast = Some(if view.paused {
+                                "Paused (press p to resume)".to_owned()
+                            } else {
+                                "Resumed".to_owned()
+                            });
+                            if !view.paused {
+                                force_poll = true;
+                            }
+                            need_redraw = true;
+                        }
+                        b'l' | b'L' => {
+                            view.full_logs = !view.full_logs;
+                            view.show_help = false;
+                            view.toast = None;
+                            force_poll = true;
+                            need_redraw = true;
+                        }
+                        b'?' | b'h' | b'H' => {
+                            view.show_help = !view.show_help;
+                            view.toast = None;
+                            need_redraw = true;
+                        }
+                        b'o' | b'O' => {
+                            if let Some(node) = nodes.get(active_idx) {
+                                open_in_browser(&node.dashboard_url);
+                                view.toast = Some(format!("Opened {}", node.dashboard_url));
+                                need_redraw = true;
+                            }
+                        }
+                        b'\t' if nodes.len() > 1 => {
+                            active_idx = (active_idx + 1) % nodes.len();
+                            view.toast = None;
+                            force_poll = true;
+                            need_redraw = true;
+                        }
+                        b'1'..=b'9' => {
+                            let idx = (b - b'1') as usize;
+                            if idx < nodes.len() {
+                                active_idx = idx;
+                                view.toast = None;
+                                force_poll = true;
+                                need_redraw = true;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -687,19 +810,22 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
         if quit {
             break;
         }
-        if force_refresh {
-            next_poll = Instant::now();
+        if force_poll || need_redraw {
             continue;
         }
 
         #[cfg(unix)]
-        if let Some(ref mut term) = sigterm {
+        {
             tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(ref mut s) = sigint { s.recv().await; } else { std::future::pending::<()>().await; }
+                } => { break; }
+                _ = async {
+                    if let Some(ref mut s) = sigterm { s.recv().await; } else { std::future::pending::<()>().await; }
+                } => { break; }
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                _ = term.recv() => { break; }
             }
-        } else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         #[cfg(not(unix))]
@@ -709,7 +835,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
     Ok(())
 }
 
-async fn poll_all_nodes(nodes: &mut [NodeState]) {
+async fn poll_all_nodes(nodes: &mut [NodeState], max_log_lines: usize) {
     let urls: Vec<String> = nodes.iter().map(|n| n.rpc_url.clone()).collect();
     let mut handles = Vec::with_capacity(urls.len());
     for url in urls {
@@ -727,7 +853,7 @@ async fn poll_all_nodes(nodes: &mut [NodeState]) {
                 node.last_error = Some(format!("poll task failed: {join_err}"));
             }
         }
-        node.refresh_log_tail(5);
+        node.refresh_log_tail(max_log_lines);
     }
 }
 
@@ -738,6 +864,19 @@ async fn poll_all_nodes(nodes: &mut [NodeState]) {
 /// Renders a complete TUI frame for `nodes[active_idx]` at terminal `(cols, rows)`.
 #[must_use]
 pub fn render_frame(nodes: &[NodeState], active_idx: usize, cols: usize, rows: usize) -> String {
+    render_frame_with_state(nodes, active_idx, cols, rows, &TuiViewState::default())
+}
+
+/// Renders a complete TUI frame honoring interactive [`TuiViewState`] toggles
+/// (`paused`, `full_logs`, `show_help`, and status `toast`).
+#[must_use]
+pub fn render_frame_with_state(
+    nodes: &[NodeState],
+    active_idx: usize,
+    cols: usize,
+    rows: usize,
+    view: &TuiViewState,
+) -> String {
     let width = cols.clamp(76, 180);
     let active = nodes.get(active_idx).or_else(|| nodes.first());
     let mut out_lines: Vec<String> = Vec::with_capacity(rows.max(32));
@@ -749,29 +888,36 @@ pub fn render_frame(nodes: &[NodeState], active_idx: usize, cols: usize, rows: u
     // 1. Top Banner
     out_lines.extend(render_banner(nodes, active_idx, width));
 
-    // Side-by-side column geometry (2-col gap between cards)
-    let gap = 2usize;
-    let left_w = (width - gap) / 2;
-    let right_w = width - gap - left_w;
-
-    // 2. Row 1: LEDGER & CONSENSUS | PERFORMANCE & ENGINE
-    let ledger_card = render_ledger_consensus_card(node, left_w);
-    let perf_card = render_performance_card(node, right_w);
-    out_lines.extend(join_side_by_side(ledger_card, perf_card, left_w, right_w, gap));
-
-    // 3. Row 2: OVERLAY & NETWORK | SYNC & RECENT LEDGERS
-    let overlay_card = render_overlay_card(node, left_w);
-    let sync_card = render_sync_recent_card(node, right_w);
-    out_lines.extend(join_side_by_side(overlay_card, sync_card, left_w, right_w, gap));
-
-    // 4. Optional Log Tail card when `--log` is provided and terminal is tall enough
-    if node.log_path.is_some() && rows >= out_lines.len() + 6 {
-        let max_log_lines = (rows.saturating_sub(out_lines.len() + 4)).clamp(2, 5);
+    if view.show_help {
+        out_lines.extend(render_help_card(nodes.len() > 1, width));
+    } else if view.full_logs {
+        let max_log_lines = rows.saturating_sub(out_lines.len() + 4).clamp(6, 40);
         out_lines.extend(render_log_card(node, width, max_log_lines));
+    } else {
+        // Side-by-side column geometry (2-col gap between cards)
+        let gap = 2usize;
+        let left_w = (width - gap) / 2;
+        let right_w = width - gap - left_w;
+
+        // 2. Row 1: LEDGER & CONSENSUS | PERFORMANCE & ENGINE
+        let ledger_card = render_ledger_consensus_card(node, left_w);
+        let perf_card = render_performance_card(node, right_w);
+        out_lines.extend(join_side_by_side(ledger_card, perf_card, left_w, right_w, gap));
+
+        // 3. Row 2: OVERLAY & NETWORK | SYNC & RECENT LEDGERS
+        let overlay_card = render_overlay_card(node, left_w);
+        let sync_card = render_sync_recent_card(node, right_w);
+        out_lines.extend(join_side_by_side(overlay_card, sync_card, left_w, right_w, gap));
+
+        // 4. Optional Log Tail card when `--log` is provided and terminal is tall enough
+        if node.log_path.is_some() && rows >= out_lines.len() + 6 {
+            let max_log_lines = (rows.saturating_sub(out_lines.len() + 4)).clamp(2, 5);
+            out_lines.extend(render_log_card(node, width, max_log_lines));
+        }
     }
 
     // 5. Bottom Control Bar
-    out_lines.push(render_bottom_bar(node, nodes.len() > 1, width));
+    out_lines.push(render_bottom_bar(node, nodes.len() > 1, view, width));
 
     out_lines.join("\n")
 }
@@ -1265,13 +1411,46 @@ fn render_log_card(node: &NodeState, width: usize, max_lines: usize) -> Vec<Stri
     render_titled_card("RECENT LOGS", SLATE, &rows, width)
 }
 
-fn render_bottom_bar(node: &NodeState, multi_node: bool, width: usize) -> String {
-    let nav = if multi_node {
-        format!("{BOLD}{WHITE}q{RESET}{SLATE}/Ctrl-C quit · {RESET}{BOLD}{WHITE}r{RESET}{SLATE} refresh · {RESET}{BOLD}{WHITE}1-9/Tab{RESET}{SLATE} node{RESET}")
-    } else {
-        format!("{BOLD}{WHITE}q{RESET}{SLATE}/Ctrl-C quit · {RESET}{BOLD}{WHITE}r{RESET}{SLATE} refresh{RESET}")
-    };
-    let right = if let Some(err) = &node.last_error {
+fn render_help_card(multi_node: bool, width: usize) -> Vec<String> {
+    let mut rows = vec![
+        format!("{BOLD}{WHITE}q / Esc / Ctrl-C{RESET}   {SOFT}Quit TUI and stop validator cleanly{RESET}"),
+        format!("{BOLD}{WHITE}o{RESET}                  {SOFT}Open web dashboard in default browser{RESET}"),
+        format!("{BOLD}{WHITE}l{RESET}                  {SOFT}Toggle full-screen live log view{RESET}"),
+        format!("{BOLD}{WHITE}p{RESET}                  {SOFT}Pause / resume live telemetry polling{RESET}"),
+        format!("{BOLD}{WHITE}r{RESET}                  {SOFT}Force immediate telemetry refresh{RESET}"),
+    ];
+    if multi_node {
+        rows.push(format!(
+            "{BOLD}{WHITE}1-9 / Tab{RESET}          {SOFT}Switch active node in cluster mode{RESET}"
+        ));
+    }
+    rows.push(format!(
+        "{BOLD}{WHITE}? / h{RESET}              {SOFT}Toggle this hotkey reference{RESET}"
+    ));
+    render_titled_card("KEYBOARD SHORTCUTS", CYAN, &rows, width)
+}
+
+fn render_bottom_bar(
+    node: &NodeState,
+    multi_node: bool,
+    view: &TuiViewState,
+    width: usize,
+) -> String {
+    let pause_label = if view.paused { "resume" } else { "pause" };
+    let log_label = if view.full_logs { "dash" } else { "logs" };
+    let mut nav = format!(
+        "{BOLD}{WHITE}q{RESET}{SLATE}/Esc/Ctrl-C quit · {RESET}{BOLD}{WHITE}o{RESET}{SLATE} web · {RESET}{BOLD}{WHITE}l{RESET}{SLATE} {log_label} · {RESET}{BOLD}{WHITE}p{RESET}{SLATE} {pause_label} · {RESET}{BOLD}{WHITE}r{RESET}{SLATE} refresh · {RESET}{BOLD}{WHITE}?{RESET}{SLATE} help{RESET}"
+    );
+    if multi_node {
+        nav.push_str(&format!(
+            "{SLATE} · {RESET}{BOLD}{WHITE}1-9/Tab{RESET}{SLATE} node{RESET}"
+        ));
+    }
+    let right = if let Some(toast) = &view.toast {
+        format!("{AMBER}{}{RESET}", truncate_plain(toast, width / 3))
+    } else if view.paused {
+        format!("{AMBER}PAUSED{RESET}")
+    } else if let Some(err) = &node.last_error {
         format!("{RED}{}{RESET}", truncate_plain(err, width / 2))
     } else {
         format!("{SLATE}Dashboard: {RESET}{CYAN}{}{RESET}", node.dashboard_url)
@@ -1885,6 +2064,40 @@ mod tests {
         assert!(frame.contains("node0:5005"));
         assert!(frame.contains("node1:5006"));
         for line in frame.lines() {
+            assert!(visible_width(line) <= 100);
+        }
+    }
+
+    #[test]
+    fn hotkey_view_modes_render_help_full_logs_and_paused() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5055".to_owned(), None);
+        node.apply_snapshot(mock_telemetry(), Instant::now());
+        node.log_tail = vec![
+            "2026-12-02 INFO closed ledger seq=128".to_owned(),
+            "2026-12-02 INFO validated ledger seq=128".to_owned(),
+        ];
+
+        let help_state = TuiViewState {
+            show_help: true,
+            ..TuiViewState::default()
+        };
+        let help_frame = render_frame_with_state(&[node.clone()], 0, 100, 32, &help_state);
+        assert!(help_frame.contains("KEYBOARD SHORTCUTS"));
+        assert!(help_frame.contains("Open web dashboard"));
+        for line in help_frame.lines() {
+            assert!(visible_width(line) <= 100);
+        }
+
+        let log_state = TuiViewState {
+            full_logs: true,
+            paused: true,
+            ..TuiViewState::default()
+        };
+        let log_frame = render_frame_with_state(&[node], 0, 100, 32, &log_state);
+        assert!(log_frame.contains("RECENT LOGS"));
+        assert!(log_frame.contains("closed ledger seq=128"));
+        assert!(log_frame.contains("PAUSED"));
+        for line in log_frame.lines() {
             assert!(visible_width(line) <= 100);
         }
     }
