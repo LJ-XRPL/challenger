@@ -1083,7 +1083,14 @@ impl BookStep {
                     &owner_funds,
                 )?
             {
-                ofrs_to_rm.push(offer_key);
+                let orig_funds = if is_iou_issuer {
+                    ofr_out
+                } else {
+                    account_funds(af_view, &owner, &ofr_out, FreezeHandling::ZeroIfFrozen)?
+                };
+                if orig_funds == owner_funds {
+                    ofrs_to_rm.push(offer_key);
+                }
                 *pending_delete = Some((offer_key, offer_sle));
                 continue;
             }
