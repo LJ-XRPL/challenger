@@ -307,12 +307,9 @@ impl Transactor for AMMCreate {
             return Ok(t2);
         }
 
-        // Verify creator still meets XRP reserve after creating LP trustline
-        let ok_res =
-            create_new_lp_trustline_reserve_ok(ctx.view, &account, &a1, &a2, &amm_acct, 0)?;
-        if !ok_res {
-            return Ok(TER::TecInsufReserveLine);
-        }
+        // Note: `rippled` `AMMCreate::doApply` does not re-check post-fee
+        // `xrpLiquid(..., 1)` for the LP trustline (unlike `AMMDeposit`); the
+        // pre-fee reserve check in `preclaim` governs.
 
         // Issue LP tokens from AMM pseudo-account -> creator
         let t_lp = account_send(
