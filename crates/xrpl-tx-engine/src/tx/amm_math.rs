@@ -1393,7 +1393,7 @@ pub fn solve_quadratic_eq(
     let four = Number::from_u64(4);
     let two = Number::TWO;
     let b2 = b.mul_round(b, rounding)?;
-    let four_ac = four.mul_round(a.mul_round(c, rounding)?, rounding)?;
+    let four_ac = four.mul_round(a, rounding)?.mul_round(c, rounding)?;
     let disc = b2.sub_round(four_ac, rounding)?;
     if disc.is_negative() {
         return Ok(Number::ZERO);
@@ -1417,7 +1417,7 @@ pub fn solve_quadratic_eq_smallest(
     let four = Number::from_u64(4);
     let two = Number::TWO;
     let b2 = b.mul_round(b, rounding)?;
-    let four_ac = four.mul_round(a.mul_round(c, rounding)?, rounding)?;
+    let four_ac = four.mul_round(a, rounding)?.mul_round(c, rounding)?;
     let disc = b2.sub_round(four_ac, rounding)?;
     if disc.is_negative() {
         return Ok(Number::ZERO);
