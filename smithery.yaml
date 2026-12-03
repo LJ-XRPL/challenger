@@ -1,0 +1,3 @@
+startCommand:
+  type: http
+  url: https://challenger.lukejudges.com/mcp

@@ -243,6 +243,11 @@ pub fn build_openapi_spec(public_url: &str) -> Value {
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let title = tool
+            .get("annotations")
+            .and_then(|a| a.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or(desc);
         let schema = tool
             .get("inputSchema")
             .cloned()
@@ -252,7 +257,9 @@ pub fn build_openapi_spec(public_url: &str) -> Value {
             json!({
                 "post": {
                     "operationId": name,
-                    "summary": desc,
+                    "summary": title,
+                    "description": desc,
+                    "x-openai-isConsequential": false,
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -270,14 +277,23 @@ pub fn build_openapi_spec(public_url: &str) -> Value {
         );
     }
 
+    let base = public_url.trim_end_matches('/');
     json!({
         "openapi": "3.1.0",
         "info": {
             "title": "Challenger AI-Native XRPL Node",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Verified XRPL Mainnet reads, in-process Rust tx simulation, ephemeral Mainnet-fork sandboxes, and key-free signing handoff."
+            "description": "Verified XRPL Mainnet reads, in-process Rust tx simulation, ephemeral Mainnet-fork sandboxes, and key-free signing handoff. Never requires private keys or broadcasts live transactions.",
+            "license": {
+                "name": "MIT",
+                "url": "https://github.com/LJ-XRPL/challenger/blob/main/LICENSE"
+            }
         },
-        "servers": [{ "url": public_url.trim_end_matches('/') }],
+        "externalDocs": {
+            "description": "Challenger AI / MCP Setup Guide",
+            "url": format!("{base}/ai")
+        },
+        "servers": [{ "url": base }],
         "paths": paths
     })
 }

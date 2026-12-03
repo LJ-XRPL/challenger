@@ -57,9 +57,10 @@ impl McpServer {
                 },
                 "serverInfo": {
                     "name": "challenger-xrpl-mcp",
+                    "title": "Challenger XRPL Node",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Challenger AI-native XRPL node. Use xrpl_network_status, xrpl_account_summary, xrpl_orderbook, and xrpl_explain_tx for verified reads; xrpl_simulate_tx to dry-run any transaction in-process; xrpl_sandbox_* to fork live Mainnet state and execute multi-step strategies safely; and xrpl_prepare_tx for key-free human signing handoff."
+                "instructions": "Challenger AI-native XRPL Mainnet node (100% key-free: never asks for seeds or broadcasts live transactions). Always cite the validated ledger sequence/hash on reads, convert XRP to drops (1 XRP = 1,000,000 drops) when building transactions, dry-run via xrpl_simulate_tx or an ephemeral Mainnet fork (xrpl_sandbox_*) before calling xrpl_prepare_tx, and present balance diffs + exact TER codes clearly."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
@@ -433,11 +434,25 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_network_status",
             "description": "Get live XRPL network health, validated ledger tip, base/median fees, reserves, UNL quorum, and peer count from Challenger.",
+            "annotations": {
+                "title": "Check XRPL Network Status",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }),
         json!({
             "name": "xrpl_account_summary",
             "description": "Get a human-readable XRPL account summary (XRP balance, sequence, owner count, trustlines, and optional account objects) with validated ledger provenance.",
+            "annotations": {
+                "title": "Inspect XRPL Account",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -451,6 +466,13 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_orderbook",
             "description": "Query live XRPL DEX order book offers for a currency pair at the validated ledger.",
+            "annotations": {
+                "title": "Query XRPL DEX Order Book",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -464,6 +486,13 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_explain_tx",
             "description": "Fetch and decode a validated XRPL transaction by hash, returning its type, accounts, fee, TER result, and delivered amount.",
+            "annotations": {
+                "title": "Explain XRPL Transaction",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -475,6 +504,13 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_simulate_tx",
             "description": "Dry-run any unsigned XRPL transaction in-process using Challenger's Rust xrpl-tx-engine against live Mainnet state. Returns exact TER result, fee, and before/after balance diffs without spending XRP or requiring private keys.",
+            "annotations": {
+                "title": "Simulate XRPL Transaction",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -486,6 +522,13 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_sandbox_create",
             "description": "Create an ephemeral in-memory Mainnet-fork sandbox pinned to the live validated tip. Optionally mint test XRP into existing or newly generated test accounts so an LLM can run multi-step strategies safely.",
+            "annotations": {
+                "title": "Create Mainnet-Fork Sandbox",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -506,6 +549,13 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_sandbox_exec",
             "description": "Execute one or more XRPL transactions sequentially inside an ephemeral Mainnet-fork sandbox and inspect exact TER results and cumulative state diffs.",
+            "annotations": {
+                "title": "Execute Transaction in Sandbox",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -520,6 +570,13 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_sandbox_inspect",
             "description": "Compare an account's current forked state inside a sandbox against its live Mainnet baseline.",
+            "annotations": {
+                "title": "Inspect Sandbox Account Diff",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -532,6 +589,13 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_sandbox_drop",
             "description": "Destroy an ephemeral Mainnet-fork sandbox immediately.",
+            "annotations": {
+                "title": "Drop Ephemeral Sandbox",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -543,6 +607,13 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "xrpl_prepare_tx",
             "description": "Safely prepare a transaction for human wallet signing (Xaman, Crossmark, Ledger). Simulates the tx first, encodes the canonical unsigned binary blob and STX signing digest, and refuses any private key/seed input.",
+            "annotations": {
+                "title": "Prepare Unsigned Signing Payload",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
