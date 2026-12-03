@@ -452,3 +452,22 @@ Challenger ships an integrated 3-tier operator CLI under `crates/xrpl-validator/
 | `challenger upgrade` | Release version check (`--check`) and ledger-boundary-aware restart + rejoin verifier (`--wait-boundary --restart-cmd ...`) | `challenger upgrade --check` |
 
 See [deploy/grafana/README.md](../deploy/grafana/README.md) for the drop-in Grafana dashboard (`challenger-dashboard.json`) and Prometheus Alertmanager rules (`prometheus-alerts.yml`).
+
+---
+
+## Opt-In Fleet Telemetry (`--telemetry`)
+
+Challenger includes a strictly **opt-in** anonymous performance beacon (`off` by default) to help measure real-world close times, Bonneville RSS/disk, sync lag, and event-loop stalls across hardware and OSes:
+
+```bash
+# Via one-click script (auto-installs Rust if needed):
+./scripts/one-click-validator.sh --testnet --telemetry --telemetry-name "my-node"
+
+# Or directly on the binary:
+challenger --conf xrpld.cfg --load --net --telemetry --telemetry-name "my-node"
+# Custom collector URL:
+challenger --conf xrpld.cfg --load --net --telemetry-url https://your-collector/api/fleet/beacon
+```
+
+- **Live timing sheet:** `https://challenger.lukejudges.com/fleet` (JSON: `/api/fleet/summary`)
+- **Zero PII / Zero Consensus Impact:** Reads the lock-free `CachedTelemetry` watch channel every 60s with a 3s timeout and drops silently on network error. Sends only whitelisted perf metrics (`version`, `git_sha`, `features`, `os/arch`, `cpu_cores`, `network_id`, `server_state`, `peers`, `validated_seq`, `validated_tip_lag`, `durable_lag`, `complete_ledgers_gaps`, `rss_mb`, `disk_mb`, `close_ms`, `apply_ms`, `persist_ms`, `max_stall_ms`, `top_stall_handler`, `wrong_ledger_total`, `overlay_dropped`, RPC counters) keyed by an ephemeral random per-boot `session_id`. Never transmits keys, peer IPs, account addresses, or RPC queries, and the collector stores zero IP addresses.

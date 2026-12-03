@@ -7,15 +7,17 @@ A Rust implementation of the XRP Ledger validator server, written against [`ripp
 
 ## Try it
 
-You need a stable Rust toolchain and `bash`.
+You only need `bash` and `curl` (the script automatically installs stable Rust via `rustup` if not present).
 
 ```bash
 git clone https://github.com/LJ-XRPL/challenger
 cd challenger
-./scripts/one-click-validator.sh
+./scripts/one-click-validator.sh --testnet --telemetry --telemetry-name "my-node"
 ```
 
-That builds the validator, generates keys and config for a single local node, starts it with the live terminal TUI, and serves its web dashboard at `http://127.0.0.1:5005/dashboard`. Pass `--mainnet`, `--testnet`, or `--devnet` (or `--network <name>`) to connect to a live XRPL network, or `--cluster 5` to spin up a five-node local TLS 1.3 mesh. Press `q` or `Ctrl-C` to stop cleanly.
+That builds the validator, generates keys and config, starts it with the live terminal TUI, and serves its web dashboard at `http://127.0.0.1:5005/dashboard`. Pass `--mainnet`, `--testnet`, or `--devnet` (or `--network <name>`) to connect to a live XRPL network, or `--cluster 5` to spin up a five-node local TLS 1.3 mesh. Press `q` or `Ctrl-C` to stop cleanly.
+
+* **Opt-in Fleet Telemetry (`--telemetry`):** Off by default. When enabled, sends anonymous 60s performance beacons (OS/arch, CPU cores, `git_sha`, close/apply/persist ms, RSS/disk MB, tip lag, top stall handler — zero keys, zero IP storage, zero RPC queries) to the live timing sheet at **[challenger.lukejudges.com/fleet](https://challenger.lukejudges.com/fleet)**.
 
 Then talk to it:
 
