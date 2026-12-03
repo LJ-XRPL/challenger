@@ -46,6 +46,8 @@ Options:
   --peer-port <PORT>      Base P2P overlay port (default: 51235)
   --peer-tls <MODE>       Peer TLS mode: plain | tls | auto (default: tls)
   --online-delete <N>     Ledger retention window for public networks (default: 256)
+  --telemetry             Opt-in anonymous performance telemetry to Challenger Fleet
+  --telemetry-name <NAME> Optional public label on https://challenger.lukejudges.com/fleet
   -a, --standalone        Run single local node in standalone mode
   --release               Build release binary (default for mainnet/testnet/devnet)
   --debug                 Build debug binary (default for local)
@@ -142,6 +144,21 @@ while [[ $# -gt 0 ]]; do
       ;;
     --online-delete=*)
       ONLINE_DELETE="${1#--online-delete=}"
+      shift
+      ;;
+    --telemetry)
+      TELEMETRY=1
+      shift
+      ;;
+    --telemetry-name)
+      [[ $# -ge 2 ]] || { echo "Error: --telemetry-name requires a value" >&2; exit 1; }
+      TELEMETRY=1
+      TELEMETRY_NAME="$2"
+      shift 2
+      ;;
+    --telemetry-name=*)
+      TELEMETRY=1
+      TELEMETRY_NAME="${1#--telemetry-name=}"
       shift
       ;;
     -a|--standalone)
@@ -466,6 +483,12 @@ launch_node() {
       run_args+=(--load)
     fi
     run_args+=(--net --online-delete "${ONLINE_DELETE}")
+  fi
+  if [[ "${TELEMETRY:-0}" -eq 1 ]]; then
+    run_args+=(--telemetry)
+    if [[ -n "${TELEMETRY_NAME:-}" ]]; then
+      run_args+=(--telemetry-name "${TELEMETRY_NAME}")
+    fi
   fi
 
   "${BIN_PATH}" "${run_args[@]}" >"${log_file}" 2>&1 &
