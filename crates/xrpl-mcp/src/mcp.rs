@@ -339,9 +339,13 @@ impl McpServer {
                 fund_accounts.push((addr, xrp));
             }
         }
+        let quantum = args
+            .get("quantum")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let sandboxes = Arc::clone(&self.sandboxes);
         let rpc = self.rpc.clone();
-        tokio::task::spawn_blocking(move || sandboxes.create(rpc, tip, &fund_accounts))
+        tokio::task::spawn_blocking(move || sandboxes.create(rpc, tip, &fund_accounts, quantum))
             .await
             .map_err(|e| format!("sandbox create join error: {e}"))?
     }
@@ -542,6 +546,11 @@ pub fn tool_definitions() -> Vec<Value> {
                                 "xrp": { "type": "integer", "minimum": 1, "default": 1000 }
                             }
                         }
+                    },
+                    "quantum": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Enable the post-quantum Quantum amendment (ML-DSA-44) inside this ephemeral Mainnet fork."
                     }
                 }
             }

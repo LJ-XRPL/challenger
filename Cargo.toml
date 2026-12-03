@@ -50,6 +50,10 @@ tokio-openssl = "0.6"
 rayon = "1.10"
 crc32c = "0.6"
 hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
+fips204 = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+tokio-rustls = "0.26"
+rcgen = "0.13"
 
 xrpl-crypto = { path = "crates/xrpl-crypto" }
 xrpl-codec = { path = "crates/xrpl-codec" }

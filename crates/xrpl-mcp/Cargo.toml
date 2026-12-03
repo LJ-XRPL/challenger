@@ -12,6 +12,10 @@ repository.workspace = true
 name = "challenger-mcp"
 path = "src/main.rs"
 
+[features]
+default = []
+pq = ["xrpl-crypto/pq", "xrpl-codec/pq", "xrpl-tx-engine/pq"]
+
 [dependencies]
 hex = { workspace = true }
 rand = { workspace = true }

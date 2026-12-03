@@ -9,6 +9,8 @@ pub mod http;
 pub mod manager;
 pub mod messages;
 pub mod peer;
+#[cfg(feature = "pq")]
+pub mod pq_tls;
 pub mod tls;
 pub mod wire;
 

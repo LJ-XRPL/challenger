@@ -540,12 +540,14 @@ impl SandboxManager {
         Self::default()
     }
 
-    /// Creates a new ephemeral Mainnet-fork sandbox, optionally funding test accounts.
+    /// Creates a new ephemeral Mainnet-fork sandbox, optionally funding test accounts
+    /// and optionally enabling the post-quantum `Quantum` amendment (`quantum = true`).
     pub fn create(
         &self,
         rpc: Option<RpcClient>,
         tip: LiveTip,
         fund_accounts: &[(Option<String>, u64)],
+        quantum: bool,
     ) -> Result<Value, String> {
         let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
         // Evict expired sandboxes first.
@@ -568,10 +570,14 @@ impl SandboxManager {
 
         let backing = Arc::new(RpcLazyBacking::new(rpc, tip.seq, [0u8; 32]));
         let header = tip.to_header();
+        let mut rules = Rules::mainnet_defaults();
+        if quantum {
+            rules.enable(xrpl_tx_engine::amendments::feature_ids::QUANTUM);
+        }
         let mut view = OpenView::new_open_backed(
             &header,
             Arc::clone(&backing) as Arc<dyn StateBacking>,
-            Rules::mainnet_defaults(),
+            rules,
             tip.to_fees(),
         );
 
@@ -618,6 +624,7 @@ impl SandboxManager {
             "sandbox_id": id,
             "forked_ledger_seq": tip.seq,
             "forked_ledger_hash": tip.hash.to_string(),
+            "quantum_amendment": quantum,
             "ttl_seconds": SANDBOX_TTL.as_secs(),
             "funded_accounts": funded_summary,
         });

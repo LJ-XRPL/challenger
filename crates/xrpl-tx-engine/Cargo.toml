@@ -9,6 +9,10 @@ repository.workspace = true
 readme = "README.md"
 description = "XRP Ledger transaction engine: ledger views, keylets, transactors, invariant checks and the amendment table."
 
+[features]
+default = []
+pq = ["xrpl-crypto/pq", "xrpl-codec/pq"]
+
 [dependencies]
 xrpl-crypto.workspace = true
 xrpl-codec.workspace = true

@@ -9,6 +9,10 @@ repository.workspace = true
 readme = "README.md"
 description = "XRP Ledger cryptography: SHA-512Half, hash prefixes, Base58Check, secp256k1 and Ed25519 keys and signatures."
 
+[features]
+default = []
+pq = ["dep:fips204"]
+
 [dependencies]
 sha2.workspace = true
 ripemd.workspace = true
@@ -18,6 +22,7 @@ rand.workspace = true
 hex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+fips204 = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

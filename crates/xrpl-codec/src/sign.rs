@@ -91,6 +91,33 @@ pub fn verify_transaction_signature(tx: &STObject) -> Result<bool, CodecError> {
     Ok(pk.verify_prefixed(HashPrefix::TxSign, &[&payload], sig_bytes))
 }
 
+/// Signs `tx` in place with a post-quantum `ML-DSA-44` keypair (`--features pq`).
+#[cfg(feature = "pq")]
+pub fn sign_transaction_pq(
+    tx: &mut STObject,
+    kp: &xrpl_crypto::pq::PqKeyPair,
+) -> Result<(), CodecError> {
+    tx.set_vl(sf::SIGNING_PUB_KEY, kp.public.as_bytes().to_vec())?;
+    let payload = serialize_for_signing(tx)?;
+    let sig = kp.secret.sign_prefixed(HashPrefix::TxSign, &[&payload])?;
+    tx.set_vl(sf::TXN_SIGNATURE, sig.into_bytes())?;
+    Ok(())
+}
+
+/// Verifies `tx`'s single signature supporting both classical and `ML-DSA-44` (`0xD1`) keys (`--features pq`).
+#[cfg(feature = "pq")]
+pub fn verify_transaction_signature_pq(tx: &STObject) -> Result<bool, CodecError> {
+    let pk_bytes = tx
+        .get_vl(&sf::SIGNING_PUB_KEY)
+        .ok_or(CodecError::MissingField("SigningPubKey"))?;
+    let sig_bytes = tx
+        .get_vl(&sf::TXN_SIGNATURE)
+        .ok_or(CodecError::MissingField("TxnSignature"))?;
+    let pk = xrpl_crypto::pq::AnyPublicKey::from_slice(pk_bytes)?;
+    let payload = serialize_for_signing(tx)?;
+    Ok(pk.verify_prefixed(HashPrefix::TxSign, &[&payload], sig_bytes))
+}
+
 /// Signs `tx` for multi-signing under `signing_account`, returning the raw signature bytes.
 ///
 /// Caller must ensure `tx` has `SigningPubKey = []` (empty) before calling if standard

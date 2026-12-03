@@ -32,6 +32,8 @@ pub use sign::{
     verify_batch_single_sign, verify_multisigner, verify_transaction_signature,
     verify_validation_signature, BATCH_HASH_PREFIX, VF_FULLY_CANONICAL_SIG, VF_FULL_VALIDATION,
 };
+#[cfg(feature = "pq")]
+pub use sign::{sign_transaction_pq, verify_transaction_signature_pq};
 pub use types::{
     ter_code_to_name, ter_name_to_code, Hash128, Hash160, Hash192, LedgerEntryType, STNumber,
     STType, TransactionType,

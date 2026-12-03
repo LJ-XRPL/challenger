@@ -9,6 +9,10 @@ repository.workspace = true
 readme = "README.md"
 description = "Canonical XRP Ledger binary codec: field IDs, serialized types, STAmount arithmetic and signing digests."
 
+[features]
+default = []
+pq = ["xrpl-crypto/pq"]
+
 [dependencies]
 xrpl-crypto.workspace = true
 hex.workspace = true

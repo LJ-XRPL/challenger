@@ -8,6 +8,8 @@ pub mod elgamal;
 pub mod error;
 pub mod hash;
 pub mod keys;
+#[cfg(feature = "pq")]
+pub mod pq;
 
 pub use account::AccountId;
 pub use base58::{decode_base58_token, encode_base58_token, TokenType, XRPL_ALPHABET};

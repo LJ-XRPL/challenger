@@ -9,6 +9,10 @@ repository.workspace = true
 readme = "README.md"
 description = "XRP Ledger peer-to-peer overlay: framing, protobuf wire codec, XRPL/2.2 handshake, rippled-compatible TLS transport and peer manager."
 
+[features]
+default = []
+pq = ["xrpl-crypto/pq", "dep:rustls", "dep:tokio-rustls", "dep:rcgen"]
+
 [dependencies]
 xrpl-crypto.workspace = true
 xrpl-codec.workspace = true
@@ -21,3 +25,6 @@ thiserror.workspace = true
 tracing.workspace = true
 openssl.workspace = true
 tokio-openssl.workspace = true
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }

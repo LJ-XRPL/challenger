@@ -433,6 +433,31 @@ pub(crate) fn check_simulate_keys(tx: &STObject) -> TER {
 ///
 /// Safe to invoke concurrently across independent transactions before serial ledger close;
 /// transactions returning [`TER::TesSuccess`] may be applied with [`ApplyFlags::PREVERIFIED_SIG`].
+fn signing_pubkey_account_id(spk: &[u8], rules: &Rules) -> Option<AccountId> {
+    #[cfg(feature = "pq")]
+    if rules.enabled(&feature_ids::QUANTUM) && xrpl_crypto::pq::PqPublicKey::is_pq_wire_key(spk) {
+        return xrpl_crypto::pq::PqPublicKey::from_slice(spk)
+            .ok()
+            .map(|pk| pk.account_id());
+    }
+    let _ = rules;
+    PublicKey::from_slice(spk).ok().map(|pk| pk.account_id())
+}
+
+fn verify_single_tx_sig(tx: &STObject, rules: &Rules) -> Result<bool, CodecError> {
+    #[cfg(feature = "pq")]
+    if rules.enabled(&feature_ids::QUANTUM)
+        && tx
+            .get_vl(&sf::SIGNING_PUB_KEY)
+            .is_some_and(xrpl_crypto::pq::PqPublicKey::is_pq_wire_key)
+    {
+        return xrpl_codec::verify_transaction_signature_pq(tx);
+    }
+    let _ = rules;
+    verify_transaction_signature(tx)
+}
+
+/// Verifies transaction signatures in preflight (supports PQ `ML-DSA-44` when `Quantum` is enabled).
 pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -> TER {
     if (tx.flags() & TF_INNER_BATCH_TXN) != 0 {
         if !rules.enabled(&feature_ids::BATCH_V1_1) {
@@ -459,7 +484,7 @@ pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rule
         if tx.contains(&sf::SIGNERS) {
             return TER::TemInvalid;
         }
-        match verify_transaction_signature(tx) {
+        match verify_single_tx_sig(tx, rules) {
             Ok(true) => TER::TesSuccess,
             _ => TER::TemInvalid,
         }
@@ -736,7 +761,7 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
             _ => return TER::TemBadFee,
         }
         if let Some(pk) = ctx.tx.get_vl(&sf::SIGNING_PUB_KEY) {
-            if !pk.is_empty() && PublicKey::from_slice(pk).is_err() {
+            if !pk.is_empty() && signing_pubkey_account_id(pk, ctx.rules).is_none() {
                 return TER::TemBadSignature;
             }
         }
@@ -905,10 +930,9 @@ fn check_signing_key(
         return Ok(TER::TemInvalid);
     }
 
-    let Ok(pk) = PublicKey::from_slice(spk) else {
+    let Some(signer_id) = signing_pubkey_account_id(spk, view.rules()) else {
         return Ok(TER::TemBadSignature);
     };
-    let signer_id = pk.account_id();
     if sle.get_account(&sf::REGULAR_KEY) == Some(signer_id) {
         return Ok(TER::TesSuccess);
     }

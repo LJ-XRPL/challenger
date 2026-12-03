@@ -81,6 +81,7 @@ mod tests {
                 None,
                 LiveTip::default(),
                 &[(Some(ALICE.to_owned()), 500), (None, 100)],
+                false,
             )
             .unwrap();
         let id = created["sandbox_id"].as_str().unwrap().to_owned();
