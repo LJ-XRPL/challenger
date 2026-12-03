@@ -394,7 +394,7 @@ impl Transactor for AMMWithdraw {
                 } else {
                     amm_asset_out(&bal, &lpt_bal, &tok, tfee, &rules)?
                 };
-                if a_out.is_zero() || a_out < amt_min {
+                if !amt_min.is_zero() && a_out < amt_min {
                     return Ok(TER::TecAmmFailed);
                 }
                 (a_out, None, tok)
@@ -473,7 +473,7 @@ impl Transactor for AMMWithdraw {
                     }
                 }
                 let a_out = amm_asset_out(&bal, &lpt_bal, &tok, tfee, &rules)?;
-                if a_out.is_zero() || (!amt_min.is_zero() && a_out < amt_min) {
+                if !amt_min.is_zero() && a_out < amt_min {
                     return Ok(TER::TecAmmFailed);
                 }
                 (a_out, None, tok)
@@ -519,7 +519,7 @@ impl Transactor for AMMWithdraw {
                     |rm| Number::from_amount(&tok_calc).div_round(ep_num, rm),
                     IsDeposit::No,
                 )?;
-                if a_out.is_zero() || (!amt_min.is_zero() && a_out < amt_min) {
+                if !amt_min.is_zero() && a_out < amt_min {
                     return Ok(TER::TecAmmFailed);
                 }
                 (a_out, None, tok_calc)
