@@ -341,6 +341,35 @@ impl ValidatorNode {
             sync: SyncEngine::new(),
             store_tx: Some(store_tx),
             store_rx,
+            validated_tip_slot: {
+                let slot: Arc<(
+                    std::sync::Mutex<(Option<(std::path::PathBuf, u32, Hash256)>, bool)>,
+                    std::sync::Condvar,
+                )> = Arc::new((std::sync::Mutex::new((None, false)), std::sync::Condvar::new()));
+                let bg = Arc::clone(&slot);
+                let _ = std::thread::Builder::new()
+                    .name("challenger-tip-io".to_owned())
+                    .spawn(move || loop {
+                        let next = {
+                            let mut guard = bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.0.is_none() && !guard.1 {
+                                guard = bg.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            match guard.0.take() {
+                                Some(item) => Some(item),
+                                None if guard.1 => None,
+                                None => continue,
+                            }
+                        };
+                        let Some((path, seq, hash)) = next else {
+                            break;
+                        };
+                        if let Err(e) = crate::ledger_store::write_validated_tip(&path, seq, hash) {
+                            warn!(error = %e, seq, "off-loop validated.dat write failed");
+                        }
+                    });
+                slot
+            },
             store_thread: Some(store_thread),
             pending_store_queue: VecDeque::new(),
             pending_store_hashes: HashMap::new(),
@@ -423,6 +452,10 @@ pub(crate) struct NodeRuntime {
         Hash256,
         u32,
         Result<PersistedLedger, ValidatorError>,
+    )>,
+    validated_tip_slot: Arc<(
+        std::sync::Mutex<(Option<(std::path::PathBuf, u32, Hash256)>, bool)>,
+        std::sync::Condvar,
     )>,
     store_thread: Option<std::thread::JoinHandle<()>>,
     pending_store_queue: VecDeque<(Hash256, u32, PreparedLedgerStore)>,
@@ -1830,9 +1863,21 @@ impl NodeRuntime {
                     ledger_hash,
                     ledger_seq,
                 } => {
-                    if let Err(e) = self.ledger_mgr.mark_validated(ledger_hash, ledger_seq) {
-                        warn!(error = %e, %ledger_hash, ledger_seq, "mark_validated failed");
-                        continue;
+                    match self
+                        .ledger_mgr
+                        .mark_validated_deferred_io(ledger_hash, ledger_seq)
+                    {
+                        Ok(Some(pending)) => {
+                            if let Ok(mut guard) = self.validated_tip_slot.0.lock() {
+                                guard.0 = Some(pending);
+                                self.validated_tip_slot.1.notify_one();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(error = %e, %ledger_hash, ledger_seq, "mark_validated failed");
+                            continue;
+                        }
                     }
                     self.publish_validated_tip();
                     if let Some(header) = self.ledger_mgr.get_header(&ledger_hash) {
@@ -2748,7 +2793,7 @@ impl NodeRuntime {
         let (rss_bytes, vsz_bytes) = read_process_memory_bytes();
         let validated_seq = self.ledger_mgr.validated().0;
         let durable_seq = self.ledger_mgr.durable_validated().0;
-        let max_peer_seq = self.sync.max_peer_seq();
+        let peer_tip_seq = self.sync.consensus_peer_seq();
         let m = &self.rpc_metrics;
         let runtime = RuntimeTelemetry {
             rss_bytes,
@@ -2759,7 +2804,7 @@ impl NodeRuntime {
             last_store_persist_ms: self.ledger_mgr.last_store_persist_ms(),
             last_close_ledger_ms: self.last_close_ledger_ms,
             wrong_ledger_switches_total: self.wrong_ledger_switches_total,
-            validated_tip_lag_ledgers: max_peer_seq.saturating_sub(validated_seq),
+            validated_tip_lag_ledgers: peer_tip_seq.saturating_sub(validated_seq),
             complete_ledgers_gaps: self.ledger_mgr.complete_ledgers_gaps(),
             validated_durable_lag_ledgers: validated_seq.saturating_sub(durable_seq),
             http_connections_accepted_total: m
@@ -3171,6 +3216,10 @@ mod tests {
             sync: SyncEngine::new(),
             store_tx: None,
             store_rx: mpsc::channel(1).1,
+            validated_tip_slot: Arc::new((
+                std::sync::Mutex::new((None, false)),
+                std::sync::Condvar::new(),
+            )),
             store_thread: None,
             pending_store_queue: VecDeque::new(),
             pending_store_hashes: HashMap::new(),

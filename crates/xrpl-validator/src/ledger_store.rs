@@ -1827,6 +1827,28 @@ impl LedgerManager {
         ledger_hash: Hash256,
         ledger_seq: u32,
     ) -> Result<(), ValidatorError> {
+        if let Some((path, seq, hash)) = self.mark_validated_inner(ledger_hash, ledger_seq)? {
+            write_validated_tip(&path, seq, hash)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::mark_validated`], but returns any `validated.dat` write to perform off-loop
+    /// so `fsync`/`F_FULLFSYNC` never stalls the consensus event loop.
+    pub fn mark_validated_deferred_io(
+        &mut self,
+        ledger_hash: Hash256,
+        ledger_seq: u32,
+    ) -> Result<Option<(PathBuf, u32, Hash256)>, ValidatorError> {
+        self.mark_validated_inner(ledger_hash, ledger_seq)
+    }
+
+    fn mark_validated_inner(
+        &mut self,
+        ledger_hash: Hash256,
+        ledger_seq: u32,
+    ) -> Result<Option<(PathBuf, u32, Hash256)>, ValidatorError> {
+        let mut pending_write = None;
         let unacquired = || {
             ValidatorError::Database(format!(
                 "cannot mark unacquired ledger {ledger_seq} ({ledger_hash}) as validated"
@@ -1861,7 +1883,7 @@ impl LedgerManager {
                     self.deferred_validated_tip = Some((ledger_seq, ledger_hash));
                 } else {
                     if let Some(path) = &self.validated_meta_path {
-                        write_validated_tip(path, ledger_seq, ledger_hash)?;
+                        pending_write = Some((path.clone(), ledger_seq, ledger_hash));
                     }
                     self.durable_validated_seq = ledger_seq;
                     self.durable_validated_hash = ledger_hash;
@@ -1940,7 +1962,7 @@ impl LedgerManager {
         if is_new_tip {
             self.sync_amendments_and_fees_for(&tip_header)?;
         }
-        Ok(())
+        Ok(pending_write)
     }
 
     /// Commits an operator-pinned, fully acquired initial checkpoint. This path
@@ -3566,7 +3588,8 @@ fn reset_node_db_dir(db_dir: &Path) -> Result<(), ValidatorError> {
     Ok(())
 }
 
-fn write_validated_tip(path: &Path, seq: u32, hash: Hash256) -> Result<(), ValidatorError> {
+/// Atomically writes and fsyncs `validated.dat` (`seq`, `hash`).
+pub fn write_validated_tip(path: &Path, seq: u32, hash: Hash256) -> Result<(), ValidatorError> {
     let mut buf = [0u8; VALIDATED_TIP_LEN];
     buf[0..4].copy_from_slice(&VALIDATED_TIP_MAGIC);
     buf[4..8].copy_from_slice(&seq.to_be_bytes());

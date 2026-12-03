@@ -442,6 +442,25 @@ impl SyncEngine {
         self.peer_ledger_seqs.values().copied().max().unwrap_or(0)
     }
 
+    /// Median non-zero ledger sequence announced by connected peers.
+    ///
+    /// Immune to isolated rogue or pre-reset peers announcing stale/bogus high sequences
+    /// (e.g. pre-reset Testnet peers) that would otherwise poison `validated_tip_lag_ledgers`.
+    #[must_use]
+    pub fn consensus_peer_seq(&self) -> u32 {
+        let mut seqs: Vec<u32> = self
+            .peer_ledger_seqs
+            .values()
+            .copied()
+            .filter(|&s| s > 0)
+            .collect();
+        if seqs.is_empty() {
+            return 0;
+        }
+        seqs.sort_unstable();
+        seqs[seqs.len() / 2]
+    }
+
     /// Ledgers that currently hold state and transaction trees (active in coordinator
     /// or awaiting persistence to storage).
     #[must_use]

@@ -108,6 +108,7 @@ pub fn build_beacon_payload(
                 .map(|(k, n)| format!("{k}:{n}"))
         })
         .unwrap_or_else(|| "none".to_owned());
+    #[allow(unused_mut)]
     let mut feat_list: Vec<&str> = Vec::new();
     #[cfg(feature = "decider")]
     feat_list.push("decider");
