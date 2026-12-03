@@ -2,7 +2,7 @@
 //! flag-ledger `update_negative_unl` helper, matching `rippled`'s `Change.cpp` and
 //! `Ledger.cpp:754-799`.
 
-use xrpl_codec::{sf, LedgerEntryType, STAmount, STArray, STObject};
+use xrpl_codec::{sf, LedgerEntryType, STAmount, STArray, STObject, STValue};
 use xrpl_crypto::PublicKey;
 
 use crate::amendments::feature_ids;
@@ -22,8 +22,9 @@ pub const K_MIN_GAS_PRICE: u32 = 1;
 
 /// Common pseudo-transaction preflight matching `Transactor::invokePreflight<Change>`.
 fn pseudo_common_preflight(ctx: &PreflightContext<'_>) -> TER {
-    match ctx.tx.get_account(&sf::ACCOUNT) {
-        Some(a) if a.is_zero() => {}
+    match ctx.tx.get(&sf::ACCOUNT) {
+        Some(STValue::Account(None)) => {}
+        Some(STValue::Account(Some(a))) if a.is_zero() => {}
         _ => return TER::TemBadSrcAccount,
     }
 

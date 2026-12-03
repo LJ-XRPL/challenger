@@ -858,6 +858,9 @@ fn build_tx_view(
         accepted: true,
     };
     let mut view = OpenView::new_closing(&parent_header, &state_map, rules, fees);
+    if xrpl_tx_engine::is_flag_ledger(parent.ledger_seq.saturating_add(1)) {
+        let _ = xrpl_tx_engine::update_negative_unl(&mut view);
+    }
     view.set_tx_count(tx_index);
     let tracker = Arc::new(Mutex::new(BTreeSet::new()));
     view.set_read_tracker(Some(Arc::clone(&tracker)));

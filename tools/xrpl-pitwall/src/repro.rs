@@ -193,6 +193,9 @@ pub fn eval_builtin_with_view(
     };
 
     let mut view = OpenView::new_closing(&parent_header, &state_map, rules, repro.fees);
+    if xrpl_tx_engine::is_flag_ledger(repro.ledger_seq) {
+        let _ = xrpl_tx_engine::update_negative_unl(&mut view);
+    }
     view.set_tx_count(repro.tx_index);
 
     let tx_bytes = hex::decode(&repro.tx_blob)?;

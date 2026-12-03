@@ -2,7 +2,7 @@
 //!
 //! Matches `rippled/src/libxrpl/tx/transactors/system/Change.cpp`.
 
-use xrpl_codec::{sf, STAmount, STArray, STObject, TransactionType};
+use xrpl_codec::{sf, STAmount, STArray, STObject, STValue, TransactionType};
 use xrpl_crypto::{AccountId, Hash256};
 
 use crate::amendments::{build_amendments_sle, read_enabled_amendments, read_majorities};
@@ -61,8 +61,9 @@ impl Transactor for Change {
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
-        match ctx.tx.get_account(&sf::ACCOUNT) {
-            Some(a) if a.is_zero() => {}
+        match ctx.tx.get(&sf::ACCOUNT) {
+            Some(STValue::Account(None)) => {}
+            Some(STValue::Account(Some(a))) if a.is_zero() => {}
             _ => return TER::TemBadSrcAccount,
         }
 

@@ -111,10 +111,6 @@ impl Transactor for AMMCreate {
                     if !iss_sle.is_flag(LSF_DEFAULT_RIPPLE) {
                         return TER::TerNoRipple;
                     }
-                    if account != *issuer && iss_sle.is_flag(LSF_REQUIRE_AUTH) {
-                        // AMM pseudo-account cannot be pre-authorized when RequireAuth is enabled on issuer
-                        return TER::TecNoAuth;
-                    }
                     match require_auth_asset(ctx.view, issue, &account) {
                         Ok(TER::TesSuccess) => {}
                         Ok(err) => return err,
