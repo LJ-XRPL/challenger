@@ -51,6 +51,14 @@ const ACTIVE_STALL_PREEMPT_MS: u64 = 5_000;
 /// Hard ceiling on zero-progress time for any `Active` ledger so an orphaned/dead hash
 /// can never pin the single resident slot indefinitely.
 const ACTIVE_HARD_STALL_MS: u64 = 20_000;
+/// Ledger-age threshold (just under `rippled`'s default `online_delete = 256`) past which
+/// non-archive peers begin returning `ReNoLedger` for an active fresh-sync target.
+const PRUNED_TARGET_AGE_LEDGERS: u32 = 240;
+/// Only roll over a pruned active target early if fewer than this many nodes have been applied,
+/// so a near-complete fresh Mainnet sync is never discarded mid-flight.
+const PRUNED_PREEMPT_MAX_NODES: u64 = 2_000_000;
+/// Require at least this many distinct peers to report `ReNoLedger` before rolling over.
+const PRUNED_PREEMPT_MIN_PEERS: usize = 4;
 /// Stalled peers automatically recover into the active pool after 15s.
 const STALLED_PEER_DECAY_MS: u64 = 15_000;
 /// Default `query_depth` for wide node batches (stays under the peer's 8,192-node cap).
@@ -207,6 +215,9 @@ enum LedgerSyncStage {
         started_ms: u64,
         /// Wall-clock timestamp of the most recent reply that applied `> 0` nodes (or `started_ms`).
         last_progress_ms: u64,
+        /// Total nodes applied to this acquisition so far (used to avoid discarding
+        /// near-complete fresh syncs when peers begin pruning an older target ledger).
+        nodes_applied: u64,
         /// `true` when syncing a delta against a resident or Bonneville `ExternalBase`
         /// state tree; uses `query_depth = 0` for `LiAsNode` so unchanged subtrees are
         /// pruned at every level instead of pulling 4,096x descendant amplification.
@@ -316,6 +327,10 @@ pub struct SyncEngine {
     /// Peers whose last request timed out or errored (`peer_id -> stalled_at_ms`),
     /// deprioritized until they answer or `STALLED_PEER_DECAY_MS` elapses.
     stalled_peers: HashMap<PeerId, u64>,
+    /// Peers that explicitly returned `TMReplyError::ReNoLedger` for an active acquisition
+    /// (`acq -> peers`), excluded from further node asks/hedges for that `acq` while any
+    /// peer that still retains the ledger (e.g. archive/history peers) is available.
+    no_ledger_peers: HashMap<u64, HashSet<PeerId>>,
     /// Per-peer EWMA reply latency in milliseconds; fastest peers get batches first.
     peer_rtt_ms: HashMap<PeerId, u64>,
     /// Online contextual-bandit peer decision model (scores peers & adapts slot timeouts).
@@ -360,6 +375,7 @@ impl SyncEngine {
             in_flight_batch_ids: HashMap::new(),
             hedged_batches: HashSet::new(),
             stalled_peers: HashMap::new(),
+            no_ledger_peers: HashMap::new(),
             peer_rtt_ms: HashMap::new(),
             peer_model: PeerDecisionModel::new(),
             peer_versions: HashMap::new(),
@@ -1119,6 +1135,9 @@ impl SyncEngine {
                             self.send_base_request(hash, now_ms, overlay).await;
                         }
                         PeerSlotKind::Nodes { acq, batch, .. } => {
+                            if err == TMReplyError::ReNoLedger {
+                                self.no_ledger_peers.entry(acq).or_default().insert(peer_id);
+                            }
                             self.release_batch_if_unowned(acq, batch);
                         }
                     }
@@ -1332,10 +1351,13 @@ impl SyncEngine {
                         if applied > 0 {
                             entry.attempts = 0;
                             if let LedgerSyncStage::Active {
-                                last_progress_ms, ..
+                                last_progress_ms,
+                                nodes_applied,
+                                ..
                             } = &mut entry.stage
                             {
                                 *last_progress_ms = now_ms;
+                                *nodes_applied = nodes_applied.saturating_add(applied as u64);
                             }
                         }
                     }
@@ -1438,6 +1460,7 @@ impl SyncEngine {
         });
         self.in_flight_batch_ids.retain(|&(a, _), _| a != acq);
         self.hedged_batches.retain(|&(a, _)| a != acq);
+        self.no_ledger_peers.remove(&acq);
     }
 
     /// Immediately yields the single resident slot if a historical backfill ledger is `Active`,
@@ -1498,6 +1521,7 @@ impl SyncEngine {
                 acq,
                 header,
                 last_progress_ms,
+                nodes_applied,
                 ..
             } = &entry.stage
             {
@@ -1506,13 +1530,16 @@ impl SyncEngine {
                     *acq,
                     header.ledger_seq,
                     *last_progress_ms,
+                    *nodes_applied,
                     entry.is_backfill,
                 ))
             } else {
                 None
             }
         });
-        let Some((hash, acq, active_seq, last_progress_ms, is_backfill)) = active_info else {
+        let Some((hash, acq, active_seq, last_progress_ms, nodes_applied, is_backfill)) =
+            active_info
+        else {
             return;
         };
 
@@ -1523,14 +1550,24 @@ impl SyncEngine {
 
         let stalled_ms = now_ms.saturating_sub(last_progress_ms);
         let superseded = newest_live_header_seq.is_some_and(|seq| seq > active_seq);
+        let no_ledger_count = self.no_ledger_peers.get(&acq).map_or(0, HashSet::len);
+        let pruned_by_peers = !is_backfill
+            && nodes_applied < PRUNED_PREEMPT_MAX_NODES
+            && no_ledger_count >= PRUNED_PREEMPT_MIN_PEERS
+            && newest_live_header_seq
+                .is_some_and(|seq| seq.saturating_sub(active_seq) > PRUNED_TARGET_AGE_LEDGERS);
         if (superseded && stalled_ms >= ACTIVE_STALL_PREEMPT_MS)
             || stalled_ms >= ACTIVE_HARD_STALL_MS
+            || pruned_by_peers
         {
             warn!(
                 %hash,
                 seq = active_seq,
                 acq,
                 stalled_ms,
+                nodes_applied,
+                no_ledger_peers = no_ledger_count,
+                pruned_by_peers,
                 newest_live_header_seq = ?newest_live_header_seq,
                 "aborting stalled active ledger acquisition to unblock sync"
             );
@@ -1618,6 +1655,7 @@ impl SyncEngine {
                 queued_batches: VecDeque::new(),
                 started_ms: now_ms,
                 last_progress_ms: now_ms,
+                nodes_applied: 0,
                 has_state_base,
             };
         }
@@ -2325,7 +2363,13 @@ impl SyncEngine {
             return;
         };
 
-        let free_peers = self.ordered_free_peers(&peers, Some(seq), false, is_backfill, now_ms);
+        let mut free_peers =
+            self.ordered_free_peers(&peers, Some(seq), false, is_backfill, now_ms);
+        if let Some(pruned) = self.no_ledger_peers.get(&acq) {
+            if free_peers.iter().any(|p| !pruned.contains(p)) {
+                free_peers.retain(|p| !pruned.contains(p));
+            }
+        }
         if free_peers.is_empty() {
             return;
         }
@@ -3264,6 +3308,7 @@ mod tests {
                     queued_batches: VecDeque::new(),
                     started_ms: 1_000,
                     last_progress_ms: 1_000,
+                    nodes_applied: 0,
                     has_state_base: true,
                 },
                 last_request_ms: 1_000,
@@ -3307,6 +3352,7 @@ mod tests {
                     queued_batches: VecDeque::new(),
                     started_ms: 2_000,
                     last_progress_ms: 2_000,
+                    nodes_applied: 0,
                     has_state_base: true,
                 },
                 last_request_ms: 2_000,
@@ -3762,6 +3808,7 @@ mod tests {
                     queued_batches: VecDeque::new(),
                     started_ms: 100,
                     last_progress_ms: 100,
+                    nodes_applied: 0,
                     has_state_base: false,
                 },
                 last_request_ms: 100,
@@ -4476,5 +4523,81 @@ mod tests {
 
         overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pruned_target_rolls_over_only_when_early_and_preserves_near_complete_sync() {
+        let mut sync = SyncEngine::new();
+        let active_hash = Hash256([0xA1; 32]);
+        let live_hash = Hash256([0xB2; 32]);
+        let active_hdr = LedgerHeader {
+            ledger_seq: 1_000,
+            ..Default::default()
+        };
+        let live_hdr = LedgerHeader {
+            ledger_seq: 1_300, // 300 ledgers newer (> 240 pruning window)
+            ..Default::default()
+        };
+        sync.pending_ledgers.insert(
+            live_hash,
+            PendingLedgerSync {
+                ledger_seq: Some(1_300),
+                stage: LedgerSyncStage::HeaderOnly {
+                    header: Box::new(live_hdr),
+                },
+                last_request_ms: 10_000,
+                attempts: 0,
+                is_backfill: false,
+            },
+        );
+
+        // 1. Near-complete fresh sync (>= 2M nodes applied) is NOT discarded even if
+        //    4+ peers report ReNoLedger and target is >240 ledgers old.
+        sync.pending_ledgers.insert(
+            active_hash,
+            PendingLedgerSync {
+                ledger_seq: Some(1_000),
+                stage: LedgerSyncStage::Active {
+                    acq: 10,
+                    header: Box::new(active_hdr.clone()),
+                    queued_batches: VecDeque::new(),
+                    started_ms: 1_000,
+                    last_progress_ms: 10_000,
+                    nodes_applied: PRUNED_PREEMPT_MAX_NODES,
+                    has_state_base: false,
+                },
+                last_request_ms: 10_000,
+                attempts: 0,
+                is_backfill: false,
+            },
+        );
+        for i in 1..=PRUNED_PREEMPT_MIN_PEERS {
+            sync.no_ledger_peers
+                .entry(10)
+                .or_default()
+                .insert(PeerId(i as u64));
+        }
+        sync.preempt_stalled_active(10_500);
+        assert!(
+            sync.pending_ledgers.contains_key(&active_hash),
+            "near-complete sync must not be discarded when peers prune the target"
+        );
+
+        // 2. Early-stage sync (< 2M nodes applied) with 4+ ReNoLedger peers and age > 240
+        //    rolls over immediately and clears its no_ledger_peers entry.
+        if let Some(entry) = sync.pending_ledgers.get_mut(&active_hash) {
+            if let LedgerSyncStage::Active { nodes_applied, .. } = &mut entry.stage {
+                *nodes_applied = 50_000;
+            }
+        }
+        sync.preempt_stalled_active(10_500);
+        assert!(
+            !sync.pending_ledgers.contains_key(&active_hash),
+            "early-stage pruned target should roll over to live tip"
+        );
+        assert!(
+            !sync.no_ledger_peers.contains_key(&10),
+            "clear_slots_for_acq must clean up no_ledger_peers"
+        );
     }
 }

@@ -43,11 +43,55 @@ const WORKER_QUEUE: usize = 64;
 /// Missing ids one shard reports after each batch.
 const FRONTIER_PER_SHARD: usize = 1024;
 /// Maximum cached `(depth, path, hash)` external-base probe results kept per shard
-/// for the lifetime of a single acquisition.
-///
-/// Sized for multi-day stale Mainnet checkpoints (~1M+ changed SHAMap nodes across 16 shards)
-/// so `shard.frontier()` never hits an O(N^2) `Mutex<FlatState>` re-probe cliff; freed on seal.
-const MAX_EXT_BASE_CACHE_PER_SHARD: usize = 1_048_576;
+/// for the lifetime of a single acquisition, scaled by host RAM so 8 GiB machines
+/// never swap while 32+ GiB hosts avoid O(N^2) `FlatState` re-probes on stale checkpoints.
+fn ext_base_cache_limit_per_shard() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let total_gib = detect_total_ram_gib();
+        if total_gib <= 8 {
+            131_072
+        } else if total_gib <= 16 {
+            262_144
+        } else {
+            1_048_576
+        }
+    })
+}
+
+fn detect_total_ram_gib() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                        return kb / (1024 * 1024);
+                    }
+                }
+            }
+        }
+        16
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+        {
+            if let Ok(s) = std::str::from_utf8(&out.stdout) {
+                if let Ok(bytes) = s.trim().parse::<u64>() {
+                    return bytes / (1024 * 1024 * 1024);
+                }
+            }
+        }
+        16
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        16
+    }
+}
 
 /// Reads a tree node this process already stores, by hash, as `NodeStore`-prefixed bytes.
 pub(crate) type LocalSource = Arc<dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Send + Sync>;
@@ -510,8 +554,9 @@ fn wrap_external_base_with_cache(ext: &xrpl_shamap::ExternalBase) -> xrpl_shamap
             }
         }
         let result = ext(depth, path, hash);
+        let limit = ext_base_cache_limit_per_shard();
         if let Ok(mut guard) = cache.lock() {
-            if guard.len() < MAX_EXT_BASE_CACHE_PER_SHARD {
+            if guard.len() < limit {
                 guard.insert(key, result);
             }
         }
