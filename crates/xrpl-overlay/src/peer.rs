@@ -571,6 +571,7 @@ pub(crate) struct PeerSessionArgs<S> {
     pub(crate) manager_shutdown_rx: watch::Receiver<bool>,
     pub(crate) verify_consensus_signatures: bool,
     pub(crate) tx_dedup: Option<Arc<TxDedupFilter>>,
+    pub(crate) trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
 }
 
 /// Builds a [`PeerHandle`] and spawns the split reader/writer tasks for an authenticated peer.
@@ -629,6 +630,7 @@ where
         args.table,
         args.verify_consensus_signatures,
         args.tx_dedup,
+        args.trusted_signers,
         args.pings_sent,
     ));
 
@@ -656,6 +658,7 @@ async fn run_peer_session<S>(
     table: Arc<RwLock<PeerTable>>,
     verify_consensus_signatures: bool,
     tx_dedup: Option<Arc<TxDedupFilter>>,
+    trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
     pings_sent: Arc<AtomicU64>,
 ) where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -743,6 +746,7 @@ async fn run_peer_session<S>(
         &mut manager_shutdown_rx,
         verify_consensus_signatures,
         tx_dedup.as_deref(),
+        &trusted_signers,
     )
     .await
     {
@@ -806,6 +810,7 @@ async fn run_peer_session<S>(
                             &mut manager_shutdown_rx,
                             verify_consensus_signatures,
                             tx_dedup.as_deref(),
+                            &trusted_signers,
                         ).await {
                             disconnect_reason = reason;
                             break;
@@ -989,6 +994,7 @@ async fn process_buffered_frames(
     manager_shutdown_rx: &mut watch::Receiver<bool>,
     verify_consensus_signatures: bool,
     tx_dedup: Option<&TxDedupFilter>,
+    trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
 ) -> Result<(), String> {
     loop {
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
@@ -1099,6 +1105,13 @@ async fn process_buffered_frames(
                 }
             }
             PeerMessage::ProposeSet(prop) if verify_consensus_signatures => {
+                let trusted = trusted_signers
+                    .read()
+                    .ok()
+                    .is_none_or(|g| g.as_ref().is_none_or(|set| set.contains(&prop.node_pub_key)));
+                if !trusted {
+                    continue;
+                }
                 match prop.verify_signature() {
                     Ok(true) => {
                         prop.sig_preverified = true;
@@ -1131,11 +1144,19 @@ async fn process_buffered_frames(
                     );
                     continue;
                 }
-                match val.verify_signature() {
-                    Ok(true) => {
+                let verify_res = {
+                    let guard = trusted_signers.read().ok();
+                    let filter = guard.as_deref().and_then(Option::as_ref);
+                    val.verify_signature_if_trusted(filter)
+                };
+                match verify_res {
+                    Ok(None) => {
+                        continue;
+                    }
+                    Ok(Some(true)) => {
                         val.sig_preverified = true;
                     }
-                    Ok(false) => {
+                    Ok(Some(false)) => {
                         tracing::debug!(
                             %peer_id,
                             "dropping TMValidation with invalid signature at peer edge"
@@ -1587,6 +1608,7 @@ mod tests {
             &mut mgr_sd_rx,
             true,
             None,
+            &std::sync::RwLock::new(None),
         )
         .await
         .expect("process_buffered_frames should succeed");
@@ -1705,6 +1727,7 @@ mod tests {
             &mut msd_rx,
             true,
             Some(&dedup),
+            &std::sync::RwLock::new(None),
         )
         .await
         .expect("peer 1 frames should succeed");
@@ -1787,6 +1810,7 @@ mod tests {
             &mut msd_rx,
             true,
             Some(&dedup),
+            &std::sync::RwLock::new(None),
         )
         .await
         .expect("peer 2 frames should succeed");

@@ -173,6 +173,7 @@ struct OverlayInner {
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     tx_dedup: Option<Arc<TxDedupFilter>>,
+    trusted_signers: Arc<std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>>,
 }
 
 /// Entrypoint for starting the async XRPL P2P overlay subsystem.
@@ -223,6 +224,7 @@ impl OverlayManager {
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
             tx_dedup,
+            trusted_signers: Arc::new(std::sync::RwLock::new(None)),
         });
 
         let accept_inner = Arc::clone(&inner);
@@ -256,6 +258,14 @@ impl OverlayHandle {
     #[must_use]
     pub fn transport_mode(&self) -> TransportMode {
         self.inner.config.transport_mode
+    }
+
+    /// Updates the optional UNL signer pubkey allowlist used by peer reader tasks to drop
+    /// untrusted `TMProposeSet` and `TMValidation` frames before crypto verification.
+    pub fn set_trusted_signers(&self, signers: Option<std::collections::HashSet<Vec<u8>>>) {
+        if let Ok(mut guard) = self.inner.trusted_signers.write() {
+            *guard = signers;
+        }
     }
 
     /// Returns the total number of outbound `MtPing` frames (pings and pong replies) enqueued.
@@ -942,6 +952,7 @@ async fn register_authenticated_peer(
                 manager_shutdown_rx: inner.shutdown_tx.subscribe(),
                 verify_consensus_signatures: inner.config.verify_consensus_signatures,
                 tx_dedup: inner.tx_dedup.clone(),
+                trusted_signers: Arc::clone(&inner.trusted_signers),
             });
 
         tbl.by_pubkey.insert(initial_info.public_key, peer_id);

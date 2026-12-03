@@ -521,6 +521,26 @@ impl TMValidation {
         let obj = self.decode_stobject()?;
         Ok(verify_validation_signature(&obj)?)
     }
+
+    /// Decodes the `STValidation` once, checks `SigningPubKey` against `trusted` (when
+    /// `Some`), and only runs cryptographic signature verification for trusted signers.
+    ///
+    /// Returns `Ok(None)` when `trusted` is `Some` and the signer is not in the set.
+    pub fn verify_signature_if_trusted(
+        &self,
+        trusted: Option<&std::collections::HashSet<Vec<u8>>>,
+    ) -> Result<Option<bool>, OverlayError> {
+        let obj = self.decode_stobject()?;
+        if let Some(set) = trusted {
+            let Some(pk) = obj.get_vl(&xrpl_codec::sf::SIGNING_PUB_KEY) else {
+                return Ok(None);
+            };
+            if !set.contains(pk) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(verify_validation_signature(&obj)?))
+    }
 }
 
 impl ProtoMessage for TMValidation {

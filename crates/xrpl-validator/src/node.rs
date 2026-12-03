@@ -901,6 +901,16 @@ impl NodeRuntime {
     fn refresh_validator_list(&mut self) {
         let keys = self.validator_list.keys(&self.static_unl, self.now_s());
         self.engine.set_validator_signers(&keys);
+        if keys.is_empty() {
+            self.overlay.set_trusted_signers(None);
+        } else {
+            let mut trusted = HashSet::with_capacity(keys.len() * 2);
+            for (master, signing) in &keys {
+                trusted.insert(master.as_bytes().to_vec());
+                trusted.insert(signing.as_bytes().to_vec());
+            }
+            self.overlay.set_trusted_signers(Some(trusted));
+        }
     }
 
     async fn publish_telemetry_cache(&mut self) {
