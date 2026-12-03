@@ -12,7 +12,7 @@ You only need `bash` and `curl` (the script automatically installs stable Rust v
 ```bash
 git clone https://github.com/LJ-XRPL/challenger
 cd challenger
-./scripts/one-click-validator.sh --testnet --telemetry --telemetry-name "my-node"
+./scripts/one-click-validator.sh --mainnet --telemetry
 ```
 
 That builds the validator, generates keys and config, starts it with the live terminal TUI, and serves its web dashboard at `http://127.0.0.1:5005/dashboard`. Pass `--mainnet`, `--testnet`, or `--devnet` (or `--network <name>`) to connect to a live XRPL network, or `--cluster 5` to spin up a five-node local TLS 1.3 mesh. Press `q` or `Ctrl-C` to stop cleanly.
