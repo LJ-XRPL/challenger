@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "com.lukejudges.challenger/xrpl",
+  "name": "io.github.LJ-XRPL/challenger",
   "title": "Challenger XRPL Node",
   "description": "AI-native Rust XRP Ledger (XRPL) Mainnet node with verified reads, in-process tx simulation, ephemeral Mainnet-fork sandboxes, and key-free signing handoff.",
   "version": "0.1.0",
