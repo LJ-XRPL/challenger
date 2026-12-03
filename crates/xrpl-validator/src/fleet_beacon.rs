@@ -81,12 +81,41 @@ pub fn build_beacon_payload(
     let node = snap.get("node")?;
     let ledger = snap.get("ledger");
     let overlay = snap.get("overlay");
+    let nodestore = snap.get("nodestore");
     let runtime = snap.get("runtime");
 
     let rss_bytes = runtime
         .and_then(|r| r.get("rss_bytes"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let disk_bytes = nodestore
+        .and_then(|ns| ns.get("log_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(
+            nodestore
+                .and_then(|ns| ns.get("idx_bytes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+    let top_stall_handler = runtime
+        .and_then(|r| r.get("event_loop_stalls"))
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_u64().map(|n| (k.as_str(), n)))
+                .max_by_key(|&(_, n)| n)
+                .map(|(k, n)| format!("{k}:{n}"))
+        })
+        .unwrap_or_else(|| "none".to_owned());
+    let mut feat_list: Vec<&str> = Vec::new();
+    #[cfg(feature = "decider")]
+    feat_list.push("decider");
+    let features = if feat_list.is_empty() {
+        "default".to_owned()
+    } else {
+        feat_list.join(",")
+    };
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(0);
@@ -120,6 +149,8 @@ pub fn build_beacon_payload(
         "session_id": session_id,
         "name": name.and_then(sanitize_name),
         "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": option_env!("CHALLENGER_GIT_SHA").unwrap_or("unknown"),
+        "features": features,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "cpu_cores": cpu_cores,
@@ -133,14 +164,27 @@ pub fn build_beacon_payload(
             .and_then(|r| r.get("validated_tip_lag_ledgers"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
+        "durable_lag": runtime
+            .and_then(|r| r.get("validated_durable_lag_ledgers"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        "complete_ledgers_gaps": runtime
+            .and_then(|r| r.get("complete_ledgers_gaps"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         "rss_mb": (rss_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+        "disk_mb": (disk_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
         "close_ms": runtime.and_then(|r| r.get("last_close_ledger_ms")).and_then(Value::as_u64).unwrap_or(0),
+        "apply_ms": nodestore.and_then(|ns| ns.get("bonneville_last_apply_ms")).and_then(Value::as_u64).unwrap_or(0),
         "persist_ms": runtime.and_then(|r| r.get("last_store_persist_ms")).and_then(Value::as_u64).unwrap_or(0),
         "acquire_ms": runtime.and_then(|r| r.get("last_ledger_acquire_ms")).and_then(Value::as_u64).unwrap_or(0),
         "max_stall_ms": runtime.and_then(|r| r.get("event_loop_max_stall_ms")).and_then(Value::as_u64).unwrap_or(0),
+        "top_stall_handler": top_stall_handler,
         "wrong_ledger_total": runtime.and_then(|r| r.get("wrong_ledger_switches_total")).and_then(Value::as_u64).unwrap_or(0),
+        "overlay_dropped": runtime.and_then(|r| r.get("overlay_bulk_dropped_total")).and_then(Value::as_u64).unwrap_or(0),
         "rpc_requests_total": runtime.and_then(|r| r.get("rpc_requests_total")).and_then(Value::as_u64).unwrap_or(0),
         "rpc_overload_total": runtime.and_then(|r| r.get("rpc_requests_rejected_overload_total")).and_then(Value::as_u64).unwrap_or(0),
+        "rpc_q_wait_us": runtime.and_then(|r| r.get("rpc_queue_wait_us_max")).and_then(Value::as_u64).unwrap_or(0),
     });
 
     serde_json::to_vec(&payload).ok()
