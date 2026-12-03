@@ -74,11 +74,13 @@ pub struct FlatStateConfig {
     /// Write a tree checkpoint every this many applied ledgers (`0` = only
     /// after `bulk_load`, `compact` and explicit [`FlatState::checkpoint`] calls).
     pub checkpoint_every: u32,
+    /// Total entries cached in the sharded in-RAM `RecordCache` (rounded to a multiple of 64).
+    pub record_cache_capacity: usize,
 }
 
 impl FlatStateConfig {
     /// Defaults: retain 256 ledgers, `fsync` per ledger, 256 MiB segments,
-    /// [`HashIndexMode::Recent`], checkpoint every 1,000 ledgers.
+    /// [`HashIndexMode::Recent`], checkpoint every 1,000 ledgers, 131,072 cached records.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
@@ -87,6 +89,7 @@ impl FlatStateConfig {
             segment_bytes: 256 << 20,
             hash_index: HashIndexMode::Recent,
             checkpoint_every: 1000,
+            record_cache_capacity: 131_072,
         }
     }
 }

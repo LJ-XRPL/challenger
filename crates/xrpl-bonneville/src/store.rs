@@ -488,7 +488,7 @@ impl FlatState {
     pub(crate) fn empty(mut cfg: FlatStateConfig, journal: Journal, lock: File) -> Self {
         cfg.retention = cfg.retention.max(1);
         let arena = Arena::new();
-        let log = Log::new(&cfg.dir, cfg.segment_bytes);
+        let log = Log::new(&cfg.dir, cfg.segment_bytes, cfg.record_cache_capacity);
         let lookup = Arc::new(RwLock::new(NodeLookupInner {
             mode: cfg.hash_index,
             index: HashIndex::default(),

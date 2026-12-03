@@ -361,14 +361,16 @@ struct CacheShard {
     map: HashMap<Loc, Arc<CachedRecord>, LocBuildHasher>,
     ring: Vec<Loc>,
     cursor: usize,
+    cap: usize,
 }
 
 impl CacheShard {
-    fn new() -> Self {
+    fn new(cap: usize) -> Self {
         Self {
             map: HashMap::with_hasher(LocBuildHasher),
             ring: Vec::new(),
             cursor: 0,
+            cap: cap.max(1),
         }
     }
 
@@ -376,14 +378,14 @@ impl CacheShard {
         if self.map.contains_key(&loc) {
             return;
         }
-        if self.ring.len() < RECORD_CACHE_SHARD_CAP {
+        if self.ring.len() < self.cap {
             self.ring.push(loc);
             self.map.insert(loc, rec);
         } else {
             let victim = self.ring[self.cursor];
             self.map.remove(&victim);
             self.ring[self.cursor] = loc;
-            self.cursor = (self.cursor + 1) % RECORD_CACHE_SHARD_CAP;
+            self.cursor = (self.cursor + 1) % self.cap;
             self.map.insert(loc, rec);
         }
     }
@@ -396,14 +398,17 @@ impl CacheShard {
 /// lock with zero syscalls and zero CRC recomputation.
 pub(crate) struct RecordCache {
     shards: [RwLock<CacheShard>; RECORD_CACHE_SHARDS],
+    shard_cap: usize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
 
 impl RecordCache {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_capacity(total_cap: usize) -> Self {
+        let shard_cap = (total_cap / RECORD_CACHE_SHARDS).max(64);
         Self {
-            shards: std::array::from_fn(|_| RwLock::new(CacheShard::new())),
+            shards: std::array::from_fn(|_| RwLock::new(CacheShard::new(shard_cap))),
+            shard_cap,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -449,7 +454,7 @@ impl RecordCache {
             hits,
             misses,
             len,
-            RECORD_CACHE_SHARDS * RECORD_CACHE_SHARD_CAP,
+            RECORD_CACHE_SHARDS * self.shard_cap,
         )
     }
 }
@@ -612,7 +617,12 @@ pub(crate) struct Log {
 }
 
 impl Log {
-    pub(crate) fn new(dir: &Path, segment_bytes: u64) -> Self {
+    pub(crate) fn new(dir: &Path, segment_bytes: u64, record_cache_capacity: usize) -> Self {
+        let cap = if record_cache_capacity == 0 {
+            RECORD_CACHE_SHARDS * RECORD_CACHE_SHARD_CAP
+        } else {
+            record_cache_capacity
+        };
         Self {
             dir: dir.to_path_buf(),
             first_id: 1,
@@ -621,7 +631,7 @@ impl Log {
             next_id: 1,
             segment_bytes: segment_bytes.clamp(4096, MAX_SEGMENT_BYTES - 4096),
             dir_dirty: AtomicBool::new(false),
-            record_cache: Arc::new(RecordCache::new()),
+            record_cache: Arc::new(RecordCache::with_capacity(cap)),
         }
     }
 

@@ -35,8 +35,8 @@ const REC_SEQ: u8 = 2;
 const MAX_RECORD_LEN: usize = 64 * 1024 * 1024;
 
 /// Default `online_delete` ledger retention window for `TxLedgerStore` when neither
-/// `--online-delete` nor `[node_db] online_delete` is configured.
-pub const DEFAULT_TX_STORE_ONLINE_DELETE: u32 = 2_000;
+/// `--online-delete` nor `[node_db] online_delete` is configured (~30 min of tx history).
+pub const DEFAULT_TX_STORE_ONLINE_DELETE: u32 = 512;
 
 #[derive(Debug, Clone, Copy)]
 struct ObjectLoc {
