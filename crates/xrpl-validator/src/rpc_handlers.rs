@@ -502,8 +502,103 @@ impl NodeRuntime {
         Ok((snap, false, validated))
     }
 
+    fn resolve_target_ledger_header_and_tx(
+        &self,
+        params: &Value,
+        default_label: &str,
+    ) -> Result<(xrpl_shamap::LedgerHeader, xrpl_shamap::SHAMap, bool, bool), RpcError> {
+        let has_hash = params.get("ledger_hash").is_some();
+        let has_index = params.get("ledger_index").is_some();
+        if has_hash && has_index {
+            return Err(RpcError::invalid_params(
+                "cannot specify both ledger_hash and ledger_index",
+            ));
+        }
+
+        if let Some(hash_val) = params.get("ledger_hash") {
+            let hash_str = hash_val
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("ledger_hash must be a string"))?;
+            let hash: Hash256 = hash_str
+                .parse()
+                .map_err(|_| RpcError::invalid_params("malformed ledger_hash"))?;
+            let (header, tx_map) = self
+                .ledger_mgr
+                .get_header_and_tx_map(&hash)
+                .map_err(|e| RpcError::lgr_not_found(e.to_string()))?
+                .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
+            let validated = header.validated;
+            return Ok((header, tx_map, false, validated));
+        }
+
+        let resolve_shortcut_light = |shortcut: &str| match shortcut {
+            "validated" => {
+                let hash = self.ledger_mgr.validated().1;
+                let (header, tx_map) = self
+                    .ledger_mgr
+                    .get_header_and_tx_map(&hash)
+                    .map_err(|e| RpcError::lgr_not_found(e.to_string()))?
+                    .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
+                Ok((header, tx_map, false, true))
+            }
+            "closed" => {
+                let hash = self.ledger_mgr.lcl().1;
+                let (header, tx_map) = self
+                    .ledger_mgr
+                    .get_header_and_tx_map(&hash)
+                    .map_err(|e| RpcError::lgr_not_found(e.to_string()))?
+                    .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
+                let validated = header.validated;
+                Ok((header, tx_map, false, validated))
+            }
+            "current" => Ok((
+                self.open_view.header().clone(),
+                self.open_view.tx_map().clone(),
+                true,
+                false,
+            )),
+            _ => Err(RpcError::lgr_idx_malformed(format!(
+                "unknown ledger_index `{shortcut}`"
+            ))),
+        };
+
+        let resolve_seq_light = |seq: u32| {
+            if seq == 0 {
+                return Err(RpcError::lgr_idx_malformed("ledger_index 0 is invalid"));
+            }
+            let (header, tx_map) = self
+                .ledger_mgr
+                .get_header_and_tx_map_by_seq(seq)
+                .map_err(|e| RpcError::lgr_not_found(e.to_string()))?
+                .ok_or_else(|| RpcError::lgr_not_found("ledgerNotFound"))?;
+            let validated = header.validated;
+            Ok((header, tx_map, false, validated))
+        };
+
+        match params.get("ledger_index") {
+            None => resolve_shortcut_light(default_label),
+            Some(Value::String(s)) => {
+                if let Ok(seq) = s.parse::<u32>() {
+                    resolve_seq_light(seq)
+                } else {
+                    resolve_shortcut_light(s)
+                }
+            }
+            Some(Value::Number(num)) => {
+                if let Some(seq_u64) = num.as_u64() {
+                    let seq = u32::try_from(seq_u64).map_err(|_| {
+                        RpcError::lgr_idx_malformed("ledger_index out of u32 range")
+                    })?;
+                    resolve_seq_light(seq)
+                } else {
+                    Err(RpcError::lgr_idx_malformed("ledger_index must be >= 0"))
+                }
+            }
+            Some(_) => Err(RpcError::lgr_idx_malformed("invalid ledger_index type")),
+        }
+    }
+
     fn handle_ledger_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let (snap, is_open, validated) = self.resolve_target_ledger(params, "current")?;
         let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
         let transactions = full
             || params
@@ -525,47 +620,62 @@ impl NodeRuntime {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let seq = snap.header.ledger_seq;
-        let hash_hex = hex::encode_upper(snap.header.hash);
+        let (header, tx_map, state_map, is_open, validated) = if accounts {
+            let (snap, is_open, validated) = self.resolve_target_ledger(params, "current")?;
+            (
+                snap.header,
+                snap.tx_map,
+                Some(snap.state_map),
+                is_open,
+                validated,
+            )
+        } else {
+            let (header, tx_map, is_open, validated) =
+                self.resolve_target_ledger_header_and_tx(params, "current")?;
+            (header, tx_map, None, is_open, validated)
+        };
+
+        let seq = header.ledger_seq;
+        let hash_hex = hex::encode_upper(header.hash);
 
         let mut ledger_map = serde_json::Map::new();
         ledger_map.insert(
             "account_hash".to_owned(),
-            Value::String(hex::encode_upper(snap.header.account_hash)),
+            Value::String(hex::encode_upper(header.account_hash)),
         );
-        ledger_map.insert("close_flags".to_owned(), json!(snap.header.close_flags));
-        ledger_map.insert("close_time".to_owned(), json!(snap.header.close_time));
+        ledger_map.insert("close_flags".to_owned(), json!(header.close_flags));
+        ledger_map.insert("close_time".to_owned(), json!(header.close_time));
         ledger_map.insert(
             "close_time_resolution".to_owned(),
-            json!(snap.header.close_time_resolution),
+            json!(header.close_time_resolution),
         );
         ledger_map.insert("closed".to_owned(), Value::Bool(!is_open));
         ledger_map.insert("ledger_hash".to_owned(), Value::String(hash_hex.clone()));
         ledger_map.insert("ledger_index".to_owned(), json!(seq));
         ledger_map.insert(
             "parent_close_time".to_owned(),
-            json!(snap.header.parent_close_time),
+            json!(header.parent_close_time),
         );
         ledger_map.insert(
             "parent_hash".to_owned(),
-            Value::String(hex::encode_upper(snap.header.parent_hash)),
+            Value::String(hex::encode_upper(header.parent_hash)),
         );
         ledger_map.insert(
             "total_coins".to_owned(),
-            Value::String(snap.header.drops.to_string()),
+            Value::String(header.drops.to_string()),
         );
         ledger_map.insert(
             "transaction_hash".to_owned(),
-            Value::String(hex::encode_upper(snap.header.tx_hash)),
+            Value::String(hex::encode_upper(header.tx_hash)),
         );
 
         if transactions {
             let mut txs_json = Vec::new();
-            for (key, payload) in snap.tx_map.iter() {
+            for (key, payload) in tx_map.iter() {
                 txs_json.push(crate::history_rpc::format_ledger_tx_entry(
                     key,
                     payload,
-                    snap.tx_map.kind(),
+                    tx_map.kind(),
                     seq,
                     validated,
                     expand,
@@ -575,9 +685,9 @@ impl NodeRuntime {
             ledger_map.insert("transactions".to_owned(), Value::Array(txs_json));
         }
 
-        if accounts {
+        if let Some(state_map) = state_map.as_ref().filter(|_| accounts) {
             let mut accts_json = Vec::new();
-            for (key, payload) in snap.state_map.iter() {
+            for (key, payload) in state_map.iter() {
                 let key_hex = hex::encode_upper(key);
                 if !expand {
                     accts_json.push(Value::String(key_hex));

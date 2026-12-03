@@ -1493,9 +1493,10 @@ impl LedgerManager {
         snap.header.accepted = true;
         snap.header.validated = self.is_hash_validated(snap.header.ledger_seq, hash);
         // A ledger read back from the store is a private copy of its whole tree.
-        // Only the LCL and the validated ledger are kept; any other is the caller's
-        // to drop, so walking history cannot pile up trees.
-        if *hash == self.lcl_hash || *hash == self.validated_hash {
+        // Only the LCL and the validated ledger are kept (and never under Bonneville
+        // mode, where state lives in FlatState and caching a hydrated 20M-leaf SHAMap
+        // would pin ~15 GiB in RAM and risk OOM).
+        if self.flat.is_none() && (*hash == self.lcl_hash || *hash == self.validated_hash) {
             self.cache_snapshot(*hash, snap.clone());
         }
         Ok(Some(snap))
@@ -1655,6 +1656,43 @@ impl LedgerManager {
             return Ok(None);
         };
         self.get_snapshot(&hash)
+    }
+
+    /// Returns `(LedgerHeader, tx_map)` for `hash` without ever loading or hydrating
+    /// the full `state_map` (critical under Bonneville mode where hydrating a 20M-leaf
+    /// mainnet state SHAMap consumes ~15 GiB RAM and stalls the event loop).
+    pub fn get_header_and_tx_map(
+        &self,
+        hash: &Hash256,
+    ) -> Result<Option<(LedgerHeader, SHAMap)>, ValidatorError> {
+        let mut pair = if let Some(snap) = self
+            .snapshots_by_hash
+            .get(hash)
+            .or_else(|| self.pending_persist.get(hash))
+        {
+            (snap.header.clone(), snap.tx_map.clone())
+        } else if let Some((hdr, tx_map)) = self.flat_tx_cache.get(hash) {
+            (hdr.clone(), tx_map.clone())
+        } else {
+            let Some(loaded) = load_ledger_header_and_tx_map(self.store.as_ref(), &hash.0)? else {
+                return Ok(None);
+            };
+            loaded
+        };
+        pair.0.accepted = true;
+        pair.0.validated = self.is_hash_validated(pair.0.ledger_seq, hash);
+        Ok(Some(pair))
+    }
+
+    /// Returns `(LedgerHeader, tx_map)` for `seq` without loading or hydrating `state_map`.
+    pub fn get_header_and_tx_map_by_seq(
+        &self,
+        seq: u32,
+    ) -> Result<Option<(LedgerHeader, SHAMap)>, ValidatorError> {
+        let Some(hash) = self.seq_to_hash.get(&seq).copied() else {
+            return Ok(None);
+        };
+        self.get_header_and_tx_map(&hash)
     }
 
     /// Returns the amendment [`Rules`] active inside `snap`'s `Keylet::amendments()` SLE.
