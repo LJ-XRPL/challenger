@@ -228,6 +228,14 @@ impl ValidatorNode {
         let now_s = ripple_epoch_now_u32();
         let initial_header = lcl_header.clone().unwrap_or_default();
         let mut engine = ConsensusEngine::new(consensus_cfg, initial_header, now_s, 0);
+        if let Some((last_seq, last_time)) = load_last_signed_validation(&cfg.resolved_node_db_path)
+        {
+            engine.seed_last_validation(last_seq, last_time);
+            info!(
+                last_seq,
+                last_time, "seeded anti-double-sign watermark from last_validation.dat"
+            );
+        }
         if proposing {
             engine.set_fee_vote(
                 Some(cfg.fees.base_drops),
@@ -517,6 +525,48 @@ const TX_BATCH_SLICE_CAP: usize = 16;
 /// Max wall-clock time spent replaying `deferred_txs` / `held_txs` / `tx_queue` inside
 /// `sync_open_view_to_engine` so a burst of pending transactions never stalls consensus.
 const OPEN_VIEW_REPLAY_BUDGET_MS: u64 = 20;
+
+const LAST_VAL_FILENAME: &str = "last_validation.dat";
+const LAST_VAL_MAGIC: [u8; 4] = *b"XLV1";
+
+/// Loads persisted `(last_signed_seq, last_sign_time_s)` anti-double-sign watermark on boot.
+fn load_last_signed_validation(db_dir: &std::path::Path) -> Option<(u32, u32)> {
+    let bytes = std::fs::read(db_dir.join(LAST_VAL_FILENAME)).ok()?;
+    if bytes.len() != 16 || bytes[0..4] != LAST_VAL_MAGIC {
+        return None;
+    }
+    let checksum = xrpl_crypto::sha512_half(&bytes[0..12]);
+    if bytes[12..16] != checksum[0..4] {
+        return None;
+    }
+    let seq = u32::from_be_bytes(bytes[4..8].try_into().ok()?);
+    let sign_time = u32::from_be_bytes(bytes[8..12].try_into().ok()?);
+    (seq > 0).then_some((seq, sign_time))
+}
+
+/// Atomically persists `(seq, sign_time_s)` with `fsync` BEFORE broadcasting our own validation
+/// so a validator restart can never double-sign a sequence it already validated.
+fn persist_last_signed_validation(
+    db_dir: &std::path::Path,
+    seq: u32,
+    sign_time_s: u32,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(&LAST_VAL_MAGIC);
+    buf[4..8].copy_from_slice(&seq.to_be_bytes());
+    buf[8..12].copy_from_slice(&sign_time_s.to_be_bytes());
+    let checksum = xrpl_crypto::sha512_half(&buf[0..12]);
+    buf[12..16].copy_from_slice(&checksum[0..4]);
+
+    let tmp = db_dir.join("last_validation.dat.tmp");
+    let dst = db_dir.join(LAST_VAL_FILENAME);
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(&buf)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, dst)
+}
 
 fn is_consensus_priority_event(ev: &OverlayEvent) -> bool {
     match ev {
@@ -1886,6 +1936,17 @@ impl NodeRuntime {
                     }
                 }
                 ConsensusAction::BroadcastValidation(val) => {
+                    if let Err(e) = persist_last_signed_validation(
+                        &self.cfg.resolved_node_db_path,
+                        val.ledger_seq,
+                        val.signing_time,
+                    ) {
+                        warn!(
+                            seq = val.ledger_seq,
+                            error = %e,
+                            "failed to persist last_validation.dat before broadcast"
+                        );
+                    }
                     let tm_val = TMValidation {
                         validation: val.raw_bytes.clone(),
                         checked_signature: Some(true),

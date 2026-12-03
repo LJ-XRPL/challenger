@@ -96,6 +96,16 @@ impl SeqEnforcer {
         seq > effective_largest
     }
 
+    /// Seeds the enforcer from a persisted last-signed validation watermark on startup
+    /// so a restarted validator can never double-sign a sequence it already validated.
+    pub fn seed(&mut self, largest: u32, when_s: u32) {
+        if largest > self.largest {
+            self.largest = largest;
+            self.when_s = when_s;
+            self.initialized = true;
+        }
+    }
+
     /// Attempts to advance the sequence watermark to `seq` at `now_s`.
     ///
     /// Resets the watermark if `now_s > when_s + expires_s`. Returns `false` if
@@ -509,6 +519,11 @@ impl ValidationTracker {
                 }
             }
         }
+    }
+
+    /// Seeds the local anti-double-sign sequence enforcer from a persisted watermark on boot.
+    pub fn seed_local_seq_enforcer(&mut self, seq: u32, sign_time_s: u32) {
+        self.local_seq_enforcer.seed(seq, sign_time_s);
     }
 
     /// Checks whether the local node may sign a validation for `seq` at `now_s`.

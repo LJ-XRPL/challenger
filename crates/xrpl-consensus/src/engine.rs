@@ -1,6 +1,7 @@
 //! RCPA state machine coordinator (`ConsensusEngine`) and pure consensus decision helpers.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 use xrpl_crypto::{Hash256, NodePrivateKey, NodePublicKey};
@@ -22,6 +23,12 @@ use crate::validation::{SignedValidation, ValStatus, ValidationPayload, Validati
 
 /// Maximum number of recent proposals retained per peer for wrong-ledger playback.
 const MAX_RECENT_PROPOSALS_PER_PEER: usize = 10;
+/// Maximum allowed clock skew between a peer proposal's `close_time` and `now_s` (5 minutes).
+const MAX_PROPOSAL_CLOSE_TIME_SKEW_S: u32 = 300;
+/// Maximum non-bow-out proposal updates accepted from a single validator within one round.
+const MAX_PROPOSALS_PER_PEER_PER_ROUND: u32 = 64;
+/// Hard ceiling on tracked disputed transactions per round to bound Byzantine flood memory.
+const MAX_DISPUTES_PER_ROUND: usize = 8_192;
 
 /// Determines whether an `Open` ledger should close and transition to `Establish`
 /// (`rippled::shouldCloseLedger`).
@@ -252,8 +259,9 @@ pub struct ConsensusEngine {
     now_s: u32,
     curr_peer_positions: BTreeMap<[u8; 20], PeerProposal>,
     recent_peer_positions: BTreeMap<[u8; 20], VecDeque<PeerProposal>>,
-    acquired: BTreeMap<Hash256, TxSet>,
+    acquired: BTreeMap<Hash256, Arc<TxSet>>,
     requested_tx_sets: BTreeSet<Hash256>,
+    round_proposal_counts: BTreeMap<[u8; 20], u32>,
     dead_nodes: BTreeSet<[u8; 20]>,
     initial_close_time_peers: BTreeSet<[u8; 20]>,
     raw_close_times: ConsensusCloseTimes,
@@ -330,6 +338,7 @@ impl ConsensusEngine {
             recent_peer_positions: BTreeMap::new(),
             acquired: BTreeMap::new(),
             requested_tx_sets: BTreeSet::new(),
+            round_proposal_counts: BTreeMap::new(),
             dead_nodes: BTreeSet::new(),
             initial_close_time_peers: BTreeSet::new(),
             raw_close_times: ConsensusCloseTimes::default(),
@@ -394,6 +403,14 @@ impl ConsensusEngine {
     #[must_use]
     pub const fn prev_ledger(&self) -> &LedgerHeader {
         &self.prev_ledger
+    }
+
+    /// Seeds the local anti-double-sign watermark from a persisted `last_validation.dat`
+    /// file on startup so a restarted validator cannot double-sign a prior ledger sequence.
+    pub fn seed_last_validation(&mut self, seq: u32, sign_time_s: u32) {
+        self.validation_tracker
+            .seed_local_seq_enforcer(seq, sign_time_s);
+        self.last_validation_time_s = self.last_validation_time_s.max(sign_time_s);
     }
 
     /// Returns the highest `(seq, hash)` ledger validated by `>= 80%` UNL quorum.
@@ -639,6 +656,7 @@ impl ConsensusEngine {
         self.curr_peer_positions.clear();
         self.acquired.clear();
         self.requested_tx_sets.clear();
+        self.round_proposal_counts.clear();
         self.raw_close_times = ConsensusCloseTimes::default();
         self.dead_nodes.clear();
         self.initial_close_time_peers.clear();
@@ -775,15 +793,8 @@ impl ConsensusEngine {
         mut peer_pos: PeerProposal,
         sig_preverified: bool,
     ) -> Result<Vec<ConsensusAction>, ConsensusError> {
-        if sig_preverified {
-            if peer_pos.public_key.node_id() != peer_pos.proposal.node_id {
-                return Err(ConsensusError::InvalidProposal(
-                    "proposal node_id does not match signing public key".to_owned(),
-                ));
-            }
-        } else {
-            peer_pos.verify()?;
-        }
+        // 1. Cheap O(1) UNL / signer trust check BEFORE expensive signature verification
+        //    so untrusted proposal floods cannot burn CPU on ECDSA/Ed25519 verification.
         if let Some(signers) = &self.validator_signers {
             let master =
                 signers
@@ -791,12 +802,36 @@ impl ConsensusEngine {
                     .ok_or(ConsensusError::UntrustedValidator(
                         peer_pos.proposal.node_id,
                     ))?;
+            if peer_pos.public_key.node_id() != peer_pos.proposal.node_id {
+                return Err(ConsensusError::InvalidProposal(
+                    "proposal node_id does not match signing public key".to_owned(),
+                ));
+            }
             peer_pos.proposal.node_id = master.node_id();
+        } else if peer_pos.public_key.node_id() != peer_pos.proposal.node_id {
+            return Err(ConsensusError::InvalidProposal(
+                "proposal node_id does not match signing public key".to_owned(),
+            ));
         }
         let peer_id = peer_pos.proposal.node_id;
 
         if self.config.require_trusted_proposals && !self.validation_tracker.is_trusted(&peer_id) {
             return Err(ConsensusError::UntrustedValidator(peer_id));
+        }
+
+        // 2. Reject wildly skewed proposal close_times before verifying or relaying.
+        if peer_pos.proposal.close_time != 0
+            && !peer_pos.proposal.is_bow_out()
+            && peer_pos.proposal.close_time.abs_diff(now_s) > MAX_PROPOSAL_CLOSE_TIME_SKEW_S
+        {
+            return Err(ConsensusError::InvalidProposal(
+                "proposal close_time exceeds maximum clock skew".to_owned(),
+            ));
+        }
+
+        // 3. Cryptographic signature verification (only reached for trusted validators).
+        if !sig_preverified {
+            peer_pos.verify()?;
         }
 
         let recent = self.recent_peer_positions.entry(peer_id).or_default();
@@ -854,6 +889,12 @@ impl ConsensusEngine {
             return true;
         }
 
+        let peer_count = self.round_proposal_counts.entry(peer_id).or_insert(0);
+        if *peer_count >= MAX_PROPOSALS_PER_PEER_PER_ROUND {
+            return false;
+        }
+        *peer_count += 1;
+
         let pos_hash = prop.position;
         let close_time = prop.close_time;
         let is_initial = prop.is_initial();
@@ -890,7 +931,8 @@ impl ConsensusEngine {
         if !self.requested_tx_sets.remove(&id) || self.acquired.contains_key(&id) {
             return actions;
         }
-        self.acquired.insert(id, tx_set.clone());
+        let tx_set = Arc::new(tx_set);
+        self.acquired.insert(id, Arc::clone(&tx_set));
 
         if self.phase_state.round().is_some() {
             let matching_peers: Vec<[u8; 20]> = self
@@ -1441,7 +1483,7 @@ impl ConsensusEngine {
         });
 
         if let std::collections::btree_map::Entry::Vacant(e) = self.acquired.entry(tx_hash) {
-            e.insert(txns.clone());
+            e.insert(Arc::new(txns.clone()));
             actions.push(ConsensusAction::ShareTxSet(txns));
         }
 
@@ -1719,7 +1761,7 @@ impl ConsensusEngine {
             };
 
             if let std::collections::btree_map::Entry::Vacant(e) = self.acquired.entry(new_id) {
-                e.insert(new_set.clone());
+                e.insert(Arc::new(new_set.clone()));
                 if !is_bow_out {
                     actions.push(ConsensusAction::ShareTxSet(new_set.clone()));
                 }
@@ -1888,6 +1930,9 @@ impl ConsensusEngine {
                         self.peer_unchanged_counter = 0;
                     }
                 }
+            }
+            if round.disputes.len() >= MAX_DISPUTES_PER_ROUND {
+                break;
             }
             actions.push(ConsensusAction::ShareDisputedTx { tx_id, raw_tx });
             round.disputes.insert(tx_id, dispute);
@@ -3051,5 +3096,66 @@ mod tests {
         assert!(acts_l3.iter().any(
             |a| matches!(a, ConsensusAction::SwitchedLedger(h) if h.hash256() == l3.hash256())
         ));
+    }
+
+    #[test]
+    fn trust_checked_before_signature_skew_rejected_and_anti_double_sign_seeded() {
+        let trusted_sk = NodePrivateKey::from_bytes([0x11; 32]);
+        let trusted_pk = trusted_sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let untrusted_sk = NodePrivateKey::from_bytes([0x22; 32]);
+        let untrusted_pk = untrusted_sk.derive_public_key(KeyType::Ed25519).unwrap();
+
+        let cfg = ConsensusConfig {
+            trusted_unl: vec![trusted_pk.clone()],
+            require_trusted_proposals: true,
+            ..ConsensusConfig::default()
+        };
+        let hdr = LedgerHeader {
+            ledger_seq: 100,
+            ..Default::default()
+        };
+        let mut engine = ConsensusEngine::new(cfg, hdr.clone(), 1_000, 0);
+
+        // 1. Untrusted proposal with garbage signature must fail as UntrustedValidator
+        //    BEFORE signature verification runs.
+        let bad_untrusted = PeerProposal {
+            proposal: Proposal {
+                node_id: untrusted_pk.node_id(),
+                prev_ledger: hdr.hash256(),
+                position: Hash256([0xAA; 32]),
+                propose_seq: 0,
+                close_time: 1_000,
+                time_seen: 1_000,
+            },
+            public_key: untrusted_pk,
+            signature: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let err = engine
+            .peer_proposal_with_preverified(1_000, bad_untrusted, false)
+            .unwrap_err();
+        assert!(matches!(err, ConsensusError::UntrustedValidator(_)));
+
+        // 2. Trusted proposal with wildly skewed close_time (> 300s) is rejected.
+        let skewed = PeerProposal {
+            proposal: Proposal {
+                node_id: trusted_pk.node_id(),
+                prev_ledger: hdr.hash256(),
+                position: Hash256([0xBB; 32]),
+                propose_seq: 0,
+                close_time: 1_000 + MAX_PROPOSAL_CLOSE_TIME_SKEW_S + 50,
+                time_seen: 1_000,
+            },
+            public_key: trusted_pk,
+            signature: vec![0xDE, 0xAD],
+        };
+        let err = engine
+            .peer_proposal_with_preverified(1_000, skewed, false)
+            .unwrap_err();
+        assert!(matches!(err, ConsensusError::InvalidProposal(_)));
+
+        // 3. Seeded anti-double-sign watermark blocks re-validating <= seeded seq.
+        engine.seed_last_validation(100, 1_000);
+        assert!(!engine.validation_tracker_mut().can_validate_seq(1_005, 100));
+        assert!(engine.validation_tracker_mut().can_validate_seq(1_005, 101));
     }
 }
