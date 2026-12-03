@@ -1828,9 +1828,11 @@ fn amm_mpt_create_deposit_withdraw_and_clawback() {
         apply(&mut view, &sign_tx(w, &alice_pk, &alice_sk)).ter,
         TER::TesSuccess
     );
+    // Under fixAMMv1_3, adjustLPTokens (Downward) + adjustAssetOutByTokens -> ammAssetOut
+    // (Downward) truncates the integer MPT withdrawal by 1 unit in favor of the pool (9_999 out).
     assert_eq!(
         amm_asset_balance(&view, &amm_acct, &mpt_issue).mantissa(),
-        140_000
+        140_001
     );
 
     // Lock Alice's MPToken then gw performs full AMMClawback -> cleans up AMM!
