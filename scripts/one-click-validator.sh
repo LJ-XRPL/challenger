@@ -238,9 +238,28 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 BIN_PATH="${TARGET_DIR}/${PROFILE_DIR}/challenger"
 
 if [[ "${NO_BUILD}" -eq 0 ]]; then
+  if [[ -z "${CARGO_BIN}" && -f "${HOME}/.cargo/env" ]]; then
+    # shellcheck source=/dev/null
+    source "${HOME}/.cargo/env"
+    CARGO_BIN="$(command -v cargo || true)"
+  fi
   if [[ -z "${CARGO_BIN}" ]]; then
-    echo "Error: cargo binary not found" >&2
-    exit 1
+    if ! command -v curl >/dev/null 2>&1; then
+      echo "Error: cargo not found and curl is unavailable to auto-install Rust." >&2
+      exit 1
+    fi
+    echo "Rust toolchain not found — installing stable Rust via rustup..."
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+    if [[ -f "${HOME}/.cargo/env" ]]; then
+      # shellcheck source=/dev/null
+      source "${HOME}/.cargo/env"
+    fi
+    export PATH="${HOME}/.cargo/bin:${PATH}"
+    CARGO_BIN="$(command -v cargo || true)"
+    if [[ -z "${CARGO_BIN}" ]]; then
+      echo "Error: Rust installation completed but cargo was not found on PATH." >&2
+      exit 1
+    fi
   fi
   echo "Building xrpl-validator (${PROFILE_DIR})..."
   "${CARGO_BIN}" build --manifest-path "${REPO_ROOT}/Cargo.toml" -p xrpl-validator ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
