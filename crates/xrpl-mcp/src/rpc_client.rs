@@ -1,0 +1,230 @@
+//! Zero-dependency HTTP/1.1 JSON-RPC client for talking to a Challenger or `xrpld` node.
+
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Errors returned by the JSON-RPC client.
+#[derive(Debug, Error)]
+pub enum RpcClientError {
+    /// Endpoint URL could not be parsed.
+    #[error("invalid RPC URL `{0}`: expected http://host:port[/path]")]
+    InvalidUrl(String),
+    /// Network or I/O failure.
+    #[error("RPC I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Request timed out.
+    #[error("RPC request timed out")]
+    Timeout,
+    /// Invalid HTTP or JSON response.
+    #[error("invalid RPC response: {0}")]
+    Protocol(String),
+    /// Node returned an XRPL RPC error object.
+    #[error("XRPL RPC error `{code}`: {message}")]
+    Rpc {
+        /// XRPL error identifier (e.g. `actNotFound`).
+        code: String,
+        /// Human-readable message.
+        message: String,
+    },
+}
+
+/// Lightweight HTTP/1.1 JSON-RPC client targeting a Challenger or `xrpld` endpoint.
+#[derive(Debug, Clone)]
+pub struct RpcClient {
+    host: String,
+    port: u16,
+    path: String,
+    url: String,
+}
+
+impl RpcClient {
+    /// Parses an `http://host[:port][/path]` URL into an [`RpcClient`].
+    pub fn new(url: &str) -> Result<Self, RpcClientError> {
+        let trimmed = url.trim();
+        let rest = trimmed
+            .strip_prefix("http://")
+            .ok_or_else(|| RpcClientError::InvalidUrl(trimmed.to_owned()))?;
+        let (host_port, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
+            None => (rest, "/".to_owned()),
+        };
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => {
+                let port = p
+                    .parse::<u16>()
+                    .map_err(|_| RpcClientError::InvalidUrl(trimmed.to_owned()))?;
+                (h.to_owned(), port)
+            }
+            None => (host_port.to_owned(), 80),
+        };
+        if host.is_empty() {
+            return Err(RpcClientError::InvalidUrl(trimmed.to_owned()));
+        }
+        Ok(Self {
+            host,
+            port,
+            path,
+            url: trimmed.to_owned(),
+        })
+    }
+
+    /// Returns the configured RPC URL string.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Executes an XRPL JSON-RPC method asynchronously and returns the `result` object.
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, RpcClientError> {
+        let payload = json!({
+            "method": method,
+            "params": [params],
+        });
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| RpcClientError::Protocol(format!("serialize request: {e}")))?;
+
+        let raw = tokio::time::timeout(RPC_TIMEOUT, self.send_http(&body))
+            .await
+            .map_err(|_| RpcClientError::Timeout)??;
+        parse_rpc_response(&raw)
+    }
+
+    /// Synchronous variant used inside [`xrpl_tx_engine::StateBacking`] lazy lookups.
+    pub fn call_blocking(&self, method: &str, params: Value) -> Result<Value, RpcClientError> {
+        use std::io::{Read as _, Write as _};
+        let payload = json!({
+            "method": method,
+            "params": [params],
+        });
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| RpcClientError::Protocol(format!("serialize request: {e}")))?;
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.path,
+            self.host,
+            self.port,
+            body.len()
+        );
+        let mut stream = std::net::TcpStream::connect((self.host.as_str(), self.port))?;
+        stream.set_read_timeout(Some(RPC_TIMEOUT))?;
+        stream.set_write_timeout(Some(RPC_TIMEOUT))?;
+        stream.write_all(req.as_bytes())?;
+        stream.write_all(&body)?;
+        stream.flush()?;
+
+        let mut raw = Vec::with_capacity(4096);
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if raw.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                return Err(RpcClientError::Protocol("response exceeded 16 MiB".into()));
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        parse_rpc_response(&raw)
+    }
+
+    async fn send_http(&self, body: &[u8]) -> Result<Vec<u8>, RpcClientError> {
+        let mut stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let _ = stream.set_nodelay(true);
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.path,
+            self.host,
+            self.port,
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await?;
+
+        let mut raw = Vec::with_capacity(4096);
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if raw.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                return Err(RpcClientError::Protocol("response exceeded 16 MiB".into()));
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        Ok(raw)
+    }
+}
+
+fn parse_rpc_response(raw: &[u8]) -> Result<Value, RpcClientError> {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| RpcClientError::Protocol("missing HTTP header terminator".into()))?;
+    let headers = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| RpcClientError::Protocol("non-UTF8 HTTP headers".into()))?;
+    let body_slice = &raw[header_end + 4..];
+
+    let is_chunked = headers.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    let decoded_body: Vec<u8>;
+    let json_bytes = if is_chunked {
+        decoded_body = decode_chunked(body_slice)?;
+        decoded_body.as_slice()
+    } else {
+        body_slice
+    };
+
+    let parsed: Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| RpcClientError::Protocol(format!("invalid JSON body: {e}")))?;
+    let result = parsed.get("result").cloned().unwrap_or(parsed);
+    if let Some(err_code) = result.get("error").and_then(Value::as_str) {
+        let msg = result
+            .get("error_message")
+            .and_then(Value::as_str)
+            .unwrap_or(err_code)
+            .to_owned();
+        return Err(RpcClientError::Rpc {
+            code: err_code.to_owned(),
+            message: msg,
+        });
+    }
+    Ok(result)
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, RpcClientError> {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let len_str = std::str::from_utf8(&data[..pos])
+            .map_err(|_| RpcClientError::Protocol("invalid chunk size".into()))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(len_str, 16)
+            .map_err(|_| RpcClientError::Protocol("invalid hex chunk size".into()))?;
+        data = &data[pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if data.len() < chunk_len {
+            return Err(RpcClientError::Protocol("truncated chunked body".into()));
+        }
+        out.extend_from_slice(&data[..chunk_len]);
+        data = &data[chunk_len..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    Ok(out)
+}

@@ -1,0 +1,28 @@
+[package]
+name = "xrpl-mcp"
+description = "AI-native Model Context Protocol (MCP) server and Mainnet-fork sandbox for Challenger XRPL nodes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "challenger-mcp"
+path = "src/main.rs"
+
+[dependencies]
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+xrpl-codec = { workspace = true }
+xrpl-crypto = { workspace = true }
+xrpl-shamap = { workspace = true }
+xrpl-tx-engine = { workspace = true }

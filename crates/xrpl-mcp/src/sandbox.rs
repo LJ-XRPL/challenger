@@ -1,0 +1,781 @@
+//! In-process XRPL transaction simulation, ephemeral Mainnet-fork sandboxes, and key-free signing handoff.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use rand::RngCore;
+use serde_json::{json, Value};
+use xrpl_codec::{deserialize, serialize, serialize_for_signing, sf, STObject};
+use xrpl_crypto::{sha512_half, AccountId, Hash256, HashPrefix};
+use xrpl_shamap::LedgerHeader;
+use xrpl_tx_engine::{
+    create_account_root, ApplyFlags, FeeSettings, Keylet, OpenView, ReadView, Rules, StateBacking,
+    TransactionEngine, TxEngineError,
+};
+
+use crate::rpc_client::{RpcClient, RpcClientError};
+
+const MAX_SANDBOXES: usize = 32;
+const SANDBOX_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Lazy read-through [`StateBacking`] that fetches live SLEs from a Challenger/`xrpld` RPC
+/// node at a pinned ledger sequence/hash and caches them in RAM.
+#[derive(Debug)]
+pub struct RpcLazyBacking {
+    rpc: Option<RpcClient>,
+    ledger_seq: u32,
+    root_hash: [u8; 32],
+    cache: RwLock<HashMap<[u8; 32], Option<Vec<u8>>>>,
+}
+
+impl RpcLazyBacking {
+    /// Creates a lazy backing pinned to `ledger_seq` on `rpc`.
+    #[must_use]
+    pub fn new(rpc: Option<RpcClient>, ledger_seq: u32, root_hash: [u8; 32]) -> Self {
+        Self {
+            rpc,
+            ledger_seq,
+            root_hash,
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Pre-populates a raw SLE into the backing cache (useful for offline tests).
+    pub fn seed_raw(&self, key: [u8; 32], bytes: Vec<u8>) {
+        if let Ok(mut g) = self.cache.write() {
+            g.insert(key, Some(bytes));
+        }
+    }
+}
+
+impl StateBacking for RpcLazyBacking {
+    fn get(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, TxEngineError> {
+        if let Ok(g) = self.cache.read() {
+            if let Some(cached) = g.get(key) {
+                return Ok(cached.clone());
+            }
+        }
+        let Some(rpc) = &self.rpc else {
+            return Ok(None);
+        };
+        let index_hex = hex::encode_upper(key);
+        let fetched = match rpc.call_blocking(
+            "ledger_entry",
+            json!({
+                "index": index_hex,
+                "ledger_index": self.ledger_seq,
+                "binary": true,
+            }),
+        ) {
+            Ok(res) => res
+                .get("node_binary")
+                .and_then(Value::as_str)
+                .and_then(|h| hex::decode(h).ok()),
+            Err(RpcClientError::Rpc { code, .. })
+                if code == "entryNotFound" || code == "lgrNotFound" =>
+            {
+                None
+            }
+            Err(_) => None,
+        };
+        if let Ok(mut g) = self.cache.write() {
+            g.insert(*key, fetched.clone());
+        }
+        Ok(fetched)
+    }
+
+    fn succ(&self, _key: &[u8; 32], _limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn root_hash(&self) -> [u8; 32] {
+        self.root_hash
+    }
+}
+
+/// Snapshot metadata fetched from the live node when initializing a simulation or fork.
+#[derive(Debug, Clone)]
+pub struct LiveTip {
+    /// Validated ledger sequence number.
+    pub seq: u32,
+    /// Validated ledger hash.
+    pub hash: Hash256,
+    /// Close time (Ripple epoch seconds).
+    pub close_time: u32,
+    /// Base fee in drops.
+    pub base_fee_drops: u64,
+    /// Base reserve in drops.
+    pub reserve_base_drops: u64,
+    /// Owner reserve increment in drops.
+    pub reserve_inc_drops: u64,
+}
+
+impl Default for LiveTip {
+    fn default() -> Self {
+        Self {
+            seq: 1,
+            hash: Hash256([0u8; 32]),
+            close_time: 800_000_000,
+            base_fee_drops: 10,
+            reserve_base_drops: 1_000_000,
+            reserve_inc_drops: 200_000,
+        }
+    }
+}
+
+fn amount_xrp_drops(amount: xrpl_codec::STAmount) -> Option<i64> {
+    match amount {
+        xrpl_codec::STAmount::Xrp { drops, negative } => {
+            let signed = i64::try_from(drops).ok()?;
+            Some(if negative { -signed } else { signed })
+        }
+        _ => None,
+    }
+}
+
+impl LiveTip {
+    /// Builds a [`LedgerHeader`] representing this live tip.
+    #[must_use]
+    pub fn to_header(&self) -> LedgerHeader {
+        LedgerHeader {
+            ledger_seq: self.seq,
+            drops: 99_985_000_000_000_000,
+            parent_hash: [0u8; 32],
+            tx_hash: [0u8; 32],
+            account_hash: [0u8; 32],
+            parent_close_time: self.close_time.saturating_sub(4),
+            close_time: self.close_time,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: self.hash.0,
+            accepted: true,
+            validated: true,
+        }
+    }
+
+    /// Builds [`FeeSettings`] matching this live tip.
+    #[must_use]
+    pub fn to_fees(&self) -> FeeSettings {
+        FeeSettings {
+            base_drops: self.base_fee_drops,
+            reserve_base_drops: self.reserve_base_drops,
+            reserve_increment_drops: self.reserve_inc_drops,
+            reference_fee_units: 256,
+        }
+    }
+}
+
+/// Fetches the current validated ledger tip metadata from the backing RPC node.
+pub async fn fetch_live_tip(rpc: &RpcClient) -> Result<LiveTip, String> {
+    let info = rpc
+        .call("server_info", json!({}))
+        .await
+        .map_err(|e| format!("failed to fetch live tip: {e}"))?;
+    let vl = info
+        .get("info")
+        .and_then(|i| i.get("validated_ledger"))
+        .ok_or_else(|| "node has no validated_ledger yet".to_owned())?;
+    let seq = vl
+        .get("seq")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(1);
+    let hash = vl
+        .get("hash")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Hash256>().ok())
+        .unwrap_or(Hash256([0u8; 32]));
+    let close_time = vl
+        .get("close_time")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(800_000_000);
+    let base_fee_xrp = vl
+        .get("base_fee_xrp")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.00001);
+    let reserve_base_xrp = vl
+        .get("reserve_base_xrp")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+    let reserve_inc_xrp = vl
+        .get("reserve_inc_xrp")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.2);
+    Ok(LiveTip {
+        seq,
+        hash,
+        close_time,
+        base_fee_drops: (base_fee_xrp * 1_000_000.0).round() as u64,
+        reserve_base_drops: (reserve_base_xrp * 1_000_000.0).round() as u64,
+        reserve_inc_drops: (reserve_inc_xrp * 1_000_000.0).round() as u64,
+    })
+}
+
+/// Normalizes a user/LLM transaction JSON object: fills `Fee`, `Sequence` (from view),
+/// and placeholder `SigningPubKey` if missing so `STObject::from_json` and `DRY_RUN` succeed.
+pub fn normalize_tx_json(
+    tx_json: &Value,
+    view: &OpenView,
+    default_fee_drops: u64,
+) -> Result<Value, String> {
+    let mut obj = tx_json
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "tx_json must be a JSON object".to_owned())?;
+
+    if !obj.contains_key("TransactionType") {
+        return Err("missing required field `TransactionType`".to_owned());
+    }
+    let acct_str = obj
+        .get("Account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required field `Account`".to_owned())?
+        .to_owned();
+    let acct_id = AccountId::from_base58(&acct_str)
+        .map_err(|_| format!("invalid `Account` address `{acct_str}`"))?;
+
+    if !obj.contains_key("Fee") {
+        obj.insert(
+            "Fee".to_owned(),
+            Value::String(default_fee_drops.to_string()),
+        );
+    }
+    if !obj.contains_key("Sequence") {
+        let key = Keylet::account(&acct_id);
+        let seq = view
+            .read(&key)
+            .ok()
+            .flatten()
+            .and_then(|sle| sle.get_u32(&sf::SEQUENCE))
+            .unwrap_or(1);
+        obj.insert("Sequence".to_owned(), Value::from(seq));
+    }
+    if !obj.contains_key("SigningPubKey") {
+        obj.insert("SigningPubKey".to_owned(), Value::String(String::new()));
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Summarizes before/after account XRP balance diffs from dirty mutations in `view`.
+fn summarize_account_diffs(backing: &RpcLazyBacking, view: &OpenView) -> Vec<Value> {
+    let Ok(mutations) = view.dirty_mutations() else {
+        return Vec::new();
+    };
+    let mut diffs = Vec::new();
+    for (key, after_bytes) in mutations {
+        let before_sle = backing
+            .get(&key.0)
+            .ok()
+            .flatten()
+            .and_then(|b| deserialize(&b).ok());
+        let after_sle = after_bytes.as_deref().and_then(|b| deserialize(b).ok());
+
+        let ledger_entry_type = after_sle
+            .as_ref()
+            .or(before_sle.as_ref())
+            .and_then(|s| s.get_u16(&sf::LEDGER_ENTRY_TYPE));
+
+        // AccountRoot = 0x0061 (97)
+        if ledger_entry_type == Some(0x0061) {
+            let acct = after_sle
+                .as_ref()
+                .or(before_sle.as_ref())
+                .and_then(|s| s.get_account(&sf::ACCOUNT))
+                .map(|a| a.to_base58())
+                .unwrap_or_else(|| key.to_string());
+            let before_drops = before_sle
+                .as_ref()
+                .and_then(|s| s.get_amount(&sf::BALANCE))
+                .and_then(amount_xrp_drops);
+            let after_drops = after_sle
+                .as_ref()
+                .and_then(|s| s.get_amount(&sf::BALANCE))
+                .and_then(amount_xrp_drops);
+            let delta_drops = match (before_drops, after_drops) {
+                (Some(b), Some(a)) => Some(a - b),
+                (None, Some(a)) => Some(a),
+                (Some(b), None) => Some(-b),
+                (None, None) => None,
+            };
+            diffs.push(json!({
+                "type": "AccountRoot",
+                "account": acct,
+                "before_xrp": before_drops.map(|d| d as f64 / 1_000_000.0),
+                "after_xrp": after_drops.map(|d| d as f64 / 1_000_000.0),
+                "delta_xrp": delta_drops.map(|d| d as f64 / 1_000_000.0),
+                "before_drops": before_drops,
+                "after_drops": after_drops,
+                "delta_drops": delta_drops,
+            }));
+        } else {
+            diffs.push(json!({
+                "type": format!("SLE(0x{:04X})", ledger_entry_type.unwrap_or(0)),
+                "index": key.to_string(),
+                "action": match (before_sle.is_some(), after_sle.is_some()) {
+                    (false, true) => "created",
+                    (true, true) => "modified",
+                    (true, false) => "deleted",
+                    (false, false) => "unchanged",
+                },
+            }));
+        }
+    }
+    diffs
+}
+
+/// Synthetic 33-byte Ed25519 public key used to authorize unsigned transactions inside
+/// isolated ephemeral sandboxes via `RegularKey` + `ApplyFlags::PREVERIFIED_SIG`.
+const SANDBOX_SIGNER_PUBKEY: [u8; 33] = {
+    let mut k = [0x42u8; 33];
+    k[0] = 0xED;
+    k
+};
+
+fn sandbox_signer_account_id() -> AccountId {
+    AccountId::from_public_key(&SANDBOX_SIGNER_PUBKEY)
+}
+
+/// Extracts human-readable account/object diffs from canonical `TransactionMetaData`.
+fn extract_diffs_from_meta(meta: Option<&xrpl_tx_engine::TransactionMetaData>) -> Vec<Value> {
+    let Some(m) = meta else {
+        return Vec::new();
+    };
+    let Ok(bytes) = m.to_bytes() else {
+        return Vec::new();
+    };
+    let Ok(obj) = deserialize(&bytes) else {
+        return Vec::new();
+    };
+    let Ok(meta_json) = obj.to_json() else {
+        return Vec::new();
+    };
+    let Some(nodes) = meta_json.get("AffectedNodes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut diffs = Vec::new();
+    for node in nodes {
+        let (action, inner) = if let Some(v) = node.get("CreatedNode") {
+            ("created", v)
+        } else if let Some(v) = node.get("ModifiedNode") {
+            ("modified", v)
+        } else if let Some(v) = node.get("DeletedNode") {
+            ("deleted", v)
+        } else {
+            continue;
+        };
+        let entry_type = inner
+            .get("LedgerEntryType")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown");
+        if entry_type == "AccountRoot" {
+            let fields = inner.get("NewFields").or_else(|| inner.get("FinalFields"));
+            let prev = inner.get("PreviousFields");
+            let acct = fields
+                .and_then(|f| f.get("Account"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let after_drops: Option<i64> = fields
+                .and_then(|f| f.get("Balance"))
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok());
+            let before_drops: Option<i64> = prev
+                .and_then(|f| f.get("Balance"))
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok());
+            let delta_drops = match (before_drops, after_drops) {
+                (Some(b), Some(a)) => Some(a - b),
+                (None, Some(a)) if action == "created" => Some(a),
+                _ => None,
+            };
+            diffs.push(json!({
+                "type": "AccountRoot",
+                "action": action,
+                "account": acct,
+                "before_drops": before_drops,
+                "after_drops": after_drops,
+                "delta_drops": delta_drops,
+                "before_xrp": before_drops.map(|d| d as f64 / 1_000_000.0),
+                "after_xrp": after_drops.map(|d| d as f64 / 1_000_000.0),
+                "delta_xrp": delta_drops.map(|d| d as f64 / 1_000_000.0),
+            }));
+        } else {
+            diffs.push(json!({
+                "type": entry_type,
+                "action": action,
+                "index": inner.get("LedgerIndex"),
+            }));
+        }
+    }
+    diffs
+}
+
+/// Simulates a single transaction in-process against a lazy snapshot of `tip` using `xrpl-tx-engine`.
+pub fn simulate_tx_sync(
+    rpc: Option<RpcClient>,
+    tip: &LiveTip,
+    tx_json: &Value,
+    pre_seed: Option<&[(AccountId, u64)]>,
+) -> Result<Value, String> {
+    let backing = Arc::new(RpcLazyBacking::new(rpc, tip.seq, [0u8; 32]));
+    let header = tip.to_header();
+    let mut view = OpenView::new_open_backed(
+        &header,
+        Arc::clone(&backing) as Arc<dyn StateBacking>,
+        Rules::mainnet_defaults(),
+        tip.to_fees(),
+    );
+    if let Some(accounts) = pre_seed {
+        for (acct_id, drops) in accounts {
+            let sle = create_account_root(*acct_id, *drops, 1)
+                .map_err(|e| format!("failed to seed account: {e}"))?;
+            let _ = view.raw_insert(Keylet::account(acct_id).key, &sle);
+        }
+    }
+    let normalized = normalize_tx_json(tx_json, &view, tip.base_fee_drops)?;
+    let tx_obj = STObject::from_json(&normalized)
+        .map_err(|e| format!("failed to parse transaction JSON: {e}"))?;
+
+    let flags = ApplyFlags::DRY_RUN | ApplyFlags::PREVERIFIED_SIG;
+    let outcome = TransactionEngine::new()
+        .apply(&mut view, &tx_obj, flags)
+        .map_err(|e| format!("tx engine error: {e}"))?;
+
+    let diffs = extract_diffs_from_meta(outcome.meta.as_ref());
+    Ok(json!({
+        "simulated": true,
+        "ledger_seq": tip.seq,
+        "ledger_hash": tip.hash.to_string(),
+        "engine_result": outcome.ter.to_string(),
+        "engine_result_code": outcome.ter.code(),
+        "success": outcome.ter.is_tes_success(),
+        "applied": outcome.applied,
+        "fee_drops": normalized.get("Fee").and_then(Value::as_str).unwrap_or("10"),
+        "normalized_tx": normalized,
+        "state_diffs": diffs,
+    }))
+}
+
+/// Validates, simulates, and builds a key-free signing handoff package for a human wallet.
+pub fn prepare_tx_sync(
+    rpc: Option<RpcClient>,
+    tip: &LiveTip,
+    tx_json: &Value,
+    pre_seed: Option<&[(AccountId, u64)]>,
+) -> Result<Value, String> {
+    // Reject if caller accidentally passed a secret/seed field.
+    if let Some(obj) = tx_json.as_object() {
+        for forbidden in ["secret", "seed", "master_seed", "private_key", "passphrase"] {
+            if obj.contains_key(forbidden) {
+                return Err(format!(
+                    "refusing to accept `{forbidden}`: challenger-mcp never handles private keys"
+                ));
+            }
+        }
+    }
+
+    let sim = simulate_tx_sync(rpc, tip, tx_json, pre_seed)?;
+    let normalized = sim["normalized_tx"].clone();
+    let tx_obj = STObject::from_json(&normalized).map_err(|e| format!("encode tx failed: {e}"))?;
+    let unsigned_blob =
+        serialize(&tx_obj).map_err(|e| format!("binary serialization failed: {e}"))?;
+    let signing_bytes =
+        serialize_for_signing(&tx_obj).map_err(|e| format!("signing serialization failed: {e}"))?;
+    let mut prefixed = Vec::with_capacity(4 + signing_bytes.len());
+    prefixed.extend_from_slice(&HashPrefix::TxSign.as_bytes());
+    prefixed.extend_from_slice(&signing_bytes);
+    let signing_digest = sha512_half(&prefixed);
+
+    let mut xaman_tx = normalized.clone();
+    if let Some(m) = xaman_tx.as_object_mut() {
+        m.remove("SigningPubKey");
+        m.remove("TxnSignature");
+    }
+
+    Ok(json!({
+        "ready_to_sign": sim["success"].as_bool().unwrap_or(false),
+        "simulation": sim,
+        "unsigned_tx_json": xaman_tx,
+        "unsigned_tx_blob_hex": hex::encode_upper(&unsigned_blob),
+        "signing_digest_hex": hex::encode_upper(signing_digest),
+        "handoff": {
+            "xaman_payload": { "txjson": xaman_tx },
+            "warning": "Review the simulation state_diffs carefully and sign only in your own wallet (Xaman, Crossmark, Ledger, or offline signer). Never share seeds with an LLM."
+        }
+    }))
+}
+
+struct ForkSandbox {
+    id: String,
+    tip: LiveTip,
+    backing: Arc<RpcLazyBacking>,
+    view: OpenView,
+    tx_count: u64,
+    closed_ledgers: u32,
+    created_at: Instant,
+    last_used: Instant,
+}
+
+/// Manages ephemeral Mainnet-fork sandboxes for multi-step LLM code & strategy execution.
+#[derive(Debug, Default)]
+pub struct SandboxManager {
+    inner: Mutex<HashMap<String, ForkSandbox>>,
+}
+
+impl std::fmt::Debug for ForkSandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForkSandbox")
+            .field("id", &self.id)
+            .field("tip_seq", &self.tip.seq)
+            .field("tx_count", &self.tx_count)
+            .finish()
+    }
+}
+
+impl SandboxManager {
+    /// Creates a new empty [`SandboxManager`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a new ephemeral Mainnet-fork sandbox, optionally funding test accounts.
+    pub fn create(
+        &self,
+        rpc: Option<RpcClient>,
+        tip: LiveTip,
+        fund_accounts: &[(Option<String>, u64)],
+    ) -> Result<Value, String> {
+        let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
+        // Evict expired sandboxes first.
+        let now = Instant::now();
+        guard.retain(|_, sb| now.duration_since(sb.last_used) < SANDBOX_TTL);
+        if guard.len() >= MAX_SANDBOXES {
+            // Evict oldest unused sandbox.
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, sb)| sb.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+
+        let mut id_bytes = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut id_bytes);
+        let id = format!("sbx_{}", hex::encode(id_bytes));
+
+        let backing = Arc::new(RpcLazyBacking::new(rpc, tip.seq, [0u8; 32]));
+        let header = tip.to_header();
+        let mut view = OpenView::new_open_backed(
+            &header,
+            Arc::clone(&backing) as Arc<dyn StateBacking>,
+            Rules::mainnet_defaults(),
+            tip.to_fees(),
+        );
+
+        let mut funded_summary = Vec::new();
+        for (maybe_addr, xrp_amount) in fund_accounts {
+            let acct_id = match maybe_addr {
+                Some(addr) => AccountId::from_base58(addr)
+                    .map_err(|_| format!("invalid fund_accounts address `{addr}`"))?,
+                None => {
+                    let mut raw = [0u8; 20];
+                    rand::thread_rng().fill_bytes(&mut raw);
+                    AccountId(raw)
+                }
+            };
+            let drops = xrp_amount.saturating_mul(1_000_000);
+            let key = Keylet::account(&acct_id);
+            let sle = if let Ok(Some(mut existing)) = view.read(&key) {
+                let cur: i64 = existing
+                    .get_amount(&sf::BALANCE)
+                    .and_then(amount_xrp_drops)
+                    .unwrap_or(0);
+                let new_bal = cur.saturating_add(drops as i64).max(0) as u64;
+                let amt = xrpl_codec::STAmount::xrp(new_bal)
+                    .map_err(|e| format!("invalid XRP amount: {e}"))?;
+                let _ = existing.insert(sf::BALANCE, xrpl_codec::STValue::Amount(amt));
+                existing
+            } else {
+                create_account_root(acct_id, drops, 1)
+                    .map_err(|e| format!("failed to create account root: {e}"))?
+            };
+            view.raw_insert(key.key, &sle)
+                .map_err(|e| format!("failed to fund account in sandbox: {e}"))?;
+            funded_summary.push(json!({
+                "account": acct_id.to_base58(),
+                "funded_xrp": xrp_amount,
+                "balance_drops": sle
+                    .get_amount(&sf::BALANCE)
+                    .and_then(amount_xrp_drops)
+                    .unwrap_or(drops as i64),
+            }));
+        }
+
+        let resp = json!({
+            "sandbox_id": id,
+            "forked_ledger_seq": tip.seq,
+            "forked_ledger_hash": tip.hash.to_string(),
+            "ttl_seconds": SANDBOX_TTL.as_secs(),
+            "funded_accounts": funded_summary,
+        });
+
+        guard.insert(
+            id.clone(),
+            ForkSandbox {
+                id,
+                tip,
+                backing,
+                view,
+                tx_count: 0,
+                closed_ledgers: 0,
+                created_at: now,
+                last_used: now,
+            },
+        );
+        Ok(resp)
+    }
+
+    /// Executes one or more transactions sequentially inside an existing sandbox.
+    pub fn exec(
+        &self,
+        sandbox_id: &str,
+        txs: &[Value],
+        advance_ledger: bool,
+    ) -> Result<Value, String> {
+        let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
+        let sb = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| format!("sandbox `{sandbox_id}` not found or expired"))?;
+        sb.last_used = Instant::now();
+
+        let engine = TransactionEngine::new();
+        let flags = ApplyFlags::PREVERIFIED_SIG;
+        let signer_acct = sandbox_signer_account_id();
+        let signer_pk_hex = hex::encode_upper(SANDBOX_SIGNER_PUBKEY);
+        let mut results = Vec::with_capacity(txs.len());
+
+        for (idx, raw_tx) in txs.iter().enumerate() {
+            let mut normalized = normalize_tx_json(raw_tx, &sb.view, sb.tip.base_fee_drops)?;
+            // If unsigned, authorize via synthetic sandbox RegularKey so `ApplyFlags::PREVERIFIED_SIG`
+            // commits real state mutations into the isolated fork without needing private keys.
+            let is_unsigned = normalized
+                .get("SigningPubKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty();
+            if is_unsigned {
+                if let Some(acct_str) = normalized.get("Account").and_then(Value::as_str) {
+                    if let Ok(acct_id) = AccountId::from_base58(acct_str) {
+                        let key = Keylet::account(&acct_id);
+                        if let Ok(Some(mut sle)) = sb.view.read(&key) {
+                            let _ = sle.insert(
+                                sf::REGULAR_KEY,
+                                xrpl_codec::STValue::Account(Some(signer_acct)),
+                            );
+                            let _ = sb.view.raw_insert(key.key, &sle);
+                        }
+                    }
+                }
+                if let Some(m) = normalized.as_object_mut() {
+                    m.insert(
+                        "SigningPubKey".to_owned(),
+                        Value::String(signer_pk_hex.clone()),
+                    );
+                }
+            }
+            let tx_obj = STObject::from_json(&normalized)
+                .map_err(|e| format!("tx[{idx}] parse failed: {e}"))?;
+            let outcome = engine
+                .apply(&mut sb.view, &tx_obj, flags)
+                .map_err(|e| format!("tx[{idx}] engine error: {e}"))?;
+            sb.tx_count += 1;
+            results.push(json!({
+                "index": idx,
+                "engine_result": outcome.ter.to_string(),
+                "engine_result_code": outcome.ter.code(),
+                "success": outcome.ter.is_tes_success(),
+                "applied": outcome.applied,
+                "sequence": normalized["Sequence"],
+            }));
+        }
+
+        if advance_ledger {
+            sb.closed_ledgers += 1;
+            let hdr = sb.view.header_mut();
+            hdr.ledger_seq = hdr.ledger_seq.saturating_add(1);
+            hdr.close_time = hdr.close_time.saturating_add(4);
+        }
+
+        let diffs = summarize_account_diffs(&sb.backing, &sb.view);
+        Ok(json!({
+            "sandbox_id": sb.id,
+            "current_ledger_seq": sb.tip.seq.saturating_add(sb.closed_ledgers),
+            "total_txs_executed": sb.tx_count,
+            "results": results,
+            "cumulative_state_diffs": diffs,
+        }))
+    }
+
+    /// Inspects an account inside the sandbox, comparing forked state vs live Mainnet baseline.
+    pub fn inspect(&self, sandbox_id: &str, account: &str) -> Result<Value, String> {
+        let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
+        let sb = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| format!("sandbox `{sandbox_id}` not found or expired"))?;
+        sb.last_used = Instant::now();
+
+        let acct_id = AccountId::from_base58(account)
+            .map_err(|_| format!("invalid account address `{account}`"))?;
+        let key = Keylet::account(&acct_id);
+
+        let forked_sle = sb.view.read(&key).ok().flatten();
+        let baseline_sle = sb
+            .backing
+            .get(&key.key.0)
+            .ok()
+            .flatten()
+            .and_then(|b| deserialize(&b).ok());
+
+        let fmt = |sle: Option<&STObject>| -> Value {
+            match sle {
+                None => Value::Null,
+                Some(s) => {
+                    let drops = s
+                        .get_amount(&sf::BALANCE)
+                        .and_then(amount_xrp_drops)
+                        .unwrap_or(0);
+                    json!({
+                        "balance_drops": drops,
+                        "balance_xrp": drops as f64 / 1_000_000.0,
+                        "sequence": s.get_u32(&sf::SEQUENCE).unwrap_or(0),
+                        "owner_count": s.get_u32(&sf::OWNER_COUNT).unwrap_or(0),
+                        "flags": s.get_u32(&sf::FLAGS).unwrap_or(0),
+                    })
+                }
+            }
+        };
+
+        Ok(json!({
+            "sandbox_id": sb.id,
+            "account": account,
+            "forked_ledger_seq": sb.tip.seq,
+            "current_ledger_seq": sb.tip.seq.saturating_add(sb.closed_ledgers),
+            "uptime_seconds": sb.created_at.elapsed().as_secs(),
+            "mainnet_baseline": fmt(baseline_sle.as_ref()),
+            "sandbox_state": fmt(forked_sle.as_ref()),
+        }))
+    }
+
+    /// Drops a sandbox immediately, freeing its in-memory state.
+    pub fn drop_sandbox(&self, sandbox_id: &str) -> Result<Value, String> {
+        let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
+        let existed = guard.remove(sandbox_id).is_some();
+        Ok(json!({
+            "sandbox_id": sandbox_id,
+            "dropped": existed,
+        }))
+    }
+}

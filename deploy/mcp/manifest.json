@@ -1,0 +1,49 @@
+{
+  "dxt_version": "0.1",
+  "name": "challenger-xrpl",
+  "display_name": "Challenger XRPL Node",
+  "version": "0.1.0",
+  "description": "AI-native XRPL node: verified Mainnet reads, in-process Rust tx simulation, ephemeral Mainnet-fork sandboxes, and key-free signing handoff.",
+  "author": {
+    "name": "Luke Judges",
+    "url": "https://challenger.lukejudges.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LJ-XRPL/challenger"
+  },
+  "license": "MIT",
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/challenger-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/bin/challenger-mcp",
+      "args": [
+        "--stdio",
+        "--rpc",
+        "${user_config.rpc_url}"
+      ]
+    }
+  },
+  "user_config": {
+    "rpc_url": {
+      "type": "string",
+      "title": "XRPL JSON-RPC URL",
+      "description": "Local Challenger or challenger-light JSON-RPC endpoint (default: http://127.0.0.1:5005)",
+      "default": "http://127.0.0.1:5005",
+      "required": false
+    }
+  },
+  "tools": [
+    { "name": "xrpl_network_status", "description": "Live XRPL network health, validated tip, fees, and quorum" },
+    { "name": "xrpl_account_summary", "description": "Human-readable XRP balance, reserves, trustlines, and objects" },
+    { "name": "xrpl_orderbook", "description": "Live DEX order book offers" },
+    { "name": "xrpl_explain_tx", "description": "Decode and explain a validated XRPL transaction" },
+    { "name": "xrpl_simulate_tx", "description": "In-process Rust dry-run simulation against live Mainnet state" },
+    { "name": "xrpl_sandbox_create", "description": "Create an ephemeral Mainnet-fork sandbox with optional test XRP funding" },
+    { "name": "xrpl_sandbox_exec", "description": "Execute multi-step transactions inside a Mainnet-fork sandbox" },
+    { "name": "xrpl_sandbox_inspect", "description": "Compare sandbox account state against live Mainnet baseline" },
+    { "name": "xrpl_sandbox_drop", "description": "Destroy an ephemeral sandbox" },
+    { "name": "xrpl_prepare_tx", "description": "Simulate and prepare a key-free unsigned signing payload for human wallets" }
+  ]
+}

@@ -14,6 +14,7 @@ members = [
     "crates/xrpl-light-core",
     "crates/xrpl-light-relay",
     "crates/xrpl-light-client",
+    "crates/xrpl-mcp",
     "tools/xrpl-pitwall",
     "tools/xrpl-decider-xrpld",
 ]
