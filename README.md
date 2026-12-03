@@ -46,6 +46,33 @@ xrpl-light-relay --network mainnet --listen 0.0.0.0:8080
 
 Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, on-device `--stateless-propose` & `SparseSHAMap` witness verification, Live Consensus Observer (`PRP\0`), multi-relay failover, the 1-command [`deploy/relay/`](deploy/relay/README.md) bundle, the drop-in [`sdk/challenger-light-xrpl`](sdk/challenger-light-xrpl/README.md) package, and iOS/Android UniFFI bindings.
 
+## AI-Native XRPL Node (`challenger-mcp`)
+
+Connect **Claude.ai**, **Claude Desktop**, **ChatGPT Connectors / Custom GPTs**, **Claude Code**, or **Cursor** directly to XRPL Mainnet via Challenger's native `6.2 MB` Rust **Model Context Protocol (MCP `2025-03-26`)** server:
+
+* **Hosted MCP (zero install):** `https://challenger.lukejudges.com/mcp`
+* **OpenAPI 3.1 (ChatGPT Custom GPT Actions):** `https://challenger.lukejudges.com/openapi.json`
+* **Local stdio (`challenger-mcp`):**
+  ```bash
+  cargo install --git https://github.com/LJ-XRPL/challenger xrpl-mcp
+  challenger-mcp --stdio --rpc http://127.0.0.1:5005
+  ```
+* **10 AI-native tools:** verified reads (`xrpl_network_status`, `xrpl_account_summary`, `xrpl_orderbook`, `xrpl_explain_tx`), in-process Rust dry-run simulation (`xrpl_simulate_tx`), ephemeral live-Mainnet-fork sandboxes (`xrpl_sandbox_create` / `exec` / `inspect` / `drop`), and key-free signing handoff (`xrpl_prepare_tx`). See **[docs/AI_MCP.md](docs/AI_MCP.md)** and [`deploy/mcp/`](deploy/mcp).
+
+## Matched 8-Core Benchmarks (Challenger vs `xrpld` vs `xahaud` vs `Clio`)
+
+Measured on an 8 vCPU AMD EPYC-Genoa host (`Linux 6.8.0`) with matched 8-thread configs (`JobQueue: Using 8 threads` on C++ nodes, `warning` log level) and a GIL-free 8-process async HTTP/1.1 keep-alive load generator (`account_info`, `ledger_data`, `book_offers`, `ledger_closed`, 0 errors):
+
+| Concurrency / Metric | **Challenger** (`bonneville`, 8t) | **`xrpld 3.4.1`** (`NuDB`, 8t) | **`xahaud`** (`NuDB`, 8t) | **`xahaud`** (`rwdb` RAM, 8t) | **Clio `2.8.0`** (`Cassandra 5.0`, 8t) |
+|---|---:|---:|---:|---:|---:|
+| **1 client** | **4,714 req/s** (`0.21 ms` p50) | 2,275 req/s (`0.43 ms`) | 2,311 req/s (`0.41 ms`) | 2,522 req/s (`0.38 ms`) | 1,415 req/s (`0.54 ms`) |
+| **8 clients** | **33,499 req/s** (`0.18 ms` p50) | 13,230 req/s (`0.53 ms`) | 14,934 req/s (`0.42 ms`) | 18,366 req/s (`0.35 ms`) | 4,943 req/s (`1.07 ms`) |
+| **32 clients** | **79,746 req/s** (`0.28 ms` p50) | 14,151 req/s (`2.07 ms`) | 20,283 req/s (`1.45 ms`) | 22,254 req/s (`1.31 ms`) | 8,175 req/s (`2.30 ms`) |
+| **64 clients** | **109,799 req/s** (`0.42 ms` p50 / `1.47 ms` p99) | 13,739 req/s (`4.20 ms`) | 22,835 req/s (`2.48 ms`) | 23,580 req/s (`2.43 ms`) | 8,602 req/s (`3.72 ms`) |
+| **Peak RSS** | **25.2 MB** | 145.8 MB | ~298 MB | ~300 MB | 1,548 MB (total stack) |
+
+Full timing details: [challenger.lukejudges.com/benchmarks](https://challenger.lukejudges.com/benchmarks).
+
 ## What is in the box
 
 | Crate | What it does |
@@ -65,6 +92,7 @@ Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, 
 | [`xrpl-light-client`](crates/xrpl-light-client) | `challenger-light` zero-trust local JSON-RPC (`127.0.0.1:5005`) + on-device `--stateless-propose` |
 | [`xrpl-light-wasm`](crates/xrpl-light-wasm) | 290 KB WebAssembly verifier + drop-in JS SDK (`light/challenger-light.js`) |
 | [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI Swift (iOS) and Kotlin (Android) bindings around `xrpl-light-core` |
+| [`xrpl-mcp`](crates/xrpl-mcp) | Native Rust MCP (`2025-03-26`) & OpenAPI 3.1 server with in-process simulation and Mainnet-fork sandboxes |
 
 ```text
                     xrpl-validator
