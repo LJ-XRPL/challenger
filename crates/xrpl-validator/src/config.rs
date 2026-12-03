@@ -43,6 +43,12 @@ pub struct CliArgs {
     pub peer_tls: Option<TransportMode>,
     /// Optional `online_delete` ledger retention override (`--online-delete <N>`, `0` disables pruning).
     pub online_delete: Option<u32>,
+    /// Opt-in anonymous fleet telemetry (`--telemetry`, default `false`).
+    pub telemetry: bool,
+    /// Optional custom fleet telemetry collector URL (`--telemetry-url <URL>`, implies `--telemetry`).
+    pub telemetry_url: Option<String>,
+    /// Optional public node label for fleet telemetry (`--telemetry-name <NAME>`).
+    pub telemetry_name: Option<String>,
     /// Print help (`--help` / `-h`).
     pub help: bool,
     /// Print version (`--version`).
@@ -129,6 +135,27 @@ impl CliArgs {
                     })?;
                     parsed.online_delete = Some(n);
                 }
+                "--telemetry" => parsed.telemetry = true,
+                "--telemetry-url" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing URL after --telemetry-url".to_owned())
+                    })?;
+                    parsed.telemetry = true;
+                    parsed.telemetry_url = Some(val);
+                }
+                s if s.starts_with("--telemetry-url=") => {
+                    parsed.telemetry = true;
+                    parsed.telemetry_url = Some(s["--telemetry-url=".len()..].to_owned());
+                }
+                "--telemetry-name" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing value after --telemetry-name".to_owned())
+                    })?;
+                    parsed.telemetry_name = Some(val);
+                }
+                s if s.starts_with("--telemetry-name=") => {
+                    parsed.telemetry_name = Some(s["--telemetry-name=".len()..].to_owned());
+                }
                 "--help" | "-h" => parsed.help = true,
                 "--version" => parsed.version = true,
                 other => {
@@ -161,6 +188,9 @@ impl CliArgs {
          \x20 --fg              Run in foreground\n\
          \x20 --peer-tls[=MODE] Peer TLS transport mode (plain|tls|auto; bare enables tls)\n\
          \x20 --online-delete N Rotate/prune tx history every N ledgers (0 = keep all, default 2000)\n\
+         \x20 --telemetry       Opt-in anonymous performance telemetry to Challenger Fleet\n\
+         \x20 --telemetry-url U Custom fleet telemetry endpoint URL (implies --telemetry)\n\
+         \x20 --telemetry-name  Optional public label on the Challenger Fleet timing sheet\n\
          \x20 --init [DIR]      Alias for `xrpl-validator init --dir <DIR>`\n\
          \x20 -h, --help        Show this help\n\
          \x20 --version         Show version\n"

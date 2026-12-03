@@ -6,8 +6,9 @@ use std::process::ExitCode;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 use xrpl_validator::{
-    dashboard_host, run_init, run_peer_probe, run_tui, CliArgs, CliCommand, InitArgs,
-    PeerProbeArgs, TuiArgs, ValidatorConfig, ValidatorNode,
+    dashboard_host, run_init, run_peer_probe, run_tui, spawn_fleet_beacon, CliArgs, CliCommand,
+    FleetBeaconConfig, InitArgs, PeerProbeArgs, TuiArgs, ValidatorConfig, ValidatorNode,
+    DEFAULT_FLEET_TELEMETRY_URL,
 };
 
 #[cfg(all(unix, not(target_env = "msvc")))]
@@ -153,6 +154,21 @@ async fn main() -> ExitCode {
             }
         );
     }
+
+    let _beacon_task = if cli.telemetry {
+        let beacon_cfg = FleetBeaconConfig {
+            url: cli
+                .telemetry_url
+                .clone()
+                .unwrap_or_else(|| DEFAULT_FLEET_TELEMETRY_URL.to_owned()),
+            name: cli.telemetry_name.clone(),
+            ..FleetBeaconConfig::default()
+        };
+        eprintln!("xrpl-validator fleet telemetry: opt-in enabled -> {}", beacon_cfg.url);
+        Some(spawn_fleet_beacon(running.handle().clone(), beacon_cfg))
+    } else {
+        None
+    };
 
     wait_for_shutdown_signal().await;
 

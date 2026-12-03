@@ -3,6 +3,7 @@ pub mod config;
 pub mod dashboard;
 mod decider_plugin;
 pub mod error;
+pub mod fleet_beacon;
 mod handle;
 mod history_rpc;
 pub mod init;
@@ -24,6 +25,7 @@ pub use config::{
     ValidatorKeysConfig,
 };
 pub use error::{RpcError, ValidatorError};
+pub use fleet_beacon::{spawn_fleet_beacon, FleetBeaconConfig, DEFAULT_FLEET_TELEMETRY_URL};
 pub use handle::ValidatorHandle;
 pub use init::{dashboard_host, run_init, InitNodeInfo, InitSummary, DASHBOARD_HOST_ENV};
 pub use ledger_store::{genesis_account_id, LedgerManager};
