@@ -91,6 +91,30 @@ pub fn build_beacon_payload(
         .map(|n| n.get() as u32)
         .unwrap_or(0);
 
+    let server_state = node
+        .get("server_state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let validating = server_state == "validating"
+        || node
+            .get("proposing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || node
+            .get("validating")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let uptime_s = node
+        .get("uptime_s")
+        .or_else(|| node.get("uptime_seconds"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let validated_seq = ledger
+        .and_then(|l| l.get("validated"))
+        .and_then(|v| v.get("ledger_seq").or_else(|| v.get("seq")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
     let payload = json!({
         "schema": 1,
         "session_id": session_id,
@@ -100,15 +124,11 @@ pub fn build_beacon_payload(
         "arch": std::env::consts::ARCH,
         "cpu_cores": cpu_cores,
         "network_id": node.get("network_id").and_then(Value::as_u64).unwrap_or(0),
-        "server_state": node.get("server_state").and_then(Value::as_str).unwrap_or("unknown"),
-        "validating": node.get("validating").and_then(Value::as_bool).unwrap_or(false),
-        "uptime_s": node.get("uptime_seconds").and_then(Value::as_u64).unwrap_or(0),
+        "server_state": server_state,
+        "validating": validating,
+        "uptime_s": uptime_s,
         "peers": overlay.and_then(|o| o.get("peer_count")).and_then(Value::as_u64).unwrap_or(0),
-        "validated_seq": ledger
-            .and_then(|l| l.get("validated"))
-            .and_then(|v| v.get("seq"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        "validated_seq": validated_seq,
         "validated_tip_lag": runtime
             .and_then(|r| r.get("validated_tip_lag_ledgers"))
             .and_then(Value::as_u64)
@@ -173,9 +193,19 @@ pub async fn send_beacon(url: &str, body: &[u8]) -> Result<u16, String> {
             .map_err(|e| format!("connect failed: {e}"))?;
         let mut resp_buf = [0u8; 256];
         let n = if https {
-            let connector = SslConnector::builder(SslMethod::tls())
-                .map_err(|e| format!("ssl builder: {e}"))?
-                .build();
+            let mut builder = SslConnector::builder(SslMethod::tls())
+                .map_err(|e| format!("ssl builder: {e}"))?;
+            for ca_path in [
+                "/etc/ssl/certs/ca-certificates.crt",
+                "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/cert.pem",
+            ] {
+                if std::path::Path::new(ca_path).exists() {
+                    let _ = builder.set_ca_file(ca_path);
+                    break;
+                }
+            }
+            let connector = builder.build();
             let mut ssl = Ssl::new(connector.context()).map_err(|e| format!("ssl new: {e}"))?;
             ssl.set_hostname(&host)
                 .map_err(|e| format!("ssl sni: {e}"))?;
@@ -231,7 +261,9 @@ pub fn spawn_fleet_beacon(
             let snap_bytes = rx.borrow().as_ref().map(|c| c.json_bytes.clone());
             if let Some(bytes) = snap_bytes {
                 if let Some(body) = build_beacon_payload(&session_id, cfg.name.as_deref(), &bytes) {
-                    let _ = send_beacon(&cfg.url, &body).await;
+                    if let Err(e) = send_beacon(&cfg.url, &body).await {
+                        tracing::debug!(error = %e, url = %cfg.url, "fleet telemetry beacon skipped");
+                    }
                 }
             }
             tokio::select! {
