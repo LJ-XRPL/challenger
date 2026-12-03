@@ -202,6 +202,15 @@ fn parse_args() -> Result<CliConfig, String> {
                     .parse()
                     .map_err(|e| format!("invalid --max-peers '{v}': {e}"))?;
             }
+            "--max-clients-per-ip" | "--max-connects-per-min" | "--max-global-proofs-per-min" => {
+                let flag = arg.clone();
+                let v = args
+                    .next()
+                    .ok_or_else(|| format!("{flag} requires a number"))?;
+                let _: usize = v
+                    .parse()
+                    .map_err(|e| format!("invalid {flag} '{v}': {e}"))?;
+            }
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
     }
