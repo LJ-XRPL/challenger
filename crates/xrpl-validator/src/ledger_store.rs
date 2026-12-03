@@ -53,6 +53,14 @@ const MAX_TX_SET_CACHE: usize = 128;
 /// Bounded cache of `(LedgerHeader, tx_map)` for Bonneville-backed ledgers so recent
 /// headers and tx trees stay resident in RAM (~50 KB each) without holding 20M-node `SHAMap`s.
 const MAX_FLAT_TX_CACHE: usize = 64;
+
+fn flat_tx_cache_limit() -> usize {
+    if crate::sync::detect_total_ram_gib() <= 8 {
+        16
+    } else {
+        MAX_FLAT_TX_CACHE
+    }
+}
 const VALIDATED_TIP_FILENAME: &str = "validated.dat";
 const VALIDATED_TIP_MAGIC: [u8; 4] = *b"XVAL";
 const VALIDATED_TIP_LEN: usize = 40;
@@ -63,7 +71,19 @@ fn flat_err(err: FlatStateError) -> ValidatorError {
 
 fn open_flat(dir: &Path) -> Result<Arc<Mutex<FlatState>>, ValidatorError> {
     let mut cfg = FlatStateConfig::new(dir);
-    cfg.hash_index = HashIndexMode::Full;
+    let ram_gib = crate::sync::detect_total_ram_gib();
+    // On <= 8 GiB hosts (e.g. 8 GB Mac mini), use `HashIndexMode::Recent` and 64-ledger
+    // retention to save ~400-600 MB of by-hash index RAM; 16+ GiB hosts keep full index.
+    if ram_gib <= 8 {
+        cfg.hash_index = HashIndexMode::Recent;
+        cfg.retention = 64;
+    } else if ram_gib <= 16 {
+        cfg.hash_index = HashIndexMode::Full;
+        cfg.retention = 128;
+    } else {
+        cfg.hash_index = HashIndexMode::Full;
+        cfg.retention = 256;
+    }
     // Disable synchronous in-band checkpointing inside `apply_ledger`: writing a 1.2 GiB
     // checkpoint.bin on Mainnet blocks `flat.lock()` for ~20s and stalls consensus.
     // `journal.log` + `objects-*.log` remain 100% crash-safe and replay in ~1-3s on restart.
@@ -1101,7 +1121,8 @@ impl LedgerManager {
 
     fn cache_flat_tx(&mut self, hash: Hash256, header: LedgerHeader, tx_map: SHAMap) {
         if !self.flat_tx_cache.contains_key(&hash) {
-            while self.flat_tx_order.len() >= MAX_FLAT_TX_CACHE {
+            let limit = flat_tx_cache_limit();
+            while self.flat_tx_order.len() >= limit {
                 let Some((pos, _)) = self
                     .flat_tx_order
                     .iter()
@@ -2329,7 +2350,7 @@ impl LedgerManager {
             ) = self
                 .flat
                 .as_ref()
-                .and_then(|f| f.lock().ok())
+                .and_then(|f| f.try_lock().ok())
                 .map(|g| {
                     let s = g.stats();
                     let (hits, misses, len, cap) = g.cache_stats();
@@ -2658,8 +2679,8 @@ impl CloseLedgerJob {
         let res = (|| -> Result<ExecutedLedgerClose, ConsensusError> {
             const LEDGER_TOTAL_PASSES: usize = 3;
             const LEDGER_RETRY_PASSES: usize = 1;
-            const PARALLEL_PREVERIFY_THRESHOLD: usize = 16;
-            const PARALLEL_BLOCK_STM_THRESHOLD: usize = 16;
+            const PARALLEL_PREVERIFY_THRESHOLD: usize = 8;
+            const PARALLEL_BLOCK_STM_THRESHOLD: usize = 12;
             const BLOCK_STM_WINDOW_SIZE: usize = 64;
             const BLOCK_STM_MAX_WAVES: usize = 4;
 

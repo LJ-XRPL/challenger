@@ -18,7 +18,7 @@ use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 use self::coordinator::{
     AskBatch, BeginFetch, Command, FetchHandle, FetchOptions, MapKind, ReplyJob,
 };
-pub(crate) use self::coordinator::{FetchEvent, FinishedFetch};
+pub(crate) use self::coordinator::{detect_total_ram_gib, FetchEvent, FinishedFetch};
 use self::peer_model::{PeerContext, PeerDecisionModel};
 use crate::error::ValidatorError;
 use crate::ledger_store::LedgerManager;
@@ -106,6 +106,69 @@ pub enum GetLedgerReply {
         seq: u32,
         use_v2_3: bool,
     },
+    /// Serve `LiAsNode` lookups directly from Bonneville `FlatState` on a blocking worker
+    /// thread so `Mutex<FlatState>` contention and log `pread`s never stall `overlay_bulk`.
+    OffloadFlat {
+        hash: Hash256,
+        header: Box<LedgerHeader>,
+        node_ids: Vec<xrpl_shamap::SHAMapNodeID>,
+        use_v2_3: bool,
+    },
+}
+
+/// Builds a `TMLedgerData` reply for `LiAsNode` lookups directly from Bonneville `FlatState`.
+/// Intended to run on a background blocking thread so `TMGetLedger` never stalls `overlay_bulk`.
+pub fn serve_get_ledger_from_flat(
+    flat: &std::sync::Mutex<xrpl_bonneville::FlatState>,
+    hash: Hash256,
+    header: &LedgerHeader,
+    node_ids: &[xrpl_shamap::SHAMapNodeID],
+    cookie: Option<u32>,
+    use_v2_3: bool,
+) -> TMLedgerData {
+    let Ok(guard) = flat.lock() else {
+        return TMLedgerData {
+            ledger_hash: hash,
+            ledger_seq: header.ledger_seq,
+            info_type: TMLedgerInfoType::LiAsNode,
+            nodes: Vec::new(),
+            request_cookie: cookie,
+            error: Some(TMReplyError::ReNoLedger),
+        };
+    };
+    if guard.root_at(header.ledger_seq) != Some(header.account_hash) {
+        return TMLedgerData {
+            ledger_hash: hash,
+            ledger_seq: header.ledger_seq,
+            info_type: TMLedgerInfoType::LiAsNode,
+            nodes: Vec::new(),
+            request_cookie: cookie,
+            error: Some(TMReplyError::ReNoLedger),
+        };
+    }
+    let mut nodes = Vec::with_capacity(node_ids.len());
+    for nid in node_ids {
+        let raw = nid.to_bytes();
+        let mut path = [0u8; 32];
+        path.copy_from_slice(&raw[..32]);
+        let b_id = xrpl_bonneville::NodeId {
+            depth: raw[32],
+            path,
+        };
+        if let Ok(Some(nodedata)) = guard.node_by_id(header.ledger_seq, &b_id) {
+            nodes.push(xrpl_overlay::TMLedgerNode::from_shamap_node(
+                nid, nodedata, use_v2_3,
+            ));
+        }
+    }
+    TMLedgerData {
+        ledger_hash: hash,
+        ledger_seq: header.ledger_seq,
+        info_type: TMLedgerInfoType::LiAsNode,
+        error: nodes.is_empty().then_some(TMReplyError::ReNoNode),
+        nodes,
+        request_cookie: cookie,
+    }
 }
 
 /// Builds a `TMLedgerData` reply for a non-resident ledger by loading it from `store`.
@@ -674,6 +737,33 @@ impl SyncEngine {
                 let store = ledger_mgr.node_store();
                 serve_get_ledger_from_store(store.as_ref(), hash, req, use_v2_3)
             }
+            GetLedgerReply::OffloadFlat {
+                hash,
+                header,
+                node_ids,
+                use_v2_3,
+            } => {
+                let cookie = req.request_cookie.map(|c| c as u32);
+                if let Some(flat) = ledger_mgr.flat_state() {
+                    serve_get_ledger_from_flat(
+                        flat.as_ref(),
+                        hash,
+                        &header,
+                        &node_ids,
+                        cookie,
+                        use_v2_3,
+                    )
+                } else {
+                    TMLedgerData {
+                        ledger_hash: hash,
+                        ledger_seq: header.ledger_seq,
+                        info_type: TMLedgerInfoType::LiAsNode,
+                        nodes: Vec::new(),
+                        request_cookie: cookie,
+                        error: Some(TMReplyError::ReNoLedger),
+                    }
+                }
+            }
         }
     }
 
@@ -824,32 +914,16 @@ impl SyncEngine {
             });
         };
 
-        // Fast path: serve `LiAsNode` directly from Bonneville `FlatState` in RAM/log
-        // without hydrating a 20M-node `SHAMap` or offloading to a worker thread.
-        if req.itype == TMLedgerInfoType::LiAsNode && ledger_mgr.flat_retains_header(&header) {
-            let mut nodes = Vec::with_capacity(node_ids.len());
-            for nid in &node_ids {
-                let raw = nid.to_bytes();
-                let mut path = [0u8; 32];
-                path.copy_from_slice(&raw[..32]);
-                let b_id = xrpl_bonneville::NodeId {
-                    depth: raw[32],
-                    path,
-                };
-                if let Some(nodedata) = ledger_mgr.flat_node_by_id(&header, &b_id) {
-                    nodes.push(xrpl_overlay::TMLedgerNode::from_shamap_node(
-                        nid, nodedata, use_v2_3,
-                    ));
-                }
-            }
-            return GetLedgerReply::Ready(TMLedgerData {
-                ledger_hash: hash,
-                ledger_seq: header.ledger_seq,
-                info_type: req.itype,
-                error: nodes.is_empty().then_some(TMReplyError::ReNoNode),
-                nodes,
-                request_cookie: cookie,
-            });
+        // Fast path: serve `LiAsNode` directly from Bonneville `FlatState` on a blocking
+        // worker thread so neither `Mutex<FlatState>` contention nor log `pread`s ever
+        // stall the validator's main `overlay_bulk` event loop.
+        if req.itype == TMLedgerInfoType::LiAsNode && ledger_mgr.uses_bonneville_only_state() {
+            return GetLedgerReply::OffloadFlat {
+                hash,
+                header: Box::new(header),
+                node_ids,
+                use_v2_3,
+            };
         }
 
         // Fast path: serve `LiTxNode` from the lightweight resident `flat_tx_cache`.

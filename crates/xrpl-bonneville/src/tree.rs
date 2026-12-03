@@ -17,9 +17,9 @@ use crate::util::{common_nibbles, mask_key, nibble, set_nibble};
 use crate::{Hash, Key};
 
 /// Levels smaller than this are hashed on the calling thread.
-const PAR_HASH_MIN: usize = 16;
+const PAR_HASH_MIN: usize = 8;
 /// Minimum work items per rayon task during inner-node rehashing.
-const PAR_HASH_MIN_LEN: usize = 4;
+const PAR_HASH_MIN_LEN: usize = 2;
 /// Upper bound on nodes hashed per parallel batch (bounds the temporary hash buffer).
 const PAR_HASH_BATCH: usize = 1 << 18;
 

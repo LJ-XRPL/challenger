@@ -337,6 +337,7 @@ struct AppState {
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     cached_unl: RwLock<Option<String>>,
     recent_headers: RwLock<VecDeque<CachedHeader>>,
+    recent_validations: RwLock<VecDeque<Arc<Vec<u8>>>>,
     latest_ledger_seq: AtomicU64,
     active_clients: AtomicUsize,
     validations_relayed: AtomicU64,
@@ -375,6 +376,15 @@ impl AppState {
             guard.pop_front();
         }
         guard.push_back((hash, seq, frame));
+    }
+
+    async fn record_validation(&self, frame: Arc<Vec<u8>>) {
+        const RECENT_VALIDATIONS_CAPACITY: usize = 96;
+        let mut guard = self.recent_validations.write().await;
+        if guard.len() >= RECENT_VALIDATIONS_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back(frame);
     }
 
     async fn get_cached_header_raw(&self, hash: &Hash256) -> Option<Vec<u8>> {
@@ -552,6 +562,7 @@ async fn main() {
         discovered_peers: Mutex::new(VecDeque::with_capacity(DISCOVERED_PEERS_CAPACITY)),
         cached_unl: RwLock::new(None),
         recent_headers: RwLock::new(VecDeque::with_capacity(RECENT_HEADERS_CAPACITY)),
+        recent_validations: RwLock::new(VecDeque::with_capacity(96)),
         latest_ledger_seq: AtomicU64::new(0),
         active_clients: AtomicUsize::new(0),
         validations_relayed: AtomicU64::new(0),
@@ -782,6 +793,7 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
 
                         state.validations_relayed.fetch_add(1, Ordering::Relaxed);
                         let frame = pack_binary_frame(BIN_TAG_VALIDATION, &val.validation);
+                        state.record_validation(Arc::clone(&frame)).await;
                         let _ = state.broadcast_tx.send(BroadcastItem::Binary(frame));
                     }
                 }
@@ -1144,6 +1156,21 @@ async fn handle_ws_client(
         .collect();
     for frame in recent.into_iter().rev() {
         let _ = ws_tx.send(Message::Binary(frame.as_ref().clone())).await;
+    }
+
+    // Replay the latest ~2-3 ledgers' raw VAL\0 frames so newly joined clients
+    // reach cryptographic 80% quorum locally in WASM within milliseconds of connect.
+    let recent_vals: Vec<Arc<Vec<u8>>> = state
+        .recent_validations
+        .read()
+        .await
+        .iter()
+        .cloned()
+        .collect();
+    for frame in recent_vals {
+        if ws_tx.send(Message::Binary(frame.as_ref().clone())).await.is_err() {
+            return;
+        }
     }
 
     let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(32);

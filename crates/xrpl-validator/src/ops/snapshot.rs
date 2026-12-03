@@ -144,6 +144,91 @@ pub fn export_snapshot(snap: &LedgerSnapshot, out_path: &Path) -> Result<usize, 
     Ok(entries.len())
 }
 
+/// Fast-bootstraps an empty `db_dir` from a local `CHSNAP01` file or HTTP(S) URL
+/// (optionally `.zst`-compressed, decompressed via `zstd -d`), verifying the file checksum,
+/// `LWR\0` header hash, and full 16-way SHAMap `account_hash` before importing.
+///
+/// Returns `Ok(None)` if `db_dir` already contains a persisted `validated.dat` (idempotent).
+pub fn bootstrap_snapshot_into_db(
+    source: &str,
+    db_dir: &Path,
+) -> Result<Option<(u32, xrpl_crypto::Hash256, usize)>, ValidatorError> {
+    if db_dir.join("validated.dat").exists() {
+        return Ok(None);
+    }
+    fs::create_dir_all(db_dir)?;
+
+    let is_url = source.starts_with("http://") || source.starts_with("https://");
+    let is_zst = source.ends_with(".zst");
+    let mut temp_files: Vec<PathBuf> = Vec::new();
+
+    let raw_path = if is_url {
+        let dl_path = db_dir.join(if is_zst {
+            ".bootstrap.chsnap.zst.tmp"
+        } else {
+            ".bootstrap.chsnap.tmp"
+        });
+        let status = std::process::Command::new("curl")
+            .args(["-fsSL", "--retry", "3", "-o"])
+            .arg(&dl_path)
+            .arg(source)
+            .status()
+            .map_err(|e| ValidatorError::Config(format!("failed to launch curl: {e}")))?;
+        if !status.success() {
+            let _ = fs::remove_file(&dl_path);
+            return Err(ValidatorError::Config(format!(
+                "failed to download bootstrap snapshot from {source} (curl exit {status})"
+            )));
+        }
+        temp_files.push(dl_path.clone());
+        dl_path
+    } else {
+        PathBuf::from(source)
+    };
+
+    let chsnap_path = if is_zst {
+        let dec_path = db_dir.join(".bootstrap.chsnap.dec.tmp");
+        let status = std::process::Command::new("zstd")
+            .args(["-d", "-f", "-q", "-o"])
+            .arg(&dec_path)
+            .arg(&raw_path)
+            .status()
+            .map_err(|e| ValidatorError::Config(format!("failed to launch zstd: {e}")))?;
+        if !status.success() {
+            for f in &temp_files {
+                let _ = fs::remove_file(f);
+            }
+            let _ = fs::remove_file(&dec_path);
+            return Err(ValidatorError::Config(format!(
+                "failed to decompress .zst snapshot {source} (zstd exit {status})"
+            )));
+        }
+        temp_files.push(dec_path.clone());
+        dec_path
+    } else {
+        raw_path
+    };
+
+    let result = (|| -> Result<(u32, xrpl_crypto::Hash256, usize), ValidatorError> {
+        let (snap, count) = load_and_verify_snapshot(&chsnap_path)?;
+        let seq = snap.header.ledger_seq;
+        let hash = snap.header.hash256();
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = db_dir.to_path_buf();
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg)?;
+        mgr.store_acquired_ledger(snap.header, snap.state_map, snap.tx_map)?;
+        mgr.mark_validated(hash, seq)?;
+        Ok((seq, hash, count))
+    })();
+
+    for f in temp_files {
+        let _ = fs::remove_file(f);
+    }
+
+    result.map(Some)
+}
+
 /// Loads a `CHSNAP01` file, verifies file checksum, `LWR\0` header hash, and full 16-way SHAMap
 /// `account_hash` root, returning the verified [`LedgerSnapshot`].
 pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), ValidatorError> {
@@ -263,6 +348,41 @@ mod tests {
         bytes[20] ^= 0xFF;
         fs::write(&snap_file, &bytes).unwrap();
         assert!(load_and_verify_snapshot(&snap_file).is_err());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bootstrap_snapshot_into_empty_db_is_verified_and_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "challenger_boot_snap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_db = dir.join("src");
+        let dst_db = dir.join("dst");
+        let snap_file = dir.join("ledger.chsnap");
+
+        let mut cfg = ValidatorConfig::default_for_standalone();
+        cfg.resolved_node_db_path = src_db;
+        cfg.start_fresh = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let snap = mgr.validated_snapshot().unwrap();
+        let orig_hash = snap.header.hash256();
+        let orig_seq = snap.header.ledger_seq;
+        let count = export_snapshot(&snap, &snap_file).unwrap();
+
+        let imported = bootstrap_snapshot_into_db(snap_file.to_str().unwrap(), &dst_db)
+            .unwrap()
+            .expect("empty db must import snapshot");
+        assert_eq!(imported, (orig_seq, orig_hash, count));
+
+        // Second call must be a no-op because validated.dat already exists.
+        let second = bootstrap_snapshot_into_db(snap_file.to_str().unwrap(), &dst_db).unwrap();
+        assert!(second.is_none());
 
         let _ = fs::remove_dir_all(dir);
     }

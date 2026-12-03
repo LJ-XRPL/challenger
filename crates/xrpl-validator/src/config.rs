@@ -49,6 +49,9 @@ pub struct CliArgs {
     pub telemetry_url: Option<String>,
     /// Optional public node label for fleet telemetry (`--telemetry-name <NAME>`).
     pub telemetry_name: Option<String>,
+    /// Optional `CHSNAP01` snapshot file path or HTTP(S) URL (`.chsnap` or `.chsnap.zst`)
+    /// used to fast-bootstrap an empty database before joining live consensus.
+    pub bootstrap_snapshot: Option<String>,
     /// Print help (`--help` / `-h`).
     pub help: bool,
     /// Print version (`--version`).
@@ -156,6 +159,18 @@ impl CliArgs {
                 s if s.starts_with("--telemetry-name=") => {
                     parsed.telemetry_name = Some(s["--telemetry-name=".len()..].to_owned());
                 }
+                "--bootstrap-snapshot" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config(
+                            "missing path or URL after --bootstrap-snapshot".to_owned(),
+                        )
+                    })?;
+                    parsed.bootstrap_snapshot = Some(val);
+                }
+                s if s.starts_with("--bootstrap-snapshot=") => {
+                    parsed.bootstrap_snapshot =
+                        Some(s["--bootstrap-snapshot=".len()..].to_owned());
+                }
                 "--help" | "-h" => parsed.help = true,
                 "--version" => parsed.version = true,
                 other => {
@@ -191,6 +206,7 @@ impl CliArgs {
          \x20 --telemetry       Opt-in anonymous performance telemetry to Challenger Fleet\n\
          \x20 --telemetry-url U Custom fleet telemetry endpoint URL (implies --telemetry)\n\
          \x20 --telemetry-name  Optional public label on the Challenger Fleet timing sheet\n\
+         \x20 --bootstrap-snapshot S  Fast-bootstrap empty DB from a verified CHSNAP01 file/URL\n\
          \x20 --init [DIR]      Alias for `xrpl-validator init --dir <DIR>`\n\
          \x20 -h, --help        Show this help\n\
          \x20 --version         Show version\n"

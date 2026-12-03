@@ -42,7 +42,8 @@ use crate::ledger_store::{
 };
 use crate::rpc::{spawn_rpc_server, RpcRuntimeMetrics};
 use crate::sync::{
-    serve_get_ledger_from_store, CompletedSync, FetchEvent, GetLedgerReply, SyncEngine,
+    serve_get_ledger_from_flat, serve_get_ledger_from_store, CompletedSync, FetchEvent,
+    GetLedgerReply, SyncEngine,
 };
 use crate::telemetry::{
     message_type_wire_name, read_process_memory_bytes, render_prometheus_metrics,
@@ -1428,6 +1429,59 @@ impl NodeRuntime {
                             }
                         });
                         self.inc_tx("mtLEDGER_DATA", 1);
+                    }
+                    GetLedgerReply::OffloadFlat {
+                        hash,
+                        header,
+                        node_ids,
+                        use_v2_3,
+                    } => {
+                        let cookie = req.request_cookie.map(|c| c as u32);
+                        let permit = Arc::clone(&self.get_ledger_semaphore)
+                            .try_acquire_owned()
+                            .ok();
+                        let flat = self.ledger_mgr.flat_state();
+                        match (permit, flat) {
+                            (Some(permit), Some(flat)) => {
+                                let overlay = self.overlay.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let reply = tokio::task::spawn_blocking(move || {
+                                        serve_get_ledger_from_flat(
+                                            flat.as_ref(),
+                                            hash,
+                                            &header,
+                                            &node_ids,
+                                            cookie,
+                                            use_v2_3,
+                                        )
+                                    })
+                                    .await;
+                                    if let Ok(reply) = reply {
+                                        let _ = overlay.send_ledger_data(peer_id, reply).await;
+                                    }
+                                });
+                                self.inc_tx("mtLEDGER_DATA", 1);
+                            }
+                            _ => {
+                                let busy_reply = xrpl_overlay::messages::TMLedgerData {
+                                    ledger_hash: hash,
+                                    ledger_seq: header.ledger_seq,
+                                    info_type: req.itype,
+                                    nodes: Vec::new(),
+                                    request_cookie: cookie,
+                                    error: Some(xrpl_overlay::messages::TMReplyError::ReNoLedger),
+                                };
+                                if self
+                                    .overlay
+                                    .send_ledger_data(peer_id, busy_reply)
+                                    .await
+                                    .is_ok()
+                                {
+                                    self.inc_tx("mtLEDGER_DATA", 1);
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -135,6 +135,29 @@ async fn main() -> ExitCode {
 
     init_tracing(&cli, &cfg);
 
+    if let Some(ref snapshot_src) = cli.bootstrap_snapshot {
+        match xrpl_validator::ops::snapshot::bootstrap_snapshot_into_db(
+            snapshot_src,
+            &cfg.resolved_node_db_path,
+        ) {
+            Ok(Some((seq, hash, count))) => {
+                eprintln!(
+                    "xrpl-validator bootstrap-snapshot: verified & imported ledger #{seq} ({hash}, {count} SLEs)"
+                );
+            }
+            Ok(None) => {
+                eprintln!(
+                    "xrpl-validator bootstrap-snapshot: existing validated.dat found, skipping"
+                );
+            }
+            Err(e) => {
+                eprintln!("xrpl-validator bootstrap-snapshot failed: {e}");
+                error!(error = %e, "bootstrap-snapshot failed");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     let running = match ValidatorNode::start(cfg).await {
         Ok(r) => r,
         Err(e) => {

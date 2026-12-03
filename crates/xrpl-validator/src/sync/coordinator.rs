@@ -59,7 +59,7 @@ fn ext_base_cache_limit_per_shard() -> usize {
     })
 }
 
-fn detect_total_ram_gib() -> u64 {
+pub(crate) fn detect_total_ram_gib() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
