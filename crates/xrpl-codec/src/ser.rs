@@ -141,13 +141,20 @@ fn serialize_value(
     Ok(())
 }
 
+/// Maximum elements permitted in a single binary `STArray` to prevent heap amplification.
+const MAX_ARRAY_ELEMENTS: usize = 4_096;
+
 fn deserialize_object_body(
     input: &mut &[u8],
     expect_terminator: bool,
     depth: usize,
     require_canonical_order: bool,
 ) -> Result<(STObject, bool), CodecError> {
-    let mut obj = STObject::with_capacity(if depth == 0 { 16 } else { 8 });
+    let mut obj = if depth == 0 {
+        STObject::with_capacity(16)
+    } else {
+        STObject::new()
+    };
     let mut prev_sort_key: Option<u32> = None;
 
     while !input.is_empty() {
@@ -290,6 +297,9 @@ fn deserialize_array(
             deserialize_object_body(input, true, depth + 1, require_canonical_order)?;
         if !reached_end {
             return Err(CodecError::MissingTerminator);
+        }
+        if arr.len() >= MAX_ARRAY_ELEMENTS {
+            return Err(CodecError::MaxDepthExceeded);
         }
         arr.push(*elem_field, elem_obj)?;
     }

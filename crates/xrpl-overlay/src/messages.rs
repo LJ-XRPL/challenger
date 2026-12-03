@@ -48,6 +48,24 @@ pub trait ProtoMessage: Sized {
     }
 }
 
+fn check_repeated_cap(len: usize, max: usize, field: &'static str) -> Result<(), OverlayError> {
+    if len >= max {
+        return Err(OverlayError::Protobuf(format!(
+            "repeated field `{field}` exceeds maximum element cap ({max})"
+        )));
+    }
+    Ok(())
+}
+
+/// Hard cap on repeated elements in `TMGetObjectByHash.objects`.
+const MAX_PROTO_OBJECTS: usize = 16_384;
+/// Hard cap on repeated transaction/hash elements in batch/delta/proposal messages.
+const MAX_PROTO_TXS: usize = 4_096;
+/// Hard cap on repeated metadata entries (manifests, endpoints, cluster nodes).
+const MAX_PROTO_META_ITEMS: usize = 1_024;
+/// Hard cap on SHAMap Merkle proof path nodes (max SHAMap depth is 64).
+const MAX_PROTO_PROOF_PATH: usize = 64;
+
 fn missing_field(msg: &'static str, field: &'static str) -> OverlayError {
     OverlayError::Protobuf(format!("{msg}: missing required field `{field}`"))
 }
@@ -456,10 +474,16 @@ impl ProtoMessage for TMProposeSet {
                 }
                 7 => checked_signature = Some(reader.read_bool(wt)?),
                 10 => {
+                    check_repeated_cap(added_transactions.len(), MAX_PROTO_TXS, "addedTransactions")?;
                     added_transactions
                         .push(decode_hash256(reader.read_bytes(wt)?, "addedTransactions")?);
                 }
                 11 => {
+                    check_repeated_cap(
+                        removed_transactions.len(),
+                        MAX_PROTO_TXS,
+                        "removedTransactions",
+                    )?;
                     removed_transactions.push(decode_hash256(
                         reader.read_bytes(wt)?,
                         "removedTransactions",
@@ -714,6 +738,7 @@ impl ProtoMessage for TMTransactions {
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
                 1 => {
+                    check_repeated_cap(transactions.len(), MAX_PROTO_TXS, "transactions")?;
                     let sub = reader.read_bytes(wt)?;
                     transactions.push(TMTransaction::decode_proto(sub)?);
                 }
@@ -946,7 +971,10 @@ impl ProtoMessage for TMGetLedger {
                     ledger_hash = Some(decode_hash256(reader.read_bytes(wt)?, "ledgerHash")?);
                 }
                 4 => ledger_seq = Some(reader.read_varint_u32(wt)?),
-                5 => node_ids.push(decode_node_id_33(reader.read_bytes(wt)?, "nodeIDs")?),
+                5 => {
+                    check_repeated_cap(node_ids.len(), HARD_MAX_REPLY_NODES, "nodeIDs")?;
+                    node_ids.push(decode_node_id_33(reader.read_bytes(wt)?, "nodeIDs")?);
+                }
                 6 => request_cookie = Some(reader.read_varint_u64(wt)?),
                 7 => query_type = Some(TMQueryType::try_from(reader.read_varint_u32(wt)?)?),
                 8 => query_depth = Some(reader.read_varint_u32(wt)?),
@@ -1354,6 +1382,7 @@ impl ProtoMessage for TMLedgerData {
                 2 => ledger_seq = Some(reader.read_varint_u32(wt)?),
                 3 => info_type = Some(TMLedgerInfoType::try_from(reader.read_varint_u32(wt)?)?),
                 4 => {
+                    check_repeated_cap(nodes.len(), HARD_MAX_REPLY_NODES, "nodes")?;
                     let sub = reader.read_bytes(wt)?;
                     nodes.push(TMLedgerNode::decode_proto(sub)?);
                 }
@@ -1429,6 +1458,7 @@ impl ProtoMessage for TMManifests {
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
                 1 => {
+                    check_repeated_cap(list.len(), MAX_PROTO_META_ITEMS, "manifests")?;
                     let sub = reader.read_bytes(wt)?;
                     list.push(TMManifest::decode_proto(sub)?);
                 }
@@ -1500,6 +1530,7 @@ impl ProtoMessage for TMEndpoints {
             match field {
                 1 => version = Some(reader.read_varint_u32(wt)?),
                 3 => {
+                    check_repeated_cap(endpoints_v2.len(), MAX_PROTO_META_ITEMS, "endpoints_v2")?;
                     let sub = reader.read_bytes(wt)?;
                     endpoints_v2.push(TMEndpointV2::decode_proto(sub)?);
                 }
@@ -1860,6 +1891,7 @@ impl ProtoMessage for TMGetObjectByHash {
                 4 => ledger_hash = Some(decode_hash256(reader.read_bytes(wt)?, "ledgerHash")?),
                 5 => fat = Some(reader.read_bool(wt)?),
                 6 => {
+                    check_repeated_cap(objects.len(), MAX_PROTO_OBJECTS, "objects")?;
                     let sub = reader.read_bytes(wt)?;
                     objects.push(TMIndexedObject::decode_proto(sub)?);
                 }
@@ -2134,7 +2166,10 @@ impl ProtoMessage for TMProofPathResponse {
                 2 => ledger_hash = Some(decode_hash256(reader.read_bytes(wt)?, "ledgerHash")?),
                 3 => map_type = Some(TMLedgerMapType::try_from(reader.read_varint_u32(wt)?)?),
                 4 => ledger_header = Some(reader.read_bytes(wt)?.to_vec()),
-                5 => path.push(reader.read_bytes(wt)?.to_vec()),
+                5 => {
+                    check_repeated_cap(path.len(), MAX_PROTO_PROOF_PATH, "path")?;
+                    path.push(reader.read_bytes(wt)?.to_vec());
+                }
                 6 => error = Some(TMReplyError::try_from(reader.read_varint_u32(wt)?)?),
                 _ => reader.skip_field(wt)?,
             }
@@ -2222,7 +2257,10 @@ impl ProtoMessage for TMReplayDeltaResponse {
             match field {
                 1 => ledger_hash = Some(decode_hash256(reader.read_bytes(wt)?, "ledgerHash")?),
                 2 => ledger_header = Some(reader.read_bytes(wt)?.to_vec()),
-                3 => transactions.push(reader.read_bytes(wt)?.to_vec()),
+                3 => {
+                    check_repeated_cap(transactions.len(), MAX_PROTO_TXS, "transactions")?;
+                    transactions.push(reader.read_bytes(wt)?.to_vec());
+                }
                 4 => error = Some(TMReplyError::try_from(reader.read_varint_u32(wt)?)?),
                 _ => reader.skip_field(wt)?,
             }
@@ -2259,7 +2297,10 @@ impl ProtoMessage for TMHaveTransactions {
         let mut hashes = Vec::new();
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
-                1 => hashes.push(decode_hash256(reader.read_bytes(wt)?, "hashes")?),
+                1 => {
+                    check_repeated_cap(hashes.len(), MAX_PROTO_TXS, "hashes")?;
+                    hashes.push(decode_hash256(reader.read_bytes(wt)?, "hashes")?);
+                }
                 _ => reader.skip_field(wt)?,
             }
         }
