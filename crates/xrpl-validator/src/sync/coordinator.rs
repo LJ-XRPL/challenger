@@ -44,7 +44,10 @@ const WORKER_QUEUE: usize = 64;
 const FRONTIER_PER_SHARD: usize = 1024;
 /// Maximum cached `(depth, path, hash)` external-base probe results kept per shard
 /// for the lifetime of a single acquisition.
-const MAX_EXT_BASE_CACHE_PER_SHARD: usize = 65_536;
+///
+/// Sized for multi-day stale Mainnet checkpoints (~1M+ changed SHAMap nodes across 16 shards)
+/// so `shard.frontier()` never hits an O(N^2) `Mutex<FlatState>` re-probe cliff; freed on seal.
+const MAX_EXT_BASE_CACHE_PER_SHARD: usize = 1_048_576;
 
 /// Reads a tree node this process already stores, by hash, as `NodeStore`-prefixed bytes.
 pub(crate) type LocalSource = Arc<dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Send + Sync>;
