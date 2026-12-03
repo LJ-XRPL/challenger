@@ -459,7 +459,7 @@ fn check_rate_limit_at(
 }
 
 fn should_request_header(requested: &mut HashMap<Hash256, Instant>, hash: Hash256) -> bool {
-    const COOLDOWN: Duration = Duration::from_secs(5);
+    const COOLDOWN: Duration = Duration::from_secs(2);
     const CAP: usize = 512;
     let now = Instant::now();
     if requested
@@ -702,6 +702,9 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
     let mut seen_validations: VecDeque<Hash256> = VecDeque::with_capacity(DEDUP_CAPACITY);
     let mut seen_set: HashSet<Hash256> = HashSet::with_capacity(DEDUP_CAPACITY);
     let mut requested_headers: HashMap<Hash256, Instant> = HashMap::new();
+    let mut received_headers: VecDeque<Hash256> = VecDeque::with_capacity(256);
+    let mut received_header_set: HashSet<Hash256> = HashSet::with_capacity(256);
+    let mut header_peer_cursor: usize = 0;
 
     while let Some(event) = event_rx.recv().await {
         match event {
@@ -763,8 +766,16 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
                         // Peek at the ledger hash in the validation so we can fetch its raw header.
                         if let Ok(obj) = deserialize_with_options(&val.validation, false) {
                             if let Some(lh) = obj.get_h256(&sf::LEDGER_HASH) {
-                                if should_request_header(&mut requested_headers, lh) {
-                                    request_ledger_header(&state.overlay, peer_id, lh).await;
+                                if !received_header_set.contains(&lh)
+                                    && should_request_header(&mut requested_headers, lh)
+                                {
+                                    request_ledger_header_fanout(
+                                        &state.overlay,
+                                        peer_id,
+                                        lh,
+                                        &mut header_peer_cursor,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -792,6 +803,15 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
                         if let Some(first) = data.nodes.first() {
                             if let Some((header, raw_118)) = extract_header(&first.nodedata) {
                                 let hash = Hash256(header.hash);
+                                requested_headers.remove(&hash);
+                                if received_header_set.insert(hash) {
+                                    if received_headers.len() >= 256 {
+                                        if let Some(old) = received_headers.pop_front() {
+                                            received_header_set.remove(&old);
+                                        }
+                                    }
+                                    received_headers.push_back(hash);
+                                }
                                 let frame = pack_binary_frame(BIN_TAG_LEDGER_HEADER, raw_118);
                                 state
                                     .record_header(hash, header.ledger_seq, Arc::clone(&frame))
@@ -832,8 +852,16 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
                 }
                 PeerMessage::StatusChange(st) => {
                     if let Some(lh) = st.ledger_hash {
-                        if should_request_header(&mut requested_headers, lh) {
-                            request_ledger_header(&state.overlay, peer_id, lh).await;
+                        if !received_header_set.contains(&lh)
+                            && should_request_header(&mut requested_headers, lh)
+                        {
+                            request_ledger_header_fanout(
+                                &state.overlay,
+                                peer_id,
+                                lh,
+                                &mut header_peer_cursor,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -867,6 +895,39 @@ fn extract_header(raw: &[u8]) -> Option<(LedgerHeader, &[u8])> {
         Some((hdr, &raw[..LEDGER_HEADER_RAW_LEN]))
     } else {
         None
+    }
+}
+
+async fn request_ledger_header_fanout(
+    overlay: &OverlayHandle,
+    preferred: PeerId,
+    ledger_hash: Hash256,
+    cursor: &mut usize,
+) {
+    const FANOUT: usize = 3;
+    let peers = overlay.peers().await;
+    if peers.is_empty() {
+        request_ledger_header(overlay, preferred, ledger_hash).await;
+        return;
+    }
+    let mut targets: Vec<PeerId> = Vec::with_capacity(FANOUT);
+    let len = peers.len();
+    let start = *cursor % len;
+    *cursor = cursor.wrapping_add(1);
+    for i in 0..len {
+        let id = peers[(start + i) % len].id;
+        if targets.len() < FANOUT && !targets.contains(&id) {
+            targets.push(id);
+        }
+        if targets.len() >= FANOUT {
+            break;
+        }
+    }
+    if targets.len() < FANOUT && !targets.contains(&preferred) {
+        targets.push(preferred);
+    }
+    for peer_id in targets {
+        request_ledger_header(overlay, peer_id, ledger_hash).await;
     }
 }
 
