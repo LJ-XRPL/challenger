@@ -455,7 +455,7 @@ launch_node() {
 
   local run_args=(--conf "${cfg_path}")
   if [[ "${NETWORK}" == "local" ]]; then
-    if [[ "${START_GENESIS}" -eq 1 ]] || [[ ! -f "${node_dir}/db/nudb/nodes.log" && ! -f "${node_dir}/db/nudb/validated.dat" && ! -d "${node_dir}/db/nudb/flat_state" ]]; then
+    if [[ "${START_GENESIS}" -eq 1 ]] || [[ ! -f "${node_dir}/db/nudb/nodes.log" && ! -f "${node_dir}/db/nudb/validated.dat" && ! -f "${node_dir}/db/nudb/journal.log" && ! -d "${node_dir}/db/nudb/flat_state" ]]; then
       run_args+=(--start)
     fi
     if [[ "${STANDALONE}" -eq 1 && "${CLUSTER_SIZE}" -eq 1 ]]; then
