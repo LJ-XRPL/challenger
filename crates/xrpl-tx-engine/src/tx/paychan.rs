@@ -393,7 +393,10 @@ impl Transactor for PaymentChannelFund {
         }
 
         let cur_chan_amt = xrp_drops(slep.get_amount(&sf::AMOUNT)).unwrap_or(0);
-        slep.set_amount(sf::AMOUNT, STAmount::xrp(cur_chan_amt + amt_drops)?)?;
+        let Some(new_chan_amt) = cur_chan_amt.checked_add(amt_drops) else {
+            return Ok(TER::TecInternal);
+        };
+        slep.set_amount(sf::AMOUNT, STAmount::xrp(new_chan_amt)?)?;
         ctx.view.update(chan_k.key, slep)?;
 
         sle.set_amount(sf::BALANCE, STAmount::xrp(bal - amt_drops)?)?;

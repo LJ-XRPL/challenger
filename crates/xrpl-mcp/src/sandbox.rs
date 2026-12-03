@@ -18,6 +18,12 @@ use crate::rpc_client::{RpcClient, RpcClientError};
 
 const MAX_SANDBOXES: usize = 32;
 const SANDBOX_TTL: Duration = Duration::from_secs(30 * 60);
+/// Maximum number of accounts that may be funded in a single sandbox `create` call.
+pub const MAX_FUND_ACCOUNTS: usize = 16;
+/// Maximum number of transactions that may be executed in a single sandbox `exec` call.
+pub const MAX_EXEC_TXS: usize = 32;
+/// Maximum number of entries cached in [`RpcLazyBacking`].
+pub const MAX_BACKING_CACHE_ENTRIES: usize = 4_096;
 
 /// Lazy read-through [`StateBacking`] that fetches live SLEs from a Challenger/`xrpld` RPC
 /// node at a pinned ledger sequence/hash and caches them in RAM.
@@ -44,7 +50,9 @@ impl RpcLazyBacking {
     /// Pre-populates a raw SLE into the backing cache (useful for offline tests).
     pub fn seed_raw(&self, key: [u8; 32], bytes: Vec<u8>) {
         if let Ok(mut g) = self.cache.write() {
-            g.insert(key, Some(bytes));
+            if g.len() < MAX_BACKING_CACHE_ENTRIES || g.contains_key(&key) {
+                g.insert(key, Some(bytes));
+            }
         }
     }
 }
@@ -80,7 +88,9 @@ impl StateBacking for RpcLazyBacking {
             Err(_) => None,
         };
         if let Ok(mut g) = self.cache.write() {
-            g.insert(*key, fetched.clone());
+            if g.len() < MAX_BACKING_CACHE_ENTRIES || g.contains_key(key) {
+                g.insert(*key, fetched.clone());
+            }
         }
         Ok(fetched)
     }
@@ -520,7 +530,7 @@ struct ForkSandbox {
 /// Manages ephemeral Mainnet-fork sandboxes for multi-step LLM code & strategy execution.
 #[derive(Debug, Default)]
 pub struct SandboxManager {
-    inner: Mutex<HashMap<String, ForkSandbox>>,
+    inner: Mutex<HashMap<String, Arc<Mutex<ForkSandbox>>>>,
 }
 
 impl std::fmt::Debug for ForkSandbox {
@@ -549,19 +559,10 @@ impl SandboxManager {
         fund_accounts: &[(Option<String>, u64)],
         quantum: bool,
     ) -> Result<Value, String> {
-        let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
-        // Evict expired sandboxes first.
-        let now = Instant::now();
-        guard.retain(|_, sb| now.duration_since(sb.last_used) < SANDBOX_TTL);
-        if guard.len() >= MAX_SANDBOXES {
-            // Evict oldest unused sandbox.
-            if let Some(oldest) = guard
-                .iter()
-                .min_by_key(|(_, sb)| sb.last_used)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest);
-            }
+        if fund_accounts.len() > MAX_FUND_ACCOUNTS {
+            return Err(format!(
+                "fund_accounts exceeds maximum of {MAX_FUND_ACCOUNTS} entries per create call"
+            ));
         }
 
         let mut id_bytes = [0u8; 8];
@@ -581,7 +582,7 @@ impl SandboxManager {
             tip.to_fees(),
         );
 
-        let mut funded_summary = Vec::new();
+        let mut funded_summary = Vec::with_capacity(fund_accounts.len());
         for (maybe_addr, xrp_amount) in fund_accounts {
             let acct_id = match maybe_addr {
                 Some(addr) => AccountId::from_base58(addr)
@@ -629,19 +630,43 @@ impl SandboxManager {
             "funded_accounts": funded_summary,
         });
 
-        guard.insert(
-            id.clone(),
-            ForkSandbox {
-                id,
-                tip,
-                backing,
-                view,
-                tx_count: 0,
-                closed_ledgers: 0,
-                created_at: now,
-                last_used: now,
-            },
-        );
+        let now = Instant::now();
+        let sandbox = Arc::new(Mutex::new(ForkSandbox {
+            id: id.clone(),
+            tip,
+            backing,
+            view,
+            tx_count: 0,
+            closed_ledgers: 0,
+            created_at: now,
+            last_used: now,
+        }));
+
+        let evicted = {
+            let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
+            // Evict expired sandboxes first (skip any actively locked sandbox).
+            guard.retain(|_, sb| {
+                sb.try_lock()
+                    .map(|g| now.duration_since(g.last_used) < SANDBOX_TTL)
+                    .unwrap_or(true)
+            });
+            let evicted = if guard.len() >= MAX_SANDBOXES {
+                // Evict oldest unused sandbox.
+                let oldest = guard
+                    .iter()
+                    .filter_map(|(k, sb)| sb.try_lock().ok().map(|g| (k.clone(), g.last_used)))
+                    .min_by_key(|(_, last_used)| *last_used)
+                    .map(|(k, _)| k)
+                    .or_else(|| guard.keys().next().cloned());
+                oldest.and_then(|k| guard.remove(&k))
+            } else {
+                None
+            };
+            guard.insert(id, sandbox);
+            evicted
+        };
+        drop(evicted);
+
         Ok(resp)
     }
 
@@ -652,10 +677,19 @@ impl SandboxManager {
         txs: &[Value],
         advance_ledger: bool,
     ) -> Result<Value, String> {
-        let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
-        let sb = guard
-            .get_mut(sandbox_id)
-            .ok_or_else(|| format!("sandbox `{sandbox_id}` not found or expired"))?;
+        if txs.len() > MAX_EXEC_TXS {
+            return Err(format!(
+                "txs exceeds maximum of {MAX_EXEC_TXS} entries per exec call"
+            ));
+        }
+        let sb_arc = {
+            let guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
+            guard
+                .get(sandbox_id)
+                .cloned()
+                .ok_or_else(|| format!("sandbox `{sandbox_id}` not found or expired"))?
+        };
+        let mut sb = sb_arc.lock().map_err(|_| "sandbox lock poisoned")?;
         sb.last_used = Instant::now();
 
         let engine = TransactionEngine::new();
@@ -728,10 +762,14 @@ impl SandboxManager {
 
     /// Inspects an account inside the sandbox, comparing forked state vs live Mainnet baseline.
     pub fn inspect(&self, sandbox_id: &str, account: &str) -> Result<Value, String> {
-        let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
-        let sb = guard
-            .get_mut(sandbox_id)
-            .ok_or_else(|| format!("sandbox `{sandbox_id}` not found or expired"))?;
+        let sb_arc = {
+            let guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
+            guard
+                .get(sandbox_id)
+                .cloned()
+                .ok_or_else(|| format!("sandbox `{sandbox_id}` not found or expired"))?
+        };
+        let mut sb = sb_arc.lock().map_err(|_| "sandbox lock poisoned")?;
         sb.last_used = Instant::now();
 
         let acct_id = AccountId::from_base58(account)
@@ -778,8 +816,12 @@ impl SandboxManager {
 
     /// Drops a sandbox immediately, freeing its in-memory state.
     pub fn drop_sandbox(&self, sandbox_id: &str) -> Result<Value, String> {
-        let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
-        let existed = guard.remove(sandbox_id).is_some();
+        let removed = {
+            let mut guard = self.inner.lock().map_err(|_| "sandbox lock poisoned")?;
+            guard.remove(sandbox_id)
+        };
+        let existed = removed.is_some();
+        drop(removed);
         Ok(json!({
             "sandbox_id": sandbox_id,
             "dropped": existed,

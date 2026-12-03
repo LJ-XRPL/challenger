@@ -145,11 +145,15 @@ impl Quality {
     #[must_use]
     pub fn round(self, digits: u8) -> Self {
         let idx = usize::from(digits).min(16);
-        let exponent = self.0 >> 56;
+        let mut exponent = self.0 >> 56;
         let mut mantissa = self.0 & 0x00ff_ffff_ffff_ffff;
         let m = K_TICK_MOD[idx];
         mantissa = mantissa.saturating_add(m - 1);
         mantissa -= mantissa % m;
+        if mantissa >= 10_000_000_000_000_000 {
+            mantissa /= 10;
+            exponent += 1;
+        }
         Self((exponent << 56) | mantissa)
     }
 

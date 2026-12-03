@@ -738,9 +738,15 @@ impl Number {
                         rounding,
                     )
                 } else {
-                    // Opposite sign tiny remainder: scale sum*10 - sign
-                    let adj = sum * 10 + b_r.signum();
-                    Self::from_i128_with_exp(adj, target_exp - 1, rounding)
+                    // Opposite sign tiny remainder: exact decrement + guard without scaling `sum * 10`
+                    let guard = classify_rem(div_b as u128 - b_r.unsigned_abs(), div_b as u128);
+                    Self::from_u128_parts(
+                        sum.unsigned_abs() - 1,
+                        target_exp,
+                        sum_neg,
+                        guard,
+                        rounding,
+                    )
                 }
             }
         }
@@ -2189,5 +2195,48 @@ mod tests {
             1_060
         );
         assert_eq!(p19, min_p);
+    }
+
+    #[test]
+    fn add_round_delta_20_21_large_mantissa_opposite_sign_no_overflow() {
+        // |a.mantissa| = 9_000_000_000_000_000_000 exceeds i128::MAX / (10^20) (~1.70e18),
+        // which previously overflowed `sum * 10` when delta in {20, 21} and signs differed.
+        let a_pos = Number::new(9_000_000_000_000_000_000, 0).unwrap();
+        let a_neg = Number::new(-9_000_000_000_000_000_000, 0).unwrap();
+
+        for exp in [-20_i32, -21_i32] {
+            // Non-zero remainder after dividing by 10^(delta - 19): b.mantissa = 1_000_000_000_000_000_003
+            let b_neg = Number::new(-1_000_000_000_000_000_003, exp).unwrap();
+            let b_pos = Number::new(1_000_000_000_000_000_003, exp).unwrap();
+
+            for mode in [
+                RoundingMode::ToNearest,
+                RoundingMode::TowardsZero,
+                RoundingMode::Downward,
+                RoundingMode::Upward,
+            ] {
+                let r1 = a_pos.add_round(b_neg, mode).unwrap();
+                let r2 = a_neg.add_round(b_pos, mode).unwrap();
+                assert!(!r1.is_negative());
+                assert!(r2.is_negative());
+                assert_eq!(r1.exponent(), 0);
+                assert_eq!(r2.exponent(), 0);
+                // Result must be within 1 ULP of a_pos / a_neg
+                assert!(
+                    (r1.mantissa() - a_pos.mantissa()).abs() <= 1,
+                    "exp={exp} mode={mode:?} r1={r1:?}"
+                );
+                assert!(
+                    (r2.mantissa() - a_neg.mantissa()).abs() <= 1,
+                    "exp={exp} mode={mode:?} r2={r2:?}"
+                );
+            }
+
+            // Downward on positive minus tiny must subtract 1 ULP; Upward on negative plus tiny must add 1 ULP
+            let down = a_pos.add_round(b_neg, RoundingMode::Downward).unwrap();
+            assert_eq!(down.mantissa(), 8_999_999_999_999_999_999);
+            let up = a_neg.add_round(b_pos, RoundingMode::Upward).unwrap();
+            assert_eq!(up.mantissa(), -8_999_999_999_999_999_999);
+        }
     }
 }

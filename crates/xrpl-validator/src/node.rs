@@ -400,7 +400,9 @@ impl ValidatorNode {
             telemetry_tx,
             validated_tip_tx,
             rpc_metrics,
-            last_telemetry_publish: Instant::now() - Duration::from_secs(10),
+            last_telemetry_publish: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             last_endpoints_gossip: Instant::now(),
             open_started: Instant::now(),
             establish_started: None,
@@ -3366,7 +3368,9 @@ mod tests {
             telemetry_tx,
             validated_tip_tx,
             rpc_metrics,
-            last_telemetry_publish: Instant::now() - Duration::from_secs(10),
+            last_telemetry_publish: Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
             last_endpoints_gossip: Instant::now(),
             open_started: Instant::now(),
             establish_started: None,

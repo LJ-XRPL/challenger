@@ -2,56 +2,71 @@
 //! and OAuth 2.1 Protected Resource metadata for Claude.ai, ChatGPT Connectors, and Custom GPTs.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::mcp::{tool_definitions, McpServer, MCP_PROTOCOL_VERSION};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 128;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serves Streamable HTTP MCP + OpenAPI 3.1 on `bind_addr`.
 pub async fn serve_http(bind_addr: SocketAddr, server: McpServer) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "challenger-mcp HTTP server listening");
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         let (stream, _peer) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+            tracing::warn!(
+                limit = MAX_CONCURRENT_CONNS,
+                "HTTP connection limit reached; dropping excess connection"
+            );
+            drop(stream);
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let srv = server.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_conn(stream, srv).await;
         });
     }
 }
 
-async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Result<()> {
+enum ReadOutcome {
+    Eof,
+    HeadersTooLarge,
+    PayloadTooLarge,
+    Request {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+    },
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcome> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
     let header_end = loop {
-        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut tmp))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout"))??;
+        let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Ok(());
+            return Ok(ReadOutcome::Eof);
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
         if buf.len() > 64 * 1024 {
-            write_response(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                "application/json",
-                br#"{"error":"headers_too_large"}"#,
-            )
-            .await?;
-            return Ok(());
+            return Ok(ReadOutcome::HeadersTooLarge);
         }
     };
 
@@ -75,28 +90,59 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
         (method, path, content_len)
     };
     if content_len > MAX_BODY_BYTES {
-        write_response(
-            &mut stream,
-            413,
-            "Payload Too Large",
-            "application/json",
-            br#"{"error":"payload_too_large"}"#,
-        )
-        .await?;
-        return Ok(());
+        return Ok(ReadOutcome::PayloadTooLarge);
     }
 
     let body_start = header_end + 4;
-    while buf.len() < body_start + content_len {
-        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut tmp))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "body timeout"))??;
+    let target_len = body_start.saturating_add(content_len);
+    while buf.len() < target_len {
+        let n = stream.read(&mut tmp).await?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    let body = &buf[body_start..buf.len().min(body_start + content_len)];
+    let body_end = buf.len().min(target_len);
+    let body = buf[body_start..body_end].to_vec();
+    Ok(ReadOutcome::Request { method, path, body })
+}
+
+async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Result<()> {
+    let (method, path, body) =
+        match tokio::time::timeout(IO_TIMEOUT, read_http_request(&mut stream)).await {
+            Ok(Ok(ReadOutcome::Request { method, path, body })) => (method, path, body),
+            Ok(Ok(ReadOutcome::Eof)) => return Ok(()),
+            Ok(Ok(ReadOutcome::HeadersTooLarge)) => {
+                write_response(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "application/json",
+                    br#"{"error":"headers_too_large"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Ok(ReadOutcome::PayloadTooLarge)) => {
+                write_response(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    "application/json",
+                    br#"{"error":"payload_too_large"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "request read timeout",
+                ));
+            }
+        };
+    let body = body.as_slice();
 
     if method == "OPTIONS" {
         write_cors_preflight(&mut stream).await?;
@@ -308,8 +354,12 @@ async fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
         "Content-Length: 0\r\n",
         "Connection: close\r\n\r\n"
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))?
 }
 
 async fn write_response(
@@ -330,9 +380,13 @@ async fn write_response(
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
-    stream.flush().await
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))?
 }

@@ -445,10 +445,15 @@ fn send_payments(
         } else {
             debit = match debit {
                 // Both XRP legs fit in i64 even when the sender can't pay.
-                STAmount::Xrp { drops, .. } => STAmount::Xrp {
-                    drops: drops + amount.mantissa(),
-                    negative: false,
-                },
+                STAmount::Xrp { drops, .. } => {
+                    let Some(new_drops) = drops.checked_add(amount.mantissa()) else {
+                        return Ok(TER::TecInternal);
+                    };
+                    STAmount::Xrp {
+                        drops: new_drops,
+                        negative: false,
+                    }
+                }
                 _ => debit.add(&amount)?,
             };
             &issuer

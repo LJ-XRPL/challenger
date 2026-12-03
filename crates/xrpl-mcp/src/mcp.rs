@@ -3,18 +3,25 @@
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::rpc_client::RpcClient;
-use crate::sandbox::{fetch_live_tip, prepare_tx_sync, simulate_tx_sync, LiveTip, SandboxManager};
+use crate::sandbox::{
+    fetch_live_tip, prepare_tx_sync, simulate_tx_sync, LiveTip, SandboxManager, MAX_EXEC_TXS,
+    MAX_FUND_ACCOUNTS,
+};
 
 /// Supported MCP protocol version.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+const MAX_BLOCKING_OPS: usize = 16;
 
 /// Shared state backing both stdio and Streamable HTTP MCP transports.
 #[derive(Debug, Clone)]
 pub struct McpServer {
     rpc: Option<RpcClient>,
     sandboxes: Arc<SandboxManager>,
+    blocking_semaphore: Arc<Semaphore>,
     public_url: String,
 }
 
@@ -25,6 +32,7 @@ impl McpServer {
         Self {
             rpc,
             sandboxes: Arc::new(SandboxManager::new()),
+            blocking_semaphore: Arc::new(Semaphore::new(MAX_BLOCKING_OPS)),
             public_url,
         }
     }
@@ -120,7 +128,7 @@ impl McpServer {
             "xrpl_sandbox_create" => self.tool_sandbox_create(args).await,
             "xrpl_sandbox_exec" => self.tool_sandbox_exec(args).await,
             "xrpl_sandbox_inspect" => self.tool_sandbox_inspect(args).await,
-            "xrpl_sandbox_drop" => self.tool_sandbox_drop(args),
+            "xrpl_sandbox_drop" => self.tool_sandbox_drop(args).await,
             "xrpl_prepare_tx" => self.tool_prepare_tx(args).await,
             _ => Err(format!("unknown tool `{name}`")),
         }
@@ -314,6 +322,26 @@ impl McpServer {
         LiveTip::default()
     }
 
+    async fn run_blocking<F, T>(&self, label: &'static str, f: F) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = Arc::clone(&self.blocking_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| {
+                format!(
+                    "server busy: too many concurrent blocking operations (limit {MAX_BLOCKING_OPS})"
+                )
+            })?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|e| format!("{label} task join error: {e}"))?
+    }
+
     async fn tool_simulate_tx(&self, args: &Value) -> Result<Value, String> {
         let tx_json = args
             .get("tx_json")
@@ -321,15 +349,20 @@ impl McpServer {
             .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
         let tip = self.resolve_tip().await;
         let rpc = self.rpc.clone();
-        tokio::task::spawn_blocking(move || simulate_tx_sync(rpc, &tip, &tx_json, None))
-            .await
-            .map_err(|e| format!("simulation task join error: {e}"))?
+        self.run_blocking("simulation", move || {
+            simulate_tx_sync(rpc, &tip, &tx_json, None)
+        })
+        .await
     }
 
     async fn tool_sandbox_create(&self, args: &Value) -> Result<Value, String> {
-        let tip = self.resolve_tip().await;
         let mut fund_accounts = Vec::new();
         if let Some(arr) = args.get("fund_accounts").and_then(Value::as_array) {
+            if arr.len() > MAX_FUND_ACCOUNTS {
+                return Err(format!(
+                    "fund_accounts exceeds maximum of {MAX_FUND_ACCOUNTS} entries per create call"
+                ));
+            }
             for item in arr {
                 let addr = item
                     .get("account")
@@ -343,11 +376,13 @@ impl McpServer {
             .get("quantum")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let tip = self.resolve_tip().await;
         let sandboxes = Arc::clone(&self.sandboxes);
         let rpc = self.rpc.clone();
-        tokio::task::spawn_blocking(move || sandboxes.create(rpc, tip, &fund_accounts, quantum))
-            .await
-            .map_err(|e| format!("sandbox create join error: {e}"))?
+        self.run_blocking("sandbox create", move || {
+            sandboxes.create(rpc, tip, &fund_accounts, quantum)
+        })
+        .await
     }
 
     async fn tool_sandbox_exec(&self, args: &Value) -> Result<Value, String> {
@@ -357,6 +392,11 @@ impl McpServer {
             .ok_or_else(|| "missing required parameter `sandbox_id`".to_owned())?
             .to_owned();
         let txs = if let Some(arr) = args.get("txs").and_then(Value::as_array) {
+            if arr.len() > MAX_EXEC_TXS {
+                return Err(format!(
+                    "txs exceeds maximum of {MAX_EXEC_TXS} entries per exec call"
+                ));
+            }
             arr.clone()
         } else if let Some(single) = args.get("tx_json") {
             vec![single.clone()]
@@ -368,9 +408,10 @@ impl McpServer {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let sandboxes = Arc::clone(&self.sandboxes);
-        tokio::task::spawn_blocking(move || sandboxes.exec(&sandbox_id, &txs, advance_ledger))
-            .await
-            .map_err(|e| format!("sandbox exec join error: {e}"))?
+        self.run_blocking("sandbox exec", move || {
+            sandboxes.exec(&sandbox_id, &txs, advance_ledger)
+        })
+        .await
     }
 
     async fn tool_sandbox_inspect(&self, args: &Value) -> Result<Value, String> {
@@ -385,17 +426,21 @@ impl McpServer {
             .ok_or_else(|| "missing required parameter `account`".to_owned())?
             .to_owned();
         let sandboxes = Arc::clone(&self.sandboxes);
-        tokio::task::spawn_blocking(move || sandboxes.inspect(&sandbox_id, &account))
-            .await
-            .map_err(|e| format!("sandbox inspect join error: {e}"))?
+        self.run_blocking("sandbox inspect", move || {
+            sandboxes.inspect(&sandbox_id, &account)
+        })
+        .await
     }
 
-    fn tool_sandbox_drop(&self, args: &Value) -> Result<Value, String> {
+    async fn tool_sandbox_drop(&self, args: &Value) -> Result<Value, String> {
         let sandbox_id = args
             .get("sandbox_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| "missing required parameter `sandbox_id`".to_owned())?;
-        self.sandboxes.drop_sandbox(sandbox_id)
+            .ok_or_else(|| "missing required parameter `sandbox_id`".to_owned())?
+            .to_owned();
+        let sandboxes = Arc::clone(&self.sandboxes);
+        self.run_blocking("sandbox drop", move || sandboxes.drop_sandbox(&sandbox_id))
+            .await
     }
 
     async fn tool_prepare_tx(&self, args: &Value) -> Result<Value, String> {
@@ -405,9 +450,10 @@ impl McpServer {
             .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
         let tip = self.resolve_tip().await;
         let rpc = self.rpc.clone();
-        tokio::task::spawn_blocking(move || prepare_tx_sync(rpc, &tip, &tx_json, None))
-            .await
-            .map_err(|e| format!("prepare_tx task join error: {e}"))?
+        self.run_blocking("prepare_tx", move || {
+            prepare_tx_sync(rpc, &tip, &tx_json, None)
+        })
+        .await
     }
 
     async fn handle_resource_read(&self, params: &Value) -> Result<Value, (i32, String)> {

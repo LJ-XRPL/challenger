@@ -144,11 +144,11 @@ fn mpt_id_issuer(mpt_id: &[u8; 24]) -> Option<AccountId> {
 /// `soeDEFAULT` on `ltMPTOKEN`, so a wrapped 0 makes it absent, as rippled's proxy assign does.
 fn increment_confidential_version(sle: &mut STObject) -> Result<(), xrpl_codec::CodecError> {
     let current = sle.get_u32(&sf::CONFIDENTIAL_BALANCE_VERSION).unwrap_or(0);
-    if current == u32::MAX {
+    if let Some(next) = current.checked_add(1) {
+        sle.set_u32(sf::CONFIDENTIAL_BALANCE_VERSION, next)
+    } else {
         sle.remove(&sf::CONFIDENTIAL_BALANCE_VERSION);
         Ok(())
-    } else {
-        sle.set_u32(sf::CONFIDENTIAL_BALANCE_VERSION, current + 1)
     }
 }
 

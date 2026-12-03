@@ -19,7 +19,11 @@ mod tests {
 
     use crate::http::build_openapi_spec;
     use crate::mcp::{McpServer, MCP_PROTOCOL_VERSION};
-    use crate::sandbox::{prepare_tx_sync, simulate_tx_sync, LiveTip, SandboxManager};
+    use crate::sandbox::{
+        prepare_tx_sync, simulate_tx_sync, LiveTip, RpcLazyBacking, SandboxManager,
+        MAX_BACKING_CACHE_ENTRIES, MAX_EXEC_TXS, MAX_FUND_ACCOUNTS,
+    };
+    use xrpl_tx_engine::StateBacking;
 
     const ALICE: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
     const BOB: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
@@ -154,5 +158,66 @@ mod tests {
             .as_object()
             .unwrap()
             .contains_key("/tools/xrpl_sandbox_create"));
+    }
+
+    #[test]
+    fn sandbox_rejects_excessive_fund_accounts_and_txs() {
+        let mgr = SandboxManager::new();
+        let too_many_accounts: Vec<(Option<String>, u64)> =
+            (0..=MAX_FUND_ACCOUNTS).map(|_| (None, 10)).collect();
+        let err = mgr
+            .create(None, LiveTip::default(), &too_many_accounts, false)
+            .unwrap_err();
+        assert!(err.contains("fund_accounts exceeds maximum"));
+
+        let created = mgr
+            .create(None, LiveTip::default(), &[(Some(ALICE.to_owned()), 500)], false)
+            .unwrap();
+        let id = created["sandbox_id"].as_str().unwrap().to_owned();
+
+        let too_many_txs: Vec<serde_json::Value> = (0..=MAX_EXEC_TXS)
+            .map(|_| {
+                json!({
+                    "TransactionType": "Payment",
+                    "Account": ALICE,
+                    "Destination": BOB,
+                    "Amount": "1000"
+                })
+            })
+            .collect();
+        let err = mgr.exec(&id, &too_many_txs, false).unwrap_err();
+        assert!(err.contains("txs exceeds maximum"));
+    }
+
+    #[test]
+    fn rpc_lazy_backing_cache_respects_cap() {
+        let backing = RpcLazyBacking::new(None, 1, [0u8; 32]);
+        for i in 0..(MAX_BACKING_CACHE_ENTRIES + 50) {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            backing.seed_raw(key, vec![1, 2, 3]);
+        }
+        let mut first_key = [0u8; 32];
+        first_key[..8].copy_from_slice(&0u64.to_be_bytes());
+        assert_eq!(backing.get(&first_key).unwrap(), Some(vec![1, 2, 3]));
+
+        let mut overflow_key = [0u8; 32];
+        overflow_key[..8].copy_from_slice(&(MAX_BACKING_CACHE_ENTRIES as u64).to_be_bytes());
+        assert_eq!(backing.get(&overflow_key).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn mcp_sandbox_create_and_drop_via_call_tool() {
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+        let created = srv
+            .call_tool("xrpl_sandbox_create", &json!({}))
+            .await
+            .unwrap();
+        let id = created["sandbox_id"].as_str().unwrap().to_owned();
+        let dropped = srv
+            .call_tool("xrpl_sandbox_drop", &json!({ "sandbox_id": id }))
+            .await
+            .unwrap();
+        assert_eq!(dropped["dropped"], true);
     }
 }

@@ -42,7 +42,10 @@ fn check_inner_sig_fields(obj: &STObject) -> TER {
     TER::TesSuccess
 }
 
-fn calculate_base_fee_impl(view: &dyn ReadView, tx: &STObject) -> Option<u64> {
+fn calculate_base_fee_impl(view: &dyn ReadView, tx: &STObject, flags: ApplyFlags) -> Option<u64> {
+    if flags.contains(ApplyFlags::BATCH) {
+        return None;
+    }
     let max_amount = i64::MAX as u64;
     let base = view.fees().base_drops;
     let base_fee = default_base_fee(view, tx);
@@ -54,7 +57,16 @@ fn calculate_base_fee_impl(view: &dyn ReadView, tx: &STObject) -> Option<u64> {
     let batch_id = transaction_id(tx).unwrap_or_default();
     let mut txn_fees: u64 = 0;
     if let Some(raw_txns) = tx.get_array(&sf::RAW_TRANSACTIONS) {
+        if raw_txns.len() > K_MAX_BATCH_TX_COUNT {
+            return None;
+        }
         for (_wrapper, inner_tx) in raw_txns.iter() {
+            let inner_tt = inner_tx
+                .get_u16(&sf::TRANSACTION_TYPE)
+                .and_then(TransactionType::from_u16);
+            if inner_tt == Some(TransactionType::Batch) {
+                return None;
+            }
             let inner_fee =
                 calculate_base_fee_tx(view, inner_tx, ApplyFlags::BATCH, Some(batch_id));
             if txn_fees > max_amount.checked_sub(inner_fee)? {
@@ -174,7 +186,7 @@ impl Transactor for Batch {
     }
 
     fn calculate_base_fee(&self, ctx: &PreclaimContext<'_>) -> u64 {
-        calculate_base_fee_impl(ctx.view, ctx.tx).unwrap_or(u64::MAX)
+        calculate_base_fee_impl(ctx.view, ctx.tx, ctx.flags).unwrap_or(u64::MAX)
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
@@ -451,7 +463,7 @@ impl Transactor for Batch {
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
-        if calculate_base_fee_impl(ctx.view, ctx.tx).is_none() {
+        if calculate_base_fee_impl(ctx.view, ctx.tx, ctx.flags).is_none() {
             return TER::TelInsufFeeP;
         }
         match check_batch_sign(ctx) {
@@ -464,5 +476,57 @@ impl Transactor for Batch {
         // Inner batch transactions are executed by `tx::apply_batch_transactions`
         // immediately after the outer `Batch` commits `tesSUCCESS`.
         Ok(TER::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+    use crate::view::OpenView;
+
+    fn make_batch_tx(raw_txns: Vec<(xrpl_codec::SField, STObject)>) -> STObject {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch as u16)
+            .unwrap();
+        tx.set_array(sf::RAW_TRANSACTIONS, xrpl_codec::STArray(raw_txns))
+            .unwrap();
+        tx
+    }
+
+    #[test]
+    fn calculate_base_fee_rejects_oversized_and_nested_batch() {
+        let view = OpenView::genesis(Rules::empty(), FeeSettings::default(), true);
+
+        // 1. Oversized RAW_TRANSACTIONS (> K_MAX_BATCH_TX_COUNT) returns None
+        let mut inner_pay = STObject::new();
+        inner_pay
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        let oversized = vec![(sf::RAW_TRANSACTION, inner_pay.clone()); K_MAX_BATCH_TX_COUNT + 1];
+        let oversized_batch = make_batch_tx(oversized);
+        assert_eq!(
+            calculate_base_fee_impl(&view, &oversized_batch, ApplyFlags::NONE),
+            None
+        );
+
+        // 2. Nested Batch (deeply nested) returns None without stack overflow
+        let mut nested = make_batch_tx(vec![(sf::RAW_TRANSACTION, inner_pay)]);
+        for _ in 0..32 {
+            nested = make_batch_tx(vec![(sf::RAW_TRANSACTION, nested)]);
+        }
+        assert_eq!(
+            calculate_base_fee_impl(&view, &nested, ApplyFlags::NONE),
+            None
+        );
+
+        // 3. Direct call with ApplyFlags::BATCH returns None
+        let valid_batch = make_batch_tx(vec![]);
+        assert_eq!(
+            calculate_base_fee_impl(&view, &valid_batch, ApplyFlags::BATCH),
+            None
+        );
+        assert!(calculate_base_fee_impl(&view, &valid_batch, ApplyFlags::NONE).is_some());
     }
 }
