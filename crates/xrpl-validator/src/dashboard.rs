@@ -16,7 +16,7 @@ pub const DASHBOARD_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#141414">
 <meta name="description" content="Challenger — Rust XRP Ledger validator operator dashboard and live consensus telemetry.">
 <meta property="og:title" content="Challenger — Rust XRPL Validator">
@@ -42,15 +42,6 @@ pub const DASHBOARD_HTML: &str = r##"<!doctype html>
   --hair:rgba(240,243,247,.12); --hair-2:rgba(240,243,247,.22);
   --ease:cubic-bezier(.2,.7,.2,1);
   --side:248px;
-}
-[data-theme="light"]{
-  --white:#FFFFFF; --black:#141414;
-  --gray-100:#F0F3F7; --gray-200:#E6EAF0; --gray-300:#CAD4DF; --gray-400:#8A919A; --gray-500:#72777E;
-  --green-100:#EAFCF1; --green-200:#70EE97; --green-300:#21E46B; --green-400:#0DAA3E; --green-500:#078139;
-  --lilac-100:#F2EDFF; --lilac-400:#7649E3; --red-100:#FDECE7; --red-400:#DA4518; --red-500:#A22514;
-  --yellow-100:#F3F1EB; --yellow-400:#D4C02D; --blue-100:#EDF4FF; --blue-500:#0A4DC0;
-  --ink:#202326; --ink-2:#3b3e42; --on-accent:#141414;
-  --hair:rgba(20,20,20,.10); --hair-2:rgba(20,20,20,.16);
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html{-webkit-text-size-adjust:100%}
@@ -86,13 +77,13 @@ code,kbd,.mono,.addr{font-family:var(--mono);font-size:var(--fs-small);font-weig
 .side__foot .who span{display:block;color:var(--gray-500);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 .main{min-width:0;min-height:0;height:100%;display:flex;flex-direction:column}
-.top{position:relative;z-index:20;background:var(--white);border-bottom:1px solid var(--hair);min-height:52px;display:flex;align-items:center;gap:10px;padding:8px 32px;flex-wrap:wrap}
-.top .searchbox{flex:1 1 160px;max-width:440px;min-width:0}
-.top input[type=search]{width:100%;height:44px;padding:0 14px;border:1px solid var(--hair-2);border-radius:999px;background:var(--gray-100);font-size:var(--fs-small)}
+.top{position:relative;z-index:20;background:var(--white);border-bottom:1px solid var(--hair);min-height:52px;display:flex;align-items:center;gap:12px;padding:8px 28px;flex-wrap:nowrap}
+.top .searchbox{flex:1 1 200px;max-width:380px;min-width:140px}
+.top input[type=search]{width:100%;height:34px;padding:0 14px;border:1px solid var(--hair-2);border-radius:999px;background:var(--gray-100);font-size:var(--fs-small)}
 .top input[type=search]:focus{background-color:var(--white);outline:2px solid var(--black);outline-offset:0;border-color:transparent}
 .top .menu{display:none}
-.top__right{margin-left:auto;display:flex;align-items:center;gap:10px;font-size:var(--fs-small);color:var(--gray-500);flex-wrap:wrap}
-.livepill{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px;border-radius:999px;border:1px solid var(--hair-2);color:var(--ink-2);white-space:nowrap}
+.top__right{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:var(--fs-small);color:var(--gray-500);flex-shrink:0;flex-wrap:nowrap}
+.livepill{display:inline-flex;align-items:center;gap:8px;height:34px;padding:0 12px;border-radius:999px;border:1px solid var(--hair-2);color:var(--ink-2);white-space:nowrap}
 .livepill i{width:7px;height:7px;border-radius:50%;background:var(--green-400)}
 .livepill.is-err i{background:var(--red-400)}
 .livepill.is-paused i{background:var(--yellow-400)}
@@ -106,7 +97,7 @@ code,kbd,.mono,.addr{font-family:var(--mono);font-size:var(--fs-small);font-weig
 .eyebrow,.small,.meta-line{font-size:var(--fs-small)}
 .eyebrow{color:var(--gray-500)}
 .muted{color:var(--gray-500)}
-.section{margin-top:44px}
+.section{margin-top:44px;content-visibility:auto;contain-intrinsic-size:auto 420px}
 [id]{scroll-margin-top:80px}
 .section-head{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-bottom:14px;flex-wrap:wrap}
 
@@ -118,13 +109,13 @@ code,kbd,.mono,.addr{font-family:var(--mono);font-size:var(--fs-small);font-weig
 .btn--line:hover{border-color:var(--black)}
 .btn--green{background:var(--green-300);color:var(--on-accent)}
 .btn--green:hover{background:var(--green-200)}
-.btn--sm{height:32px;padding:0 12px}
+.btn--sm{height:34px;padding:0 14px}
 .chip{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 11px;border-radius:999px;border:1px solid var(--hair-2);font-size:var(--fs-small);white-space:nowrap;color:var(--ink-2);background:var(--white)}
 .chip:hover{border-color:var(--black)}
 .chip--dark,.chip[aria-pressed="true"]{background:var(--black);color:var(--white);border-color:var(--black);font-weight:600}
 .chip--soft{background:var(--gray-100);border-color:transparent}
-.seg{display:inline-flex;border:1px solid var(--hair-2);border-radius:999px;padding:2px;gap:2px;flex-shrink:0}
-.seg button{height:40px;min-width:44px;padding:0 12px;border-radius:999px;font-size:var(--fs-small);color:var(--ink-2)}
+.seg{display:inline-flex;align-items:center;border:1px solid var(--hair-2);border-radius:999px;padding:2px;gap:2px;flex-shrink:0;height:34px}
+.seg button{height:28px;min-width:40px;padding:0 11px;border-radius:999px;font-size:var(--fs-small);color:var(--ink-2)}
 .seg button[aria-pressed="true"]{background:var(--black);color:var(--white);font-weight:600}
 
 /* ---------- status dots ---------- */
@@ -141,7 +132,6 @@ code,kbd,.mono,.addr{font-family:var(--mono);font-size:var(--fs-small);font-weig
 .card{border:1px solid var(--hair);background:var(--white);padding:20px}
 .card--soft{background:var(--gray-100);border-color:transparent}
 .paper{background-color:var(--green-100);background-image:linear-gradient(rgba(33,228,107,.12) 1px,transparent 1px),linear-gradient(90deg,rgba(33,228,107,.12) 1px,transparent 1px);background-size:24px 24px;background-position:-1px -1px;border:1px solid var(--hair);padding:24px}
-[data-theme="light"] .paper{background-image:linear-gradient(rgba(13,170,62,.16) 1px,transparent 1px),linear-gradient(90deg,rgba(13,170,62,.16) 1px,transparent 1px)}
 .grid{display:grid;gap:16px}
 .g2{grid-template-columns:repeat(2,minmax(0,1fr))}
 .g3{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -195,7 +185,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 .hero-banner .h1{color:#F0F3F7;margin-top:4px;text-shadow:0 2px 16px rgba(0,0,0,.45)}
 .hero-banner .lede{color:#CAD4DF;margin-top:6px;text-shadow:0 1px 10px rgba(0,0,0,.5)}
 .hero-banner .st{color:#E6EAF0}
-.hero-banner .chip--soft{background:rgba(20,20,20,.72);border-color:rgba(240,243,247,.2);color:#E6EAF0;backdrop-filter:blur(6px)}
+.hero-banner .chip--soft{background:rgba(20,20,20,.84);border-color:rgba(240,243,247,.2);color:#E6EAF0}
 .hero-top{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;flex-wrap:wrap;margin-bottom:0}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .empty-msg{padding:18px;border:1px dashed var(--hair-2);color:var(--gray-500);font-size:var(--fs-small)}
@@ -210,7 +200,8 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   .side{position:fixed;inset:0 auto 0 0;width:min(280px,88vw);z-index:60;transform:translateX(-100%);transition:transform .25s var(--ease);height:100dvh}
   body.nav-open .side{transform:none;box-shadow:0 0 0 100vmax rgba(0,0,0,.45)}
   .side nav a{min-height:44px}
-  .top{padding:8px 16px;padding-left:max(16px,env(safe-area-inset-left));padding-right:max(16px,env(safe-area-inset-right))}
+  .top{padding:8px 16px;padding-left:max(16px,env(safe-area-inset-left));padding-right:max(16px,env(safe-area-inset-right));flex-wrap:wrap}
+  .top__right{flex-wrap:wrap}
   .top .menu{display:grid;place-items:center;width:44px;height:44px;margin-left:-8px;flex-shrink:0}
   .content{padding:16px 16px 32px}
 }
@@ -288,8 +279,8 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
 .rt-chart__legend span{display:inline-flex;align-items:center;gap:4px}
 .rt-chart__legend i{width:8px;height:8px;border-radius:2px;display:inline-block}
 .rt-chart canvas{width:100%;height:112px;display:block}
-.tip-pop{position:fixed;z-index:999;max-width:300px;padding:10px 12px;border-radius:8px;border:1px solid var(--hair-2);border-left:3px solid var(--green-400);background:var(--white);color:var(--black);box-shadow:0 12px 32px rgba(0,0,0,.45);pointer-events:none;opacity:0;transform:translateY(4px);transition:opacity .12s var(--ease),transform .12s var(--ease);font-size:12px;line-height:1.45}
-.tip-pop.is-vis{opacity:1;transform:translateY(0)}
+.tip-pop{position:fixed;top:0;left:0;z-index:999;max-width:300px;padding:10px 12px;border-radius:8px;border:1px solid var(--hair-2);border-left:3px solid var(--green-400);background:var(--white);color:var(--black);box-shadow:0 12px 32px rgba(0,0,0,.45);pointer-events:none;opacity:0;will-change:transform,opacity;transition:opacity .12s var(--ease);font-size:12px;line-height:1.45}
+.tip-pop.is-vis{opacity:1}
 .tip-pop__t{font-weight:600;color:var(--green-400);margin-bottom:3px;font-size:12px}
 .tip-pop__b{color:var(--ink-2)}
 [data-tip]{cursor:help}
@@ -346,7 +337,6 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
           <button type="button" data-poll="0">Pause</button>
         </div>
         <button type="button" class="btn btn--line btn--sm" id="refreshBtn">Refresh</button>
-        <button type="button" class="btn btn--line btn--sm" id="themeBtn">Light</button>
       </div>
     </header>
 
@@ -825,24 +815,48 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
     }
   }
+  const canvasSizeObs = typeof ResizeObserver !== "undefined" ? new ResizeObserver(function(entries){
+    entries.forEach(function(entry){
+      const cv = entry.target;
+      const cr = entry.contentRect;
+      if(cr && cr.width > 0 && cr.height > 0){
+        cv._cw = cr.width;
+        cv._ch = cr.height;
+      }
+    });
+  }) : null;
   function drawSeriesCanvas(canvas, seriesList, fillFirst, opts){
     if(!canvas || !canvas.getContext) return;
     opts = opts || {};
     const interactive = !!opts.interactive;
     const win = opts.window || (interactive ? chartWindow : 60);
+    if(canvasSizeObs && !canvas._sized){
+      canvas._sized = true;
+      canvasSizeObs.observe(canvas);
+    }
     if(interactive && canvas.id){
       let st = chartState[canvas.id];
       if(!st){
-        st = chartState[canvas.id] = { hoverX: null, seriesList: seriesList, fillFirst: fillFirst, opts: opts };
+        st = chartState[canvas.id] = { hoverX: null, hoverRaf: 0, seriesList: seriesList, fillFirst: fillFirst, opts: opts };
         canvas.style.cursor = "crosshair";
         canvas.addEventListener("mousemove", function(ev){
           const r = canvas.getBoundingClientRect();
           st.hoverX = ev.clientX - r.left;
-          drawSeriesCanvas(canvas, st.seriesList, st.fillFirst, st.opts);
+          if(!st.hoverRaf){
+            st.hoverRaf = requestAnimationFrame(function(){
+              st.hoverRaf = 0;
+              drawSeriesCanvas(canvas, st.seriesList, st.fillFirst, st.opts);
+            });
+          }
         });
         canvas.addEventListener("mouseleave", function(){
           st.hoverX = null;
-          drawSeriesCanvas(canvas, st.seriesList, st.fillFirst, st.opts);
+          if(!st.hoverRaf){
+            st.hoverRaf = requestAnimationFrame(function(){
+              st.hoverRaf = 0;
+              drawSeriesCanvas(canvas, st.seriesList, st.fillFirst, st.opts);
+            });
+          }
         });
       } else {
         st.seriesList = seriesList;
@@ -851,8 +865,10 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       }
     }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(120, canvas.clientWidth || 300);
-    const h = Math.max(24, canvas.clientHeight || 100);
+    const w = Math.max(120, canvas._cw || canvas.clientWidth || 300);
+    const h = Math.max(24, canvas._ch || canvas.clientHeight || 100);
+    canvas._cw = w;
+    canvas._ch = h;
     if(canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)){
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -1038,13 +1054,27 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     return s.slice(0, head) + "..." + s.slice(-tail);
   }
   function renderKv(container, rows){
-    clearEl(container);
+    let sig = "";
+    for(let i = 0; i < rows.length; i++){
+      sig += rows[i][0] + "\x1f" + rows[i][1] + "\x1e";
+    }
+    if(container._lastSig === sig) return;
+    container._lastSig = sig;
+    const frag = document.createDocumentFragment();
     rows.forEach(function(pair){
-      const dt = el("dt", "", pair[0]);
-      const dd = el("dd", pair[2] ? "mono wrap-break" : "wrap-break", pair[1]);
-      container.appendChild(dt);
-      container.appendChild(dd);
+      frag.appendChild(el("dt", "", pair[0]));
+      frag.appendChild(el("dd", pair[2] ? "mono wrap-break" : "wrap-break", pair[1]));
     });
+    clearEl(container);
+    container.appendChild(frag);
+  }
+  function renderIfChanged(container, sig, buildFn){
+    if(container._lastSig === sig) return;
+    container._lastSig = sig;
+    const frag = document.createDocumentFragment();
+    buildFn(frag);
+    clearEl(container);
+    container.appendChild(frag);
   }
   function filterMatch(text){
     const q = (byId("globalFilter").value || "").trim().toLowerCase();
@@ -1136,66 +1166,75 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       " | min_consensus=" + (thresh.min_consensus_pct || 80) + "% | ct_consensus=" + (thresh.av_ct_consensus_pct || 75) + "%";
 
     const avBar = byId("avalancheBar");
-    clearEl(avBar);
-    (thresh.stages || []).forEach(function(st){
-      const box = el("div", "avalanche-step" + (st.stage === cons.close_time_avalanche_state ? " is-active" : ""));
-      box.setAttribute("data-tip-title", "RCPA Avalanche Stage · " + st.stage);
-      box.setAttribute("data-tip", "Protocol escalation threshold required at this stage (Init 50% -> Mid 65% -> Late 75% -> Stuck 85%). Staying in Init means fast consensus convergence.");
-      box.appendChild(el("div", "small muted", st.stage + " (>= " + st.time_pct + "% time)"));
-      box.appendChild(el("div", "h3", "min " + st.required_pct + "% threshold"));
-      avBar.appendChild(box);
+    const avStages = thresh.stages || [];
+    const avSig = (cons.close_time_avalanche_state || "") + "|" + avStages.length;
+    renderIfChanged(avBar, avSig, function(frag){
+      avStages.forEach(function(st){
+        const box = el("div", "avalanche-step" + (st.stage === cons.close_time_avalanche_state ? " is-active" : ""));
+        box.setAttribute("data-tip-title", "RCPA Avalanche Stage · " + st.stage);
+        box.setAttribute("data-tip", "Protocol escalation threshold required at this stage (Init 50% -> Mid 65% -> Late 75% -> Stuck 85%). Staying in Init means fast consensus convergence.");
+        box.appendChild(el("div", "small muted", st.stage + " (>= " + st.time_pct + "% time)"));
+        box.appendChild(el("div", "h3", "min " + st.required_pct + "% threshold"));
+        frag.appendChild(box);
+      });
     });
 
     const propBody = byId("proposalsBody");
-    clearEl(propBody);
     const props = (cons.proposals || []).filter(function(p){ return filterMatch(p.public_key + " " + p.position); });
-    if(props.length === 0){
-      const tr = el("tr"); const td = el("td", "muted", "No active peer proposals in current round."); td.colSpan = 4; tr.appendChild(td); propBody.appendChild(tr);
-    } else {
-      props.forEach(function(p){
-        const tr = el("tr");
-        tr.appendChild(el("td", "mono", shortHex(p.public_key, 10, 6)));
-        tr.appendChild(el("td", "", p.is_bow_out ? "LEAVE" : String(p.propose_seq)));
-        tr.appendChild(el("td", "", String(p.close_time)));
-        tr.appendChild(el("td", "mono", shortHex(p.position, 10, 8)));
-        propBody.appendChild(tr);
-      });
-    }
+    const propSig = props.map(function(p){ return p.public_key + ":" + p.propose_seq + ":" + p.close_time + ":" + p.position + ":" + (p.is_bow_out ? 1 : 0); }).join("|");
+    renderIfChanged(propBody, propSig, function(frag){
+      if(props.length === 0){
+        const tr = el("tr"); const td = el("td", "muted", "No active peer proposals in current round."); td.colSpan = 4; tr.appendChild(td); frag.appendChild(tr);
+      } else {
+        props.forEach(function(p){
+          const tr = el("tr");
+          tr.appendChild(el("td", "mono", shortHex(p.public_key, 10, 6)));
+          tr.appendChild(el("td", "", p.is_bow_out ? "LEAVE" : String(p.propose_seq)));
+          tr.appendChild(el("td", "", String(p.close_time)));
+          tr.appendChild(el("td", "mono", shortHex(p.position, 10, 8)));
+          frag.appendChild(tr);
+        });
+      }
+    });
 
     const dispBody = byId("disputesBody");
-    clearEl(dispBody);
     const disps = (cons.disputes || []).filter(function(d){ return filterMatch(d.tx_id + " " + d.avalanche_state); });
-    if(disps.length === 0){
-      const tr = el("tr"); const td = el("td", "muted", "No disputed transactions in current round."); td.colSpan = 5; tr.appendChild(td); dispBody.appendChild(tr);
-    } else {
-      disps.forEach(function(d){
-        const tr = el("tr");
-        tr.appendChild(el("td", "mono", shortHex(d.tx_id, 10, 8)));
-        const tdVote = el("td"); tdVote.appendChild(statusSpan(d.our_vote ? "st--on" : "st--bad", d.our_vote ? "YES" : "NO")); tr.appendChild(tdVote);
-        tr.appendChild(el("td", "r", String(d.yays)));
-        tr.appendChild(el("td", "r", String(d.nays)));
-        tr.appendChild(el("td", "", d.avalanche_state + " (" + d.current_vote_counter + ")"));
-        dispBody.appendChild(tr);
-      });
-    }
+    const dispSig = disps.map(function(d){ return d.tx_id + ":" + (d.our_vote ? 1 : 0) + ":" + d.yays + ":" + d.nays + ":" + d.avalanche_state + ":" + d.current_vote_counter; }).join("|");
+    renderIfChanged(dispBody, dispSig, function(frag){
+      if(disps.length === 0){
+        const tr = el("tr"); const td = el("td", "muted", "No disputed transactions in current round."); td.colSpan = 5; tr.appendChild(td); frag.appendChild(tr);
+      } else {
+        disps.forEach(function(d){
+          const tr = el("tr");
+          tr.appendChild(el("td", "mono", shortHex(d.tx_id, 10, 8)));
+          const tdVote = el("td"); tdVote.appendChild(statusSpan(d.our_vote ? "st--on" : "st--bad", d.our_vote ? "YES" : "NO")); tr.appendChild(tdVote);
+          tr.appendChild(el("td", "r", String(d.yays)));
+          tr.appendChild(el("td", "r", String(d.nays)));
+          tr.appendChild(el("td", "", d.avalanche_state + " (" + d.current_vote_counter + ")"));
+          frag.appendChild(tr);
+        });
+      }
+    });
 
     const unlBody = byId("unlBody");
-    clearEl(unlBody);
     const unlRows = (cons.trusted_validators || []).filter(function(u){ return filterMatch(u.public_key + " " + (u.latest_hash || "")); });
-    if(unlRows.length === 0){
-      const tr = el("tr"); const td = el("td", "muted", "No trusted UNL validators configured."); td.colSpan = 6; tr.appendChild(td); unlBody.appendChild(tr);
-    } else {
-      unlRows.forEach(function(u){
-        const tr = el("tr");
-        tr.appendChild(el("td", "mono", u.public_key));
-        const tdSt = el("td"); tdSt.appendChild(statusSpan(u.online ? "st--on" : "st--warn", u.online ? "online" : "stale/offline")); tr.appendChild(tdSt);
-        tr.appendChild(el("td", "r", u.latest_seq !== null && u.latest_seq !== undefined ? String(u.latest_seq) : "—"));
-        tr.appendChild(el("td", "mono", shortHex(u.latest_hash, 10, 8)));
-        tr.appendChild(el("td", "", u.is_full === null || u.is_full === undefined ? "—" : (u.is_full ? "full" : "partial")));
-        tr.appendChild(el("td", "", u.seen_time !== null && u.seen_time !== undefined ? String(u.seen_time) : "—"));
-        unlBody.appendChild(tr);
-      });
-    }
+    const unlSig = unlRows.map(function(u){ return u.public_key + ":" + (u.online ? 1 : 0) + ":" + u.latest_seq + ":" + u.latest_hash + ":" + u.seen_time; }).join("|");
+    renderIfChanged(unlBody, unlSig, function(frag){
+      if(unlRows.length === 0){
+        const tr = el("tr"); const td = el("td", "muted", "No trusted UNL validators configured."); td.colSpan = 6; tr.appendChild(td); frag.appendChild(tr);
+      } else {
+        unlRows.forEach(function(u){
+          const tr = el("tr");
+          tr.appendChild(el("td", "mono", u.public_key));
+          const tdSt = el("td"); tdSt.appendChild(statusSpan(u.online ? "st--on" : "st--warn", u.online ? "online" : "stale/offline")); tr.appendChild(tdSt);
+          tr.appendChild(el("td", "r", u.latest_seq !== null && u.latest_seq !== undefined ? String(u.latest_seq) : "—"));
+          tr.appendChild(el("td", "mono", shortHex(u.latest_hash, 10, 8)));
+          tr.appendChild(el("td", "", u.is_full === null || u.is_full === undefined ? "—" : (u.is_full ? "full" : "partial")));
+          tr.appendChild(el("td", "", u.seen_time !== null && u.seen_time !== undefined ? String(u.seen_time) : "—"));
+          frag.appendChild(tr);
+        });
+      }
+    });
 
     // Ledger & SHAMap section
     const dropsBadge = byId("dropsBadge");
@@ -1225,55 +1264,61 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     ]);
 
     const histBody = byId("historyBody");
-    clearEl(histBody);
-    (ledg.history || []).filter(function(h){ return filterMatch(h.ledger_seq + " " + h.ledger_hash + " " + h.account_hash); }).forEach(function(h){
-      const tr = el("tr");
-      tr.appendChild(el("td", "r", "#" + h.ledger_seq));
-      const tdS = el("td"); tdS.appendChild(statusSpan(h.validated ? "st--on" : "st--open", h.validated ? "validated" : "closed")); tr.appendChild(tdS);
-      tr.appendChild(el("td", "mono", shortHex(h.ledger_hash, 12, 8)));
-      tr.appendChild(el("td", "mono", shortHex(h.account_hash, 12, 8)));
-      tr.appendChild(el("td", "r", String(h.state_leaf_count)));
-      tr.appendChild(el("td", "r", String(h.tx_leaf_count)));
-      tr.appendChild(el("td", "r", String(h.burned_drops)));
-      histBody.appendChild(tr);
+    const histRows = (ledg.history || []).filter(function(h){ return filterMatch(h.ledger_seq + " " + h.ledger_hash + " " + h.account_hash); });
+    const histSig = histRows.map(function(h){ return h.ledger_seq + ":" + (h.validated ? 1 : 0) + ":" + h.burned_drops; }).join("|");
+    renderIfChanged(histBody, histSig, function(frag){
+      histRows.forEach(function(h){
+        const tr = el("tr");
+        tr.appendChild(el("td", "r", "#" + h.ledger_seq));
+        const tdS = el("td"); tdS.appendChild(statusSpan(h.validated ? "st--on" : "st--open", h.validated ? "validated" : "closed")); tr.appendChild(tdS);
+        tr.appendChild(el("td", "mono", shortHex(h.ledger_hash, 12, 8)));
+        tr.appendChild(el("td", "mono", shortHex(h.account_hash, 12, 8)));
+        tr.appendChild(el("td", "r", String(h.state_leaf_count)));
+        tr.appendChild(el("td", "r", String(h.tx_leaf_count)));
+        tr.appendChild(el("td", "r", String(h.burned_drops)));
+        frag.appendChild(tr);
+      });
     });
 
     // Overlay & TLS
     const syncInfo = ov.sync || {};
     byId("syncCountsBadge").textContent = "sync pending: " + (syncInfo.pending_ledgers_count || 0) + " ledgers / " + (syncInfo.pending_tx_sets_count || 0) + " txsets";
     const peersBody = byId("peersBody");
-    clearEl(peersBody);
     const peerRows = (ov.peers || []).filter(function(p){ return filterMatch(p.public_key + " " + p.addr + " " + p.session_cookie_binding); });
-    if(peerRows.length === 0){
-      const tr = el("tr"); const td = el("td", "muted", "No connected overlay peers."); td.colSpan = 9; tr.appendChild(td); peersBody.appendChild(tr);
-    } else {
-      peerRows.forEach(function(p){
-        const tr = el("tr");
-        tr.appendChild(el("td", "mono", p.id));
-        tr.appendChild(el("td", "mono", shortHex(p.public_key, 12, 6)));
-        tr.appendChild(el("td", "mono", p.addr));
-        tr.appendChild(el("td", "", p.direction));
-        const tdTls = el("td"); tdTls.appendChild(statusSpan(p.tls ? "st--on" : "st--warn", p.tls ? (p.tls_version || "TLS") + " · " + p.session_cookie_binding : p.session_cookie_binding)); tr.appendChild(tdTls);
-        tr.appendChild(el("td", "mono", p.protocol_version));
-        tr.appendChild(el("td", "", p.tracking));
-        tr.appendChild(el("td", "r", p.ledger_seq !== null && p.ledger_seq !== undefined ? String(p.ledger_seq) : "—"));
-        tr.appendChild(el("td", "r", p.latency_ms !== null && p.latency_ms !== undefined ? p.latency_ms + "ms" : "—"));
-        peersBody.appendChild(tr);
-      });
-    }
+    const peerSig = peerRows.map(function(p){ return p.id + ":" + p.tracking + ":" + p.ledger_seq + ":" + p.latency_ms; }).join("|");
+    renderIfChanged(peersBody, peerSig, function(frag){
+      if(peerRows.length === 0){
+        const tr = el("tr"); const td = el("td", "muted", "No connected overlay peers."); td.colSpan = 9; tr.appendChild(td); frag.appendChild(tr);
+      } else {
+        peerRows.forEach(function(p){
+          const tr = el("tr");
+          tr.appendChild(el("td", "mono", p.id));
+          tr.appendChild(el("td", "mono", shortHex(p.public_key, 12, 6)));
+          tr.appendChild(el("td", "mono", p.addr));
+          tr.appendChild(el("td", "", p.direction));
+          const tdTls = el("td"); tdTls.appendChild(statusSpan(p.tls ? "st--on" : "st--warn", p.tls ? (p.tls_version || "TLS") + " · " + p.session_cookie_binding : p.session_cookie_binding)); tr.appendChild(tdTls);
+          tr.appendChild(el("td", "mono", p.protocol_version));
+          tr.appendChild(el("td", "", p.tracking));
+          tr.appendChild(el("td", "r", p.ledger_seq !== null && p.ledger_seq !== undefined ? String(p.ledger_seq) : "—"));
+          tr.appendChild(el("td", "r", p.latency_ms !== null && p.latency_ms !== undefined ? p.latency_ms + "ms" : "—"));
+          frag.appendChild(tr);
+        });
+      }
+    });
 
     const mcBody = byId("msgCountersBody");
-    clearEl(mcBody);
     const rxMap = mc.rx || {};
     const txMap = mc.tx || {};
-    const keys = Object.keys(Object.assign({}, rxMap, txMap)).sort();
-    keys.forEach(function(k){
-      if(!filterMatch(k)) return;
-      const tr = el("tr");
-      tr.appendChild(el("td", "mono", k));
-      tr.appendChild(el("td", "r", String(rxMap[k] || 0)));
-      tr.appendChild(el("td", "r", String(txMap[k] || 0)));
-      mcBody.appendChild(tr);
+    const keys = Object.keys(Object.assign({}, rxMap, txMap)).sort().filter(filterMatch);
+    const mcSig = keys.map(function(k){ return k + ":" + (rxMap[k] || 0) + ":" + (txMap[k] || 0); }).join("|");
+    renderIfChanged(mcBody, mcSig, function(frag){
+      keys.forEach(function(k){
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", k));
+        tr.appendChild(el("td", "r", String(rxMap[k] || 0)));
+        tr.appendChild(el("td", "r", String(txMap[k] || 0)));
+        frag.appendChild(tr);
+      });
     });
 
     // Amendments & Flag 256
@@ -1637,6 +1682,19 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
       sseSource = null;
     }
   }
+  let pendingSnap = null;
+  let renderRafId = 0;
+  function scheduleRender(snap){
+    pendingSnap = snap;
+    if(document.hidden || renderRafId) return;
+    renderRafId = requestAnimationFrame(function(){
+      renderRafId = 0;
+      const s = pendingSnap;
+      pendingSnap = null;
+      if(s) renderTelemetry(s);
+    });
+  }
+
   function connectSse(){
     closeSse();
     const pill = byId("livePill");
@@ -1660,7 +1718,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
         const snap = JSON.parse(ev.data);
         pill.className = "livepill";
         txt.textContent = "Live · SSE";
-        renderTelemetry(snap);
+        scheduleRender(snap);
       } catch(_){}
     };
     es.onerror = function(){
@@ -1671,6 +1729,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
   }
   document.addEventListener("visibilitychange", function(){
     if(!document.hidden){
+      if(pendingSnap) scheduleRender(pendingSnap);
       if(pollMs === -1 && (!sseSource || sseSource.readyState === 2)){
         connectSse();
       } else if(pollMs > 0){
@@ -1756,14 +1815,15 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     });
   });
   byId("refreshBtn").addEventListener("click", pollTelemetry);
-  byId("themeBtn").addEventListener("click", function(){
-    const root = document.documentElement;
-    const isLight = root.getAttribute("data-theme") === "light";
-    root.setAttribute("data-theme", isLight ? "dark" : "light");
-    byId("themeBtn").textContent = isLight ? "Light" : "Dark";
-  });
   byId("menuBtn").addEventListener("click", function(){ document.body.classList.toggle("nav-open"); });
-  byId("globalFilter").addEventListener("input", function(){ if(lastSnap) renderTelemetry(lastSnap); });
+  let filterTimer = 0;
+  byId("globalFilter").addEventListener("input", function(){
+    if(filterTimer) clearTimeout(filterTimer);
+    filterTimer = setTimeout(function(){
+      filterTimer = 0;
+      if(lastSnap) scheduleRender(lastSnap);
+    }, 120);
+  });
   document.querySelectorAll("#amendFilterBar [data-am]").forEach(function(btn){
     btn.addEventListener("click", function(){
       amendMode = btn.getAttribute("data-am");
@@ -1811,8 +1871,7 @@ textarea.input{min-height:112px;resize:vertical;line-height:1.45;font-family:var
     if(top + tipH > window.innerHeight - 10){
       top = Math.max(10, y - tipH - pad);
     }
-    tipPop.style.left = left + "px";
-    tipPop.style.top = top + "px";
+    tipPop.style.transform = "translate3d(" + left + "px," + top + "px,0)";
   }
   function showTip(target, x, y){
     const text = target.getAttribute("data-tip");
