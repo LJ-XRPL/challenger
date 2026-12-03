@@ -280,6 +280,10 @@ pub(crate) enum NodeCommand {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
+    RipplePathFind {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
     Submit {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
@@ -651,6 +655,21 @@ impl ValidatorHandle {
             }
         }
 
+        if method == "sign" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let tip = self.validated_tip_rx.borrow().clone();
+            let snap_opt = resolve_published_snapshot(&params, &tip);
+            let params_owned = params;
+            return tokio::task::spawn_blocking(move || {
+                let state_ref = snap_opt.as_ref().map(|(h, s)| (h.as_ref(), s.as_ref()));
+                history_rpc::sign_rpc(&params_owned, state_ref)
+            })
+            .await
+            .map_err(|_| RpcError::bad_syntax("RPC sign worker panicked"))?;
+        }
+
         // Lock-free Bonneville snapshot read path for read-only methods targeting the
         // published validated tip (zero Mutex<FlatState>, zero consensus event loop hop).
         // Pure-RAM RecordCache hits run inline with zero `spawn_blocking` thread hop;
@@ -661,6 +680,7 @@ impl ValidatorHandle {
             "account_info"
                 | "ledger_data"
                 | "book_offers"
+                | "ripple_path_find"
                 | "ledger_entry"
                 | "account_objects"
                 | "account_lines"
@@ -700,6 +720,12 @@ impl ValidatorHandle {
                     "book_offers" => {
                         history_rpc::book_offers_from_snapshot(&header, &snap, true, &params_owned)
                     }
+                    "ripple_path_find" => history_rpc::ripple_path_find_from_snapshot(
+                        &header,
+                        &snap,
+                        true,
+                        &params_owned,
+                    ),
                     "ledger_entry" => {
                         history_rpc::ledger_entry_from_snapshot(&header, &snap, true, &params_owned)
                     }
@@ -737,6 +763,7 @@ impl ValidatorHandle {
             "account_objects" => NodeCommand::AccountObjects { params, reply: tx },
             "account_lines" => NodeCommand::AccountLines { params, reply: tx },
             "book_offers" => NodeCommand::BookOffers { params, reply: tx },
+            "ripple_path_find" => NodeCommand::RipplePathFind { params, reply: tx },
             "submit" => NodeCommand::Submit { params, reply: tx },
             "feature" => NodeCommand::Feature { params, reply: tx },
             _ => {

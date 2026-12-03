@@ -1912,6 +1912,391 @@ pub(crate) fn ledger_with_txs_from_store(
     format_ledger_with_txs(&cached.header, &cached.tx_map, validated, params).map(Some)
 }
 
+/// Admin-gated offline/autofill transaction signing (`sign` RPC, matching `rippled`).
+///
+/// Supports `secret` (base58 family seed or passphrase), `seed`, or `seed_hex` plus optional
+/// `key_type` (`secp256k1` default or `ed25519`). Autofills `Account`, `Fee` (12 drops), and
+/// `Sequence` (from `state_snap` `AccountRoot` when omitted).
+pub fn sign_rpc(
+    params: &Value,
+    state_snap: Option<(&LedgerHeader, &StateSnapshot)>,
+) -> Result<Value, RpcError> {
+    let mut tx_json = params
+        .get("tx_json")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| RpcError::invalid_params("Missing `tx_json` object"))?;
+
+    let key_type = match params.get("key_type").and_then(Value::as_str) {
+        None | Some("secp256k1") => xrpl_crypto::KeyType::Secp256k1,
+        Some("ed25519") => xrpl_crypto::KeyType::Ed25519,
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "Unsupported `key_type`: {other}"
+            )));
+        }
+    };
+
+    let seed = if let Some(hex_str) = params.get("seed_hex").and_then(Value::as_str) {
+        let bytes = hex::decode(hex_str.trim())
+            .map_err(|_| RpcError::invalid_params("Invalid `seed_hex`"))?;
+        let arr: [u8; 16] = bytes
+            .try_into()
+            .map_err(|_| RpcError::invalid_params("`seed_hex` must be 16 bytes (32 hex chars)"))?;
+        xrpl_crypto::Seed::from_bytes(arr)
+    } else if let Some(s) = params
+        .get("secret")
+        .or_else(|| params.get("seed"))
+        .and_then(Value::as_str)
+    {
+        let s = s.trim();
+        xrpl_crypto::Seed::from_base58(s).unwrap_or_else(|_| xrpl_crypto::Seed::from_passphrase(s))
+    } else {
+        return Err(RpcError::invalid_params(
+            "Missing `secret`, `seed`, or `seed_hex`",
+        ));
+    };
+
+    let (pk, sk) = seed
+        .derive_account_keypair(key_type)
+        .map_err(|e| RpcError::invalid_params(format!("Key derivation failed: {e}")))?;
+    let derived_account = pk.account_id();
+
+    if !tx_json.contains_key("Account") {
+        tx_json.insert("Account".to_owned(), json!(derived_account.to_base58()));
+    }
+    if !tx_json.contains_key("Fee") {
+        tx_json.insert("Fee".to_owned(), json!("12"));
+    }
+    if !tx_json.contains_key("Sequence") && !tx_json.contains_key("TicketSequence") {
+        let acct_str = tx_json
+            .get("Account")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("Invalid `Account` in `tx_json`"))?;
+        let acct = AccountId::from_base58(acct_str)
+            .map_err(|_| RpcError::invalid_params("Malformed `Account` in `tx_json`"))?;
+        let seq = state_snap
+            .and_then(|(_, snap)| snap.get(&Keylet::account(&acct).key.0).ok().flatten())
+            .and_then(|raw| deserialize(&raw).ok())
+            .and_then(|obj| obj.get_u32(&sf::SEQUENCE))
+            .ok_or_else(|| {
+                RpcError::invalid_params(
+                    "Missing `Sequence` in `tx_json` (account not found in validated state)",
+                )
+            })?;
+        tx_json.insert("Sequence".to_owned(), json!(seq));
+    }
+
+    let mut tx = xrpl_codec::stobject_from_json(&Value::Object(tx_json))
+        .map_err(|e| RpcError::invalid_params(format!("Invalid `tx_json`: {e}")))?;
+    xrpl_codec::sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key())
+        .map_err(|e| RpcError::invalid_params(format!("Signing failed: {e}")))?;
+    let blob = xrpl_codec::serialize(&tx)
+        .map_err(|e| RpcError::invalid_params(format!("Serialization failed: {e}")))?;
+    let tx_id = xrpl_codec::transaction_id(&tx)
+        .map_err(|e| RpcError::invalid_params(format!("Hash failed: {e}")))?;
+    let mut signed_json = stobject_to_json(&tx).map_err(syntax)?;
+    if let Some(obj) = signed_json.as_object_mut() {
+        obj.insert("hash".to_owned(), json!(tx_id.to_string()));
+    }
+
+    Ok(json!({
+        "status": "success",
+        "tx_blob": hex::encode_upper(blob),
+        "tx_json": signed_json,
+    }))
+}
+
+fn amount_to_f64(amt: &STAmount) -> f64 {
+    match amt {
+        STAmount::Xrp { drops, negative } => {
+            let v = (*drops as f64) / 1_000_000.0;
+            if *negative { -v } else { v }
+        }
+        STAmount::Iou { value, .. } => {
+            let v = (value.mantissa as f64) * 10f64.powi(i32::from(value.exponent));
+            if value.negative { -v } else { v }
+        }
+        STAmount::Mpt { value, .. } => *value as f64,
+    }
+}
+
+fn f64_to_amount(val: f64, issue: &Issue) -> Option<STAmount> {
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    match issue {
+        Issue::Xrp => {
+            let drops = (val * 1_000_000.0).ceil() as u64;
+            STAmount::xrp(drops.max(1)).ok()
+        }
+        Issue::Iou { currency, issuer } => {
+            let s = format!("{val:.15}");
+            let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+            xrpl_codec::amount_from_json(&json!({
+                "value": trimmed,
+                "currency": currency.to_string(),
+                "issuer": issuer.to_base58(),
+            }))
+            .ok()
+        }
+        Issue::Mpt { .. } => None,
+    }
+}
+
+fn account_trustline_issues<S: StateRead>(
+    state: &S,
+    acct: &AccountId,
+    max_lines: usize,
+) -> Result<Vec<Issue>, ReadErr> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let owner_dir = Keylet::owner_dir(acct);
+    let mut page: u64 = 0;
+    let mut pages_scanned = 0usize;
+    while pages_scanned < 16 && out.len() < max_lines {
+        pages_scanned += 1;
+        let page_key = if page == 0 {
+            owner_dir.key.0
+        } else {
+            Keylet::page(owner_dir.key, page).key.0
+        };
+        let Some(dir) = state.get_sle(&page_key)? else {
+            break;
+        };
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            for item_key in indexes {
+                if out.len() >= max_lines {
+                    break;
+                }
+                let Some(sle) = state.get_sle(&item_key.0)? else {
+                    continue;
+                };
+                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
+                    != Some(LedgerEntryType::RippleState.as_u16())
+                {
+                    continue;
+                }
+                if let Some(STAmount::Iou { currency, .. }) = sle.get_amount(&sf::BALANCE) {
+                    let low = match sle.get_amount(&sf::LOW_LIMIT) {
+                        Some(STAmount::Iou { issuer, .. }) => Some(issuer),
+                        _ => None,
+                    };
+                    let high = match sle.get_amount(&sf::HIGH_LIMIT) {
+                        Some(STAmount::Iou { issuer, .. }) => Some(issuer),
+                        _ => None,
+                    };
+                    let peer = match (low, high) {
+                        (Some(l), Some(h)) if l == *acct => h,
+                        (Some(l), Some(h)) if h == *acct => l,
+                        _ => continue,
+                    };
+                    if let Ok(issue) = Issue::iou(currency, peer) {
+                        if seen.insert(issue) {
+                            out.push(issue);
+                        }
+                    }
+                }
+            }
+        }
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next > 0 => page = next,
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+fn quote_book_one_hop<S: StateRead>(
+    state: &S,
+    src_issue: &Issue,
+    dest_issue: &Issue,
+    dest_needed: f64,
+) -> Result<Option<f64>, ReadErr> {
+    let book_base = Keylet::book(src_issue, dest_issue, None);
+    let book_end = Keylet::next(&book_base);
+    let mut next_key = if state.get_raw(&book_base.key.0)?.is_some() {
+        Some(book_base.key.0)
+    } else {
+        state.succ(&book_base.key.0, Some(&book_end.key.0))?
+    };
+    let mut rem_dest = dest_needed;
+    let mut total_src = 0.0_f64;
+    let mut dirs_scanned = 0usize;
+    while let Some(dir_key) = next_key {
+        if dir_key >= book_end.key.0 || rem_dest <= 0.0 || dirs_scanned >= 32 {
+            break;
+        }
+        dirs_scanned += 1;
+        if let Some(dir) = state.get_sle(&dir_key)? {
+            if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::DirectoryNode.as_u16())
+            {
+                if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+                    for offer_key in indexes {
+                        if rem_dest <= 0.0 {
+                            break;
+                        }
+                        let Some(offer) = state.get_sle(&offer_key.0)? else {
+                            continue;
+                        };
+                        let (Some(gets), Some(pays)) = (
+                            offer.get_amount(&sf::TAKER_GETS),
+                            offer.get_amount(&sf::TAKER_PAYS),
+                        ) else {
+                            continue;
+                        };
+                        let g = amount_to_f64(&gets);
+                        let p = amount_to_f64(&pays);
+                        if g <= 0.0 || p <= 0.0 {
+                            continue;
+                        }
+                        if g >= rem_dest {
+                            total_src += p * (rem_dest / g);
+                            rem_dest = 0.0;
+                        } else {
+                            total_src += p;
+                            rem_dest -= g;
+                        }
+                    }
+                }
+            }
+        }
+        next_key = state.succ(&dir_key, Some(&book_end.key.0))?;
+    }
+    Ok((rem_dest <= 1e-12 && total_src > 0.0).then_some(total_src))
+}
+
+fn ripple_path_find_impl<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
+    let src_str = params
+        .get("source_account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReadErr::Rpc(RpcError::invalid_params("Missing `source_account`")))?;
+    let dst_str = params
+        .get("destination_account")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ReadErr::Rpc(RpcError::invalid_params("Missing `destination_account`")))?;
+    let src_acct = AccountId::from_base58(src_str)
+        .map_err(|_| ReadErr::Rpc(RpcError::invalid_params("Malformed `source_account`")))?;
+    let dst_acct = AccountId::from_base58(dst_str)
+        .map_err(|_| ReadErr::Rpc(RpcError::invalid_params("Malformed `destination_account`")))?;
+    let dst_amt_val = params
+        .get("destination_amount")
+        .ok_or_else(|| ReadErr::Rpc(RpcError::invalid_params("Missing `destination_amount`")))?;
+    let dst_amt = xrpl_codec::amount_from_json(dst_amt_val)
+        .map_err(|e| ReadErr::Rpc(RpcError::invalid_params(format!("Invalid `destination_amount`: {e}"))))?;
+
+    let src_root = state
+        .get_sle(&Keylet::account(&src_acct).key.0)?
+        .ok_or_else(|| ReadErr::Rpc(RpcError::act_not_found("Source account not found.")))?;
+    let src_xrp_drops = src_root
+        .get_amount(&sf::BALANCE)
+        .and_then(|a| match a {
+            STAmount::Xrp { drops, .. } => Some(drops),
+            _ => None,
+        })
+        .unwrap_or(0);
+
+    let dst_lines = account_trustline_issues(state, &dst_acct, 32)?;
+    let mut dst_currencies: Vec<String> = vec!["XRP".to_owned()];
+    let mut dst_cur_set: HashSet<String> = HashSet::from(["XRP".to_owned()]);
+    for issue in &dst_lines {
+        if let Issue::Iou { currency, .. } = issue {
+            let code = currency.to_string();
+            if dst_cur_set.insert(code.clone()) {
+                dst_currencies.push(code);
+            }
+        }
+    }
+
+    let mut candidate_sources: Vec<Issue> = Vec::new();
+    if let Some(arr) = params.get("source_currencies").and_then(Value::as_array) {
+        for item in arr.iter().take(16) {
+            candidate_sources.push(parse_issue(item, "source_currencies").map_err(ReadErr::Rpc)?);
+        }
+    } else {
+        candidate_sources.push(Issue::Xrp);
+        candidate_sources.extend(account_trustline_issues(state, &src_acct, 15)?);
+    }
+
+    let dst_issue = match &dst_amt {
+        STAmount::Xrp { .. } => Issue::Xrp,
+        STAmount::Iou {
+            currency, issuer, ..
+        } => Issue::iou(*currency, *issuer)
+            .map_err(|e| ReadErr::Rpc(RpcError::invalid_params(e.to_string())))?,
+        STAmount::Mpt { .. } => {
+            return Err(ReadErr::Rpc(RpcError::invalid_params(
+                "MPT `destination_amount` is not supported by ripple_path_find",
+            )));
+        }
+    };
+    let dst_needed = amount_to_f64(&dst_amt);
+    let mut alternatives = Vec::new();
+
+    for src_issue in candidate_sources {
+        if src_issue == dst_issue {
+            if matches!(src_issue, Issue::Xrp) {
+                if let STAmount::Xrp { drops, .. } = dst_amt {
+                    if src_xrp_drops >= drops {
+                        alternatives.push(json!({
+                            "paths_computed": [],
+                            "source_amount": xrpl_codec::amount_to_json(&dst_amt),
+                        }));
+                    }
+                }
+            } else {
+                alternatives.push(json!({
+                    "paths_computed": [],
+                    "source_amount": xrpl_codec::amount_to_json(&dst_amt),
+                }));
+            }
+            continue;
+        }
+        if let Some(src_needed) = quote_book_one_hop(state, &src_issue, &dst_issue, dst_needed)? {
+            if let Some(src_amt) = f64_to_amount(src_needed, &src_issue) {
+                let step = match dst_issue {
+                    Issue::Xrp => json!({ "currency": "XRP" }),
+                    Issue::Iou { currency, issuer } => json!({
+                        "currency": currency.to_string(),
+                        "issuer": issuer.to_base58(),
+                    }),
+                    Issue::Mpt { .. } => continue,
+                };
+                alternatives.push(json!({
+                    "paths_computed": [[step]],
+                    "source_amount": xrpl_codec::amount_to_json(&src_amt),
+                }));
+            }
+        }
+    }
+
+    let hdr = state.header();
+    Ok(json!({
+        "status": "success",
+        "alternatives": alternatives,
+        "destination_account": dst_acct.to_base58(),
+        "destination_currencies": dst_currencies,
+        "source_account": src_acct.to_base58(),
+        "ledger_index": hdr.ledger_seq,
+        "ledger_hash": hdr.hash256().to_string(),
+        "validated": state.validated(),
+    }))
+}
+
+pub fn ripple_path_find(snap: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
+    unwrap_no_miss(ripple_path_find_impl(snap, params))
+}
+
+pub fn ripple_path_find_from_snapshot(
+    header: &LedgerHeader,
+    snap: &StateSnapshot,
+    validated: bool,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let reader = SnapshotView(header, snap, validated);
+    unwrap_no_miss(ripple_path_find_impl(&reader, params))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2059,5 +2444,80 @@ mod tests {
         assert_eq!(p2_res["transactions"].as_array().unwrap().len(), 1);
         assert_eq!(p2_res["transactions"][0]["tx"]["Sequence"], 2);
         assert!(p2_res.get("marker").is_none());
+    }
+
+    #[test]
+    fn sign_rpc_produces_verifiable_tx_blob_and_ripple_path_find_quotes_direct_xrp() {
+        // 1. Test `sign_rpc` with both secp256k1 and ed25519 keys
+        for key_type in ["secp256k1", "ed25519"] {
+            let res = sign_rpc(
+                &json!({
+                    "secret": "masterpassphrase",
+                    "key_type": key_type,
+                    "tx_json": {
+                        "TransactionType": "Payment",
+                        "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                        "Amount": "1000000",
+                        "Sequence": 1
+                    }
+                }),
+                None,
+            )
+            .unwrap();
+            assert_eq!(res["status"], "success");
+            let blob_hex = res["tx_blob"].as_str().unwrap();
+            let raw = hex::decode(blob_hex).unwrap();
+            let decoded = deserialize(&raw).unwrap();
+            assert!(xrpl_codec::verify_transaction_signature(&decoded).unwrap());
+            assert_eq!(
+                res["tx_json"]["hash"].as_str().unwrap(),
+                xrpl_codec::transaction_id(&decoded).unwrap().to_string()
+            );
+        }
+
+        // 2. Test `ripple_path_find` over a LedgerSnapshot with a funded AccountRoot
+        let src = AccountId([0x11; 20]);
+        let dst = AccountId([0x22; 20]);
+        let mut root_sle = STObject::new();
+        root_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        root_sle.set_account(sf::ACCOUNT, src).unwrap();
+        root_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        root_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        state_map
+            .put(
+                Keylet::account(&src).key.0,
+                xrpl_codec::serialize(&root_sle).unwrap(),
+            )
+            .unwrap();
+        let snap = LedgerSnapshot {
+            header: LedgerHeader {
+                ledger_seq: 42,
+                account_hash: state_map.root_hash(),
+                validated: true,
+                ..Default::default()
+            },
+            state_map,
+            tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+        };
+        let pf = ripple_path_find(
+            &snap,
+            &json!({
+                "source_account": src.to_base58(),
+                "destination_account": dst.to_base58(),
+                "destination_amount": "10000000"
+            }),
+        )
+        .unwrap();
+        assert_eq!(pf["status"], "success");
+        assert_eq!(pf["validated"], true);
+        let alts = pf["alternatives"].as_array().unwrap();
+        assert_eq!(alts.len(), 1);
+        assert_eq!(alts[0]["source_amount"], "10000000");
+        assert_eq!(alts[0]["paths_computed"], json!([]));
     }
 }

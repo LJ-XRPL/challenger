@@ -150,7 +150,7 @@ fn parse_admin_network(entry: &str) -> Result<(IpAddr, u8), ValidatorError> {
 }
 
 fn requires_admin(method: &str, params: &Value) -> bool {
-    if matches!(method, "submit" | "feature" | "consensus_info") {
+    if matches!(method, "submit" | "sign" | "feature" | "consensus_info") {
         return true;
     }
     if method == "ledger" {

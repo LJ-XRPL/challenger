@@ -153,6 +153,22 @@ impl NodeRuntime {
                     let _ = reply.send(result);
                 }
             }
+            NodeCommand::RipplePathFind { params, reply } => {
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = reply.send(crate::history_rpc::ripple_path_find_from_snapshot(
+                            &header, &snap, validated, &params,
+                        ));
+                    });
+                } else {
+                    let result = self.resolve_target_ledger(&params, "validated").and_then(
+                        |(snap, _, _)| crate::history_rpc::ripple_path_find(&snap, &params),
+                    );
+                    let _ = reply.send(result);
+                }
+            }
             NodeCommand::Submit { params, reply } => {
                 let res = if self.bootstrap.is_some() {
                     Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
