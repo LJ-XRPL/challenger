@@ -324,7 +324,7 @@ OPTIONS:
     {
         (true, None)
     } else {
-        relays.push(relay::DEFAULT_MAINNET_RELAY.to_owned());
+        relays.extend(relay::DEFAULT_MAINNET_RELAYS.iter().map(|s| (*s).to_owned()));
         (false, None)
     };
 
@@ -2381,7 +2381,13 @@ mod tests {
         assert_eq!(cfg.network, Network::Mainnet);
         assert!(!cfg.stateless_propose);
         assert!(!cfg.direct_p2p);
-        assert_eq!(cfg.relays, vec![relay::DEFAULT_MAINNET_RELAY.to_owned()]);
+        assert_eq!(
+            cfg.relays,
+            relay::DEFAULT_MAINNET_RELAYS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+        );
         assert!(cfg.fallback_relay.is_none());
     }
 
