@@ -122,6 +122,7 @@ struct CliConfig {
     tui: Option<bool>,
     callsign: Option<String>,
     leaderboard: bool,
+    upgrade: bool,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -146,6 +147,7 @@ where
     let mut tui: Option<bool> = None;
     let mut callsign: Option<String> = None;
     let mut leaderboard = true;
+    let mut upgrade = false;
 
     let mut args = iter.into_iter();
     while let Some(raw_arg) = args.next() {
@@ -174,8 +176,14 @@ OPTIONS:
   --no-tui, --logs         Disable TUI and emit plain tracing logs (for daemons / pipes)
   --callsign <NAME>        Set and save your custom node callsign on the Uptime Leaderboard
   --no-leaderboard         Disable anonymous 60s verified uptime heartbeats
+  --upgrade, upgrade       Download, SHA-256 verify, and install the latest Challenger Light binary
+  -V, --version            Show version
   -h, --help               Show this help"
                 );
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("challenger-light {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "--rpc" => {
@@ -252,6 +260,9 @@ OPTIONS:
             "--no-leaderboard" => {
                 leaderboard = false;
             }
+            "--upgrade" | "upgrade" => {
+                upgrade = true;
+            }
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
     }
@@ -290,7 +301,199 @@ OPTIONS:
         tui,
         callsign,
         leaderboard,
+        upgrade,
     })
+}
+
+fn release_asset_info() -> Result<(&'static str, &'static str, bool), String> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Ok(("challenger-light-macos-arm64.tar.gz", "challenger-light", false))
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Ok(("challenger-light-macos-x86_64.tar.gz", "challenger-light", false))
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok(("challenger-light-linux-x86_64.tar.gz", "challenger-light", false))
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Ok(("challenger-light-windows-x86_64.zip", "challenger-light.exe", true))
+    } else {
+        Err(format!(
+            "no prebuilt binary for {}/{}; build from source or check https://github.com/LJ-XRPL/challenger/releases/latest",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    }
+}
+
+fn parse_sha256sum_for_asset(sums_txt: &str, asset_name: &str) -> Option<String> {
+    for line in sums_txt.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == asset_name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn run_self_upgrade() -> Result<(), String> {
+    let (asset_name, bin_name, is_zip) = release_asset_info()?;
+    println!("Checking latest Challenger Light release on GitHub...");
+
+    let (status, body) = xrpl_overlay::http::http_request(
+        "GET",
+        "https://api.github.com/repos/LJ-XRPL/challenger/releases/latest",
+        None,
+        &[("Accept", "application/vnd.github+json")],
+        Duration::from_secs(15),
+        256 * 1024,
+    )
+    .await?;
+    if status != 200 {
+        return Err(format!("GitHub API returned HTTP {status}"));
+    }
+    let rel: Value = serde_json::from_str(&body).map_err(|e| format!("bad GitHub JSON: {e}"))?;
+    let tag = rel
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .ok_or("release JSON missing tag_name")?;
+    let assets = rel
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or("release JSON missing assets")?;
+
+    let mut asset_url = None;
+    let mut sums_url = None;
+    for a in assets {
+        let name = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let dl = a.get("browser_download_url").and_then(Value::as_str).unwrap_or("");
+        if !dl.starts_with("https://github.com/LJ-XRPL/challenger/releases/download/") {
+            continue;
+        }
+        if name == asset_name {
+            asset_url = Some(dl.to_owned());
+        } else if name == "SHA256SUMS.txt" {
+            sums_url = Some(dl.to_owned());
+        }
+    }
+    let asset_url = asset_url.ok_or_else(|| format!("release {tag} is missing asset {asset_name}"))?;
+    let sums_url = sums_url.ok_or_else(|| format!("release {tag} is missing SHA256SUMS.txt"))?;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "challenger-light-upgrade-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir temp dir: {e}"))?;
+
+    struct TempGuard(std::path::PathBuf);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = TempGuard(tmp_dir.clone());
+
+    let sums_path = tmp_dir.join("SHA256SUMS.txt");
+    let archive_path = tmp_dir.join(asset_name);
+
+    println!("Downloading {tag} ({asset_name})...");
+    let dl_file = |url: &str, dest: &std::path::Path| -> Result<(), String> {
+        let st = std::process::Command::new("curl")
+            .args(["-fsSL", url, "-o"])
+            .arg(dest)
+            .status()
+            .map_err(|e| format!("failed to run curl: {e}"))?;
+        if !st.success() {
+            return Err(format!("curl download failed for {url}"));
+        }
+        Ok(())
+    };
+    dl_file(&sums_url, &sums_path)?;
+    dl_file(&asset_url, &archive_path)?;
+
+    let sums_txt =
+        std::fs::read_to_string(&sums_path).map_err(|e| format!("read SHA256SUMS.txt: {e}"))?;
+    let expected_sha = parse_sha256sum_for_asset(&sums_txt, asset_name)
+        .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {asset_name}"))?;
+    let archive_bytes =
+        std::fs::read(&archive_path).map_err(|e| format!("read downloaded archive: {e}"))?;
+    let actual_sha = hex::encode(openssl::sha::sha256(&archive_bytes));
+    if actual_sha != expected_sha {
+        return Err(format!(
+            "SHA-256 mismatch for {asset_name}: expected {expected_sha}, got {actual_sha}"
+        ));
+    }
+    println!("SHA-256 verified ({}...).", &actual_sha[..16]);
+
+    if is_zip {
+        let st = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Expand-Archive", "-Force", "-Path"])
+            .arg(&archive_path)
+            .arg("-DestinationPath")
+            .arg(&tmp_dir)
+            .status()
+            .map_err(|e| format!("failed to run Expand-Archive: {e}"))?;
+        if !st.success() {
+            return Err("Expand-Archive failed".to_owned());
+        }
+    } else {
+        let st = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&tmp_dir)
+            .status()
+            .map_err(|e| format!("failed to run tar: {e}"))?;
+        if !st.success() {
+            return Err("tar extraction failed".to_owned());
+        }
+    }
+
+    let extracted_bin = tmp_dir.join(bin_name);
+    if !extracted_bin.exists() {
+        return Err(format!("extracted archive missing {bin_name}"));
+    }
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let parent = current_exe
+        .parent()
+        .ok_or("cannot determine parent directory of current executable")?;
+    let staged = parent.join(format!(".{bin_name}.new.{}", std::process::id()));
+    std::fs::copy(&extracted_bin, &staged)
+        .map_err(|e| format!("failed to stage new binary in {}: {e}", parent.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod failed: {e}"))?;
+        std::fs::rename(&staged, &current_exe).map_err(|e| {
+            let _ = std::fs::remove_file(&staged);
+            format!("failed to replace {}: {e}", current_exe.display())
+        })?;
+    }
+    #[cfg(windows)]
+    {
+        let backup = parent.join(format!("{bin_name}.old"));
+        let _ = std::fs::remove_file(&backup);
+        std::fs::rename(&current_exe, &backup)
+            .map_err(|e| format!("failed to move running exe aside: {e}"))?;
+        if let Err(e) = std::fs::rename(&staged, &current_exe) {
+            let _ = std::fs::rename(&backup, &current_exe);
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("failed to install upgraded exe: {e}"));
+        }
+    }
+
+    println!(
+        "Upgraded challenger-light to {tag} at {}\nYour identity, callsign, and streak in ~/.challenger-light are preserved.",
+        current_exe.display()
+    );
+    Ok(())
 }
 
 type ProofKey = (Hash256, Hash256, TMLedgerMapType);
@@ -373,6 +576,14 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    if config.upgrade {
+        if let Err(e) = run_self_upgrade().await {
+            eprintln!("upgrade failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let use_tui = config.tui.unwrap_or_else(|| std::io::stdout().is_terminal());
     if !use_tui {
