@@ -1,4 +1,12 @@
-import init, { LightVerifier, account_to_keylet } from "./pkg/xrpl_light_wasm.js";
+import init, {
+  LightVerifier,
+  account_to_keylet,
+  pay_generate_wallet,
+  pay_wallet_from_seed,
+  pay_sign_handle_claim,
+  pay_verify_handle_claim,
+  pay_build_and_sign_xrp_payment,
+} from "./pkg/xrpl_light_wasm.js";
 
 let initP = null;
 let verifier = null;
@@ -138,6 +146,55 @@ async function handleMessage(msg) {
         }
         const ms = +(performance.now() - t0).toFixed(2);
         self.postMessage({ type: "tx_proof_verified", id: msg.id, res, ms });
+        break;
+      }
+      case "pay_generate_wallet": {
+        const res = JSON.parse(pay_generate_wallet());
+        self.postMessage({ type: "pay_result", id: msg.id, res });
+        break;
+      }
+      case "pay_wallet_from_seed": {
+        const res = JSON.parse(pay_wallet_from_seed(String(msg.seedHex || "")));
+        self.postMessage({ type: "pay_result", id: msg.id, res });
+        break;
+      }
+      case "pay_sign_handle_claim": {
+        const res = JSON.parse(
+          pay_sign_handle_claim(
+            String(msg.seedHex || ""),
+            String(msg.handle || ""),
+            BigInt(msg.timestamp)
+          )
+        );
+        self.postMessage({ type: "pay_result", id: msg.id, res });
+        break;
+      }
+      case "pay_verify_handle_claim": {
+        const ok = Boolean(
+          pay_verify_handle_claim(
+            String(msg.pubKeyHex || ""),
+            String(msg.address || ""),
+            String(msg.handle || ""),
+            BigInt(msg.timestamp),
+            String(msg.sigHex || "")
+          )
+        );
+        self.postMessage({ type: "pay_result", id: msg.id, res: { valid: ok } });
+        break;
+      }
+      case "pay_build_and_sign_xrp_payment": {
+        const res = JSON.parse(
+          pay_build_and_sign_xrp_payment(
+            String(msg.seedHex || ""),
+            String(msg.destination || ""),
+            String(msg.amountDrops || ""),
+            Number(msg.sequence),
+            String(msg.feeDrops || ""),
+            Number(msg.lastLedgerSeq),
+            msg.memo ? String(msg.memo) : null
+          )
+        );
+        self.postMessage({ type: "pay_result", id: msg.id, res });
         break;
       }
     }

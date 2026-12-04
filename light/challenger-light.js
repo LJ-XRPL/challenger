@@ -1207,6 +1207,57 @@ export class ChallengerLightClient {
     throw lastErr || new Error("All configured relays failed to return a valid transaction proof");
   }
 
+  /** Generates a fresh non-custodial Ed25519 XRPL wallet locally in WASM. */
+  async payGenerateWallet() {
+    return this._callWorker({ type: "pay_generate_wallet" });
+  }
+
+  /** Derives `{ pub_key_hex, address }` from a 32-byte Ed25519 hex seed locally in WASM. */
+  async payWalletFromSeed(seedHex) {
+    return this._callWorker({ type: "pay_wallet_from_seed", seedHex });
+  }
+
+  /** Signs a domain-separated `@handle -> rAddress` claim locally in WASM. */
+  async paySignHandleClaim(seedHex, handle, timestamp = Math.floor(Date.now() / 1000)) {
+    return this._callWorker({ type: "pay_sign_handle_claim", seedHex, handle, timestamp });
+  }
+
+  /** Cryptographically verifies a signed `@handle -> rAddress` claim locally in WASM. */
+  async payVerifyHandleClaim(claim) {
+    if (!claim || typeof claim !== "object") return false;
+    const res = await this._callWorker({
+      type: "pay_verify_handle_claim",
+      pubKeyHex: claim.pub_key_hex,
+      address: claim.address,
+      handle: claim.handle,
+      timestamp: claim.timestamp,
+      sigHex: claim.sig_hex,
+    });
+    return res?.valid === true;
+  }
+
+  /** Hard-locked pure native XRP Payment builder and signer in WASM. */
+  async payBuildAndSignXrpPayment({
+    seedHex,
+    destination,
+    amountDrops,
+    sequence,
+    feeDrops,
+    lastLedgerSeq,
+    memo = null,
+  }) {
+    return this._callWorker({
+      type: "pay_build_and_sign_xrp_payment",
+      seedHex,
+      destination,
+      amountDrops: String(amountDrops),
+      sequence: Number(sequence),
+      feeDrops: String(feeDrops),
+      lastLedgerSeq: Number(lastLedgerSeq),
+      memo: memo ? String(memo) : null,
+    });
+  }
+
   /** Anti-censorship fan-out: locally computes SHA-512Half("TXN\0" || tx_blob) and broadcasts to ALL connected relays in parallel. */
   async _broadcastSubmitFanout(txBlob) {
     const localTxHash = await computeTxHashHex(txBlob);
@@ -1397,6 +1448,14 @@ export class ChallengerLightClient {
         this._workerCalls.delete(msg.id);
         clearTimeout(call.timer);
         call.resolve({ ...msg.res, verify_ms: msg.ms });
+        break;
+      }
+      case "pay_result": {
+        const call = msg.id ? this._workerCalls.get(msg.id) : null;
+        if (!call) return;
+        this._workerCalls.delete(msg.id);
+        clearTimeout(call.timer);
+        call.resolve(msg.res);
         break;
       }
       case "worker_error": {

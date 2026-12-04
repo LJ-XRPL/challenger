@@ -232,6 +232,78 @@ pub fn account_to_keylet(address: &str) -> Result<String, JsValue> {
     account_to_keylet_hex(address).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+/// Generates a fresh non-custodial Ed25519 XRPL wallet locally in WASM.
+#[wasm_bindgen]
+pub fn pay_generate_wallet() -> Result<String, JsValue> {
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed)
+        .map_err(|e| JsValue::from_str(&format!("CSPRNG failed: {e}")))?;
+    let wallet = xrpl_light_core::pay::wallet_from_random_bytes(seed)
+        .map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&wallet)
+        .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
+}
+
+/// Derives `{ pub_key_hex, address }` from a 32-byte Ed25519 seed hex string.
+#[wasm_bindgen]
+pub fn pay_wallet_from_seed(seed_hex: &str) -> Result<String, JsValue> {
+    let id = xrpl_light_core::pay::wallet_from_seed(seed_hex)
+        .map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&id)
+        .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
+}
+
+/// Signs a domain-separated `@handle -> rAddress` directory claim with Ed25519.
+#[wasm_bindgen]
+pub fn pay_sign_handle_claim(
+    seed_hex: &str,
+    handle: &str,
+    timestamp: u64,
+) -> Result<String, JsValue> {
+    let claim = xrpl_light_core::pay::sign_handle_claim(seed_hex, handle, timestamp)
+        .map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&claim)
+        .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
+}
+
+/// Verifies a signed `@handle -> rAddress` directory claim locally in WASM.
+#[wasm_bindgen]
+pub fn pay_verify_handle_claim(
+    pub_key_hex: &str,
+    address: &str,
+    handle: &str,
+    timestamp: u64,
+    sig_hex: &str,
+) -> Result<bool, JsValue> {
+    xrpl_light_core::pay::verify_handle_claim(pub_key_hex, address, handle, timestamp, sig_hex)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Hard-locked pure native XRP `Payment` transaction builder and signer.
+#[wasm_bindgen]
+pub fn pay_build_and_sign_xrp_payment(
+    seed_hex: &str,
+    destination: &str,
+    amount_drops: &str,
+    sequence: u32,
+    fee_drops: &str,
+    last_ledger_seq: u32,
+    memo_opt: Option<String>,
+) -> Result<String, JsValue> {
+    let signed = xrpl_light_core::pay::build_and_sign_xrp_payment(
+        seed_hex,
+        destination,
+        amount_drops,
+        sequence,
+        fee_drops,
+        last_ledger_seq,
+        memo_opt.as_deref(),
+    )
+    .map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&signed)
+        .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

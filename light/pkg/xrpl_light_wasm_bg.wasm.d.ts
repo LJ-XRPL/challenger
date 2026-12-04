@@ -15,6 +15,13 @@ export const lightverifier_verify_state_proof: (a: number, b: number, c: number,
 export const lightverifier_verify_tx_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const lightverifier_verify_validation: (a: number, b: number, c: number) => [number, number, number, number];
 export const lightverifier_verify_validation_bytes: (a: number, b: number, c: number) => [number, number, number, number];
+export const pay_build_and_sign_xrp_payment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
+export const pay_generate_wallet: () => [number, number, number, number];
+export const pay_sign_handle_claim: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
+export const pay_verify_handle_claim: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number, i: number) => [number, number, number];
+export const pay_wallet_from_seed: (a: number, b: number) => [number, number, number, number];
+export const __wbindgen_exn_store: (a: number) => void;
+export const __externref_table_alloc: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

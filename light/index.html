@@ -1080,6 +1080,10 @@
         <svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
         <span>Overview</span>
       </button>
+      <button type="button" class="side-btn" data-tab="pay">
+        <svg viewBox="0 0 24 24"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+        <span>Pay P2P</span>
+      </button>
       <button type="button" class="side-btn" data-tab="verify">
         <svg viewBox="0 0 24 24"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/><path d="M9 12l2 2 4-4"/></svg>
         <span>Verify Account</span>
@@ -1374,6 +1378,141 @@
       </section>
 
       <!-- TAB 4: SETTINGS & RPC -->
+      <!-- TAB: P2P PAY (Closed Pure-XRP Network) -->
+      <section class="view" id="view-pay">
+        <div class="stack" style="max-width:640px;">
+          <div class="card" style="background:var(--yellow-100);border:1.5px solid var(--warn);padding:0.95rem 1.05rem;">
+            <div style="display:flex;align-items:center;gap:0.55rem;margin-bottom:0.35rem;">
+              <span class="pill" style="background:var(--warn);color:#141414;font-weight:700;letter-spacing:0.06em;">EXPERIMENTAL</span>
+              <strong style="font-size:0.9rem;color:var(--warn);">Experimental P2P Payments Preview</strong>
+            </div>
+            <p style="margin:0;font-size:0.78rem;line-height:1.45;color:var(--text-2);">
+              Challenger Pay is an early experimental preview running on live XRPL Mainnet. Keys are non-custodial and stored only in this browser — back up your Ed25519 seed before funding and test with small amounts of XRP only.
+            </p>
+          </div>
+
+          <div class="card" id="pay-setup-card">
+            <div class="card-head">
+              <span class="card-title">Challenger Pay · Closed Pure-XRP Network</span>
+              <span class="pill" style="color:var(--ok);">Payments-Only WASM Lock</span>
+            </div>
+            <p class="muted" style="font-size:0.8rem;margin:0 0 0.85rem;line-height:1.45;">
+              Non-custodial peer-to-peer XRP payments locked strictly to verified <span class="mono">@handle</span> accounts on this network. Keys stay encrypted on your device; Rust/WASM can only sign native XRP Payments.
+            </p>
+            <div class="field-row" style="margin-bottom:0.65rem;">
+              <input id="pay-setup-pin" type="password" class="input mono" placeholder="Choose device PIN (min 4 chars)" autocomplete="new-password">
+            </div>
+            <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.75rem;">
+              <button type="button" class="btn-primary" id="pay-create-btn" style="flex:1;">Create Local Wallet</button>
+            </div>
+            <details style="margin-top:0.5rem;">
+              <summary class="mono muted" style="font-size:0.72rem;cursor:pointer;">Or import existing 64-hex Ed25519 seed</summary>
+              <div class="field-row" style="margin-top:0.5rem;display:flex;gap:0.5rem;">
+                <input id="pay-import-seed" type="password" class="input mono" placeholder="64-char hex seed" style="flex:1;">
+                <button type="button" class="btn-secondary" id="pay-import-btn">Import</button>
+              </div>
+            </details>
+            <div id="pay-setup-status"></div>
+          </div>
+
+          <div class="card" id="pay-unlock-card" style="display:none;">
+            <div class="card-head">
+              <span class="card-title">Unlock Challenger Pay Wallet</span>
+              <span class="pill">Encrypted Local Vault</span>
+            </div>
+            <div class="mono muted" id="pay-locked-addr" style="font-size:0.74rem;margin-bottom:0.7rem;word-break:break-all;"></div>
+            <div style="display:flex;gap:0.5rem;">
+              <input id="pay-unlock-pin" type="password" class="input mono" placeholder="Enter PIN" style="flex:1;">
+              <button type="button" class="btn-primary" id="pay-unlock-btn">Unlock</button>
+            </div>
+            <div id="pay-unlock-status"></div>
+          </div>
+
+          <div id="pay-active-area" style="display:none;">
+            <div class="card" style="margin-bottom:0.9rem;">
+              <div class="card-head">
+                <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                  <span class="card-title">Your Account</span>
+                  <span class="pill" id="pay-my-handle-badge" style="display:none;color:var(--ok);font-weight:600;"></span>
+                </div>
+                <div style="display:flex;gap:0.4rem;">
+                  <button type="button" class="btn-secondary" id="pay-refresh-btn">Refresh</button>
+                  <button type="button" class="btn-secondary" id="pay-backup-btn">Seed</button>
+                  <button type="button" class="btn-secondary" id="pay-lock-btn">Lock</button>
+                </div>
+              </div>
+              <div id="pay-balance-xrp" style="font-size:1.75rem;font-weight:700;letter-spacing:-0.02em;margin:0.15rem 0;">— XRP</div>
+              <div class="mono muted" id="pay-balance-sub" style="font-size:0.7rem;margin-bottom:0.65rem;">Verifying SHAMap proof…</div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;background:var(--surface-2);padding:0.5rem 0.65rem;border-radius:8px;">
+                <span class="mono" id="pay-my-address" style="font-size:0.7rem;overflow:hidden;text-overflow:ellipsis;"></span>
+                <button type="button" class="btn-secondary" data-copy="pay-my-address">Copy r-Addr</button>
+              </div>
+              <pre class="code-box" id="pay-backup-box" style="display:none;margin-top:0.6rem;font-size:0.7rem;word-break:break-all;white-space:pre-wrap;"></pre>
+
+              <div id="pay-claim-row" style="margin-top:0.85rem;padding-top:0.75rem;border-top:1px solid var(--border);">
+                <div class="mono muted" style="font-size:0.72rem;margin-bottom:0.4rem;">Claim your cryptographic @handle (signed locally in WASM):</div>
+                <div style="display:flex;gap:0.5rem;">
+                  <input id="pay-handle-input" type="text" class="input mono" placeholder="e.g. luke" maxlength="24" style="flex:1;">
+                  <button type="button" class="btn-primary" id="pay-claim-btn">Claim @handle</button>
+                </div>
+                <div id="pay-claim-status"></div>
+              </div>
+            </div>
+
+            <div class="card" style="margin-bottom:0.9rem;">
+              <div class="card-head">
+                <span class="card-title">Send XRP</span>
+                <span class="pill" style="color:var(--ok);">Registered @handles Only</span>
+              </div>
+              <div style="display:grid;gap:0.55rem;">
+                <div>
+                  <input id="pay-to-input" type="text" class="input mono" placeholder="Recipient @handle" autocomplete="off">
+                  <div id="pay-recipient-status"></div>
+                </div>
+                <div style="display:flex;gap:0.5rem;">
+                  <input id="pay-amount-input" type="text" inputmode="decimal" class="input mono" placeholder="Amount (XRP)" style="flex:1;">
+                  <input id="pay-memo-input" type="text" class="input" placeholder="Note (optional)" maxlength="120" style="flex:1.2;">
+                </div>
+                <button type="button" class="btn-primary" id="pay-send-btn" disabled style="width:100%;">Send Verified XRP Payment</button>
+              </div>
+              <div id="pay-send-status"></div>
+            </div>
+
+            <div class="card" style="margin-bottom:0.9rem;">
+              <div class="card-head">
+                <span class="card-title">Network Directory</span>
+                <span class="pill" id="pay-network-count">Loading…</span>
+              </div>
+              <div id="pay-directory-list"></div>
+            </div>
+
+            <div class="card" style="margin-bottom:0.9rem;">
+              <div class="card-head">
+                <span class="card-title">Request Payment Link</span>
+                <span class="pill">Shareable Deep-Link</span>
+              </div>
+              <div style="display:flex;gap:0.5rem;margin-bottom:0.5rem;">
+                <input id="pay-req-amount" type="text" inputmode="decimal" class="input mono" placeholder="Preset XRP (opt)" style="flex:1;">
+                <input id="pay-req-memo" type="text" class="input" placeholder="Note (opt)" style="flex:1.2;">
+              </div>
+              <pre class="code-box" id="pay-share-link" style="font-size:0.7rem;word-break:break-all;white-space:pre-wrap;">Claim a @handle above to generate your payment link.</pre>
+              <div class="copy-row">
+                <span class="mono muted" style="font-size:0.66rem;">Recipients verify your Ed25519 signature in WASM</span>
+                <button type="button" class="btn-secondary" data-copy="pay-share-link">Copy Link</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="card-title">Verified Receipts</span>
+                <span class="pill">SHAMap Finality</span>
+              </div>
+              <div id="pay-receipts-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="view" id="view-settings">
         <div class="grid-2">
           <div class="card">
@@ -1456,6 +1595,10 @@ const info = await client.request({ command: "account_info", account: "rHb9CJAWy
     <button type="button" class="tab-btn active" data-tab="overview">
       <svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
       <span>Overview</span>
+    </button>
+    <button type="button" class="tab-btn" data-tab="pay">
+      <svg viewBox="0 0 24 24"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+      <span>Pay</span>
     </button>
     <button type="button" class="tab-btn" data-tab="verify">
       <svg viewBox="0 0 24 24"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/><path d="M9 12l2 2 4-4"/></svg>

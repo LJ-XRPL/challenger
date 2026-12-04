@@ -1,8 +1,9 @@
-const CACHE = "challenger-light-v17";
+const CACHE = "challenger-light-v18";
 const SHELL = [
   "./",
   "./index.html",
   "./app.js",
+  "./pay.js",
   "./worker.js",
   "./challenger-light.js",
   "./pkg/xrpl_light_wasm.js",

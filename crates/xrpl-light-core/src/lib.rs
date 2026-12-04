@@ -6,6 +6,8 @@
 //! 3. Canonical 118-byte `LedgerHeader` `LWR\0` hashes and `parent_hash` chain linkage.
 //! 4. 16-way SHAMap Merkle inclusion & exclusion proofs against `header.account_hash`.
 
+pub mod pay;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use base64::Engine as _;

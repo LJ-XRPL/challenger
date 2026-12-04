@@ -66,6 +66,31 @@ export class LightVerifier {
  */
 export function account_to_keylet(address: string): string;
 
+/**
+ * Hard-locked pure native XRP `Payment` transaction builder and signer.
+ */
+export function pay_build_and_sign_xrp_payment(seed_hex: string, destination: string, amount_drops: string, sequence: number, fee_drops: string, last_ledger_seq: number, memo_opt?: string | null): string;
+
+/**
+ * Generates a fresh non-custodial Ed25519 XRPL wallet locally in WASM.
+ */
+export function pay_generate_wallet(): string;
+
+/**
+ * Signs a domain-separated `@handle -> rAddress` directory claim with Ed25519.
+ */
+export function pay_sign_handle_claim(seed_hex: string, handle: string, timestamp: bigint): string;
+
+/**
+ * Verifies a signed `@handle -> rAddress` directory claim locally in WASM.
+ */
+export function pay_verify_handle_claim(pub_key_hex: string, address: string, handle: string, timestamp: bigint, sig_hex: string): boolean;
+
+/**
+ * Derives `{ pub_key_hex, address }` from a 32-byte Ed25519 seed hex string.
+ */
+export function pay_wallet_from_seed(seed_hex: string): string;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -84,6 +109,13 @@ export interface InitOutput {
     readonly lightverifier_verify_tx_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly lightverifier_verify_validation: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lightverifier_verify_validation_bytes: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly pay_build_and_sign_xrp_payment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
+    readonly pay_generate_wallet: () => [number, number, number, number];
+    readonly pay_sign_handle_claim: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];
+    readonly pay_verify_handle_claim: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint, h: number, i: number) => [number, number, number];
+    readonly pay_wallet_from_seed: (a: number, b: number) => [number, number, number, number];
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

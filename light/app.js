@@ -4,6 +4,9 @@ import {
   normalizeRelay,
   parseRelayList,
 } from "./challenger-light.js";
+import { initChallengerPay } from "./pay.js";
+
+let payController = null;
 
 const el = (id) => document.getElementById(id);
 
@@ -572,6 +575,7 @@ document.querySelectorAll("[data-theme-cycle], [data-theme-toggle]").forEach((bt
 /* ---------- Tab Navigation (syncs mobile tabs + tablet/desktop sidebar) ---------- */
 const TAB_TITLES = {
   overview: "Overview",
+  pay: "Pay P2P",
   verify: "Verify Account",
   ledger: "Ledger & Audit",
   leaderboard: "Uptime Leaderboard",
@@ -610,6 +614,9 @@ function switchTab(tabName) {
   syncCompactMode();
   if (tabName === "leaderboard" && typeof refreshLeaderboard === "function") {
     refreshLeaderboard();
+  }
+  if (tabName === "pay" && payController) {
+    payController.onTabOpened();
   }
 }
 
@@ -991,6 +998,14 @@ function connectRelays(rawList) {
   });
   state.client = client;
   syncCompactMode();
+  if (!payController) {
+    payController = initChallengerPay({
+      client,
+      apiBase: LB_API_BASE,
+      pushFeed,
+      onSwitchToPay: () => switchTab("pay"),
+    });
+  }
 
   function recordQuorumHeader(h) {
     if (!h || !h.quorum_validated || !h.hash || !h.account_hash) return;
