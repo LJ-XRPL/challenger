@@ -4,6 +4,7 @@
 //! verifies the signed UNL, live `VAL\0` validator signatures, 80% UNL quorum, `LWR\0`
 //! ledger headers, and 16-way SHAMap Merkle proofs locally in [`xrpl_light_core::LightVerifier`].
 
+mod relay;
 mod stateless;
 mod stateless_exec;
 mod tui;
@@ -113,6 +114,9 @@ struct CliConfig {
     rpc_listen: SocketAddr,
     network: Network,
     peers: Vec<String>,
+    relays: Vec<String>,
+    direct_p2p: bool,
+    fallback_relay: Option<String>,
     unl_url: String,
     publisher_key: String,
     max_peers: usize,
@@ -138,6 +142,8 @@ where
     let mut rpc_listen: SocketAddr = "127.0.0.1:5005".parse().expect("valid default loopback");
     let mut network = Network::Mainnet;
     let mut peers: Vec<String> = Vec::new();
+    let mut relays: Vec<String> = Vec::new();
+    let mut explicit_direct_p2p = false;
     let mut unl_url: Option<String> = None;
     let mut publisher_key: Option<String> = None;
     let mut max_peers: usize = DEFAULT_MAX_PEERS;
@@ -166,6 +172,8 @@ USAGE:
 OPTIONS:
   --rpc <ADDR>             Local JSON-RPC bind address (default: 127.0.0.1:5005)
   --network <NET>          mainnet | testnet | devnet (default: mainnet)
+  --relay <URL>            Zero-trust XRPL WebSocket relay URL (repeatable; default on Mainnet: https://light.lukejudges.com)
+  --direct-p2p             Force direct XRPL/2.3 TLS peering without relays (auto-falls back to relay after 15s if 0 peers)
   --peer <HOST:PORT>       XRPL hub to dial directly over TLS (repeatable)
   --unl-url <URL>          Override signed UNL publisher URL
   --publisher-key <HEX>    Override pinned UNL publisher master public key
@@ -197,6 +205,18 @@ OPTIONS:
             "--network" => {
                 let v = args.next().ok_or("--network requires a value")?;
                 network = Network::parse(v.as_ref())?;
+            }
+            "--relay" => {
+                let v = args
+                    .next()
+                    .ok_or("--relay requires a URL (e.g. https://light.lukejudges.com)")?
+                    .as_ref()
+                    .to_owned();
+                relay::parse_relay_ws_url(&v)?;
+                relays.push(v);
+            }
+            "--direct-p2p" => {
+                explicit_direct_p2p = true;
             }
             "--peer" => {
                 peers.push(
@@ -285,6 +305,29 @@ OPTIONS:
         );
     }
 
+    let explicit_peer = !peers.is_empty();
+    let explicit_relay = !relays.is_empty();
+    let (direct_p2p, fallback_relay) = if explicit_relay {
+        (
+            explicit_direct_p2p || explicit_peer || stateless_propose || stateless_verify,
+            None,
+        )
+    } else if explicit_direct_p2p {
+        (
+            true,
+            (network == Network::Mainnet).then(|| relay::DEFAULT_MAINNET_RELAY.to_owned()),
+        )
+    } else if explicit_peer
+        || stateless_propose
+        || stateless_verify
+        || network != Network::Mainnet
+    {
+        (true, None)
+    } else {
+        relays.push(relay::DEFAULT_MAINNET_RELAY.to_owned());
+        (false, None)
+    };
+
     if peers.is_empty() {
         peers = network
             .default_peers()
@@ -303,6 +346,9 @@ OPTIONS:
         rpc_listen,
         network,
         peers,
+        relays,
+        direct_p2p,
+        fallback_relay,
         unl_url: unl_url.unwrap_or_else(|| network.default_unl_url().to_owned()),
         publisher_key: publisher_key.unwrap_or_else(|| network.publisher_key().to_owned()),
         max_peers,
@@ -559,6 +605,7 @@ impl StatelessVerifyStats {
 struct ClientState {
     config: CliConfig,
     overlay: OverlayHandle,
+    relay: relay::RelayPool,
     verifier: RwLock<LightVerifier>,
     proposer: Mutex<stateless::StatelessProposer>,
     verify_stats: StatelessVerifyStats,
@@ -570,6 +617,30 @@ struct ClientState {
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     rpc_requests: AtomicU64,
     started_at: Instant,
+}
+
+impl ClientState {
+    async fn connected_peer_count(&self) -> usize {
+        self.overlay.peers().await.len() + self.relay.connected_count()
+    }
+
+    async fn transport_label(&self) -> &'static str {
+        let p2p = self.overlay.peers().await.len();
+        let relays = self.relay.connected_count();
+        if p2p > 0 && relays > 0 {
+            "hybrid"
+        } else if relays > 0 {
+            if self.relay.is_fallback_active() {
+                "relay-fallback"
+            } else {
+                "relay"
+            }
+        } else if self.config.direct_p2p {
+            "direct-p2p"
+        } else {
+            "relay"
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -663,6 +734,7 @@ async fn main() {
     let state = Arc::new(ClientState {
         config: config.clone(),
         overlay,
+        relay: relay::RelayPool::new(),
         verifier: RwLock::new(verifier),
         proposer: Mutex::new(proposer),
         verify_stats: StatelessVerifyStats::new(config.stateless_verify),
@@ -702,16 +774,35 @@ async fn main() {
         });
     }
 
-    // Peer connector loop.
-    {
-        let st = Arc::clone(&state);
-        tokio::spawn(run_peer_connector(st));
+    // Zero-trust relay transport (default on Mainnet or when --relay is passed).
+    if !config.relays.is_empty() {
+        relay::spawn_relay_workers(Arc::clone(&state), config.relays.clone());
     }
 
-    // Local verification event loop.
-    {
+    // Direct XRPL/2.3 P2P peering (when --direct-p2p, --peer, testnet/devnet, or stateless modes are active).
+    if config.direct_p2p {
+        let st = Arc::clone(&state);
+        tokio::spawn(run_peer_connector(st));
+
         let st = Arc::clone(&state);
         tokio::spawn(run_overlay_loop(st, event_rx));
+
+        if let Some(fb_url) = config.fallback_relay.clone() {
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                if st.overlay.peers().await.is_empty() && st.relay.connected_count() == 0 {
+                    warn!(
+                        relay = %fb_url,
+                        "0 direct XRPL P2P peers connected after 15s — automatically falling back to zero-trust relay"
+                    );
+                    st.relay.mark_fallback_active();
+                    relay::spawn_relay_workers(st, vec![fb_url]);
+                }
+            });
+        }
+    } else {
+        drop(event_rx);
     }
 
     let app = Router::new()
@@ -1442,7 +1533,34 @@ async fn fetch_proof_from_peers(
 ) -> Result<TMProofPathResponse, String> {
     let peers = state.overlay.peers().await;
     if peers.is_empty() {
-        return Err("no connected XRPL peers".to_owned());
+        if state.relay.connected_count() == 0 {
+            return Err("no connected XRPL peers or relays".to_owned());
+        }
+        let proof_key = (Hash256(ledger_hash), Hash256(key), map_type);
+        let (tx, rx) = oneshot::channel();
+        let is_first = {
+            let mut pending = state.pending_proofs.lock().await;
+            let entry = pending.entry(proof_key).or_default();
+            let first = entry.is_empty();
+            entry.push(tx);
+            first
+        };
+        if is_first {
+            if let Err(e) = state.relay.send_proof_req(ledger_hash, key, map_type).await {
+                state.pending_proofs.lock().await.remove(&proof_key);
+                return Err(e);
+            }
+        }
+        return match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err("relay proof request cancelled".to_owned()),
+            Err(_) => {
+                if is_first {
+                    state.pending_proofs.lock().await.remove(&proof_key);
+                }
+                Err("timed out waiting for relay proof".to_owned())
+            }
+        };
     }
     let proof_key = (Hash256(ledger_hash), Hash256(key), map_type);
     let (tx, mut rx) = oneshot::channel();
@@ -1562,7 +1680,9 @@ fn ledger_data_to_proof_response(proof_key: ProofKey, data: TMLedgerData) -> TMP
 }
 
 async fn health_handler(State(state): State<Arc<ClientState>>) -> Response {
-    let peers = state.overlay.peers().await.len();
+    let peers = state.connected_peer_count().await;
+    let relays = state.relay.connected_count();
+    let transport = state.transport_label().await;
     let proposer_status = state.proposer.lock().await.status_json();
     let verifier_status = state.verify_stats.status_json().await;
     let v = state.verifier.read().await;
@@ -1578,8 +1698,10 @@ async fn health_handler(State(state): State<Arc<ClientState>>) -> Response {
         json!({
             "status": "ok",
             "trust_model": "zero-trust-local",
+            "transport": transport,
             "network": state.config.network.as_str(),
             "peers": peers,
+            "relays": relays,
             "unl_validators": v.unl_count(),
             "quorum_required": v.quorum_required(),
             "verified_sigs": v.total_verified_sigs(),
@@ -1730,7 +1852,9 @@ async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Respo
 }
 
 async fn handle_server_info(state: &Arc<ClientState>) -> Response {
-    let peers = state.overlay.peers().await.len();
+    let peers = state.connected_peer_count().await;
+    let relays = state.relay.connected_count();
+    let transport = state.transport_label().await;
     let proposer_status = state.proposer.lock().await.status_json();
     let verifier_status = state.verify_stats.status_json().await;
     let v = state.verifier.read().await;
@@ -1747,9 +1871,11 @@ async fn handle_server_info(state: &Arc<ClientState>) -> Response {
             "result": {
                 "status": "success",
                 "info": {
-                    "build_version": "challenger-light-0.1.0",
+                    "build_version": concat!("challenger-light-", env!("CARGO_PKG_VERSION")),
                     "network": state.config.network.as_str(),
+                    "transport": transport,
                     "peers": peers,
+                    "relays": relays,
                     "server_state": if validated_ledger.is_some() { "connected" } else { "syncing" },
                     "trust_model": "zero-trust-local",
                     "unl_validators": v.unl_count(),
@@ -2012,14 +2138,39 @@ async fn handle_submit(state: &Arc<ClientState>, param: &Value) -> Response {
         obj.insert("hash".to_owned(), json!(tx_hash_hex));
     }
 
-    let peers_sent = state.overlay.broadcast_transaction(tm_tx).await;
-    if peers_sent == 0 {
+    let peers_sent = if !state.overlay.peers().await.is_empty() {
+        let sent = state.overlay.broadcast_transaction(tm_tx).await;
+        if sent == 0 {
+            return rpc_err(
+                "noNetwork",
+                "no connected XRPL peers available to broadcast transaction",
+            );
+        }
+        info!(tx_hash = %tx_hash_hex, peers_sent = sent, "broadcast signed tx_blob directly to XRPL P2P hubs");
+        sent
+    } else if state.relay.connected_count() > 0 {
+        match state.relay.submit_tx(tx_blob_hex.trim()).await {
+            Ok(res) => {
+                if let Some(err) = res.error {
+                    return rpc_err("noNetwork", &err);
+                }
+                if res.peers_sent == 0 {
+                    return rpc_err(
+                        "noNetwork",
+                        "relay has no connected XRPL peers available to broadcast transaction",
+                    );
+                }
+                info!(tx_hash = %tx_hash_hex, peers_sent = res.peers_sent, "broadcast signed tx_blob via zero-trust relay");
+                res.peers_sent
+            }
+            Err(e) => return rpc_err("noNetwork", &e),
+        }
+    } else {
         return rpc_err(
             "noNetwork",
-            "no connected XRPL peers available to broadcast transaction",
+            "no connected XRPL peers or relays available to broadcast transaction",
         );
-    }
-    info!(tx_hash = %tx_hash_hex, peers_sent, "broadcast signed tx_blob directly to XRPL P2P hubs");
+    };
 
     json_response(
         StatusCode::OK,
@@ -2229,6 +2380,56 @@ mod tests {
         assert_eq!(cfg.max_peers, 2);
         assert_eq!(cfg.network, Network::Mainnet);
         assert!(!cfg.stateless_propose);
+        assert!(!cfg.direct_p2p);
+        assert_eq!(cfg.relays, vec![relay::DEFAULT_MAINNET_RELAY.to_owned()]);
+        assert!(cfg.fallback_relay.is_none());
+    }
+
+    #[test]
+    fn cli_relay_and_direct_p2p_flags_select_expected_transport() {
+        // Explicit repeatable --relay
+        let cfg_relays = parse_args_from([
+            "--relay",
+            "https://light.lukejudges.com",
+            "--relay",
+            "wss://relay2.example.com/ws",
+        ])
+        .expect("repeatable --relay valid");
+        assert!(!cfg_relays.direct_p2p);
+        assert_eq!(
+            cfg_relays.relays,
+            vec![
+                "https://light.lukejudges.com".to_owned(),
+                "wss://relay2.example.com/ws".to_owned()
+            ]
+        );
+        assert!(cfg_relays.fallback_relay.is_none());
+
+        // --direct-p2p on Mainnet enables P2P with 15s relay fallback
+        let cfg_p2p = parse_args_from(["--direct-p2p"]).expect("--direct-p2p valid");
+        assert!(cfg_p2p.direct_p2p);
+        assert!(cfg_p2p.relays.is_empty());
+        assert_eq!(
+            cfg_p2p.fallback_relay.as_deref(),
+            Some(relay::DEFAULT_MAINNET_RELAY)
+        );
+
+        // Explicit --peer uses direct P2P without forcing mainnet relay
+        let cfg_peer =
+            parse_args_from(["--peer", "127.0.0.1:51235"]).expect("--peer valid");
+        assert!(cfg_peer.direct_p2p);
+        assert!(cfg_peer.relays.is_empty());
+        assert_eq!(cfg_peer.peers, vec!["127.0.0.1:51235".to_owned()]);
+        assert!(cfg_peer.fallback_relay.is_none());
+
+        // Testnet defaults to direct P2P when no --relay is given
+        let cfg_test =
+            parse_args_from(["--network", "testnet"]).expect("testnet valid");
+        assert!(cfg_test.direct_p2p);
+        assert!(cfg_test.relays.is_empty());
+
+        // Invalid --relay URL fails fast
+        assert!(parse_args_from(["--relay", "not-a-url"]).is_err());
     }
 
     #[test]

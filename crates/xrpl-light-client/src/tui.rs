@@ -597,7 +597,14 @@ async fn render_frame(
     snap: &RwLock<LeaderboardSnapshot>,
     leaderboard_enabled: bool,
 ) {
-    let peers = state.overlay.peers().await.len();
+    let p2p_peers = state.overlay.peers().await.len();
+    let relay_count = state.relay.connected_count();
+    let peers = p2p_peers + relay_count;
+    let peer_label = if relay_count > 0 && p2p_peers == 0 {
+        "RELAYS:"
+    } else {
+        "HUBS:"
+    };
     let (unl_count, quorum_req, sigs, props, tip_seq, tip_hash, acct_hash) = {
         let v = state.verifier.read().await;
         let tip = v.latest_quorum_header().cloned();
@@ -680,7 +687,7 @@ async fn render_frame(
         fmt_num(props)
     ));
     f.push_str(&format!(
-        " {}   {c_mut}ID:{r} {c_dim}{}{r}  {c_mut}BOARD:{r} {:<10}  {c_dim}│{r} {c_mut}HUBS:{r} {c_ok}{:<4}{r} {c_mut}RPC CALLS:{r} {c_ink}{:<8}{r} {c_mut}SESSION:{r} {c_ink}{}{r}\n",
+        " {}   {c_mut}ID:{r} {c_dim}{}{r}  {c_mut}BOARD:{r} {:<10}  {c_dim}│{r} {c_mut}{peer_label}{r} {c_ok}{:<4}{r} {c_mut}RPC CALLS:{r} {c_ink}{:<8}{r} {c_mut}SESSION:{r} {c_ink}{}{r}\n",
         pfp[4],
         &identity.node_id[..8],
         if leaderboard_enabled { format!("{c_ok}ON{r}") } else { format!("{c_mut}OFF{r}") },
