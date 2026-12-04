@@ -707,7 +707,7 @@ export class ChallengerLightClient {
             throw new Error("tx 'ledger_hash' must be 64 hexadecimal characters");
           }
           targets = [lh];
-          const hdr = this.headers.get(lh);
+          const hdr = this.headers.get(lh.toLowerCase()) || this.headers.get(lh);
           if (hdr?.ledger_seq) {
             searchedMin = hdr.ledger_seq;
             searchedMax = hdr.ledger_seq;
@@ -769,10 +769,16 @@ export class ChallengerLightClient {
         for (const lh of targets) {
           try {
             const summary = await this._verifyTxAcrossRelays(txHash, lh);
+            const txExists =
+              typeof summary.exists === "boolean"
+                ? summary.exists
+                : typeof summary.included === "boolean"
+                  ? summary.included
+                  : null;
             if (
               summary.verified === true &&
               summary.quorum_validated === true &&
-              summary.exists === true
+              txExists === true
             ) {
               const txJson =
                 summary.tx_json && typeof summary.tx_json === "object"
@@ -829,7 +835,7 @@ export class ChallengerLightClient {
             if (
               summary.verified === true &&
               summary.quorum_validated === true &&
-              summary.exists === false
+              txExists === false
             ) {
               provenAbsentCount += 1;
               if (!latestAbsentProof) latestAbsentProof = summary;

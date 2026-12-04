@@ -28,6 +28,7 @@ async function handleMessage(msg) {
         const summary = JSON.parse(verifier.ingest_unl(msg.unlJson, rippleEpoch));
         self.postMessage({
           type: "unl_verified",
+          id: msg.id || null,
           summary,
           ms: +(performance.now() - t0).toFixed(2),
         });
@@ -100,6 +101,24 @@ async function handleMessage(msg) {
         self.postMessage({ type: "proof_verified", id: msg.id, res, ms });
         break;
       }
+      case "verify_state_proof": {
+        if (!verifier) throw new Error("verifier not initialized");
+        if (typeof verifier.verify_state_proof !== "function") {
+          throw new Error("verify_state_proof not available in WASM build");
+        }
+        const t0 = performance.now();
+        const res = JSON.parse(
+          verifier.verify_state_proof(
+            msg.ledgerHash,
+            msg.ledgerHeaderHex || null,
+            msg.keyHex,
+            JSON.stringify(msg.pathHex)
+          )
+        );
+        const ms = +(performance.now() - t0).toFixed(2);
+        self.postMessage({ type: "state_proof_verified", id: msg.id, res, ms });
+        break;
+      }
       case "verify_tx_proof": {
         if (!verifier) throw new Error("verifier not initialized");
         const t0 = performance.now();
@@ -111,6 +130,12 @@ async function handleMessage(msg) {
             JSON.stringify(msg.pathHex)
           )
         );
+        if (res && typeof res === "object") {
+          if (res.verified === undefined) res.verified = true;
+          if (res.exists === undefined && typeof res.included === "boolean") {
+            res.exists = res.included;
+          }
+        }
         const ms = +(performance.now() - t0).toFixed(2);
         self.postMessage({ type: "tx_proof_verified", id: msg.id, res, ms });
         break;

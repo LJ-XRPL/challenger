@@ -971,6 +971,13 @@ async fn read_http_request(
         let req_line = lines.next().ok_or_else(|| {
             HttpReadError::Protocol(400, "Bad Request", "empty request".to_owned())
         })?;
+        if req_line.contains('\r') || req_line.contains('\n') {
+            return Err(HttpReadError::Protocol(
+                400,
+                "Bad Request",
+                "bare CR/LF in request line".to_owned(),
+            ));
+        }
         let mut req_parts = req_line.split_whitespace();
         let method_str = req_parts.next().ok_or_else(|| {
             HttpReadError::Protocol(400, "Bad Request", "missing HTTP method".to_owned())
@@ -1003,6 +1010,13 @@ async fn read_http_request(
         let mut conn_close = false;
         let mut conn_keep_alive = false;
         for line in lines {
+            if line.contains('\r') || line.contains('\n') {
+                return Err(HttpReadError::Protocol(
+                    400,
+                    "Bad Request",
+                    "bare CR/LF in header".to_owned(),
+                ));
+            }
             if line.is_empty() {
                 continue;
             }
@@ -1024,6 +1038,13 @@ async fn read_http_request(
                         ));
                     }
                     has_content_len = true;
+                    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(HttpReadError::Protocol(
+                            400,
+                            "Bad Request",
+                            "invalid Content-Length".to_owned(),
+                        ));
+                    }
                     content_len = val.parse::<usize>().map_err(|_| {
                         HttpReadError::Protocol(
                             400,

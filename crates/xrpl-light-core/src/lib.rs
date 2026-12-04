@@ -332,6 +332,10 @@ pub struct TxEntryProof {
     pub path_depth: usize,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// JSON-serializable summary of a verified SHAMap transaction proof.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxProofSummary {
@@ -341,7 +345,11 @@ pub struct TxProofSummary {
     pub transaction_hash: String,
     pub close_time: u32,
     pub quorum_validated: bool,
+    #[serde(default = "default_true")]
+    pub verified: bool,
     pub included: bool,
+    #[serde(default)]
+    pub exists: bool,
     pub path_depth: usize,
     pub tx_type: Option<String>,
     pub account: Option<String>,
@@ -1239,7 +1247,9 @@ impl LightVerifier {
             transaction_hash: hex::encode(proof.header.tx_hash).to_uppercase(),
             close_time: proof.header.close_time,
             quorum_validated: proof.quorum_validated,
+            verified: true,
             included,
+            exists: included,
             path_depth: proof.path_depth,
             tx_type,
             account,

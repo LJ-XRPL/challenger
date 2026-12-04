@@ -2931,6 +2931,9 @@ impl AssetMovementTracker {
                 let bal_delta = bal_a - bal_b;
                 let to_drops = |n: Number| -> Option<i128> {
                     let amt = n.to_stamount(Issue::Xrp, RoundingMode::ToNearest).ok()?;
+                    if Number::from_amount(&amt) != n {
+                        return None;
+                    }
                     match amt {
                         STAmount::Xrp { drops, negative } => Some(if negative {
                             -(drops as i128)
@@ -2956,6 +2959,9 @@ impl AssetMovementTracker {
                     let amt = n
                         .to_stamount(Issue::Mpt { mpt_id }, RoundingMode::ToNearest)
                         .ok()?;
+                    if Number::from_amount(&amt) != n {
+                        return None;
+                    }
                     let mag = i128::from(amt.mantissa());
                     Some(if amt.is_negative() { -mag } else { mag })
                 };
@@ -3140,7 +3146,8 @@ impl InvariantCheck for ValidVault {
                 error!("Invariant failed: Vault LossUnrealized exceeds AssetsTotal");
                 return false;
             }
-            if a.contains(&sf::ASSETS_DEPLOYED) {
+            let is_fixed_precision = a.get_u8(&sf::LE_VERSION) == Some(2);
+            if is_fixed_precision {
                 if loss_a > deployed_a {
                     error!(
                         "Invariant failed: FixedPrecision Vault LossUnrealized exceeds AssetsDeployed"
@@ -3200,7 +3207,7 @@ impl InvariantCheck for ValidVault {
                         | TransactionType::VaultClawback
                 )
             ) {
-                if !a.contains(&sf::ASSETS_DEPLOYED) {
+                if !is_fixed_precision {
                     if let (Some(pseudo), Some(asset)) =
                         (a.get_account(&sf::ACCOUNT), a.get_issue(&sf::ASSET))
                     {

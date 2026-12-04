@@ -976,6 +976,18 @@ impl Transactor for EscrowCreate {
         TER::TesSuccess
     }
 
+    fn calculate_base_fee(&self, ctx: &PreclaimContext<'_>) -> u64 {
+        let base = default_base_fee(ctx.view, ctx.tx);
+        let extra = ctx.tx.get_vl(&sf::BYTECODE).map_or(0u64, |code| {
+            ctx.view
+                .fees()
+                .base_drops
+                .saturating_mul(9)
+                .saturating_add((code.len() as u64).saturating_mul(5))
+        });
+        base.saturating_add(extra)
+    }
+
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
         let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
             return TER::TemMalformed;
@@ -989,18 +1001,6 @@ impl Transactor for EscrowCreate {
         if is_pseudo_account(&dest_sle) {
             return TER::TecNoPermission;
         }
-        if let Some(code) = ctx.tx.get_vl(&sf::BYTECODE) {
-            let (gas_limit, bytecode_size_limit, _) = match read_wasm_fees(ctx.view) {
-                Ok(v) => v,
-                Err(ter) => return ter,
-            };
-            if bytecode_size_limit == 0 || gas_limit == 0 {
-                return TER::TefTempDisabled;
-            }
-            if code.len() > bytecode_size_limit as usize {
-                return TER::TefExceedsLimit;
-            }
-        }
         if let Some(amount) = ctx.tx.get_amount(&sf::AMOUNT) {
             if !matches!(amount, STAmount::Xrp { .. }) {
                 if !ctx.view.rules().enabled(&feature_ids::TOKEN_ESCROW) {
@@ -1011,6 +1011,18 @@ impl Transactor for EscrowCreate {
                     Err(_) => return TER::TecInternal,
                     _ => {}
                 }
+            }
+        }
+        if let Some(code) = ctx.tx.get_vl(&sf::BYTECODE) {
+            let (gas_limit, bytecode_size_limit, _) = match read_wasm_fees(ctx.view) {
+                Ok(v) => v,
+                Err(ter) => return ter,
+            };
+            if bytecode_size_limit == 0 || gas_limit == 0 {
+                return TER::TefTempDisabled;
+            }
+            if code.len() > bytecode_size_limit as usize {
+                return TER::TefExceedsLimit;
             }
         }
         TER::TesSuccess
@@ -1413,7 +1425,34 @@ impl Transactor for EscrowFinish {
             }
         }
 
-        // Check cryptocondition BEFORE destination / DepositAuth checks (non-SmartEscrow order).
+        let smart_escrow = ctx.view.rules().enabled(&feature_ids::SMART_ESCROW);
+        let dest_id = escrow
+            .get_account(&sf::DESTINATION)
+            .ok_or(TxEngineError::MissingField("Destination"))?;
+        let dest_k = Keylet::account(&dest_id);
+        let tx_acct = ctx
+            .tx
+            .get_account(&sf::ACCOUNT)
+            .ok_or(TxEngineError::MissingField("Account"))?;
+
+        // Under SmartEscrow, destination existence and DepositAuth run BEFORE
+        // cryptocondition checks (`EscrowFinish.cpp:286`). Without SmartEscrow,
+        // cryptocondition checks run first.
+        let mut dest_sle_opt = if smart_escrow {
+            let Some(dest_sle) = ctx.view.peek(&dest_k)? else {
+                return Ok(TER::TecNoDst);
+            };
+            let auth_ter = crate::helpers::verify_deposit_preauth(
+                ctx.tx, ctx.view, &tx_acct, &dest_id, &dest_sle,
+            )?;
+            if !auth_ter.is_tes_success() {
+                return Ok(auth_ter);
+            }
+            Some(dest_sle)
+        } else {
+            None
+        };
+
         let tx_cond = ctx.tx.get_vl(&sf::CONDITION);
         let tx_fulf = ctx.tx.get_vl(&sf::FULFILLMENT);
         if let (Some(cb), Some(fb)) = (tx_cond, tx_fulf) {
@@ -1429,24 +1468,20 @@ impl Transactor for EscrowFinish {
             return Ok(TER::TecCryptoconditionError);
         }
 
-        let dest_id = escrow
-            .get_account(&sf::DESTINATION)
-            .ok_or(TxEngineError::MissingField("Destination"))?;
-        let dest_k = Keylet::account(&dest_id);
-        let Some(mut dest_sle) = ctx.view.peek(&dest_k)? else {
-            return Ok(TER::TecNoDst);
+        let mut dest_sle = if let Some(sle) = dest_sle_opt.take() {
+            sle
+        } else {
+            let Some(dest_sle) = ctx.view.peek(&dest_k)? else {
+                return Ok(TER::TecNoDst);
+            };
+            let auth_ter = crate::helpers::verify_deposit_preauth(
+                ctx.tx, ctx.view, &tx_acct, &dest_id, &dest_sle,
+            )?;
+            if !auth_ter.is_tes_success() {
+                return Ok(auth_ter);
+            }
+            dest_sle
         };
-
-        let tx_acct = ctx
-            .tx
-            .get_account(&sf::ACCOUNT)
-            .ok_or(TxEngineError::MissingField("Account"))?;
-        let auth_ter = crate::helpers::verify_deposit_preauth(
-            ctx.tx, ctx.view, &tx_acct, &dest_id, &dest_sle,
-        )?;
-        if !auth_ter.is_tes_success() {
-            return Ok(auth_ter);
-        }
 
         // Fail closed: no SmartEscrow WASM VM is implemented yet, so never
         // release funds without evaluating stored bytecode (`EscrowFinish.cpp:364-377`).

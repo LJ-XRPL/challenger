@@ -677,10 +677,18 @@ export function createVerifiedClient(options = {}) {
                     account: txInput.Account,
                     ledger_index: "validated",
                   });
+                  const acctVerified = acctRes?.result?._challenger_verified === true;
+                  const acctLedgerSeq = Number(acctRes?.result?.ledger_index);
                   const currentSeq = Number(acctRes?.result?.account_data?.Sequence);
-                  if (Number.isInteger(currentSeq) && currentSeq <= txSeq) {
+                  if (
+                    acctVerified &&
+                    Number.isInteger(acctLedgerSeq) &&
+                    acctLedgerSeq > lastLedger &&
+                    Number.isInteger(currentSeq) &&
+                    currentSeq <= txSeq
+                  ) {
                     throw new Error(
-                      `Transaction ${hash} was not validated before LastLedgerSequence ${lastLedger} (verified Sequence ${currentSeq} <= ${txSeq})`
+                      `Transaction ${hash} was not validated before LastLedgerSequence ${lastLedger} (verified Sequence ${currentSeq} <= ${txSeq} at ledger ${acctLedgerSeq})`
                     );
                   }
                 } catch (err) {
