@@ -14,7 +14,8 @@ COPY crates ./crates
 COPY tools ./tools
 COPY fixtures ./fixtures
 
-RUN cargo build --release --locked -p xrpl-validator \
+ARG RUSTFLAGS=""
+RUN RUSTFLAGS="${RUSTFLAGS}" cargo build --release --locked -p xrpl-validator \
     && strip target/release/challenger
 
 FROM debian:bookworm-slim

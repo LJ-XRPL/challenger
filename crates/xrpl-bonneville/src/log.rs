@@ -809,6 +809,23 @@ impl Log {
         self.record_cache.stats()
     }
 
+    /// Write-through insertion into the hot-record cache for a freshly
+    /// committed live object record. Skips oversized blobs.
+    #[inline]
+    pub(crate) fn cache_put_live(&self, loc: Loc, key: Key, blob: &[u8]) {
+        if blob.len() > RECORD_CACHE_MAX_BLOB_BYTES {
+            return;
+        }
+        self.record_cache.put(
+            loc,
+            Arc::new(CachedRecord {
+                flags: 0,
+                key,
+                blob: Arc::from(blob),
+            }),
+        );
+    }
+
     /// Captures an immutable snapshot of all open segment handles and their committed lengths.
     pub(crate) fn snapshot(&self) -> Arc<SegmentTable> {
         Arc::new(SegmentTable {

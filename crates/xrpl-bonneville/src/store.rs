@@ -1590,6 +1590,7 @@ impl FlatState {
         let mut buf: Vec<u8> = Vec::with_capacity(batch_len as usize);
         let mut ops: Vec<LeafOp> = Vec::with_capacity(order.len());
         let mut undo: Vec<(Key, Loc)> = Vec::with_capacity(order.len());
+        let mut cached_writes: Vec<(Loc, Key, &[u8])> = Vec::with_capacity(order.len());
         let mut live_added = 0u64;
         let mut tomb_added = 0u64;
         for (&i, (hit, hash)) in order.iter().zip(&resolved) {
@@ -1603,13 +1604,15 @@ impl FlatState {
             match value {
                 Some(blob) => {
                     let n = encode_record(&mut buf, 0, key, seq, blob);
+                    let loc = Loc::new(seg, off, n);
                     live_added += n as u64;
                     ops.push(LeafOp {
                         key: *key,
-                        new: Some((hash.expect("hash for put"), Loc::new(seg, off, n))),
+                        new: Some((hash.expect("hash for put"), loc)),
                         hit: op_hit,
                     });
                     undo.push((*key, prev.unwrap_or(Loc::NONE)));
+                    cached_writes.push((loc, *key, blob.as_slice()));
                 }
                 None => {
                     let Some(prev) = prev else { continue };
@@ -1700,6 +1703,12 @@ impl FlatState {
             return Err(e);
         }
         self.since_sync = if sync_now { 0 } else { self.since_sync + 1 };
+
+        // Write-through newly committed live records into the hot-record cache so
+        // the next ledger's reads of hot accounts/AMM pools/directories hit RAM.
+        for (loc, key, blob) in cached_writes {
+            self.log.cache_put_live(loc, key, blob);
+        }
 
         // Publish.
         if batch_len > 0 {
@@ -2663,6 +2672,17 @@ mod tests {
         .unwrap();
         assert_eq!(st.live_leaf_count(), 2);
 
+        let snap = st.snapshot().unwrap();
+        assert_eq!(snap.get(&k1).unwrap().as_deref(), Some(&[0xAA; 64][..]));
+        assert_eq!(st.cache_stats(), (1, 0, 2, cap));
+        assert_eq!(snap.get(&k2).unwrap().as_deref(), Some(&[0xBB; 64][..]));
+        assert_eq!(st.cache_stats(), (2, 0, 2, cap));
+        drop(snap);
+        drop(st);
+
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::Never;
+        let st = FlatState::open(cfg).unwrap();
         let snap = st.snapshot().unwrap();
         assert_eq!(snap.get(&k1).unwrap().as_deref(), Some(&[0xAA; 64][..]));
         assert_eq!(st.cache_stats(), (0, 1, 1, cap));

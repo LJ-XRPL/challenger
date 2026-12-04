@@ -65,3 +65,7 @@ xrpl-tx-engine = { path = "crates/xrpl-tx-engine" }
 xrpl-decider = { path = "crates/xrpl-decider" }
 xrpl-bonneville = { path = "crates/xrpl-bonneville" }
 xrpl-light-core = { path = "crates/xrpl-light-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
