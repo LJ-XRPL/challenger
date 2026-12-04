@@ -500,6 +500,7 @@ impl McpServer {
     }
 
     async fn pay_api_get(&self, path: &str) -> Result<Value, String> {
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;
         let base = std::env::var("CHALLENGER_PAY_API_BASE")
@@ -508,42 +509,84 @@ impl McpServer {
             .trim()
             .strip_prefix("http://")
             .ok_or_else(|| "CHALLENGER_PAY_API_BASE must be an http:// loopback URL".to_owned())?;
-        let host_port = stripped.split('/').next().unwrap_or(stripped);
-        let mut stream = TcpStream::connect(host_port)
-            .await
-            .map_err(|e| format!("failed to connect to Challenger Pay directory {host_port}: {e}"))?;
+        let raw_hp = stripped.split('/').next().unwrap_or(stripped).trim();
+        let host_port = if let Ok(sock) = raw_hp.parse::<std::net::SocketAddr>() {
+            if !sock.ip().is_loopback() {
+                return Err(format!("refusing non-loopback CHALLENGER_PAY_API_BASE '{raw_hp}'"));
+            }
+            raw_hp.to_owned()
+        } else if let Some((h, p)) = raw_hp.rsplit_once(':') {
+            if h.eq_ignore_ascii_case("localhost")
+                && !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+            {
+                format!("127.0.0.1:{p}")
+            } else {
+                return Err(format!("refusing non-loopback CHALLENGER_PAY_API_BASE '{raw_hp}'"));
+            }
+        } else {
+            return Err(format!("invalid CHALLENGER_PAY_API_BASE '{raw_hp}'"));
+        };
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("directory write failed: {e}"))?;
-        let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|e| format!("directory read failed: {e}"))?;
+        let raw = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = TcpStream::connect(&host_port)
+                .await
+                .map_err(|e| format!("failed to connect to Challenger Pay directory {host_port}: {e}"))?;
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("directory write failed: {e}"))?;
+            let mut buf = Vec::new();
+            stream
+                .take(512 * 1024)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("directory read failed: {e}"))?;
+            Ok::<Vec<u8>, String>(buf)
+        })
+        .await
+        .map_err(|_| format!("Challenger Pay directory {host_port} timed out after 10s"))??;
         let text = String::from_utf8_lossy(&raw);
-        let body = text
+        let (head, body) = text
             .split_once("\r\n\r\n")
-            .map(|(_, b)| b)
             .ok_or_else(|| "malformed HTTP response from directory".to_owned())?;
+        let status_line = head.lines().next().unwrap_or("");
+        if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+            return Err(format!("directory returned non-200 status: {status_line}"));
+        }
         serde_json::from_str(body).map_err(|e| format!("invalid JSON from directory: {e}"))
     }
 
     async fn tool_pay_resolve(&self, args: &Value) -> Result<Value, String> {
+        self.resolve_pay_handle_internal(args, true).await
+    }
+
+    async fn resolve_pay_handle_internal(
+        &self,
+        args: &Value,
+        check_funded: bool,
+    ) -> Result<Value, String> {
         let raw_handle = args.get("handle").and_then(Value::as_str);
         let raw_addr = args.get("address").and_then(Value::as_str);
-        let (query_path, expected_handle) = if let Some(h) = raw_handle {
+        let (query_path, expected_handle, expected_addr) = if let Some(h) = raw_handle {
             let clean = xrpl_light_core::pay::normalize_handle(h)?;
-            (format!("/api/light/pay/resolve?handle={clean}"), Some(clean))
+            (
+                format!("/api/light/pay/resolve?handle={clean}"),
+                Some(clean),
+                None,
+            )
         } else if let Some(a) = raw_addr {
             let trimmed = a.trim();
             if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err("invalid XRPL `address`".to_owned());
             }
-            (format!("/api/light/pay/resolve?address={trimmed}"), None)
+            (
+                format!("/api/light/pay/resolve?address={trimmed}"),
+                None,
+                Some(trimmed.to_owned()),
+            )
         } else {
             return Err("provide `handle` or `address`".to_owned());
         };
@@ -567,6 +610,13 @@ impl McpServer {
                 ));
             }
         }
+        if let Some(exp_addr) = expected_addr.as_deref() {
+            if address != exp_addr {
+                return Err(format!(
+                    "SECURITY ALERT: directory returned {address} instead of {exp_addr}"
+                ));
+            }
+        }
         let sig_ok = xrpl_light_core::pay::verify_handle_claim(
             pub_key_hex,
             address,
@@ -577,15 +627,19 @@ impl McpServer {
         if !sig_ok {
             return Err(format!("SECURITY ALERT: invalid Ed25519 claim signature for @{handle}"));
         }
-        let funded = if let Ok(rpc) = self.require_rpc() {
-            rpc.call(
-                "account_info",
-                json!({ "account": address, "ledger_index": "validated" }),
-            )
-            .await
-            .ok()
-            .and_then(|v| v.get("account_data").cloned())
-            .is_some()
+        let funded = if check_funded {
+            if let Ok(rpc) = self.require_rpc() {
+                rpc.call(
+                    "account_info",
+                    json!({ "account": address, "ledger_index": "validated" }),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.get("account_data").cloned())
+                .is_some()
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -686,7 +740,9 @@ impl McpServer {
             .filter(|&d| d > 0)
             .ok_or_else(|| "amount_xrp must be > 0".to_owned())?;
 
-        let resolved = self.tool_pay_resolve(&json!({ "handle": to_handle })).await?;
+        let resolved = self
+            .resolve_pay_handle_internal(&json!({ "handle": to_handle }), false)
+            .await?;
         if resolved.get("found").and_then(Value::as_bool) != Some(true) {
             return Err(format!("recipient @{to_handle} is not registered on Challenger Pay"));
         }

@@ -54,11 +54,24 @@ fn tofu_pins_path() -> Result<PathBuf, String> {
 }
 
 fn write_private_file(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
-    fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("failed to open {} with 0600 mode: {e}", path.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to chmod 0600 {}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -134,15 +147,31 @@ fn format_drops(drops: u64) -> String {
     }
 }
 
-async fn local_rpc_call(rpc_url: &str, method: &str, param: Value) -> Result<Value, String> {
-    let stripped = rpc_url
+fn parse_loopback_host_port(url: &str) -> Result<String, String> {
+    let stripped = url
         .trim()
         .strip_prefix("http://")
-        .ok_or_else(|| "CLI --rpc must be a local http://127.0.0.1:<port> URL".to_owned())?;
-    let host_port = stripped.split('/').next().unwrap_or(stripped);
-    let mut stream = TcpStream::connect(host_port)
-        .await
-        .map_err(|e| format!("failed to connect to local light RPC {host_port}: {e}"))?;
+        .ok_or_else(|| "URL must be a local http:// loopback URL".to_owned())?;
+    let host_port = stripped.split('/').next().unwrap_or(stripped).trim();
+    if let Ok(sock) = host_port.parse::<std::net::SocketAddr>() {
+        if !sock.ip().is_loopback() {
+            return Err(format!("refusing non-loopback address {host_port}"));
+        }
+        return Ok(host_port.to_owned());
+    }
+    if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.eq_ignore_ascii_case("localhost")
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(format!("127.0.0.1:{port}"));
+        }
+    }
+    Err(format!("refusing non-loopback host '{host_port}'"))
+}
+
+async fn local_rpc_call(rpc_url: &str, method: &str, param: Value) -> Result<Value, String> {
+    let host_port = parse_loopback_host_port(rpc_url)?;
     let body = serde_json::to_string(&json!({ "method": method, "params": [param] }))
         .map_err(|e| e.to_string())?;
     let req = format!(
@@ -150,20 +179,32 @@ async fn local_rpc_call(rpc_url: &str, method: &str, param: Value) -> Result<Val
         body.len(),
         body
     );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("RPC write failed: {e}"))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .await
-        .map_err(|e| format!("RPC read failed: {e}"))?;
+    let raw = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut stream = TcpStream::connect(&host_port)
+            .await
+            .map_err(|e| format!("failed to connect to local light RPC {host_port}: {e}"))?;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("RPC write failed: {e}"))?;
+        let mut buf = Vec::new();
+        stream
+            .take(512 * 1024)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("RPC read failed: {e}"))?;
+        Ok::<Vec<u8>, String>(buf)
+    })
+    .await
+    .map_err(|_| format!("local light RPC {host_port} timed out after 10s"))??;
     let text = String::from_utf8_lossy(&raw);
-    let body_str = text
+    let (head, body_str) = text
         .split_once("\r\n\r\n")
-        .map(|(_, b)| b)
         .ok_or_else(|| "malformed HTTP response from local light RPC".to_owned())?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        return Err(format!("local light RPC returned non-200 status: {status_line}"));
+    }
     serde_json::from_str(body_str).map_err(|e| format!("invalid JSON from local light RPC: {e}"))
 }
 
@@ -308,9 +349,17 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "directory" => {
-            let q = args
+            let q: String = args
                 .get(1)
-                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+                .map(|s| {
+                    s.trim()
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase()
+                        .chars()
+                        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+                        .take(24)
+                        .collect()
+                })
                 .unwrap_or_default();
             let path = format!("/api/light/pay/directory?q={q}&limit=25");
             let resp = crate::tui::https_json_request("GET", &path, None).await?;
@@ -367,18 +416,26 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
             }
             let wallet = load_wallet()?;
             let amount_drops = parse_xrp_to_drops(amount_str)?;
-            let recipient = resolve_verified_recipient(handle).await?;
+
+            // 1-3. Run recipient resolve + sender account_info + FeeSettings + validated tip in parallel!
+            let (rec_res, sender_res, fee_res, tip_res) = tokio::join!(
+                resolve_verified_recipient(handle),
+                local_rpc_call(&rpc_url, "account_info", json!({ "account": wallet.address })),
+                local_rpc_call(&rpc_url, "ledger_entry", json!({ "index": FEE_SETTINGS_KEYLET })),
+                local_rpc_call(&rpc_url, "ledger", json!({ "ledger_index": "validated" })),
+            );
+            let recipient = rec_res?;
             if recipient.address == wallet.address {
                 return Err("self-payments are not allowed".to_owned());
             }
-
-            // 1. Verify sender account_info locally via challenger-light RPC
-            let sender_info = local_rpc_call(
-                &rpc_url,
-                "account_info",
-                json!({ "account": wallet.address }),
-            )
-            .await?;
+            let sender_info = sender_res?;
+            if sender_info
+                .pointer("/result/challenger_proof/verified_locally")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                return Err("sender account_info was not cryptographically verified by challenger-light".to_owned());
+            }
             let acct_data = sender_info
                 .pointer("/result/account_data")
                 .ok_or_else(|| format!("sender account not funded or unverified: {sender_info}"))?;
@@ -398,14 +455,7 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                 .unwrap_or(0);
             let reserve_drops = 1_000_000u64.saturating_add(owner_count.saturating_mul(200_000));
 
-            // 2. Verify FeeSettings via ledger_entry SHAMap proof
-            let fee_drops: u64 = match local_rpc_call(
-                &rpc_url,
-                "ledger_entry",
-                json!({ "index": FEE_SETTINGS_KEYLET }),
-            )
-            .await
-            {
+            let fee_drops: u64 = match fee_res {
                 Ok(v) => {
                     let base = v
                         .pointer("/result/node/BaseFeeDrops")
@@ -426,9 +476,7 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                 ));
             }
 
-            // 3. Verified ledger tip
-            let tip = local_rpc_call(&rpc_url, "ledger", json!({ "ledger_index": "validated" }))
-                .await?;
+            let tip = tip_res?;
             let current_seq = tip
                 .pointer("/result/ledger_index")
                 .and_then(Value::as_u64)
@@ -458,7 +506,8 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                 return Err(format!("broadcast failed: {sub_res}"));
             }
 
-            // 6. OutcomeUnknown-safe verified SHAMap finality polling
+            // 6. OutcomeUnknown-safe verified SHAMap finality polling (with 120s wall-clock deadline)
+            let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if let Ok(tx_res) = local_rpc_call(
@@ -494,7 +543,7 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                     .ok()
                     .and_then(|v| v.pointer("/result/ledger_index").and_then(Value::as_u64))
                     .unwrap_or(0) as u32;
-                if tip_now > last_ledger_seq {
+                if tip_now > last_ledger_seq || tokio::time::Instant::now() >= poll_deadline {
                     let post_info = local_rpc_call(
                         &rpc_url,
                         "account_info",

@@ -16,7 +16,7 @@
  *    above `LastLedgerSequence` proves non-consumption.
  */
 
-import { renderQrSvg } from "./qr.js?v=58";
+import { renderQrSvg } from "./qr.js?v=59";
 
 const VAULT_KEY = "challenger_pay_vault_v1";
 const HANDLE_KEY = "challenger_pay_handle_v1";
@@ -320,7 +320,14 @@ function setStatus(id, msg, kind = "muted") {
     : "";
 }
 
+let _cachedFeeDrops = null;
+let _cachedFeeAt = 0;
+const FEE_CACHE_MS = 5 * 60 * 1000;
+
 async function resolveVerifiedFeeDrops() {
+  if (_cachedFeeDrops !== null && Date.now() - _cachedFeeAt < FEE_CACHE_MS) {
+    return _cachedFeeDrops;
+  }
   try {
     const res = await _client.request({
       command: "ledger_entry",
@@ -336,6 +343,8 @@ async function resolveVerifiedFeeDrops() {
       }
       const padded = (base * 12n + 9n) / 10n;
       const clamped = padded > MAX_FEE_DROPS ? MAX_FEE_DROPS : padded < 10n ? 10n : padded;
+      _cachedFeeDrops = clamped;
+      _cachedFeeAt = Date.now();
       return clamped;
     }
   } catch {
@@ -399,7 +408,7 @@ async function syncMyHandleFromServer() {
     );
     if (!resp.ok) return;
     const data = await resp.json();
-    if (data?.ok && data.found && data.account) {
+    if (data?.ok && data.found && data.account && data.account.address === _wallet.address) {
       const valid = await _client.payVerifyHandleClaim(data.account);
       if (valid) {
         _myHandle = data.account.handle;
@@ -446,8 +455,12 @@ function renderPayHeader() {
   const addrQrEl = $("pay-addr-qr");
   if (addrQrEl && _wallet.address) {
     try {
-      addrQrEl.innerHTML = renderQrSvg(_wallet.address, 184);
-      addrQrEl.style.display = "block";
+      const pfpSeed = _myHandle || _wallet.address;
+      const shortAddr = `${_wallet.address.slice(0, 8)}…${_wallet.address.slice(-6)}`;
+      addrQrEl.innerHTML =
+        renderQrSvg(_wallet.address, 204, { pfpSeed }) +
+        `<div class="pay-qr-caption">${esc(_myHandle ? `@${_myHandle} · ` : "")}${esc(shortAddr)}</div>`;
+      addrQrEl.style.display = "inline-flex";
     } catch {
       addrQrEl.style.display = "none";
     }
@@ -489,8 +502,11 @@ function updateShareLink() {
   linkEl.textContent = fullUrl;
   if (qrEl) {
     try {
-      qrEl.innerHTML = renderQrSvg(fullUrl, 184);
-      qrEl.style.display = "block";
+      const cap = amt ? `@${_myHandle} · ${amt} XRP` : `@${_myHandle} · Challenger Pay`;
+      qrEl.innerHTML =
+        renderQrSvg(fullUrl, 204, { pfpSeed: _myHandle }) +
+        `<div class="pay-qr-caption">${esc(cap)}</div>`;
+      qrEl.style.display = "inline-flex";
     } catch {
       qrEl.style.display = "none";
     }
@@ -745,6 +761,7 @@ async function handleSendPayment() {
     );
 
     let confirmed = null;
+    const pollDeadline = Date.now() + 120_000;
     while (true) {
       await new Promise((r) => setTimeout(r, 2000));
       try {
@@ -758,20 +775,30 @@ async function handleSendPayment() {
       }
       const tip = await _client.request({ command: "ledger", ledger_index: "validated" }).catch(() => null);
       const tipSeq = Number(tip?.result?.ledger_index || 0);
-      if (tipSeq > lastLedgerSeq) {
-        for (let seq = currentSeq; seq <= lastLedgerSeq; seq++) {
-          try {
-            const explicitRes = await _client.request({
-              command: "tx",
-              transaction: signed.tx_hash,
-              ledger_index: seq,
-            });
-            if (explicitRes?.result?.validated === true && explicitRes?.result?.verified === true) {
-              confirmed = explicitRes.result;
+      const timedOut = Date.now() >= pollDeadline;
+      if (tipSeq > lastLedgerSeq || timedOut) {
+        const scanEnd = tipSeq > 0 ? Math.min(lastLedgerSeq, tipSeq) : lastLedgerSeq;
+        for (let seq = currentSeq; seq <= scanEnd && !confirmed; seq += 5) {
+          const batch = [];
+          for (let s = seq; s < seq + 5 && s <= scanEnd; s++) {
+            batch.push(
+              _client.request({
+                command: "tx",
+                transaction: signed.tx_hash,
+                ledger_index: s,
+              })
+            );
+          }
+          const settled = await Promise.allSettled(batch);
+          for (const item of settled) {
+            if (
+              item.status === "fulfilled" &&
+              item.value?.result?.validated === true &&
+              item.value?.result?.verified === true
+            ) {
+              confirmed = item.value.result;
               break;
             }
-          } catch {
-            // ledger not cached
           }
         }
         if (confirmed) break;
@@ -813,7 +840,9 @@ async function handleSendPayment() {
         throw new Error(
           postSeq > acctState.sequence
             ? `OutcomeUnknown: Sequence ${acctState.sequence} was consumed (do NOT retry; refresh balance to confirm)`
-            : `OutcomeUnknown: Ledger passed #${lastLedgerSeq} without a confirmed tx proof; check balance before retrying`
+            : timedOut && tipSeq <= lastLedgerSeq
+              ? `OutcomeUnknown: Finality polling timed out after 120s (tip #${tipSeq || "?"} vs LastLedgerSequence #${lastLedgerSeq}); check balance before retrying`
+              : `OutcomeUnknown: Ledger passed #${lastLedgerSeq} without a confirmed tx proof; check balance before retrying`
         );
       }
     }
@@ -968,9 +997,7 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
       if ($("pay-import-pin")) $("pay-import-pin").value = "";
       setStatus("pay-setup-status", "");
       renderPayHeader();
-      await syncMyHandleFromServer();
-      refreshMyAccountState();
-      fetchDirectory();
+      Promise.allSettled([syncMyHandleFromServer(), refreshMyAccountState(), fetchDirectory()]);
     } catch (err) {
       setStatus("pay-setup-status", err.message || String(err), "err");
     }
@@ -985,9 +1012,7 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
       if ($("pay-unlock-pin")) $("pay-unlock-pin").value = "";
       setStatus("pay-unlock-status", "");
       renderPayHeader();
-      await syncMyHandleFromServer();
-      refreshMyAccountState();
-      fetchDirectory();
+      Promise.allSettled([syncMyHandleFromServer(), refreshMyAccountState(), fetchDirectory()]);
     } catch (err) {
       setStatus("pay-unlock-status", err.message || String(err), "err");
     }
@@ -1163,7 +1188,7 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
   $("pay-to-input")?.addEventListener("input", (e) => {
     touchAutoLock();
     const val = e.target.value || "";
-    $("pay-confirm-box")?.classList.add("hidden");
+    invalidateConfirm();
     clearTimeout(_dirTimer);
     _dirTimer = setTimeout(() => {
       fetchDirectory(val);
@@ -1183,8 +1208,13 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
     refreshMyAccountState();
     fetchDirectory($("pay-to-input")?.value || "");
   });
-  $("pay-req-amount")?.addEventListener("input", updateShareLink);
-  $("pay-req-memo")?.addEventListener("input", updateShareLink);
+  let _shareTimer = null;
+  const debouncedShareLink = () => {
+    clearTimeout(_shareTimer);
+    _shareTimer = setTimeout(updateShareLink, 150);
+  };
+  $("pay-req-amount")?.addEventListener("input", debouncedShareLink);
+  $("pay-req-memo")?.addEventListener("input", debouncedShareLink);
 
   // Handle deep-link ?pay=@handle&amount=...&memo=...
   const params = new URLSearchParams(location.search);
