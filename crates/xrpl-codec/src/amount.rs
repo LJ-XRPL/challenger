@@ -569,6 +569,16 @@ impl DecimalNumber {
         if self.mantissa == 0 {
             return Ok(other);
         }
+        if self.negative != other.negative
+            && self.mantissa == other.mantissa
+            && self.exponent == other.exponent
+        {
+            return Ok(Self::ZERO);
+        }
+
+        if SMALL_NUMBER_MANTISSA.with(std::cell::Cell::get) {
+            return self.add_small_guard(other, mode);
+        }
 
         // Order so `big` has the larger exponent (or larger mantissa if equal).
         let (big, small) = if self.exponent >= other.exponent {
@@ -672,6 +682,161 @@ impl DecimalNumber {
         };
 
         Self::from_parts_with_round(res_neg, mant, exp, ld, st, mode)
+    }
+
+    /// Mirrors `rippled`'s `Number::operator+=` (`Number.cpp:920-1129`) under
+    /// `MantissaScale::Small` (`CuspRoundingFix::Disabled`): aligns exponents by
+    /// shifting only the smaller-exponent operand into a 16-nibble + sticky
+    /// `Guard`, without expanding the larger-exponent mantissa.
+    fn add_small_guard(self, other: Self, mode: RoundingMode) -> Result<Self, CodecError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum GuardRound {
+            Down,
+            Even,
+            Up,
+        }
+
+        struct SmallGuard {
+            digits: u64,
+            xbit: bool,
+            sbit: bool,
+        }
+
+        impl SmallGuard {
+            const fn new() -> Self {
+                Self {
+                    digits: 0,
+                    xbit: false,
+                    sbit: false,
+                }
+            }
+
+            fn push(&mut self, d: u8) {
+                self.xbit |= (self.digits & 0xF) != 0;
+                self.digits >>= 4;
+                self.digits |= u64::from(d & 0xF) << 60;
+            }
+
+            fn pop(&mut self) -> u8 {
+                let d = ((self.digits & 0xF000_0000_0000_0000) >> 60) as u8;
+                self.digits <<= 4;
+                d
+            }
+
+            const fn empty(&self) -> bool {
+                self.digits == 0 && !self.xbit
+            }
+
+            fn do_drop_digit(&mut self, m: &mut u128, e: &mut i64) {
+                self.push((*m % 10) as u8);
+                *m /= 10;
+                *e += 1;
+            }
+
+            fn do_drop_digit_with_target(&mut self, m: &mut u128, e: &mut i64, target_e: i64) {
+                while *e < target_e {
+                    if *m == 0 && self.digits == 0 {
+                        *e = target_e;
+                        return;
+                    }
+                    self.do_drop_digit(m, e);
+                }
+            }
+
+            fn round(&self, mode: RoundingMode) -> GuardRound {
+                match mode {
+                    RoundingMode::TowardsZero => GuardRound::Down,
+                    RoundingMode::Downward if !self.sbit => GuardRound::Down,
+                    RoundingMode::Upward if self.sbit => GuardRound::Down,
+                    RoundingMode::Downward | RoundingMode::Upward => {
+                        if self.empty() {
+                            GuardRound::Down
+                        } else {
+                            GuardRound::Up
+                        }
+                    }
+                    RoundingMode::ToNearest => {
+                        if self.digits > 0x5000_0000_0000_0000 {
+                            GuardRound::Up
+                        } else if self.digits < 0x5000_0000_0000_0000 {
+                            GuardRound::Down
+                        } else if self.xbit {
+                            GuardRound::Up
+                        } else {
+                            GuardRound::Even
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut xn = self.negative;
+        let mut xm = self.mantissa;
+        let mut xe = self.exponent;
+
+        let yn = other.negative;
+        let mut ym = other.mantissa;
+        let mut ye = other.exponent;
+        let mut g = SmallGuard::new();
+
+        if xe < ye {
+            if xn {
+                g.sbit = true;
+            }
+            g.do_drop_digit_with_target(&mut xm, &mut xe, ye);
+        } else if xe > ye {
+            if yn {
+                g.sbit = true;
+            }
+            g.do_drop_digit_with_target(&mut ym, &mut ye, xe);
+        }
+
+        if xn == yn {
+            xm += ym;
+            if xm > SMALL_MAX_NUM_MANTISSA {
+                g.do_drop_digit(&mut xm, &mut xe);
+            }
+            let r = g.round(mode);
+            if r == GuardRound::Up || (r == GuardRound::Even && (xm & 1) == 1) {
+                xm += 1;
+                if xm > SMALL_MAX_NUM_MANTISSA {
+                    xm /= 10;
+                    xe = xe.checked_add(1).ok_or(CodecError::AmountOverflow)?;
+                }
+            }
+        } else {
+            if xm > ym {
+                xm -= ym;
+            } else {
+                xm = ym - xm;
+                xe = ye;
+                xn = yn;
+            }
+            while xm < SMALL_MIN_NUM_MANTISSA {
+                xm *= 10;
+                xm -= u128::from(g.pop());
+                xe = xe.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
+            }
+            let r = g.round(mode);
+            if r == GuardRound::Up || (r == GuardRound::Even && (xm & 1) == 1) {
+                xm -= 1;
+                if xm < SMALL_MIN_NUM_MANTISSA {
+                    xm *= 10;
+                    xe = xe.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
+                }
+            }
+        }
+
+        if xm < SMALL_MIN_NUM_MANTISSA {
+            xm *= 10;
+            xe = xe.checked_sub(1).ok_or(CodecError::AmountOverflow)?;
+        }
+
+        Ok(Self {
+            negative: xn,
+            mantissa: xm,
+            exponent: xe,
+        })
     }
 
     fn mul(self, other: Self, mode: RoundingMode) -> Result<Self, CodecError> {
@@ -2549,5 +2714,42 @@ mod tests {
                 .unwrap(),
             (1, false)
         );
+    }
+
+    #[test]
+    fn small_mantissa_sub_uses_rippled_guard_without_expanding_big() {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_small_number_mantissa(self.0);
+            }
+        }
+        let _guard = Reset(set_small_number_mantissa(true));
+
+        let cur = Currency::from_iso("ETH").unwrap();
+        let iss = AccountId([1u8; 20]);
+        // Mainnet #108769428 tx010 Batch inner Payment:
+        // 0.001111729826259463 - 0.0001117298262594633
+        // Under MantissaScale::Small, rippled shifts only the smaller-exponent
+        // operand into Guard (dropping digit 3 < 5), yielding 0.001 rather than
+        // 0.0009999999999999997.
+        let a = STAmount::iou(1_111_729_826_259_463, -18, cur, iss).unwrap();
+        let b = STAmount::iou(1_117_298_262_594_633, -19, cur, iss).unwrap();
+        let diff = a.sub(&b).unwrap();
+        assert_eq!(diff.mantissa(), 1_000_000_000_000_000);
+        assert_eq!(diff.exponent(), -18);
+
+        // When the dropped guard digit is > 5 at the 10^15 boundary, rippled's
+        // legacy doRoundDown decrements 10^15 -> 999_999_999_999_999 and scales
+        // by 10 -> 9_999_999_999_999_990e-19.
+        let c = STAmount::iou(1_111_729_826_259_463, -18, cur, iss).unwrap();
+        let d = STAmount::iou(1_117_298_262_594_637, -19, cur, iss).unwrap();
+        let diff2 = c.sub(&d).unwrap();
+        assert_eq!(diff2.mantissa(), 9_999_999_999_999_990);
+        assert_eq!(diff2.exponent(), -19);
+
+        // Exact cancellation returns zero.
+        let zero = a.sub(&a).unwrap();
+        assert!(zero.is_zero());
     }
 }
