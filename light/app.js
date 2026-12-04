@@ -1001,7 +1001,7 @@ function connectRelays(rawList) {
   if (!payController) {
     payController = initChallengerPay({
       client,
-      apiBase: LB_API_BASE,
+      apiBase: "https://challenger.lukejudges.com",
       pushFeed,
       onSwitchToPay: () => switchTab("pay"),
     });
