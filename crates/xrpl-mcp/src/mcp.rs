@@ -145,6 +145,11 @@ impl McpServer {
             "xrpl_sandbox_inspect" => self.tool_sandbox_inspect(args).await,
             "xrpl_sandbox_drop" => self.tool_sandbox_drop(args).await,
             "xrpl_prepare_tx" => self.tool_prepare_tx(args).await,
+            "xrpl_ledger" => self.tool_ledger(args).await,
+            "xrpl_ledger_entry" => self.tool_ledger_entry(args).await,
+            "xrpl_pay_resolve" => self.tool_pay_resolve(args).await,
+            "xrpl_pay_directory" => self.tool_pay_directory(args).await,
+            "xrpl_pay_prepare" => self.tool_pay_prepare(args).await,
             _ => Err(format!("unknown tool `{name}`")),
         }
     }
@@ -461,6 +466,298 @@ impl McpServer {
         .await
     }
 
+    async fn tool_ledger(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let mut req = json!({});
+        if let Some(lh) = args.get("ledger_hash").and_then(Value::as_str) {
+            req["ledger_hash"] = Value::String(lh.trim().to_owned());
+        } else if let Some(li) = args.get("ledger_index") {
+            req["ledger_index"] = li.clone();
+        } else {
+            req["ledger_index"] = Value::String("validated".to_owned());
+        }
+        rpc.call("ledger", req).await.map_err(|e| e.to_string())
+    }
+
+    async fn tool_ledger_entry(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let index = args
+            .get("index")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| "parameter `index` must be a 64-char hex SHAMap state keylet".to_owned())?;
+        let mut req = json!({
+            "index": index.to_ascii_uppercase(),
+            "ledger_index": args.get("ledger_index").cloned().unwrap_or_else(|| json!("validated")),
+        });
+        if args.get("binary").and_then(Value::as_bool) == Some(true) {
+            req["binary"] = Value::Bool(true);
+        }
+        rpc.call("ledger_entry", req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn pay_api_get(&self, path: &str) -> Result<Value, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        let base = std::env::var("CHALLENGER_PAY_API_BASE")
+            .unwrap_or_else(|_| "http://127.0.0.1:5093".to_owned());
+        let stripped = base
+            .trim()
+            .strip_prefix("http://")
+            .ok_or_else(|| "CHALLENGER_PAY_API_BASE must be an http:// loopback URL".to_owned())?;
+        let host_port = stripped.split('/').next().unwrap_or(stripped);
+        let mut stream = TcpStream::connect(host_port)
+            .await
+            .map_err(|e| format!("failed to connect to Challenger Pay directory {host_port}: {e}"))?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("directory write failed: {e}"))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| format!("directory read failed: {e}"))?;
+        let text = String::from_utf8_lossy(&raw);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .ok_or_else(|| "malformed HTTP response from directory".to_owned())?;
+        serde_json::from_str(body).map_err(|e| format!("invalid JSON from directory: {e}"))
+    }
+
+    async fn tool_pay_resolve(&self, args: &Value) -> Result<Value, String> {
+        let raw_handle = args.get("handle").and_then(Value::as_str);
+        let raw_addr = args.get("address").and_then(Value::as_str);
+        let (query_path, expected_handle) = if let Some(h) = raw_handle {
+            let clean = xrpl_light_core::pay::normalize_handle(h)?;
+            (format!("/api/light/pay/resolve?handle={clean}"), Some(clean))
+        } else if let Some(a) = raw_addr {
+            let trimmed = a.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err("invalid XRPL `address`".to_owned());
+            }
+            (format!("/api/light/pay/resolve?address={trimmed}"), None)
+        } else {
+            return Err("provide `handle` or `address`".to_owned());
+        };
+        let resp = self.pay_api_get(&query_path).await?;
+        if resp.get("found").and_then(Value::as_bool) != Some(true) {
+            return Ok(json!({ "ok": true, "found": false, "account": null }));
+        }
+        let acct = resp
+            .get("account")
+            .ok_or_else(|| "missing account in directory response".to_owned())?;
+        let handle = acct.get("handle").and_then(Value::as_str).unwrap_or("");
+        let address = acct.get("address").and_then(Value::as_str).unwrap_or("");
+        let pub_key_hex = acct.get("pub_key_hex").and_then(Value::as_str).unwrap_or("");
+        let sig_hex = acct.get("sig_hex").and_then(Value::as_str).unwrap_or("");
+        let ts = acct.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(exp) = expected_handle.as_deref() {
+            let returned = xrpl_light_core::pay::normalize_handle(handle)?;
+            if returned != exp {
+                return Err(format!(
+                    "SECURITY ALERT: directory returned @{returned} instead of @{exp}"
+                ));
+            }
+        }
+        let sig_ok = xrpl_light_core::pay::verify_handle_claim(
+            pub_key_hex,
+            address,
+            handle,
+            ts,
+            sig_hex,
+        )?;
+        if !sig_ok {
+            return Err(format!("SECURITY ALERT: invalid Ed25519 claim signature for @{handle}"));
+        }
+        let funded = if let Ok(rpc) = self.require_rpc() {
+            rpc.call(
+                "account_info",
+                json!({ "account": address, "ledger_index": "validated" }),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.get("account_data").cloned())
+            .is_some()
+        } else {
+            false
+        };
+        Ok(json!({
+            "ok": true,
+            "found": true,
+            "verified_ed25519": true,
+            "funded": funded,
+            "account": {
+                "handle": handle,
+                "address": address,
+                "pub_key_hex": pub_key_hex,
+                "timestamp": ts,
+            }
+        }))
+    }
+
+    async fn tool_pay_directory(&self, args: &Value) -> Result<Value, String> {
+        let q = args
+            .get("q")
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.trim()
+                    .trim_start_matches('@')
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+                    .take(24)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, 50);
+        let resp = self
+            .pay_api_get(&format!("/api/light/pay/directory?q={q}&limit={limit}"))
+            .await?;
+        let mut verified = Vec::new();
+        if let Some(arr) = resp.get("accounts").and_then(Value::as_array) {
+            for a in arr {
+                let h = a.get("handle").and_then(Value::as_str).unwrap_or("");
+                let addr = a.get("address").and_then(Value::as_str).unwrap_or("");
+                let pk = a.get("pub_key_hex").and_then(Value::as_str).unwrap_or("");
+                let sig = a.get("sig_hex").and_then(Value::as_str).unwrap_or("");
+                let ts = a.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+                if xrpl_light_core::pay::verify_handle_claim(pk, addr, h, ts, sig).unwrap_or(false)
+                {
+                    verified.push(json!({
+                        "handle": h,
+                        "address": addr,
+                        "verified_ed25519": true,
+                    }));
+                }
+            }
+        }
+        Ok(json!({ "ok": true, "count": verified.len(), "accounts": verified }))
+    }
+
+    async fn tool_pay_prepare(&self, args: &Value) -> Result<Value, String> {
+        let from = args
+            .get("from_account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `from_account`".to_owned())?;
+        let to_handle = args
+            .get("to_handle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required parameter `to_handle`".to_owned())?;
+        let amount_xrp = args
+            .get("amount_xrp")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .ok_or_else(|| "missing required parameter `amount_xrp` (string, e.g. \"5\")".to_owned())?;
+        // Parse XRP to drops strictly (max 6 decimals, > 0)
+        let mut parts = amount_xrp.split('.');
+        let w_str = parts.next().unwrap_or("");
+        let f_str = parts.next().unwrap_or("");
+        if parts.next().is_some()
+            || w_str.is_empty()
+            || !w_str.bytes().all(|b| b.is_ascii_digit())
+            || !f_str.bytes().all(|b| b.is_ascii_digit())
+            || f_str.len() > 6
+        {
+            return Err("invalid `amount_xrp` (expected positive decimal with up to 6 fractional digits)".to_owned());
+        }
+        let whole: u64 = w_str.parse().map_err(|_| "amount_xrp overflow".to_owned())?;
+        let mut padded = f_str.to_owned();
+        while padded.len() < 6 {
+            padded.push('0');
+        }
+        let frac: u64 = padded.parse().unwrap_or(0);
+        let drops = whole
+            .checked_mul(1_000_000)
+            .and_then(|v| v.checked_add(frac))
+            .filter(|&d| d > 0)
+            .ok_or_else(|| "amount_xrp must be > 0".to_owned())?;
+
+        let resolved = self.tool_pay_resolve(&json!({ "handle": to_handle })).await?;
+        if resolved.get("found").and_then(Value::as_bool) != Some(true) {
+            return Err(format!("recipient @{to_handle} is not registered on Challenger Pay"));
+        }
+        let dest = resolved
+            .pointer("/account/address")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing resolved address".to_owned())?
+            .to_owned();
+        let clean_handle = resolved
+            .pointer("/account/handle")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if dest == from {
+            return Err("self-payments are not allowed".to_owned());
+        }
+        let memo = args
+            .get("memo")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut tx_json = json!({
+            "TransactionType": "Payment",
+            "Account": from,
+            "Destination": dest,
+            "Amount": drops.to_string(),
+            "Flags": 0,
+        });
+        if let Some(m) = memo {
+            if m.len() > xrpl_light_core::pay::MAX_PAY_MEMO_BYTES {
+                return Err("memo exceeds 256 bytes".to_owned());
+            }
+            tx_json["Memos"] = json!([{
+                "Memo": {
+                    "MemoType": hex::encode_upper(b"text/plain"),
+                    "MemoData": hex::encode_upper(m.as_bytes()),
+                }
+            }]);
+        }
+        let tip = self.resolve_tip().await;
+        let rpc = self.rpc.clone();
+        let mut prepared = self
+            .run_blocking("pay_prepare", move || {
+                prepare_tx_sync(rpc, &tip, &tx_json, None)
+            })
+            .await?;
+        let mut handoff_url = format!(
+            "https://light.lukejudges.com/?pay=%40{clean_handle}&amount={amount_xrp}"
+        );
+        if let Some(m) = memo {
+            let encoded_m: String = m
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            handoff_url.push_str("&memo=");
+            handoff_url.push_str(&encoded_m);
+        }
+        if let Some(obj) = prepared.as_object_mut() {
+            obj.insert("to_handle".to_owned(), json!(format!("@{clean_handle}")));
+            obj.insert("verified_ed25519".to_owned(), json!(true));
+            obj.insert("challenger_pay_url".to_owned(), json!(handoff_url));
+        }
+        Ok(prepared)
+    }
+
     async fn handle_resource_read(&self, params: &Value) -> Result<Value, (i32, String)> {
         let uri = params
             .get("uri")
@@ -681,6 +978,71 @@ pub fn tool_definitions() -> Vec<Value> {
                     "allow_high_fee": { "type": "boolean", "default": false, "description": "Explicitly allow Fee above 1 XRP (1,000,000 drops)." }
                 },
                 "required": ["tx_json"]
+            }
+        }),
+        json!({
+            "name": "xrpl_ledger",
+            "description": "Fetch a validated XRPL ledger header by sequence, hash, or 'validated' (preserves Challenger Light SHAMap proof metadata when backed by challenger-light).",
+            "annotations": { "title": "Fetch Validated Ledger Header", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ledger_index": { "description": "Ledger sequence number or 'validated'." },
+                    "ledger_hash": { "type": "string", "description": "64-char hex ledger hash." }
+                }
+            }
+        }),
+        json!({
+            "name": "xrpl_ledger_entry",
+            "description": "Fetch a verified XRPL ledger state entry by 64-char hex SHAMap keylet (parity with Challenger Light verify_state_proof).",
+            "annotations": { "title": "Fetch Verified Ledger State Entry", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "index": { "type": "string", "description": "64-char hex SHAMap state keylet." },
+                    "ledger_index": { "description": "Optional ledger sequence or 'validated'." },
+                    "binary": { "type": "boolean", "default": false }
+                },
+                "required": ["index"]
+            }
+        }),
+        json!({
+            "name": "xrpl_pay_resolve",
+            "description": "Resolve a Challenger Pay @handle or r-address and cryptographically verify its Ed25519 handle claim locally.",
+            "annotations": { "title": "Resolve & Verify Challenger Pay Handle", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handle": { "type": "string", "description": "Challenger Pay @handle (e.g. 'luke' or '@luke')." },
+                    "address": { "type": "string", "description": "Optional XRPL r-address for reverse lookup." }
+                }
+            }
+        }),
+        json!({
+            "name": "xrpl_pay_directory",
+            "description": "Search the closed Challenger Pay @handle directory, returning only entries whose Ed25519 claim signatures verify locally.",
+            "annotations": { "title": "Search Challenger Pay Directory", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "q": { "type": "string", "description": "Optional handle prefix filter." },
+                    "limit": { "type": "integer", "default": 20, "minimum": 1, "maximum": 50 }
+                }
+            }
+        }),
+        json!({
+            "name": "xrpl_pay_prepare",
+            "description": "Non-custodially prepare a locked pure-XRP Payment to a verified Challenger Pay @handle. Verifies the Ed25519 claim, rejects self-payments, caps fees, simulates, and returns an unsigned signing payload plus a Challenger Pay deep link.",
+            "annotations": { "title": "Prepare Locked Pure-XRP P2P Payment", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_account": { "type": "string", "description": "Sender XRPL r-address." },
+                    "to_handle": { "type": "string", "description": "Recipient Challenger Pay @handle." },
+                    "amount_xrp": { "type": "string", "description": "Amount in XRP (e.g. '5' or '1.25')." },
+                    "memo": { "type": "string", "description": "Optional UTF-8 note (max 256 bytes)." }
+                },
+                "required": ["from_account", "to_handle", "amount_xrp"]
             }
         }),
     ]

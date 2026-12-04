@@ -28,5 +28,6 @@ tracing-subscriber = { workspace = true }
 
 xrpl-codec = { workspace = true }
 xrpl-crypto = { workspace = true }
+xrpl-light-core = { workspace = true }
 xrpl-shamap = { workspace = true }
 xrpl-tx-engine = { workspace = true }

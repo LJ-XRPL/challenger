@@ -1842,6 +1842,7 @@ dependencies = [
  "tracing-subscriber",
  "xrpl-codec",
  "xrpl-crypto",
+ "xrpl-light-core",
  "xrpl-shamap",
  "xrpl-tx-engine",
 ]

@@ -52,10 +52,15 @@ mod tests {
             .await
             .expect("tools/list returns response");
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 10);
+        assert_eq!(list.len(), 15);
         assert!(list.iter().any(|t| t["name"] == "xrpl_simulate_tx"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_sandbox_exec"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_prepare_tx"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_ledger"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_ledger_entry"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_pay_resolve"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_pay_directory"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_pay_prepare"));
     }
 
     #[test]

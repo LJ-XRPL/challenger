@@ -334,7 +334,7 @@ fn render_pfp_rows(node_id: &str) -> Vec<String> {
     rows
 }
 
-async fn https_json_request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String> {
+pub(crate) async fn https_json_request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String> {
     let url = format!("{LB_BASE_URL}{path}");
     let headers: &[(&str, &str)] = if body.is_some() {
         &[

@@ -16,9 +16,12 @@
  *    above `LastLedgerSequence` proves non-consumption.
  */
 
+import { renderQrSvg } from "./qr.js?v=58";
+
 const VAULT_KEY = "challenger_pay_vault_v1";
 const HANDLE_KEY = "challenger_pay_handle_v1";
 const RECEIPTS_KEY = "challenger_pay_receipts_v1";
+const TOFU_PINS_KEY = "challenger_pay_tofu_pins_v1";
 const FEE_SETTINGS_KEYLET = "4BC50C9B0D8515D3EAAE1E74B29A95804346C491EE1A95BF25E4AAB854A6A652";
 const MAX_FEE_DROPS = 2_000_000n;
 const DEFAULT_FALLBACK_FEE_DROPS = 15n;
@@ -30,8 +33,138 @@ let _unlockedSeedHex = null;
 let _wallet = null; // { address, pub_key_hex }
 let _myHandle = null; // string without '@'
 let _selectedRecipient = null; // { handle, address, pub_key_hex, timestamp, sig_hex, sigVerified, acctVerified, funded }
+let _pendingConfirm = null; // frozen { handle, address, amountDrops, feeDrops, memo, funded }
+let _lookupSeq = 0;
+let _sendInFlight = false;
 let _directoryCache = [];
 let _dirTimer = null;
+let _lastAcctState = null; // { funded, balanceDrops, sequence, ownerCount, ledgerIndex }
+let _autoLockTimer = null;
+let _seedHideTimer = null;
+let _resetConfirmUntil = 0;
+let _activePayPanel = "send";
+const AUTO_LOCK_MS = 15 * 60 * 1000;
+
+function loadTofuPins() {
+  try {
+    const raw = localStorage.getItem(TOFU_PINS_KEY);
+    const obj = raw ? JSON.parse(raw) : {};
+    return obj && typeof obj === "object" ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+function checkAndPinTofuHandle(handle, address) {
+  const pins = loadTofuPins();
+  if (pins[handle] && pins[handle] !== address) {
+    return { ok: false, expected: pins[handle] };
+  }
+  if (!pins[handle]) {
+    pins[handle] = address;
+    try {
+      localStorage.setItem(TOFU_PINS_KEY, JSON.stringify(pins));
+    } catch {
+      // ignore storage quota
+    }
+  }
+  return { ok: true };
+}
+
+function formatDropsPlain(dropsVal) {
+  try {
+    const d = BigInt(String(dropsVal || "0"));
+    const whole = d / 1_000_000n;
+    const frac = String(d % 1_000_000n).padStart(6, "0").replace(/0+$/, "");
+    return frac ? `${whole.toString()}.${frac}` : whole.toString();
+  } catch {
+    return "0";
+  }
+}
+
+function invalidateConfirm() {
+  _pendingConfirm = null;
+  $("pay-confirm-box")?.classList.add("hidden");
+}
+
+function touchAutoLock() {
+  if (_autoLockTimer) clearTimeout(_autoLockTimer);
+  if (!_unlockedSeedHex) return;
+  _autoLockTimer = setTimeout(() => {
+    lockWallet();
+  }, AUTO_LOCK_MS);
+}
+
+function lockWallet() {
+  if (_autoLockTimer) clearTimeout(_autoLockTimer);
+  if (_seedHideTimer) clearTimeout(_seedHideTimer);
+  _unlockedSeedHex = null;
+  _wallet = null;
+  _selectedRecipient = null;
+  _lastAcctState = null;
+  const drawer = $("pay-backup-drawer");
+  if (drawer) drawer.classList.add("hidden");
+  if ($("pay-backup-box")) $("pay-backup-box").textContent = "";
+  if ($("pay-confirm-box")) $("pay-confirm-box").classList.add("hidden");
+  renderPayHeader();
+}
+
+async function copyTextSafe(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function fmtRelTime(ts) {
+  const s = Math.max(0, Math.floor((Date.now() - Number(ts || 0)) / 1000));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+function switchPayPanel(panel) {
+  _activePayPanel = panel;
+  document.querySelectorAll("[data-pay-panel]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.payPanel === panel);
+  });
+  ["send", "receive", "activity"].forEach((p) => {
+    const node = $(`pay-panel-${p}`);
+    if (node) node.classList.toggle("hidden", p !== panel);
+  });
+  if (panel === "receive") updateShareLink();
+  if (panel === "activity") renderReceipts();
+}
+
+function setProgressStep(stepNum) {
+  const box = $("pay-progress-steps");
+  if (!box) return;
+  if (!stepNum) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  box.querySelectorAll("[data-pay-step]").forEach((el) => {
+    const n = Number(el.dataset.payStep || 0);
+    el.classList.toggle("done", n < stepNum || stepNum === 5);
+    el.classList.toggle("active", n === stepNum && stepNum <= 4);
+  });
+}
 
 function $(id) {
   return document.getElementById(id);
@@ -214,6 +347,7 @@ async function resolveVerifiedFeeDrops() {
 async function refreshMyAccountState() {
   const balEl = $("pay-balance-xrp");
   const subEl = $("pay-balance-sub");
+  const spendEl = $("pay-spendable-line");
   if (!_wallet || !balEl) return null;
   try {
     const res = await _client.request({
@@ -221,22 +355,38 @@ async function refreshMyAccountState() {
       account: _wallet.address,
     });
     if (res?.result?.account_data) {
-      const drops = res.result.account_data.Balance || "0";
+      const drops = BigInt(String(res.result.account_data.Balance || "0"));
       const seq = Number(res.result.account_data.Sequence || 0);
+      const ownerCount = Number(res.result.account_data.OwnerCount || 0);
       const lgr = res.result.ledger_index || 0;
+      const reserveDrops = 1_000_000n + BigInt(Math.max(0, ownerCount)) * 200_000n;
       balEl.textContent = `${formatDrops(drops)} XRP`;
       if (subEl) {
-        subEl.textContent = `SHAMap verified · Ledger #${Number(lgr).toLocaleString()} · Seq ${seq}`;
+        subEl.textContent = `✓ SHAMap Verified · #${Number(lgr).toLocaleString()} · Seq ${seq}`;
+        subEl.style.color = "var(--ok-bright)";
       }
-      return { funded: true, balanceDrops: BigInt(drops), sequence: seq, ledgerIndex: lgr };
+      if (spendEl) {
+        const spendable = drops > reserveDrops ? drops - reserveDrops : 0n;
+        spendEl.textContent = `Available: ${formatDrops(spendable)} XRP · Reserve: ${formatDrops(reserveDrops)} XRP`;
+      }
+      _lastAcctState = { funded: true, balanceDrops: drops, sequence: seq, ownerCount, ledgerIndex: lgr };
+      return _lastAcctState;
     }
     balEl.textContent = "0 XRP";
     if (subEl) {
-      subEl.textContent = "Unfunded account — send >= 1 XRP to activate on XRPL Mainnet";
+      subEl.textContent = "Unfunded Mainnet account";
+      subEl.style.color = "var(--warn)";
     }
-    return { funded: false, balanceDrops: 0n, sequence: 0, ledgerIndex: 0 };
+    if (spendEl) {
+      spendEl.textContent = "Send ≥ 1 XRP to your r-Address (Receive tab) to activate";
+    }
+    _lastAcctState = { funded: false, balanceDrops: 0n, sequence: 0, ledgerIndex: 0 };
+    return _lastAcctState;
   } catch (err) {
-    if (subEl) subEl.textContent = `Waiting for quorum proof (${err.message || "syncing"})`;
+    if (subEl) {
+      subEl.textContent = `Waiting for quorum proof (${err.message || "syncing"})`;
+      subEl.style.color = "var(--mute)";
+    }
     return null;
   }
 }
@@ -280,13 +430,28 @@ function renderPayHeader() {
     unlockCard.style.display = "block";
     activeArea.style.display = "none";
     if ($("pay-locked-addr")) $("pay-locked-addr").textContent = rec.address;
+    if ($("pay-locked-handle-line")) {
+      $("pay-locked-handle-line").textContent = _myHandle
+        ? `@${_myHandle} · Encrypted local Ed25519 vault`
+        : "Encrypted local Ed25519 vault";
+    }
     return;
   }
   setupCard.style.display = "none";
   unlockCard.style.display = "none";
   activeArea.style.display = "block";
+  touchAutoLock();
 
   if ($("pay-my-address")) $("pay-my-address").textContent = _wallet.address;
+  const addrQrEl = $("pay-addr-qr");
+  if (addrQrEl && _wallet.address) {
+    try {
+      addrQrEl.innerHTML = renderQrSvg(_wallet.address, 184);
+      addrQrEl.style.display = "block";
+    } catch {
+      addrQrEl.style.display = "none";
+    }
+  }
   const handleBadge = $("pay-my-handle-badge");
   const claimRow = $("pay-claim-row");
   if (_myHandle) {
@@ -307,7 +472,11 @@ function renderPayHeader() {
 
 function updateShareLink() {
   const linkEl = $("pay-share-link");
-  if (!linkEl || !_myHandle) return;
+  const qrEl = $("pay-link-qr");
+  if (!linkEl || !_myHandle) {
+    if (qrEl) qrEl.style.display = "none";
+    return;
+  }
   const amt = ($("pay-req-amount")?.value || "").trim();
   const memo = ($("pay-req-memo")?.value || "").trim();
   const url = new URL(location.href);
@@ -316,42 +485,73 @@ function updateShareLink() {
   url.searchParams.set("pay", `@${_myHandle}`);
   if (amt) url.searchParams.set("amount", amt);
   if (memo) url.searchParams.set("memo", memo);
-  linkEl.textContent = url.toString();
+  const fullUrl = url.toString();
+  linkEl.textContent = fullUrl;
+  if (qrEl) {
+    try {
+      qrEl.innerHTML = renderQrSvg(fullUrl, 184);
+      qrEl.style.display = "block";
+    } catch {
+      qrEl.style.display = "none";
+    }
+  }
 }
 
 function renderReceipts() {
   const host = $("pay-receipts-list");
-  if (!host) return;
   const list = loadReceipts();
+  if ($("pay-activity-count")) {
+    $("pay-activity-count").textContent = list.length ? `(${list.length})` : "";
+  }
+  if (!host) return;
   if (!list.length) {
-    host.innerHTML = `<div class="mono muted" style="font-size:0.74rem;">No payments sent from this device yet.</div>`;
+    host.innerHTML = `<div class="mono muted" style="font-size:0.74rem;padding:0.4rem 0;">No payments sent from this device yet.</div>`;
     return;
   }
   host.innerHTML = list
     .map((r) => {
       const pillColor =
         r.status === "verified"
-          ? "var(--ok)"
+          ? "var(--ok-bright)"
           : r.status === "unknown"
             ? "var(--warn)"
             : "var(--err)";
       const label =
         r.status === "verified"
-          ? `Verified #${Number(r.ledgerIndex || 0).toLocaleString()}`
+          ? `✓ #${Number(r.ledgerIndex || 0).toLocaleString()}`
           : r.status === "unknown"
             ? "OutcomeUnknown"
             : r.status || "Failed";
+      const txShort = r.txHash ? `${r.txHash.slice(0, 10)}…${r.txHash.slice(-6)}` : "";
       return `
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.6rem;padding:0.55rem 0;border-bottom:1px solid var(--border);">
-          <div style="min-width:0;">
-            <div style="font-size:0.84rem;font-weight:600;">To @${esc(r.toHandle)} <span class="mono muted" style="font-size:0.72rem;">(${esc(formatDrops(r.amountDrops))} XRP)</span></div>
-            <div class="mono muted" style="font-size:0.68rem;overflow:hidden;text-overflow:ellipsis;">${esc(r.txHash || "")}${r.memo ? " · " + esc(r.memo) : ""}</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.6rem;padding:0.65rem 0;border-bottom:1px solid var(--border);">
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+              <span style="font-size:0.86rem;font-weight:600;color:var(--text);">↑ @${esc(r.toHandle)}</span>
+              <span class="mono" style="font-size:0.78rem;font-weight:600;color:var(--ok-bright);">${esc(formatDrops(r.amountDrops))} XRP</span>
+              <span class="mono muted" style="font-size:0.66rem;">${esc(fmtRelTime(r.ts))}</span>
+            </div>
+            <div class="mono muted" style="font-size:0.68rem;margin-top:0.2rem;display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+              ${r.txHash ? `<button type="button" data-copy-tx="${esc(r.txHash)}" style="background:none;border:0;padding:0;color:var(--mute);font:inherit;cursor:pointer;text-decoration:underline;">${esc(txShort)}</button>` : ""}
+              ${r.memo ? `<span>· ${esc(r.memo)}</span>` : ""}
+            </div>
           </div>
-          <span class="pill" style="color:${pillColor};flex:0 0 auto;">${esc(label)}</span>
+          <span class="pill" style="color:${pillColor};flex:0 0 auto;font-size:0.66rem;">${esc(label)}</span>
         </div>
       `;
     })
     .join("");
+
+  host.querySelectorAll("[data-copy-tx]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const h = btn.getAttribute("data-copy-tx") || "";
+      const orig = btn.textContent;
+      if (await copyTextSafe(h)) {
+        btn.textContent = "Copied tx ✓";
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      }
+    });
+  });
 }
 
 async function fetchDirectory(query = "") {
@@ -374,12 +574,12 @@ async function fetchDirectory(query = "") {
       .filter((a) => !_wallet || a.address !== _wallet.address)
       .map(
         (a) => `
-        <button type="button" class="btn-secondary" data-pick-handle="${esc(a.handle)}" style="width:100%;display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;text-align:left;padding:0.5rem 0.7rem;">
-          <span style="font-weight:600;">@${esc(a.handle)}</span>
-          <span class="mono muted" style="font-size:0.68rem;">${esc(a.address.slice(0, 8))}…${esc(a.address.slice(-6))}</span>
+        <button type="button" class="pay-dir-pill${_selectedRecipient && _selectedRecipient.handle === a.handle ? " selected" : ""}" data-pick-handle="${esc(a.handle)}">
+          <span>@${esc(a.handle)}</span>
+          <span class="mono muted" style="font-size:0.64rem;">${esc(a.address.slice(0, 5))}…</span>
         </button>`
       )
-      .join("") || `<div class="mono muted" style="font-size:0.72rem;">Only your own account is registered so far — share your link to invite friends.</div>`;
+      .join("") || `<span class="mono muted" style="font-size:0.7rem;">No other @handles yet — share your Receive link to invite friends.</span>`;
 
     listEl.querySelectorAll("[data-pick-handle]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -394,10 +594,12 @@ async function fetchDirectory(query = "") {
 }
 
 async function verifyRecipientHandle(rawHandle) {
+  const mySeq = ++_lookupSeq;
   _selectedRecipient = null;
+  invalidateConfirm();
   const badge = $("pay-recipient-status");
-  const sendBtn = $("pay-send-btn");
-  if (sendBtn) sendBtn.disabled = true;
+  const reviewBtn = $("pay-review-btn");
+  if (reviewBtn) reviewBtn.disabled = true;
 
   const clean = String(rawHandle || "").trim().replace(/^@/, "").toLowerCase();
   if (!clean || clean.length < 3) {
@@ -412,21 +614,33 @@ async function verifyRecipientHandle(rawHandle) {
     const resp = await fetch(
       `${_apiBase}/api/light/pay/resolve?handle=${encodeURIComponent(clean)}`
     );
+    if (mySeq !== _lookupSeq || _sendInFlight) return null;
     if (!resp.ok) throw new Error(`Directory error (${resp.status})`);
     const data = await resp.json();
+    if (mySeq !== _lookupSeq || _sendInFlight) return null;
     if (!data?.ok || !data.found || !data.account) {
       throw new Error(`@${clean} is not a registered account on this P2P network`);
     }
     const acct = data.account;
+    const returnedHandle = String(acct.handle || "").trim().replace(/^@/, "").toLowerCase();
+    const currentInput = String($("pay-to-input")?.value || "").trim().replace(/^@/, "").toLowerCase();
+    if (returnedHandle !== clean || (currentInput && currentInput !== clean)) {
+      throw new Error(`SECURITY ALERT: Directory returned @${returnedHandle || "unknown"} instead of @${clean}`);
+    }
     if (_wallet && acct.address === _wallet.address) {
       throw new Error("Self-payments are disabled");
     }
-    // 1. Cryptographically verify the recipient's Ed25519 claim locally in WASM!
     const sigOk = await _client.payVerifyHandleClaim(acct);
+    if (mySeq !== _lookupSeq || _sendInFlight) return null;
     if (!sigOk) {
       throw new Error(`SECURITY ALERT: Invalid Ed25519 signature for @${clean} — payment blocked`);
     }
-    // 2. Verify recipient account status on XRPL Mainnet via local SHAMap proof.
+    const tofu = checkAndPinTofuHandle(returnedHandle, acct.address);
+    if (!tofu.ok) {
+      throw new Error(
+        `SECURITY ALERT: @${returnedHandle} previously resolved to ${tofu.expected} but directory now returned ${acct.address} — payment blocked`
+      );
+    }
     let funded = false;
     try {
       const info = await _client.request({ command: "account_info", account: acct.address });
@@ -434,17 +648,24 @@ async function verifyRecipientHandle(rawHandle) {
     } catch {
       funded = false;
     }
+    if (mySeq !== _lookupSeq || _sendInFlight) return null;
+    const latestInput = String($("pay-to-input")?.value || "").trim().replace(/^@/, "").toLowerCase();
+    if (latestInput && latestInput !== clean) return null;
 
-    _selectedRecipient = { ...acct, sigVerified: true, funded };
+    _selectedRecipient = { ...acct, handle: returnedHandle, sigVerified: true, funded };
     if (badge) {
       const fundNote = funded
         ? "Funded on Mainnet"
         : "Not yet funded (first payment >= 1 XRP activates it)";
-      badge.innerHTML = `<div class="mono" style="font-size:0.72rem;color:var(--ok);margin-top:0.4rem;">✓ @${esc(acct.handle)} → ${esc(acct.address)} · Ed25519 claim verified in WASM · ${esc(fundNote)}</div>`;
+      badge.innerHTML = `<div class="mono" style="font-size:0.72rem;color:var(--ok);margin-top:0.4rem;">✓ @${esc(returnedHandle)} → ${esc(acct.address)} · Ed25519 claim + TOFU pin verified · ${esc(fundNote)}</div>`;
     }
-    if (sendBtn) sendBtn.disabled = false;
+    if (reviewBtn && !_sendInFlight) reviewBtn.disabled = false;
+    document.querySelectorAll("[data-pick-handle]").forEach((b) => {
+      b.classList.toggle("selected", b.getAttribute("data-pick-handle") === returnedHandle);
+    });
     return _selectedRecipient;
   } catch (err) {
+    if (mySeq !== _lookupSeq) return null;
     if (badge) {
       badge.innerHTML = `<div class="mono" style="font-size:0.72rem;color:var(--err);margin-top:0.4rem;">✗ ${esc(err.message)}</div>`;
     }
@@ -453,38 +674,42 @@ async function verifyRecipientHandle(rawHandle) {
 }
 
 async function handleSendPayment() {
+  if (_sendInFlight) return;
   if (!_unlockedSeedHex || !_wallet) {
     setStatus("pay-send-status", "Unlock your wallet first", "err");
     return;
   }
-  const toVal = $("pay-to-input")?.value || "";
-  const rec = _selectedRecipient || (await verifyRecipientHandle(toVal));
-  if (!rec || !rec.sigVerified) {
-    setStatus("pay-send-status", "Recipient must be a verified @handle on this network", "err");
+  const snap = _pendingConfirm;
+  if (!snap || !snap.address || !snap.handle || !snap.amountDrops || !snap.feeDrops) {
+    setStatus("pay-send-status", "Click Review Payment first to confirm recipient and amount.", "err");
+    invalidateConfirm();
+    return;
+  }
+  const { handle: recHandle, address: recAddress, amountDrops, feeDrops, memo, funded: recFunded } = snap;
+  if (!recFunded && amountDrops < 1_000_000n) {
+    setStatus("pay-send-status", "Unfunded XRPL accounts require at least 1 XRP to activate.", "err");
     return;
   }
 
-  let amountDrops;
-  try {
-    amountDrops = parseXrpToDrops($("pay-amount-input")?.value || "");
-  } catch (err) {
-    setStatus("pay-send-status", err.message, "err");
-    return;
-  }
-  const memo = ($("pay-memo-input")?.value || "").trim();
+  _sendInFlight = true;
+  invalidateConfirm();
   const btn = $("pay-send-btn");
+  const reviewBtn = $("pay-review-btn");
   if (btn) btn.disabled = true;
+  if (reviewBtn) reviewBtn.disabled = true;
+  touchAutoLock();
 
   try {
+    setProgressStep(1);
     setStatus("pay-send-status", "1/4 Verifying sender Sequence & balance via SHAMap proof…");
     const acctState = await refreshMyAccountState();
     if (!acctState || !acctState.funded) {
       throw new Error("Your wallet is not funded on XRPL Mainnet yet");
     }
-    const feeDrops = await resolveVerifiedFeeDrops();
-    if (acctState.balanceDrops < amountDrops + feeDrops + 1_000_000n) {
+    const reserveDrops = 1_000_000n + BigInt(Math.max(0, acctState.ownerCount || 0)) * 200_000n;
+    if (acctState.balanceDrops < amountDrops + feeDrops + reserveDrops) {
       throw new Error(
-        `Insufficient spendable XRP (balance ${formatDrops(acctState.balanceDrops)} XRP; 1 XRP base reserve required)`
+        `Insufficient spendable XRP (balance ${formatDrops(acctState.balanceDrops)} XRP; ${formatDrops(reserveDrops)} XRP reserve required)`
       );
     }
     const ledgerRes = await _client.request({ command: "ledger", ledger_index: "validated" });
@@ -494,13 +719,14 @@ async function handleSendPayment() {
     }
     const lastLedgerSeq = currentSeq + 20;
 
+    setProgressStep(2);
     setStatus(
       "pay-send-status",
       `2/4 Signing locked pure-XRP Payment in WASM (fee ${feeDrops.toString()} drops)…`
     );
     const signed = await _client.payBuildAndSignXrpPayment({
       seedHex: _unlockedSeedHex,
-      destination: rec.address,
+      destination: recAddress,
       amountDrops: amountDrops.toString(),
       sequence: acctState.sequence,
       feeDrops: feeDrops.toString(),
@@ -508,15 +734,16 @@ async function handleSendPayment() {
       memo: memo || null,
     });
 
+    setProgressStep(3);
     setStatus("pay-send-status", "3/4 Broadcasting across all connected Challenger relays…");
     await _client.request({ command: "submit", tx_blob: signed.tx_blob });
 
+    setProgressStep(4);
     setStatus(
       "pay-send-status",
       `4/4 Waiting for quorum-verified SHAMap inclusion (tx ${signed.tx_hash.slice(0, 12)}…)…`
     );
 
-    // Poll for verified SHAMap inclusion up to LastLedgerSequence with OutcomeUnknown safety.
     let confirmed = null;
     while (true) {
       await new Promise((r) => setTimeout(r, 2000));
@@ -532,20 +759,39 @@ async function handleSendPayment() {
       const tip = await _client.request({ command: "ledger", ledger_index: "validated" }).catch(() => null);
       const tipSeq = Number(tip?.result?.ledger_index || 0);
       if (tipSeq > lastLedgerSeq) {
-        // Verify whether Sequence was consumed before declaring failure!
+        for (let seq = currentSeq; seq <= lastLedgerSeq; seq++) {
+          try {
+            const explicitRes = await _client.request({
+              command: "tx",
+              transaction: signed.tx_hash,
+              ledger_index: seq,
+            });
+            if (explicitRes?.result?.validated === true && explicitRes?.result?.verified === true) {
+              confirmed = explicitRes.result;
+              break;
+            }
+          } catch {
+            // ledger not cached
+          }
+        }
+        if (confirmed) break;
+
         const checkAcct = await _client
           .request({ command: "account_info", account: _wallet.address })
           .catch(() => null);
+        const acctProofVerified =
+          checkAcct?.result?.challenger_proof?.verified === true ||
+          checkAcct?.result?.verified === true;
         const postSeq = Number(checkAcct?.result?.account_data?.Sequence || 0);
         const postLgr = Number(checkAcct?.result?.ledger_index || 0);
         if (
-          checkAcct?.result?.verified === true &&
+          acctProofVerified &&
           postLgr > lastLedgerSeq &&
           postSeq > 0 &&
           postSeq <= acctState.sequence
         ) {
           saveReceipt({
-            toHandle: rec.handle,
+            toHandle: recHandle,
             amountDrops: amountDrops.toString(),
             txHash: signed.tx_hash,
             memo,
@@ -557,7 +803,7 @@ async function handleSendPayment() {
           );
         }
         saveReceipt({
-          toHandle: rec.handle,
+          toHandle: recHandle,
           amountDrops: amountDrops.toString(),
           txHash: signed.tx_hash,
           memo,
@@ -565,7 +811,9 @@ async function handleSendPayment() {
           ts: Date.now(),
         });
         throw new Error(
-          `OutcomeUnknown: Ledger passed #${lastLedgerSeq} without a confirmed tx proof; check balance before retrying`
+          postSeq > acctState.sequence
+            ? `OutcomeUnknown: Sequence ${acctState.sequence} was consumed (do NOT retry; refresh balance to confirm)`
+            : `OutcomeUnknown: Ledger passed #${lastLedgerSeq} without a confirmed tx proof; check balance before retrying`
         );
       }
     }
@@ -573,7 +821,7 @@ async function handleSendPayment() {
     const txResult = confirmed?.meta?.TransactionResult || confirmed?.challenger_proof?.tx_result || "UNKNOWN";
     const ok = txResult === "tesSUCCESS";
     saveReceipt({
-      toHandle: rec.handle,
+      toHandle: recHandle,
       amountDrops: amountDrops.toString(),
       txHash: signed.tx_hash,
       ledgerIndex: confirmed.ledger_index,
@@ -582,24 +830,29 @@ async function handleSendPayment() {
       ts: Date.now(),
     });
     _pushFeed(
-      `PAY @${rec.handle} ${formatDrops(amountDrops)} XRP -> ${txResult} in #${confirmed.ledger_index}`
+      `PAY @${recHandle} ${formatDrops(amountDrops)} XRP -> ${txResult} in #${confirmed.ledger_index}`
     );
     if (ok) {
+      setProgressStep(5);
       setStatus(
         "pay-send-status",
-        `✓ Paid @${rec.handle} ${formatDrops(amountDrops)} XRP · Cryptographically verified in ledger #${Number(confirmed.ledger_index).toLocaleString()}`,
+        `✓ Paid @${recHandle} ${formatDrops(amountDrops)} XRP · Cryptographically verified in ledger #${Number(confirmed.ledger_index).toLocaleString()}`,
         "ok"
       );
       if ($("pay-amount-input")) $("pay-amount-input").value = "";
       if ($("pay-memo-input")) $("pay-memo-input").value = "";
     } else {
+      setProgressStep(0);
       setStatus("pay-send-status", `Ledger result: ${txResult} (0 XRP delivered)`, "err");
     }
     refreshMyAccountState();
   } catch (err) {
+    setProgressStep(0);
     setStatus("pay-send-status", err.message || String(err), "err");
   } finally {
-    if (btn) btn.disabled = !_selectedRecipient;
+    _sendInFlight = false;
+    if (btn) btn.disabled = false;
+    if (reviewBtn) reviewBtn.disabled = !_selectedRecipient;
   }
 }
 
@@ -612,8 +865,76 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
   renderPayHeader();
   renderReceipts();
 
+  // Setup mode segmented toggle (New Wallet | Import Seed)
+  document.querySelectorAll("[data-pay-setup-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.paySetupMode;
+      document.querySelectorAll("[data-pay-setup-mode]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.paySetupMode === mode);
+      });
+      $("pay-setup-create-pane")?.classList.toggle("hidden", mode !== "create");
+      $("pay-setup-import-pane")?.classList.toggle("hidden", mode !== "import");
+      setStatus("pay-setup-status", "");
+    });
+  });
+
+  // 3-panel Action Dock (Send | Receive | Activity)
+  document.querySelectorAll("[data-pay-panel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      touchAutoLock();
+      switchPayPanel(btn.dataset.payPanel);
+    });
+  });
+
+  // Receive mode segmented toggle (@handle Link | Raw r-Address)
+  document.querySelectorAll("[data-pay-recv-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.payRecvMode;
+      document.querySelectorAll("[data-pay-recv-mode]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.payRecvMode === mode);
+      });
+      $("pay-recv-link-pane")?.classList.toggle("hidden", mode !== "link");
+      $("pay-recv-addr-pane")?.classList.toggle("hidden", mode !== "address");
+    });
+  });
+
+  // Quick Amount Pills (1, 5, 10, 25, MAX)
+  document.querySelectorAll("[data-pay-amt]").forEach((chip) => {
+    chip.addEventListener("click", async () => {
+      touchAutoLock();
+      const val = chip.dataset.payAmt;
+      const inp = $("pay-amount-input");
+      if (!inp) return;
+      if (val === "MAX") {
+        const st = _lastAcctState || (await refreshMyAccountState());
+        const reserveDrops = 1_000_000n + BigInt(Math.max(0, st?.ownerCount || 0)) * 200_000n;
+        if (!st || !st.funded || st.balanceDrops <= reserveDrops + 50n) {
+          setStatus("pay-send-status", `No spendable XRP above your ${formatDrops(reserveDrops)} XRP reserve.`, "warn");
+          return;
+        }
+        const fee = await resolveVerifiedFeeDrops();
+        const maxDrops = st.balanceDrops - reserveDrops - fee;
+        inp.value = formatDropsPlain(maxDrops > 0n ? maxDrops : 0n);
+      } else {
+        inp.value = val;
+      }
+      invalidateConfirm();
+    });
+  });
+
+  // Click @handle pill to copy
+  $("pay-my-handle-badge")?.addEventListener("click", async () => {
+    if (!_myHandle) return;
+    const badge = $("pay-my-handle-badge");
+    const orig = badge.textContent;
+    if (await copyTextSafe(`@${_myHandle}`)) {
+      badge.textContent = "Copied ✓";
+      setTimeout(() => { badge.textContent = orig; }, 1400);
+    }
+  });
+
   // Create new non-custodial wallet
-  $("pay-create-btn")?.addEventListener("click", async () => {
+  const doCreate = async () => {
     const pin = $("pay-setup-pin")?.value || "";
     try {
       setStatus("pay-setup-status", "Generating Ed25519 keypair locally in WASM…");
@@ -621,6 +942,7 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
       await saveEncryptedVault(generated.seed_hex, generated.address, generated.pub_key_hex, pin);
       _unlockedSeedHex = generated.seed_hex;
       _wallet = { address: generated.address, pub_key_hex: generated.pub_key_hex };
+      if ($("pay-setup-pin")) $("pay-setup-pin").value = "";
       setStatus("pay-setup-status", "");
       renderPayHeader();
       refreshMyAccountState();
@@ -628,17 +950,22 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
     } catch (err) {
       setStatus("pay-setup-status", err.message || String(err), "err");
     }
-  });
+  };
+  $("pay-create-btn")?.addEventListener("click", doCreate);
+  $("pay-setup-pin")?.addEventListener("keydown", (e) => { if (e.key === "Enter") doCreate(); });
 
   // Import existing 64-hex Ed25519 seed
   $("pay-import-btn")?.addEventListener("click", async () => {
     const seedHex = ($("pay-import-seed")?.value || "").trim();
-    const pin = $("pay-setup-pin")?.value || "";
+    const pin = $("pay-import-pin")?.value || $("pay-setup-pin")?.value || "";
     try {
+      setStatus("pay-setup-status", "Deriving Ed25519 keypair locally in WASM…");
       const derived = await _client.payWalletFromSeed(seedHex);
       await saveEncryptedVault(seedHex, derived.address, derived.pub_key_hex, pin);
       _unlockedSeedHex = seedHex;
       _wallet = derived;
+      if ($("pay-import-seed")) $("pay-import-seed").value = "";
+      if ($("pay-import-pin")) $("pay-import-pin").value = "";
       setStatus("pay-setup-status", "");
       renderPayHeader();
       await syncMyHandleFromServer();
@@ -649,8 +976,9 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
     }
   });
 
-  // Unlock existing vault
-  $("pay-unlock-btn")?.addEventListener("click", async () => {
+  // Unlock existing vault (supports Enter key via form submit)
+  $("pay-unlock-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
     const pin = $("pay-unlock-pin")?.value || "";
     try {
       await unlockVault(pin);
@@ -665,29 +993,68 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
     }
   });
 
-  // Lock wallet
-  $("pay-lock-btn")?.addEventListener("click", () => {
-    _unlockedSeedHex = null;
-    _wallet = null;
-    _selectedRecipient = null;
-    renderPayHeader();
+  // 2-tap Reset Vault on locked screen
+  $("pay-reset-vault-btn")?.addEventListener("click", () => {
+    const btn = $("pay-reset-vault-btn");
+    if (!_resetConfirmUntil || Date.now() > _resetConfirmUntil) {
+      _resetConfirmUntil = Date.now() + 4500;
+      if (btn) btn.textContent = "Confirm Wipe?";
+      setStatus("pay-unlock-status", "Tap Confirm Wipe again within 4s to remove local encrypted vault.", "warn");
+      setTimeout(() => {
+        if (_resetConfirmUntil && Date.now() >= _resetConfirmUntil) {
+          _resetConfirmUntil = 0;
+          if (btn) btn.textContent = "Reset Vault";
+        }
+      }, 4600);
+      return;
+    }
+    _resetConfirmUntil = 0;
+    localStorage.removeItem(VAULT_KEY);
+    localStorage.removeItem(HANDLE_KEY);
+    _myHandle = null;
+    if (btn) btn.textContent = "Reset Vault";
+    setStatus("pay-unlock-status", "");
+    lockWallet();
   });
 
-  // Backup seed toggle
+  // Lock wallet
+  $("pay-lock-btn")?.addEventListener("click", lockWallet);
+
+  // Backup seed drawer toggle (auto-hides after 30s)
   $("pay-backup-btn")?.addEventListener("click", () => {
+    const drawer = $("pay-backup-drawer");
     const box = $("pay-backup-box");
-    if (!box || !_unlockedSeedHex) return;
-    if (box.style.display === "block") {
-      box.style.display = "none";
+    if (!drawer || !box || !_unlockedSeedHex) return;
+    touchAutoLock();
+    const opening = drawer.classList.contains("hidden");
+    if (!opening) {
+      drawer.classList.add("hidden");
       box.textContent = "";
+      if (_seedHideTimer) clearTimeout(_seedHideTimer);
     } else {
-      box.textContent = `Ed25519 Seed (KEEP PRIVATE): ${_unlockedSeedHex}`;
-      box.style.display = "block";
+      box.textContent = _unlockedSeedHex;
+      drawer.classList.remove("hidden");
+      if (_seedHideTimer) clearTimeout(_seedHideTimer);
+      _seedHideTimer = setTimeout(() => {
+        drawer.classList.add("hidden");
+        box.textContent = "";
+      }, 30000);
     }
   });
 
-  // Claim @handle (signed in WASM)
-  $("pay-claim-btn")?.addEventListener("click", async () => {
+  $("pay-copy-seed-btn")?.addEventListener("click", async () => {
+    if (!_unlockedSeedHex) return;
+    const btn = $("pay-copy-seed-btn");
+    const orig = btn.textContent;
+    if (await copyTextSafe(_unlockedSeedHex)) {
+      btn.textContent = "Copied ✓";
+      setTimeout(() => { btn.textContent = orig; }, 1600);
+    }
+  });
+
+  // Claim @handle (signed in WASM, supports Enter key via form submit)
+  $("pay-claim-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
     const raw = ($("pay-handle-input")?.value || "").trim();
     try {
       setStatus("pay-claim-status", "Signing @handle claim with your Ed25519 key in WASM…");
@@ -711,9 +1078,92 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
     }
   });
 
+  // Two-step Review Payment -> Inline Confirmation Sheet (freezes snapshot for H1/M1)
+  $("pay-amount-input")?.addEventListener("input", invalidateConfirm);
+  $("pay-memo-input")?.addEventListener("input", invalidateConfirm);
+
+  $("pay-review-btn")?.addEventListener("click", async () => {
+    if (_sendInFlight) return;
+    touchAutoLock();
+    setStatus("pay-send-status", "");
+    const toVal = $("pay-to-input")?.value || "";
+    const rec = _selectedRecipient || (await verifyRecipientHandle(toVal));
+    if (!rec || !rec.sigVerified) {
+      setStatus("pay-send-status", "Select a verified @handle recipient first.", "err");
+      return;
+    }
+    let amountDrops;
+    try {
+      amountDrops = parseXrpToDrops($("pay-amount-input")?.value || "");
+    } catch (err) {
+      setStatus("pay-send-status", err.message, "err");
+      return;
+    }
+    const memo = ($("pay-memo-input")?.value || "").trim();
+    const feeDrops = await resolveVerifiedFeeDrops();
+    _pendingConfirm = {
+      handle: rec.handle,
+      address: rec.address,
+      amountDrops,
+      feeDrops,
+      memo,
+      funded: rec.funded,
+    };
+    if ($("pay-cf-to")) $("pay-cf-to").textContent = `@${rec.handle}`;
+    if ($("pay-cf-addr")) $("pay-cf-addr").textContent = `${rec.address.slice(0, 10)}…${rec.address.slice(-6)}`;
+    if ($("pay-cf-amt")) $("pay-cf-amt").textContent = `${formatDrops(amountDrops)} XRP`;
+    if ($("pay-cf-fee")) $("pay-cf-fee").textContent = `${formatDrops(feeDrops)} XRP (${feeDrops.toString()} drops)`;
+    $("pay-confirm-box")?.classList.remove("hidden");
+  });
+
+  $("pay-cancel-confirm-btn")?.addEventListener("click", () => {
+    invalidateConfirm();
+  });
+
+  // Receive Copy & Share buttons
+  $("pay-copy-link-btn")?.addEventListener("click", async () => {
+    const txt = $("pay-share-link")?.textContent || "";
+    if (!txt.startsWith("http")) {
+      setStatus("pay-recv-status", "Claim your @handle first to generate a shareable link.", "warn");
+      return;
+    }
+    const btn = $("pay-copy-link-btn");
+    const orig = btn.textContent;
+    if (await copyTextSafe(txt)) {
+      btn.textContent = "Copied Link ✓";
+      setTimeout(() => { btn.textContent = orig; }, 1600);
+    }
+  });
+
+  $("pay-share-link-btn")?.addEventListener("click", async () => {
+    const txt = $("pay-share-link")?.textContent || "";
+    if (!txt.startsWith("http")) return;
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: `Pay @${_myHandle} on Challenger`, text: `Send me verified XRP on Challenger Light:`, url: txt });
+        return;
+      } catch {}
+    }
+    if (await copyTextSafe(txt)) {
+      setStatus("pay-recv-status", "Payment link copied to clipboard ✓", "ok");
+    }
+  });
+
+  $("pay-copy-addr-btn")?.addEventListener("click", async () => {
+    if (!_wallet?.address) return;
+    const btn = $("pay-copy-addr-btn");
+    const orig = btn.textContent;
+    if (await copyTextSafe(_wallet.address)) {
+      btn.textContent = "Copied r-Address ✓";
+      setTimeout(() => { btn.textContent = orig; }, 1600);
+    }
+  });
+
   // Recipient handle lookup + directory live search
   $("pay-to-input")?.addEventListener("input", (e) => {
+    touchAutoLock();
     const val = e.target.value || "";
+    $("pay-confirm-box")?.classList.add("hidden");
     clearTimeout(_dirTimer);
     _dirTimer = setTimeout(() => {
       fetchDirectory(val);
@@ -722,13 +1172,14 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
       } else {
         _selectedRecipient = null;
         if ($("pay-recipient-status")) $("pay-recipient-status").innerHTML = "";
-        if ($("pay-send-btn")) $("pay-send-btn").disabled = true;
+        if ($("pay-review-btn")) $("pay-review-btn").disabled = true;
       }
     }, 250);
   });
 
   $("pay-send-btn")?.addEventListener("click", handleSendPayment);
   $("pay-refresh-btn")?.addEventListener("click", () => {
+    touchAutoLock();
     refreshMyAccountState();
     fetchDirectory($("pay-to-input")?.value || "");
   });

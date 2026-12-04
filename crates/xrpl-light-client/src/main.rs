@@ -4,6 +4,7 @@
 //! verifies the signed UNL, live `VAL\0` validator signatures, 80% UNL quorum, `LWR\0`
 //! ledger headers, and 16-way SHAMap Merkle proofs locally in [`xrpl_light_core::LightVerifier`].
 
+mod pay_cli;
 mod stateless;
 mod stateless_exec;
 mod tui;
@@ -617,6 +618,15 @@ struct RpcRequest {
 
 #[tokio::main]
 async fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("pay") {
+        if let Err(e) = pay_cli::run_pay_cli(&raw_args[2..]).await {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let config = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -2408,9 +2418,28 @@ async fn handle_account_info(state: &Arc<ClientState>, param: &Value) -> Respons
     };
 
     if !proof.included {
-        return rpc_err(
-            "actNotFound",
-            "Account not found (cryptographically proven absent)",
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "result": {
+                    "status": "error",
+                    "error": "actNotFound",
+                    "error_message": "Account not found (cryptographically proven absent)",
+                    "verified": true,
+                    "exists": false,
+                    "validated": proof.quorum_validated,
+                    "ledger_index": proof.ledger_seq,
+                    "ledger_hash": proof.ledger_hash.to_uppercase(),
+                    "challenger_proof": {
+                        "verified": true,
+                        "exists": false,
+                        "verified_locally": true,
+                        "quorum_validated": proof.quorum_validated,
+                        "account_hash": proof.account_hash.to_uppercase(),
+                        "shamap_depth": proof.path_depth,
+                    }
+                }
+            }),
         );
     }
 
@@ -2499,9 +2528,29 @@ async fn handle_ledger_entry(state: &Arc<ClientState>, param: &Value) -> Respons
     };
 
     let Some(entry) = proof.entry else {
-        return rpc_err(
-            "entryNotFound",
-            "Ledger entry not found (cryptographically proven absent)",
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "result": {
+                    "status": "error",
+                    "error": "entryNotFound",
+                    "error_message": "Ledger entry not found (cryptographically proven absent)",
+                    "verified": true,
+                    "exists": false,
+                    "validated": proof.quorum_validated,
+                    "index": hex::encode(key).to_uppercase(),
+                    "ledger_index": proof.header.ledger_seq,
+                    "ledger_hash": hex::encode(proof.header.hash).to_uppercase(),
+                    "challenger_proof": {
+                        "verified": true,
+                        "exists": false,
+                        "verified_locally": true,
+                        "quorum_validated": proof.quorum_validated,
+                        "account_hash": hex::encode(proof.header.account_hash).to_uppercase(),
+                        "shamap_depth": proof.path_depth,
+                    }
+                }
+            }),
         );
     };
 
@@ -2613,6 +2662,7 @@ async fn handle_submit(state: &Arc<ClientState>, param: &Value) -> Response {
                 "engine_result_code": -89,
                 "engine_result_message": "Signed transaction broadcast to XRPL P2P peers; verify inclusion via tx proof.",
                 "peers_sent": peers_sent,
+                "tx_hash": tx_hash_hex,
                 "tx_blob": tx_blob_hex.trim().to_uppercase(),
                 "tx_json": tx_json,
             }
