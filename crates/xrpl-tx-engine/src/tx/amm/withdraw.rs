@@ -142,16 +142,95 @@ impl Transactor for AMMWithdraw {
         let Some(amm_acct) = amm_sle.get_account(&sf::ACCOUNT) else {
             return TER::TecInternal;
         };
-        let Some(lpt_bal) = amm_sle.get_amount(&sf::LP_TOKEN_BALANCE) else {
-            return TER::TecInternal;
+        let Ok((bal1, bal2, lpt_bal)) = amm_holds(
+            ctx.view,
+            &amm_sle,
+            &asset1,
+            &asset2,
+            FreezeHandling::IgnoreFreeze,
+        ) else {
+            return TER::TefInternal;
         };
         if lpt_bal.is_zero() {
             return TER::TecAmmEmpty;
+        }
+        if bal1.is_zero()
+            || bal1.is_negative()
+            || bal2.is_zero()
+            || bal2.is_negative()
+            || lpt_bal.is_negative()
+        {
+            return TER::TecInternal;
+        }
+
+        let check_amount = |amt_opt: Option<&STAmount>, bal: &STAmount| -> TER {
+            let Some(amt) = amt_opt else {
+                return TER::TesSuccess;
+            };
+            if amt > bal {
+                return TER::TecAmmBalance;
+            }
+            let iss = amt.issue();
+            // Auth check for recipient when withdrawing non-XRP asset
+            match iss {
+                Issue::Xrp => {}
+                Issue::Iou { .. } => match require_auth_asset(ctx.view, &iss, &account) {
+                    Ok(TER::TesSuccess) => {}
+                    Ok(err) => return err,
+                    Err(_) => return TER::TefInternal,
+                },
+                Issue::Mpt { mpt_id } => {
+                    match is_mpt_authorized(ctx.view, &account, &mpt_id, false) {
+                        Ok(TER::TesSuccess) => {}
+                        Ok(err) => return err,
+                        Err(_) => return TER::TefInternal,
+                    }
+                }
+            }
+            match check_freeze_for_withdraw(ctx.view, &iss, &account, &amm_acct) {
+                Ok(TER::TesSuccess) => TER::TesSuccess,
+                Ok(err) => err,
+                Err(_) => TER::TefInternal,
+            }
+        };
+
+        if let Some(amt) = ctx.tx.get_amount(&sf::AMOUNT) {
+            let bal = if amt.issue() == bal1.issue() {
+                &bal1
+            } else {
+                &bal2
+            };
+            let ter = check_amount(Some(&amt), bal);
+            if ter != TER::TesSuccess {
+                return ter;
+            }
+        }
+        if let Some(amt2) = ctx.tx.get_amount(&sf::AMOUNT2) {
+            let bal = if amt2.issue() == bal1.issue() {
+                &bal1
+            } else {
+                &bal2
+            };
+            let ter = check_amount(Some(&amt2), bal);
+            if ter != TER::TesSuccess {
+                return ter;
+            }
+        }
+
+        let Ok(lp_holds) = amm_lp_holds(ctx.view, &asset1, &asset2, &amm_acct, &account, false)
+        else {
+            return TER::TefInternal;
+        };
+        if lp_holds.is_zero() || lp_holds.is_negative() {
+            return TER::TecAmmBalance;
         }
 
         if let Some(lp) = ctx.tx.get_amount(&sf::LP_TOKEN_IN) {
             if issue_issuer(&lp.issue()) != Some(amm_acct) {
                 return TER::TemBadAmmTokens;
+            }
+            if lp > lp_holds {
+                return TER::TecAmmInvalidTokens;
             }
         }
         if let Some(ep) = ctx.tx.get_amount(&sf::E_PRICE) {
@@ -162,47 +241,15 @@ impl Transactor for AMMWithdraw {
             }
         }
 
-        let Ok(lp_holds) = amm_lp_holds(ctx.view, &asset1, &asset2, &amm_acct, &account, false)
-        else {
-            return TER::TefInternal;
-        };
-        if lp_holds.is_zero() {
-            return TER::TecAmmBalance;
-        }
-
         let sub_tx = ctx.tx.flags() & TF_WITHDRAW_SUB_TX;
-        let assets_to_check: Vec<Issue> = match sub_tx {
-            TF_LP_TOKEN | TF_WITHDRAW_ALL | TF_TWO_ASSET => vec![asset1, asset2],
-            _ => {
-                if let Some(amt) = ctx.tx.get_amount(&sf::AMOUNT) {
-                    vec![amt.issue()]
-                } else {
-                    vec![asset1, asset2]
-                }
+        if (sub_tx & (TF_LP_TOKEN | TF_WITHDRAW_ALL)) != 0 {
+            let ter = check_amount(Some(&bal1), &bal1);
+            if ter != TER::TesSuccess {
+                return ter;
             }
-        };
-
-        for iss in &assets_to_check {
-            match check_freeze_for_withdraw(ctx.view, iss, &account, &amm_acct) {
-                Ok(TER::TesSuccess) => {}
-                Ok(err) => return err,
-                Err(_) => return TER::TefInternal,
-            }
-            // Auth check for recipient when withdrawing non-XRP asset
-            match iss {
-                Issue::Xrp => {}
-                Issue::Iou { .. } => match require_auth_asset(ctx.view, iss, &account) {
-                    Ok(TER::TesSuccess) => {}
-                    Ok(err) => return err,
-                    Err(_) => return TER::TefInternal,
-                },
-                Issue::Mpt { mpt_id } => {
-                    match is_mpt_authorized(ctx.view, &account, mpt_id, false) {
-                        Ok(TER::TesSuccess) => {}
-                        Ok(err) => return err,
-                        Err(_) => return TER::TefInternal,
-                    }
-                }
+            let ter = check_amount(Some(&bal2), &bal2);
+            if ter != TER::TesSuccess {
+                return ter;
             }
         }
 
@@ -410,7 +457,7 @@ impl Transactor for AMMWithdraw {
                     bal2
                 };
                 if amt > bal {
-                    return Ok(TER::TecAmmFailed);
+                    return Ok(TER::TecAmmBalance);
                 }
                 let raw_tokens = lp_tokens_in(&bal, &amt, &lpt_bal, tfee, &rules)?;
                 let tokens = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {

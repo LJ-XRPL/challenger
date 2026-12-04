@@ -867,6 +867,24 @@ fn amm_withdraw_all_seven_modes_and_full_delete() {
     );
     assert!(lp_balance_of(&view, &bob, &Issue::Xrp, &usd_issue, &amm_acct) < lp_before);
 
+    // Mode 6a: tfOneAssetWithdrawAll with Amount > pool balance -> tecAMM_BALANCE (preclaim)
+    let mut w6_over = base_tx(TransactionType::AMMWithdraw, bob, next_seq(&view, &bob), 10);
+    w6_over
+        .set_u32(
+            sf::FLAGS,
+            TF_FULLY_CANONICAL_SIG | TF_ONE_ASSET_WITHDRAW_ALL,
+        )
+        .unwrap();
+    w6_over.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    w6_over.set_issue(sf::ASSET2, usd_issue).unwrap();
+    w6_over
+        .set_amount(sf::AMOUNT, STAmount::xrp(10_000 * XRP).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(w6_over, &bob_pk, &bob_sk)).ter,
+        TER::TecAmmBalance
+    );
+
     // Mode 6: tfOneAssetWithdrawAll — Bob withdraws all remaining LP into XRP
     let mut w6 = base_tx(TransactionType::AMMWithdraw, bob, next_seq(&view, &bob), 10);
     w6.set_u32(
