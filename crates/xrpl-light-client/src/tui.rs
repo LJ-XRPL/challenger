@@ -223,6 +223,68 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity 
     ident
 }
 
+pub async fn claim_pair_code_and_save(raw_code: &str) -> Result<NodeIdentity, String> {
+    let cleaned: String = raw_code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.len() != 6 {
+        return Err("sync code must be 6 characters (e.g. K7M-4P2)".to_owned());
+    }
+    let body = json!({ "code": cleaned }).to_string();
+    let v = https_json_request("POST", "/api/light/pair/claim", Some(&body)).await?;
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = v.get("error").and_then(Value::as_str).unwrap_or("pair claim failed");
+        return Err(msg.to_owned());
+    }
+    let node_id = v
+        .get("node_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let auth_token = v
+        .get("auth_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if node_id.len() < 8
+        || !node_id.chars().all(|c| c.is_ascii_hexdigit())
+        || auth_token.len() < 32
+        || !auth_token.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("invalid identity payload returned by pairing endpoint".to_owned());
+    }
+    let callsign = v
+        .get("callsign")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().chars().take(28).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| generate_callsign(&node_id));
+
+    let ident = NodeIdentity {
+        node_id: node_id.clone(),
+        callsign,
+        auth_token: auth_token.clone(),
+    };
+
+    if let Some(dir) = data_share_dir() {
+        write_secret_file(&dir.join("node_id"), &node_id);
+        write_secret_file(&dir.join("auth_token"), &auth_token);
+    }
+    if let Some(p) = identity_path() {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json_str) = serde_json::to_string_pretty(&ident) {
+            let _ = std::fs::write(p, json_str);
+        }
+    }
+    Ok(ident)
+}
+
 fn cli_platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos-cli"
@@ -351,6 +413,7 @@ pub fn spawn_leaderboard_loop(
                     "auth_token": identity.auth_token,
                     "callsign": identity.callsign,
                     "platform": cli_platform(),
+                    "client_mode": "cli",
                     "verified_seq": cur_seq,
                     "ledgers_delta": send_delta,
                     "ledger_hash": hash_hex,

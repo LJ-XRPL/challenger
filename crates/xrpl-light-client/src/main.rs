@@ -121,6 +121,7 @@ struct CliConfig {
     proposer_seed: Option<String>,
     tui: Option<bool>,
     callsign: Option<String>,
+    pair_code: Option<String>,
     leaderboard: bool,
     upgrade: bool,
 }
@@ -146,6 +147,7 @@ where
     let mut proposer_seed: Option<String> = None;
     let mut tui: Option<bool> = None;
     let mut callsign: Option<String> = None;
+    let mut pair_code: Option<String> = None;
     let mut leaderboard = true;
     let mut upgrade = false;
 
@@ -175,6 +177,7 @@ OPTIONS:
   --tui                    Force interactive terminal dashboard on (default: auto when attached to a TTY)
   --no-tui, --logs         Disable TUI and emit plain tracing logs (for daemons / pipes)
   --callsign <NAME>        Set and save your custom node callsign on the Uptime Leaderboard
+  --pair <CODE>            Import your mobile/browser node identity via 6-char sync code (e.g. K7M-4P2)
   --no-leaderboard         Disable anonymous 60s verified uptime heartbeats
   --upgrade, upgrade       Download, SHA-256 verify, and install the latest Challenger Light binary
   -V, --version            Show version
@@ -257,6 +260,14 @@ OPTIONS:
                         .to_owned(),
                 );
             }
+            "--pair" => {
+                pair_code = Some(
+                    args.next()
+                        .ok_or("--pair requires a 6-character sync code (e.g. K7M-4P2)")?
+                        .as_ref()
+                        .to_owned(),
+                );
+            }
             "--no-leaderboard" => {
                 leaderboard = false;
             }
@@ -300,6 +311,7 @@ OPTIONS:
         proposer_seed,
         tui,
         callsign,
+        pair_code,
         leaderboard,
         upgrade,
     })
@@ -583,6 +595,22 @@ async fn main() {
             std::process::exit(1);
         }
         return;
+    }
+
+    if let Some(code) = config.pair_code.as_deref() {
+        match tui::claim_pair_code_and_save(code).await {
+            Ok(ident) => {
+                eprintln!(
+                    "Synced node identity: {} (ID {}) — launching Challenger Light...",
+                    ident.callsign,
+                    &ident.node_id[..8.min(ident.node_id.len())]
+                );
+            }
+            Err(e) => {
+                eprintln!("pair failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     let use_tui = config.tui.unwrap_or_else(|| std::io::stdout().is_terminal());
