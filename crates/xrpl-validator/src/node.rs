@@ -46,7 +46,7 @@ use crate::sync::{
     GetLedgerReply, SyncEngine,
 };
 use crate::telemetry::{
-    message_type_wire_name, read_hardware_utilization, read_process_memory_bytes,
+    message_type_wire_name, read_process_memory_bytes,
     render_prometheus_metrics,
     AcquiringLedgerEntry, AmendmentItem, AmendmentsSummary, AmendmentsTelemetry,
     AvalancheStageThreshold, AvalancheThresholds, ConsensusTelemetry, DisputeEntry, FeeTelemetry,
@@ -2927,7 +2927,6 @@ impl NodeRuntime {
         };
 
         let (rss_bytes, vsz_bytes) = read_process_memory_bytes();
-        let hw = read_hardware_utilization(nodestore.path.as_deref());
         let validated_seq = self.ledger_mgr.validated().0;
         let durable_seq = self.ledger_mgr.durable_validated().0;
         let peer_tip_seq = self.sync.consensus_peer_seq();
@@ -2935,15 +2934,6 @@ impl NodeRuntime {
         let runtime = RuntimeTelemetry {
             rss_bytes,
             vsz_bytes,
-            host_cpu_pct_x10: hw.host_cpu_pct_x10,
-            proc_cpu_pct_x10: hw.proc_cpu_pct_x10,
-            cpu_cores: hw.cpu_cores,
-            load_avg_1m_x100: hw.load_avg_1m_x100,
-            mem_used_bytes: hw.mem_used_bytes,
-            mem_total_bytes: hw.mem_total_bytes,
-            disk_used_bytes: hw.disk_used_bytes,
-            disk_total_bytes: hw.disk_total_bytes,
-            process_threads: hw.process_threads,
             event_loop_max_stall_ms: self.event_loop_max_stall_ms,
             event_loop_stalls: self.event_loop_stalls.clone(),
             last_ledger_acquire_ms: self.sync.last_ledger_acquire_ms(),

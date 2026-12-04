@@ -3012,11 +3012,51 @@ impl AssetMovementTracker {
 }
 
 /// Reconciles `Vault` accounting fields (`AssetsAvailable`, `AssetsTotal`, `AssetsDeployed`,
-/// `LossUnrealized`, `YieldUnrealized`) with pseudo-account asset movements.
+/// `LossUnrealized`, `YieldUnrealized`) with pseudo-account asset movements and share issuance.
 #[derive(Default)]
 pub struct ValidVault {
     vaults: BTreeMap<Hash256, (bool, Option<STObject>, Option<STObject>)>,
+    share_issuances: BTreeMap<[u8; 24], (i128, i128)>,
     movements: AssetMovementTracker,
+}
+
+impl ValidVault {
+    fn record_share_issuance(
+        &mut self,
+        is_delete: bool,
+        before: Option<&STObject>,
+        after: Option<&STObject>,
+    ) {
+        let Some(ref_sle) = before.or(after) else {
+            return;
+        };
+        if sle_type(ref_sle) != Some(LedgerEntryType::MPTokenIssuance) {
+            return;
+        }
+        let (Some(seq), Some(issuer)) = (
+            ref_sle.get_u32(&sf::SEQUENCE),
+            ref_sle.get_account(&sf::ISSUER),
+        ) else {
+            return;
+        };
+        let mut mpt_id = [0u8; 24];
+        mpt_id[..4].copy_from_slice(&seq.to_be_bytes());
+        mpt_id[4..24].copy_from_slice(issuer.as_bytes());
+        let b = before
+            .and_then(|s| s.get_u64(&sf::OUTSTANDING_AMOUNT))
+            .map_or(0i128, i128::from);
+        let a = if is_delete {
+            0i128
+        } else {
+            after
+                .and_then(|s| s.get_u64(&sf::OUTSTANDING_AMOUNT))
+                .map_or(0i128, i128::from)
+        };
+        self.share_issuances
+            .entry(mpt_id)
+            .and_modify(|e| e.1 = a)
+            .or_insert((b, a));
+    }
 }
 
 impl InvariantCheck for ValidVault {
@@ -3027,6 +3067,7 @@ impl InvariantCheck for ValidVault {
         after: Option<&STObject>,
     ) {
         self.movements.visit_entry(is_delete, before, after);
+        self.record_share_issuance(is_delete, before, after);
     }
 
     fn visit_entry_keyed(
@@ -3037,6 +3078,7 @@ impl InvariantCheck for ValidVault {
         after: Option<&STObject>,
     ) {
         self.movements.visit_entry(is_delete, before, after);
+        self.record_share_issuance(is_delete, before, after);
         if before
             .or(after)
             .and_then(sle_type)
@@ -3157,21 +3199,73 @@ impl InvariantCheck for ValidVault {
                         | TransactionType::VaultWithdraw
                         | TransactionType::VaultClawback
                 )
-            ) && !a.contains(&sf::ASSETS_DEPLOYED)
-            {
-                let Ok(d_avail) = avail_a.sub_round(avail_b, RoundingMode::ToNearest) else {
-                    return false;
-                };
-                let Ok(d_total) = total_a.sub_round(total_b, RoundingMode::ToNearest) else {
-                    return false;
-                };
-                if d_avail.is_zero() != d_total.is_zero()
-                    || (!d_avail.is_zero() && d_avail.is_negative() != d_total.is_negative())
-                {
-                    error!(
-                        "Invariant failed: Vault AssetsTotal and AssetsAvailable moved inconsistently"
-                    );
-                    return false;
+            ) {
+                if !a.contains(&sf::ASSETS_DEPLOYED) {
+                    if let (Some(pseudo), Some(asset)) =
+                        (a.get_account(&sf::ACCOUNT), a.get_issue(&sf::ASSET))
+                    {
+                        if matches!(asset, Issue::Xrp | Issue::Mpt { .. }) {
+                            if !self
+                                .movements
+                                .matches_delta(&pseudo, &asset, total_b, total_a)
+                            {
+                                error!(
+                                    "Invariant failed: legacy integral Vault AssetsTotal delta does not match pseudo-account movement"
+                                );
+                                return false;
+                            }
+                        } else {
+                            let Ok(d_avail) = avail_a.sub_round(avail_b, RoundingMode::ToNearest)
+                            else {
+                                return false;
+                            };
+                            let Ok(d_total) = total_a.sub_round(total_b, RoundingMode::ToNearest)
+                            else {
+                                return false;
+                            };
+                            if d_avail.is_zero() != d_total.is_zero()
+                                || (!d_avail.is_zero()
+                                    && d_avail.is_negative() != d_total.is_negative())
+                            {
+                                error!(
+                                    "Invariant failed: Vault AssetsTotal and AssetsAvailable moved inconsistently"
+                                );
+                                return false;
+                            }
+                            if !self
+                                .movements
+                                .matches_delta(&pseudo, &asset, total_b, total_a)
+                            {
+                                error!(
+                                    "Invariant failed: legacy IOU Vault AssetsTotal delta outside rounding tolerance of pseudo-account movement"
+                                );
+                                return false;
+                            }
+                        }
+                    }
+                }
+
+                // Reconcile vault share MPTokenIssuance OutstandingAmount delta with sum of
+                // holder MPToken balance deltas for this vault's ShareMPTID.
+                if let Some(share_id) = a.get_h192(&sf::SHARE_MPT_ID) {
+                    let share_bytes: [u8; 24] = *share_id.as_bytes();
+                    let issuance_delta = self
+                        .share_issuances
+                        .get(&share_bytes)
+                        .map_or(0i128, |(ib, ia)| ia - ib);
+                    let holder_delta: i128 = self
+                        .movements
+                        .mpt
+                        .iter()
+                        .filter(|((_, mpt_id), _)| *mpt_id == share_bytes)
+                        .map(|(_, (hb, ha))| ha - hb)
+                        .sum();
+                    if issuance_delta != holder_delta {
+                        error!(
+                            "Invariant failed: Vault share issuance OutstandingAmount delta ({issuance_delta}) != holder MPToken delta ({holder_delta})"
+                        );
+                        return false;
+                    }
                 }
             }
         }
@@ -3342,6 +3436,20 @@ impl InvariantCheck for ValidLoan {
                 error!("Invariant failed: Loan has negative accounting field");
                 return false;
             }
+            let payment_remaining = a.get_u32(&sf::PAYMENT_REMAINING).unwrap_or(0);
+            let is_paid_off = p_a.is_zero() && tv_a.is_zero() && mf_a.is_zero();
+            if payment_remaining == 0 && !is_paid_off {
+                error!(
+                    "Invariant failed: Loan with zero PaymentRemaining has non-zero outstanding balance"
+                );
+                return false;
+            }
+            if payment_remaining != 0 && is_paid_off {
+                error!(
+                    "Invariant failed: fully paid-off Loan still has PaymentRemaining > 0"
+                );
+                return false;
+            }
             let Some(broker_id) = a.get_h256(&sf::LOAN_BROKER_ID) else {
                 error!("Invariant failed: Loan missing LoanBrokerID");
                 return false;
@@ -3388,15 +3496,28 @@ impl InvariantCheck for ValidLoan {
                 };
                 let debt_b = sle_number(broker_b, &sf::DEBT_TOTAL);
                 let debt_a = sle_number(broker_a, &sf::DEBT_TOTAL);
-                if (p_a < p_b && debt_a > debt_b) || (p_a > p_b && debt_a < debt_b) {
+                if (p_a < p_b && debt_a >= debt_b) || (p_a > p_b && debt_a <= debt_b) {
                     error!(
-                        "Invariant failed: LoanBroker DebtTotal moved opposite to Loan PrincipalOutstanding"
+                        "Invariant failed: LoanBroker DebtTotal did not move strictly with Loan PrincipalOutstanding"
                     );
                     return false;
                 }
                 if let Some(vault_id) = broker_a.get_h256(&sf::VAULT_ID) {
-                    if !self.vaults.contains_key(&vault_id) {
+                    let Some((false, Some(vault_b), Some(vault_a))) = self.vaults.get(&vault_id)
+                    else {
                         error!("Invariant failed: Loan principal change did not update its Vault");
+                        return false;
+                    };
+                    let vault_changed = sle_number(vault_a, &sf::ASSETS_AVAILABLE)
+                        != sle_number(vault_b, &sf::ASSETS_AVAILABLE)
+                        || sle_number(vault_a, &sf::ASSETS_TOTAL)
+                            != sle_number(vault_b, &sf::ASSETS_TOTAL)
+                        || sle_number(vault_a, &sf::ASSETS_DEPLOYED)
+                            != sle_number(vault_b, &sf::ASSETS_DEPLOYED);
+                    if !vault_changed {
+                        error!(
+                            "Invariant failed: Loan principal change left Vault accounting unchanged"
+                        );
                         return false;
                     }
                 }
@@ -3741,6 +3862,8 @@ mod tests {
             s.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Loan.as_u16())
                 .unwrap();
             s.set_h256(sf::LOAN_BROKER_ID, broker_id).unwrap();
+            s.set_u32(sf::PAYMENT_REMAINING, if principal > 0 { 1 } else { 0 })
+                .unwrap();
             s.set_number(
                 sf::PRINCIPAL_OUTSTANDING,
                 xrpl_codec::STNumber::new(principal, 0),
@@ -3776,6 +3899,18 @@ mod tests {
         );
         assert!(vv_ok.finalize(&tx, TER::TesSuccess, 0, &view_enabled));
 
+        // 2b. ValidVault: unequal legacy XRP AssetsTotal (+200) vs AssetsAvailable (+100) fails.
+        let v_unequal = make_vault(200, 300);
+        let mut vv_unequal = ValidVault::default();
+        vv_unequal.visit_entry_keyed(vault_id, false, Some(&v_before), Some(&v_unequal));
+        vv_unequal.visit_entry_keyed(
+            Keylet::account(&vault_pseudo).key,
+            false,
+            Some(&p_before),
+            Some(&p_after),
+        );
+        assert!(!vv_unequal.finalize(&tx, TER::TesSuccess, 0, &view_enabled));
+
         // 3. ValidLoan: changing Loan.PrincipalOutstanding without updating LoanBroker/Vault fails.
         let l_before = make_loan(500);
         let l_after = make_loan(300);
@@ -3800,5 +3935,14 @@ mod tests {
         vl_ok.visit_entry_keyed(broker_id, false, Some(&b_before), Some(&b_repay));
         vl_ok.visit_entry_keyed(vault_id, false, Some(&v_before), Some(&v_after));
         assert!(vl_ok.finalize(&tx, TER::TesSuccess, 0, &view_enabled));
+
+        // 6. ValidLoan: PaymentRemaining == 0 with non-zero PrincipalOutstanding fails.
+        let mut l_bad_sched = make_loan(300);
+        l_bad_sched.set_u32(sf::PAYMENT_REMAINING, 0).unwrap();
+        let mut vl_bad_sched = ValidLoan::default();
+        vl_bad_sched.visit_entry_keyed(loan_id, false, Some(&l_before), Some(&l_bad_sched));
+        vl_bad_sched.visit_entry_keyed(broker_id, false, Some(&b_before), Some(&b_repay));
+        vl_bad_sched.visit_entry_keyed(vault_id, false, Some(&v_before), Some(&v_after));
+        assert!(!vl_bad_sched.finalize(&tx, TER::TesSuccess, 0, &view_enabled));
     }
 }

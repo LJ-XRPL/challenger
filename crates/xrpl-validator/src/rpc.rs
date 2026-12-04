@@ -178,21 +178,45 @@ fn is_rpc_admin(peer: IpAddr, admin: &[(IpAddr, u8)]) -> bool {
         })
 }
 
-fn strip_host_port(raw: &str) -> &str {
+fn is_valid_port(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_host_port(raw: &str) -> Option<&str> {
     let s = raw.trim();
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return None;
+    }
     if let Some(rest) = s.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return &s[..=end + 1];
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if !is_valid_port(port) {
+                return None;
+            }
         }
+        return Some(&s[..=end + 1]);
     }
     match s.rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => s,
+        Some((h, p)) if !h.contains(':') => {
+            if is_valid_port(p) && !h.is_empty() {
+                Some(h)
+            } else {
+                None
+            }
+        }
+        _ => Some(s),
     }
 }
 
 fn is_local_or_bound_host(raw_host: &str, bound_ip: IpAddr) -> bool {
-    let host = strip_host_port(raw_host);
+    let Some(host) = strip_host_port(raw_host) else {
+        return false;
+    };
     if host.eq_ignore_ascii_case("localhost")
         || host == "127.0.0.1"
         || host.eq_ignore_ascii_case("[::1]")
@@ -216,15 +240,26 @@ fn is_local_or_bound_host(raw_host: &str, bound_ip: IpAddr) -> bool {
 
 fn is_local_origin(raw_origin: &str) -> bool {
     let trimmed = raw_origin.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\'))
+    {
         return false;
     }
-    let after_scheme = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
-    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-    let host = strip_host_port(authority);
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if rest.contains('/') {
+        return false;
+    }
+    let Some(host) = strip_host_port(rest) else {
+        return false;
+    };
     host.eq_ignore_ascii_case("localhost")
         || host == "127.0.0.1"
         || host.eq_ignore_ascii_case("[::1]")

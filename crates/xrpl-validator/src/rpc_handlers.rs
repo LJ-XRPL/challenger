@@ -677,7 +677,7 @@ impl NodeRuntime {
                     payload,
                     tx_map.kind(),
                     seq,
-                    snap.header.close_time,
+                    header.close_time,
                     validated,
                     expand,
                     binary,

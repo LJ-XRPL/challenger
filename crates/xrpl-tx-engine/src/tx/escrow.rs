@@ -873,6 +873,33 @@ fn escrow_unlock_apply_mpt(
 // EscrowCreate (ttESCROW_CREATE = 1)
 // ============================================================================
 
+/// Default SmartEscrow fee parameters when absent from `FeeSettings` SLE (`Fees.h`).
+const K_DEFAULT_GAS_LIMIT: u32 = 1_000_000;
+const K_DEFAULT_BYTECODE_SIZE_LIMIT: u32 = 100_000;
+const K_DEFAULT_GAS_PRICE: u32 = 1_000_000;
+const MICRO_DROPS_PER_DROP: u64 = 1_000_000;
+const K_MAX_WASM_DATA_LENGTH: usize = 1024;
+
+/// Read voted SmartEscrow fee parameters (`gas_limit`, `bytecode_size_limit`, `gas_price`)
+/// from the ledger's `FeeSettings` SLE, falling back to rippled defaults when absent.
+fn read_wasm_fees(view: &dyn ReadView) -> Result<(u32, u32, u32), TER> {
+    match view.read(&Keylet::fees()) {
+        Ok(Some(fee_sle)) => Ok((
+            fee_sle.get_u32(&sf::GAS_LIMIT).unwrap_or(K_DEFAULT_GAS_LIMIT),
+            fee_sle
+                .get_u32(&sf::BYTECODE_SIZE_LIMIT)
+                .unwrap_or(K_DEFAULT_BYTECODE_SIZE_LIMIT),
+            fee_sle.get_u32(&sf::GAS_PRICE).unwrap_or(K_DEFAULT_GAS_PRICE),
+        )),
+        Ok(None) => Ok((
+            K_DEFAULT_GAS_LIMIT,
+            K_DEFAULT_BYTECODE_SIZE_LIMIT,
+            K_DEFAULT_GAS_PRICE,
+        )),
+        Err(_) => Err(TER::TecInternal),
+    }
+}
+
 /// `EscrowCreate` (`ttESCROW_CREATE = 1`) transactor (native XRP + `PREIMAGE-SHA-256`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EscrowCreate;
@@ -915,6 +942,10 @@ impl Transactor for EscrowCreate {
             }
         }
 
+        if tx.contains(&sf::BYTECODE) && cancel_after.is_none() {
+            return TER::TemBadExpiration;
+        }
+
         if finish_after.is_none() && !tx.contains(&sf::CONDITION) && !tx.contains(&sf::BYTECODE) {
             return TER::TemMalformed;
         }
@@ -924,14 +955,21 @@ impl Transactor for EscrowCreate {
                 return TER::TemMalformed;
             }
         }
+        if (tx.contains(&sf::BYTECODE) || tx.contains(&sf::DATA))
+            && !ctx.rules.enabled(&feature_ids::SMART_ESCROW)
+        {
+            return TER::TemDisabled;
+        }
+        if let Some(data) = tx.get_vl(&sf::DATA) {
+            if !tx.contains(&sf::BYTECODE) || data.len() > K_MAX_WASM_DATA_LENGTH {
+                return TER::TemMalformed;
+            }
+        }
         if let Some(code) = tx.get_vl(&sf::BYTECODE) {
             if code.is_empty()
                 || code.len() > crate::tx::pseudo::K_MAX_BYTECODE_SIZE_LIMIT as usize
             {
                 return TER::TemMalformed;
-            }
-            if !ctx.rules.enabled(&feature_ids::SMART_ESCROW) {
-                return TER::TemDisabled;
             }
         }
 
@@ -952,15 +990,14 @@ impl Transactor for EscrowCreate {
             return TER::TecNoPermission;
         }
         if let Some(code) = ctx.tx.get_vl(&sf::BYTECODE) {
-            let limit = match ctx.view.read(&Keylet::fees()) {
-                Ok(Some(fee_sle)) => fee_sle
-                    .get_u32(&sf::BYTECODE_SIZE_LIMIT)
-                    .unwrap_or(crate::tx::pseudo::K_MAX_BYTECODE_SIZE_LIMIT)
-                    as usize,
-                Ok(None) => crate::tx::pseudo::K_MAX_BYTECODE_SIZE_LIMIT as usize,
-                Err(_) => return TER::TecInternal,
+            let (gas_limit, bytecode_size_limit, _) = match read_wasm_fees(ctx.view) {
+                Ok(v) => v,
+                Err(ter) => return ter,
             };
-            if code.len() > limit {
+            if bytecode_size_limit == 0 || gas_limit == 0 {
+                return TER::TefTempDisabled;
+            }
+            if code.len() > bytecode_size_limit as usize {
                 return TER::TefExceedsLimit;
             }
         }
@@ -1170,6 +1207,9 @@ impl Transactor for EscrowCreate {
         if let Some(code) = ctx.tx.get_vl(&sf::BYTECODE) {
             escrow_sle.set_vl(sf::BYTECODE, code.to_vec())?;
         }
+        if let Some(data) = ctx.tx.get_vl(&sf::DATA) {
+            escrow_sle.set_vl(sf::DATA, data.to_vec())?;
+        }
         if let Some(cond) = ctx.tx.get_vl(&sf::CONDITION) {
             escrow_sle.set_vl(sf::CONDITION, cond.to_vec())?;
         }
@@ -1219,12 +1259,23 @@ pub struct EscrowFinish;
 
 impl Transactor for EscrowFinish {
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
+        if ctx.tx.contains(&sf::CREDENTIAL_IDS) && !ctx.rules.enabled(&feature_ids::CREDENTIALS) {
+            return TER::TemDisabled;
+        }
+        if ctx.tx.contains(&sf::GAS) && !ctx.rules.enabled(&feature_ids::SMART_ESCROW) {
+            return TER::TemDisabled;
+        }
         if ctx.tx.get_account(&sf::OWNER).is_none() || ctx.tx.get_u32(&sf::OFFER_SEQUENCE).is_none()
         {
             return TER::TemMalformed;
         }
         if ctx.tx.contains(&sf::CONDITION) != ctx.tx.contains(&sf::FULFILLMENT) {
             return TER::TemMalformed;
+        }
+        if let Some(allowance) = ctx.tx.get_u32(&sf::GAS) {
+            if allowance == 0 || allowance > crate::tx::pseudo::K_MAX_GAS_LIMIT {
+                return TER::TemBadLimit;
+            }
         }
         TER::TesSuccess
     }
@@ -1241,35 +1292,76 @@ impl Transactor for EscrowFinish {
                 return TER::TemMalformed;
             }
         }
+        let cred_ter = crate::helpers::credentials_check_fields(ctx.tx, ctx.rules);
+        if !cred_ter.is_tes_success() {
+            return cred_ter;
+        }
         TER::TesSuccess
     }
 
     fn calculate_base_fee(&self, ctx: &PreclaimContext<'_>) -> u64 {
         let base = default_base_fee(ctx.view, ctx.tx);
-        let extra = ctx.tx.get_vl(&sf::FULFILLMENT).map_or(0u64, |fb| {
+        let fulf_extra = ctx.tx.get_vl(&sf::FULFILLMENT).map_or(0u64, |fb| {
             ctx.view
                 .fees()
                 .base_drops
                 .saturating_mul(32u64.saturating_add((fb.len() as u64) / 16))
         });
-        base.saturating_add(extra)
+        let gas_extra = ctx.tx.get_u32(&sf::GAS).map_or(0u64, |allowance| {
+            let (_, _, gas_price) =
+                read_wasm_fees(ctx.view).unwrap_or((K_DEFAULT_GAS_LIMIT, K_DEFAULT_BYTECODE_SIZE_LIMIT, K_DEFAULT_GAS_PRICE));
+            (u64::from(allowance)
+                .saturating_mul(u64::from(gas_price))
+                .saturating_add(MICRO_DROPS_PER_DROP - 1))
+                / MICRO_DROPS_PER_DROP
+        });
+        base.saturating_add(fulf_extra).saturating_add(gas_extra)
     }
 
     fn preclaim(&self, ctx: &PreclaimContext<'_>) -> TER {
+        let Some(tx_acct) = ctx.tx.get_account(&sf::ACCOUNT) else {
+            return TER::TemMalformed;
+        };
+        if ctx.view.rules().enabled(&feature_ids::CREDENTIALS) {
+            match crate::helpers::credentials_valid(ctx.view, ctx.tx, &tx_acct) {
+                Ok(ter) if !ter.is_tes_success() => return ter,
+                Err(_) => return TER::TecInternal,
+                _ => {}
+            }
+        }
         let Some(owner) = ctx.tx.get_account(&sf::OWNER) else {
             return TER::TemMalformed;
         };
         let Some(offer_seq) = ctx.tx.get_u32(&sf::OFFER_SEQUENCE) else {
             return TER::TemMalformed;
         };
+        let token_escrow = ctx.view.rules().enabled(&feature_ids::TOKEN_ESCROW);
+        let smart_escrow = ctx.view.rules().enabled(&feature_ids::SMART_ESCROW);
         match ctx.view.read(&Keylet::escrow(&owner, offer_seq)) {
             Ok(Some(escrow)) => {
-                // Fail closed: no SmartEscrow WASM VM is implemented yet, so never
-                // release funds on an escrow with stored bytecode.
-                if escrow.contains(&sf::BYTECODE) {
+                if smart_escrow {
+                    if escrow.contains(&sf::BYTECODE) {
+                        let Some(gas) = ctx.tx.get_u32(&sf::GAS) else {
+                            return TER::TefBytecodeNotIncluded;
+                        };
+                        let (gas_limit, _, _) = match read_wasm_fees(ctx.view) {
+                            Ok(v) => v,
+                            Err(ter) => return ter,
+                        };
+                        if gas_limit == 0 {
+                            return TER::TefTempDisabled;
+                        }
+                        if gas > gas_limit {
+                            return TER::TefExceedsLimit;
+                        }
+                    } else if ctx.tx.contains(&sf::GAS) {
+                        return TER::TefNoBytecode;
+                    }
+                } else if escrow.contains(&sf::BYTECODE) {
+                    // Fail closed if stored bytecode somehow exists without SmartEscrow.
                     return TER::TefInternal;
                 }
-                if ctx.view.rules().enabled(&feature_ids::TOKEN_ESCROW) {
+                if token_escrow {
                     if let (Some(dest), Some(amount)) = (
                         escrow.get_account(&sf::DESTINATION),
                         escrow.get_amount(&sf::AMOUNT),
@@ -1285,7 +1377,7 @@ impl Transactor for EscrowFinish {
                 }
             }
             Ok(None) => {
-                if ctx.view.rules().enabled(&feature_ids::TOKEN_ESCROW) {
+                if token_escrow || smart_escrow {
                     return TER::TecNoTarget;
                 }
             }
@@ -1308,12 +1400,6 @@ impl Transactor for EscrowFinish {
         let Some(escrow) = ctx.view.peek(&escrow_k)? else {
             return Ok(TER::TecNoTarget);
         };
-
-        // Fail closed: no SmartEscrow WASM VM is implemented yet, so never
-        // release funds without evaluating stored bytecode.
-        if escrow.contains(&sf::BYTECODE) {
-            return Ok(TER::TefInternal);
-        }
 
         let now = ctx.view.parent_close_time();
         if let Some(finish_after) = escrow.get_u32(&sf::FINISH_AFTER) {
@@ -1360,6 +1446,12 @@ impl Transactor for EscrowFinish {
         )?;
         if !auth_ter.is_tes_success() {
             return Ok(auth_ter);
+        }
+
+        // Fail closed: no SmartEscrow WASM VM is implemented yet, so never
+        // release funds without evaluating stored bytecode (`EscrowFinish.cpp:364-377`).
+        if escrow.contains(&sf::BYTECODE) {
+            return Ok(TER::TecFailedProcessing);
         }
 
         let escrow_owner = escrow
@@ -2233,34 +2325,59 @@ mod tests {
             )
             .unwrap();
 
-            // Create a SmartEscrow with stored bytecode.
+            // Bytecode without CancelAfter must fail preflight with TemBadExpiration.
+            let mut no_cancel = tx_base(TransactionType::EscrowCreate, alice, 1);
+            no_cancel.set_account(sf::DESTINATION, bob).unwrap();
+            no_cancel
+                .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
+                .unwrap();
+            no_cancel.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            no_cancel.set_vl(sf::BYTECODE, vec![0x00, 0x61, 0x73, 0x6d]).unwrap();
+            assert_eq!(run(&mut v, no_cancel, &alice_pk, &alice_sk), TER::TemBadExpiration);
+
+            // Create a SmartEscrow with stored bytecode, CancelAfter, and Data.
             let mut create = tx_base(TransactionType::EscrowCreate, alice, 1);
             create.set_account(sf::DESTINATION, bob).unwrap();
             create
                 .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
                 .unwrap();
             create.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            create.set_u32(sf::CANCEL_AFTER, 100).unwrap();
             create.set_vl(sf::BYTECODE, vec![0x00, 0x61, 0x73, 0x6d]).unwrap();
+            create.set_vl(sf::DATA, vec![0x01, 0x02]).unwrap();
             assert_eq!(run(&mut v, create, &alice_pk, &alice_sk), TER::TesSuccess);
 
             let escrow_k = Keylet::escrow(&alice, 1);
-            assert!(v.read(&escrow_k).unwrap().is_some());
+            let created = v.read(&escrow_k).unwrap().unwrap();
+            assert_eq!(created.get_vl(&sf::DATA), Some(&[0x01, 0x02][..]));
 
-            // Advance past FinishAfter and attempt EscrowFinish: must fail closed without releasing funds.
+            // Advance past FinishAfter and attempt EscrowFinish:
+            // Without Gas -> TefBytecodeNotIncluded.
             v.header_mut().parent_close_time = 25;
+            let mut fin_no_gas = tx_base(TransactionType::EscrowFinish, bob, 1);
+            fin_no_gas.set_account(sf::OWNER, alice).unwrap();
+            fin_no_gas.set_u32(sf::OFFER_SEQUENCE, 1).unwrap();
+            assert_eq!(
+                run(&mut v, fin_no_gas, &bob_pk, &bob_sk),
+                TER::TefBytecodeNotIncluded
+            );
+
+            // With Gas -> fails closed with TecFailedProcessing without releasing funds.
             let mut fin = tx_base(TransactionType::EscrowFinish, bob, 1);
             fin.set_account(sf::OWNER, alice).unwrap();
             fin.set_u32(sf::OFFER_SEQUENCE, 1).unwrap();
-            assert_eq!(run(&mut v, fin, &bob_pk, &bob_sk), TER::TefInternal);
+            fin.set_u32(sf::GAS, 10_000).unwrap();
+            fin.set_amount(sf::FEE, STAmount::xrp(20_000).unwrap()).unwrap();
+            assert_eq!(run(&mut v, fin, &bob_pk, &bob_sk), TER::TecFailedProcessing);
 
-            // Escrow must still exist and bob's balance must remain unchanged.
+            // Escrow must still exist and bob's balance must only have decreased by the fee.
             assert!(v.read(&escrow_k).unwrap().is_some());
             assert_eq!(
                 read_account(&v, &bob)
                     .unwrap()
                     .unwrap()
                     .get_amount(&sf::BALANCE),
-                Some(STAmount::xrp(50_000_000).unwrap())
+                Some(STAmount::xrp(50_000_000 - 20_000).unwrap())
             );
         }
 
@@ -2284,6 +2401,22 @@ mod tests {
             )
             .unwrap();
 
+            // Without FeeSettings SLE, default limit is 100,000 bytes (rippled Fees.h).
+            let mut over_default = tx_base(TransactionType::EscrowCreate, alice, 1);
+            over_default.set_account(sf::DESTINATION, bob).unwrap();
+            over_default
+                .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
+                .unwrap();
+            over_default.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            over_default.set_u32(sf::CANCEL_AFTER, 100).unwrap();
+            over_default
+                .set_vl(sf::BYTECODE, vec![0xAB; 100_001])
+                .unwrap();
+            assert_eq!(
+                run(&mut v, over_default, &alice_pk, &alice_sk),
+                TER::TefExceedsLimit
+            );
+
             // Configure FeeSettings SLE with BytecodeSizeLimit = 512.
             let mut fee_sle = FeeSettings::default().to_sle(true).unwrap();
             fee_sle.set_u32(sf::BYTECODE_SIZE_LIMIT, 512).unwrap();
@@ -2296,6 +2429,7 @@ mod tests {
                 .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
                 .unwrap();
             too_big_preflight.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            too_big_preflight.set_u32(sf::CANCEL_AFTER, 100).unwrap();
             too_big_preflight
                 .set_vl(sf::BYTECODE, vec![0xAB; 200_001])
                 .unwrap();
@@ -2311,6 +2445,7 @@ mod tests {
                 .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
                 .unwrap();
             over_limit.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            over_limit.set_u32(sf::CANCEL_AFTER, 100).unwrap();
             over_limit.set_vl(sf::BYTECODE, vec![0xAB; 513]).unwrap();
             assert_eq!(
                 run(&mut v, over_limit, &alice_pk, &alice_sk),
@@ -2324,8 +2459,62 @@ mod tests {
                 .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
                 .unwrap();
             at_limit.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            at_limit.set_u32(sf::CANCEL_AFTER, 100).unwrap();
             at_limit.set_vl(sf::BYTECODE, vec![0xAB; 512]).unwrap();
             assert_eq!(run(&mut v, at_limit, &alice_pk, &alice_sk), TER::TesSuccess);
+        }
+
+        #[test]
+        fn escrow_finish_rejects_unowned_or_unaccepted_credentials() {
+            let (alice_pk, alice_sk, alice) = kp(0x55);
+            let (_bob_pk, _bob_sk, bob) = kp(0x56);
+            let (carol_pk, carol_sk, carol) = kp(0x57);
+            let (_issuer_pk, _issuer_sk, issuer) = kp(0x58);
+
+            let mut rules = make_rules();
+            rules.enable(feature_ids::CREDENTIALS);
+            let mut v = OpenView::genesis(rules, FeeSettings::default(), false);
+            v.header_mut().parent_close_time = 10;
+            for acct in [alice, bob, carol, issuer] {
+                v.raw_insert(
+                    Keylet::account(&acct).key,
+                    &create_account_root(acct, 500_000_000, 1).unwrap(),
+                )
+                .unwrap();
+            }
+
+            // Create an ordinary escrow from alice -> bob.
+            let mut create = tx_base(TransactionType::EscrowCreate, alice, 1);
+            create.set_account(sf::DESTINATION, bob).unwrap();
+            create
+                .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
+                .unwrap();
+            create.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            assert_eq!(run(&mut v, create, &alice_pk, &alice_sk), TER::TesSuccess);
+
+            // Insert a credential issued to alice (not carol) and accepted.
+            let cred_type = b"KYC".to_vec();
+            let cred_k = Keylet::credential(&alice, &issuer, &cred_type);
+            let mut cred_sle = STObject::new();
+            cred_sle
+                .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Credential.as_u16())
+                .unwrap();
+            cred_sle.set_u32(sf::FLAGS, crate::flags::LSF_ACCEPTED).unwrap();
+            cred_sle.set_account(sf::SUBJECT, alice).unwrap();
+            cred_sle.set_account(sf::ISSUER, issuer).unwrap();
+            cred_sle.set_vl(sf::CREDENTIAL_TYPE, cred_type).unwrap();
+            v.raw_insert(cred_k.key, &cred_sle).unwrap();
+
+            // Carol attempts EscrowFinish passing Alice's credential -> must fail preclaim with TecBadCredentials.
+            v.header_mut().parent_close_time = 25;
+            let mut fin = tx_base(TransactionType::EscrowFinish, carol, 1);
+            fin.set_account(sf::OWNER, alice).unwrap();
+            fin.set_u32(sf::OFFER_SEQUENCE, 1).unwrap();
+            fin.set_vector256(sf::CREDENTIAL_IDS, vec![cred_k.key]).unwrap();
+            assert_eq!(
+                run(&mut v, fin, &carol_pk, &carol_sk),
+                TER::TecBadCredentials
+            );
         }
     }
 }

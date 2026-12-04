@@ -1597,6 +1597,7 @@ pub fn format_xrp_drops(drops: i64) -> String {
 }
 
 /// `tfPartialPayment` transaction flag (`0x00020000`).
+#[cfg(test)]
 const TF_PARTIAL_PAYMENT: u32 = 0x0002_0000;
 /// Ledger sequence threshold where `rippled` began reliably populating `meta.DeliveredAmount`
 /// for partial payments (`DeliveredAmount.cpp`).
@@ -1608,7 +1609,7 @@ const DELIVERED_AMOUNT_CLOSE_TIME: u32 = 446_000_000;
 /// following `rippled`'s `DeliveredAmount.cpp` (`insertDeliveredAmount`) rules.
 #[must_use]
 pub fn synthesize_tx_delivery(
-    tx: &STObject,
+    _tx: &STObject,
     meta: &STObject,
     tx_json: &serde_json::Value,
     meta_json: &serde_json::Value,
@@ -1625,7 +1626,6 @@ pub fn synthesize_tx_delivery(
     if let Some(da) = meta_json.get("DeliveredAmount").cloned() {
         return (true, Some(da));
     }
-    let tx_flags = tx.get_u32(&sf::FLAGS).unwrap_or(0);
     let tx_amount = tx_json
         .get("Amount")
         .or_else(|| tx_json.get("DeliverMax"))
@@ -1633,7 +1633,6 @@ pub fn synthesize_tx_delivery(
     if let Some(amt) = tx_amount {
         if ledger_seq >= DELIVERED_AMOUNT_LEDGER_SEQ
             || close_time > DELIVERED_AMOUNT_CLOSE_TIME
-            || (tx_flags & TF_PARTIAL_PAYMENT) == 0
         {
             return (true, Some(amt));
         }
@@ -2574,15 +2573,15 @@ mod tests {
             .unwrap();
         assert_eq!(state_proof.raw_sle.as_deref(), Some(raw_sle_expected.as_slice()));
 
-        // Case 1
+        // Case 1 (pre-2014 ledger 1200 without DeliveredAmount -> "unavailable" per rippled DeliveredAmount.cpp)
         let s1 = verifier
             .verify_tx_proof_summary(&hdr.hash, None, &tx1_id, &tx_map.prove(&tx1_id).unwrap().path)
             .unwrap();
         assert!(s1.tx_succeeded);
-        assert_eq!(s1.delivered_amount, Some(serde_json::json!("25000000")));
+        assert_eq!(s1.delivered_amount, Some(serde_json::json!("unavailable")));
         assert_eq!(
             s1.meta_json.as_ref().unwrap().get("delivered_amount"),
-            Some(&serde_json::json!("25000000"))
+            Some(&serde_json::json!("unavailable"))
         );
 
         // Case 2

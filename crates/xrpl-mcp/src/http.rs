@@ -43,23 +43,45 @@ pub async fn serve_http(bind_addr: SocketAddr, server: McpServer) -> std::io::Re
     }
 }
 
-fn strip_host_port(raw: &str) -> &str {
+fn is_valid_port(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_host_port(raw: &str) -> Option<&str> {
     let s = raw.trim();
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return None;
+    }
     if let Some(rest) = s.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return &s[..=end + 1];
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if !is_valid_port(port) {
+                return None;
+            }
         }
+        return Some(&s[..=end + 1]);
     }
     match s.rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => s,
+        Some((h, p)) if !h.contains(':') => {
+            if is_valid_port(p) && !h.is_empty() {
+                Some(h)
+            } else {
+                None
+            }
+        }
+        _ => Some(s),
     }
 }
 
 fn host_from_url(url: &str) -> Option<&str> {
     let rest = url.trim().split_once("://").map(|(_, r)| r).unwrap_or(url);
     let authority = rest.split('/').next()?;
-    let host = strip_host_port(authority);
+    let host = strip_host_port(authority)?;
     if host.is_empty() {
         None
     } else {
@@ -74,7 +96,9 @@ pub fn is_allowed_host(host_header: Option<&str>, bind_ip: IpAddr, public_url: &
     let Some(raw) = host_header else {
         return false;
     };
-    let host = strip_host_port(raw);
+    let Some(host) = strip_host_port(raw) else {
+        return false;
+    };
     if host.is_empty() {
         return false;
     }
@@ -110,7 +134,12 @@ pub fn is_allowed_host(host_header: Option<&str>, bind_ip: IpAddr, public_url: &
 #[must_use]
 pub fn is_allowed_origin(origin_header: &str, bind_ip: IpAddr, public_url: &str) -> bool {
     let trimmed = origin_header.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\'))
+    {
         return false;
     }
     let Some((scheme, rest)) = trimmed.split_once("://") else {
@@ -119,8 +148,13 @@ pub fn is_allowed_origin(origin_header: &str, bind_ip: IpAddr, public_url: &str)
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = strip_host_port(authority);
+    // RFC 6454 Origin serializations have no path, query, or fragment.
+    if rest.contains('/') {
+        return false;
+    }
+    let Some(host) = strip_host_port(rest) else {
+        return false;
+    };
     if host.is_empty() {
         return false;
     }
@@ -155,6 +189,7 @@ enum ReadOutcome {
     HeadersTooLarge,
     PayloadTooLarge,
     BadRequest(&'static str),
+    NotImplemented(&'static str),
     Request {
         method: String,
         path: String,
@@ -185,9 +220,14 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcom
     };
 
     let (method, path, content_len, host, origin, content_type, authorization) = {
-        let header_str = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
-        let mut lines = header_str.lines();
+        let Ok(header_str) = std::str::from_utf8(&buf[..header_end]) else {
+            return Ok(ReadOutcome::BadRequest("invalid UTF-8 in headers"));
+        };
+        let mut lines = header_str.split("\r\n");
         let req_line = lines.next().unwrap_or("");
+        if req_line.contains('\r') || req_line.contains('\n') {
+            return Ok(ReadOutcome::BadRequest("bare CR/LF in request line"));
+        }
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or("").to_owned();
         let raw_path = parts.next().unwrap_or("/");
@@ -200,15 +240,26 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcom
         let mut content_type: Option<String> = None;
         let mut authorization: Option<String> = None;
         for line in lines {
+            if line.contains('\r') || line.contains('\n') {
+                return Ok(ReadOutcome::BadRequest("bare CR/LF in header"));
+            }
             if let Some((k, v)) = line.split_once(':') {
                 let k = k.trim();
                 let v = v.trim();
-                if k.eq_ignore_ascii_case("content-length") {
+                if k.eq_ignore_ascii_case("transfer-encoding") {
+                    return Ok(ReadOutcome::NotImplemented("Transfer-Encoding not supported"));
+                } else if k.eq_ignore_ascii_case("content-length") {
                     if has_content_len {
                         return Ok(ReadOutcome::BadRequest("duplicate Content-Length"));
                     }
                     has_content_len = true;
-                    content_len = v.parse().unwrap_or(0);
+                    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                        return Ok(ReadOutcome::BadRequest("invalid Content-Length"));
+                    }
+                    content_len = match v.parse::<usize>() {
+                        Ok(n) => n,
+                        Err(_) => return Ok(ReadOutcome::BadRequest("invalid Content-Length")),
+                    };
                 } else if k.eq_ignore_ascii_case("host") {
                     if host.is_some() {
                         return Ok(ReadOutcome::BadRequest("duplicate Host"));
@@ -302,6 +353,21 @@ async fn handle_conn(
                     "application/json",
                     None,
                     br#"{"error":"payload_too_large"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Ok(ReadOutcome::NotImplemented(msg))) => {
+                let bytes =
+                    serde_json::to_vec(&json!({ "error": "not_implemented", "message": msg }))
+                        .unwrap_or_default();
+                write_response(
+                    &mut stream,
+                    501,
+                    "Not Implemented",
+                    "application/json",
+                    None,
+                    &bytes,
                 )
                 .await?;
                 return Ok(());
