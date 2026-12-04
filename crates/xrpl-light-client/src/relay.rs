@@ -31,6 +31,10 @@ use xrpl_overlay::{TMLedgerMapType, TMProofPathResponse, TMReplyError};
 use crate::ClientState;
 
 pub const DEFAULT_MAINNET_RELAY: &str = "https://light.lukejudges.com";
+pub const DEFAULT_MAINNET_RELAYS: &[&str] = &[
+    "https://light.lukejudges.com",
+    "https://light2.lukejudges.com",
+];
 pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
