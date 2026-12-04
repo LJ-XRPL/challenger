@@ -6,6 +6,9 @@
 
 mod stateless;
 mod stateless_exec;
+mod tui;
+
+use std::io::IsTerminal;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -31,9 +34,9 @@ use xrpl_light_core::{
     TESTNET_PUBLISHER_KEY, TESTNET_UNL_URL,
 };
 use xrpl_overlay::{
-    OverlayConfig, OverlayEvent, OverlayEventReceiver, OverlayHandle, OverlayManager, PeerId,
-    PeerMessage, TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType,
-    TMProofPathResponse, TMTransaction, TransactionStatus, TransportMode,
+    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
+    TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathResponse,
+    TMTransaction, TransactionStatus, TransportMode,
 };
 use xrpl_shamap::{
     DecodedNode, LedgerHeader, SHAMapNodeID, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN,
@@ -42,7 +45,9 @@ use xrpl_shamap::{
 const RIPPLE_EPOCH_OFFSET: u64 = 946_684_800;
 const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 const PROOF_FIRST_TRY: Duration = Duration::from_secs(3);
-const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
+const UNL_REFRESH_JITTER_MAX_SECS: u64 = 300;
+const DEFAULT_MAX_PEERS: usize = 2;
 const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,22 +119,38 @@ struct CliConfig {
     stateless_propose: bool,
     stateless_verify: bool,
     proposer_seed: Option<String>,
+    tui: Option<bool>,
+    callsign: Option<String>,
+    leaderboard: bool,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(iter: I) -> Result<CliConfig, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut rpc_listen: SocketAddr = "127.0.0.1:5005".parse().expect("valid default loopback");
     let mut network = Network::Mainnet;
     let mut peers: Vec<String> = Vec::new();
     let mut unl_url: Option<String> = None;
     let mut publisher_key: Option<String> = None;
-    let mut max_peers: usize = 4;
+    let mut max_peers: usize = DEFAULT_MAX_PEERS;
     let mut stateless_propose = false;
+    let mut allow_mainnet_propose = false;
     let mut stateless_verify = false;
     let mut proposer_seed: Option<String> = None;
+    let mut tui: Option<bool> = None;
+    let mut callsign: Option<String> = None;
+    let mut leaderboard = true;
 
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut args = iter.into_iter();
+    while let Some(raw_arg) = args.next() {
+        let arg = raw_arg.as_ref();
+        match arg {
             "-h" | "--help" => {
                 println!(
                     "\
@@ -144,33 +165,55 @@ OPTIONS:
   --peer <HOST:PORT>       XRPL hub to dial directly over TLS (repeatable)
   --unl-url <URL>          Override signed UNL publisher URL
   --publisher-key <HEX>    Override pinned UNL publisher master public key
-  --max-peers <N>          Maximum direct XRPL hub connections (default: 4)
+  --max-peers <N>          Maximum direct XRPL hub connections (default: 2)
   --stateless-propose      Build candidate tx_sets & broadcast PRP\\0 proposals directly from this device (no third-party hub)
+  --allow-mainnet-propose  Allow --stateless-propose PRP\\0 broadcasts on Mainnet (off by default to protect public hubs)
   --stateless-verify       Shadow stateless validator: execute closed ledgers via xrpl-tx-engine + SparseSHAMap and verify LWR\\0 hash against UNL quorum
   --proposer-seed <HEX>    Optional 32-byte hex Ed25519 seed for --stateless-propose (ephemeral if omitted)
+  --tui                    Force interactive terminal dashboard on (default: auto when attached to a TTY)
+  --no-tui, --logs         Disable TUI and emit plain tracing logs (for daemons / pipes)
+  --callsign <NAME>        Set and save your custom node callsign on the Uptime Leaderboard
+  --no-leaderboard         Disable anonymous 60s verified uptime heartbeats
   -h, --help               Show this help"
                 );
                 std::process::exit(0);
             }
             "--rpc" => {
                 let v = args.next().ok_or("--rpc requires host:port")?;
+                let v = v.as_ref();
                 rpc_listen = v.parse().map_err(|e| format!("invalid --rpc '{v}': {e}"))?;
             }
             "--network" => {
                 let v = args.next().ok_or("--network requires a value")?;
-                network = Network::parse(&v)?;
+                network = Network::parse(v.as_ref())?;
             }
             "--peer" => {
-                peers.push(args.next().ok_or("--peer requires host:port")?);
+                peers.push(
+                    args.next()
+                        .ok_or("--peer requires host:port")?
+                        .as_ref()
+                        .to_owned(),
+                );
             }
             "--unl-url" => {
-                unl_url = Some(args.next().ok_or("--unl-url requires a URL")?);
+                unl_url = Some(
+                    args.next()
+                        .ok_or("--unl-url requires a URL")?
+                        .as_ref()
+                        .to_owned(),
+                );
             }
             "--publisher-key" => {
-                publisher_key = Some(args.next().ok_or("--publisher-key requires hex")?);
+                publisher_key = Some(
+                    args.next()
+                        .ok_or("--publisher-key requires hex")?
+                        .as_ref()
+                        .to_owned(),
+                );
             }
             "--max-peers" => {
                 let v = args.next().ok_or("--max-peers requires a number")?;
+                let v = v.as_ref();
                 max_peers = v
                     .parse()
                     .map_err(|e| format!("invalid --max-peers '{v}': {e}"))?;
@@ -178,14 +221,46 @@ OPTIONS:
             "--stateless-propose" => {
                 stateless_propose = true;
             }
+            "--allow-mainnet-propose" => {
+                allow_mainnet_propose = true;
+            }
             "--stateless-verify" => {
                 stateless_verify = true;
             }
             "--proposer-seed" => {
-                proposer_seed = Some(args.next().ok_or("--proposer-seed requires 64 hex chars")?);
+                proposer_seed = Some(
+                    args.next()
+                        .ok_or("--proposer-seed requires 64 hex chars")?
+                        .as_ref()
+                        .to_owned(),
+                );
+            }
+            "--tui" => {
+                tui = Some(true);
+            }
+            "--no-tui" | "--logs" => {
+                tui = Some(false);
+            }
+            "--callsign" => {
+                callsign = Some(
+                    args.next()
+                        .ok_or("--callsign requires a name")?
+                        .as_ref()
+                        .to_owned(),
+                );
+            }
+            "--no-leaderboard" => {
+                leaderboard = false;
             }
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
+    }
+
+    if stateless_propose && network == Network::Mainnet && !allow_mainnet_propose {
+        return Err(
+            "--stateless-propose is disabled by default on Mainnet because untrusted PRP\\0 broadcasts add ingress load to public Mainnet hubs; use --network testnet or --network devnet, or pass --allow-mainnet-propose"
+                .to_owned(),
+        );
     }
 
     if peers.is_empty() {
@@ -212,6 +287,9 @@ OPTIONS:
         stateless_propose,
         stateless_verify,
         proposer_seed,
+        tui,
+        callsign,
+        leaderboard,
     })
 }
 
@@ -275,6 +353,7 @@ struct ClientState {
     next_cookie: AtomicU64,
     proof_rr: AtomicUsize,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
+    rpc_requests: AtomicU64,
     started_at: Instant,
 }
 
@@ -287,13 +366,6 @@ struct RpcRequest {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let config = match parse_args() {
         Ok(c) => c,
         Err(e) => {
@@ -301,6 +373,16 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    let use_tui = config.tui.unwrap_or_else(|| std::io::stdout().is_terminal());
+    if !use_tui {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+    }
 
     let verifier =
         LightVerifier::new(&config.publisher_key).expect("invalid pinned UNL publisher public key");
@@ -351,6 +433,7 @@ async fn main() {
         next_cookie: AtomicU64::new(1),
         proof_rr: AtomicUsize::new(0),
         discovered_peers: Mutex::new(VecDeque::with_capacity(64)),
+        rpc_requests: AtomicU64::new(0),
         started_at: Instant::now(),
     });
 
@@ -375,7 +458,7 @@ async fn main() {
                     }
                     Err(e) => warn!(error = %e, "failed to fetch UNL"),
                 }
-                tokio::time::sleep(UNL_REFRESH_INTERVAL).await;
+                tokio::time::sleep(UNL_REFRESH_INTERVAL + unl_refresh_jitter()).await;
             }
         });
     }
@@ -402,13 +485,37 @@ async fn main() {
         .await
         .expect("failed to bind local JSON-RPC listener");
     let rpc_url = format!("http://{}", config.rpc_listen);
+
+    let identity = tui::load_or_create_identity(config.callsign.as_deref());
+    let lb_snap = Arc::new(RwLock::new(tui::LeaderboardSnapshot::default()));
+    if config.leaderboard && config.network == Network::Mainnet {
+        tui::spawn_leaderboard_loop(Arc::clone(&state), identity.clone(), Arc::clone(&lb_snap));
+    }
+
+    if use_tui {
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        tui::run_tui(
+            Arc::clone(&state),
+            identity,
+            lb_snap,
+            config.leaderboard && config.network == Network::Mainnet,
+        )
+        .await;
+        return;
+    }
+
     println!(
         "\nChallenger Light — Zero-Trust XRPL Light Node ({})\n  \
+         Callsign:   {} (id: {})\n  \
          JSON-RPC:   {rpc_url}  (POST / or /rpc)\n  \
          Health:     {rpc_url}/health\n  \
          Methods:    server_info, ledger, account_info, ledger_entry, submit, tx, verify_witness\n  \
          Quick test: curl -s {rpc_url} -H 'Content-Type: application/json' -d '{{\"method\":\"server_info\",\"params\":[{{}}]}}'\n",
         config.network.as_str(),
+        identity.callsign,
+        &identity.node_id[..8],
     );
     if let Some(pk) = proposer_pubkey_banner {
         println!(
@@ -424,6 +531,7 @@ async fn main() {
     info!(
         rpc_url = %rpc_url,
         network = config.network.as_str(),
+        callsign = %identity.callsign,
         stateless_propose = config.stateless_propose,
         stateless_verify = config.stateless_verify,
         "challenger-light zero-trust local JSON-RPC ready"
@@ -432,6 +540,21 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .expect("local JSON-RPC server failed");
+}
+
+fn unl_refresh_jitter() -> Duration {
+    let mut buf = [0u8; 8];
+    let raw = if openssl::rand::rand_bytes(&mut buf).is_ok() {
+        u64::from_le_bytes(buf)
+    } else {
+        u64::from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos(),
+        )
+    };
+    Duration::from_millis(raw % (UNL_REFRESH_JITTER_MAX_SECS * 1_000))
 }
 
 fn ripple_epoch_now() -> u32 {
@@ -510,7 +633,10 @@ async fn run_peer_connector(state: Arc<ClientState>) {
     }
 }
 
-async fn run_overlay_loop(state: Arc<ClientState>, mut event_rx: OverlayEventReceiver) {
+async fn run_overlay_loop(
+    state: Arc<ClientState>,
+    mut event_rx: xrpl_overlay::OverlayEventReceiver,
+) {
     let mut requested_headers: HashSet<Hash256> = HashSet::new();
     let mut first_quorum_logged = false;
     while let Some(event) = event_rx.recv().await {
@@ -671,6 +797,17 @@ async fn run_overlay_loop(state: Arc<ClientState>, mut event_rx: OverlayEventRec
                 }
                 PeerMessage::ProofPathResponse(resp) => {
                     let key = (resp.ledger_hash, resp.key, resp.map_type);
+                    if !state.pending_proofs.lock().await.contains_key(&key) {
+                        continue;
+                    }
+                    let total_bytes = resp
+                        .ledger_header
+                        .as_ref()
+                        .map_or(0, Vec::len)
+                        .saturating_add(resp.path.iter().map(Vec::len).sum::<usize>());
+                    if resp.path.len() > 64 || total_bytes > 128 * 1024 {
+                        continue;
+                    }
                     state.cookie_to_proof.lock().await.retain(|_, v| *v != key);
                     let waiters = state.pending_proofs.lock().await.remove(&key);
                     if let Some(waiters) = waiters {
@@ -1084,14 +1221,17 @@ async fn fetch_proof_from_peers(
             TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
             TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
         };
-        let mut node_ids = Vec::with_capacity(12);
-        for depth in 0u8..=11 {
+        let mut node_ids = Vec::with_capacity(64);
+        for depth in 0u8..=63 {
             if let Ok(nid) = SHAMapNodeID::new(depth, key) {
                 node_ids.push(nid.to_bytes());
             }
         }
-        let cookie =
-            ((state.next_cookie.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) as u32).max(1);
+        let mut rnd_bytes = [0u8; 4];
+        let _ = openssl::rand::rand_bytes(&mut rnd_bytes);
+        let cookie = (u32::from_ne_bytes(rnd_bytes)
+            ^ (state.next_cookie.fetch_add(1, Ordering::Relaxed) as u32))
+            .max(1);
         state.cookie_to_proof.lock().await.insert(cookie, proof_key);
         cookie_opt = Some(cookie);
 
@@ -1157,7 +1297,7 @@ fn ledger_data_to_proof_response(proof_key: ProofKey, data: TMLedgerData) -> TMP
             };
             nid
         } else if let (Some(d), DecodedNode::Leaf { key: leaf_key, .. }) = (node.depth, &decoded) {
-            let Ok(nid) = SHAMapNodeID::new(d as u8, *leaf_key) else {
+            let Ok(nid) = SHAMapNodeID::new(d.min(255) as u8, *leaf_key) else {
                 continue;
             };
             nid
@@ -1215,6 +1355,7 @@ async fn health_handler(State(state): State<Arc<ClientState>>) -> Response {
 }
 
 async fn rpc_handler(State(state): State<Arc<ClientState>>, body: String) -> Response {
+    state.rpc_requests.fetch_add(1, Ordering::Relaxed);
     let req: RpcRequest = match serde_json::from_str(&body) {
         Ok(r) => r,
         Err(e) => return rpc_err("invalidRequest", &format!("invalid JSON-RPC body: {e}")),
@@ -1836,5 +1977,89 @@ fn is_public_ip(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !v6.is_unique_local()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_max_peers_is_capped_at_two() {
+        let cfg = parse_args_from(std::iter::empty::<&str>()).expect("default args valid");
+        assert_eq!(cfg.max_peers, 2);
+        assert_eq!(cfg.network, Network::Mainnet);
+        assert!(!cfg.stateless_propose);
+    }
+
+    #[test]
+    fn unl_refresh_interval_is_60m_plus_bounded_jitter() {
+        assert_eq!(UNL_REFRESH_INTERVAL, Duration::from_secs(3600));
+        for _ in 0..64 {
+            let jitter = unl_refresh_jitter();
+            assert!(jitter < Duration::from_secs(300));
+        }
+    }
+
+    #[test]
+    fn stateless_propose_gated_on_mainnet_without_override() {
+        let err = parse_args_from(["--stateless-propose"]).unwrap_err();
+        assert!(err.contains("--allow-mainnet-propose"), "unexpected err: {err}");
+        assert!(err.contains("PRP\\0"), "unexpected err: {err}");
+
+        let ok_main =
+            parse_args_from(["--stateless-propose", "--allow-mainnet-propose"]).expect("override");
+        assert!(ok_main.stateless_propose);
+        assert_eq!(ok_main.network, Network::Mainnet);
+
+        let ok_test =
+            parse_args_from(["--stateless-propose", "--network", "testnet"]).expect("testnet ok");
+        assert!(ok_test.stateless_propose);
+        assert_eq!(ok_test.network, Network::Testnet);
+
+        let ok_dev =
+            parse_args_from(["--network", "devnet", "--stateless-propose"]).expect("devnet ok");
+        assert!(ok_dev.stateless_propose);
+        assert_eq!(ok_dev.network, Network::Devnet);
+    }
+
+    #[test]
+    fn header_proof_matches_sha256_prefix_spec() {
+        let node_id = "0123456789abcdef";
+        let seq = 95_000_123u32;
+        let hash_hex = "aa".repeat(32);
+        let acct_hex = "bb".repeat(32);
+        let proof = tui::compute_header_proof(node_id, seq, &hash_hex, &acct_hex);
+        assert_eq!(proof.len(), 32);
+        assert!(proof.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let expected_full = hex::encode(openssl::sha::sha256(
+            format!("{node_id}:{seq}:{hash_hex}:{acct_hex}").as_bytes(),
+        ));
+        assert_eq!(proof, &expected_full[..32]);
+    }
+
+    #[test]
+    fn auth_token_generates_64_hex_and_persists_with_0600_mode() {
+        let mut raw = [0u8; 8];
+        let _ = openssl::rand::rand_bytes(&mut raw);
+        let dir = std::env::temp_dir().join(format!("challenger-light-test-{}", hex::encode(raw)));
+        let token_path = dir.join("auth_token");
+
+        let t1 = tui::load_or_create_auth_token_at(&token_path);
+        assert_eq!(t1.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        let t2 = tui::load_or_create_auth_token_at(&token_path);
+        assert_eq!(t1, t2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

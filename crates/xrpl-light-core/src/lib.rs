@@ -22,6 +22,10 @@ use xrpl_shamap::{
 };
 
 const MAX_MANIFEST: usize = 4096;
+const MAX_VALIDATION_BYTES: usize = 2048;
+const MAX_PROPOSAL_BYTES: usize = 1024;
+const MAX_UNVALIDATED_HEADERS: usize = 64;
+const REPLAY_FLOOR_WINDOW: u32 = 256;
 const QUORUM_NUM: usize = 4;
 const QUORUM_DEN: usize = 5;
 
@@ -61,6 +65,9 @@ pub enum LightError {
     /// Missing state required to complete verification (e.g. header not yet received).
     #[error("not ready: {0}")]
     NotReady(String),
+    /// Proof verification attempted against a ledger hash without >= 80% UNL quorum.
+    #[error("ledger {} has not reached 80% UNL quorum", hex::encode(.0))]
+    LedgerNotQuorumValidated([u8; 32]),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,7 +82,12 @@ impl Manifest {
         if raw.len() > MAX_MANIFEST {
             return None;
         }
-        let obj = deserialize_with_options(raw, false).ok()?;
+        let obj = deserialize_with_options(raw, true).ok()?;
+        for (f, _) in obj.iter() {
+            if !f.is_signing && *f != sf::SIGNATURE && *f != sf::MASTER_SIGNATURE {
+                return None;
+            }
+        }
         let master = NodePublicKey::from_slice(obj.get_vl(&sf::PUBLIC_KEY)?).ok()?;
         let sequence = obj.get_u32(&sf::SEQUENCE)?;
         let payload = serialize_for_signing(&obj).ok()?;
@@ -357,11 +369,12 @@ pub struct LightVerifier {
     publisher_manifest: Option<Manifest>,
     publisher_revoked: bool,
     unl_sequence: Option<u32>,
+    unl_effective: Option<u32>,
     unl_expiration: Option<u32>,
     unl_validators: HashSet<NodePublicKey>,
     manifests: HashMap<NodePublicKey, Manifest>,
     ephemeral_to_master: HashMap<NodePublicKey, NodePublicKey>,
-    validations_by_ledger: HashMap<[u8; 32], HashSet<NodePublicKey>>,
+    validations_by_ledger: HashMap<[u8; 32], HashMap<NodePublicKey, u32>>,
     validations_order: VecDeque<[u8; 32]>,
     quorum_ledgers: HashSet<[u8; 32]>,
     quorum_order: VecDeque<[u8; 32]>,
@@ -390,6 +403,7 @@ impl LightVerifier {
             publisher_manifest: None,
             publisher_revoked: false,
             unl_sequence: None,
+            unl_effective: None,
             unl_expiration: None,
             unl_validators: HashSet::new(),
             manifests: HashMap::new(),
@@ -412,10 +426,18 @@ impl LightVerifier {
         })
     }
 
-    /// Returns `true` if the publisher is revoked or the loaded UNL has expired at `now_ripple_epoch`.
+    /// Returns `true` if the publisher is revoked or the loaded UNL is not active/expired at `now_ripple_epoch`.
     #[must_use]
     pub fn is_unl_expired(&self, now_ripple_epoch: u32) -> bool {
-        self.publisher_revoked
+        if self.publisher_revoked {
+            return true;
+        }
+        if (self.unl_expiration.is_some() || self.unl_effective.is_some()) && now_ripple_epoch == 0
+        {
+            return true;
+        }
+        self.unl_effective
+            .is_some_and(|eff| now_ripple_epoch < eff)
             || self
                 .unl_expiration
                 .is_some_and(|exp| now_ripple_epoch >= exp)
@@ -558,7 +580,7 @@ impl LightVerifier {
 
         if self.unl_validators != listed {
             for vals in self.validations_by_ledger.values_mut() {
-                vals.retain(|k| listed.contains(k));
+                vals.retain(|k, _| listed.contains(k));
             }
             for round in self.proposals_by_prev.values_mut() {
                 round.retain(|k, _| listed.contains(k));
@@ -567,6 +589,7 @@ impl LightVerifier {
 
         self.publisher_manifest = Some(manifest);
         self.unl_sequence = Some(list.sequence);
+        self.unl_effective = Some(list.effective);
         self.unl_expiration = Some(list.expiration);
         self.unl_validators = listed;
 
@@ -605,29 +628,37 @@ impl LightVerifier {
     /// Decodes a compact `0x04` proposal payload, cryptographically verifies its `PRP\0` signature,
     /// resolves ephemeral → master UNL identity, and updates live consensus round convergence state.
     pub fn verify_proposal_bytes(&mut self, bytes: &[u8]) -> Result<ProposalResult, LightError> {
-        if bytes.len() < 75 {
-            return Err(LightError::Encoding(
-                "truncated proposal payload".to_owned(),
-            ));
+        if bytes.len() < 75 || bytes.len() > MAX_PROPOSAL_BYTES {
+            return Err(LightError::Encoding(format!(
+                "invalid proposal payload length {} (expected 75..={MAX_PROPOSAL_BYTES})",
+                bytes.len()
+            )));
         }
         let propose_seq = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let close_time = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if (self.unl_sequence.is_some() || self.publisher_revoked) && close_time == 0 {
+            return Err(LightError::Verification(
+                "proposal close_time cannot be zero when UNL is loaded".to_owned(),
+            ));
+        }
         let mut previous_ledger = [0u8; 32];
         previous_ledger.copy_from_slice(&bytes[8..40]);
         let mut current_tx_hash = [0u8; 32];
         current_tx_hash.copy_from_slice(&bytes[40..72]);
 
         let pk_len = usize::from(bytes[72]);
-        let pk_end = 73 + pk_len;
+        let pk_end = 73usize
+            .checked_add(pk_len)
+            .ok_or_else(|| LightError::Encoding("proposal pubkey length overflow".to_owned()))?;
         if pk_end + 2 > bytes.len() {
             return Err(LightError::Encoding("truncated proposal pubkey".to_owned()));
         }
         let pk_slice = &bytes[73..pk_end];
         let sig_len = usize::from(u16::from_be_bytes([bytes[pk_end], bytes[pk_end + 1]]));
         let sig_start = pk_end + 2;
-        if sig_start + sig_len > bytes.len() {
+        if sig_start.checked_add(sig_len) != Some(bytes.len()) {
             return Err(LightError::Encoding(
-                "truncated proposal signature".to_owned(),
+                "proposal payload has truncated or trailing bytes".to_owned(),
             ));
         }
         let sig_slice = &bytes[sig_start..sig_start + sig_len];
@@ -652,7 +683,7 @@ impl LightVerifier {
                 .copied()
                 .unwrap_or(signing_pk)
         });
-        let unl_expired = close_time > 0 && self.is_unl_expired(close_time);
+        let unl_expired = self.is_unl_expired(close_time);
         let in_unl = valid_sig && resolved.is_some() && !unl_expired;
         if valid_sig {
             self.total_verified_proposals += 1;
@@ -725,8 +756,40 @@ impl LightVerifier {
         &mut self,
         bytes: &[u8],
     ) -> Result<ValidationResult, LightError> {
-        let obj = deserialize_with_options(bytes, false)
-            .map_err(|e| LightError::Encoding(format!("failed to decode STValidation: {e}")))?;
+        if bytes.len() > MAX_VALIDATION_BYTES {
+            return Err(LightError::Encoding(format!(
+                "STValidation exceeds {MAX_VALIDATION_BYTES}-byte limit ({} bytes)",
+                bytes.len()
+            )));
+        }
+        let obj = deserialize_with_options(bytes, true).map_err(|e| {
+            LightError::Encoding(format!("failed to decode canonical STValidation: {e}"))
+        })?;
+        for (f, _) in obj.iter() {
+            if !f.is_signing && *f != sf::SIGNATURE {
+                return Err(LightError::Verification(format!(
+                    "unexpected non-signing field '{}' in STValidation",
+                    f.name
+                )));
+            }
+        }
+
+        let signing_time = obj.get_u32(&sf::SIGNING_TIME);
+        if (self.unl_sequence.is_some() || self.publisher_revoked)
+            && matches!(signing_time, None | Some(0))
+        {
+            return Err(LightError::Verification(
+                "validation missing or zero SigningTime".to_owned(),
+            ));
+        }
+
+        let ledger_seq = obj.get_u32(&sf::LEDGER_SEQUENCE).unwrap_or(0);
+        if self.is_seq_below_replay_floor(ledger_seq) {
+            return Err(LightError::Verification(format!(
+                "stale validation ledger_seq {ledger_seq} below anti-replay floor {}",
+                self.latest_quorum_seq - REPLAY_FLOOR_WINDOW
+            )));
+        }
 
         let valid_sig = verify_validation_signature(&obj).unwrap_or(false);
         let signing_bytes = obj
@@ -737,7 +800,6 @@ impl LightVerifier {
         let ledger_hash = obj
             .get_h256(&sf::LEDGER_HASH)
             .ok_or_else(|| LightError::Encoding("validation missing LedgerHash".to_owned()))?;
-        let ledger_seq = obj.get_u32(&sf::LEDGER_SEQUENCE).unwrap_or(0);
 
         let resolved = self.resolve_active_unl_master(signing_key);
         let master_key = resolved.unwrap_or_else(|| {
@@ -746,7 +808,7 @@ impl LightVerifier {
                 .copied()
                 .unwrap_or(signing_key)
         });
-        let unl_expired = match obj.get_u32(&sf::SIGNING_TIME) {
+        let unl_expired = match signing_time {
             Some(t) => self.is_unl_expired(t),
             None => self.publisher_revoked || self.unl_expiration.is_some(),
         };
@@ -770,9 +832,16 @@ impl LightVerifier {
                 self.validations_order.push_back(lh);
             }
             let set = self.validations_by_ledger.entry(lh).or_default();
-            set.insert(master_key);
+            set.insert(master_key, ledger_seq);
             let c = set.len();
             if quorum_required > 0 && c >= quorum_required {
+                // Determine quorum-agreed sequence so a single Byzantine validator cannot poison latest_quorum_seq.
+                let agreed_seq = if ledger_seq > 0 {
+                    let matching = set.values().filter(|&&s| s == ledger_seq).count();
+                    (matching >= quorum_required).then_some(ledger_seq)
+                } else {
+                    None
+                };
                 if !self.quorum_ledgers.contains(&lh) {
                     evict_fifo_set(
                         &mut self.quorum_ledgers,
@@ -795,14 +864,22 @@ impl LightVerifier {
                     }
                     self.headers.insert(lh, hdr);
                 }
-                if ledger_seq >= self.latest_quorum_seq {
-                    self.latest_quorum_seq = ledger_seq;
+                let verified_seq = self
+                    .headers
+                    .get(&lh)
+                    .map(|h| h.ledger_seq)
+                    .or(agreed_seq)
+                    .unwrap_or(0);
+                if verified_seq > 0 && verified_seq >= self.latest_quorum_seq {
+                    self.latest_quorum_seq = verified_seq;
+                    self.latest_quorum_hash = Some(lh);
+                } else if self.latest_quorum_hash.is_none() {
                     self.latest_quorum_hash = Some(lh);
                 }
             }
             c
         } else {
-            self.validations_by_ledger.get(&lh).map_or(0, HashSet::len)
+            self.validations_by_ledger.get(&lh).map_or(0, HashMap::len)
         };
 
         Ok(ValidationResult {
@@ -823,6 +900,13 @@ impl LightVerifier {
     /// checks whether it matches a quorum-validated ledger hash and links to its parent.
     pub fn verify_ledger_header_bytes(&mut self, bytes: &[u8]) -> Result<HeaderResult, LightError> {
         let header = decode_header_bytes(bytes)?;
+        if self.is_seq_below_replay_floor(header.ledger_seq) {
+            return Err(LightError::Verification(format!(
+                "stale ledger header seq {} below anti-replay floor {}",
+                header.ledger_seq,
+                self.latest_quorum_seq - REPLAY_FLOOR_WINDOW
+            )));
+        }
         let parent_linked = self.headers.contains_key(&header.parent_hash)
             || self.unvalidated_headers.contains_key(&header.parent_hash);
         let quorum_validated = self.quorum_ledgers.contains(&header.hash);
@@ -839,17 +923,31 @@ impl LightVerifier {
                 self.headers_order.push_back(header.hash);
             }
             self.headers.insert(header.hash, header.clone());
+            if header.ledger_seq > 0 && header.ledger_seq >= self.latest_quorum_seq {
+                self.latest_quorum_seq = header.ledger_seq;
+                self.latest_quorum_hash = Some(header.hash);
+            }
         } else if !self.headers.contains_key(&header.hash) {
+            if self.unvalidated_headers_order.len() >= MAX_UNVALIDATED_HEADERS * 2 {
+                self.unvalidated_headers_order
+                    .retain(|h| self.unvalidated_headers.contains_key(h));
+            }
             if !self.unvalidated_headers.contains_key(&header.hash) {
-                evict_fifo_map(
-                    &mut self.unvalidated_headers,
-                    &mut self.unvalidated_headers_order,
-                    64,
-                    None,
-                );
+                while self.unvalidated_headers.len() >= MAX_UNVALIDATED_HEADERS {
+                    let Some(oldest) = self.unvalidated_headers_order.pop_front() else {
+                        self.unvalidated_headers.clear();
+                        break;
+                    };
+                    self.unvalidated_headers.remove(&oldest);
+                }
+            }
+            if self
+                .unvalidated_headers
+                .insert(header.hash, header.clone())
+                .is_none()
+            {
                 self.unvalidated_headers_order.push_back(header.hash);
             }
-            self.unvalidated_headers.insert(header.hash, header.clone());
         }
 
         Ok(HeaderResult {
@@ -1147,24 +1245,45 @@ impl LightVerifier {
         Some(master)
     }
 
+    fn is_seq_below_replay_floor(&self, seq: u32) -> bool {
+        seq > 0
+            && self.latest_quorum_seq > REPLAY_FLOOR_WINDOW
+            && seq.saturating_add(REPLAY_FLOOR_WINDOW) < self.latest_quorum_seq
+    }
+
     fn resolve_header(
         &self,
         ledger_hash: &[u8; 32],
         ledger_header_bytes: Option<&[u8]>,
     ) -> Result<LedgerHeader, LightError> {
-        if let Some(raw) = ledger_header_bytes {
+        if !self.quorum_ledgers.contains(ledger_hash) {
+            return Err(LightError::LedgerNotQuorumValidated(*ledger_hash));
+        }
+        let header = if let Some(raw) = ledger_header_bytes {
             let h = decode_header_bytes(raw)?;
             if h.hash != *ledger_hash {
                 return Err(LightError::Verification(
                     "ledger header hash does not match requested ledger_hash".to_owned(),
                 ));
             }
-            Ok(h)
+            h
         } else {
-            self.header_by_hash(ledger_hash)
+            self.headers
+                .get(ledger_hash)
                 .cloned()
-                .ok_or_else(|| LightError::NotReady("ledger header not yet verified".to_owned()))
+                .ok_or_else(|| LightError::NotReady("ledger header not yet verified".to_owned()))?
+        };
+        if !self.quorum_ledgers.contains(&header.hash) {
+            return Err(LightError::LedgerNotQuorumValidated(header.hash));
         }
+        if self.is_seq_below_replay_floor(header.ledger_seq) {
+            return Err(LightError::Verification(format!(
+                "stale ledger header seq {} below anti-replay floor {}",
+                header.ledger_seq,
+                self.latest_quorum_seq - REPLAY_FLOOR_WINDOW
+            )));
+        }
+        Ok(header)
     }
 
     fn is_validator_revoked(&self, master: &NodePublicKey) -> bool {
@@ -1870,5 +1989,268 @@ mod tests {
         assert!(verifier.quorum_ledgers.len() <= 256);
         assert!(verifier.is_quorum_validated(&tip_hash));
         assert_eq!(verifier.latest_quorum_tip(), Some((tip_hash, 2269)));
+    }
+
+    fn make_test_header(seq: u32, account_hash: [u8; 32], tx_hash: [u8; 32], close_time: u32) -> (LedgerHeader, Vec<u8>) {
+        let mut hdr = LedgerHeader {
+            ledger_seq: seq,
+            drops: 100_000_000_000_000_000,
+            parent_hash: [0x11; 32],
+            tx_hash,
+            account_hash,
+            parent_close_time: close_time.saturating_sub(4),
+            close_time,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: true,
+        };
+        hdr.update_hash();
+        let raw = hdr.encode_raw(false);
+        (hdr, raw)
+    }
+
+    #[test]
+    fn proof_verification_rejects_unvalidated_headers_and_accepts_quorum_headers() {
+        let pub_m = make_keypair(101);
+        let pub_e = make_keypair(102);
+        let val = (make_keypair(103), make_keypair(104));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            1000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        // Build a fabricated header with zero roots (exclusion proof path = empty).
+        let (forged_hdr, forged_raw) = make_test_header(500, [0u8; 32], [0u8; 32], 210);
+        let addr = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let keylet = account_keylet_bytes(addr).unwrap();
+        let tx_id = [0x99u8; 32];
+
+        // Even if ingested into unvalidated_headers AND passed inline, ALL proof APIs MUST reject!
+        let hr = verifier.verify_ledger_header_bytes(&forged_raw).unwrap();
+        assert!(!hr.quorum_validated);
+
+        assert!(matches!(
+            verifier.verify_account_proof_bytes(&forged_hdr.hash, Some(&forged_raw), addr, &[]),
+            Err(LightError::LedgerNotQuorumValidated(h)) if h == forged_hdr.hash
+        ));
+        assert!(matches!(
+            verifier.verify_account_proof_bytes(&forged_hdr.hash, None, addr, &[]),
+            Err(LightError::LedgerNotQuorumValidated(h)) if h == forged_hdr.hash
+        ));
+        assert!(matches!(
+            verifier.verify_state_proof_bytes(&forged_hdr.hash, Some(&forged_raw), &keylet, &[]),
+            Err(LightError::LedgerNotQuorumValidated(h)) if h == forged_hdr.hash
+        ));
+        assert!(matches!(
+            verifier.verify_tx_proof_bytes(&forged_hdr.hash, Some(&forged_raw), &tx_id, &[]),
+            Err(LightError::LedgerNotQuorumValidated(h)) if h == forged_hdr.hash
+        ));
+
+        // Now satisfy 80% UNL quorum for that header hash: proof verification succeeds!
+        let v = make_validation_bytes(
+            &val.1 .0,
+            &val.1 .1,
+            forged_hdr.hash,
+            500,
+            VF_FULL_VALIDATION,
+            210,
+        );
+        assert!(verifier.verify_validation_bytes(&v).unwrap().quorum_met);
+
+        let acct_res = verifier
+            .verify_account_proof_bytes(&forged_hdr.hash, None, addr, &[])
+            .unwrap();
+        assert!(acct_res.verified);
+        assert!(acct_res.quorum_validated);
+        assert!(!acct_res.included);
+
+        let tx_res = verifier
+            .verify_tx_proof_bytes(&forged_hdr.hash, Some(&forged_raw), &tx_id, &[])
+            .unwrap();
+        assert!(tx_res.quorum_validated);
+        assert!(tx_res.tx.is_none());
+    }
+
+    #[test]
+    fn publisher_revocation_zero_timestamps_and_replay_floor_enforced() {
+        let pub_m = make_keypair(111);
+        let pub_e = make_keypair(112);
+        let val = (make_keypair(113), make_keypair(114));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            2000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        // Zero timestamps rejected when UNL is loaded.
+        assert!(verifier.is_unl_expired(0));
+        let zero_val =
+            make_validation_bytes(&val.1 .0, &val.1 .1, [0x22; 32], 1000, VF_FULL_VALIDATION, 0);
+        assert!(verifier.verify_validation_bytes(&zero_val).is_err());
+
+        let prev = [0x33u8; 32];
+        let tx_set = [0x44u8; 32];
+        let mut prop_body = [0u8; 72];
+        prop_body[0..4].copy_from_slice(&1u32.to_be_bytes());
+        prop_body[4..8].copy_from_slice(&0u32.to_be_bytes()); // close_time == 0
+        prop_body[8..40].copy_from_slice(&prev);
+        prop_body[40..72].copy_from_slice(&tx_set);
+        let prop_sig = val
+            .1
+             .0
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&prop_body])
+            .unwrap();
+        let zero_prop = pack_proposal_wire(1, 0, &prev, &tx_set, val.1 .1.as_bytes(), &prop_sig.0);
+        assert!(verifier.verify_proposal_bytes(&zero_prop).is_err());
+
+        // Advance quorum to ledger_seq = 5000, then verify replay floor rejects seq 4000.
+        let (tip_hdr, tip_raw) = make_test_header(5000, [0u8; 32], [0u8; 32], 300);
+        let tip_val = make_validation_bytes(
+            &val.1 .0,
+            &val.1 .1,
+            tip_hdr.hash,
+            5000,
+            VF_FULL_VALIDATION,
+            300,
+        );
+        assert!(verifier.verify_validation_bytes(&tip_val).unwrap().quorum_met);
+        assert!(verifier.verify_ledger_header_bytes(&tip_raw).unwrap().quorum_validated);
+
+        let stale_val = make_validation_bytes(
+            &val.1 .0,
+            &val.1 .1,
+            [0x55; 32],
+            4700,
+            VF_FULL_VALIDATION,
+            300,
+        );
+        assert!(verifier.verify_validation_bytes(&stale_val).is_err());
+        let (_, stale_hdr_raw) = make_test_header(4700, [0u8; 32], [0u8; 32], 300);
+        assert!(verifier.verify_ledger_header_bytes(&stale_hdr_raw).is_err());
+
+        // Publisher revocation makes is_unl_expired(0) unconditionally true.
+        let revoke = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            None,
+            u32::MAX,
+            2,
+            3000,
+            &[(&val.0 .1, None)],
+        );
+        assert!(verifier.ingest_unl(&revoke, 300).is_err());
+        assert!(verifier.is_unl_expired(0));
+    }
+
+    #[test]
+    fn canonical_wire_format_and_trailing_bytes_enforced() {
+        let pub_m = make_keypair(121);
+        let val = make_keypair(122);
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        // 1. Validation with injected non-signing sf::TXN_SIGNATURE must be rejected.
+        let mut obj = STObject::new();
+        obj.insert(sf::FLAGS, STValue::UInt32(VF_FULL_VALIDATION))
+            .unwrap();
+        obj.insert(sf::LEDGER_SEQUENCE, STValue::UInt32(100)).unwrap();
+        obj.insert(sf::SIGNING_TIME, STValue::UInt32(200)).unwrap();
+        obj.insert(sf::LEDGER_HASH, STValue::Hash256(Hash256([0xAA; 32])))
+            .unwrap();
+        sign_validation(&mut obj, val.1.as_public_key(), val.0.as_secret_key()).unwrap();
+        obj.insert(sf::TXN_SIGNATURE, STValue::Vl(vec![0xDE, 0xAD, 0xBE, 0xEF]))
+            .unwrap();
+        let mutated_bytes = serialize(&obj).unwrap();
+        assert!(verifier.verify_validation_bytes(&mutated_bytes).is_err());
+
+        // 2. Non-canonical field order in raw STValidation bytes must be rejected.
+        let valid_bytes = make_validation_bytes(&val.0, &val.1, [0xBB; 32], 100, VF_FULL_VALIDATION, 200);
+        assert!(verifier.verify_validation_bytes(&valid_bytes).is_ok());
+        // Swap first two UInt32 fields (FLAGS 0x22 + 4B and LEDGER_SEQUENCE 0x26 + 4B) at bytes 0..10.
+        let mut non_canonical = valid_bytes.clone();
+        let first_field = non_canonical[0..5].to_vec();
+        let second_field = non_canonical[5..10].to_vec();
+        non_canonical[0..5].copy_from_slice(&second_field);
+        non_canonical[5..10].copy_from_slice(&first_field);
+        assert!(verifier.verify_validation_bytes(&non_canonical).is_err());
+
+        // 3. Oversized STValidation (> 2048 bytes) rejected immediately.
+        assert!(verifier.verify_validation_bytes(&vec![0u8; 2049]).is_err());
+
+        // 4. Proposal with trailing garbage byte or > 1024 bytes rejected.
+        let prev = [0x11u8; 32];
+        let tx_set = [0x22u8; 32];
+        let mut prop_body = [0u8; 72];
+        prop_body[0..4].copy_from_slice(&1u32.to_be_bytes());
+        prop_body[4..8].copy_from_slice(&200u32.to_be_bytes());
+        prop_body[8..40].copy_from_slice(&prev);
+        prop_body[40..72].copy_from_slice(&tx_set);
+        let sig = val
+            .0
+            .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&prop_body])
+            .unwrap();
+        let mut wire = pack_proposal_wire(1, 200, &prev, &tx_set, val.1.as_bytes(), &sig.0);
+        assert!(verifier.verify_proposal_bytes(&wire).is_ok());
+        wire.push(0x99);
+        assert!(verifier.verify_proposal_bytes(&wire).is_err());
+        assert!(verifier.verify_proposal_bytes(&vec![0u8; 1025]).is_err());
+    }
+
+    #[test]
+    fn unvalidated_headers_eviction_handles_promoted_ghosts_cleanly() {
+        let pub_m = make_keypair(131);
+        let pub_e = make_keypair(132);
+        let val = (make_keypair(133), make_keypair(134));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        // Ingest 150 unvalidated headers and immediately promote each to quorum (creating ghosts).
+        for i in 1..=150u32 {
+            let (hdr, raw) = make_test_header(1000 + i, [0u8; 32], [0u8; 32], 250);
+            assert!(!verifier.verify_ledger_header_bytes(&raw).unwrap().quorum_validated);
+            let v = make_validation_bytes(
+                &val.1 .0,
+                &val.1 .1,
+                hdr.hash,
+                1000 + i,
+                VF_FULL_VALIDATION,
+                250,
+            );
+            assert!(verifier.verify_validation_bytes(&v).unwrap().quorum_met);
+        }
+        assert_eq!(verifier.unvalidated_headers.len(), 0);
+
+        // Now ingest 100 unvalidated headers without promoting them: map MUST stay <= 64!
+        for i in 1..=100u32 {
+            let (_, raw) = make_test_header(2000 + i, [0u8; 32], [0u8; 32], 260);
+            verifier.verify_ledger_header_bytes(&raw).unwrap();
+            assert!(verifier.unvalidated_headers.len() <= MAX_UNVALIDATED_HEADERS);
+            assert!(verifier.unvalidated_headers_order.len() <= MAX_UNVALIDATED_HEADERS * 2);
+        }
     }
 }
