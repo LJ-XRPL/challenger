@@ -9,7 +9,7 @@ use xrpl_codec::{
 use xrpl_crypto::AccountId;
 
 use crate::amendments::feature_ids;
-use crate::directory::{adjust_owner_count, owner_dir_add, owner_dir_remove};
+use crate::directory::{owner_dir_add, owner_dir_remove};
 use crate::error::TxEngineError;
 use crate::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DISALLOW_INCOMING_CHECK, LSF_HIGH_AUTH, LSF_HIGH_FREEZE, LSF_LOW_AUTH,
@@ -26,8 +26,8 @@ use crate::ter::TER;
 use crate::transactor::{ApplyContext, PreclaimContext, PreflightContext, Transactor};
 use crate::tx::flow::{flow, OfferCrossing};
 use crate::tx::sponsor::{
-    adjust_owner_count_sponsored, check_new_object_reserve, decrease_owner_count_for_object,
-    effective_tx_reserve_sponsor, object_reserve_sponsor,
+    adjust_owner_count_sponsored, check_new_object_reserve, check_new_object_reserve_in_view,
+    decrease_owner_count_for_object, effective_tx_reserve_sponsor, object_reserve_sponsor,
 };
 use crate::view::{ApplyView, PaymentSandbox, ReadView};
 
@@ -57,6 +57,7 @@ fn create_mpt_for_check_cash(
     view: &mut dyn ApplyView,
     mpt_id: &[u8; 24],
     holder: &AccountId,
+    sponsor: Option<AccountId>,
 ) -> Result<TER, TxEngineError> {
     let iss_k = Keylet::mptoken_issuance(mpt_id);
     if view.read(&iss_k)?.is_none() {
@@ -72,8 +73,11 @@ fn create_mpt_for_check_cash(
     sle.set_account(sf::ACCOUNT, *holder)?;
     sle.set_h192(sf::MPTOKEN_ISSUANCE_ID, Hash192(*mpt_id))?;
     sle.set_u64(sf::OWNER_NODE, owner_node)?;
+    if let Some(s) = sponsor {
+        sle.set_account(sf::SPONSOR, s)?;
+    }
     view.insert(tok_k.key, sle)?;
-    let _ = adjust_owner_count(view, holder, 1)?;
+    adjust_owner_count_sponsored(view, holder, sponsor.as_ref(), 1)?;
     Ok(TER::TesSuccess)
 }
 
@@ -669,11 +673,27 @@ impl Transactor for CheckCash {
                                 let Some(sle_dst) = psb.peek(&Keylet::account(&acct))? else {
                                     return Ok(TER::TecFailedProcessing);
                                 };
-                                let reserve = account_reserve_apply(&psb, &sle_dst, 1);
-                                if ctx.pre_fee_balance < reserve {
-                                    return Ok(TER::TecInsufficientReserve);
+                                let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_dst);
+                                if sponsor.is_some() {
+                                    let ter = check_new_object_reserve_in_view(
+                                        &psb,
+                                        ctx.tx,
+                                        ctx.pre_fee_balance,
+                                        &sle_dst,
+                                        sponsor.as_ref(),
+                                        1,
+                                    )?;
+                                    if !ter.is_tes_success() {
+                                        return Ok(ter);
+                                    }
+                                } else {
+                                    let reserve = account_reserve_apply(&psb, &sle_dst, 1);
+                                    if ctx.pre_fee_balance < reserve {
+                                        return Ok(TER::TecInsufficientReserve);
+                                    }
                                 }
-                                let ter = create_mpt_for_check_cash(&mut psb, &mpt_id, &acct)?;
+                                let ter =
+                                    create_mpt_for_check_cash(&mut psb, &mpt_id, &acct, sponsor)?;
                                 if !ter.is_tes_success() {
                                     return Ok(ter);
                                 }

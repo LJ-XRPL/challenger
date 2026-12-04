@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use xrpl_codec::{deserialize, sf, K_MAX_NATIVE_N};
 use xrpl_consensus::{
     AvalancheState, CloseLedgerRequest, ConsensusAction, ConsensusConfig, ConsensusEngine,
@@ -46,7 +46,8 @@ use crate::sync::{
     GetLedgerReply, SyncEngine,
 };
 use crate::telemetry::{
-    message_type_wire_name, read_process_memory_bytes, render_prometheus_metrics,
+    message_type_wire_name, read_hardware_utilization, read_process_memory_bytes,
+    render_prometheus_metrics,
     AcquiringLedgerEntry, AmendmentItem, AmendmentsSummary, AmendmentsTelemetry,
     AvalancheStageThreshold, AvalancheThresholds, ConsensusTelemetry, DisputeEntry, FeeTelemetry,
     FlagLedgerCountdown, LedgerSummary, LedgerTelemetry, NodeTelemetry, OpenLedgerTelemetry,
@@ -176,7 +177,10 @@ impl ValidatorNode {
             cfg.node_private_key.clone(),
             cfg.peer_addr,
         );
-        overlay_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        #[cfg(test)]
+        {
+            overlay_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        }
         overlay_cfg.transport_mode = cfg.peer_transport;
         overlay_cfg.network_id = cfg.network_id;
         if let Some(header) = &lcl_header {
@@ -537,7 +541,7 @@ fn load_last_signed_validation(db_dir: &std::path::Path) -> Option<(u32, u32)> {
     if bytes.len() != 16 || bytes[0..4] != LAST_VAL_MAGIC {
         return None;
     }
-    let checksum = xrpl_crypto::sha512_half(&bytes[0..12]);
+    let checksum = sha512_half(&bytes[0..12]);
     if bytes[12..16] != checksum[0..4] {
         return None;
     }
@@ -558,7 +562,7 @@ fn persist_last_signed_validation(
     buf[0..4].copy_from_slice(&LAST_VAL_MAGIC);
     buf[4..8].copy_from_slice(&seq.to_be_bytes());
     buf[8..12].copy_from_slice(&sign_time_s.to_be_bytes());
-    let checksum = xrpl_crypto::sha512_half(&buf[0..12]);
+    let checksum = sha512_half(&buf[0..12]);
     buf[12..16].copy_from_slice(&checksum[0..4]);
 
     let tmp = db_dir.join("last_validation.dat.tmp");
@@ -567,7 +571,9 @@ fn persist_last_signed_validation(
     f.write_all(&buf)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(tmp, dst)
+    std::fs::rename(tmp, dst)?;
+    std::fs::File::open(db_dir)?.sync_all()?;
+    Ok(())
 }
 
 fn is_consensus_priority_event(ev: &OverlayEvent) -> bool {
@@ -1130,6 +1136,7 @@ impl NodeRuntime {
                 tx_store: prev.tx_store.clone(),
                 recent_validated: Arc::clone(&prev.recent_validated),
                 recent_snapshots: Arc::clone(&prev.recent_snapshots),
+                network_id: prev.network_id,
             })
         } else {
             build_published_tip(&self.ledger_mgr)
@@ -1953,11 +1960,13 @@ impl NodeRuntime {
                         val.ledger_seq,
                         val.signing_time,
                     ) {
-                        warn!(
+                        error!(
                             seq = val.ledger_seq,
                             error = %e,
-                            "failed to persist last_validation.dat before broadcast"
+                            "CRITICAL: failed to persist last_validation.dat before broadcast; aborting validation broadcast and disabling proposing"
                         );
+                        self.proposing = false;
+                        continue;
                     }
                     let tm_val = TMValidation {
                         validation: val.raw_bytes.clone(),
@@ -2918,6 +2927,7 @@ impl NodeRuntime {
         };
 
         let (rss_bytes, vsz_bytes) = read_process_memory_bytes();
+        let hw = read_hardware_utilization(nodestore.path.as_deref());
         let validated_seq = self.ledger_mgr.validated().0;
         let durable_seq = self.ledger_mgr.durable_validated().0;
         let peer_tip_seq = self.sync.consensus_peer_seq();
@@ -2925,6 +2935,15 @@ impl NodeRuntime {
         let runtime = RuntimeTelemetry {
             rss_bytes,
             vsz_bytes,
+            host_cpu_pct_x10: hw.host_cpu_pct_x10,
+            proc_cpu_pct_x10: hw.proc_cpu_pct_x10,
+            cpu_cores: hw.cpu_cores,
+            load_avg_1m_x100: hw.load_avg_1m_x100,
+            mem_used_bytes: hw.mem_used_bytes,
+            mem_total_bytes: hw.mem_total_bytes,
+            disk_used_bytes: hw.disk_used_bytes,
+            disk_total_bytes: hw.disk_total_bytes,
+            process_threads: hw.process_threads,
             event_loop_max_stall_ms: self.event_loop_max_stall_ms,
             event_loop_stalls: self.event_loop_stalls.clone(),
             last_ledger_acquire_ms: self.sync.last_ledger_acquire_ms(),
@@ -3301,7 +3320,10 @@ mod tests {
             cfg.node_private_key.clone(),
             cfg.peer_addr,
         );
-        overlay_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        #[cfg(test)]
+        {
+            overlay_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        }
         let (overlay, overlay_rx) = OverlayManager::start(overlay_cfg).await.unwrap();
         let consensus_cfg = ConsensusConfig {
             validator_keys: Some((cfg.node_public_key, cfg.node_private_key.clone())),

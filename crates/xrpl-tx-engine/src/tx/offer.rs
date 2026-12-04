@@ -161,13 +161,16 @@ fn read_tick_size(view: &dyn ReadView, issuer: &AccountId) -> Result<u8, TxEngin
 fn replay_unfunded_deletes(
     view: &mut dyn ApplyView,
     keys: &[Hash256],
-) -> Result<(), TxEngineError> {
+) -> Result<TER, TxEngineError> {
     for &key in keys {
         if let Some(sle) = view.peek(&Keylet::offer_by_key(key))? {
-            let _ = offer_delete(view, key, sle)?;
+            let ter = offer_delete(view, key, sle)?;
+            if !ter.is_tes_success() {
+                return Ok(ter);
+            }
         }
     }
-    Ok(())
+    Ok(TER::TesSuccess)
 }
 
 impl Transactor for OfferCreate {
@@ -518,12 +521,24 @@ impl Transactor for OfferCreate {
             Some(send_max),
             domain_id,
         )?;
+        if !flow_out.ter.is_tes_success()
+            && !flow_out.ter.is_tec_claim()
+            && !flow_out.ter.is_ter_retry()
+        {
+            drop(flow_sb);
+            drop(psb);
+            return Ok(flow_out.ter);
+        }
         flow_sb.into_commit().apply_to_parent(&mut psb)?;
         let unfunded_deletes = flow_out.removable_offers;
 
         for &rm_key in &unfunded_deletes {
             if let Some(sle) = psb.peek(&Keylet::offer_by_key(rm_key))? {
-                let _ = offer_delete(&mut psb, rm_key, sle)?;
+                let del_ter = offer_delete(&mut psb, rm_key, sle)?;
+                if !del_ter.is_tes_success() {
+                    drop(psb);
+                    return Ok(del_ter);
+                }
             }
         }
 
@@ -572,7 +587,10 @@ impl Transactor for OfferCreate {
 
         if b_fok || (b_ioc && !crossed) {
             drop(psb);
-            replay_unfunded_deletes(ctx.view, &unfunded_deletes)?;
+            let del_ter = replay_unfunded_deletes(ctx.view, &unfunded_deletes)?;
+            if !del_ter.is_tes_success() {
+                return Ok(del_ter);
+            }
             return Ok(TER::TecKilled);
         }
         if b_ioc {
@@ -583,7 +601,10 @@ impl Transactor for OfferCreate {
         if u_rate == 0 {
             if !crossed {
                 drop(psb);
-                replay_unfunded_deletes(ctx.view, &unfunded_deletes)?;
+                let del_ter = replay_unfunded_deletes(ctx.view, &unfunded_deletes)?;
+                if !del_ter.is_tes_success() {
+                    return Ok(del_ter);
+                }
                 return Ok(TER::TecKilled);
             }
             psb.into_commit().apply_to_parent(&mut sb)?;

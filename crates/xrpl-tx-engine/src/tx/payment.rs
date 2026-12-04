@@ -408,6 +408,10 @@ impl Transactor for Payment {
                 flow_send_max,
                 domain_id,
             )?;
+            if !rc.ter.is_tes_success() && !rc.ter.is_tec_claim() && !rc.ter.is_ter_retry() {
+                drop(psb);
+                return Ok(rc.ter);
+            }
             psb.into_commit().apply_to_parent(ctx.view)?;
 
             let mut ter_result = rc.ter;

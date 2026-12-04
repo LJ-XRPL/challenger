@@ -1,7 +1,7 @@
 //! Zero-dependency Streamable HTTP MCP server (`POST /mcp`), OpenAPI 3.1 schema (`/openapi.json`),
 //! and OAuth 2.1 Protected Resource metadata for Claude.ai, ChatGPT Connectors, and Custom GPTs.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Serves Streamable HTTP MCP + OpenAPI 3.1 on `bind_addr`.
 pub async fn serve_http(bind_addr: SocketAddr, server: McpServer) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
-    tracing::info!(addr = %listener.local_addr()?, "challenger-mcp HTTP server listening");
+    let local_addr = listener.local_addr()?;
+    tracing::info!(addr = %local_addr, "challenger-mcp HTTP server listening");
+    let bound_ip = local_addr.ip();
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         let (stream, _peer) = listener.accept().await?;
@@ -36,18 +38,130 @@ pub async fn serve_http(bind_addr: SocketAddr, server: McpServer) -> std::io::Re
         let srv = server.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_conn(stream, srv).await;
+            let _ = handle_conn(stream, bound_ip, srv).await;
         });
     }
+}
+
+fn strip_host_port(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &s[..=end + 1];
+        }
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => s,
+    }
+}
+
+fn host_from_url(url: &str) -> Option<&str> {
+    let rest = url.trim().split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split('/').next()?;
+    let host = strip_host_port(authority);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Validates the HTTP `Host` header against loopback, the configured bind IP, and
+/// `challenger.lukejudges.com` / `public_url` to prevent DNS-rebinding attacks.
+#[must_use]
+pub fn is_allowed_host(host_header: Option<&str>, bind_ip: IpAddr, public_url: &str) -> bool {
+    let Some(raw) = host_header else {
+        return false;
+    };
+    let host = strip_host_port(raw);
+    if host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host.eq_ignore_ascii_case("[::1]")
+        || host.eq_ignore_ascii_case("::1")
+        || host.eq_ignore_ascii_case("challenger.lukejudges.com")
+    {
+        return true;
+    }
+    if let Some(pub_host) = host_from_url(public_url) {
+        if host.eq_ignore_ascii_case(pub_host) {
+            return true;
+        }
+    }
+    if !bind_ip.is_unspecified() {
+        let unbracketed = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+            if ip.to_canonical() == bind_ip.to_canonical() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates an HTTP `Origin` header against loopback, the configured bind IP, and
+/// `challenger.lukejudges.com` / `public_url` to block cross-origin browser requests.
+#[must_use]
+pub fn is_allowed_origin(origin_header: &str, bind_ip: IpAddr, public_url: &str) -> bool {
+    let trimmed = origin_header.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = strip_host_port(authority);
+    if host.is_empty() {
+        return false;
+    }
+    is_allowed_host(Some(host), bind_ip, public_url)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_bearer_auth(auth_header: Option<&str>, expected_token: &str) -> bool {
+    let Some(raw) = auth_header else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let Some((scheme, token)) = trimmed.split_once(char::is_whitespace) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("Bearer")
+        && constant_time_eq(token.trim().as_bytes(), expected_token.as_bytes())
 }
 
 enum ReadOutcome {
     Eof,
     HeadersTooLarge,
     PayloadTooLarge,
+    BadRequest(&'static str),
     Request {
         method: String,
         path: String,
+        host: Option<String>,
+        origin: Option<String>,
+        content_type: Option<String>,
+        authorization: Option<String>,
         body: Vec<u8>,
     },
 }
@@ -70,7 +184,7 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcom
         }
     };
 
-    let (method, path, content_len) = {
+    let (method, path, content_len, host, origin, content_type, authorization) = {
         let header_str = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
         let mut lines = header_str.lines();
         let req_line = lines.next().unwrap_or("");
@@ -80,14 +194,50 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcom
         let path = raw_path.split('?').next().unwrap_or("/").to_owned();
 
         let mut content_len: usize = 0;
+        let mut has_content_len = false;
+        let mut host: Option<String> = None;
+        let mut origin: Option<String> = None;
+        let mut content_type: Option<String> = None;
+        let mut authorization: Option<String> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
                 if k.eq_ignore_ascii_case("content-length") {
-                    content_len = v.trim().parse().unwrap_or(0);
+                    if has_content_len {
+                        return Ok(ReadOutcome::BadRequest("duplicate Content-Length"));
+                    }
+                    has_content_len = true;
+                    content_len = v.parse().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("host") {
+                    if host.is_some() {
+                        return Ok(ReadOutcome::BadRequest("duplicate Host"));
+                    }
+                    host = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("origin") {
+                    if origin.is_some() {
+                        return Ok(ReadOutcome::BadRequest("duplicate Origin"));
+                    }
+                    origin = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("content-type") {
+                    if content_type.is_some() {
+                        return Ok(ReadOutcome::BadRequest("duplicate Content-Type"));
+                    }
+                    content_type = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    authorization = Some(v.to_owned());
                 }
             }
         }
-        (method, path, content_len)
+        (
+            method,
+            path,
+            content_len,
+            host,
+            origin,
+            content_type,
+            authorization,
+        )
     };
     if content_len > MAX_BODY_BYTES {
         return Ok(ReadOutcome::PayloadTooLarge);
@@ -104,13 +254,33 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcom
     }
     let body_end = buf.len().min(target_len);
     let body = buf[body_start..body_end].to_vec();
-    Ok(ReadOutcome::Request { method, path, body })
+    Ok(ReadOutcome::Request {
+        method,
+        path,
+        host,
+        origin,
+        content_type,
+        authorization,
+        body,
+    })
 }
 
-async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Result<()> {
-    let (method, path, body) =
+async fn handle_conn(
+    mut stream: TcpStream,
+    bound_ip: IpAddr,
+    server: McpServer,
+) -> std::io::Result<()> {
+    let (method, path, host, origin, content_type, authorization, body) =
         match tokio::time::timeout(IO_TIMEOUT, read_http_request(&mut stream)).await {
-            Ok(Ok(ReadOutcome::Request { method, path, body })) => (method, path, body),
+            Ok(Ok(ReadOutcome::Request {
+                method,
+                path,
+                host,
+                origin,
+                content_type,
+                authorization,
+                body,
+            })) => (method, path, host, origin, content_type, authorization, body),
             Ok(Ok(ReadOutcome::Eof)) => return Ok(()),
             Ok(Ok(ReadOutcome::HeadersTooLarge)) => {
                 write_response(
@@ -118,6 +288,7 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                     431,
                     "Request Header Fields Too Large",
                     "application/json",
+                    None,
                     br#"{"error":"headers_too_large"}"#,
                 )
                 .await?;
@@ -129,7 +300,22 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                     413,
                     "Payload Too Large",
                     "application/json",
+                    None,
                     br#"{"error":"payload_too_large"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Ok(ReadOutcome::BadRequest(msg))) => {
+                let bytes = serde_json::to_vec(&json!({ "error": "bad_request", "message": msg }))
+                    .unwrap_or_default();
+                write_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    None,
+                    &bytes,
                 )
                 .await?;
                 return Ok(());
@@ -144,9 +330,78 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
         };
     let body = body.as_slice();
 
-    if method == "OPTIONS" {
-        write_cors_preflight(&mut stream).await?;
+    if !is_allowed_host(host.as_deref(), bound_ip, server.public_url()) {
+        write_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            "application/json",
+            None,
+            br#"{"error":"forbidden_host"}"#,
+        )
+        .await?;
         return Ok(());
+    }
+
+    if let Some(ref orig) = origin {
+        if !is_allowed_origin(orig, bound_ip, server.public_url()) {
+            write_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "application/json",
+                None,
+                br#"{"error":"forbidden_origin"}"#,
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    let allowed_origin = origin.as_deref();
+
+    if method == "OPTIONS" {
+        write_cors_preflight(&mut stream, allowed_origin).await?;
+        return Ok(());
+    }
+
+    let is_post_tool_route =
+        method == "POST" && (path == "/mcp" || path.starts_with("/tools/"));
+    if is_post_tool_route {
+        let is_json = content_type
+            .as_deref()
+            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/json"));
+        if !is_json {
+            write_response(
+                &mut stream,
+                415,
+                "Unsupported Media Type",
+                "application/json",
+                allowed_origin,
+                br#"{"error":"unsupported_media_type","message":"Content-Type must start with application/json"}"#,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let env_token = std::env::var("CHALLENGER_MCP_AUTH_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let expected_token = server.auth_token().or(env_token.as_deref());
+        if let Some(expected) = expected_token {
+            if !check_bearer_auth(authorization.as_deref(), expected) {
+                write_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    allowed_origin,
+                    br#"{"error":"unauthorized"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
     }
 
     match (method.as_str(), path.as_str()) {
@@ -156,6 +411,7 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                 200,
                 "OK",
                 "application/json",
+                allowed_origin,
                 br#"{"status":"ok","service":"challenger-mcp"}"#,
             )
             .await?;
@@ -168,6 +424,7 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                 200,
                 "OK",
                 "application/json; charset=utf-8",
+                allowed_origin,
                 &bytes,
             )
             .await?;
@@ -185,6 +442,7 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                 200,
                 "OK",
                 "application/json; charset=utf-8",
+                allowed_origin,
                 &bytes,
             )
             .await?;
@@ -204,13 +462,14 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                 200,
                 "OK",
                 "application/json; charset=utf-8",
+                allowed_origin,
                 &bytes,
             )
             .await?;
         }
         ("POST", "/mcp") => {
             let Ok(msg) = serde_json::from_slice::<Value>(body) else {
-                write_response(&mut stream, 400, "Bad Request", "application/json", br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#).await?;
+                write_response(&mut stream, 400, "Bad Request", "application/json", allowed_origin, br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#).await?;
                 return Ok(());
             };
             match server.handle_message(msg).await {
@@ -221,12 +480,13 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                         200,
                         "OK",
                         "application/json; charset=utf-8",
+                        allowed_origin,
                         &bytes,
                     )
                     .await?;
                 }
                 None => {
-                    write_response(&mut stream, 202, "Accepted", "application/json", b"").await?;
+                    write_response(&mut stream, 202, "Accepted", "application/json", allowed_origin, b"").await?;
                 }
             }
         }
@@ -246,6 +506,7 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                         200,
                         "OK",
                         "application/json; charset=utf-8",
+                        allowed_origin,
                         &bytes,
                     )
                     .await?;
@@ -257,6 +518,7 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                         400,
                         "Bad Request",
                         "application/json; charset=utf-8",
+                        allowed_origin,
                         &bytes,
                     )
                     .await?;
@@ -269,6 +531,7 @@ async fn handle_conn(mut stream: TcpStream, server: McpServer) -> std::io::Resul
                 404,
                 "Not Found",
                 "application/json",
+                allowed_origin,
                 br#"{"error":"not_found"}"#,
             )
             .await?;
@@ -344,15 +607,22 @@ pub fn build_openapi_spec(public_url: &str) -> Value {
     })
 }
 
-async fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
-    let resp = concat!(
-        "HTTP/1.1 204 No Content\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-        "Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version\r\n",
-        "Access-Control-Max-Age: 86400\r\n",
-        "Content-Length: 0\r\n",
-        "Connection: close\r\n\r\n"
+async fn write_cors_preflight(
+    stream: &mut TcpStream,
+    allowed_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let cors_origin = match allowed_origin {
+        Some(orig) => format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\n\
+         {cors_origin}\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version\r\n\
+         Access-Control-Max-Age: 86400\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
     );
     tokio::time::timeout(WRITE_TIMEOUT, async {
         stream.write_all(resp.as_bytes()).await?;
@@ -367,13 +637,18 @@ async fn write_response(
     status: u16,
     reason: &str,
     content_type: &str,
+    allowed_origin: Option<&str>,
     body: &[u8],
 ) -> std::io::Result<()> {
+    let cors_origin = match allowed_origin {
+        Some(orig) => format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
+         {cors_origin}\
          Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\

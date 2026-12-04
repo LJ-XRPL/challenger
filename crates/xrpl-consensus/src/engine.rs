@@ -1064,12 +1064,13 @@ impl ConsensusEngine {
             && self.mode == ConsensusMode::Proposing
             && !consensus_fail
             && !empty_required_unl
-            && self.validation_tracker.can_validate_seq(now_s, ledger_seq);
+            && self
+                .validation_tracker
+                .would_allow_validate_seq(now_s, ledger_seq);
 
         if should_validate {
             if let Some((pk, sk)) = &self.config.validator_keys {
                 let sign_time = now_s.max(self.last_validation_time_s.saturating_add(1));
-                self.last_validation_time_s = sign_time;
                 let is_voting_ledger = ledger_seq.saturating_add(1).is_multiple_of(256);
                 let amendments = if is_voting_ledger && !validation_amendments.is_empty() {
                     Some(validation_amendments)
@@ -1100,10 +1101,13 @@ impl ConsensusEngine {
                     amendments,
                 };
                 let mut signed_val = SignedValidation::build_and_sign(&payload, pk, sk)?;
-                signed_val.seen_time = now_s;
-                let _ = self.validation_tracker.add(now_s, signed_val.clone());
-                actions.push(ConsensusAction::BroadcastValidation(signed_val));
-                self.maybe_emit_ledger_validated(ledger_hash, ledger_seq, &mut actions);
+                if self.validation_tracker.can_validate_seq(now_s, ledger_seq) {
+                    self.last_validation_time_s = sign_time;
+                    signed_val.seen_time = now_s;
+                    let _ = self.validation_tracker.add(now_s, signed_val.clone());
+                    actions.push(ConsensusAction::BroadcastValidation(signed_val));
+                    self.maybe_emit_ledger_validated(ledger_hash, ledger_seq, &mut actions);
+                }
             }
         }
 
@@ -3155,7 +3159,12 @@ mod tests {
 
         // 3. Seeded anti-double-sign watermark blocks re-validating <= seeded seq.
         engine.seed_last_validation(100, 1_000);
+        assert!(!engine.validation_tracker_mut().would_allow_validate_seq(1_005, 100));
+        assert!(engine.validation_tracker_mut().would_allow_validate_seq(1_005, 101));
+        // Non-mutating check must not advance the enforcer.
+        assert!(engine.validation_tracker_mut().would_allow_validate_seq(1_005, 101));
         assert!(!engine.validation_tracker_mut().can_validate_seq(1_005, 100));
         assert!(engine.validation_tracker_mut().can_validate_seq(1_005, 101));
+        assert!(!engine.validation_tracker_mut().would_allow_validate_seq(1_005, 101));
     }
 }

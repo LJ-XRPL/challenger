@@ -26,8 +26,21 @@ const MAX_VALIDATION_BYTES: usize = 2048;
 const MAX_PROPOSAL_BYTES: usize = 1024;
 const MAX_UNVALIDATED_HEADERS: usize = 64;
 const REPLAY_FLOOR_WINDOW: u32 = 256;
+/// Maximum allowed clock skew (in seconds) between a validation's `SigningTime` and local wall time.
+pub const MAX_VALIDATION_CLOCK_SKEW_SECS: u32 = 300;
+const RIPPLE_EPOCH_OFFSET: u64 = 946_684_800;
 const QUORUM_NUM: usize = 4;
 const QUORUM_DEN: usize = 5;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn system_ripple_epoch_now() -> u32 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    unix.saturating_sub(RIPPLE_EPOCH_OFFSET)
+        .min(u64::from(u32::MAX)) as u32
+}
 
 /// Ripple mainnet UNL publisher URL (`vl.ripple.com`).
 pub const MAINNET_UNL_URL: &str = "https://vl.ripple.com";
@@ -265,8 +278,39 @@ pub struct StateEntryProof {
     pub quorum_validated: bool,
     /// Decoded `STObject` if included, or `None` if proven excluded.
     pub entry: Option<STObject>,
+    /// Raw canonical SLE bytes if included, or `None` if proven excluded.
+    pub raw_sle: Option<Vec<u8>>,
     /// Number of SHAMap nodes hashed along the proof path.
     pub path_depth: usize,
+}
+
+/// JSON-serializable summary of verifying an arbitrary state `SHAMap` entry proof (for WASM/SDK).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateProofSummary {
+    /// Always `true` when returned (`Err` on tampered/invalid proof).
+    pub verified: bool,
+    /// Whether the ledger header's hash reached >= 80% UNL quorum.
+    pub quorum_validated: bool,
+    /// `true` for inclusion proof, `false` for cryptographic exclusion proof.
+    pub included: bool,
+    /// Alias of `included` for JS/SDK consumers.
+    pub exists: bool,
+    /// Verified 32-byte SHAMap state key (hex).
+    pub key: String,
+    /// Ledger sequence number.
+    pub ledger_seq: u32,
+    /// Verified ledger hash (hex).
+    pub ledger_hash: String,
+    /// Verified `account_hash` SHAMap root (hex).
+    pub account_hash: String,
+    /// Ripple-epoch close time of the verified header.
+    pub close_time: u32,
+    /// Number of SHAMap nodes hashed along the proof path.
+    pub path_depth: usize,
+    /// Decoded SLE JSON object if included, or `None` if proven excluded.
+    pub entry: Option<serde_json::Value>,
+    /// Raw canonical SLE hex if included, or `None` if proven excluded.
+    pub raw_sle_hex: Option<String>,
 }
 
 /// Verified transaction + metadata SHAMap proof against `header.tx_hash`.
@@ -302,6 +346,8 @@ pub struct TxProofSummary {
     pub tx_type: Option<String>,
     pub account: Option<String>,
     pub tx_result: Option<String>,
+    pub tx_succeeded: bool,
+    pub delivered_amount: Option<serde_json::Value>,
     pub tx_json: Option<serde_json::Value>,
     pub meta_json: Option<serde_json::Value>,
 }
@@ -751,10 +797,36 @@ impl LightVerifier {
     }
 
     /// Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature, checks UNL
-    /// membership, and updates 80% quorum state.
+    /// membership and `SigningTime` clock bounds (`now ± 300s` on native targets), and updates
+    /// 80% quorum state.
     pub fn verify_validation_bytes(
         &mut self,
         bytes: &[u8],
+    ) -> Result<ValidationResult, LightError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.verify_validation_bytes_inner(bytes, Some(system_ripple_epoch_now()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.verify_validation_bytes_inner(bytes, None)
+        }
+    }
+
+    /// Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature, checks UNL
+    /// membership and `SigningTime` within `now_ripple_epoch ± 300s`, and updates 80% quorum state.
+    pub fn verify_validation_bytes_at(
+        &mut self,
+        bytes: &[u8],
+        now_ripple_epoch: u32,
+    ) -> Result<ValidationResult, LightError> {
+        self.verify_validation_bytes_inner(bytes, Some(now_ripple_epoch))
+    }
+
+    fn verify_validation_bytes_inner(
+        &mut self,
+        bytes: &[u8],
+        now_ripple_epoch: Option<u32>,
     ) -> Result<ValidationResult, LightError> {
         if bytes.len() > MAX_VALIDATION_BYTES {
             return Err(LightError::Encoding(format!(
@@ -781,6 +853,16 @@ impl LightVerifier {
             return Err(LightError::Verification(
                 "validation missing or zero SigningTime".to_owned(),
             ));
+        }
+        if let Some(now) = now_ripple_epoch {
+            let st = signing_time.ok_or_else(|| {
+                LightError::Verification("validation missing SigningTime".to_owned())
+            })?;
+            if st == 0 || st.abs_diff(now) > MAX_VALIDATION_CLOCK_SKEW_SECS {
+                return Err(LightError::Verification(format!(
+                    "validation SigningTime {st} outside allowed ±{MAX_VALIDATION_CLOCK_SKEW_SECS}s window around {now}"
+                )));
+            }
         }
 
         let ledger_seq = obj.get_u32(&sf::LEDGER_SEQUENCE).unwrap_or(0);
@@ -974,18 +1056,56 @@ impl LightVerifier {
     ) -> Result<StateEntryProof, LightError> {
         let header = self.resolve_header(ledger_hash, ledger_header_bytes)?;
         let leaf_data = verify_shamap_path(&header.account_hash, SHAMapKind::State, key, path)?;
-        let entry = match leaf_data {
-            Some(raw_sle) => Some(deserialize_with_options(&raw_sle, false).map_err(|e| {
-                LightError::Verification(format!("failed to decode verified SLE: {e}"))
-            })?),
-            None => None,
+        let (entry, raw_sle) = match leaf_data {
+            Some(raw_sle) => {
+                let decoded = deserialize_with_options(&raw_sle, false).map_err(|e| {
+                    LightError::Verification(format!("failed to decode verified SLE: {e}"))
+                })?;
+                (Some(decoded), Some(raw_sle))
+            }
+            None => (None, None),
         };
 
         Ok(StateEntryProof {
             quorum_validated: self.quorum_ledgers.contains(&header.hash),
             header,
             entry,
+            raw_sle,
             path_depth: path.len(),
+        })
+    }
+
+    /// Verifies a 16-way SHAMap Merkle proof for an arbitrary 32-byte state `key` and returns
+    /// a JSON-serializable [`StateProofSummary`].
+    pub fn verify_state_proof_summary(
+        &self,
+        ledger_hash: &[u8; 32],
+        ledger_header_bytes: Option<&[u8]>,
+        key: &[u8; 32],
+        path: &[Vec<u8>],
+    ) -> Result<StateProofSummary, LightError> {
+        let proof = self.verify_state_proof_bytes(ledger_hash, ledger_header_bytes, key, path)?;
+        let included = proof.entry.is_some();
+        let entry = match &proof.entry {
+            Some(sle) => Some(stobject_to_json(sle).map_err(|e| {
+                LightError::Verification(format!("failed to convert verified SLE to JSON: {e}"))
+            })?),
+            None => None,
+        };
+        let raw_sle_hex = proof.raw_sle.map(|b| hex::encode(b).to_uppercase());
+        Ok(StateProofSummary {
+            verified: true,
+            quorum_validated: proof.quorum_validated,
+            included,
+            exists: included,
+            key: hex::encode(key),
+            ledger_seq: proof.header.ledger_seq,
+            ledger_hash: hex::encode(proof.header.hash),
+            account_hash: hex::encode(proof.header.account_hash),
+            close_time: proof.header.close_time,
+            path_depth: proof.path_depth,
+            entry,
+            raw_sle_hex,
         })
     }
 
@@ -1065,8 +1185,38 @@ impl LightVerifier {
     ) -> Result<TxProofSummary, LightError> {
         let proof = self.verify_tx_proof_bytes(ledger_hash, ledger_header_bytes, tx_hash, path)?;
         let included = proof.tx.is_some();
-        let tx_json = proof.tx.as_ref().and_then(|o| stobject_to_json(o).ok());
-        let meta_json = proof.meta.as_ref().and_then(|o| stobject_to_json(o).ok());
+        let (tx_json, meta_json, tx_succeeded, delivered_amount) = match (&proof.tx, &proof.meta) {
+            (Some(tx_obj), Some(meta_obj)) => {
+                let tj = stobject_to_json(tx_obj).map_err(|e| {
+                    LightError::Verification(format!(
+                        "failed to convert verified tx to JSON: {e}"
+                    ))
+                })?;
+                let mut mj = stobject_to_json(meta_obj).map_err(|e| {
+                    LightError::Verification(format!(
+                        "failed to convert verified meta to JSON: {e}"
+                    ))
+                })?;
+                let (succeeded, da) = synthesize_tx_delivery(
+                    tx_obj,
+                    meta_obj,
+                    &tj,
+                    &mj,
+                    proof.header.ledger_seq,
+                    proof.header.close_time,
+                );
+                if let (Some(da_val), Some(m_obj)) = (&da, mj.as_object_mut()) {
+                    m_obj.insert("delivered_amount".to_owned(), da_val.clone());
+                }
+                (Some(tj), Some(mj), succeeded, da)
+            }
+            (None, None) => (None, None, false, None),
+            _ => {
+                return Err(LightError::Verification(
+                    "inconsistent tx/meta presence in verified proof".to_owned(),
+                ));
+            }
+        };
         let tx_type = tx_json
             .as_ref()
             .and_then(|v| v.get("TransactionType"))
@@ -1094,6 +1244,8 @@ impl LightVerifier {
             tx_type,
             account,
             tx_result,
+            tx_succeeded,
+            delivered_amount,
             tx_json,
             meta_json,
         })
@@ -1444,6 +1596,51 @@ pub fn format_xrp_drops(drops: i64) -> String {
     }
 }
 
+/// `tfPartialPayment` transaction flag (`0x00020000`).
+const TF_PARTIAL_PAYMENT: u32 = 0x0002_0000;
+/// Ledger sequence threshold where `rippled` began reliably populating `meta.DeliveredAmount`
+/// for partial payments (`DeliveredAmount.cpp`).
+const DELIVERED_AMOUNT_LEDGER_SEQ: u32 = 4_594_095;
+/// Ripple-epoch close time threshold (`DeliveredAmount.cpp`).
+const DELIVERED_AMOUNT_CLOSE_TIME: u32 = 446_000_000;
+
+/// Computes `(tx_succeeded, delivered_amount)` from verified transaction + metadata objects
+/// following `rippled`'s `DeliveredAmount.cpp` (`insertDeliveredAmount`) rules.
+#[must_use]
+pub fn synthesize_tx_delivery(
+    tx: &STObject,
+    meta: &STObject,
+    tx_json: &serde_json::Value,
+    meta_json: &serde_json::Value,
+    ledger_seq: u32,
+    close_time: u32,
+) -> (bool, Option<serde_json::Value>) {
+    let tx_succeeded = meta.get_u8(&sf::TRANSACTION_RESULT) == Some(0);
+    let tx_type = tx_json
+        .get("TransactionType")
+        .and_then(serde_json::Value::as_str);
+    if !tx_succeeded || !matches!(tx_type, Some("Payment" | "CheckCash" | "AccountDelete")) {
+        return (tx_succeeded, None);
+    }
+    if let Some(da) = meta_json.get("DeliveredAmount").cloned() {
+        return (true, Some(da));
+    }
+    let tx_flags = tx.get_u32(&sf::FLAGS).unwrap_or(0);
+    let tx_amount = tx_json
+        .get("Amount")
+        .or_else(|| tx_json.get("DeliverMax"))
+        .cloned();
+    if let Some(amt) = tx_amount {
+        if ledger_seq >= DELIVERED_AMOUNT_LEDGER_SEQ
+            || close_time > DELIVERED_AMOUNT_CLOSE_TIME
+            || (tx_flags & TF_PARTIAL_PAYMENT) == 0
+        {
+            return (true, Some(amt));
+        }
+    }
+    (true, Some(serde_json::json!("unavailable")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1658,14 +1855,14 @@ mod tests {
         // Master key cannot bypass active ephemeral manifest.
         let master_val =
             make_validation_bytes(&val_m.0, &val_m.1, lh, 100, VF_FULL_VALIDATION, 200);
-        let res = verifier.verify_validation_bytes(&master_val).unwrap();
+        let res = verifier.verify_validation_bytes_at(&master_val, 200).unwrap();
         assert!(res.valid_sig);
         assert!(!res.on_unl);
         assert_eq!(res.quorum_count, 0);
 
         // Partial validation (without VF_FULL_VALIDATION) does not count toward quorum.
         let partial_val = make_validation_bytes(&val_e.0, &val_e.1, lh, 100, 0, 200);
-        let res = verifier.verify_validation_bytes(&partial_val).unwrap();
+        let res = verifier.verify_validation_bytes_at(&partial_val, 200).unwrap();
         assert!(res.valid_sig);
         assert!(res.on_unl);
         assert_eq!(res.quorum_count, 0);
@@ -1673,7 +1870,7 @@ mod tests {
 
         // Full validation from active ephemeral key reaches quorum.
         let full_val = make_validation_bytes(&val_e.0, &val_e.1, lh, 100, VF_FULL_VALIDATION, 200);
-        let res = verifier.verify_validation_bytes(&full_val).unwrap();
+        let res = verifier.verify_validation_bytes_at(&full_val, 200).unwrap();
         assert!(res.valid_sig);
         assert!(res.on_unl);
         assert_eq!(res.quorum_count, 1);
@@ -1689,13 +1886,13 @@ mod tests {
             make_validation_bytes(&val_e.0, &val_e.1, lh2, 101, VF_FULL_VALIDATION, 201);
         assert!(
             !verifier
-                .verify_validation_bytes(&after_master)
+                .verify_validation_bytes_at(&after_master, 201)
                 .unwrap()
                 .on_unl
         );
         assert!(
             !verifier
-                .verify_validation_bytes(&after_ephem)
+                .verify_validation_bytes_at(&after_ephem, 201)
                 .unwrap()
                 .on_unl
         );
@@ -1746,13 +1943,13 @@ mod tests {
 
         let lh = [0x55u8; 32];
         let old_val = make_validation_bytes(&val_e1.0, &val_e1.1, lh, 100, VF_FULL_VALIDATION, 200);
-        let res_old = verifier.verify_validation_bytes(&old_val).unwrap();
+        let res_old = verifier.verify_validation_bytes_at(&old_val, 200).unwrap();
         assert!(res_old.valid_sig);
         assert!(!res_old.on_unl);
         assert_eq!(res_old.quorum_count, 0);
 
         let new_val = make_validation_bytes(&val_e2.0, &val_e2.1, lh, 100, VF_FULL_VALIDATION, 200);
-        let res_new = verifier.verify_validation_bytes(&new_val).unwrap();
+        let res_new = verifier.verify_validation_bytes_at(&new_val, 200).unwrap();
         assert!(res_new.valid_sig);
         assert!(res_new.on_unl);
         assert_eq!(res_new.quorum_count, 1);
@@ -1810,7 +2007,7 @@ mod tests {
         let lh = [0x66u8; 32];
         for (idx, (_, e)) in vals[1..=4].iter().enumerate() {
             let v = make_validation_bytes(&e.0, &e.1, lh, 200, VF_FULL_VALIDATION, 200);
-            let res = verifier.verify_validation_bytes(&v).unwrap();
+            let res = verifier.verify_validation_bytes_at(&v, 200).unwrap();
             assert_eq!(res.quorum_count, idx + 1);
             assert_eq!(res.quorum_met, idx + 1 >= 4);
         }
@@ -1855,7 +2052,7 @@ mod tests {
         );
         let last = bad_val.len() - 1;
         bad_val[last] ^= 0xFF;
-        let res_bad = verifier.verify_validation_bytes(&bad_val).unwrap();
+        let res_bad = verifier.verify_validation_bytes_at(&bad_val, 200).unwrap();
         assert!(!res_bad.valid_sig);
         assert_eq!(res_bad.quorum_count, 0);
         assert!(!res_bad.quorum_met);
@@ -1863,7 +2060,7 @@ mod tests {
         // 3 valid votes + duplicate from validator 0 still stays at 3 (< 4).
         for (_, e) in &vals[0..3] {
             let v = make_validation_bytes(&e.0, &e.1, lh, 300, VF_FULL_VALIDATION, 200);
-            let res = verifier.verify_validation_bytes(&v).unwrap();
+            let res = verifier.verify_validation_bytes_at(&v, 200).unwrap();
             assert!(!res.quorum_met);
         }
         let dup = make_validation_bytes(
@@ -1874,7 +2071,7 @@ mod tests {
             VF_FULL_VALIDATION,
             200,
         );
-        let res_dup = verifier.verify_validation_bytes(&dup).unwrap();
+        let res_dup = verifier.verify_validation_bytes_at(&dup, 200).unwrap();
         assert_eq!(res_dup.quorum_count, 3);
         assert!(!res_dup.quorum_met);
 
@@ -1887,7 +2084,7 @@ mod tests {
             VF_FULL_VALIDATION,
             200,
         );
-        let res4 = verifier.verify_validation_bytes(&v4).unwrap();
+        let res4 = verifier.verify_validation_bytes_at(&v4, 200).unwrap();
         assert_eq!(res4.quorum_count, 4);
         assert!(res4.quorum_met);
     }
@@ -1945,7 +2142,7 @@ mod tests {
                 VF_FULL_VALIDATION,
                 200,
             );
-            verifier.verify_validation_bytes(&v).unwrap();
+            verifier.verify_validation_bytes_at(&v, 200).unwrap();
         }
         assert!(verifier.validations_by_ledger.len() <= 128);
         // Active tip ledger's first vote must still be intact (not wiped by a full clear).
@@ -1957,7 +2154,7 @@ mod tests {
             VF_FULL_VALIDATION,
             200,
         );
-        let res_tip = verifier.verify_validation_bytes(&v_tip).unwrap();
+        let res_tip = verifier.verify_validation_bytes_at(&v_tip, 200).unwrap();
         assert_eq!(res_tip.quorum_count, 2);
         assert!(res_tip.quorum_met);
 
@@ -1983,8 +2180,8 @@ mod tests {
                 VF_FULL_VALIDATION,
                 200,
             );
-            verifier.verify_validation_bytes(&v0).unwrap();
-            verifier.verify_validation_bytes(&v1).unwrap();
+            verifier.verify_validation_bytes_at(&v0, 200).unwrap();
+            verifier.verify_validation_bytes_at(&v1, 200).unwrap();
         }
         assert!(verifier.quorum_ledgers.len() <= 256);
         assert!(verifier.is_quorum_validated(&tip_hash));
@@ -2065,7 +2262,7 @@ mod tests {
             VF_FULL_VALIDATION,
             210,
         );
-        assert!(verifier.verify_validation_bytes(&v).unwrap().quorum_met);
+        assert!(verifier.verify_validation_bytes_at(&v, 300).unwrap().quorum_met);
 
         let acct_res = verifier
             .verify_account_proof_bytes(&forged_hdr.hash, None, addr, &[])
@@ -2103,7 +2300,7 @@ mod tests {
         assert!(verifier.is_unl_expired(0));
         let zero_val =
             make_validation_bytes(&val.1 .0, &val.1 .1, [0x22; 32], 1000, VF_FULL_VALIDATION, 0);
-        assert!(verifier.verify_validation_bytes(&zero_val).is_err());
+        assert!(verifier.verify_validation_bytes_at(&zero_val, 300).is_err());
 
         let prev = [0x33u8; 32];
         let tx_set = [0x44u8; 32];
@@ -2130,7 +2327,7 @@ mod tests {
             VF_FULL_VALIDATION,
             300,
         );
-        assert!(verifier.verify_validation_bytes(&tip_val).unwrap().quorum_met);
+        assert!(verifier.verify_validation_bytes_at(&tip_val, 300).unwrap().quorum_met);
         assert!(verifier.verify_ledger_header_bytes(&tip_raw).unwrap().quorum_validated);
 
         let stale_val = make_validation_bytes(
@@ -2141,7 +2338,7 @@ mod tests {
             VF_FULL_VALIDATION,
             300,
         );
-        assert!(verifier.verify_validation_bytes(&stale_val).is_err());
+        assert!(verifier.verify_validation_bytes_at(&stale_val, 300).is_err());
         let (_, stale_hdr_raw) = make_test_header(4700, [0u8; 32], [0u8; 32], 300);
         assert!(verifier.verify_ledger_header_bytes(&stale_hdr_raw).is_err());
 
@@ -2176,21 +2373,21 @@ mod tests {
         obj.insert(sf::TXN_SIGNATURE, STValue::Vl(vec![0xDE, 0xAD, 0xBE, 0xEF]))
             .unwrap();
         let mutated_bytes = serialize(&obj).unwrap();
-        assert!(verifier.verify_validation_bytes(&mutated_bytes).is_err());
+        assert!(verifier.verify_validation_bytes_at(&mutated_bytes, 200).is_err());
 
         // 2. Non-canonical field order in raw STValidation bytes must be rejected.
         let valid_bytes = make_validation_bytes(&val.0, &val.1, [0xBB; 32], 100, VF_FULL_VALIDATION, 200);
-        assert!(verifier.verify_validation_bytes(&valid_bytes).is_ok());
+        assert!(verifier.verify_validation_bytes_at(&valid_bytes, 200).is_ok());
         // Swap first two UInt32 fields (FLAGS 0x22 + 4B and LEDGER_SEQUENCE 0x26 + 4B) at bytes 0..10.
         let mut non_canonical = valid_bytes.clone();
         let first_field = non_canonical[0..5].to_vec();
         let second_field = non_canonical[5..10].to_vec();
         non_canonical[0..5].copy_from_slice(&second_field);
         non_canonical[5..10].copy_from_slice(&first_field);
-        assert!(verifier.verify_validation_bytes(&non_canonical).is_err());
+        assert!(verifier.verify_validation_bytes_at(&non_canonical, 200).is_err());
 
         // 3. Oversized STValidation (> 2048 bytes) rejected immediately.
-        assert!(verifier.verify_validation_bytes(&vec![0u8; 2049]).is_err());
+        assert!(verifier.verify_validation_bytes_at(&vec![0u8; 2049], 200).is_err());
 
         // 4. Proposal with trailing garbage byte or > 1024 bytes rejected.
         let prev = [0x11u8; 32];
@@ -2241,7 +2438,7 @@ mod tests {
                 VF_FULL_VALIDATION,
                 250,
             );
-            assert!(verifier.verify_validation_bytes(&v).unwrap().quorum_met);
+            assert!(verifier.verify_validation_bytes_at(&v, 300).unwrap().quorum_met);
         }
         assert_eq!(verifier.unvalidated_headers.len(), 0);
 
@@ -2252,5 +2449,275 @@ mod tests {
             assert!(verifier.unvalidated_headers.len() <= MAX_UNVALIDATED_HEADERS);
             assert!(verifier.unvalidated_headers_order.len() <= MAX_UNVALIDATED_HEADERS * 2);
         }
+    }
+
+    fn encode_vl_prefix(bytes: &[u8]) -> Vec<u8> {
+        let len = bytes.len();
+        let mut out = Vec::with_capacity(3 + len);
+        if len <= 192 {
+            out.push(len as u8);
+        } else if len <= 12480 {
+            let adj = len - 193;
+            out.push((193 + (adj >> 8)) as u8);
+            out.push((adj & 0xff) as u8);
+        } else {
+            let adj = len - 12481;
+            out.push((241 + (adj >> 16)) as u8);
+            out.push(((adj >> 8) & 0xff) as u8);
+            out.push((adj & 0xff) as u8);
+        }
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    #[test]
+    fn tx_proof_summary_synthesizes_delivered_amount_and_exposes_raw_sle() {
+        use xrpl_codec::{LedgerEntryType, STArray, TransactionType};
+        use xrpl_shamap::SHAMap;
+
+        let pub_m = make_keypair(141);
+        let pub_e = make_keypair(142);
+        let val = (make_keypair(143), make_keypair(144));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        let sender = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+        let dest = AccountId::from_base58("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe").unwrap();
+
+        // Build state SHAMap with one AccountRoot to verify StateEntryProof.raw_sle.
+        let mut sle = STObject::new();
+        sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        sle.set_account(sf::ACCOUNT, sender).unwrap();
+        sle.set_amount(sf::BALANCE, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        sle.set_u32(sf::FLAGS, 0).unwrap();
+        sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        sle.set_h256(sf::PREVIOUS_TXN_ID, Hash256([0u8; 32]))
+            .unwrap();
+        sle.set_u32(sf::PREVIOUS_TXN_LGR_SEQ, 1).unwrap();
+        sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        let raw_sle_expected = serialize(&sle).unwrap();
+        let state_key = account_keylet_bytes("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        state_map
+            .upsert(state_key, raw_sle_expected.clone())
+            .unwrap();
+
+        let mk_tx_leaf = |flags: u32, amt_drops: u64, tx_res: u8, delivered_drops: Option<u64>, seq: u32| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+                .unwrap();
+            tx.set_u32(sf::FLAGS, flags).unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx.set_amount(sf::AMOUNT, STAmount::xrp(amt_drops).unwrap())
+                .unwrap();
+            tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+            tx.set_account(sf::ACCOUNT, sender).unwrap();
+            tx.set_account(sf::DESTINATION, dest).unwrap();
+            let raw_tx = serialize(&tx).unwrap();
+            let tx_id = xrpl_codec::transaction_id(&tx).unwrap().0;
+
+            let mut meta = STObject::new();
+            meta.set_u32(sf::TRANSACTION_INDEX, seq).unwrap();
+            meta.set_u8(sf::TRANSACTION_RESULT, tx_res).unwrap();
+            meta.set_array(sf::AFFECTED_NODES, STArray::new()).unwrap();
+            if let Some(d) = delivered_drops {
+                meta.set_amount(sf::DELIVERED_AMOUNT, STAmount::xrp(d).unwrap())
+                    .unwrap();
+            }
+            let raw_meta = serialize(&meta).unwrap();
+            let mut leaf = encode_vl_prefix(&raw_tx);
+            leaf.extend_from_slice(&encode_vl_prefix(&raw_meta));
+            (tx_id, leaf)
+        };
+
+        // Case 1: tesSUCCESS standard payment (no DeliveredAmount -> falls back to Amount)
+        let (tx1_id, tx1_leaf) = mk_tx_leaf(0, 25_000_000, 0, None, 1);
+        // Case 2: tesSUCCESS partial payment WITH DeliveredAmount -> uses DeliveredAmount
+        let (tx2_id, tx2_leaf) = mk_tx_leaf(TF_PARTIAL_PAYMENT, 25_000_000, 0, Some(10_000_000), 2);
+        // Case 3: tesSUCCESS partial payment WITHOUT DeliveredAmount -> "unavailable"
+        let (tx3_id, tx3_leaf) = mk_tx_leaf(TF_PARTIAL_PAYMENT, 25_000_000, 0, None, 3);
+        // Case 4: tecUNFUNDED_PAYMENT (104) -> tx_succeeded = false, delivered_amount = None
+        let (tx4_id, tx4_leaf) = mk_tx_leaf(0, 99_000_000, 104, None, 4);
+
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        for (id, leaf) in [
+            (tx1_id, tx1_leaf),
+            (tx2_id, tx2_leaf),
+            (tx3_id, tx3_leaf),
+            (tx4_id, tx4_leaf),
+        ] {
+            tx_map.upsert(id, leaf).unwrap();
+        }
+
+        let (hdr, raw_hdr) =
+            make_test_header(1200, state_map.root_hash(), tx_map.root_hash(), 300);
+        let v = make_validation_bytes(&val.1 .0, &val.1 .1, hdr.hash, 1200, VF_FULL_VALIDATION, 300);
+        assert!(verifier.verify_validation_bytes_at(&v, 300).unwrap().quorum_met);
+        assert!(verifier.verify_ledger_header_bytes(&raw_hdr).unwrap().quorum_validated);
+
+        // Verify StateEntryProof.raw_sle
+        let state_path = state_map.prove(&state_key).unwrap().path;
+        let state_proof = verifier
+            .verify_state_proof_bytes(&hdr.hash, None, &state_key, &state_path)
+            .unwrap();
+        assert_eq!(state_proof.raw_sle.as_deref(), Some(raw_sle_expected.as_slice()));
+
+        // Case 1
+        let s1 = verifier
+            .verify_tx_proof_summary(&hdr.hash, None, &tx1_id, &tx_map.prove(&tx1_id).unwrap().path)
+            .unwrap();
+        assert!(s1.tx_succeeded);
+        assert_eq!(s1.delivered_amount, Some(serde_json::json!("25000000")));
+        assert_eq!(
+            s1.meta_json.as_ref().unwrap().get("delivered_amount"),
+            Some(&serde_json::json!("25000000"))
+        );
+
+        // Case 2
+        let s2 = verifier
+            .verify_tx_proof_summary(&hdr.hash, None, &tx2_id, &tx_map.prove(&tx2_id).unwrap().path)
+            .unwrap();
+        assert!(s2.tx_succeeded);
+        assert_eq!(s2.delivered_amount, Some(serde_json::json!("10000000")));
+
+        // Case 3
+        let s3 = verifier
+            .verify_tx_proof_summary(&hdr.hash, None, &tx3_id, &tx_map.prove(&tx3_id).unwrap().path)
+            .unwrap();
+        assert!(s3.tx_succeeded);
+        assert_eq!(s3.delivered_amount, Some(serde_json::json!("unavailable")));
+
+        // Case 4 (tec failure MUST NOT report tx_succeeded or delivered_amount)
+        let s4 = verifier
+            .verify_tx_proof_summary(&hdr.hash, None, &tx4_id, &tx_map.prove(&tx4_id).unwrap().path)
+            .unwrap();
+        assert!(!s4.tx_succeeded);
+        assert_eq!(s4.delivered_amount, None);
+        assert!(s4.meta_json.as_ref().unwrap().get("delivered_amount").is_none());
+    }
+
+    #[test]
+    fn validation_signing_time_clock_bounds() {
+        let pub_m = make_keypair(50);
+        let pub_e = make_keypair(51);
+        let val_m = make_keypair(52);
+        let val_e = make_keypair(53);
+
+        let now = 800_000_500u32;
+        let val_manifest = make_manifest_bytes(&val_m.0, &val_m.1, Some((&val_e.0, &val_e.1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            now + 10_000,
+            &[(&val_m.1, Some(val_manifest))],
+        );
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        verifier.ingest_unl(&unl, now).unwrap();
+
+        let mk = |signing_time: u32, seq: u32| {
+            let mut lh = [0u8; 32];
+            lh[..4].copy_from_slice(&seq.to_be_bytes());
+            make_validation_bytes(&val_e.0, &val_e.1, lh, seq, VF_FULL_VALIDATION, signing_time)
+        };
+
+        // Exact now and ±300s boundary accepted.
+        assert!(verifier.verify_validation_bytes_at(&mk(now, 100), now).is_ok());
+        assert!(verifier
+            .verify_validation_bytes_at(&mk(now + MAX_VALIDATION_CLOCK_SKEW_SECS, 101), now)
+            .is_ok());
+        assert!(verifier
+            .verify_validation_bytes_at(&mk(now - MAX_VALIDATION_CLOCK_SKEW_SECS, 102), now)
+            .is_ok());
+
+        // Outside ±300s rejected.
+        assert!(verifier
+            .verify_validation_bytes_at(&mk(now + MAX_VALIDATION_CLOCK_SKEW_SECS + 1, 103), now)
+            .is_err());
+        assert!(verifier
+            .verify_validation_bytes_at(&mk(now - MAX_VALIDATION_CLOCK_SKEW_SECS - 1, 104), now)
+            .is_err());
+    }
+
+    #[test]
+    fn synthesize_tx_delivery_rippled_parity() {
+        let mk_objs = |flags: u32, tx_res: u8| {
+            let mut tx = STObject::new();
+            tx.set_u32(sf::FLAGS, flags).unwrap();
+            let mut meta = STObject::new();
+            meta.set_u8(sf::TRANSACTION_RESULT, tx_res).unwrap();
+            (tx, meta)
+        };
+
+        // 1. Payment with TF_PARTIAL_PAYMENT & no meta.DeliveredAmount:
+        //    - old ledger (< 4_594_095) and old close_time (<= 446_000_000) -> "unavailable"
+        //    - new ledger (>= 4_594_095) -> tx.Amount
+        //    - new close_time (> 446_000_000) -> tx.Amount
+        let (tx_p, meta_ok) = mk_objs(TF_PARTIAL_PAYMENT, 0);
+        let tx_payment = serde_json::json!({"TransactionType": "Payment", "Amount": "5000"});
+        let meta_empty = serde_json::json!({});
+        assert_eq!(
+            synthesize_tx_delivery(&tx_p, &meta_ok, &tx_payment, &meta_empty, 4_594_094, 446_000_000),
+            (true, Some(serde_json::json!("unavailable")))
+        );
+        assert_eq!(
+            synthesize_tx_delivery(&tx_p, &meta_ok, &tx_payment, &meta_empty, 4_594_095, 100),
+            (true, Some(serde_json::json!("5000")))
+        );
+        assert_eq!(
+            synthesize_tx_delivery(&tx_p, &meta_ok, &tx_payment, &meta_empty, 100, 446_000_001),
+            (true, Some(serde_json::json!("5000")))
+        );
+
+        // 2. CheckCash: DeliveredAmount present -> returns it; absent without Amount -> "unavailable"
+        let (tx_plain, _) = mk_objs(0, 0);
+        let tx_check_cash = serde_json::json!({"TransactionType": "CheckCash", "DeliverMin": "1000"});
+        let meta_da = serde_json::json!({"DeliveredAmount": "1234"});
+        assert_eq!(
+            synthesize_tx_delivery(&tx_plain, &meta_ok, &tx_check_cash, &meta_da, 90_000_000, 800_000_000),
+            (true, Some(serde_json::json!("1234")))
+        );
+        assert_eq!(
+            synthesize_tx_delivery(&tx_plain, &meta_ok, &tx_check_cash, &meta_empty, 90_000_000, 800_000_000),
+            (true, Some(serde_json::json!("unavailable")))
+        );
+
+        // 3. AccountDelete: DeliveredAmount present -> returns it; absent -> "unavailable"
+        let tx_acct_del = serde_json::json!({"TransactionType": "AccountDelete"});
+        assert_eq!(
+            synthesize_tx_delivery(&tx_plain, &meta_ok, &tx_acct_del, &meta_da, 90_000_000, 800_000_000),
+            (true, Some(serde_json::json!("1234")))
+        );
+        assert_eq!(
+            synthesize_tx_delivery(&tx_plain, &meta_ok, &tx_acct_del, &meta_empty, 90_000_000, 800_000_000),
+            (true, Some(serde_json::json!("unavailable")))
+        );
+
+        // 4. Non-delivery tx (OfferCreate) -> (true, None)
+        let tx_offer = serde_json::json!({"TransactionType": "OfferCreate"});
+        assert_eq!(
+            synthesize_tx_delivery(&tx_plain, &meta_ok, &tx_offer, &meta_da, 90_000_000, 800_000_000),
+            (true, None)
+        );
+
+        // 5. Failed CheckCash / AccountDelete -> (false, None)
+        let (_, meta_fail) = mk_objs(0, 104);
+        assert_eq!(
+            synthesize_tx_delivery(&tx_plain, &meta_fail, &tx_check_cash, &meta_da, 90_000_000, 800_000_000),
+            (false, None)
+        );
     }
 }

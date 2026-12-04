@@ -42,6 +42,7 @@ pub enum StateMutation {
 /// On-device stateless proposer state (direct P2P mempool + local `PRP\0` signing).
 pub struct StatelessProposer {
     enabled: bool,
+    network_id: Option<u32>,
     key_type: KeyType,
     private_key: NodePrivateKey,
     public_key_hex: String,
@@ -55,12 +56,67 @@ pub struct StatelessProposer {
     witness_verifications: u64,
 }
 
+/// Validates stateless admission rules for a P2P/submitted transaction:
+/// rejects system pseudo-transactions, enforces `NetworkID` rules, and verifies
+/// canonical single-sig or multi-sig cryptographic signatures.
+pub(crate) fn validate_user_tx_preflight(
+    tx_obj: &xrpl_codec::STObject,
+    network_id: Option<u32>,
+) -> Result<(), String> {
+    if xrpl_tx_engine::is_pseudo_tx(tx_obj) {
+        return Err(
+            "pseudo-transactions (EnableAmendment, SetFee, UNLModify) cannot be submitted or proposed from P2P"
+                .to_owned(),
+        );
+    }
+    if let Some(node_nid) = network_id {
+        let tx_nid = tx_obj.get_u32(&xrpl_codec::sf::NETWORK_ID);
+        if node_nid <= 1024 {
+            if tx_nid.is_some() {
+                return Err(
+                    "telNETWORK_ID_MAKES_TX_NON_CANONICAL: NetworkID must be omitted on networks <= 1024"
+                        .to_owned(),
+                );
+            }
+        } else {
+            match tx_nid {
+                None => {
+                    return Err(format!(
+                        "telREQUIRES_NETWORK_ID: NetworkID ({node_nid}) required on networks > 1024"
+                    ));
+                }
+                Some(n) if n != node_nid => {
+                    return Err(format!(
+                        "telWRONG_NETWORK: transaction NetworkID {n} does not match node NetworkID {node_nid}"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    let sig_ter = xrpl_tx_engine::transactor::check_preflight_signatures(
+        tx_obj,
+        xrpl_tx_engine::ApplyFlags::NONE,
+        &xrpl_tx_engine::Rules::empty(),
+    );
+    if !sig_ter.is_tes_success() {
+        return Err(format!(
+            "cryptographic signature verification failed ({sig_ter:?})"
+        ));
+    }
+    Ok(())
+}
+
 impl StatelessProposer {
     /// Creates a new [`StatelessProposer`].
     ///
     /// If `seed_hex` is `Some`, it must be a 64-character hex string (32-byte secret key).
     /// Otherwise a fresh ephemeral Ed25519 keypair is generated in memory.
-    pub fn new(enabled: bool, seed_hex: Option<&str>) -> Result<Self, String> {
+    pub fn new(
+        enabled: bool,
+        seed_hex: Option<&str>,
+        network_id: Option<u32>,
+    ) -> Result<Self, String> {
         let secret = match seed_hex {
             Some(hex_str) => {
                 let raw = hex::decode(hex_str.trim())
@@ -81,6 +137,7 @@ impl StatelessProposer {
 
         Ok(Self {
             enabled,
+            network_id,
             key_type,
             private_key,
             public_key_hex,
@@ -113,9 +170,8 @@ impl StatelessProposer {
         if !self.enabled || raw_tx.is_empty() || raw_tx.len() > MAX_TX_BYTES {
             return None;
         }
-        if xrpl_codec::deserialize(raw_tx).is_err() {
-            return None;
-        }
+        let tx_obj = xrpl_codec::deserialize_with_options(raw_tx, true).ok()?;
+        validate_user_tx_preflight(&tx_obj, self.network_id).ok()?;
         let mut preimage = Vec::with_capacity(4 + raw_tx.len());
         preimage.extend_from_slice(&HashPrefix::TransactionId.as_bytes());
         preimage.extend_from_slice(raw_tx);
@@ -260,23 +316,42 @@ impl StatelessProposer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xrpl_codec::{sf, sign_transaction, STAmount, STObject, TransactionType};
+    use xrpl_crypto::Seed;
     use xrpl_light_core::pack_proposal_wire;
+
+    fn make_signed_payment(seed_str: &str, seq: u32, network_id: Option<u32>) -> Vec<u8> {
+        let (pk, sk) = Seed::from_passphrase(seed_str)
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (dest_pk, _) = Seed::from_passphrase("proposer-dest")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        tx.set_account(sf::DESTINATION, dest_pk.account_id())
+            .unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        if let Some(nid) = network_id {
+            tx.set_u32(sf::NETWORK_ID, nid).unwrap();
+        }
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        xrpl_codec::serialize(&tx).unwrap()
+    }
 
     #[test]
     fn on_device_proposer_builds_canonical_tx_set_and_verifiable_prp_signature() {
-        let mut proposer = StatelessProposer::new(true, None).unwrap();
+        let mut proposer = StatelessProposer::new(true, None, Some(1)).unwrap();
         // Garbage non-STObject bytes are rejected.
         assert!(proposer.ingest_p2p_transaction(b"not-a-valid-tx").is_none());
 
-        let mut obj_a = xrpl_codec::STObject::new();
-        obj_a.set_u16(xrpl_codec::sf::TRANSACTION_TYPE, 0).unwrap();
-        obj_a.set_u32(xrpl_codec::sf::SEQUENCE, 1).unwrap();
-        let tx_a = xrpl_codec::serialize(&obj_a).unwrap();
-
-        let mut obj_b = xrpl_codec::STObject::new();
-        obj_b.set_u16(xrpl_codec::sf::TRANSACTION_TYPE, 0).unwrap();
-        obj_b.set_u32(xrpl_codec::sf::SEQUENCE, 2).unwrap();
-        let tx_b = xrpl_codec::serialize(&obj_b).unwrap();
+        let tx_a = make_signed_payment("proposer-alice", 1, None);
+        let tx_b = make_signed_payment("proposer-alice", 2, None);
 
         let id_a = proposer.ingest_p2p_transaction(&tx_a).unwrap();
         let id_b = proposer.ingest_p2p_transaction(&tx_b).unwrap();
@@ -317,6 +392,66 @@ mod tests {
     }
 
     #[test]
+    fn proposer_rejects_unsigned_tampered_pseudo_and_wrong_network_txs() {
+        let mut proposer = StatelessProposer::new(true, None, Some(0)).unwrap();
+
+        // 1. Unsigned transaction rejected.
+        let mut unsigned = STObject::new();
+        unsigned
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        unsigned.set_u32(sf::SEQUENCE, 1).unwrap();
+        let raw_unsigned = xrpl_codec::serialize(&unsigned).unwrap();
+        assert!(proposer.ingest_p2p_transaction(&raw_unsigned).is_none());
+
+        // 2. Tampered signature rejected.
+        let mut tampered = make_signed_payment("proposer-tamper", 1, None);
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(proposer.ingest_p2p_transaction(&tampered).is_none());
+
+        // 3. Pseudo-transactions (EnableAmendment, SetFee, UNLModify) rejected even if signed.
+        let (pk, sk) = Seed::from_passphrase("proposer-pseudo")
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        for tt in [
+            TransactionType::EnableAmendment,
+            TransactionType::SetFee,
+            TransactionType::UNLModify,
+        ] {
+            let mut pseudo = STObject::new();
+            pseudo.set_u16(sf::TRANSACTION_TYPE, tt.as_u16()).unwrap();
+            pseudo.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+            pseudo
+                .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+                .unwrap();
+            pseudo.set_u32(sf::SEQUENCE, 0).unwrap();
+            sign_transaction(&mut pseudo, pk.as_public_key(), sk.as_secret_key()).unwrap();
+            let raw_pseudo = xrpl_codec::serialize(&pseudo).unwrap();
+            assert!(
+                proposer.ingest_p2p_transaction(&raw_pseudo).is_none(),
+                "pseudo-tx {tt:?} must be rejected"
+            );
+        }
+
+        // 4. NetworkID present on network <= 1024 (Mainnet = 0) rejected.
+        let tx_with_nid = make_signed_payment("proposer-nid", 1, Some(21337));
+        assert!(proposer.ingest_p2p_transaction(&tx_with_nid).is_none());
+
+        // 5. Network > 1024 requires exact matching NetworkID.
+        let mut custom_proposer = StatelessProposer::new(true, None, Some(21337)).unwrap();
+        let tx_no_nid = make_signed_payment("proposer-nid", 2, None);
+        let tx_wrong_nid = make_signed_payment("proposer-nid", 3, Some(21338));
+        assert!(custom_proposer.ingest_p2p_transaction(&tx_no_nid).is_none());
+        assert!(custom_proposer
+            .ingest_p2p_transaction(&tx_wrong_nid)
+            .is_none());
+        assert!(custom_proposer
+            .ingest_p2p_transaction(&tx_with_nid)
+            .is_some());
+    }
+
+    #[test]
     fn stateless_witness_verifier_recomputes_post_state_root_without_full_db() {
         let mut full = SHAMap::new(SHAMapKind::State);
         for i in 0u32..100 {
@@ -341,7 +476,7 @@ mod tests {
         full.upsert(k_new, b"sle-0999-created".to_vec()).unwrap();
         let expected_post_root = full.root_hash();
 
-        let mut proposer = StatelessProposer::new(true, None).unwrap();
+        let mut proposer = StatelessProposer::new(true, None, Some(0)).unwrap();
         let verified_root = proposer
             .verify_state_transition_witness(base_root, &proofs, &mutations, expected_post_root)
             .unwrap();

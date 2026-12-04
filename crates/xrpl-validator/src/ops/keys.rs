@@ -1,9 +1,12 @@
 //! `challenger keys` — Offline validator key ceremony, ephemeral token rotation,
 //! `MNF\0` manifest inspection, `xrp-ledger.toml` domain attestation, and key revocation.
 
+use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{compiler_fence, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -12,7 +15,7 @@ use xrpl_crypto::{HashPrefix, KeyType, NodePrivateKey, NodePublicKey, Seed};
 
 use crate::error::ValidatorError;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ValidatorKeyFile {
     pub key_type: String,
     pub master_public_key: String,
@@ -22,6 +25,73 @@ pub struct ValidatorKeyFile {
     pub manifest_sequence: u32,
     #[serde(default)]
     pub revoked: bool,
+}
+
+impl fmt::Debug for ValidatorKeyFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatorKeyFile")
+            .field("key_type", &self.key_type)
+            .field("master_public_key", &self.master_public_key)
+            .field("master_public_key_hex", &self.master_public_key_hex)
+            .field("master_seed", &"[REDACTED]")
+            .field("master_secret_hex", &"[REDACTED]")
+            .field("manifest_sequence", &self.manifest_sequence)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
+}
+
+fn scrub_bytes(buf: &mut [u8]) {
+    for byte in buf {
+        // SAFETY: `byte` is a valid aligned mutable `u8` reference inside `buf`.
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn scrub_string(s: &mut String) {
+    // SAFETY: zero-bytes (`0x00`) are valid UTF-8 (`\0`), preserving `String`'s UTF-8 invariant.
+    unsafe {
+        scrub_bytes(s.as_bytes_mut());
+    }
+}
+
+impl Drop for ValidatorKeyFile {
+    fn drop(&mut self) {
+        scrub_string(&mut self.master_seed);
+        scrub_string(&mut self.master_secret_hex);
+    }
+}
+
+fn write_keyfile_secure(path: &Path, kf: &ValidatorKeyFile) -> Result<(), ValidatorError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut json_bytes = serde_json::to_vec_pretty(kf)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&json_bytes)?;
+        file.sync_all()
+    })();
+    scrub_bytes(&mut json_bytes);
+    write_res?;
+    Ok(())
 }
 
 pub fn help_text() -> &'static str {
@@ -80,18 +150,7 @@ fn cmd_create(args: &[String]) -> Result<ExitCode, ValidatorError> {
         manifest_sequence: 0,
         revoked: false,
     };
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let json_bytes = serde_json::to_vec_pretty(&kf)?;
-    fs::write(&out_path, &json_bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600));
-    }
+    write_keyfile_secure(&out_path, &kf)?;
     println!("Created validator master keyfile: {}", out_path.display());
     println!("  Master Public Key: {}", kf.master_public_key);
     println!("  Key Type:          {}", kf.key_type);
@@ -107,8 +166,10 @@ fn cmd_create(args: &[String]) -> Result<ExitCode, ValidatorError> {
 }
 
 fn load_keyfile(path: &str) -> Result<ValidatorKeyFile, ValidatorError> {
-    let raw = fs::read_to_string(path)?;
-    serde_json::from_str(&raw).map_err(ValidatorError::from)
+    let mut raw = fs::read_to_string(path)?;
+    let parsed = serde_json::from_str(&raw).map_err(ValidatorError::from);
+    scrub_string(&mut raw);
+    parsed
 }
 
 fn parse_master_keys(
@@ -200,7 +261,7 @@ fn cmd_token(args: &[String]) -> Result<ExitCode, ValidatorError> {
     let token_b64 = base64_encode(token_json.to_string().as_bytes());
 
     kf.manifest_sequence = seq;
-    fs::write(path, serde_json::to_vec_pretty(&kf)?)?;
+    write_keyfile_secure(Path::new(path), &kf)?;
 
     println!("Minted ephemeral validator token (manifest sequence #{seq}):");
     println!("  Master Public Key:    {}", master_pub.to_base58());
@@ -314,7 +375,7 @@ fn cmd_revoke(args: &[String]) -> Result<ExitCode, ValidatorError> {
         build_signed_manifest(master_kt, &master_pub, &master_sec, None, u32::MAX, None)?;
     kf.manifest_sequence = u32::MAX;
     kf.revoked = true;
-    fs::write(path, serde_json::to_vec_pretty(&kf)?)?;
+    write_keyfile_secure(Path::new(path), &kf)?;
 
     println!("PERMANENT KEY REVOCATION MANIFEST (sequence = 0xFFFFFFFF):");
     println!("  Master Public Key: {}", master_pub.to_base58());
@@ -437,5 +498,53 @@ mod tests {
         .unwrap();
         let rev_obj = deserialize_with_options(&rev, false).unwrap();
         assert_eq!(rev_obj.get_u32(&sf::SEQUENCE), Some(u32::MAX));
+    }
+
+    #[test]
+    fn keyfile_redacts_debug_and_enforces_0600_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl_keyfile_hygiene_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let kf_path = dir.join("validator-keys.json");
+        let path_str = kf_path.to_str().unwrap().to_owned();
+
+        assert_eq!(
+            cmd_create(&["--out".to_owned(), path_str.clone()]).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let kf = load_keyfile(&path_str).unwrap();
+        let dbg = format!("{kf:?}");
+        assert!(!dbg.contains(&kf.master_seed));
+        assert!(!dbg.contains(&kf.master_secret_hex));
+        assert!(dbg.contains("[REDACTED]"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Loosen permissions to verify cmd_token and cmd_revoke restore 0600
+            fs::set_permissions(&kf_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                cmd_token(&["--keyfile".to_owned(), path_str.clone()]).unwrap(),
+                ExitCode::SUCCESS
+            );
+            let mode_after_token = fs::metadata(&kf_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode_after_token, 0o600);
+
+            fs::set_permissions(&kf_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                cmd_revoke(&["--keyfile".to_owned(), path_str]).unwrap(),
+                ExitCode::SUCCESS
+            );
+            let mode_after_revoke = fs::metadata(&kf_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode_after_revoke, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

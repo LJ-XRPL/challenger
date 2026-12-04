@@ -1264,3 +1264,148 @@ fn vault_deposit_private_without_domain_checks_mpt_authorization() {
     );
     assert_eq!(run(&mut view, dep2, &depositor), TER::TesSuccess);
 }
+
+#[test]
+fn vault_deposit_rejects_zero_asset_vault_with_worthless_shares_until_clawback() {
+    let owner = acct(3);
+    let depositor = acct(4);
+    let mut view = ledger(
+        vault_rules(true),
+        &[(owner.id, 1000 * XRP, 0), (depositor.id, 1000 * XRP, 0)],
+    );
+    let key = Keylet::vault(&owner.id, 1);
+    assert_eq!(
+        run(&mut view, create_tx(&owner, 1, Issue::Xrp), &owner),
+        TER::TesSuccess
+    );
+
+    // Initial deposit mints shares.
+    let dep1 = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &depositor,
+        1,
+        key.key,
+        STAmount::xrp(10 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, dep1, &depositor), TER::TesSuccess);
+
+    // Simulate 100% vault asset loss while shares remain outstanding (AssetsTotal == 0, Outstanding > 0).
+    let mut vault = view.read(&key).unwrap().unwrap();
+    let share_id = vault.get_h192(&sf::SHARE_MPT_ID).unwrap().0;
+    let pseudo = vault.get_account(&sf::ACCOUNT).unwrap();
+    vault
+        .set_number(sf::ASSETS_TOTAL, xrpl_codec::STNumber::new(0, 0))
+        .unwrap();
+    vault
+        .set_number(sf::ASSETS_AVAILABLE, xrpl_codec::STNumber::new(0, 0))
+        .unwrap();
+    view.raw_replace(key.key, &vault).unwrap();
+    let mut pseudo_sle = view.read(&Keylet::account(&pseudo)).unwrap().unwrap();
+    pseudo_sle
+        .set_amount(sf::BALANCE, STAmount::xrp(0).unwrap())
+        .unwrap();
+    view.raw_replace(Keylet::account(&pseudo).key, &pseudo_sle)
+        .unwrap();
+
+    // Deposit while worthless shares remain outstanding must be rejected (no initial 1:1 dilution).
+    let dep2 = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &depositor,
+        2,
+        key.key,
+        STAmount::xrp(5 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, dep2, &depositor), TER::TecPrecisionLoss);
+
+    // Vault owner claws back the worthless shares so OutstandingAmount returns to 0.
+    let mut claw = base_tx(TransactionType::VaultClawback, &owner, 2, 0);
+    claw.set_h256(sf::VAULT_ID, key.key).unwrap();
+    claw.set_account(sf::HOLDER, depositor.id).unwrap();
+    claw.set_amount(sf::AMOUNT, STAmount::mpt(10 * XRP, false, share_id).unwrap())
+        .unwrap();
+    assert_eq!(run(&mut view, claw, &owner), TER::TesSuccess);
+
+    // Now that both AssetsTotal == 0 and OutstandingAmount == 0, deposit succeeds at initial rate.
+    let dep3 = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &depositor,
+        3,
+        key.key,
+        STAmount::xrp(5 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, dep3, &depositor), TER::TesSuccess);
+}
+
+#[test]
+fn vault_withdraw_pre_fix_cleanup_3_3_0_checks_share_freeze_without_error() {
+    let owner = acct(3);
+    let depositor = acct(4);
+    // Explicitly disable FIX_CLEANUP3_3_0 while keeping SINGLE_ASSET_VAULT + MP_TOKENS_V1 enabled.
+    let rules = Rules::from_ids([
+        feature_ids::ENFORCE_INVARIANTS,
+        feature_ids::SINGLE_ASSET_VAULT,
+        feature_ids::MP_TOKENS_V1,
+    ]);
+    let mut view = ledger(
+        rules,
+        &[(owner.id, 1000 * XRP, 0), (depositor.id, 1000 * XRP, 0)],
+    );
+    let key = Keylet::vault(&owner.id, 1);
+    assert_eq!(
+        run(&mut view, create_tx(&owner, 1, Issue::Xrp), &owner),
+        TER::TesSuccess
+    );
+    let dep = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &depositor,
+        1,
+        key.key,
+        STAmount::xrp(10 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, dep, &depositor), TER::TesSuccess);
+
+    // Ordinary VaultWithdraw must succeed instead of failing share-freeze check with TefException.
+    let wd = vault_amount_tx(
+        TransactionType::VaultWithdraw,
+        &depositor,
+        2,
+        key.key,
+        STAmount::xrp(4 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, wd, &depositor), TER::TesSuccess);
+}
+
+#[test]
+fn vault_deposit_succeeds_when_wide_total_mantissa_exceeds_i64_max() {
+    let owner = acct(3);
+    let depositor = acct(4);
+    // 9_500_000_000 drops -> normalized WideTotal mantissa is 9_500_000_000_000_000_000 (> i64::MAX).
+    let mut view = ledger(
+        vault_rules(true),
+        &[(owner.id, 20_000 * XRP, 0), (depositor.id, 20_000 * XRP, 0)],
+    );
+    let key = Keylet::vault(&owner.id, 1);
+    assert_eq!(
+        run(&mut view, create_tx(&owner, 1, Issue::Xrp), &owner),
+        TER::TesSuccess
+    );
+
+    let dep1 = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &depositor,
+        1,
+        key.key,
+        STAmount::xrp(9_500 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, dep1, &depositor), TER::TesSuccess);
+
+    // Subsequent deposit must succeed instead of returning TecPathDry.
+    let dep2 = vault_amount_tx(
+        TransactionType::VaultDeposit,
+        &depositor,
+        2,
+        key.key,
+        STAmount::xrp(1 * XRP).unwrap(),
+    );
+    assert_eq!(run(&mut view, dep2, &depositor), TER::TesSuccess);
+}

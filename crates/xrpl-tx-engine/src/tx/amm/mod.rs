@@ -762,7 +762,7 @@ fn verify_and_adjust_lp_token_balance(
 /// Deletes up to 512 AMM trustlines, remaining empty MPTokens, `ltAMM`, its ownerDir, and AMM pseudo-account.
 /// Returns `TER::TecIncomplete` if `> 512` `RippleState` trustlines remain (caller's `Sandbox` handling in
 /// `transactor.rs` persists the partial `RippleState` deletions cleanly).
-fn delete_amm_account(
+pub(crate) fn delete_amm_account(
     view: &mut dyn ApplyView,
     amm_sle: &STObject,
     amm_keylet: &Keylet,
@@ -825,15 +825,16 @@ fn delete_amm_account(
                 .ok_or(TxEngineError::MissingField("HighLimit"))?;
             let has_low_res = sle_rs.is_flag(LSF_LOW_RESERVE);
             let has_high_res = sle_rs.is_flag(LSF_HIGH_RESERVE);
+            let kept = sle_rs.clone();
             let ter = trust_delete(view, sle_rs, &low, &high)?;
             if ter != TER::TesSuccess {
                 return Ok(ter);
             }
             if has_low_res {
-                let _ = adjust_owner_count(view, &low, -1)?;
+                crate::tx::sponsor::release_side_sponsor(view, &low, &kept, &sf::LOW_SPONSOR)?;
             }
             if has_high_res {
-                let _ = adjust_owner_count(view, &high, -1)?;
+                crate::tx::sponsor::release_side_sponsor(view, &high, &kept, &sf::HIGH_SPONSOR)?;
             }
         } else {
             let ter = delete_amm_trust_line(view, sle_rs, Some(&amm_acct))?;

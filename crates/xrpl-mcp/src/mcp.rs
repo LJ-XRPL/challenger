@@ -23,6 +23,7 @@ pub struct McpServer {
     sandboxes: Arc<SandboxManager>,
     blocking_semaphore: Arc<Semaphore>,
     public_url: String,
+    auth_token: Option<String>,
 }
 
 impl McpServer {
@@ -34,7 +35,21 @@ impl McpServer {
             sandboxes: Arc::new(SandboxManager::new()),
             blocking_semaphore: Arc::new(Semaphore::new(MAX_BLOCKING_OPS)),
             public_url,
+            auth_token: None,
         }
+    }
+
+    /// Configures an optional Bearer token required on HTTP tool endpoints (`POST /mcp`, `POST /tools/*`).
+    #[must_use]
+    pub fn with_auth_token(mut self, auth_token: Option<String>) -> Self {
+        self.auth_token = auth_token.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Returns the configured optional Bearer authentication token, if any.
+    #[must_use]
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
     }
 
     /// Returns the configured public URL (used in OpenAPI / OAuth discovery metadata).
@@ -290,27 +305,7 @@ impl McpServer {
             .call("tx", json!({ "transaction": hash, "binary": false }))
             .await
             .map_err(|e| e.to_string())?;
-        let meta = res.get("meta").cloned().unwrap_or(Value::Null);
-        let fee_drops: u64 = res
-            .get("Fee")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        Ok(json!({
-            "hash": res.get("hash").cloned().unwrap_or_else(|| Value::String(hash.to_owned())),
-            "transaction_type": res.get("TransactionType"),
-            "account": res.get("Account"),
-            "destination": res.get("Destination"),
-            "amount": res.get("Amount"),
-            "delivered_amount": meta.get("delivered_amount"),
-            "fee_drops": fee_drops,
-            "fee_xrp": fee_drops as f64 / 1_000_000.0,
-            "engine_result": meta.get("TransactionResult"),
-            "ledger_index": res.get("ledger_index"),
-            "validated": res.get("validated"),
-            "affected_node_count": meta.get("AffectedNodes").and_then(Value::as_array).map_or(0, Vec::len),
-            "raw_tx": res,
-        }))
+        Ok(build_explain_tx_output(hash, res))
     }
 
     async fn resolve_tip(&self) -> LiveTip {
@@ -343,10 +338,15 @@ impl McpServer {
     }
 
     async fn tool_simulate_tx(&self, args: &Value) -> Result<Value, String> {
-        let tx_json = args
+        let mut tx_json = args
             .get("tx_json")
             .cloned()
             .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
+        if args.get("allow_high_fee").and_then(Value::as_bool) == Some(true) {
+            if let Some(m) = tx_json.as_object_mut() {
+                m.insert("allow_high_fee".to_owned(), Value::Bool(true));
+            }
+        }
         let tip = self.resolve_tip().await;
         let rpc = self.rpc.clone();
         self.run_blocking("simulation", move || {
@@ -444,10 +444,15 @@ impl McpServer {
     }
 
     async fn tool_prepare_tx(&self, args: &Value) -> Result<Value, String> {
-        let tx_json = args
+        let mut tx_json = args
             .get("tx_json")
             .cloned()
             .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
+        if args.get("allow_high_fee").and_then(Value::as_bool) == Some(true) {
+            if let Some(m) = tx_json.as_object_mut() {
+                m.insert("allow_high_fee".to_owned(), Value::Bool(true));
+            }
+        }
         let tip = self.resolve_tip().await;
         let rpc = self.rpc.clone();
         self.run_blocking("prepare_tx", move || {
@@ -672,7 +677,8 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tx_json": { "type": "object", "description": "Unsigned XRPL transaction JSON." }
+                    "tx_json": { "type": "object", "description": "Unsigned XRPL transaction JSON." },
+                    "allow_high_fee": { "type": "boolean", "default": false, "description": "Explicitly allow Fee above 1 XRP (1,000,000 drops)." }
                 },
                 "required": ["tx_json"]
             }
@@ -781,4 +787,75 @@ fn handle_prompt_get(params: &Value) -> Result<Value, (i32, String)> {
             "content": { "type": "text", "text": text }
         }]
     }))
+}
+
+/// Formats an `xrpl_explain_tx` response from a raw `tx` RPC result, ensuring `delivered_amount`
+/// is NEVER synthesized on failed (`tec*`/`tef*`) or unverified partial payments.
+#[must_use]
+pub fn build_explain_tx_output(hash: &str, res: Value) -> Value {
+    let meta = res
+        .get("meta")
+        .or_else(|| res.get("metaData"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let fee_drops: u64 = res
+        .get("Fee")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let engine_result = meta.get("TransactionResult").and_then(Value::as_str);
+    let succeeded = engine_result == Some("tesSUCCESS");
+    let tx_type = res.get("TransactionType").and_then(Value::as_str);
+    let flags = res.get("Flags").and_then(Value::as_u64).unwrap_or(0);
+    let is_partial_payment = tx_type == Some("Payment") && (flags & 0x0002_0000) != 0;
+    let ledger_seq = res.get("ledger_index").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let close_time = res.get("date").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let amount = res.get("Amount").or_else(|| res.get("DeliverMax"));
+
+    // Match rippled's DeliveredAmount.cpp exactly:
+    // 1. Require tesSUCCESS && TransactionType in (Payment, CheckCash, AccountDelete).
+    // 2. If meta.DeliveredAmount (or pre-computed delivered_amount) is present, return it.
+    // 3. Else if tx.Amount (or DeliverMax) is present and
+    //    (ledger_seq >= 4_594_095 || close_time > 446_000_000 || (flags & TF_PARTIAL_PAYMENT) == 0),
+    //    return tx.Amount.
+    // 4. Else return "unavailable".
+    let delivered_amount =
+        if succeeded && matches!(tx_type, Some("Payment" | "CheckCash" | "AccountDelete")) {
+            if let Some(da) = res
+                .get("delivered_amount")
+                .or_else(|| meta.get("delivered_amount"))
+                .or_else(|| meta.get("DeliveredAmount"))
+                .cloned()
+            {
+                da
+            } else if let Some(amt) = amount.filter(|_| {
+                ledger_seq >= 4_594_095
+                    || close_time > 446_000_000
+                    || (flags & 0x0002_0000) == 0
+            }) {
+                amt.clone()
+            } else {
+                Value::String("unavailable".to_owned())
+            }
+        } else {
+            Value::Null
+        };
+
+    json!({
+        "hash": res.get("hash").cloned().unwrap_or_else(|| Value::String(hash.to_owned())),
+        "transaction_type": res.get("TransactionType"),
+        "account": res.get("Account"),
+        "destination": res.get("Destination"),
+        "amount": amount,
+        "delivered_amount": delivered_amount,
+        "tx_succeeded": succeeded,
+        "is_partial_payment": is_partial_payment,
+        "fee_drops": fee_drops,
+        "fee_xrp": fee_drops as f64 / 1_000_000.0,
+        "engine_result": meta.get("TransactionResult"),
+        "ledger_index": res.get("ledger_index"),
+        "validated": res.get("validated"),
+        "affected_node_count": meta.get("AffectedNodes").and_then(Value::as_array).map_or(0, Vec::len),
+        "raw_tx": res,
+    })
 }

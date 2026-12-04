@@ -202,6 +202,50 @@ export class LightVerifier {
         }
     }
     /**
+     * Verifies a 16-way SHAMap Merkle proof for an arbitrary 32-byte state key against
+     * `header.account_hash`.
+     * @param {string} ledger_hash_hex
+     * @param {string | null | undefined} ledger_header_hex
+     * @param {string} key_hex
+     * @param {string} path_hex_json
+     * @returns {string}
+     */
+    verify_state_proof(ledger_hash_hex, ledger_header_hex, key_hex, path_hex_json) {
+        let deferred6_0;
+        let deferred6_1;
+        try {
+            let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+            try {
+                ptr0 = passStringToWasm0(ledger_hash_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len0 = WASM_VECTOR_LEN;
+                ptr1 = isLikeNone(ledger_header_hex) ? 0 : passStringToWasm0(ledger_header_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len1 = WASM_VECTOR_LEN;
+                ptr2 = passStringToWasm0(key_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len2 = WASM_VECTOR_LEN;
+                ptr3 = passStringToWasm0(path_hex_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+                len3 = WASM_VECTOR_LEN;
+            } catch (e) {
+                if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+                throw e;
+            }
+            const ret = wasm.lightverifier_verify_state_proof(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+            var ptr5 = ret[0];
+            var len5 = ret[1];
+            if (ret[3]) {
+                ptr5 = 0; len5 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred6_0 = ptr5;
+            deferred6_1 = len5;
+            return getStringFromWasm0(ptr5, len5);
+        } finally {
+            wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+        }
+    }
+    /**
      * Verifies a 16-way SHAMap Merkle proof for a transaction hash against `header.tx_hash`.
      * @param {string} ledger_hash_hex
      * @param {string | null | undefined} ledger_header_hex

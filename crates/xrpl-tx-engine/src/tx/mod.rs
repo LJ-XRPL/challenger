@@ -88,7 +88,7 @@ pub use vault::{VaultClawback, VaultCreate, VaultDelete, VaultDeposit, VaultSet,
 use xrpl_codec::{sf, transaction_id, STObject, TransactionType};
 use xrpl_crypto::Hash256;
 
-use crate::amendments::Rules;
+use crate::amendments::{feature_ids, Rules};
 use crate::error::TxEngineError;
 use crate::fees::LoadFeeTrack;
 use crate::flags::{ApplyFlags, TF_ALL_OR_NOTHING, TF_ONLY_ONE, TF_UNTIL_FAILURE};
@@ -318,8 +318,8 @@ fn apply_batch_transactions_with_flags(
 
     let mut applied: usize = 0;
     for (wrapper, inner_tx) in raw_txs.iter() {
-        if *wrapper != sf::RAW_TRANSACTION {
-            continue;
+        if view.rules().enabled(&feature_ids::FIX_BATCH_V1_2) && *wrapper != sf::RAW_TRANSACTION {
+            return Ok(false);
         }
         let mut per_tx_view = whole_batch_view.clone();
         let result = apply_inner_batch_tx(
@@ -363,7 +363,7 @@ pub struct TransactionEngine {
 }
 
 impl TransactionEngine {
-    /// Creates a new `TransactionEngine` with default fee tracking and no `NetworkID` enforcement.
+    /// Creates a new `TransactionEngine` with default fee tracking and Mainnet (`NetworkID = 0`) replay protection.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -420,9 +420,12 @@ impl TransactionEngine {
         };
 
         let track = self.load_fee_track.as_ref();
+        let is_batch = tx.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Batch as u16);
+        let mut staged_view = is_batch.then(|| view.clone());
+        let target_view = staged_view.as_mut().unwrap_or(view);
         let outcome = crate::transactor::apply_with_transactor_precomputed(
             transactor,
-            view,
+            target_view,
             tx,
             tx_id,
             raw_tx,
@@ -431,11 +434,19 @@ impl TransactionEngine {
             self.network_id,
             None,
         )?;
-        if outcome.applied
-            && outcome.ter.is_tes_success()
-            && tx.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Batch as u16)
-        {
-            let _ = apply_batch_transactions_with_flags(view, tx, flags, track, self.network_id)?;
+        if outcome.applied && outcome.ter.is_tes_success() && is_batch {
+            let _ = apply_batch_transactions_with_flags(
+                target_view,
+                tx,
+                flags,
+                track,
+                self.network_id,
+            )?;
+        }
+        if let Some(committed) = staged_view {
+            if outcome.applied {
+                *view = committed;
+            }
         }
         Ok(outcome)
     }

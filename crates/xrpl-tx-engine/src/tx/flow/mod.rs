@@ -574,6 +574,13 @@ impl Step {
         }
     }
 
+    fn fatal_ter(&self) -> Option<TER> {
+        match self {
+            Self::Book(b) => b.fatal_ter,
+            _ => None,
+        }
+    }
+
     fn cached_in(&self) -> Option<STAmount> {
         match self {
             Self::Direct(d) => d.cache.as_ref().map(|c| c.in_amt),
@@ -698,6 +705,7 @@ fn strand_quality_upper_bound(
 
 struct StrandExecResult<'a> {
     success: bool,
+    fatal_ter: Option<TER>,
     in_amt: STAmount,
     out_amt: STAmount,
     sandbox: Option<PaymentSandbox<'a>>,
@@ -750,6 +758,7 @@ fn execute_strand<'a>(
     {
         return Ok(StrandExecResult {
             success: false,
+            fatal_ter: None,
             in_amt: zero_in,
             out_amt: zero_out,
             sandbox: None,
@@ -769,10 +778,24 @@ fn execute_strand<'a>(
         let mut step_out = out_req;
         for i in (0..s).rev() {
             let r = step_rev(&mut steps, i, &mut sb, &af_view, &mut ofrs_to_rm, step_out)?;
+            if let Some(ter) = steps[i].fatal_ter() {
+                let used = steps.iter().map(Step::offers_used).sum();
+                return Ok(StrandExecResult {
+                    success: false,
+                    fatal_ter: Some(ter),
+                    in_amt: zero_in,
+                    out_amt: zero_out,
+                    sandbox: None,
+                    ofrs_to_rm,
+                    ofrs_used: used,
+                    inactive: false,
+                });
+            }
             if r.1.is_zero() || r.1.is_negative() {
                 let used = steps.iter().map(Step::offers_used).sum();
                 return Ok(StrandExecResult {
                     success: false,
+                    fatal_ter: None,
                     in_amt: zero_in,
                     out_amt: zero_out,
                     sandbox: None,
@@ -787,11 +810,25 @@ fn execute_strand<'a>(
                 sb = PaymentSandbox::new(base_view);
                 limiting_step = i;
                 let fwd_r = step_fwd(&mut steps, i, &mut sb, &af_view, &mut ofrs_to_rm, m)?;
+                if let Some(ter) = steps[i].fatal_ter() {
+                    let used = steps.iter().map(Step::offers_used).sum();
+                    return Ok(StrandExecResult {
+                        success: false,
+                        fatal_ter: Some(ter),
+                        in_amt: zero_in,
+                        out_amt: zero_out,
+                        sandbox: None,
+                        ofrs_to_rm,
+                        ofrs_used: used,
+                        inactive: false,
+                    });
+                }
                 limit_step_out = fwd_r.1;
                 if fwd_r.1.is_zero() || fwd_r.1.is_negative() || fwd_r.0 != m {
                     let used = steps.iter().map(Step::offers_used).sum();
                     return Ok(StrandExecResult {
                         success: false,
+                        fatal_ter: None,
                         in_amt: zero_in,
                         out_amt: zero_out,
                         sandbox: None,
@@ -807,11 +844,25 @@ fn execute_strand<'a>(
                 limiting_step = i;
                 step_out = r.1;
                 let re_r = step_rev(&mut steps, i, &mut sb, &af_view, &mut ofrs_to_rm, step_out)?;
+                if let Some(ter) = steps[i].fatal_ter() {
+                    let used = steps.iter().map(Step::offers_used).sum();
+                    return Ok(StrandExecResult {
+                        success: false,
+                        fatal_ter: Some(ter),
+                        in_amt: zero_in,
+                        out_amt: zero_out,
+                        sandbox: None,
+                        ofrs_to_rm,
+                        ofrs_used: used,
+                        inactive: false,
+                    });
+                }
                 limit_step_out = re_r.1;
                 if re_r.1.is_zero() || re_r.1.is_negative() || re_r.1 != step_out {
                     let used = steps.iter().map(Step::offers_used).sum();
                     return Ok(StrandExecResult {
                         success: false,
+                        fatal_ter: None,
                         in_amt: zero_in,
                         out_amt: zero_out,
                         sandbox: None,
@@ -831,10 +882,24 @@ fn execute_strand<'a>(
         let mut step_in = limit_step_out;
         for i in (limiting_step + 1)..s {
             let r = step_fwd(&mut steps, i, &mut sb, &af_view, &mut ofrs_to_rm, step_in)?;
+            if let Some(ter) = steps[i].fatal_ter() {
+                let used = steps.iter().map(Step::offers_used).sum();
+                return Ok(StrandExecResult {
+                    success: false,
+                    fatal_ter: Some(ter),
+                    in_amt: zero_in,
+                    out_amt: zero_out,
+                    sandbox: None,
+                    ofrs_to_rm,
+                    ofrs_used: used,
+                    inactive: false,
+                });
+            }
             if r.1.is_zero() || r.1.is_negative() || r.0 != step_in {
                 let used = steps.iter().map(Step::offers_used).sum();
                 return Ok(StrandExecResult {
                     success: false,
+                    fatal_ter: None,
                     in_amt: zero_in,
                     out_amt: zero_out,
                     sandbox: None,
@@ -854,6 +919,7 @@ fn execute_strand<'a>(
 
     Ok(StrandExecResult {
         success: !strand_out.is_zero() && !strand_out.is_negative(),
+        fatal_ter: None,
         in_amt: strand_in,
         out_amt: strand_out,
         sandbox: Some(sb),
@@ -1053,6 +1119,15 @@ pub fn flow(
             }
 
             let res = execute_strand(&work_sb, strand, remaining_in, limit_remaining_out)?;
+            if let Some(ter) = res.fatal_ter {
+                drop(work_sb);
+                return Ok(FlowOutput {
+                    ter,
+                    actual_in: zero_in,
+                    actual_out: zero_out,
+                    removable_offers: Vec::new(),
+                });
+            }
             for k in res.ofrs_to_rm {
                 if !iter_rm.contains(&k) {
                     iter_rm.push(k);
@@ -1136,7 +1211,16 @@ pub fn flow(
                 ofrs_to_rm_on_fail.push(k);
             }
             if let Some(sle) = work_sb.peek(&Keylet::offer_by_key(k))? {
-                let _ = offer_delete(&mut work_sb, k, sle)?;
+                let ter = offer_delete(&mut work_sb, k, sle)?;
+                if !ter.is_tes_success() {
+                    drop(work_sb);
+                    return Ok(FlowOutput {
+                        ter,
+                        actual_in: zero_in,
+                        actual_out: zero_out,
+                        removable_offers: Vec::new(),
+                    });
+                }
             }
         }
 

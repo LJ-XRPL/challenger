@@ -220,4 +220,479 @@ mod tests {
             .unwrap();
         assert_eq!(dropped["dropped"], true);
     }
+
+    #[test]
+    fn explain_tx_never_reports_delivered_amount_on_failed_or_unverified_partial_tx() {
+        use crate::mcp::build_explain_tx_output;
+
+        // 1. Failed Payment (`tecPATH_PARTIAL`) MUST have tx_succeeded=false and delivered_amount=null
+        let tec = build_explain_tx_output(
+            "ABC",
+            json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "100000000",
+                "Fee": "12",
+                "meta": { "TransactionResult": "tecPATH_PARTIAL" }
+            }),
+        );
+        assert_eq!(tec["tx_succeeded"], false);
+        assert!(tec["delivered_amount"].is_null());
+
+        // 2. Partial Payment (`tfPartialPayment = 0x00020000`) without DeliveredAmount pre-cutoff -> "unavailable" (never Amount!)
+        let partial_no_da = build_explain_tx_output(
+            "DEF",
+            json!({
+                "TransactionType": "Payment",
+                "Flags": 0x0002_0000u64,
+                "Amount": "100000000",
+                "Fee": "12",
+                "meta": { "TransactionResult": "tesSUCCESS" }
+            }),
+        );
+        assert_eq!(partial_no_da["tx_succeeded"], true);
+        assert_eq!(partial_no_da["is_partial_payment"], true);
+        assert_eq!(partial_no_da["delivered_amount"], "unavailable");
+
+        // 2b. Partial Payment without DeliveredAmount past ledger_index cutoff -> DeliverMax / Amount
+        let partial_post_cutoff = build_explain_tx_output(
+            "DEF2",
+            json!({
+                "TransactionType": "Payment",
+                "Flags": 0x0002_0000u64,
+                "DeliverMax": "77000000",
+                "ledger_index": 4_594_095,
+                "Fee": "12",
+                "meta": { "TransactionResult": "tesSUCCESS" }
+            }),
+        );
+        assert_eq!(partial_post_cutoff["amount"], "77000000");
+        assert_eq!(partial_post_cutoff["delivered_amount"], "77000000");
+
+        // 2c. Non-Payment/CheckCash/AccountDelete tx -> delivered_amount is null
+        let acct_set = build_explain_tx_output(
+            "DEF3",
+            json!({
+                "TransactionType": "AccountSet",
+                "Fee": "12",
+                "meta": { "TransactionResult": "tesSUCCESS" }
+            }),
+        );
+        assert!(acct_set["delivered_amount"].is_null());
+
+        // 3. Partial Payment WITH DeliveredAmount -> exact DeliveredAmount
+        let partial_with_da = build_explain_tx_output(
+            "GHI",
+            json!({
+                "TransactionType": "Payment",
+                "Flags": 0x0002_0000u64,
+                "Amount": "100000000",
+                "Fee": "12",
+                "meta": {
+                    "TransactionResult": "tesSUCCESS",
+                    "DeliveredAmount": "5000"
+                }
+            }),
+        );
+        assert_eq!(partial_with_da["tx_succeeded"], true);
+        assert_eq!(partial_with_da["is_partial_payment"], true);
+        assert_eq!(partial_with_da["delivered_amount"], "5000");
+
+        // 4. Full Payment with tesSUCCESS -> falls back to Amount when delivered_amount absent
+        let full_ok = build_explain_tx_output(
+            "JKL",
+            json!({
+                "TransactionType": "Payment",
+                "Flags": 0,
+                "Amount": "25000000",
+                "Fee": "12",
+                "meta": { "TransactionResult": "tesSUCCESS" }
+            }),
+        );
+        assert_eq!(full_ok["tx_succeeded"], true);
+        assert_eq!(full_ok["is_partial_payment"], false);
+        assert_eq!(full_ok["delivered_amount"], "25000000");
+    }
+
+    #[test]
+    fn rpc_lazy_backing_never_caches_rpc_errors_and_implements_succ() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use crate::rpc_client::RpcClient;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_idx = Arc::new(AtomicUsize::new(0));
+        let call_idx_srv = Arc::clone(&call_idx);
+
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut raw_req = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_req.extend_from_slice(&tmp[..n]);
+                    if let Some(hdr_end) = raw_req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_s = String::from_utf8_lossy(&raw_req[..hdr_end]);
+                        let clen: usize = hdr_s
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw_req.len() >= hdr_end + 4 + clen {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw_req);
+                let step = call_idx_srv.fetch_add(1, Ordering::SeqCst);
+                let body = match step {
+                    // Call 0: tooBusy error -> MUST error and MUST NOT be cached
+                    0 => json!({
+                        "result": {
+                            "status": "error",
+                            "error": "tooBusy",
+                            "error_message": "Node overloaded"
+                        }
+                    }),
+                    // Call 1: missing node_binary -> MUST error and MUST NOT be cached
+                    1 => json!({
+                        "result": { "status": "success" }
+                    }),
+                    // Call 2: entryNotFound -> legitimately absent, cached as None
+                    2 => json!({
+                        "result": {
+                            "status": "error",
+                            "error": "entryNotFound",
+                            "error_message": "Entry not found."
+                        }
+                    }),
+                    // Call 3: ledger_data for succ() -> returns two sorted entries
+                    3 => {
+                        assert!(req_str.contains("ledger_data"));
+                        json!({
+                            "result": {
+                                "status": "success",
+                                "state": [
+                                    { "index": "0000000000000000000000000000000000000000000000000000000000000010", "data": "AABB" },
+                                    { "index": "0000000000000000000000000000000000000000000000000000000000000020", "data": "CCDD" }
+                                ]
+                            }
+                        })
+                    }
+                    // Call 4: ledger_data failure -> sets sticky_error
+                    _ => json!({
+                        "result": {
+                            "status": "error",
+                            "error": "tooBusy",
+                            "error_message": "busy"
+                        }
+                    }),
+                };
+                let body_bytes = serde_json::to_vec(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_bytes.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body_bytes);
+            }
+        });
+
+        let rpc = RpcClient::new(&format!("http://{addr}")).unwrap();
+        let backing = RpcLazyBacking::new(Some(rpc), 100, [0u8; 32]);
+        let key_a = [0xAAu8; 32];
+
+        // Step 0: tooBusy -> Err, sticky_error set, NOT cached
+        assert!(backing.get(&key_a).is_err());
+        assert!(backing.sticky_error().is_some());
+        assert!(!backing.is_cached(&key_a));
+        let _ = backing.take_sticky_error();
+
+        // Step 1: missing node_binary -> Err, sticky_error set, NOT cached
+        assert!(backing.get(&key_a).is_err());
+        assert!(backing.sticky_error().unwrap().contains("node_binary"));
+        assert!(!backing.is_cached(&key_a));
+        let _ = backing.take_sticky_error();
+
+        // Step 2: entryNotFound -> Ok(None) AND cached (subsequent get makes 0 network calls)
+        assert_eq!(backing.get(&key_a).unwrap(), None);
+        assert!(backing.is_cached(&key_a));
+        assert_eq!(backing.get(&key_a).unwrap(), None);
+        assert_eq!(call_idx.load(Ordering::SeqCst), 3);
+
+        // Step 3: succ() queries ledger_data, returns smallest > start, and caches SLE bytes
+        let mut start = [0u8; 32];
+        start[31] = 0x05;
+        let mut expected = [0u8; 32];
+        expected[31] = 0x10;
+        let next = backing.succ(&start, None).expect("succ finds 0x10");
+        assert_eq!(next, expected);
+        assert_eq!(backing.get(&expected).unwrap(), Some(vec![0xAA, 0xBB]));
+        assert_eq!(call_idx.load(Ordering::SeqCst), 4);
+
+        // Step 4: succ() RPC failure records sticky_error
+        let mut after = [0u8; 32];
+        after[31] = 0x30;
+        assert_eq!(backing.succ(&after, None), None);
+        assert!(backing.sticky_error().is_some());
+
+        let _ = server_thread.join();
+    }
+
+    #[test]
+    fn prepare_tx_autofills_last_ledger_seq_caps_fee_and_enforces_network_id() {
+        let alice = AccountId::from_base58(ALICE).unwrap();
+        let mut tip = LiveTip {
+            seq: 500,
+            open_ledger_fee_drops: 25,
+            network_id: Some(21337),
+            ..LiveTip::default()
+        };
+
+        let ok = prepare_tx_sync(
+            None,
+            &tip,
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000000"
+            }),
+            Some(&[(alice, 100_000_000)]),
+        )
+        .unwrap();
+        assert_eq!(ok["ready_to_sign"], true);
+        assert_eq!(ok["unsigned_tx_json"]["LastLedgerSequence"], 520);
+        assert_eq!(ok["unsigned_tx_json"]["Fee"], "25");
+        assert_eq!(ok["unsigned_tx_json"]["NetworkID"], 21337);
+
+        // Rejects Fee > 1_000_000 drops unless allow_high_fee: true
+        tip.network_id = Some(0);
+        let err = prepare_tx_sync(
+            None,
+            &tip,
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000000",
+                "Fee": "2000000"
+            }),
+            Some(&[(alice, 100_000_000)]),
+        )
+        .unwrap_err();
+        assert!(err.contains("safety cap"));
+
+        let allowed = prepare_tx_sync(
+            None,
+            &tip,
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000000",
+                "Fee": "2000000",
+                "allow_high_fee": true
+            }),
+            Some(&[(alice, 100_000_000)]),
+        )
+        .unwrap();
+        assert_eq!(allowed["ready_to_sign"], true);
+        assert!(allowed["unsigned_tx_json"].get("allow_high_fee").is_none());
+
+        // DeliverMax alias normalizes to Amount; conflicting Amount + DeliverMax is rejected.
+        let dm_ok = prepare_tx_sync(
+            None,
+            &tip,
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "DeliverMax": "1000000"
+            }),
+            Some(&[(alice, 100_000_000)]),
+        )
+        .unwrap();
+        assert_eq!(dm_ok["unsigned_tx_json"]["Amount"], "1000000");
+        assert!(dm_ok["unsigned_tx_json"].get("DeliverMax").is_none());
+
+        let dm_err = prepare_tx_sync(
+            None,
+            &tip,
+            &json!({
+                "TransactionType": "Payment",
+                "Account": ALICE,
+                "Destination": BOB,
+                "Amount": "1000000",
+                "DeliverMax": "2000000"
+            }),
+            Some(&[(alice, 100_000_000)]),
+        )
+        .unwrap_err();
+        assert!(dm_err.contains("DeliverMax"));
+    }
+
+    #[tokio::test]
+    async fn http_guards_block_dns_rebinding_and_csrf_while_preserving_proxy_and_monitor() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use crate::http::is_allowed_host;
+
+        let bind_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(is_allowed_host(Some("127.0.0.1:5094"), bind_ip, "https://challenger.lukejudges.com"));
+        assert!(is_allowed_host(Some("localhost:5094"), bind_ip, "https://challenger.lukejudges.com"));
+        assert!(is_allowed_host(Some("[::1]:5094"), bind_ip, "https://challenger.lukejudges.com"));
+        assert!(is_allowed_host(Some("challenger.lukejudges.com"), bind_ip, "https://challenger.lukejudges.com"));
+        assert!(!is_allowed_host(Some("evil.rebind.com:5094"), bind_ip, "https://challenger.lukejudges.com"));
+        assert!(!is_allowed_host(None, bind_ip, "https://challenger.lukejudges.com"));
+
+        // Probe an unused ephemeral port and run `serve_http` briefly
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into())
+            .with_auth_token(Some("secret-token-123".into()));
+        let handle = tokio::spawn(crate::http::serve_http(addr, srv));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        async fn send_raw(addr: std::net::SocketAddr, raw: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
+        // 1. Foreign Host -> 403
+        let r_rebind = send_raw(
+            addr,
+            "GET /openapi.json HTTP/1.1\r\nHost: attacker.evil.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_rebind.starts_with("HTTP/1.1 403"), "{r_rebind}");
+
+        // 2. Stack monitor GET /openapi.json with Host: 127.0.0.1:<port> -> 200
+        let r_openapi = send_raw(
+            addr,
+            &format!("GET /openapi.json HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port()),
+        )
+        .await;
+        assert!(r_openapi.starts_with("HTTP/1.1 200"), "{r_openapi}");
+
+        // 3. POST /mcp with Content-Type: text/plain -> 415 CSRF blocked
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let r_csrf = send_raw(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: challenger.lukejudges.com\r\nContent-Type: text/plain\r\nAuthorization: Bearer secret-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_csrf.starts_with("HTTP/1.1 415"), "{r_csrf}");
+
+        // 4. POST /mcp without Bearer when auth_token is configured -> 401
+        let r_unauth = send_raw(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: challenger.lukejudges.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"), "{r_unauth}");
+
+        // 5. POST /mcp with valid Bearer + application/json -> 200 (and NEVER wildcard ACAO)
+        let r_ok = send_raw(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: challenger.lukejudges.com\r\nContent-Type: application/json\r\nAuthorization: Bearer secret-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "{r_ok}");
+        assert!(!r_ok.contains("Access-Control-Allow-Origin: *"), "{r_ok}");
+
+        // 6. Cross-origin Origin header -> 403 Forbidden (both OPTIONS and POST)
+        let r_xorig = send_raw(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nAuthorization: Bearer secret-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_xorig.starts_with("HTTP/1.1 403"), "{r_xorig}");
+
+        let r_opt_xorig = send_raw(
+            addr,
+            &format!(
+                "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(r_opt_xorig.starts_with("HTTP/1.1 403"), "{r_opt_xorig}");
+
+        // 7. Allowed local Origin on OPTIONS -> 204 echoing exact Origin (no wildcard)
+        let r_opt_local = send_raw(
+            addr,
+            &format!(
+                "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(r_opt_local.starts_with("HTTP/1.1 204"), "{r_opt_local}");
+        assert!(r_opt_local.contains("Access-Control-Allow-Origin: http://localhost:3000"), "{r_opt_local}");
+        assert!(!r_opt_local.contains("Access-Control-Allow-Origin: *"), "{r_opt_local}");
+
+        // 8. Duplicate Host / Origin / Content-Type headers -> 400 Bad Request
+        let r_dup_host = send_raw(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_dup_host.starts_with("HTTP/1.1 400"), "{r_dup_host}");
+
+        let r_dup_origin = send_raw(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_dup_origin.starts_with("HTTP/1.1 400"), "{r_dup_origin}");
+
+        let r_dup_ct = send_raw(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nAuthorization: Bearer secret-token-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                addr.port(),
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_dup_ct.starts_with("HTTP/1.1 400"), "{r_dup_ct}");
+
+        handle.abort();
+    }
 }

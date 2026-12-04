@@ -4,11 +4,12 @@
 //! deterministic 5x5 SHAMap block-art PFP, live UNL quorum bar, verified ledger tip, and
 //! live Uptime Leaderboard shared with the Light Node PWA).
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -536,6 +537,361 @@ fn bar(frac: f64, width: usize) -> String {
     )
 }
 
+fn util_bar(frac: f64, width: usize) -> String {
+    let f = frac.clamp(0.0, 1.0);
+    let filled = ((f * width as f64).round() as usize).min(width);
+    let fg = if f >= 0.85 {
+        "\x1b[38;2;255;82;64m"
+    } else if f >= 0.65 {
+        "\x1b[38;2;255;178;62m"
+    } else {
+        "\x1b[38;2;46;232;152m"
+    };
+    format!(
+        "{fg}{}\x1b[38;2;60;57;53m{}\x1b[0m",
+        "█".repeat(filled),
+        "░".repeat(width - filled)
+    )
+}
+
+fn fmt_bytes_iec(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes >= (1024u64 << 30) {
+        format!("{:.2} TiB", b / TIB)
+    } else if bytes >= (1u64 << 30) {
+        format!("{:.1} GiB", b / GIB)
+    } else if bytes >= (1u64 << 20) {
+        format!("{:.1} MiB", b / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn mini_sparkline(samples: &VecDeque<u64>, width: usize) -> String {
+    const TICKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(width * 3);
+    let pad = width.saturating_sub(samples.len());
+    for _ in 0..pad {
+        out.push('·');
+    }
+    let skip = samples.len().saturating_sub(width);
+    for &v in samples.iter().skip(skip) {
+        let clamped = v.min(1000);
+        let idx = ((clamped * 7 + 500) / 1000).min(7) as usize;
+        out.push(TICKS[idx]);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+struct MachineMetrics {
+    host_cpu_pct: f64,
+    proc_cpu_pct: f64,
+    cpu_cores: usize,
+    load_1m: f64,
+    rss_bytes: u64,
+    mem_used_bytes: u64,
+    mem_total_bytes: u64,
+    disk_used_bytes: u64,
+    disk_total_bytes: u64,
+    threads: u64,
+    cpu_history_x10: VecDeque<u64>,
+}
+
+struct MachineMetricsSampler {
+    prev_host_ticks: Option<(u64, u64)>,
+    prev_proc_ticks: Option<u64>,
+    last_heavy_sample: Option<Instant>,
+    cached_disk: (u64, u64),
+    #[cfg(target_os = "macos")]
+    cached_macos: (f64, f64, u64, u64, u64, f64, u64),
+    metrics: MachineMetrics,
+}
+
+impl MachineMetricsSampler {
+    fn new() -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let mut s = Self {
+            prev_host_ticks: None,
+            prev_proc_ticks: None,
+            last_heavy_sample: None,
+            cached_disk: (0, 0),
+            #[cfg(target_os = "macos")]
+            cached_macos: (0.0, 0.0, 0, 0, 0, 0.0, 1),
+            metrics: MachineMetrics {
+                cpu_cores: cores,
+                cpu_history_x10: VecDeque::with_capacity(20),
+                ..MachineMetrics::default()
+            },
+        };
+        s.sample_sync();
+        s
+    }
+
+    fn sample_sync(&mut self) {
+        let now = Instant::now();
+        let refresh_heavy = self
+            .last_heavy_sample
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10));
+        if refresh_heavy {
+            self.cached_disk = sample_disk_df_bytes();
+            self.last_heavy_sample = Some(now);
+        }
+        self.metrics.disk_used_bytes = self.cached_disk.0;
+        self.metrics.disk_total_bytes = self.cached_disk.1;
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
+                if let Some((busy, total)) = parse_linux_proc_stat_cpu(&stat) {
+                    let proc_ticks = std::fs::read_to_string("/proc/self/stat")
+                        .ok()
+                        .and_then(|s| parse_linux_self_stat(&s));
+                    if let Some((_, threads, rss_pages)) = proc_ticks {
+                        self.metrics.threads = threads;
+                        self.metrics.rss_bytes = rss_pages.saturating_mul(4096);
+                    }
+                    if let Some((prev_busy, prev_total)) = self.prev_host_ticks {
+                        let d_total = total.saturating_sub(prev_total);
+                        let d_busy = busy.saturating_sub(prev_busy);
+                        if d_total > 0 {
+                            self.metrics.host_cpu_pct =
+                                ((d_busy as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0);
+                            if let (Some((cur_pt, _, _)), Some(prev_pt)) =
+                                (proc_ticks, self.prev_proc_ticks)
+                            {
+                                let d_proc = cur_pt.saturating_sub(prev_pt);
+                                self.metrics.proc_cpu_pct =
+                                    ((d_proc as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0);
+                            }
+                        }
+                    }
+                    self.prev_host_ticks = Some((busy, total));
+                    self.prev_proc_ticks = proc_ticks.map(|(pt, _, _)| pt);
+                }
+            }
+            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+                if let Some((used, total)) = parse_linux_meminfo_bytes(&meminfo) {
+                    self.metrics.mem_used_bytes = used;
+                    self.metrics.mem_total_bytes = total;
+                }
+            }
+            if let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") {
+                if let Some(l1) = loadavg
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                {
+                    self.metrics.load_1m = l1;
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if refresh_heavy
+                || self
+                    .last_heavy_sample
+                    .is_some_and(|_| self.metrics.mem_total_bytes == 0)
+            {
+                self.cached_macos = sample_macos_metrics(self.metrics.cpu_cores);
+            } else {
+                // Lightweight 2s refresh for ps %cpu/rss on macOS
+                let (p_cpu, h_cpu, rss, used, tot, l1, thr) =
+                    sample_macos_metrics(self.metrics.cpu_cores);
+                self.cached_macos = (p_cpu, h_cpu, rss, used, tot, l1, thr);
+            }
+            let (p_cpu, h_cpu, rss, used, tot, l1, thr) = self.cached_macos;
+            self.metrics.proc_cpu_pct = p_cpu;
+            self.metrics.host_cpu_pct = h_cpu;
+            self.metrics.rss_bytes = rss;
+            self.metrics.mem_used_bytes = used;
+            self.metrics.mem_total_bytes = tot;
+            self.metrics.load_1m = l1;
+            self.metrics.threads = thr;
+        }
+
+        if self.metrics.cpu_history_x10.len() >= 18 {
+            self.metrics.cpu_history_x10.pop_front();
+        }
+        self.metrics
+            .cpu_history_x10
+            .push_back((self.metrics.host_cpu_pct * 10.0).round() as u64);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_cpu(stat: &str) -> Option<(u64, u64)> {
+    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
+    let vals: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|v| v.parse::<u64>().ok())
+        .collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let total: u64 = vals.iter().copied().sum();
+    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+    Some((total.saturating_sub(idle), total))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_self_stat(stat: &str) -> Option<(u64, u64, u64)> {
+    let close = stat.rfind(')')?;
+    let after = stat.get(close + 1..)?.trim_start();
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    if fields.len() <= 21 {
+        return None;
+    }
+    let utime = fields[11].parse::<u64>().ok()?;
+    let stime = fields[12].parse::<u64>().ok()?;
+    let threads = fields[17].parse::<u64>().ok().unwrap_or(1);
+    let rss_pages = fields[21].parse::<u64>().ok().unwrap_or(0);
+    Some((utime.saturating_add(stime), threads, rss_pages))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_meminfo_bytes(meminfo: &str) -> Option<(u64, u64)> {
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    let mut free_kib = 0u64;
+    let mut buffers_kib = 0u64;
+    let mut cached_kib = 0u64;
+    for line in meminfo.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "MemTotal:" => total_kib = Some(val),
+            "MemAvailable:" => avail_kib = Some(val),
+            "MemFree:" => free_kib = val,
+            "Buffers:" => buffers_kib = val,
+            "Cached:" => cached_kib = val,
+            _ => {}
+        }
+    }
+    let tot = total_kib?;
+    if tot == 0 {
+        return None;
+    }
+    let avail = avail_kib.unwrap_or_else(|| free_kib + buffers_kib + cached_kib);
+    let used = tot.saturating_sub(avail);
+    Some((used.saturating_mul(1024), tot.saturating_mul(1024)))
+}
+
+fn parse_df_pk_bytes(df_out: &str) -> Option<(u64, u64)> {
+    let line = df_out.lines().nth(1)?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 4 {
+        return None;
+    }
+    let total_kib = cols[1].parse::<u64>().ok()?;
+    let used_kib = cols[2].parse::<u64>().ok()?;
+    if total_kib == 0 {
+        return None;
+    }
+    Some((used_kib.saturating_mul(1024), total_kib.saturating_mul(1024)))
+}
+
+fn sample_disk_df_bytes() -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("df")
+            .args(["-Pk", "."])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| parse_df_pk_bytes(&s))
+            .unwrap_or((0, 0))
+    }
+    #[cfg(not(unix))]
+    {
+        (0, 0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_metrics(cores: usize) -> (f64, f64, u64, u64, u64, f64, u64) {
+    use std::process::Command;
+    let pid = std::process::id().to_string();
+    let (mut proc_cpu, mut rss_bytes) = (0.0f64, 0u64);
+    if let Some(out) = Command::new("ps")
+        .args(["-o", "%cpu=,rss=", "-p", &pid])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+    {
+        let mut it = out.split_whitespace();
+        let raw_cpu = it.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let rss_kib = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        proc_cpu = (raw_cpu / cores.max(1) as f64).clamp(0.0, 100.0);
+        rss_bytes = rss_kib.saturating_mul(1024);
+    }
+    let total_mem = Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let load_1m = Command::new("sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| {
+            s.trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace())
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .unwrap_or(0.0);
+    let host_cpu = ((load_1m / cores.max(1) as f64) * 100.0)
+        .max(proc_cpu)
+        .clamp(0.0, 100.0);
+    let used_mem = if total_mem > 0 {
+        Command::new("vm_stat")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|vm| {
+                let mut free_pages = 0u64;
+                for l in vm.lines() {
+                    if l.starts_with("Pages free:") || l.starts_with("Pages speculative:") {
+                        if let Some(n) = l
+                            .split(':')
+                            .nth(1)
+                            .and_then(|v| v.trim().trim_end_matches('.').parse::<u64>().ok())
+                        {
+                            free_pages += n;
+                        }
+                    }
+                }
+                total_mem.saturating_sub(free_pages.saturating_mul(4096))
+            })
+            .unwrap_or(rss_bytes)
+    } else {
+        0
+    };
+    (proc_cpu, host_cpu, rss_bytes, used_mem, total_mem, load_1m, 1)
+}
+
 fn next_tier_progress(uptime_s: u64) -> (&'static str, f64, &'static str) {
     if uptime_s >= 14 * 86_400 {
         ("Bonneville", 1.0, "MAX TIER")
@@ -577,14 +933,20 @@ pub async fn run_tui(
         let _ = out.flush();
     }
 
+    let mut hw_sampler = MachineMetricsSampler::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut tick_idx: u64 = 0;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 break;
             }
             _ = tick.tick() => {
-                render_frame(&state, &identity, &pfp, &snap, leaderboard_enabled).await;
+                if tick_idx % 2 == 0 {
+                    hw_sampler.sample_sync();
+                }
+                tick_idx = tick_idx.wrapping_add(1);
+                render_frame(&state, &identity, &pfp, &snap, leaderboard_enabled, &hw_sampler.metrics).await;
             }
         }
     }
@@ -596,15 +958,9 @@ async fn render_frame(
     pfp: &[String],
     snap: &RwLock<LeaderboardSnapshot>,
     leaderboard_enabled: bool,
+    hw: &MachineMetrics,
 ) {
-    let p2p_peers = state.overlay.peers().await.len();
-    let relay_count = state.relay.connected_count();
-    let peers = p2p_peers + relay_count;
-    let peer_label = if relay_count > 0 && p2p_peers == 0 {
-        "RELAYS:"
-    } else {
-        "HUBS:"
-    };
+    let peers = state.overlay.peers().await.len();
     let (unl_count, quorum_req, sigs, props, tip_seq, tip_hash, acct_hash) = {
         let v = state.verifier.read().await;
         let tip = v.latest_quorum_header().cloned();
@@ -687,7 +1043,7 @@ async fn render_frame(
         fmt_num(props)
     ));
     f.push_str(&format!(
-        " {}   {c_mut}ID:{r} {c_dim}{}{r}  {c_mut}BOARD:{r} {:<10}  {c_dim}│{r} {c_mut}{peer_label}{r} {c_ok}{:<4}{r} {c_mut}RPC CALLS:{r} {c_ink}{:<8}{r} {c_mut}SESSION:{r} {c_ink}{}{r}\n",
+        " {}   {c_mut}ID:{r} {c_dim}{}{r}  {c_mut}BOARD:{r} {:<10}  {c_dim}│{r} {c_mut}HUBS:{r} {c_ok}{:<4}{r} {c_mut}RPC CALLS:{r} {c_ink}{:<8}{r} {c_mut}SESSION:{r} {c_ink}{}{r}\n",
         pfp[4],
         &identity.node_id[..8],
         if leaderboard_enabled { format!("{c_ok}ON{r}") } else { format!("{c_mut}OFF{r}") },
@@ -695,6 +1051,60 @@ async fn render_frame(
         fmt_num(rpc_reqs),
         fmt_dur(session_up)
     ));
+
+    // Machine & Node Hardware Utilization strip
+    f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(86)));
+    let cpu_bar = util_bar(hw.host_cpu_pct / 100.0, 14);
+    let cpu_spark = mini_sparkline(&hw.cpu_history_x10, 12);
+    let mem_frac = if hw.mem_total_bytes > 0 {
+        hw.mem_used_bytes as f64 / hw.mem_total_bytes as f64
+    } else {
+        0.0
+    };
+    let mem_bar = util_bar(mem_frac, 14);
+    let node_mem_pct = if hw.mem_total_bytes > 0 {
+        (hw.rss_bytes as f64 / hw.mem_total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let disk_frac = if hw.disk_total_bytes > 0 {
+        hw.disk_used_bytes as f64 / hw.disk_total_bytes as f64
+    } else {
+        0.0
+    };
+    let disk_bar = util_bar(disk_frac, 14);
+
+    f.push_str(&format!(
+        " {c_ink}\x1b[1mMACHINE UTILIZATION{r}  {c_mut}{} cores · load {:.2} · node RSS {c_ok}{}{r} {c_mut}({:.2}% of RAM){r}\n",
+        hw.cpu_cores,
+        hw.load_1m,
+        fmt_bytes_iec(hw.rss_bytes),
+        node_mem_pct
+    ));
+    f.push_str(&format!(
+        " {c_mut}CPU {r} [{cpu_bar}] {c_ink}{:>5.1}%{r} {c_mut}host ·{r} {c_ok}{:>4.1}%{r} {c_mut}node{r}   {c_ok}{cpu_spark}{r}   {c_dim}│{r} {c_mut}THREADS:{r} {c_ink}{}{r}\n",
+        hw.host_cpu_pct,
+        hw.proc_cpu_pct,
+        hw.threads.max(1)
+    ));
+    if hw.mem_total_bytes > 0 {
+        let disk_summary = if hw.disk_total_bytes > 0 {
+            format!(
+                "[{disk_bar}] {c_ink}{:>4.0}%{r} {c_mut}({}/{}){r}",
+                disk_frac * 100.0,
+                fmt_bytes_iec(hw.disk_used_bytes),
+                fmt_bytes_iec(hw.disk_total_bytes)
+            )
+        } else {
+            format!("{c_ok}0 B chain DB (stateless){r}")
+        };
+        f.push_str(&format!(
+            " {c_mut}RAM {r} [{mem_bar}] {c_ink}{:>5.1}%{r} {c_mut}({}/{}){r} {c_dim}│{r} {c_mut}DISK:{r} {disk_summary}\n",
+            mem_frac * 100.0,
+            fmt_bytes_iec(hw.mem_used_bytes),
+            fmt_bytes_iec(hw.mem_total_bytes)
+        ));
+    }
 
     // Leaderboard section
     f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(86)));
@@ -760,4 +1170,33 @@ async fn render_frame(
     let mut out = io::stdout();
     let _ = out.write_all(f.as_bytes());
     let _ = out.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_proc_stat_and_meminfo_and_df() {
+        let stat = "cpu  1200 40 360 8000 400 0 0 0 0 0\ncpu0 600 20 180 4000 200 0 0 0 0 0\n";
+        let (busy, total) = parse_linux_proc_stat_cpu(stat).unwrap();
+        assert_eq!(total, 10_000);
+        assert_eq!(busy, 1_600);
+
+        let self_stat = "4242 (challenger (lt)) S 1 4242 4242 0 -1 4194304 100 0 0 0 150 50 0 0 20 0 12 0 999 104857600 4096 18446744073709551615";
+        let (pticks, threads, rss_pages) = parse_linux_self_stat(self_stat).unwrap();
+        assert_eq!(pticks, 200);
+        assert_eq!(threads, 12);
+        assert_eq!(rss_pages, 4096);
+
+        let meminfo = "MemTotal:       32768000 kB\nMemFree:         4096000 kB\nMemAvailable:   16384000 kB\n";
+        let (used, tot) = parse_linux_meminfo_bytes(meminfo).unwrap();
+        assert_eq!(tot, 32_768_000 * 1024);
+        assert_eq!(used, 16_384_000 * 1024);
+
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 41943040 62914560 40% /\n";
+        let (du, dt) = parse_df_pk_bytes(df).unwrap();
+        assert_eq!(du, 41_943_040 * 1024);
+        assert_eq!(dt, 104_857_600 * 1024);
+    }
 }

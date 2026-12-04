@@ -1356,7 +1356,7 @@ fn account_tx_scan<FLoad>(
     mut load_tx_map: FLoad,
 ) -> Result<Value, RpcError>
 where
-    FLoad: FnMut(u32, &mut dyn FnMut(&SHAMap) -> Result<(), RpcError>) -> Result<(), RpcError>,
+    FLoad: FnMut(u32, &mut dyn FnMut(&LedgerHeader, &SHAMap) -> Result<(), RpcError>) -> Result<(), RpcError>,
 {
     let mut result = json!({"status": "success", "account": p.address, "ledger_index_min": p.start,
         "ledger_index_max": p.end, "validated": true, "limit": p.lim});
@@ -1377,7 +1377,7 @@ where
         {
             continue;
         }
-        load_tx_map(seq, &mut |tx_map| {
+        load_tx_map(seq, &mut |header, tx_map| {
             let mut matches = Vec::new();
             for (key, mut bytes) in tx_map.iter() {
                 let tx = read_vl(&mut bytes).map_err(syntax)?;
@@ -1407,12 +1407,24 @@ where
                     entry["tx_blob"] = json!(hex::encode_upper(tx));
                     entry["meta"] = json!(hex::encode_upper(raw));
                 } else {
-                    let mut tx =
-                        stobject_to_json(&deserialize(tx).map_err(syntax)?).map_err(syntax)?;
-                    tx["hash"] = json!(hash);
-                    tx["ledger_index"] = json!(seq);
-                    entry["tx"] = tx;
-                    entry["meta"] = stobject_to_json(&meta).map_err(syntax)?;
+                    let tx_obj = deserialize(tx).map_err(syntax)?;
+                    let mut tx_json = stobject_to_json(&tx_obj).map_err(syntax)?;
+                    let mut meta_json = stobject_to_json(&meta).map_err(syntax)?;
+                    inject_delivered_amount(
+                        &tx_obj,
+                        &meta,
+                        &mut tx_json,
+                        &mut meta_json,
+                        header.ledger_seq,
+                        header.close_time,
+                    );
+                    if let Some(da) = meta_json.get("delivered_amount").cloned() {
+                        entry["delivered_amount"] = da;
+                    }
+                    tx_json["hash"] = json!(hash);
+                    tx_json["ledger_index"] = json!(seq);
+                    entry["tx"] = tx_json;
+                    entry["meta"] = meta_json;
                 }
                 txs.push(entry);
                 last = Some(json!({"ledger": seq, "seq": index}));
@@ -1436,7 +1448,7 @@ pub(crate) fn account_tx(manager: &mut LedgerManager, params: &Value) -> Result<
             .get_snapshot_by_seq(seq)
             .map_err(syntax)?
             .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
-        visit(&snap.tx_map)
+        visit(&snap.header, &snap.tx_map)
     })
 }
 
@@ -1476,8 +1488,71 @@ pub(crate) fn account_tx_from_store(
                 .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
             cache.insert(ledger_hash, header, tx_map)
         };
-        visit(&cached.tx_map)
+        visit(&cached.header, &cached.tx_map)
     })
+}
+
+/// `tfPartialPayment` transaction flag (`0x0002_0000`).
+const TF_PARTIAL_PAYMENT: u32 = 0x0002_0000;
+/// `rippled` `DeliveredAmount.cpp` ledger sequence cutoff (`4_594_095`).
+const DELIVERED_AMOUNT_LEDGER_SEQ_CUTOFF: u32 = 4_594_095;
+/// `rippled` `DeliveredAmount.cpp` close time cutoff (`446_000_000` Ripple epoch seconds).
+const DELIVERED_AMOUNT_CLOSE_TIME_CUTOFF: u32 = 446_000_000;
+
+/// Synthesizes `delivered_amount` on `meta_json` and `tx_json` following `rippled`'s
+/// `DeliveredAmount.cpp` (`insertDeliveredAmount`) rules:
+/// 1. Only populated when `TransactionResult == tesSUCCESS` (`0`) and
+///    `TransactionType` is `Payment`, `CheckCash`, or `AccountDelete`.
+/// 2. If `meta.DeliveredAmount` is present, return it.
+/// 3. Else if `tx.Amount` (or `DeliverMax`) is present and
+///    `(ledger_seq >= 4_594_095 || close_time > 446_000_000 || (flags & TF_PARTIAL_PAYMENT) == 0)`,
+///    return `tx.Amount`.
+/// 4. Else return `"unavailable"`.
+pub(crate) fn inject_delivered_amount(
+    tx_obj: &STObject,
+    meta_obj: &STObject,
+    tx_json: &mut Value,
+    meta_json: &mut Value,
+    ledger_seq: u32,
+    close_time: u32,
+) {
+    // 1. Require tesSUCCESS (0) and Payment | CheckCash | AccountDelete.
+    if meta_obj.get_u8(&sf::TRANSACTION_RESULT) != Some(0) {
+        return;
+    }
+    let tx_type = tx_json.get("TransactionType").and_then(Value::as_str);
+    if !matches!(tx_type, Some("Payment" | "CheckCash" | "AccountDelete")) {
+        return;
+    }
+
+    // 2. If meta.DeliveredAmount is present, return it.
+    let delivered = if let Some(da) = meta_json.get("DeliveredAmount").cloned() {
+        da
+    } else {
+        // 3. Else if tx.Amount is present and past cutoff or not partial payment, return tx.Amount.
+        let flags = tx_obj.get_u32(&sf::FLAGS).unwrap_or(0);
+        let amount = tx_json
+            .get("Amount")
+            .or_else(|| tx_json.get("DeliverMax"))
+            .cloned();
+        if let Some(amt) = amount.filter(|_| {
+            ledger_seq >= DELIVERED_AMOUNT_LEDGER_SEQ_CUTOFF
+                || close_time > DELIVERED_AMOUNT_CLOSE_TIME_CUTOFF
+                || (flags & TF_PARTIAL_PAYMENT) == 0
+        }) {
+            amt
+        } else {
+            // 4. Otherwise "unavailable".
+            Value::String("unavailable".to_owned())
+        }
+    };
+
+    if let Some(m) = meta_json.as_object_mut() {
+        m.insert("delivered_amount".to_owned(), delivered.clone());
+    }
+    if let Some(t) = tx_json.as_object_mut() {
+        t.insert("delivered_amount".to_owned(), delivered);
+    }
 }
 
 fn format_tx_entry(
@@ -1504,11 +1579,20 @@ fn format_tx_entry(
     let tx_obj = deserialize(raw_tx).map_err(syntax)?;
     let meta_obj = deserialize(raw_meta).map_err(syntax)?;
     let mut out = stobject_to_json(&tx_obj).map_err(syntax)?;
+    let mut meta_json = stobject_to_json(&meta_obj).map_err(syntax)?;
+    inject_delivered_amount(
+        &tx_obj,
+        &meta_obj,
+        &mut out,
+        &mut meta_json,
+        header.ledger_seq,
+        header.close_time,
+    );
     out["status"] = json!("success");
     out["hash"] = json!(hash_str);
     out["ledger_index"] = json!(seq);
     out["date"] = json!(header.close_time);
-    out["meta"] = stobject_to_json(&meta_obj).map_err(syntax)?;
+    out["meta"] = meta_json;
     out["validated"] = json!(true);
     Ok(out)
 }
@@ -1749,6 +1833,7 @@ pub(crate) fn format_ledger_tx_entry(
     payload: &[u8],
     tx_map_kind: SHAMapKind,
     ledger_seq: u32,
+    close_time: u32,
     validated: bool,
     expand: bool,
     binary: bool,
@@ -1781,17 +1866,25 @@ pub(crate) fn format_ledger_tx_entry(
     } else {
         let tx_obj = deserialize(tx_bytes).map_err(syntax)?;
         let mut tx_json = stobject_to_json(&tx_obj).map_err(syntax)?;
+        if let Some(mb) = meta_bytes_opt {
+            let meta_obj = deserialize(mb).map_err(syntax)?;
+            let mut meta_json = stobject_to_json(&meta_obj).map_err(syntax)?;
+            inject_delivered_amount(
+                &tx_obj,
+                &meta_obj,
+                &mut tx_json,
+                &mut meta_json,
+                ledger_seq,
+                close_time,
+            );
+            if let Some(m) = tx_json.as_object_mut() {
+                m.insert("metaData".to_owned(), meta_json);
+            }
+        }
         if let Some(m) = tx_json.as_object_mut() {
             m.insert("hash".to_owned(), Value::String(tx_hash_hex));
             m.insert("ledger_index".to_owned(), json!(ledger_seq));
             m.insert("validated".to_owned(), Value::Bool(validated));
-            if let Some(mb) = meta_bytes_opt {
-                let meta_obj = deserialize(mb).map_err(syntax)?;
-                m.insert(
-                    "metaData".to_owned(),
-                    stobject_to_json(&meta_obj).map_err(syntax)?,
-                );
-            }
         }
         Ok(tx_json)
     }
@@ -1857,6 +1950,7 @@ fn format_ledger_with_txs(
                 payload,
                 tx_map.kind(),
                 seq,
+                header.close_time,
                 validated,
                 expand,
                 binary,
@@ -1912,14 +2006,72 @@ pub(crate) fn ledger_with_txs_from_store(
     format_ledger_with_txs(&cached.header, &cached.tx_map, validated, params).map(Some)
 }
 
+const DEFAULT_SIGN_MAX_FEE_DROPS: u64 = 1_000_000;
+const ED25519_SEED_PREFIX: [u8; 3] = [0x01, 0xE1, 0x4B];
+
+/// Decodes a Base58Check XRPL seed (`0x21` family seed `s...` or `0x01E14B` Ed25519 seed `sEd...`).
+/// Returns `(Seed, is_ed25519_scoped_seed)`.
+fn decode_xrpl_base58_seed(encoded: &str) -> Result<(xrpl_crypto::Seed, bool), RpcError> {
+    if let Ok(seed) = xrpl_crypto::Seed::from_base58(encoded) {
+        return Ok((seed, false));
+    }
+    if encoded.is_empty() || encoded.len() > 64 {
+        return Err(RpcError::invalid_params("badSeed: invalid base58 seed"));
+    }
+    let alpha = xrpl_crypto::XRPL_ALPHABET;
+    let bytes = encoded.as_bytes();
+    let leading_zeros = bytes.iter().take_while(|&&b| b == alpha[0]).count();
+    let cap = bytes.len() * 733 / 1000 + 1;
+    let mut tail_buf = vec![0u8; cap];
+    let mut active_len = 0usize;
+    for &ch in &bytes[leading_zeros..] {
+        let Some(pos) = alpha.iter().position(|&a| a == ch) else {
+            return Err(RpcError::invalid_params("badSeed: invalid base58 seed"));
+        };
+        let mut carry = pos as u32;
+        let mut i = 0usize;
+        while i < active_len || carry != 0 {
+            let idx = cap - 1 - i;
+            carry += 58 * u32::from(tail_buf[idx]);
+            tail_buf[idx] = (carry & 0xFF) as u8;
+            carry >>= 8;
+            i += 1;
+        }
+        active_len = i;
+    }
+    let first_non_zero = tail_buf
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(tail_buf.len());
+    let tail = &tail_buf[first_non_zero..];
+    let mut raw = Vec::with_capacity(leading_zeros + tail.len());
+    raw.resize(leading_zeros, 0u8);
+    raw.extend_from_slice(tail);
+
+    if raw.len() == 23 && raw[..3] == ED25519_SEED_PREFIX {
+        let h1 = xrpl_crypto::sha256(&raw[..19]);
+        let h2 = xrpl_crypto::sha256(&h1);
+        if raw[19..23] == h2[..4] {
+            let mut entropy = [0u8; 16];
+            entropy.copy_from_slice(&raw[3..19]);
+            let seed = xrpl_crypto::Seed::from_bytes(entropy);
+            entropy.fill(0);
+            return Ok((seed, true));
+        }
+    }
+    Err(RpcError::invalid_params("badSeed: invalid base58 seed"))
+}
+
 /// Admin-gated offline/autofill transaction signing (`sign` RPC, matching `rippled`).
 ///
-/// Supports `secret` (base58 family seed or passphrase), `seed`, or `seed_hex` plus optional
-/// `key_type` (`secp256k1` default or `ed25519`). Autofills `Account`, `Fee` (12 drops), and
-/// `Sequence` (from `state_snap` `AccountRoot` when omitted).
+/// Separates `seed` (strict Base58), `passphrase`, `secret` (Base58 if `'s'`-prefixed without
+/// passphrase fallback; passphrase otherwise), and `seed_hex`. Caps `Fee` at 1 XRP (`1,000,000`
+/// drops) unless overridden via `max_fee_drops` or `fee_mult_max`, and injects `NetworkID` when
+/// `network_id > 1024`.
 pub fn sign_rpc(
     params: &Value,
     state_snap: Option<(&LedgerHeader, &StateSnapshot)>,
+    network_id: Option<u32>,
 ) -> Result<Value, RpcError> {
     let mut tx_json = params
         .get("tx_json")
@@ -1927,9 +2079,25 @@ pub fn sign_rpc(
         .cloned()
         .ok_or_else(|| RpcError::invalid_params("Missing `tx_json` object"))?;
 
-    let key_type = match params.get("key_type").and_then(Value::as_str) {
-        None | Some("secp256k1") => xrpl_crypto::KeyType::Secp256k1,
-        Some("ed25519") => xrpl_crypto::KeyType::Ed25519,
+    // Normalize RPC v2 `DeliverMax` alias -> `Amount`, rejecting conflicting values.
+    if let Some(deliver_max) = tx_json.remove("DeliverMax") {
+        match tx_json.get("Amount") {
+            Some(amount) if amount != &deliver_max => {
+                return Err(RpcError::invalid_params(
+                    "tx_json specifies both `Amount` and `DeliverMax` with different values",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                tx_json.insert("Amount".to_owned(), deliver_max);
+            }
+        }
+    }
+
+    let explicit_key_type = match params.get("key_type").and_then(Value::as_str) {
+        None => None,
+        Some("secp256k1") => Some(xrpl_crypto::KeyType::Secp256k1),
+        Some("ed25519") => Some(xrpl_crypto::KeyType::Ed25519),
         Some(other) => {
             return Err(RpcError::invalid_params(format!(
                 "Unsupported `key_type`: {other}"
@@ -1937,24 +2105,68 @@ pub fn sign_rpc(
         }
     };
 
-    let seed = if let Some(hex_str) = params.get("seed_hex").and_then(Value::as_str) {
+    let provided_count = ["seed_hex", "seed", "passphrase", "secret"]
+        .iter()
+        .filter(|k| params.get(**k).is_some())
+        .count();
+    if provided_count > 1 {
+        return Err(RpcError::invalid_params(
+            "Specify only one of `seed`, `seed_hex`, `passphrase`, or `secret`",
+        ));
+    }
+
+    let (seed, is_ed25519_seed) = if let Some(v) = params.get("seed_hex") {
+        let hex_str = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`seed_hex` must be a string"))?;
         let bytes = hex::decode(hex_str.trim())
             .map_err(|_| RpcError::invalid_params("Invalid `seed_hex`"))?;
         let arr: [u8; 16] = bytes
             .try_into()
             .map_err(|_| RpcError::invalid_params("`seed_hex` must be 16 bytes (32 hex chars)"))?;
-        xrpl_crypto::Seed::from_bytes(arr)
-    } else if let Some(s) = params
-        .get("secret")
-        .or_else(|| params.get("seed"))
-        .and_then(Value::as_str)
-    {
-        let s = s.trim();
-        xrpl_crypto::Seed::from_base58(s).unwrap_or_else(|_| xrpl_crypto::Seed::from_passphrase(s))
+        (xrpl_crypto::Seed::from_bytes(arr), false)
+    } else if let Some(v) = params.get("seed") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`seed` must be a string"))?
+            .trim();
+        decode_xrpl_base58_seed(s)?
+    } else if let Some(v) = params.get("passphrase") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`passphrase` must be a string"))?;
+        if s.is_empty() {
+            return Err(RpcError::invalid_params("badSeed: empty passphrase"));
+        }
+        (xrpl_crypto::Seed::from_passphrase(s), false)
+    } else if let Some(v) = params.get("secret") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`secret` must be a string"))?
+            .trim();
+        if s.is_empty() {
+            return Err(RpcError::invalid_params("badSeed: empty secret"));
+        }
+        if s.starts_with('s') {
+            decode_xrpl_base58_seed(s)?
+        } else {
+            (xrpl_crypto::Seed::from_passphrase(s), false)
+        }
     } else {
         return Err(RpcError::invalid_params(
-            "Missing `secret`, `seed`, or `seed_hex`",
+            "Missing `secret`, `seed`, `passphrase`, or `seed_hex`",
         ));
+    };
+
+    let key_type = if is_ed25519_seed {
+        if explicit_key_type == Some(xrpl_crypto::KeyType::Secp256k1) {
+            return Err(RpcError::invalid_params(
+                "badSeed: Ed25519 seed (`sEd...`) cannot be used with `key_type: secp256k1`",
+            ));
+        }
+        xrpl_crypto::KeyType::Ed25519
+    } else {
+        explicit_key_type.unwrap_or(xrpl_crypto::KeyType::Secp256k1)
     };
 
     let (pk, sk) = seed
@@ -1968,6 +2180,48 @@ pub fn sign_rpc(
     if !tx_json.contains_key("Fee") {
         tx_json.insert("Fee".to_owned(), json!("12"));
     }
+
+    let fee_drops: u64 = match tx_json.get("Fee") {
+        Some(Value::String(s)) => s
+            .parse::<u64>()
+            .map_err(|_| RpcError::invalid_params("Invalid `Fee` drops string"))?,
+        Some(Value::Number(n)) => {
+            let d = n
+                .as_u64()
+                .ok_or_else(|| RpcError::invalid_params("Invalid `Fee` drops integer"))?;
+            tx_json.insert("Fee".to_owned(), json!(d.to_string()));
+            d
+        }
+        _ => return Err(RpcError::invalid_params("Invalid `Fee` in `tx_json`")),
+    };
+
+    let max_fee_drops: u64 = if let Some(v) = params.get("max_fee_drops") {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .ok_or_else(|| RpcError::invalid_params("Invalid `max_fee_drops`"))?
+    } else if let Some(mult) = params.get("fee_mult_max").and_then(Value::as_u64) {
+        let div = params
+            .get("fee_div_max")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        12u64.saturating_mul(mult) / div
+    } else {
+        DEFAULT_SIGN_MAX_FEE_DROPS
+    };
+
+    if fee_drops > max_fee_drops {
+        return Err(RpcError::invalid_params(format!(
+            "Fee {fee_drops} drops exceeds safety cap of {max_fee_drops} drops (pass `max_fee_drops` to override)"
+        )));
+    }
+
+    if let Some(nid) = network_id {
+        if nid > 1024 && !tx_json.contains_key("NetworkID") {
+            tx_json.insert("NetworkID".to_owned(), json!(nid));
+        }
+    }
+
     if !tx_json.contains_key("Sequence") && !tx_json.contains_key("TicketSequence") {
         let acct_str = tx_json
             .get("Account")
@@ -2350,6 +2604,7 @@ mod tests {
             &payload,
             SHAMapKind::TransactionWithMeta,
             42,
+            500,
             true,
             false,
             false,
@@ -2362,6 +2617,7 @@ mod tests {
             &payload,
             SHAMapKind::TransactionWithMeta,
             42,
+            500,
             true,
             true,
             false,
@@ -2377,6 +2633,7 @@ mod tests {
             &payload,
             SHAMapKind::TransactionWithMeta,
             42,
+            500,
             true,
             true,
             true,
@@ -2462,6 +2719,7 @@ mod tests {
                     }
                 }),
                 None,
+                None,
             )
             .unwrap();
             assert_eq!(res["status"], "success");
@@ -2519,5 +2777,267 @@ mod tests {
         assert_eq!(alts.len(), 1);
         assert_eq!(alts[0]["source_amount"], "10000000");
         assert_eq!(alts[0]["paths_computed"], json!([]));
+    }
+
+    #[test]
+    fn delivered_amount_follows_rippled_insert_delivered_amount_rules() {
+        let src = AccountId([0x33; 20]);
+        let dst = AccountId([0x44; 20]);
+        let header = LedgerHeader {
+            ledger_seq: 77,
+            close_time: 500,
+            validated: true,
+            ..Default::default()
+        };
+
+        let encode_pair = |tx: &STObject, meta: &STObject| -> Vec<u8> {
+            let tx_b = serialize(tx).unwrap();
+            let meta_b = serialize(meta).unwrap();
+            let mut buf = Vec::new();
+            write_vl(&tx_b, &mut buf).unwrap();
+            write_vl(&meta_b, &mut buf).unwrap();
+            buf
+        };
+
+        let mut base_payment = STObject::new();
+        base_payment
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        base_payment.set_account(sf::ACCOUNT, src).unwrap();
+        base_payment.set_account(sf::DESTINATION, dst).unwrap();
+        base_payment.set_u32(sf::SEQUENCE, 1).unwrap();
+        base_payment
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
+        base_payment
+            .set_amount(sf::AMOUNT, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+
+        // 1. Full Payment + tesSUCCESS (0) -> delivered_amount == Amount
+        let mut meta_ok = STObject::new();
+        meta_ok.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+        meta_ok.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta_ok
+            .set_array(sf::AFFECTED_NODES, STArray(vec![]))
+            .unwrap();
+        let p_full = encode_pair(&base_payment, &meta_ok);
+        let out_full = format_tx_entry(&header, &Hash256([1u8; 32]), &p_full, false).unwrap();
+        assert_eq!(out_full["delivered_amount"], "50000000");
+        assert_eq!(out_full["meta"]["delivered_amount"], "50000000");
+
+        let lgr_full = format_ledger_tx_entry(
+            &[1u8; 32],
+            &p_full,
+            SHAMapKind::TransactionWithMeta,
+            77,
+            500,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(lgr_full["delivered_amount"], "50000000");
+        assert_eq!(lgr_full["metaData"]["delivered_amount"], "50000000");
+
+        // 2. Partial Payment WITH DeliveredAmount -> delivered_amount == DeliveredAmount (not Amount!)
+        let mut partial_tx = base_payment.clone();
+        partial_tx.set_u32(sf::FLAGS, 0x0002_0000).unwrap();
+        let mut meta_partial = meta_ok.clone();
+        meta_partial
+            .set_amount(sf::DELIVERED_AMOUNT, STAmount::xrp(12_345).unwrap())
+            .unwrap();
+        let p_partial = encode_pair(&partial_tx, &meta_partial);
+        let out_partial = format_tx_entry(&header, &Hash256([2u8; 32]), &p_partial, false).unwrap();
+        assert_eq!(out_partial["delivered_amount"], "12345");
+        assert_eq!(out_partial["meta"]["delivered_amount"], "12345");
+
+        // 3. Partial Payment WITHOUT DeliveredAmount pre-cutoff -> "unavailable"
+        let p_unavail = encode_pair(&partial_tx, &meta_ok);
+        let out_unavail = format_tx_entry(&header, &Hash256([3u8; 32]), &p_unavail, false).unwrap();
+        assert_eq!(out_unavail["delivered_amount"], "unavailable");
+        assert_eq!(out_unavail["meta"]["delivered_amount"], "unavailable");
+
+        // 3b. Partial Payment WITHOUT DeliveredAmount at ledger_seq >= 4_594_095 -> tx.Amount
+        let post_seq_header = LedgerHeader {
+            ledger_seq: 4_594_095,
+            close_time: 500,
+            validated: true,
+            ..Default::default()
+        };
+        let out_post_seq =
+            format_tx_entry(&post_seq_header, &Hash256([4u8; 32]), &p_unavail, false).unwrap();
+        assert_eq!(out_post_seq["delivered_amount"], "50000000");
+
+        // 3c. Partial Payment WITHOUT DeliveredAmount at close_time > 446_000_000 -> tx.Amount
+        let post_time_header = LedgerHeader {
+            ledger_seq: 100,
+            close_time: 446_000_001,
+            validated: true,
+            ..Default::default()
+        };
+        let out_post_time =
+            format_tx_entry(&post_time_header, &Hash256([5u8; 32]), &p_unavail, false).unwrap();
+        assert_eq!(out_post_time["delivered_amount"], "50000000");
+
+        // 3d. AccountDelete without DeliveredAmount -> "unavailable"
+        let mut acct_del = STObject::new();
+        acct_del
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountDelete as u16)
+            .unwrap();
+        acct_del.set_account(sf::ACCOUNT, src).unwrap();
+        acct_del.set_account(sf::DESTINATION, dst).unwrap();
+        acct_del.set_u32(sf::SEQUENCE, 1).unwrap();
+        acct_del
+            .set_amount(sf::FEE, STAmount::xrp(2_000_000).unwrap())
+            .unwrap();
+        let p_del = encode_pair(&acct_del, &meta_ok);
+        let out_del = format_tx_entry(&post_seq_header, &Hash256([6u8; 32]), &p_del, false).unwrap();
+        assert_eq!(out_del["delivered_amount"], "unavailable");
+
+        // 4. Failed Payment (tecPATH_PARTIAL = 101 != 0) -> delivered_amount MUST be absent!
+        let mut meta_tec = meta_ok.clone();
+        meta_tec.set_u8(sf::TRANSACTION_RESULT, 101).unwrap();
+        let p_tec = encode_pair(&base_payment, &meta_tec);
+        let out_tec = format_tx_entry(&header, &Hash256([4u8; 32]), &p_tec, false).unwrap();
+        assert!(out_tec.get("delivered_amount").is_none());
+        assert!(out_tec["meta"].get("delivered_amount").is_none());
+    }
+
+    #[test]
+    fn sign_rpc_enforces_strict_seed_s_ed_fee_cap_and_network_id() {
+        let tx_template = json!({
+            "TransactionType": "Payment",
+            "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "Amount": "1000000",
+            "Sequence": 1
+        });
+
+        // 1. `seed` parameter MUST reject non-base58 strings (never fall back to brainwallet)
+        let err = sign_rpc(
+            &json!({ "seed": "not-a-valid-base58-seed", "tx_json": tx_template }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("badSeed"), "unexpected err: {err:?}");
+
+        // 2. `secret` starting with 's' MUST reject typoed seed (never fall back to brainwallet)
+        let valid_seed = xrpl_crypto::Seed::from_bytes([0x42; 16]).to_base58();
+        assert!(valid_seed.starts_with('s'));
+        let mut typo_seed = valid_seed.clone();
+        typo_seed.pop();
+        typo_seed.push('r');
+        let err_typo = sign_rpc(
+            &json!({ "secret": typo_seed, "tx_json": tx_template }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_typo.message.contains("badSeed"));
+
+        // 3. Encode an Ed25519 `sEd...` seed ([0x01, 0xE1, 0x4B] + 16-byte entropy + 4-byte checksum)
+        let entropy = [0x77u8; 16];
+        let mut raw = Vec::from(ED25519_SEED_PREFIX);
+        raw.extend_from_slice(&entropy);
+        let chk = xrpl_crypto::sha256(&xrpl_crypto::sha256(&raw));
+        raw.extend_from_slice(&chk[..4]);
+        let alpha = xrpl_crypto::XRPL_ALPHABET;
+        let mut digits = vec![0u8; 40];
+        let mut dlen = 0usize;
+        for &b in &raw {
+            let mut carry = u32::from(b);
+            let mut i = 0usize;
+            while i < dlen || carry != 0 {
+                let idx = digits.len() - 1 - i;
+                carry += 256 * u32::from(digits[idx]);
+                digits[idx] = (carry % 58) as u8;
+                carry /= 58;
+                i += 1;
+            }
+            dlen = i;
+        }
+        let s_ed: String = digits[digits.len() - dlen..]
+            .iter()
+            .map(|&d| alpha[usize::from(d)] as char)
+            .collect();
+        assert!(s_ed.starts_with("sEd"), "encoded={s_ed}");
+
+        // Rejects explicit secp256k1 on sEd...
+        let err_kt = sign_rpc(
+            &json!({ "seed": s_ed, "key_type": "secp256k1", "tx_json": tx_template }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_kt.message.contains("Ed25519"));
+
+        // Defaults to Ed25519 when key_type omitted on sEd... and matches exact entropy derivation
+        let ok_sed = sign_rpc(
+            &json!({ "seed": s_ed, "tx_json": tx_template }),
+            None,
+            Some(21337),
+        )
+        .unwrap();
+        let expected_acct = xrpl_crypto::Seed::from_bytes(entropy)
+            .derive_account_keypair(xrpl_crypto::KeyType::Ed25519)
+            .unwrap()
+            .0
+            .account_id()
+            .to_base58();
+        assert_eq!(ok_sed["tx_json"]["Account"], expected_acct);
+        assert_eq!(ok_sed["tx_json"]["NetworkID"], 21337);
+
+        // 4. Rejects Fee > 1_000_000 drops unless max_fee_drops overrides
+        let mut high_fee_tx = tx_template;
+        high_fee_tx["Fee"] = json!("2000000");
+        let err_fee = sign_rpc(
+            &json!({ "seed": valid_seed, "tx_json": high_fee_tx }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_fee.message.contains("exceeds safety cap"));
+
+        let ok_override = sign_rpc(
+            &json!({ "seed": valid_seed, "max_fee_drops": 2_500_000, "tx_json": high_fee_tx }),
+            None,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(ok_override["status"], "success");
+        assert!(ok_override["tx_json"].get("NetworkID").is_none());
+
+        // 5. DeliverMax alias normalization & conflict rejection
+        let deliver_max_only = json!({
+            "TransactionType": "Payment",
+            "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "DeliverMax": "123456",
+            "Sequence": 1,
+            "Fee": "12",
+        });
+        let ok_dm = sign_rpc(
+            &json!({ "seed": valid_seed, "tx_json": deliver_max_only }),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok_dm["tx_json"]["Amount"], "123456");
+        assert!(ok_dm["tx_json"].get("DeliverMax").is_none());
+
+        let conflicting_dm = json!({
+            "TransactionType": "Payment",
+            "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "Amount": "123456",
+            "DeliverMax": "654321",
+            "Sequence": 1,
+            "Fee": "12",
+        });
+        let err_dm = sign_rpc(
+            &json!({ "seed": valid_seed, "tx_json": conflicting_dm }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_dm.message.contains("DeliverMax"));
     }
 }

@@ -1581,10 +1581,18 @@ fn ticket_create_sequence_near_u32_max_never_panics_and_is_deterministic() {
 
     let mut tx_at_max = base_tx(TransactionType::TicketCreate, alice, u32::MAX, 10);
     tx_at_max.set_u32(sf::TICKET_COUNT, 1).unwrap();
-    let res_max_seq =
-        apply_transaction(&mut view, sign_tx(tx_at_max, &apk, &ask), ApplyFlags::RETRY).unwrap();
-    assert_eq!(res_max_seq.ter, TER::TecDirFull);
-    assert!(!res_max_seq.applied);
+    let res_max_seq_retry = apply_transaction(
+        &mut view,
+        sign_tx(tx_at_max.clone(), &apk, &ask),
+        ApplyFlags::RETRY,
+    )
+    .unwrap();
+    assert_eq!(res_max_seq_retry.ter, TER::TefMaxLedger);
+    assert!(!res_max_seq_retry.applied);
+    let res_max_seq_apply =
+        apply_transaction(&mut view, sign_tx(tx_at_max, &apk, &ask), ApplyFlags::NONE).unwrap();
+    assert_eq!(res_max_seq_apply.ter, TER::TefMaxLedger);
+    assert!(!res_max_seq_apply.applied);
 
     // Ticket-based TicketCreate(1) at Sequence = u32::MAX consumes ticket u32::MAX - 1 and keeps Sequence = u32::MAX.
     let mut tx_at_max_tkt = base_ticket_tx(TransactionType::TicketCreate, bob, u32::MAX - 1, 10);

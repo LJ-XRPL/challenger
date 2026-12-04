@@ -15,6 +15,7 @@ struct Args {
     http: Option<SocketAddr>,
     rpc_url: String,
     public_url: String,
+    auth_token: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -24,6 +25,10 @@ fn parse_args() -> Result<Args, String> {
         std::env::var("CHALLENGER_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:5005".to_owned());
     let mut public_url = std::env::var("CHALLENGER_PUBLIC_URL")
         .unwrap_or_else(|_| "https://challenger.lukejudges.com".to_owned());
+    let mut auth_token = std::env::var("CHALLENGER_MCP_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -38,6 +43,7 @@ fn parse_args() -> Result<Args, String> {
                        --http <ADDR:PORT>      Run Streamable HTTP MCP (/mcp) + OpenAPI (/openapi.json) server\n  \
                        --rpc <URL>             Backing Challenger/xrpld HTTP JSON-RPC URL (default: http://127.0.0.1:5005)\n  \
                        --public-url <URL>      Public base URL advertised in OpenAPI & OAuth metadata\n  \
+                       --auth-token <TOKEN>    Optional Bearer token required on HTTP POST endpoints (or CHALLENGER_MCP_AUTH_TOKEN)\n  \
                        --version               Print version and exit",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -61,6 +67,10 @@ fn parse_args() -> Result<Args, String> {
             "--public-url" => {
                 public_url = iter.next().ok_or("missing URL after --public-url")?;
             }
+            "--auth-token" => {
+                let val = iter.next().ok_or("missing token after --auth-token")?;
+                auth_token = Some(val.trim().to_owned()).filter(|s| !s.is_empty());
+            }
             other => return Err(format!("unknown argument `{other}` (use --help)")),
         }
     }
@@ -73,6 +83,7 @@ fn parse_args() -> Result<Args, String> {
         http,
         rpc_url,
         public_url,
+        auth_token,
     })
 }
 
@@ -137,7 +148,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let server = McpServer::new(rpc, args.public_url);
+    let server = McpServer::new(rpc, args.public_url).with_auth_token(args.auth_token);
 
     if let Some(addr) = args.http {
         if let Err(e) = serve_http(addr, server).await {

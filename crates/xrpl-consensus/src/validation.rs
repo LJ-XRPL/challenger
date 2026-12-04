@@ -526,6 +526,14 @@ impl ValidationTracker {
         self.local_seq_enforcer.seed(seq, sign_time_s);
     }
 
+    /// Returns `true` if `can_validate_seq` would accept `seq` at `now_s` without advancing
+    /// the local sequence enforcer.
+    #[must_use]
+    pub const fn would_allow_validate_seq(&self, now_s: u32, seq: u32) -> bool {
+        self.local_seq_enforcer
+            .can_advance(now_s, seq, self.parms.validation_set_expires_s)
+    }
+
     /// Checks whether the local node may sign a validation for `seq` at `now_s`.
     pub fn can_validate_seq(&mut self, now_s: u32, seq: u32) -> bool {
         self.local_seq_enforcer

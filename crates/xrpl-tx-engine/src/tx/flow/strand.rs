@@ -451,6 +451,7 @@ fn make_book_step(
         offers_used: 0,
         cache_in: None,
         cache_out: None,
+        fatal_ter: None,
     }))))
 }
 

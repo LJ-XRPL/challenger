@@ -258,6 +258,11 @@ impl Transactor for Batch {
             if !inner_tx.is_flag(TF_INNER_BATCH_TXN) {
                 return TER::TemInvalidFlag;
             }
+            if inner_tx.get_vl(&sf::SIGNING_PUB_KEY).is_none()
+                || inner_tx.get_u32(&sf::SEQUENCE).is_none()
+            {
+                return TER::TemMalformed;
+            }
 
             let sig_ter = check_inner_sig_fields(inner_tx);
             if !sig_ter.is_tes_success() {
@@ -528,5 +533,197 @@ mod tests {
             None
         );
         assert!(calculate_base_fee_impl(&view, &valid_batch, ApplyFlags::NONE).is_some());
+    }
+
+    #[test]
+    fn batch_v1_1_wrapper_parity_and_inner_error_rolls_back_outer_commit() {
+        use xrpl_codec::{sign_transaction, LedgerEntryType, STArray};
+        use xrpl_crypto::{KeyType, Seed};
+
+        use crate::flags::TF_FULLY_CANONICAL_SIG;
+        use crate::helpers::create_account_root;
+        use crate::keylet::Keylet;
+        use crate::tx::TransactionEngine;
+
+        let (apk, ask) = Seed::from_passphrase("batch_lof08_alice")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (bpk, _bsk) = Seed::from_passphrase("batch_lof08_bob")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let alice = apk.0.account_id();
+        let bob = bpk.0.account_id();
+
+        let make_inner_acct_set = |seq: u32, tkt: Option<u32>| {
+            let mut inner = STObject::new();
+            inner
+                .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+                .unwrap();
+            inner.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
+            inner.set_account(sf::ACCOUNT, alice).unwrap();
+            inner.set_u32(sf::SEQUENCE, seq).unwrap();
+            if let Some(t) = tkt {
+                inner.set_u32(sf::TICKET_SEQUENCE, t).unwrap();
+            }
+            inner
+                .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+                .unwrap();
+            inner.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+            inner
+        };
+
+        // 1. BatchV1_1 active, fixBatchV1_2 inactive: non-RAW_TRANSACTION wrapper approved by
+        //    preflight MUST execute (not be silently skipped!).
+        let mut rules_v1_1 = Rules::empty();
+        rules_v1_1.enable(feature_ids::BATCH_V1_1);
+        let mut view_v1_1 = OpenView::genesis(rules_v1_1, FeeSettings::default(), false);
+        view_v1_1
+            .raw_insert(
+                Keylet::account(&alice).key,
+                &create_account_root(alice, 100_000_000, 1).unwrap(),
+            )
+            .unwrap();
+        view_v1_1
+            .raw_insert(
+                Keylet::account(&bob).key,
+                &create_account_root(bob, 50_000_000, 1).unwrap(),
+            )
+            .unwrap();
+
+        let mut inner_pay = STObject::new();
+        inner_pay
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        inner_pay.set_u32(sf::FLAGS, TF_INNER_BATCH_TXN).unwrap();
+        inner_pay.set_account(sf::ACCOUNT, alice).unwrap();
+        inner_pay.set_account(sf::DESTINATION, bob).unwrap();
+        inner_pay.set_u32(sf::SEQUENCE, 2).unwrap();
+        inner_pay
+            .set_amount(sf::AMOUNT, STAmount::xrp(2_000_000).unwrap())
+            .unwrap();
+        inner_pay
+            .set_amount(sf::FEE, STAmount::xrp(0).unwrap())
+            .unwrap();
+        inner_pay.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+
+        let mut raw_arr = STArray::new();
+        raw_arr.push(sf::SIGNER, inner_pay).unwrap();
+        raw_arr
+            .push(sf::RAW_TRANSACTION, make_inner_acct_set(3, None))
+            .unwrap();
+
+        let mut batch_alt_wrapper = STObject::new();
+        batch_alt_wrapper
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch.as_u16())
+            .unwrap();
+        batch_alt_wrapper
+            .set_u32(sf::FLAGS, TF_ALL_OR_NOTHING | TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        batch_alt_wrapper.set_account(sf::ACCOUNT, alice).unwrap();
+        batch_alt_wrapper.set_u32(sf::SEQUENCE, 1).unwrap();
+        batch_alt_wrapper
+            .set_amount(sf::FEE, STAmount::xrp(50).unwrap())
+            .unwrap();
+        batch_alt_wrapper
+            .set_array(sf::RAW_TRANSACTIONS, raw_arr)
+            .unwrap();
+        sign_transaction(&mut batch_alt_wrapper, &apk.0, ask.as_secret_key()).unwrap();
+
+        let engine = TransactionEngine::new();
+        let res_v1_1 = engine
+            .apply(&mut view_v1_1, &batch_alt_wrapper, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res_v1_1.ter, TER::TesSuccess);
+        // Both inner txs executed (alice sequence 1 -> 2 -> 3 -> 4; bob received 2 XRP)!
+        assert_eq!(
+            read_account(&view_v1_1, &alice)
+                .unwrap()
+                .unwrap()
+                .get_u32(&sf::SEQUENCE),
+            Some(4)
+        );
+        assert_eq!(
+            read_account(&view_v1_1, &bob)
+                .unwrap()
+                .unwrap()
+                .get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(52_000_000).unwrap())
+        );
+
+        // With fixBatchV1_2 enabled, the exact same non-RAW_TRANSACTION wrapper is TemMalformed.
+        let mut rules_v1_2 = Rules::empty();
+        rules_v1_2.enable(feature_ids::BATCH_V1_1);
+        rules_v1_2.enable(feature_ids::FIX_BATCH_V1_2);
+        let mut view_v1_2 = OpenView::genesis(rules_v1_2.clone(), FeeSettings::default(), false);
+        view_v1_2
+            .raw_insert(
+                Keylet::account(&alice).key,
+                &create_account_root(alice, 100_000_000, 1).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .apply(&mut view_v1_2, &batch_alt_wrapper, ApplyFlags::NONE)
+                .unwrap()
+                .ter,
+            TER::TemMalformed
+        );
+
+        // 2. Inner Err(TxEngineError) rolls back the outer Batch's sequence & fee from caller's view!
+        let mut view_err = OpenView::genesis(rules_v1_2, FeeSettings::default(), false);
+        view_err
+            .raw_insert(
+                Keylet::account(&alice).key,
+                &create_account_root(alice, 100_000_000, 2).unwrap(),
+            )
+            .unwrap();
+        // Insert a corrupt Ticket(alice, 1) with no backing OwnerDir so inner ticket_delete errors.
+        let mut corrupt_tkt = STObject::new();
+        corrupt_tkt
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Ticket.as_u16())
+            .unwrap();
+        corrupt_tkt.set_u32(sf::FLAGS, 0).unwrap();
+        corrupt_tkt.set_account(sf::ACCOUNT, alice).unwrap();
+        corrupt_tkt.set_u32(sf::TICKET_SEQUENCE, 1).unwrap();
+        corrupt_tkt.set_u64(sf::OWNER_NODE, 99).unwrap();
+        view_err
+            .raw_insert(Keylet::ticket(&alice, 1).key, &corrupt_tkt)
+            .unwrap();
+
+        let pre_drops = view_err.header().drops;
+        let mut err_raw = STArray::new();
+        err_raw
+            .push(sf::RAW_TRANSACTION, make_inner_acct_set(0, Some(1)))
+            .unwrap();
+        err_raw
+            .push(sf::RAW_TRANSACTION, make_inner_acct_set(3, None))
+            .unwrap();
+        let mut err_batch = STObject::new();
+        err_batch
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Batch.as_u16())
+            .unwrap();
+        err_batch
+            .set_u32(sf::FLAGS, TF_ALL_OR_NOTHING | TF_FULLY_CANONICAL_SIG)
+            .unwrap();
+        err_batch.set_account(sf::ACCOUNT, alice).unwrap();
+        err_batch.set_u32(sf::SEQUENCE, 2).unwrap();
+        err_batch
+            .set_amount(sf::FEE, STAmount::xrp(50).unwrap())
+            .unwrap();
+        err_batch
+            .set_array(sf::RAW_TRANSACTIONS, err_raw)
+            .unwrap();
+        sign_transaction(&mut err_batch, &apk.0, ask.as_secret_key()).unwrap();
+
+        assert!(engine
+            .apply(&mut view_err, &err_batch, ApplyFlags::NONE)
+            .is_err());
+        let alice_after = read_account(&view_err, &alice).unwrap().unwrap();
+        assert_eq!(alice_after.get_u32(&sf::SEQUENCE), Some(2));
+        assert_eq!(
+            alice_after.get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(100_000_000).unwrap())
+        );
+        assert_eq!(view_err.header().drops, pre_drops);
     }
 }

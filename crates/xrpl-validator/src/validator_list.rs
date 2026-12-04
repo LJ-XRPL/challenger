@@ -247,9 +247,16 @@ impl ValidatorList {
             return false;
         };
         if Some(m.master) == self.pinned && m.signing.is_none() {
-            self.publisher = Some(m);
-            self.listed.clear();
-            return true;
+            if self
+                .publisher
+                .as_ref()
+                .is_none_or(|pub_m| m.sequence > pub_m.sequence)
+            {
+                self.publisher = Some(m);
+                self.listed.clear();
+                return true;
+            }
+            return false;
         }
         (static_keys.contains(&m.master) || self.listed.contains(&m.master))
             && self.apply_manifest(m)
@@ -336,5 +343,32 @@ mod tests {
         assert!(vl.listed.is_empty());
         assert_eq!(vl.expires, 0);
         assert!(vl.keys(&[], 1_000).is_empty());
+    }
+
+    #[test]
+    fn peer_publisher_revocation_requires_strictly_higher_sequence() {
+        let seed = Seed::from_passphrase("vl-pub-rev");
+        let (pub_master, sec_master) = seed.derive_node_keypair(KeyType::Ed25519).unwrap();
+        let (val_pk, _) = Seed::from_passphrase("vl-listed-val")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let rev_bytes =
+            crate::ops::keys::build_signed_manifest(KeyType::Ed25519, &pub_master, &sec_master, None, u32::MAX, None)
+                .unwrap();
+
+        let mut vl = ValidatorList::new(Some(pub_master));
+        vl.listed.insert(val_pk);
+        vl.expires = 2_000;
+
+        // First revocation from None -> accepted, clears listed
+        assert!(vl.ingest_peer_manifest(&rev_bytes, &[]));
+        assert!(vl.listed.is_empty());
+        assert_eq!(vl.publisher.unwrap().sequence, u32::MAX);
+
+        // Replayed revocation with equal sequence (u32::MAX <= u32::MAX) -> rejected (returns false)
+        vl.listed.insert(val_pk);
+        assert!(!vl.ingest_peer_manifest(&rev_bytes, &[]));
+        assert!(vl.listed.contains(&val_pk));
     }
 }

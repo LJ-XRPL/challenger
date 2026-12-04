@@ -171,8 +171,7 @@ fn wide_to_number(total: WideTotal) -> Result<Number, ()> {
     if total.m == 0 {
         return Ok(Number::ZERO);
     }
-    let m = i64::try_from(total.m).map_err(|_| ())?;
-    Number::new(m, total.e).map_err(|_| ())
+    Number::from_i128_with_exp(total.m as i128, total.e, RoundingMode::Downward).map_err(|_| ())
 }
 
 fn shares_from_assets(
@@ -183,7 +182,11 @@ fn shares_from_assets(
     let share_id = vault.get_h192(&sf::SHARE_MPT_ID).ok_or(TER::TecInternal)?.0;
     let scale = i32::from(vault.get_u8(&sf::SCALE).unwrap_or(0));
     let total = assets_total(vault).map_err(|_| TER::TecInternal)?;
+    let outstanding = issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
     if total.is_zero() {
+        if outstanding != 0 {
+            return Err(TER::TecPrecisionLoss);
+        }
         let shares_n = Number::new(
             i64::try_from(assets.mantissa()).map_err(|_| TER::TecPathDry)?,
             i32::from(assets.exponent()) + scale,
@@ -261,7 +264,11 @@ fn assets_from_shares(
     let asset = vault_asset(vault).map_err(|_| TER::TecInternal)?;
     let scale = i32::from(vault.get_u8(&sf::SCALE).unwrap_or(0));
     let total = assets_total(vault).map_err(|_| TER::TecInternal)?;
+    let outstanding = issuance.get_u64(&sf::OUTSTANDING_AMOUNT).unwrap_or(0);
     if total.is_zero() {
+        if outstanding != 0 {
+            return Ok(STAmount::zero_for_issue(asset));
+        }
         let n = Number::new(
             i64::try_from(shares.mantissa()).map_err(|_| TER::TecPathDry)?,
             i32::from(shares.exponent()) - scale,

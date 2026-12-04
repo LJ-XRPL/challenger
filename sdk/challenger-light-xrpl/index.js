@@ -18,11 +18,323 @@ export const VERIFIED_COMMANDS = new Set([
 
 const VALIDATED_READ_COMMANDS = new Set(["ledger", "account_info", "ledger_entry", "tx"]);
 const RPC_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_FEE_DROPS = 2_000_000n; // 2 XRP ceiling matching xrpl.js default maxFeeXRP
+const DEFAULT_LEDGER_OFFSET = 20;
+const FEE_SETTINGS_INDEX = "4BC50C9B0D8515D3EAAE1E74B29A95804346C491EE1A95BF25E4AAB854A6A652";
+const FEE_DROP_FIELDS = ["base_fee", "minimum_fee", "median_fee", "open_ledger_fee"];
+
+const TARGET_BOUND_PROPS = new Set([
+  "on",
+  "once",
+  "off",
+  "addListener",
+  "removeListener",
+  "removeAllListeners",
+  "prependListener",
+  "prependOnceListener",
+  "emit",
+  "listeners",
+  "rawListeners",
+  "listenerCount",
+  "eventNames",
+  "setMaxListeners",
+  "getMaxListeners",
+  "connection",
+]);
+
+const RECEIVER_BOUND_RPC_HELPERS = new Set([
+  "autofill",
+  "submitAndWait",
+  "getBalances",
+  "getOrderbook",
+  "getLedgerIndex",
+  "prepareTransaction",
+  "fundWallet",
+]);
 
 function isVerifiedResult(cmd, result) {
   if (!result || typeof result !== "object" || result.status !== "success") return false;
-  if (VALIDATED_READ_COMMANDS.has(cmd)) return result.validated === true;
-  return true;
+  if (!VALIDATED_READ_COMMANDS.has(cmd)) return false;
+  return (
+    result.validated === true &&
+    result.challenger_proof?.verified_locally === true &&
+    result.challenger_proof?.quorum_validated === true
+  );
+}
+
+function annotateVerification(cmd, result) {
+  if (!result || typeof result !== "object") return;
+  result._challenger_verified = isVerifiedResult(cmd, result);
+  if (cmd === "tx") {
+    result._challenger_tx_succeeded = result.meta?.TransactionResult === "tesSUCCESS";
+  }
+}
+
+function resolveMaxFeeDrops(override, defaultMax) {
+  if (override === undefined) return defaultMax;
+  const val = typeof override === "bigint" ? override : BigInt(override);
+  if (val < 0n) {
+    throw new Error(`Invalid maxFeeDrops: expected non-negative drops (got ${override})`);
+  }
+  return val;
+}
+
+function validateAutofilledFee(originalTxOrHadFee, preparedTx, maxFeeDrops) {
+  const hadExplicitFee =
+    typeof originalTxOrHadFee === "boolean"
+      ? originalTxOrHadFee
+      : originalTxOrHadFee && typeof originalTxOrHadFee === "object"
+        ? originalTxOrHadFee.Fee != null
+        : true;
+  if (!hadExplicitFee && preparedTx && preparedTx.Fee !== undefined) {
+    const feeRaw = String(preparedTx.Fee).trim();
+    if (!/^\d+$/.test(feeRaw) || BigInt(feeRaw) > maxFeeDrops) {
+      throw new Error(
+        `Autofilled Fee (${preparedTx.Fee} drops) exceeds maxFeeDrops (${maxFeeDrops})`
+      );
+    }
+  }
+}
+
+function parseAutofillArgs(signersCountOrOpts, maybeOpts) {
+  if (signersCountOrOpts && typeof signersCountOrOpts === "object") {
+    return {
+      signersCount: signersCountOrOpts.signersCount,
+      opts: signersCountOrOpts,
+    };
+  }
+  return {
+    signersCount: signersCountOrOpts,
+    opts: maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {},
+  };
+}
+
+function clampFallbackFeeResult(result, maxFeeDrops) {
+  if (!result || typeof result !== "object" || !result.drops || typeof result.drops !== "object") {
+    return;
+  }
+  for (const field of FEE_DROP_FIELDS) {
+    if (result.drops[field] === undefined) continue;
+    const raw = String(result.drops[field]).trim();
+    if (!/^\d+$/.test(raw)) {
+      throw new Error(`Invalid fallback fee.${field}: expected non-negative integer drops`);
+    }
+    const drops = BigInt(raw);
+    if (drops > maxFeeDrops) {
+      result.drops[field] = String(maxFeeDrops);
+      result._challenger_fee_clamped = true;
+    }
+  }
+}
+
+function clampFallbackServerInfoResult(result, maxFeeDrops) {
+  if (!result || typeof result !== "object" || !result.info || typeof result.info !== "object") {
+    return;
+  }
+  const info = result.info;
+  const maxDropsNum = Number(maxFeeDrops);
+  const maxFeeXrp = maxDropsNum / 1_000_000;
+  let baseDrops = 10;
+
+  if (info.validated_ledger && typeof info.validated_ledger === "object") {
+    const vl = info.validated_ledger;
+    if (vl.base_fee_xrp !== undefined) {
+      const baseFeeXrp = Number(vl.base_fee_xrp);
+      if (!Number.isFinite(baseFeeXrp) || baseFeeXrp < 0) {
+        throw new Error(
+          `Invalid fallback server_info.validated_ledger.base_fee_xrp: ${vl.base_fee_xrp}`
+        );
+      }
+      const baseFeeDrops = Math.ceil(baseFeeXrp * 1_000_000);
+      if (baseFeeXrp > maxFeeXrp || BigInt(baseFeeDrops) > maxFeeDrops) {
+        vl.base_fee_xrp = maxFeeXrp;
+        baseDrops = maxDropsNum;
+        result._challenger_fee_clamped = true;
+      } else {
+        baseDrops = baseFeeXrp * 1_000_000;
+      }
+    }
+  }
+
+  if (info.load_factor !== undefined) {
+    const loadFactor = Number(info.load_factor);
+    if (!Number.isFinite(loadFactor) || loadFactor < 0) {
+      throw new Error(`Invalid fallback server_info.load_factor: ${info.load_factor}`);
+    }
+    const effectiveBase = baseDrops > 0 ? baseDrops : 1;
+    if (effectiveBase * loadFactor > maxDropsNum) {
+      const clampedFactor = maxDropsNum / effectiveBase;
+      info.load_factor = clampedFactor >= 1 ? Math.floor(clampedFactor) : clampedFactor;
+      result._challenger_fee_clamped = true;
+    }
+  }
+}
+
+function clampFallbackServerStateResult(result, maxFeeDrops) {
+  if (!result || typeof result !== "object" || !result.state || typeof result.state !== "object") {
+    return;
+  }
+  const state = result.state;
+  const maxDropsNum = Number(maxFeeDrops);
+  let baseDrops = 10;
+
+  if (state.validated_ledger && typeof state.validated_ledger === "object") {
+    const vl = state.validated_ledger;
+    for (const field of ["base_fee", "reserve_inc"]) {
+      if (vl[field] === undefined) continue;
+      const orig = vl[field];
+      const raw = String(orig).trim();
+      if (!/^\d+$/.test(raw)) {
+        throw new Error(
+          `Invalid fallback server_state.validated_ledger.${field}: expected non-negative integer drops`
+        );
+      }
+      const drops = BigInt(raw);
+      if (drops > maxFeeDrops) {
+        vl[field] = typeof orig === "number" ? maxDropsNum : String(maxFeeDrops);
+        result._challenger_fee_clamped = true;
+      }
+    }
+    if (vl.base_fee !== undefined) {
+      baseDrops = Number(vl.base_fee);
+    }
+  }
+
+  if (state.load_factor !== undefined) {
+    const loadFactor = Number(state.load_factor);
+    const loadBase = state.load_base !== undefined ? Number(state.load_base) : 256;
+    if (!Number.isFinite(loadFactor) || loadFactor < 0 || !Number.isFinite(loadBase) || loadBase <= 0) {
+      throw new Error("Invalid fallback server_state load_factor/load_base");
+    }
+    const effectiveBase = baseDrops > 0 ? baseDrops : 1;
+    if (effectiveBase * (loadFactor / loadBase) > maxDropsNum) {
+      state.load_factor = Math.floor((maxDropsNum * loadBase) / effectiveBase);
+      result._challenger_fee_clamped = true;
+    }
+  }
+}
+
+function parseFeeSettingsDrops(node, dropsField, legacyField, legacyIsHex = false) {
+  if (node[dropsField] != null) {
+    const raw = String(node[dropsField]).trim();
+    if (!/^\d+$/.test(raw)) {
+      throw new Error(`Invalid FeeSettings.${dropsField}: ${node[dropsField]}`);
+    }
+    return BigInt(raw);
+  }
+  if (node[legacyField] != null) {
+    if (typeof node[legacyField] === "number") {
+      if (!Number.isInteger(node[legacyField]) || node[legacyField] < 0) {
+        throw new Error(`Invalid FeeSettings.${legacyField}: ${node[legacyField]}`);
+      }
+      return BigInt(node[legacyField]);
+    }
+    const raw = String(node[legacyField]).trim();
+    if (legacyIsHex) {
+      if (/^0x[0-9a-f]+$/i.test(raw)) {
+        return BigInt(raw);
+      }
+      if (/^[0-9a-f]{16}$/i.test(raw) || (/^[0-9a-f]+$/i.test(raw) && /[a-f]/i.test(raw))) {
+        return BigInt(`0x${raw}`);
+      }
+    }
+    if (/^\d+$/.test(raw)) {
+      return BigInt(raw);
+    }
+    throw new Error(`Invalid FeeSettings.${legacyField}: ${node[legacyField]}`);
+  }
+  return null;
+}
+
+async function strictAutofill(client, tx, signersCount) {
+  const prepared = { ...tx };
+  const needFee = prepared.Fee == null;
+  const needSequence = prepared.Sequence == null && prepared.TicketSequence == null;
+  const needLastLedger = prepared.LastLedgerSequence === undefined;
+
+  if (needSequence && !prepared.Account) {
+    throw new Error("Cannot autofill Sequence without tx.Account");
+  }
+
+  const [feeRes, acctRes, ledgerRes] = await Promise.all([
+    needFee
+      ? client.request({
+          command: "ledger_entry",
+          index: FEE_SETTINGS_INDEX,
+          ledger_index: "validated",
+        })
+      : null,
+    needSequence
+      ? client.request({
+          command: "account_info",
+          account: prepared.Account,
+          ledger_index: "validated",
+        })
+      : null,
+    needLastLedger
+      ? client.request({
+          command: "ledger",
+          ledger_index: "validated",
+        })
+      : null,
+  ]);
+
+  if (needFee) {
+    if (feeRes?.result?.error) {
+      throw new Error(feeRes.result.error_message || feeRes.result.error);
+    }
+    if (feeRes?.result?._challenger_verified !== true || !feeRes?.result?.node) {
+      throw new Error("Refusing unverified FeeSettings ledger_entry in strict autofill");
+    }
+    const node = feeRes.result.node;
+    const baseFeeDrops = parseFeeSettingsDrops(node, "BaseFeeDrops", "BaseFee", true);
+    if (baseFeeDrops === null) {
+      throw new Error("Verified FeeSettings ledger_entry missing BaseFeeDrops/BaseFee");
+    }
+    const reserveIncDrops = parseFeeSettingsDrops(
+      node,
+      "ReserveIncrementDrops",
+      "ReserveIncrement",
+      false
+    );
+    const signers = Number.isInteger(signersCount) && signersCount > 0 ? BigInt(signersCount) : 0n;
+    const isHighFeeTx =
+      prepared.TransactionType === "AccountDelete" || prepared.TransactionType === "AMMCreate";
+    const feeDrops =
+      isHighFeeTx && reserveIncDrops !== null
+        ? reserveIncDrops + baseFeeDrops * signers
+        : baseFeeDrops * (1n + signers);
+    prepared.Fee = String(feeDrops);
+  }
+
+  if (needSequence) {
+    if (acctRes?.result?.error) {
+      throw new Error(acctRes.result.error_message || acctRes.result.error);
+    }
+    if (acctRes?.result?._challenger_verified !== true || !acctRes?.result?.account_data) {
+      throw new Error("Refusing unverified account_info response in strict autofill");
+    }
+    if (acctRes.result.account_data.Sequence === undefined) {
+      throw new Error("Verified account_info response missing account_data.Sequence");
+    }
+    prepared.Sequence = Number(acctRes.result.account_data.Sequence);
+  }
+
+  if (needLastLedger) {
+    if (ledgerRes?.result?.error) {
+      throw new Error(ledgerRes.result.error_message || ledgerRes.result.error);
+    }
+    if (ledgerRes?.result?._challenger_verified !== true) {
+      throw new Error("Refusing unverified ledger response in strict autofill");
+    }
+    const ledgerSeq = Number(ledgerRes.result.ledger_index);
+    if (!Number.isInteger(ledgerSeq) || ledgerSeq <= 0) {
+      throw new Error("Verified ledger response missing valid ledger_index");
+    }
+    prepared.LastLedgerSequence = ledgerSeq + DEFAULT_LEDGER_OFFSET;
+  }
+
+  return prepared;
 }
 
 function timeoutSignal() {
@@ -47,8 +359,24 @@ export class LocalLightRpcTransport {
     if (!res.ok) {
       throw new Error(`challenger-light health check failed: HTTP ${res.status}`);
     }
+    const health = await res.json();
+    const isChallengerDaemon =
+      Boolean(health) &&
+      typeof health === "object" &&
+      health.status === "ok" &&
+      (health.trust_model === "zero-trust-local" ||
+        "unl_validators" in health ||
+        "quorum_required" in health ||
+        "verified_tip_seq" in health ||
+        health.service === "challenger-light");
+    if (!isChallengerDaemon) {
+      this._connected = false;
+      throw new Error(
+        "challenger-light health check failed: endpoint is not a Challenger Light daemon"
+      );
+    }
     this._connected = true;
-    return res.json();
+    return health;
   }
 
   disconnect() {
@@ -78,7 +406,7 @@ export class LocalLightRpcTransport {
     }
     const json = await res.json();
     if (json && json.result && typeof json.result === "object") {
-      json.result._challenger_verified = isVerifiedResult(command, json.result);
+      annotateVerification(command, json.result);
     }
     return json;
   }
@@ -99,8 +427,20 @@ export function createVerifiedClient(options = {}) {
     options.lightClient || new LocalLightRpcTransport(options.localRpc || "http://127.0.0.1:5005", options.fetch);
   const fallback = options.fallbackClient || null;
   const strict = Boolean(options.strict);
+  const maxFeeDrops = resolveMaxFeeDrops(options.maxFeeDrops, DEFAULT_MAX_FEE_DROPS);
 
   return {
+    feeCushion:
+      typeof options.feeCushion === "number"
+        ? options.feeCushion
+        : typeof fallback?.feeCushion === "number"
+          ? fallback.feeCushion
+          : 1.2,
+    maxFeeXRP:
+      options.maxFeeXRP ??
+      fallback?.maxFeeXRP ??
+      String(Number(maxFeeDrops) / 1_000_000),
+
     async connect() {
       const tasks = [transport.connect()];
       if (fallback && typeof fallback.connect === "function" && !fallback.isConnected?.()) {
@@ -127,7 +467,10 @@ export function createVerifiedClient(options = {}) {
       if (VERIFIED_COMMANDS.has(cmd)) {
         const res = await transport.request(req);
         if (res && res.result && typeof res.result === "object") {
-          res.result._challenger_verified = isVerifiedResult(cmd, res.result);
+          annotateVerification(cmd, res.result);
+          if (cmd === "server_info") {
+            clampFallbackServerInfoResult(res.result, maxFeeDrops);
+          }
         }
         return res;
       }
@@ -140,14 +483,35 @@ export function createVerifiedClient(options = {}) {
       const res = await fallback.request(req);
       if (res && res.result && typeof res.result === "object") {
         res.result._challenger_verified = false;
+        if (cmd === "fee") {
+          clampFallbackFeeResult(res.result, maxFeeDrops);
+        } else if (cmd === "server_info") {
+          clampFallbackServerInfoResult(res.result, maxFeeDrops);
+        } else if (cmd === "server_state") {
+          clampFallbackServerStateResult(res.result, maxFeeDrops);
+        }
       }
       return res;
     },
 
-    async getXrpBalance(address) {
-      const res = await this.request({ command: "account_info", account: address });
-      if (res.result?.error) {
+    async getLedgerIndex() {
+      const res = await this.request({ command: "ledger", ledger_index: "validated" });
+      if (res?.result?.error) {
         throw new Error(res.result.error_message || res.result.error);
+      }
+      return Number(res.result.ledger_index);
+    },
+
+    async getXrpBalance(address, opts = {}) {
+      const req = { command: "account_info", account: address };
+      if (opts?.ledger_index !== undefined) req.ledger_index = opts.ledger_index;
+      if (opts?.ledger_hash !== undefined) req.ledger_hash = opts.ledger_hash;
+      const res = await this.request(req);
+      if (res?.result?.error) {
+        throw new Error(res.result.error_message || res.result.error);
+      }
+      if (res?.result?._challenger_verified !== true) {
+        throw new Error("Refusing unverified account_info response in getXrpBalance()");
       }
       const drops = BigInt(res.result.account_data.Balance || "0");
       const whole = drops / 1_000_000n;
@@ -155,8 +519,189 @@ export function createVerifiedClient(options = {}) {
       return frac ? `${whole}.${frac}` : `${whole}`;
     },
 
-    async submit(txBlob) {
-      return this.request({ command: "submit", tx_blob: txBlob });
+    async autofill(tx, signersCountOrOpts, maybeOpts, ...restArgs) {
+      const { signersCount, opts } = parseAutofillArgs(signersCountOrOpts, maybeOpts);
+      const effectiveMaxFeeDrops = resolveMaxFeeDrops(opts.maxFeeDrops, maxFeeDrops);
+      const hadExplicitFee = tx != null && typeof tx === "object" && tx.Fee != null;
+      const sponsorSignersCount =
+        typeof maybeOpts === "number" ? maybeOpts : opts.sponsorSignersCount;
+      let prepared;
+      if (strict || !fallback || typeof fallback.autofill !== "function") {
+        prepared = await strictAutofill(this, tx, signersCount);
+      } else if (sponsorSignersCount !== undefined) {
+        prepared = await fallback.autofill.call(
+          this,
+          tx,
+          signersCount,
+          sponsorSignersCount,
+          ...restArgs
+        );
+      } else {
+        prepared = await fallback.autofill.call(this, tx, signersCount);
+      }
+      validateAutofilledFee(hadExplicitFee, prepared, effectiveMaxFeeDrops);
+      return prepared;
+    },
+
+    async prepareTransaction(tx, signersCountOrOpts, maybeOpts, ...restArgs) {
+      const { signersCount, opts } = parseAutofillArgs(signersCountOrOpts, maybeOpts);
+      const effectiveMaxFeeDrops = resolveMaxFeeDrops(opts.maxFeeDrops, maxFeeDrops);
+      const hadExplicitFee = tx != null && typeof tx === "object" && tx.Fee != null;
+      const sponsorSignersCount =
+        typeof maybeOpts === "number" ? maybeOpts : opts.sponsorSignersCount;
+      if (!strict && fallback && typeof fallback.prepareTransaction === "function") {
+        const prepared =
+          sponsorSignersCount !== undefined
+            ? await fallback.prepareTransaction.call(
+                this,
+                tx,
+                signersCount,
+                sponsorSignersCount,
+                ...restArgs
+              )
+            : await fallback.prepareTransaction.call(this, tx, signersCount);
+        validateAutofilledFee(hadExplicitFee, prepared, effectiveMaxFeeDrops);
+        return prepared;
+      }
+      return this.autofill(tx, signersCount, opts, ...restArgs);
+    },
+
+    async submit(txOrBlob, opts = {}) {
+      if (typeof txOrBlob === "string") {
+        return this.request({ command: "submit", tx_blob: txOrBlob });
+      }
+      if (txOrBlob && typeof txOrBlob === "object") {
+        if (!opts?.wallet || typeof opts.wallet.sign !== "function") {
+          throw new Error(
+            "Submitting a transaction object requires opts.wallet with local .sign() (Challenger Light never transmits private keys)"
+          );
+        }
+        const effectiveMaxFeeDrops = resolveMaxFeeDrops(opts.maxFeeDrops, maxFeeDrops);
+        let prepared = { ...txOrBlob };
+        if (!prepared.Account && (opts.wallet.classicAddress || opts.wallet.address)) {
+          prepared.Account = opts.wallet.classicAddress || opts.wallet.address;
+        }
+        if (opts.autofill !== false) {
+          prepared = await this.autofill(prepared, opts.signersCount, {
+            maxFeeDrops: effectiveMaxFeeDrops,
+          });
+        }
+        validateAutofilledFee(txOrBlob, prepared, effectiveMaxFeeDrops);
+        const signed = opts.wallet.sign(prepared, opts.multisign);
+        const txBlob = typeof signed === "string" ? signed : signed?.tx_blob;
+        if (!txBlob || typeof txBlob !== "string") {
+          throw new Error("opts.wallet.sign() did not return a signed tx_blob");
+        }
+        return this.request({ command: "submit", tx_blob: txBlob });
+      }
+      throw new Error("submit() requires a signed tx_blob hex string or transaction object");
+    },
+
+    async submitAndWait(txOrBlob, opts = {}) {
+      const effectiveMaxFeeDrops = resolveMaxFeeDrops(opts?.maxFeeDrops, maxFeeDrops);
+      let txInput = txOrBlob;
+      let submitOpts = opts;
+      if (txOrBlob && typeof txOrBlob === "object" && opts?.autofill !== false) {
+        let prepared = { ...txOrBlob };
+        if (!prepared.Account && (opts?.wallet?.classicAddress || opts?.wallet?.address)) {
+          prepared.Account = opts.wallet.classicAddress || opts.wallet.address;
+        }
+        prepared = await this.autofill(prepared, opts?.signersCount, {
+          maxFeeDrops: effectiveMaxFeeDrops,
+        });
+        validateAutofilledFee(txOrBlob, prepared, effectiveMaxFeeDrops);
+        txInput = prepared;
+        submitOpts = { ...opts, autofill: false };
+      }
+      if (fallback && typeof fallback.submitAndWait === "function") {
+        return fallback.submitAndWait.call(this, txInput, submitOpts);
+      }
+      if (txInput && typeof txInput === "object") {
+        if (!submitOpts?.wallet || typeof submitOpts.wallet.sign !== "function") {
+          throw new Error(
+            "submitAndWait() with a transaction object requires opts.wallet with local .sign()"
+          );
+        }
+        const signed = submitOpts.wallet.sign(txInput, submitOpts.multisign);
+        const txBlob = typeof signed === "string" ? signed : signed?.tx_blob;
+        const txHash = typeof signed === "object" ? signed?.hash : undefined;
+        if (!txBlob || typeof txBlob !== "string") {
+          throw new Error("opts.wallet.sign() did not return a signed tx_blob");
+        }
+        const submitRes = await this.request({ command: "submit", tx_blob: txBlob });
+        const hash =
+          txHash || submitRes?.result?.tx_json?.hash || submitRes?.result?.tx_hash;
+        if (!hash) {
+          return submitRes;
+        }
+        const lastLedger = Number(txInput.LastLedgerSequence);
+        const startLedger = await this.getLedgerIndex().catch(() => null);
+        while (true) {
+          let txRes = null;
+          try {
+            txRes = await this.request({ command: "tx", transaction: hash });
+          } catch {
+            txRes = null;
+          }
+          if (txRes?.result?.validated === true) {
+            return txRes;
+          }
+          if (Number.isInteger(lastLedger) && lastLedger > 0) {
+            const currentLedger = await this.getLedgerIndex();
+            if (currentLedger > lastLedger) {
+              // Before declaring definite failure, check explicit ledgers in [startLedger..=lastLedger]
+              // and/or verified account_info Sequence so a limited search window or withheld proof
+              // can never mislead callers into double-paying.
+              if (Number.isInteger(startLedger) && startLedger > 0 && lastLedger - startLedger <= 32) {
+                for (let seq = startLedger; seq <= lastLedger; seq++) {
+                  try {
+                    const explicitRes = await this.request({
+                      command: "tx",
+                      transaction: hash,
+                      ledger_index: seq,
+                    });
+                    if (explicitRes?.result?.validated === true) {
+                      return explicitRes;
+                    }
+                  } catch {
+                    // Ledger not cached or proof unavailable; fall through to Sequence check.
+                  }
+                }
+              }
+              const txSeq = Number(txInput.Sequence);
+              const isTicketTx = txInput.TicketSequence != null && Number(txInput.TicketSequence) > 0;
+              if (!isTicketTx && txInput.Account && Number.isInteger(txSeq) && txSeq > 0) {
+                try {
+                  const acctRes = await this.request({
+                    command: "account_info",
+                    account: txInput.Account,
+                    ledger_index: "validated",
+                  });
+                  const currentSeq = Number(acctRes?.result?.account_data?.Sequence);
+                  if (Number.isInteger(currentSeq) && currentSeq <= txSeq) {
+                    throw new Error(
+                      `Transaction ${hash} was not validated before LastLedgerSequence ${lastLedger} (verified Sequence ${currentSeq} <= ${txSeq})`
+                    );
+                  }
+                } catch (err) {
+                  if (err?.message?.includes("was not validated before LastLedgerSequence")) {
+                    throw err;
+                  }
+                }
+              }
+              const unknownErr = new Error(
+                `OutcomeUnknown: Transaction ${hash} was not confirmed in the searched window before LastLedgerSequence ${lastLedger}; do not blindly retry with a new Sequence without verifying account state`
+              );
+              unknownErr.code = "OutcomeUnknown";
+              throw unknownErr;
+            }
+          } else {
+            return txRes;
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+      return this.submit(txInput, submitOpts);
     },
   };
 }
@@ -165,9 +710,9 @@ export function createVerifiedClient(options = {}) {
  * Drop-in wrapper around an existing `xrpl.js` `Client`.
  *
  * Returns a Proxy that transparently intercepts `request()`, `connect()`, `disconnect()`,
- * `getXrpBalance()`, and `submit()` so verified methods execute locally through Challenger Light
- * while all other `xrpl.js` methods (`autofill`, `book_offers`, `account_tx`, events) continue
- * to work seamlessly.
+ * `getXrpBalance()`, `autofill()`, `prepareTransaction()`, `submit()`, `submitAndWait()`,
+ * and `xrpl.Client` RPC helpers so verified reads execute locally through Challenger Light
+ * while EventEmitter/socket internals remain bound to the underlying `xrpl.js` `Client`.
  */
 export function wrapXrplClient(xrplClient, options = {}) {
   const verified = createVerifiedClient({
@@ -181,11 +726,24 @@ export function wrapXrplClient(xrplClient, options = {}) {
       if (prop === "connect") return verified.connect.bind(verified);
       if (prop === "disconnect") return verified.disconnect.bind(verified);
       if (prop === "isConnected") return verified.isConnected.bind(verified);
-      if (prop === "getXrpBalance") return verified.getXrpBalance.bind(verified);
-      if (prop === "submit") return verified.submit.bind(verified);
       if (prop === "relaysStatus") return verified.relaysStatus.bind(verified);
-      const val = Reflect.get(target, prop, receiver);
-      return typeof val === "function" ? val.bind(target) : val;
+      if (prop === "getLedgerIndex") return (...args) => verified.getLedgerIndex.apply(receiver, args);
+      if (prop === "getXrpBalance") return (...args) => verified.getXrpBalance.apply(receiver, args);
+      if (prop === "autofill") return (...args) => verified.autofill.apply(receiver, args);
+      if (prop === "prepareTransaction") {
+        return (...args) => verified.prepareTransaction.apply(receiver, args);
+      }
+      if (prop === "submit") return (...args) => verified.submit.apply(receiver, args);
+      if (prop === "submitAndWait") return (...args) => verified.submitAndWait.apply(receiver, args);
+      if (TARGET_BOUND_PROPS.has(prop)) {
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      }
+      const val = Reflect.get(target, prop, target);
+      if (typeof val === "function") {
+        return RECEIVER_BOUND_RPC_HELPERS.has(prop) ? val.bind(receiver) : val.bind(target);
+      }
+      return val;
     },
   });
 }

@@ -55,14 +55,32 @@ impl RpcClient {
             Some(idx) => (&rest[..idx], rest[idx..].to_owned()),
             None => (rest, "/".to_owned()),
         };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => {
-                let port = p
-                    .parse::<u16>()
-                    .map_err(|_| RpcClientError::InvalidUrl(trimmed.to_owned()))?;
-                (h.to_owned(), port)
+        let (host, port) = if let Some(rest_v6) = host_port.strip_prefix('[') {
+            let (v6_host, after_bracket) = rest_v6
+                .split_once(']')
+                .ok_or_else(|| RpcClientError::InvalidUrl(trimmed.to_owned()))?;
+            if v6_host.is_empty() {
+                return Err(RpcClientError::InvalidUrl(trimmed.to_owned()));
             }
-            None => (host_port.to_owned(), 80),
+            let port = if after_bracket.is_empty() {
+                80
+            } else if let Some(p) = after_bracket.strip_prefix(':') {
+                p.parse::<u16>()
+                    .map_err(|_| RpcClientError::InvalidUrl(trimmed.to_owned()))?
+            } else {
+                return Err(RpcClientError::InvalidUrl(trimmed.to_owned()));
+            };
+            (v6_host.to_owned(), port)
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((h, p)) => {
+                    let port = p
+                        .parse::<u16>()
+                        .map_err(|_| RpcClientError::InvalidUrl(trimmed.to_owned()))?;
+                    (h.to_owned(), port)
+                }
+                None => (host_port.to_owned(), 80),
+            }
         };
         if host.is_empty() {
             return Err(RpcClientError::InvalidUrl(trimmed.to_owned()));
@@ -73,6 +91,15 @@ impl RpcClient {
             path,
             url: trimmed.to_owned(),
         })
+    }
+
+    /// Returns the HTTP `Host` header value, bracketing IPv6 literals per RFC 3986.
+    fn host_header(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 
     /// Returns the configured RPC URL string.
@@ -106,10 +133,9 @@ impl RpcClient {
         let body = serde_json::to_vec(&payload)
             .map_err(|e| RpcClientError::Protocol(format!("serialize request: {e}")))?;
         let req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.path,
-            self.host,
-            self.port,
+            self.host_header(),
             body.len()
         );
         let mut stream = std::net::TcpStream::connect((self.host.as_str(), self.port))?;
@@ -138,10 +164,9 @@ impl RpcClient {
         let mut stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
         let _ = stream.set_nodelay(true);
         let req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.path,
-            self.host,
-            self.port,
+            self.host_header(),
             body.len()
         );
         stream.write_all(req.as_bytes()).await?;
@@ -227,4 +252,34 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, RpcClientError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bracketed_ipv6_urls_and_formats_host_header() {
+        let c = RpcClient::new("http://[::1]:5005/rpc").unwrap();
+        assert_eq!(c.host, "::1");
+        assert_eq!(c.port, 5005);
+        assert_eq!(c.path, "/rpc");
+        assert_eq!(c.host_header(), "[::1]:5005");
+
+        let c_default = RpcClient::new("http://[::1]").unwrap();
+        assert_eq!(c_default.host, "::1");
+        assert_eq!(c_default.port, 80);
+        assert_eq!(c_default.path, "/");
+        assert_eq!(c_default.host_header(), "[::1]:80");
+
+        let c_v4 = RpcClient::new("http://127.0.0.1:5005").unwrap();
+        assert_eq!(c_v4.host, "127.0.0.1");
+        assert_eq!(c_v4.port, 5005);
+        assert_eq!(c_v4.host_header(), "127.0.0.1:5005");
+
+        assert!(RpcClient::new("http://[::1").is_err());
+        assert!(RpcClient::new("http://[]:5005").is_err());
+        assert!(RpcClient::new("http://[::1]:notaport").is_err());
+        assert!(RpcClient::new("http://[::1]junk").is_err());
+    }
 }

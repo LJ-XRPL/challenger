@@ -792,6 +792,11 @@ impl DecimalNumber {
             m /= 10;
             exp += 1;
         }
+        if exp < 0 {
+            sticky |= last_dropped != 0;
+            last_dropped = 0;
+            exp = 0;
+        }
 
         while exp > 0 {
             m = m.checked_mul(10).ok_or(CodecError::AmountOverflow)?;
@@ -2468,5 +2473,81 @@ mod tests {
             .div(&den, Some(Issue::iou(usd, issuer).unwrap()))
             .unwrap();
         assert_eq!(res, STAmount::iou(100, 0, usd, issuer).unwrap());
+    }
+
+    #[test]
+    fn small_mantissa_to_integral_rounds_fractional_digits_properly() {
+        // 6_000_000_000_000_000 * 10^-17 == 0.06
+        let zero_point_zero_six = DecimalNumber {
+            negative: false,
+            mantissa: 6_000_000_000_000_000,
+            exponent: -17,
+        };
+        assert_eq!(
+            zero_point_zero_six
+                .to_integral_u64(u64::MAX, RoundingMode::ToNearest)
+                .unwrap(),
+            (0, false)
+        );
+        assert_eq!(
+            zero_point_zero_six
+                .to_integral_u64(u64::MAX, RoundingMode::TowardsZero)
+                .unwrap(),
+            (0, false)
+        );
+        assert_eq!(
+            zero_point_zero_six
+                .to_integral_u64(u64::MAX, RoundingMode::Downward)
+                .unwrap(),
+            (0, false)
+        );
+        assert_eq!(
+            zero_point_zero_six
+                .to_integral_u64(u64::MAX, RoundingMode::Upward)
+                .unwrap(),
+            (1, false)
+        );
+
+        let neg_zero_point_zero_six = DecimalNumber {
+            negative: true,
+            ..zero_point_zero_six
+        };
+        assert_eq!(
+            neg_zero_point_zero_six
+                .to_integral_u64(u64::MAX, RoundingMode::ToNearest)
+                .unwrap(),
+            (0, false)
+        );
+        assert_eq!(
+            neg_zero_point_zero_six
+                .to_integral_u64(u64::MAX, RoundingMode::Downward)
+                .unwrap(),
+            (1, true)
+        );
+
+        // 6_000_000_000_000_000 * 10^-16 == 0.6
+        let zero_point_six = DecimalNumber {
+            negative: false,
+            mantissa: 6_000_000_000_000_000,
+            exponent: -16,
+        };
+        assert_eq!(
+            zero_point_six
+                .to_integral_u64(u64::MAX, RoundingMode::ToNearest)
+                .unwrap(),
+            (1, false)
+        );
+        assert_eq!(
+            zero_point_six
+                .to_integral_u64(u64::MAX, RoundingMode::TowardsZero)
+                .unwrap(),
+            (0, false)
+        );
+        assert_eq!(
+            zero_point_six
+                .to_integral_u64(u64::MAX, RoundingMode::Upward)
+                .unwrap(),
+            (1, false)
+        );
     }
 }

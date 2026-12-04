@@ -459,6 +459,9 @@ fn verify_single_tx_sig(tx: &STObject, rules: &Rules) -> Result<bool, CodecError
 
 /// Verifies transaction signatures in preflight (supports PQ `ML-DSA-44` when `Quantum` is enabled).
 pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rules) -> TER {
+    let Some(spk) = tx.get_vl(&sf::SIGNING_PUB_KEY) else {
+        return TER::TemMalformed;
+    };
     if (tx.flags() & TF_INNER_BATCH_TXN) != 0 {
         if !rules.enabled(&feature_ids::BATCH_V1_1) {
             return TER::TemInvalidFlag;
@@ -466,10 +469,7 @@ pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rule
         if !flags.contains(ApplyFlags::BATCH) {
             return TER::TemInvalidInnerBatch;
         }
-        if tx.contains(&sf::TXN_SIGNATURE)
-            || !tx.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]).is_empty()
-            || tx.contains(&sf::SIGNERS)
-        {
+        if tx.contains(&sf::TXN_SIGNATURE) || !spk.is_empty() || tx.contains(&sf::SIGNERS) {
             return TER::TemInvalidFlag;
         }
         return TER::TesSuccess;
@@ -479,7 +479,6 @@ pub fn check_preflight_signatures(tx: &STObject, flags: ApplyFlags, rules: &Rule
         return check_simulate_keys(tx);
     }
 
-    let spk = tx.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]);
     if !spk.is_empty() {
         if tx.contains(&sf::SIGNERS) {
             return TER::TemInvalid;
@@ -693,18 +692,17 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
         return TER::TemInvalid;
     }
     if !pseudo || ctx.tx.contains(&sf::NETWORK_ID) {
-        if let Some(node_nid) = ctx.network_id {
-            let tx_nid = ctx.tx.get_u32(&sf::NETWORK_ID);
-            if node_nid <= 1024 {
-                if tx_nid.is_some() {
-                    return TER::TelNetworkIdMakesTxNonCanonical;
-                }
-            } else {
-                match tx_nid {
-                    None => return TER::TelRequiresNetworkId,
-                    Some(n) if n != node_nid => return TER::TelWrongNetwork,
-                    Some(_) => {}
-                }
+        let node_nid = ctx.network_id.unwrap_or(0);
+        let tx_nid = ctx.tx.get_u32(&sf::NETWORK_ID);
+        if node_nid <= 1024 {
+            if tx_nid.is_some() || ctx.tx.contains(&sf::NETWORK_ID) {
+                return TER::TelNetworkIdMakesTxNonCanonical;
+            }
+        } else {
+            match tx_nid {
+                None => return TER::TelRequiresNetworkId,
+                Some(n) if n != node_nid => return TER::TelWrongNetwork,
+                Some(_) => {}
             }
         }
     }
@@ -760,13 +758,16 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
             Some(STAmount::Xrp { drops, negative }) if !negative && drops <= K_MAX_NATIVE_N => {}
             _ => return TER::TemBadFee,
         }
-        if let Some(pk) = ctx.tx.get_vl(&sf::SIGNING_PUB_KEY) {
-            if !pk.is_empty() && signing_pubkey_account_id(pk, ctx.rules).is_none() {
-                return TER::TemBadSignature;
-            }
+        let Some(pk) = ctx.tx.get_vl(&sf::SIGNING_PUB_KEY) else {
+            return TER::TemMalformed;
+        };
+        if !pk.is_empty() && signing_pubkey_account_id(pk, ctx.rules).is_none() {
+            return TER::TemBadSignature;
         }
-        let is_ticket = ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0) == 0
-            && ctx.tx.contains(&sf::TICKET_SEQUENCE);
+        let Some(seq) = ctx.tx.get_u32(&sf::SEQUENCE) else {
+            return TER::TemMalformed;
+        };
+        let is_ticket = seq == 0 && ctx.tx.contains(&sf::TICKET_SEQUENCE);
         if is_ticket && ctx.tx.contains(&sf::ACCOUNT_TXN_ID) {
             return TER::TemInvalid;
         }
@@ -809,7 +810,9 @@ pub fn check_seq_proxy(view: &dyn ReadView, tx: &STObject) -> Result<TER, TxEngi
         return Ok(TER::TerNoAccount);
     };
     let a_seq = sle.get_u32(&sf::SEQUENCE).unwrap_or(0);
-    let t_seq = tx.get_u32(&sf::SEQUENCE).unwrap_or(0);
+    let Some(t_seq) = tx.get_u32(&sf::SEQUENCE) else {
+        return Ok(TER::TemMalformed);
+    };
 
     if let Some(ticket_seq) = tx.get_u32(&sf::TICKET_SEQUENCE) {
         if t_seq != 0 {
@@ -825,6 +828,8 @@ pub fn check_seq_proxy(view: &dyn ReadView, tx: &STObject) -> Result<TER, TxEngi
         return Ok(TER::TerPreSeq);
     } else if a_seq > t_seq {
         return Ok(TER::TefPastSeq);
+    } else if a_seq.checked_add(1).is_none() {
+        return Ok(TER::TefMaxLedger);
     }
 
     Ok(TER::TesSuccess)
@@ -1210,7 +1215,10 @@ fn consume_seq_proxy_and_pay_fee(
 
     if !tx.contains(&sf::TICKET_SEQUENCE) {
         let cur_seq = sle.get_u32(&sf::SEQUENCE).unwrap_or(0);
-        sle.set_u32(sf::SEQUENCE, cur_seq.saturating_add(1))?;
+        let next_seq = cur_seq.checked_add(1).ok_or_else(|| {
+            TxEngineError::CorruptLedgerState("AccountRoot.Sequence exhausted at u32::MAX".into())
+        })?;
+        sle.set_u32(sf::SEQUENCE, next_seq)?;
     }
 
     let pre_fee_balance = match sle.get_amount(&sf::BALANCE) {
@@ -1280,9 +1288,8 @@ fn delete_persistent_offer(
     view: &mut dyn ApplyView,
     offer_key: Hash256,
     offer_sle: STObject,
-) -> Result<(), TxEngineError> {
-    let _ = offer_delete(view, offer_key, offer_sle)?;
-    Ok(())
+) -> Result<TER, TxEngineError> {
+    offer_delete(view, offer_key, offer_sle)
 }
 
 fn collect_deleted_credentials(sandbox: &Sandbox<'_>) -> Vec<Hash256> {
@@ -1666,7 +1673,16 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         }
 
         for (offer_key, offer_sle) in persistent_offers {
-            delete_persistent_offer(&mut sandbox, offer_key, offer_sle)?;
+            let del_ter = delete_persistent_offer(&mut sandbox, offer_key, offer_sle)?;
+            if !del_ter.is_tes_success() {
+                sandbox.discard();
+                return Ok(ApplyResult {
+                    ter: del_ter,
+                    applied: false,
+                    meta: None,
+                    tx_id,
+                });
+            }
         }
         if !persistent_credentials.is_empty() {
             remove_expired_credentials(&mut sandbox, &persistent_credentials)?;
@@ -2205,5 +2221,313 @@ mod tests {
             check_sign(&view, &tx2, ApplyFlags::DRY_RUN).unwrap(),
             TER::TesSuccess
         );
+    }
+
+    #[test]
+    fn default_engine_enforces_mainnet_network_id_zero() {
+        use crate::tx::TransactionEngine;
+
+        let (apk, ask) = Seed::from_passphrase("mainnet_nid_alice")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let alice = apk.0.account_id();
+        let mut view = OpenView::genesis(Rules::mainnet_defaults(), FeeSettings::default(), false);
+        view.raw_insert(
+            Keylet::account(&alice).key,
+            &create_account_root(alice, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+
+        let engine = TransactionEngine::new();
+
+        // 1. Tx carrying sf::NETWORK_ID = 21337 is rejected by default engine (NetworkID = 0).
+        let mut bad_tx = STObject::new();
+        bad_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        bad_tx.set_account(sf::ACCOUNT, alice).unwrap();
+        bad_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        bad_tx.set_u32(sf::NETWORK_ID, 21337).unwrap();
+        bad_tx
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        sign_transaction(&mut bad_tx, &apk.0, ask.as_secret_key()).unwrap();
+
+        let res_bad = engine.apply(&mut view, &bad_tx, ApplyFlags::NONE).unwrap();
+        assert_eq!(res_bad.ter, TER::TelNetworkIdMakesTxNonCanonical);
+        assert!(!res_bad.applied);
+
+        // 2. Standard Mainnet tx without sf::NETWORK_ID succeeds.
+        let mut ok_tx = STObject::new();
+        ok_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        ok_tx.set_account(sf::ACCOUNT, alice).unwrap();
+        ok_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        ok_tx
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        sign_transaction(&mut ok_tx, &apk.0, ask.as_secret_key()).unwrap();
+
+        let res_ok = engine.apply(&mut view, &ok_tx, ApplyFlags::NONE).unwrap();
+        assert_eq!(res_ok.ter, TER::TesSuccess);
+        assert!(res_ok.applied);
+    }
+
+    #[test]
+    fn required_signing_pub_key_and_sequence_fields_and_u32_max_seq_guard() {
+        use crate::tx::{preflight_tx, TransactionEngine};
+
+        let (apk, ask) = Seed::from_passphrase("lof09_alice")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let (bpk, _bsk) = Seed::from_passphrase("lof09_bob")
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap();
+        let alice = apk.0.account_id();
+        let bob = bpk.0.account_id();
+        let rules = Rules::mainnet_defaults();
+
+        // 1. Missing SigningPubKey -> TemMalformed (even in DRY_RUN or multisign).
+        let mut no_spk = STObject::new();
+        no_spk
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        no_spk.set_account(sf::ACCOUNT, alice).unwrap();
+        no_spk.set_u32(sf::SEQUENCE, 1).unwrap();
+        no_spk
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        assert_eq!(
+            preflight_tx(&rules, &no_spk, ApplyFlags::DRY_RUN, None, None),
+            TER::TemMalformed
+        );
+        assert_eq!(
+            check_preflight_signatures(&no_spk, ApplyFlags::NONE, &rules),
+            TER::TemMalformed
+        );
+
+        // 2. Missing Sequence -> TemMalformed (even with TicketSequence present).
+        let mut no_seq = STObject::new();
+        no_seq
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
+            .unwrap();
+        no_seq.set_account(sf::ACCOUNT, alice).unwrap();
+        no_seq.set_u32(sf::TICKET_SEQUENCE, 1).unwrap();
+        no_seq
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        no_seq.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
+        assert_eq!(
+            preflight_tx(&rules, &no_seq, ApplyFlags::DRY_RUN, None, None),
+            TER::TemMalformed
+        );
+
+        // 3. Sequence == u32::MAX without TicketSequence rejected with TefMaxLedger (no replay!);
+        //    with a valid Ticket (Sequence: 0, TicketSequence: u32::MAX - 1), succeeds!
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+        let mut alice_sle = create_account_root(alice, 100_000_000, u32::MAX).unwrap();
+        alice_sle.set_u32(sf::OWNER_COUNT, 1).unwrap();
+        alice_sle.set_u32(sf::TICKET_COUNT, 1).unwrap();
+        view.raw_insert(Keylet::account(&alice).key, &alice_sle)
+            .unwrap();
+        view.raw_insert(
+            Keylet::account(&bob).key,
+            &create_account_root(bob, 50_000_000, 1).unwrap(),
+        )
+        .unwrap();
+
+        let tkt_k = Keylet::ticket(&alice, u32::MAX - 1);
+        // Insert owner dir + ticket via a committed Sandbox.
+        {
+            let mut sb = Sandbox::new(&view, ApplyFlags::NONE);
+            let page = crate::directory::owner_dir_add(&mut sb, &alice, tkt_k.key)
+                .unwrap()
+                .unwrap();
+            let mut tkt_sle = STObject::new();
+            tkt_sle
+                .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Ticket.as_u16())
+                .unwrap();
+            tkt_sle.set_u32(sf::FLAGS, 0).unwrap();
+            tkt_sle.set_account(sf::ACCOUNT, alice).unwrap();
+            tkt_sle
+                .set_u32(sf::TICKET_SEQUENCE, u32::MAX - 1)
+                .unwrap();
+            tkt_sle.set_u64(sf::OWNER_NODE, page).unwrap();
+            sb.insert(tkt_k.key, tkt_sle).unwrap();
+            sb.into_commit()
+                .apply_to_open_view(&mut view, &no_seq, Hash256::ZERO, TER::TesSuccess, None)
+                .unwrap();
+        }
+
+        let engine = TransactionEngine::new();
+        let mut pay_seq_max = STObject::new();
+        pay_seq_max
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        pay_seq_max.set_account(sf::ACCOUNT, alice).unwrap();
+        pay_seq_max.set_account(sf::DESTINATION, bob).unwrap();
+        pay_seq_max.set_u32(sf::SEQUENCE, u32::MAX).unwrap();
+        pay_seq_max
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        pay_seq_max
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        sign_transaction(&mut pay_seq_max, &apk.0, ask.as_secret_key()).unwrap();
+
+        let res_max = engine
+            .apply(&mut view, &pay_seq_max, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res_max.ter, TER::TefMaxLedger);
+        assert!(!res_max.applied);
+        assert_eq!(
+            read_account(&view, &bob)
+                .unwrap()
+                .unwrap()
+                .get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(50_000_000).unwrap())
+        );
+
+        let mut pay_ticket = STObject::new();
+        pay_ticket
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        pay_ticket.set_account(sf::ACCOUNT, alice).unwrap();
+        pay_ticket.set_account(sf::DESTINATION, bob).unwrap();
+        pay_ticket.set_u32(sf::SEQUENCE, 0).unwrap();
+        pay_ticket
+            .set_u32(sf::TICKET_SEQUENCE, u32::MAX - 1)
+            .unwrap();
+        pay_ticket
+            .set_amount(sf::AMOUNT, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        pay_ticket
+            .set_amount(sf::FEE, STAmount::xrp(10).unwrap())
+            .unwrap();
+        sign_transaction(&mut pay_ticket, &apk.0, ask.as_secret_key()).unwrap();
+
+        let res_tkt = engine
+            .apply(&mut view, &pay_ticket, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(res_tkt.ter, TER::TesSuccess);
+        assert!(res_tkt.applied);
+        assert_eq!(
+            read_account(&view, &bob)
+                .unwrap()
+                .unwrap()
+                .get_amount(&sf::BALANCE),
+            Some(STAmount::xrp(51_000_000).unwrap())
+        );
+    }
+
+    #[test]
+    fn dex_offer_delete_tef_bad_ledger_propagates_and_discards_sandbox() {
+        use crate::directory::{dir_add, owner_dir_add};
+        use crate::flags::{LSF_DEFAULT_RIPPLE, TF_FILL_OR_KILL};
+        use crate::tx::flow::Quality;
+
+        let make_kp = |b: u8| {
+            let (pk, sk) = Seed::from_bytes([b; 16])
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap();
+            let id = pk.account_id();
+            (pk, sk, id)
+        };
+        let (_iss_pk, _iss_sk, issuer) = make_kp(110);
+        let (_mkr_pk, _mkr_sk, maker) = make_kp(111);
+        let (tkr_pk, tkr_sk, taker) = make_kp(112);
+
+        let rules = Rules::from_ids([feature_ids::ENFORCE_INVARIANTS, feature_ids::FLOW_CROSS]);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+        let mut iss_sle = create_account_root(issuer, 100_000_000, 1).unwrap();
+        iss_sle.set_u32(sf::FLAGS, LSF_DEFAULT_RIPPLE).unwrap();
+        view.raw_insert(Keylet::account(&issuer).key, &iss_sle)
+            .unwrap();
+        view.raw_insert(
+            Keylet::account(&maker).key,
+            &create_account_root(maker, 100_000_000, 2).unwrap(),
+        )
+        .unwrap();
+        view.raw_insert(
+            Keylet::account(&taker).key,
+            &create_account_root(taker, 100_000_000, 1).unwrap(),
+        )
+        .unwrap();
+
+        // Create an unfunded maker offer (maker has 0 USD, selling 10 USD for 10 XRP)
+        // whose owner dir entry exists, AND whose book dir points to a bogus BookNode so
+        // `offer_delete` unlinks owner dir first and then fails with `TefBadLedger`.
+        let usd = xrpl_codec::Currency::from_iso("USD").unwrap();
+        let taker_pays = STAmount::xrp(10_000_000).unwrap();
+        let taker_gets = STAmount::iou_from_u64(10, 0, false, usd, issuer).unwrap();
+        let offer_k = Keylet::offer(&maker, 1);
+        let q = Quality::from_amounts(&taker_gets, &taker_pays).0;
+        let book_dir = Keylet::quality(
+            &Keylet::book(&taker_pays.issue(), &taker_gets.issue(), None),
+            q,
+        );
+
+        let mut sb = Sandbox::new(&view, ApplyFlags::NONE);
+        let owner_node = owner_dir_add(&mut sb, &maker, offer_k.key).unwrap().unwrap();
+        let _book_node = dir_add(&mut sb, true, &book_dir, offer_k.key, |root| {
+            root.set_u64(sf::EXCHANGE_RATE, q)?;
+            root.set_h160(
+                sf::TAKER_PAYS_CURRENCY,
+                xrpl_codec::Hash160(xrpl_codec::Currency::XRP.0),
+            )?;
+            root.set_h160(sf::TAKER_PAYS_ISSUER, xrpl_codec::Hash160(AccountId::ZERO.0))?;
+            root.set_h160(sf::TAKER_GETS_CURRENCY, xrpl_codec::Hash160(usd.0))?;
+            root.set_h160(sf::TAKER_GETS_ISSUER, xrpl_codec::Hash160(issuer.0))?;
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+
+        let mut offer_sle = STObject::new();
+        offer_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+            .unwrap();
+        offer_sle.set_account(sf::ACCOUNT, maker).unwrap();
+        offer_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        offer_sle.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+        offer_sle.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+        offer_sle.set_u64(sf::OWNER_NODE, owner_node).unwrap();
+        offer_sle.set_h256(sf::BOOK_DIRECTORY, book_dir.key).unwrap();
+        // Corrupt BookNode to page 99 so `offer_delete` unlinks owner dir then returns TefBadLedger!
+        offer_sle.set_u64(sf::BOOK_NODE, 99).unwrap();
+        sb.insert(offer_k.key, offer_sle).unwrap();
+
+        let dummy_tx = STObject::new();
+        sb.into_commit()
+            .apply_to_open_view(&mut view, &dummy_tx, Hash256::ZERO, TER::TesSuccess, None)
+            .unwrap();
+
+        // Taker submits a crossing FoK OfferCreate (selling 10 XRP for 10 USD).
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, taker).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_u32(sf::FLAGS, TF_FILL_OR_KILL).unwrap();
+        tx.set_amount(sf::TAKER_PAYS, taker_gets).unwrap();
+        tx.set_amount(sf::TAKER_GETS, taker_pays).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        sign_transaction(&mut tx, &tkr_pk.0, tkr_sk.as_secret_key()).unwrap();
+
+        let res = crate::apply_transaction(&mut view, tx, ApplyFlags::NONE).unwrap();
+        assert_eq!(res.ter, TER::TefBadLedger);
+        assert!(!res.applied);
+
+        // Sandbox must have been discarded: offer and its owner-dir link must remain intact.
+        assert!(view.read(&offer_k).unwrap().is_some());
+        let owner_dir = view
+            .read(&Keylet::owner_dir(&maker))
+            .unwrap()
+            .expect("maker owner dir must not be partially unlinked");
+        assert!(owner_dir
+            .get_vector256(&sf::INDEXES)
+            .unwrap()
+            .contains(&offer_k.key));
     }
 }

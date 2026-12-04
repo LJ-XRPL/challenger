@@ -30,6 +30,9 @@ impl From<xrpl_light_core::LightError> for FfiLightError {
             xrpl_light_core::LightError::Encoding(msg) => Self::Encoding { msg },
             xrpl_light_core::LightError::Verification(msg) => Self::Verification { msg },
             xrpl_light_core::LightError::NotReady(msg) => Self::NotReady { msg },
+            xrpl_light_core::LightError::LedgerNotQuorumValidated(h) => Self::Verification {
+                msg: format!("ledger {} has not reached 80% UNL quorum", hex::encode(h)),
+            },
         }
     }
 }

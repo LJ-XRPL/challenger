@@ -172,29 +172,48 @@ pub(crate) fn check_new_object_reserve_with_delta(
     sponsor: Option<&AccountId>,
     owner_delta: i32,
 ) -> Result<TER, TxEngineError> {
+    check_new_object_reserve_in_view(
+        ctx.view,
+        ctx.tx,
+        ctx.pre_fee_balance,
+        owner,
+        sponsor,
+        owner_delta,
+    )
+}
+
+/// `checkReserve` evaluated against an arbitrary [`ReadView`] (e.g. a [`PaymentSandbox`]).
+pub(crate) fn check_new_object_reserve_in_view(
+    view: &dyn ReadView,
+    tx: &STObject,
+    pre_fee_balance: u64,
+    owner: &STObject,
+    sponsor: Option<&AccountId>,
+    owner_delta: i32,
+) -> Result<TER, TxEngineError> {
     use crate::helpers::account_reserve_read;
 
     let enough = if let Some(sponsor) = sponsor {
-        let Some(sponsor_sle) = ctx.view.read(&Keylet::account(sponsor))? else {
+        let Some(sponsor_sle) = view.read(&Keylet::account(sponsor))? else {
             return Ok(TER::TecInternal);
         };
         let account = owner
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
-        match ctx.view.read(&Keylet::sponsorship(sponsor, &account))? {
+        match view.read(&Keylet::sponsorship(sponsor, &account))? {
             Some(agreement)
                 if i64::from(agreement.get_u32(&sf::REMAINING_OWNER_COUNT).unwrap_or(0))
                     < i64::from(owner_delta) =>
             {
                 return Ok(TER::TecInsufficientReserve);
             }
-            None if !ctx.tx.contains(&sf::SPONSOR_SIGNATURE) => return Ok(TER::TecInternal),
+            None if !tx.contains(&sf::SPONSOR_SIGNATURE) => return Ok(TER::TecInternal),
             _ => {}
         }
         i128::from(xrp_field(&sponsor_sle, &sf::BALANCE).unwrap_or(0))
-            >= i128::from(sponsor_account_reserve(ctx.view, &sponsor_sle, owner_delta))
+            >= i128::from(sponsor_account_reserve(view, &sponsor_sle, owner_delta))
     } else {
-        ctx.pre_fee_balance >= account_reserve_read(ctx.view, owner, owner_delta)
+        pre_fee_balance >= account_reserve_read(view, owner, owner_delta)
     };
     Ok(if enough {
         TER::TesSuccess
@@ -849,7 +868,9 @@ mod tests {
             tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet.as_u16())
                 .unwrap();
             tx.set_account(sf::ACCOUNT, sender.id).unwrap();
+            tx.set_u32(sf::SEQUENCE, 1).unwrap();
             tx.set_amount(sf::FEE, xrp(BASE_FEE)).unwrap();
+            tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
             if let Some(sponsor) = sponsor {
                 tx.set_account(sf::SPONSOR, sponsor).unwrap();
             }
@@ -878,7 +899,9 @@ mod tests {
         tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::DIDDelete.as_u16())
             .unwrap();
         tx.set_account(sf::ACCOUNT, sender.id).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
         tx.set_amount(sf::FEE, xrp(BASE_FEE)).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, vec![]).unwrap();
         tx.set_account(sf::SPONSOR, sponsor.id).unwrap();
         tx.set_u32(sf::SPONSOR_FLAGS, 2).unwrap();
         assert_eq!(
@@ -2226,5 +2249,215 @@ mod tests {
             "escrow bytecode"
         );
         assert_eq!(owner_count(&view, &owner), 0);
+    }
+
+    #[test]
+    fn sponsored_reserve_check_cash_creates_mptoken_holding() {
+        use crate::flags::TF_MPT_CAN_TRANSFER;
+
+        let (issuer, sender, recipient, sponsor) = (acct(21), acct(22), acct(23), acct(24));
+        let mut r = rules(true);
+        r.enable(feature_ids::MP_TOKENS_V1);
+        r.enable(feature_ids::MP_TOKENS_V2);
+        let start = 100 * XRP;
+        let mut view = ledger(
+            r,
+            &[
+                (&issuer, start),
+                (&sender, start),
+                (&recipient, start),
+                (&sponsor, start),
+            ],
+        );
+
+        // 1. Issuer creates transferable MPTokenIssuance at sequence 1.
+        let mpt_id = Keylet::make_mpt_id(1, &issuer.id);
+        let iss_k = Keylet::mptoken_issuance(&mpt_id);
+        let mut iss_create = reserve_tx(TransactionType::MPTokenIssuanceCreate);
+        iss_create.set_u32(sf::FLAGS, TF_MPT_CAN_TRANSFER).unwrap();
+        assert_eq!(
+            submit(&mut view, &issuer, iss_create, BASE_FEE),
+            TER::TesSuccess
+        );
+
+        // 2. Sender opts in and receives 1,000 MPT, then creates a Check for recipient.
+        let mut auth = reserve_tx(TransactionType::MPTokenAuthorize);
+        auth.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(mpt_id))
+            .unwrap();
+        assert_eq!(submit(&mut view, &sender, auth, BASE_FEE), TER::TesSuccess);
+
+        let mut fund = reserve_tx(TransactionType::Payment);
+        fund.set_account(sf::DESTINATION, sender.id).unwrap();
+        fund.set_amount(sf::AMOUNT, STAmount::mpt(1_000, false, mpt_id).unwrap())
+            .unwrap();
+        assert_eq!(submit(&mut view, &issuer, fund, BASE_FEE), TER::TesSuccess);
+
+        let sender_seq = account(&view, &sender).get_u32(&sf::SEQUENCE).unwrap();
+        let check_k = Keylet::check_entry(&sender.id, sender_seq);
+        let mut chk_create = reserve_tx(TransactionType::CheckCreate);
+        chk_create
+            .set_account(sf::DESTINATION, recipient.id)
+            .unwrap();
+        chk_create
+            .set_amount(sf::SEND_MAX, STAmount::mpt(500, false, mpt_id).unwrap())
+            .unwrap();
+        assert_eq!(
+            submit(&mut view, &sender, chk_create, BASE_FEE),
+            TER::TesSuccess
+        );
+
+        // 3. Clamp recipient below 1-object reserve; unsponsored CheckCash fails TecInsufficientReserve.
+        let base_reserve = view.fees().reserve_base_drops as i64;
+        force_balance(&mut view, &recipient, base_reserve + BASE_FEE);
+        let mut cash_plain = reserve_tx(TransactionType::CheckCash);
+        cash_plain.set_h256(sf::CHECK_ID, check_k.key).unwrap();
+        cash_plain
+            .set_amount(sf::AMOUNT, STAmount::mpt(500, false, mpt_id).unwrap())
+            .unwrap();
+        assert_eq!(
+            submit(&mut view, &recipient, cash_plain.clone(), BASE_FEE),
+            TER::TecInsufficientReserve
+        );
+
+        // 4. Grant reserve sponsorship from sponsor -> recipient; verify sponsor reserve check first.
+        grant_reserve(&mut view, &sponsor, &recipient);
+        let sponsor_req = view.fees().account_reserve(2, 1) as i64; // agreement + recipient MPToken
+        force_balance(&mut view, &recipient, base_reserve + BASE_FEE);
+        force_balance(&mut view, &sponsor, sponsor_req - 1);
+        let cash_sponsored = with_reserve_sponsor(cash_plain, &sponsor);
+        assert_eq!(
+            submit(&mut view, &recipient, cash_sponsored.clone(), BASE_FEE),
+            TER::TecInsufficientReserve
+        );
+
+        // 5. Fund sponsor to exact reserve requirement; sponsored CheckCash creates sponsored MPToken!
+        force_balance(&mut view, &recipient, base_reserve + BASE_FEE);
+        force_balance(&mut view, &sponsor, sponsor_req);
+        assert_eq!(
+            submit(&mut view, &recipient, cash_sponsored, BASE_FEE),
+            TER::TesSuccess
+        );
+        let tok_k = Keylet::mptoken(&iss_k.key, &recipient.id);
+        let tok_sle = view.read(&tok_k).unwrap().unwrap();
+        assert_eq!(tok_sle.get_account(&sf::SPONSOR), Some(sponsor.id));
+        assert_eq!(tok_sle.get_u64(&sf::MPT_AMOUNT), Some(500));
+        assert_object_reserve_counts(&view, &recipient, &sponsor, Some(1));
+    }
+
+    #[test]
+    fn amm_pool_trustline_delete_releases_side_sponsor() {
+        use crate::directory::owner_dir_add;
+        use crate::flags::{ApplyFlags, LSF_AMM_NODE, LSF_HIGH_RESERVE, LSF_LOW_RESERVE};
+        use crate::view::Sandbox;
+        use xrpl_codec::Issue;
+
+        let (issuer, amm_acct, sponsor) = (acct(31), acct(32), acct(33));
+        let mut r = rules(true);
+        r.enable(feature_ids::AMM);
+        let mut view = ledger_with_mode(
+            r,
+            &[
+                (&issuer, 100 * XRP),
+                (&amm_acct, 100 * XRP),
+                (&sponsor, 100 * XRP),
+            ],
+            false,
+        );
+        grant_reserve(&mut view, &sponsor, &amm_acct);
+
+        // Seed an AMM pool trustline (`LSF_AMM_NODE`) whose AMM side reserve is sponsored by `sponsor`.
+        let usd = xrpl_codec::Currency::from_iso("USD").unwrap();
+        let asset2 = Issue::Iou {
+            currency: usd,
+            issuer: issuer.id,
+        };
+        let (low, high) = if issuer.id < amm_acct.id {
+            (issuer.id, amm_acct.id)
+        } else {
+            (amm_acct.id, issuer.id)
+        };
+        let amm_is_low = low == amm_acct.id;
+        let rs_k = Keylet::ripple_state(&low, &high, &usd);
+        let amm_k = Keylet::amm(&Issue::Xrp, &asset2);
+
+        let mut sb = Sandbox::new(&view, ApplyFlags::NONE);
+        let low_node = owner_dir_add(&mut sb, &low, rs_k.key).unwrap().unwrap();
+        let high_node = owner_dir_add(&mut sb, &high, rs_k.key).unwrap().unwrap();
+
+        let mut rs = STObject::new();
+        rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs.set_u32(
+            sf::FLAGS,
+            LSF_AMM_NODE
+                | if amm_is_low {
+                    LSF_LOW_RESERVE
+                } else {
+                    LSF_HIGH_RESERVE
+                },
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::LOW_LIMIT,
+            STAmount::iou_from_u64(0, 0, false, usd, low).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::HIGH_LIMIT,
+            STAmount::iou_from_u64(0, 0, false, usd, high).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::BALANCE,
+            STAmount::iou_from_u64(0, 0, false, usd, AccountId::NO_ACCOUNT).unwrap(),
+        )
+        .unwrap();
+        rs.set_u64(sf::LOW_NODE, low_node).unwrap();
+        rs.set_u64(sf::HIGH_NODE, high_node).unwrap();
+        rs.set_account(
+            if amm_is_low {
+                sf::LOW_SPONSOR
+            } else {
+                sf::HIGH_SPONSOR
+            },
+            sponsor.id,
+        )
+        .unwrap();
+        sb.insert(rs_k.key, rs).unwrap();
+        hold_reserve(&mut sb, &amm_acct, &sponsor, 1);
+
+        // Seed minimal AMM SLE + AMM pseudo-account marker.
+        let mut amm_sle = STObject::new();
+        amm_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Amm.as_u16())
+            .unwrap();
+        amm_sle.set_account(sf::ACCOUNT, amm_acct.id).unwrap();
+        sb.insert(amm_k.key, amm_sle.clone()).unwrap();
+
+        let mut amm_root = sb.peek(&Keylet::account(&amm_acct.id)).unwrap().unwrap();
+        amm_root.set_h256(sf::AMMID, amm_k.key).unwrap();
+        sb.update(Keylet::account(&amm_acct.id).key, amm_root)
+            .unwrap();
+
+        assert_eq!(
+            crate::tx::amm::delete_amm_account(&mut sb, &amm_sle, &amm_k, &Issue::Xrp, &asset2)
+                .unwrap(),
+            TER::TesSuccess
+        );
+        let dummy = reserve_tx(TransactionType::AccountSet);
+        sb.into_commit()
+            .apply_to_open_view(
+                &mut view,
+                &dummy,
+                xrpl_crypto::Hash256::ZERO,
+                TER::TesSuccess,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            account(&view, &sponsor).get_u32(&sf::SPONSORING_OWNER_COUNT),
+            None
+        );
+        assert!(read_account(&view, &amm_acct.id).unwrap().is_none());
     }
 }

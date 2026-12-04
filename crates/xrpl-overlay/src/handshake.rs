@@ -1012,6 +1012,11 @@ fn verify_peer_headers(
         .ok_or_else(|| OverlayError::Handshake("missing Public-Key header".to_owned()))?;
     let public_key = NodePublicKey::from_base58(pk_str.trim())
         .map_err(|e| OverlayError::Handshake(format!("invalid Public-Key `{pk_str}`: {e}")))?;
+    if public_key.key_type() != KeyType::Secp256k1 {
+        return Err(OverlayError::Handshake(
+            "peer Public-Key must be secp256k1".to_owned(),
+        ));
+    }
 
     let sig_str = get_header(headers, "session-signature")
         .ok_or_else(|| OverlayError::Handshake("missing Session-Signature header".to_owned()))?;
@@ -1587,7 +1592,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inbound_handshake_accepts_ed25519_peer_and_rejects_bad_ed25519_sig() {
+    async fn inbound_handshake_rejects_ed25519_peer_public_key() {
         use xrpl_crypto::Seed;
 
         let (pk_client, sk_client) = Seed::from_passphrase("ed25519-peer-client")
@@ -1628,29 +1633,9 @@ mod tests {
         let (mut cs, mut ss) = tokio::io::duplex(4096);
         cs.write_all(req.as_bytes()).await.unwrap();
         cs.flush().await.unwrap();
-        let outcome = perform_inbound_handshake(&mut ss, addr_a, addr_b, &server_cfg)
-            .await
-            .unwrap();
-        assert_eq!(outcome.peer.public_key, pk_client);
-
-        let mut bad_bytes = ed_sig.as_bytes().to_vec();
-        bad_bytes[0] ^= 0xFF;
-        let bad_sig_b64 = encode_base64(&bad_bytes);
-        let bad_req = format!(
-            "GET / HTTP/1.1\r\n\
-             Upgrade: XRPL/2.2\r\n\
-             Connection: Upgrade\r\n\
-             Connect-As: Peer\r\n\
-             Public-Key: {pk_client}\r\n\
-             Session-Signature: {bad_sig_b64}\r\n\
-             Network-Time: {now}\r\n\r\n"
-        );
-        let (mut cs2, mut ss2) = tokio::io::duplex(4096);
-        cs2.write_all(bad_req.as_bytes()).await.unwrap();
-        cs2.flush().await.unwrap();
         assert!(matches!(
-            perform_inbound_handshake(&mut ss2, addr_a, addr_b, &server_cfg).await,
-            Err(OverlayError::Handshake(_))
+            perform_inbound_handshake(&mut ss, addr_a, addr_b, &server_cfg).await,
+            Err(OverlayError::Handshake(ref m)) if m.contains("secp256k1")
         ));
     }
 

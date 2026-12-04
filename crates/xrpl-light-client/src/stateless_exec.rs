@@ -15,8 +15,8 @@ use xrpl_codec::{sf, LedgerEntryType, STObject};
 use xrpl_crypto::Hash256;
 use xrpl_shamap::{DecodedNode, LedgerHeader, SHAMap, SHAMapKind, SHAMapNodeID, SparseSHAMap};
 use xrpl_tx_engine::{
-    apply_transaction, ApplyFlags, FeeSettings, Keylet, LazyStateProvider, OpenView, ReadView,
-    Rules, TxEngineError,
+    is_flag_ledger, update_negative_unl, ApplyFlags, FeeSettings, Keylet, LazyStateProvider,
+    OpenView, ReadView, Rules, TransactionEngine, TxEngineError,
 };
 
 /// Pluggable witness fetcher used by [`SparseStateProvider`] to pull `LiAsNode` proofs
@@ -183,7 +183,7 @@ impl<F: WitnessFetcher> LazyStateProvider for SparseStateProvider<F> {
     }
 
     fn succ(&self, key: &Hash256, limit: Option<&Hash256>) -> Option<Hash256> {
-        for _ in 0..64 {
+        for _ in 0..130 {
             let step = {
                 let guard = self.sparse.lock().expect("sparse lock poisoned");
                 guard.succ(key.as_bytes(), limit.map(Hash256::as_bytes))
@@ -209,7 +209,7 @@ impl<F: WitnessFetcher> LazyStateProvider for SparseStateProvider<F> {
                 }
             }
         }
-        self.set_sticky_error("succ witness traversal exceeded 64 iterations".to_owned());
+        self.set_sticky_error("succ witness traversal exceeded 130 iterations".to_owned());
         None
     }
 }
@@ -237,6 +237,7 @@ pub fn execute_stateless_ledger<F: WitnessFetcher + 'static>(
     close_time: u32,
     close_time_resolution: u8,
     close_flags: u8,
+    network_id: Option<u32>,
     txs: &[Vec<u8>],
     fetcher: F,
 ) -> Result<StatelessExecReport, String> {
@@ -281,12 +282,26 @@ pub fn execute_stateless_ledger<F: WitnessFetcher + 'static>(
 
     update_skip_list(&mut view, parent_header)?;
 
+    if is_flag_ledger(view.seq()) {
+        update_negative_unl(&mut view)
+            .map_err(|e| format!("flag ledger negative UNL update failed: {e}"))?;
+    }
+    if let Some(err) = provider.sticky_error() {
+        return Err(err);
+    }
+
+    let mut engine = TransactionEngine::new();
+    if let Some(nid) = network_id {
+        engine = engine.with_network_id(nid);
+    }
+
     let mut tx_applied = 0usize;
     let mut tx_failed = 0usize;
     for raw_tx in txs {
         let tx_obj = STObject::from_bytes(raw_tx)
             .map_err(|e| format!("failed to decode transaction STObject: {e}"))?;
-        let res = apply_transaction(&mut view, tx_obj, ApplyFlags::NONE)
+        let res = engine
+            .apply(&mut view, &tx_obj, ApplyFlags::NONE)
             .map_err(|e| format!("tx execution error: {e}"))?;
         if res.applied {
             tx_applied += 1;
@@ -586,23 +601,121 @@ mod tests {
             FeeSettings::default(),
         );
         update_skip_list(&mut full_child, &parent_header).unwrap();
+        let engine = TransactionEngine::new().with_network_id(0);
         for raw in &txs {
             let obj = STObject::from_bytes(raw).unwrap();
-            let res = apply_transaction(&mut full_child, obj, ApplyFlags::NONE).unwrap();
+            let res = engine.apply(&mut full_child, &obj, ApplyFlags::NONE).unwrap();
             assert!(res.applied);
         }
         let expected_header = full_child.close(820_000_010, 10, 0);
 
         // 4. Execute STATELESSLY from ZERO DB (only 32-byte parent_header.account_hash + lazy LiAsNode proofs).
         let fetcher = InMemoryPeerFetcher::from_shamap(&parent_state_map);
-        let report = execute_stateless_ledger(&parent_header, 820_000_010, 10, 0, &txs, fetcher)
-            .expect("stateless execution should succeed");
+        let report = execute_stateless_ledger(
+            &parent_header,
+            820_000_010,
+            10,
+            0,
+            Some(0),
+            &txs,
+            fetcher,
+        )
+        .expect("stateless execution should succeed");
 
         assert_eq!(report.tx_applied, 2);
         assert_eq!(report.tx_failed, 0);
         assert!(report.witness_fetches > 0);
         assert_eq!(report.computed_header.drops, expected_header.drops);
         assert_eq!(report.computed_header.tx_hash, expected_header.tx_hash);
+        assert_eq!(
+            report.computed_header.account_hash,
+            expected_header.account_hash
+        );
+        assert_eq!(report.computed_header.hash, expected_header.hash);
+    }
+
+    #[test]
+    fn stateless_flag_ledger_updates_negative_unl_and_enforces_network_id() {
+        let (alice_pk, alice_sk) = Seed::from_passphrase("alice-flag")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (bob_pk, _) = Seed::from_passphrase("bob-flag")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+
+        let mut parent = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+        parent
+            .raw_insert(
+                Keylet::account(&alice_pk.account_id()).key,
+                &make_account_root(alice_pk.account_id(), 100_000_000, 1),
+            )
+            .unwrap();
+        // Insert a NegativeUNL SLE with pending ValidatorToDisable before flag ledger 256.
+        let mut nunl = STObject::new();
+        nunl.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NegativeUnl.as_u16())
+            .unwrap();
+        nunl.set_u32(sf::FLAGS, 0).unwrap();
+        nunl.set_vl(sf::VALIDATOR_TO_DISABLE, vec![0xED; 33])
+            .unwrap();
+        parent.raw_insert(Keylet::negative_unl().key, &nunl).unwrap();
+
+        let mut parent_header = parent.close(820_000_255, 10, 0);
+        parent_header.ledger_seq = 255; // child seq will be 256 (flag ledger)
+        parent_header.update_hash();
+        let parent_state_map = parent.state_map().clone();
+
+        // Build a transaction carrying sf::NETWORK_ID (invalid on Mainnet network_id = 0).
+        let mut bad_nid_tx = STObject::new();
+        bad_nid_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        bad_nid_tx
+            .set_account(sf::ACCOUNT, alice_pk.account_id())
+            .unwrap();
+        bad_nid_tx
+            .set_account(sf::DESTINATION, bob_pk.account_id())
+            .unwrap();
+        bad_nid_tx
+            .set_amount(sf::AMOUNT, STAmount::xrp(5_000_000).unwrap())
+            .unwrap();
+        bad_nid_tx
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
+        bad_nid_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        bad_nid_tx.set_u32(sf::NETWORK_ID, 21337).unwrap();
+        sign_transaction(
+            &mut bad_nid_tx,
+            alice_pk.as_public_key(),
+            alice_sk.as_secret_key(),
+        )
+        .unwrap();
+        let bad_raw = serialize(&bad_nid_tx).unwrap();
+
+        let mut full_child = OpenView::new_closing(
+            &parent_header,
+            &parent_state_map,
+            Rules::empty(),
+            FeeSettings::default(),
+        );
+        update_skip_list(&mut full_child, &parent_header).unwrap();
+        assert!(is_flag_ledger(full_child.seq()));
+        update_negative_unl(&mut full_child).unwrap();
+        let expected_header = full_child.close(820_000_260, 10, 0);
+
+        let fetcher = InMemoryPeerFetcher::from_shamap(&parent_state_map);
+        let report = execute_stateless_ledger(
+            &parent_header,
+            820_000_260,
+            10,
+            0,
+            Some(0),
+            &[bad_raw],
+            fetcher,
+        )
+        .expect("flag ledger stateless execution should succeed");
+
+        assert_eq!(report.tx_applied, 0);
+        assert_eq!(report.tx_failed, 1);
         assert_eq!(
             report.computed_header.account_hash,
             expected_header.account_hash

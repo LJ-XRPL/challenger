@@ -1734,10 +1734,16 @@ impl ProtoMessage for TMCluster {
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
                 1 => {
+                    check_repeated_cap(
+                        cluster_nodes.len(),
+                        MAX_PROTO_META_ITEMS,
+                        "clusterNodes",
+                    )?;
                     let sub = reader.read_bytes(wt)?;
                     cluster_nodes.push(TMClusterNode::decode_proto(sub)?);
                 }
                 2 => {
+                    check_repeated_cap(load_sources.len(), MAX_PROTO_META_ITEMS, "loadSources")?;
                     let sub = reader.read_bytes(wt)?;
                     load_sources.push(TMLoadSource::decode_proto(sub)?);
                 }
@@ -2031,6 +2037,7 @@ impl ProtoMessage for TMValidatorListCollection {
                 1 => version = Some(reader.read_varint_u32(wt)?),
                 2 => manifest = Some(reader.read_bytes(wt)?.to_vec()),
                 3 => {
+                    check_repeated_cap(blobs.len(), MAX_PROTO_META_ITEMS, "blobs")?;
                     let sub = reader.read_bytes(wt)?;
                     blobs.push(ValidatorBlobInfo::decode_proto(sub)?);
                 }
@@ -2479,5 +2486,42 @@ impl PeerMessage {
                 payload: payload.to_vec(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod repeated_cap_tests {
+    use super::*;
+
+    #[test]
+    fn cluster_and_validator_list_collection_enforce_repeated_caps() {
+        let mut w_nodes = ProtoWriter::new();
+        for _ in 0..=MAX_PROTO_META_ITEMS {
+            w_nodes.write_message(1, |sub| {
+                sub.write_string(1, "n9Test");
+                sub.write_varint_u32(2, 0);
+            });
+        }
+        assert!(TMCluster::decode_proto(&w_nodes.into_bytes()).is_err());
+
+        let mut w_sources = ProtoWriter::new();
+        for _ in 0..=MAX_PROTO_META_ITEMS {
+            w_sources.write_message(2, |sub| {
+                sub.write_string(1, "src");
+                sub.write_varint_u32(2, 1);
+            });
+        }
+        assert!(TMCluster::decode_proto(&w_sources.into_bytes()).is_err());
+
+        let mut w_blobs = ProtoWriter::new();
+        w_blobs.write_varint_u32(1, 2);
+        w_blobs.write_bytes(2, b"manifest");
+        for _ in 0..=MAX_PROTO_META_ITEMS {
+            w_blobs.write_message(3, |sub| {
+                sub.write_bytes(1, b"blob");
+                sub.write_bytes(2, b"sig");
+            });
+        }
+        assert!(TMValidatorListCollection::decode_proto(&w_blobs.into_bytes()).is_err());
     }
 }

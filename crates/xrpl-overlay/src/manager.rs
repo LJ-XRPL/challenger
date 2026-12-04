@@ -906,16 +906,24 @@ async fn register_authenticated_peer(
             res.disarm();
         }
 
+        let is_tls = stream.is_tls();
         let mut replaced_handle: Option<PeerHandle> = None;
         if let Some(&existing_id) = tbl.by_pubkey.get(&handshake.public_key) {
-            let existing_dir = tbl.by_id.get(&existing_id).map(|h| h.snapshot().direction);
+            let existing_snap = tbl.by_id.get(&existing_id).map(|h| h.snapshot());
+            let existing_dir = existing_snap.as_ref().map(|s| s.direction);
+            let existing_is_tls = existing_snap.as_ref().is_some_and(|s| s.tls);
             let outbound_wins =
                 inner.config.node_public_key.as_bytes() > handshake.public_key.as_bytes();
-            let should_replace = match (existing_dir, direction) {
-                (Some(PeerDirection::Inbound), PeerDirection::Outbound) => outbound_wins,
-                (Some(PeerDirection::Outbound), PeerDirection::Inbound) => !outbound_wins,
-                _ => false,
-            };
+            // Never allow an unencrypted plaintext session to evict an existing TLS session,
+            // or replace any existing session outside explicit Plain test mode.
+            let allow_plain_tiebreak =
+                !existing_is_tls && inner.config.transport_mode == TransportMode::Plain;
+            let should_replace = (is_tls || allow_plain_tiebreak)
+                && match (existing_dir, direction) {
+                    (Some(PeerDirection::Inbound), PeerDirection::Outbound) => outbound_wins,
+                    (Some(PeerDirection::Outbound), PeerDirection::Inbound) => !outbound_wins,
+                    _ => false,
+                };
             if !should_replace {
                 return Err(OverlayError::DuplicatePeer(handshake.public_key));
             }
@@ -932,7 +940,6 @@ async fn register_authenticated_peer(
         let peer_id = PeerId(tbl.next_id);
         tbl.next_id += 1;
 
-        let is_tls = stream.is_tls();
         let (handle, initial_info, ready_tx, session_join) =
             create_and_spawn_peer(PeerSessionArgs {
                 peer_id,

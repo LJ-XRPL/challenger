@@ -24,6 +24,10 @@ pub const MAX_FUND_ACCOUNTS: usize = 16;
 pub const MAX_EXEC_TXS: usize = 32;
 /// Maximum number of entries cached in [`RpcLazyBacking`].
 pub const MAX_BACKING_CACHE_ENTRIES: usize = 4_096;
+/// Default safety cap on transaction `Fee` (`1 XRP` = `1,000,000` drops) unless `allow_high_fee: true`.
+pub const MAX_SAFE_FEE_DROPS: u64 = 1_000_000;
+/// Default `LastLedgerSequence` horizon added above the validated ledger sequence (`+20`).
+pub const DEFAULT_LAST_LEDGER_OFFSET: u32 = 20;
 
 /// Lazy read-through [`StateBacking`] that fetches live SLEs from a Challenger/`xrpld` RPC
 /// node at a pinned ledger sequence/hash and caches them in RAM.
@@ -33,6 +37,7 @@ pub struct RpcLazyBacking {
     ledger_seq: u32,
     root_hash: [u8; 32],
     cache: RwLock<HashMap<[u8; 32], Option<Vec<u8>>>>,
+    sticky_error: Arc<Mutex<Option<String>>>,
 }
 
 impl RpcLazyBacking {
@@ -44,6 +49,7 @@ impl RpcLazyBacking {
             ledger_seq,
             root_hash,
             cache: RwLock::new(HashMap::new()),
+            sticky_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -54,6 +60,34 @@ impl RpcLazyBacking {
                 g.insert(key, Some(bytes));
             }
         }
+    }
+
+    /// Returns any sticky upstream RPC failure recorded during lazy `get()` or `succ()` calls.
+    #[must_use]
+    pub fn sticky_error(&self) -> Option<String> {
+        self.sticky_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Clears and returns any previously recorded sticky RPC error.
+    pub fn take_sticky_error(&self) -> Option<String> {
+        self.sticky_error.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn record_error(&self, msg: impl Into<String>) {
+        if let Ok(mut g) = self.sticky_error.lock() {
+            if g.is_none() {
+                *g = Some(msg.into());
+            }
+        }
+    }
+
+    /// Returns whether `key` is currently cached in RAM (for diagnostics and tests).
+    #[must_use]
+    pub fn is_cached(&self, key: &[u8; 32]) -> bool {
+        self.cache
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(key))
     }
 }
 
@@ -76,16 +110,43 @@ impl StateBacking for RpcLazyBacking {
                 "binary": true,
             }),
         ) {
-            Ok(res) => res
-                .get("node_binary")
-                .and_then(Value::as_str)
-                .and_then(|h| hex::decode(h).ok()),
-            Err(RpcClientError::Rpc { code, .. })
-                if code == "entryNotFound" || code == "lgrNotFound" =>
-            {
-                None
+            Ok(res) => {
+                if let Some(hex_str) = res.get("node_binary").and_then(Value::as_str) {
+                    let bytes = hex::decode(hex_str).map_err(|_| {
+                        self.record_error("upstream ledger_entry returned invalid hex in node_binary");
+                        TxEngineError::InvalidViewOperation(
+                            "upstream ledger_entry invalid node_binary",
+                        )
+                    })?;
+                    Some(bytes)
+                } else if let Some(node_json) = res.get("node") {
+                    let sle = STObject::from_json(node_json).map_err(|_| {
+                        self.record_error("upstream ledger_entry returned unparseable node JSON");
+                        TxEngineError::InvalidViewOperation(
+                            "upstream ledger_entry invalid node JSON",
+                        )
+                    })?;
+                    let bytes = serialize(&sle).map_err(|_| {
+                        self.record_error("upstream ledger_entry node serialization failed");
+                        TxEngineError::InvalidViewOperation(
+                            "upstream ledger_entry node serialize failed",
+                        )
+                    })?;
+                    Some(bytes)
+                } else {
+                    self.record_error("upstream ledger_entry missing node_binary");
+                    return Err(TxEngineError::InvalidViewOperation(
+                        "upstream ledger_entry missing node_binary",
+                    ));
+                }
             }
-            Err(_) => None,
+            Err(RpcClientError::Rpc { code, .. }) if code == "entryNotFound" => None,
+            Err(err) => {
+                self.record_error(format!("upstream ledger_entry RPC error: {err}"));
+                return Err(TxEngineError::InvalidViewOperation(
+                    "upstream ledger_entry RPC error",
+                ));
+            }
         };
         if let Ok(mut g) = self.cache.write() {
             if g.len() < MAX_BACKING_CACHE_ENTRIES || g.contains_key(key) {
@@ -95,8 +156,86 @@ impl StateBacking for RpcLazyBacking {
         Ok(fetched)
     }
 
-    fn succ(&self, _key: &[u8; 32], _limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
-        None
+    fn succ(&self, key: &[u8; 32], limit: Option<&[u8; 32]>) -> Option<[u8; 32]> {
+        if self.sticky_error().is_some() {
+            return None;
+        }
+        let cached_best = self.cache.read().ok().and_then(|g| {
+            g.iter()
+                .filter_map(|(k, v)| v.as_ref().map(|_| *k))
+                .filter(|k| k > key && limit.is_none_or(|lim| k < lim))
+                .min()
+        });
+        let Some(rpc) = &self.rpc else {
+            return cached_best;
+        };
+
+        let mut params = json!({
+            "ledger_index": self.ledger_seq,
+            "binary": true,
+            "limit": 64,
+        });
+        if *key != [0u8; 32] {
+            params["marker"] = Value::String(hex::encode_upper(key));
+        }
+
+        match rpc.call_blocking("ledger_data", params) {
+            Ok(res) => {
+                let Some(state_arr) = res.get("state").and_then(Value::as_array) else {
+                    self.record_error("upstream ledger_data missing state array");
+                    return None;
+                };
+                let mut rpc_best: Option<[u8; 32]> = None;
+                let mut parsed_items: Vec<([u8; 32], Vec<u8>)> =
+                    Vec::with_capacity(state_arr.len());
+                for item in state_arr {
+                    let Some(idx_str) = item.get("index").and_then(Value::as_str) else {
+                        self.record_error("upstream ledger_data entry missing index");
+                        return None;
+                    };
+                    let Ok(idx_bytes) = hex::decode(idx_str) else {
+                        self.record_error("upstream ledger_data entry has invalid hex index");
+                        return None;
+                    };
+                    let Ok(entry_key): Result<[u8; 32], _> = idx_bytes.try_into() else {
+                        self.record_error("upstream ledger_data entry index is not 32 bytes");
+                        return None;
+                    };
+                    let Some(data_str) = item.get("data").and_then(Value::as_str) else {
+                        self.record_error("upstream ledger_data entry missing binary data");
+                        return None;
+                    };
+                    let Ok(data_bytes) = hex::decode(data_str) else {
+                        self.record_error("upstream ledger_data entry has invalid binary data");
+                        return None;
+                    };
+                    if entry_key > *key
+                        && limit.is_none_or(|lim| entry_key < *lim)
+                        && rpc_best.is_none_or(|cur| entry_key < cur)
+                    {
+                        rpc_best = Some(entry_key);
+                    }
+                    parsed_items.push((entry_key, data_bytes));
+                }
+                if let Ok(mut g) = self.cache.write() {
+                    for (k, v) in parsed_items {
+                        if g.len() < MAX_BACKING_CACHE_ENTRIES || g.contains_key(&k) {
+                            g.insert(k, Some(v));
+                        }
+                    }
+                }
+                match (cached_best, rpc_best) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            }
+            Err(err) => {
+                self.record_error(format!("upstream ledger_data RPC error: {err}"));
+                None
+            }
+        }
     }
 
     fn root_hash(&self) -> [u8; 32] {
@@ -115,10 +254,14 @@ pub struct LiveTip {
     pub close_time: u32,
     /// Base fee in drops.
     pub base_fee_drops: u64,
+    /// Live escalated open-ledger fee in drops (from `fee` RPC or `base_fee_xrp * load_factor`).
+    pub open_ledger_fee_drops: u64,
     /// Base reserve in drops.
     pub reserve_base_drops: u64,
     /// Owner reserve increment in drops.
     pub reserve_inc_drops: u64,
+    /// Optional XRPL `NetworkID` reported by `server_info`.
+    pub network_id: Option<u32>,
 }
 
 impl Default for LiveTip {
@@ -128,8 +271,10 @@ impl Default for LiveTip {
             hash: Hash256([0u8; 32]),
             close_time: 800_000_000,
             base_fee_drops: 10,
+            open_ledger_fee_drops: 10,
             reserve_base_drops: 1_000_000,
             reserve_inc_drops: 200_000,
+            network_id: None,
         }
     }
 }
@@ -182,9 +327,11 @@ pub async fn fetch_live_tip(rpc: &RpcClient) -> Result<LiveTip, String> {
         .call("server_info", json!({}))
         .await
         .map_err(|e| format!("failed to fetch live tip: {e}"))?;
-    let vl = info
+    let node_info = info
         .get("info")
-        .and_then(|i| i.get("validated_ledger"))
+        .ok_or_else(|| "server_info missing `info` object".to_owned())?;
+    let vl = node_info
+        .get("validated_ledger")
         .ok_or_else(|| "node has no validated_ledger yet".to_owned())?;
     let seq = vl
         .get("seq")
@@ -205,6 +352,11 @@ pub async fn fetch_live_tip(rpc: &RpcClient) -> Result<LiveTip, String> {
         .get("base_fee_xrp")
         .and_then(Value::as_f64)
         .unwrap_or(0.00001);
+    let load_factor = node_info
+        .get("load_factor")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        .max(1.0);
     let reserve_base_xrp = vl
         .get("reserve_base_xrp")
         .and_then(Value::as_f64)
@@ -213,27 +365,82 @@ pub async fn fetch_live_tip(rpc: &RpcClient) -> Result<LiveTip, String> {
         .get("reserve_inc_xrp")
         .and_then(Value::as_f64)
         .unwrap_or(0.2);
+    let network_id = node_info
+        .get("network_id")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+
+    let base_fee_drops = ((base_fee_xrp * 1_000_000.0).round() as u64).max(1);
+    let mut open_ledger_fee_drops =
+        ((base_fee_xrp * load_factor * 1_000_000.0).round() as u64).max(base_fee_drops);
+    if let Ok(fee_res) = rpc.call("fee", json!({})).await {
+        if let Some(open_fee) = fee_res
+            .get("drops")
+            .and_then(|d| d.get("open_ledger_fee").or_else(|| d.get("minimum_fee")))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            open_ledger_fee_drops = open_fee.max(base_fee_drops);
+        }
+    }
+
     Ok(LiveTip {
         seq,
         hash,
         close_time,
-        base_fee_drops: (base_fee_xrp * 1_000_000.0).round() as u64,
+        base_fee_drops,
+        open_ledger_fee_drops,
         reserve_base_drops: (reserve_base_xrp * 1_000_000.0).round() as u64,
         reserve_inc_drops: (reserve_inc_xrp * 1_000_000.0).round() as u64,
+        network_id,
     })
 }
 
 /// Normalizes a user/LLM transaction JSON object: fills `Fee`, `Sequence` (from view),
-/// and placeholder `SigningPubKey` if missing so `STObject::from_json` and `DRY_RUN` succeed.
+/// `LastLedgerSequence` (`view.seq() + 20`), and placeholder `SigningPubKey` if missing so
+/// `STObject::from_json` and `DRY_RUN` succeed, and rejects `Fee > 1_000_000` drops unless
+/// `allow_high_fee: true` is passed.
 pub fn normalize_tx_json(
     tx_json: &Value,
     view: &OpenView,
     default_fee_drops: u64,
 ) -> Result<Value, String> {
+    let validated_seq = view.seq().saturating_sub(1).max(1);
+    normalize_tx_json_with_network(tx_json, view, default_fee_drops, validated_seq, None)
+}
+
+fn normalize_tx_json_with_network(
+    tx_json: &Value,
+    view: &OpenView,
+    default_fee_drops: u64,
+    validated_seq: u32,
+    network_id: Option<u32>,
+) -> Result<Value, String> {
     let mut obj = tx_json
         .as_object()
         .cloned()
         .ok_or_else(|| "tx_json must be a JSON object".to_owned())?;
+
+    // Normalize RPC v2 `DeliverMax` alias -> `Amount`, rejecting conflicting values.
+    if let Some(deliver_max) = obj.remove("DeliverMax") {
+        match obj.get("Amount") {
+            Some(amount) if amount != &deliver_max => {
+                return Err(
+                    "tx_json specifies both `Amount` and `DeliverMax` with different values"
+                        .to_owned(),
+                );
+            }
+            Some(_) => {}
+            None => {
+                obj.insert("Amount".to_owned(), deliver_max);
+            }
+        }
+    }
+
+    let allow_high_fee = obj
+        .remove("allow_high_fee")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     if !obj.contains_key("TransactionType") {
         return Err("missing required field `TransactionType`".to_owned());
@@ -247,20 +454,57 @@ pub fn normalize_tx_json(
         .map_err(|_| format!("invalid `Account` address `{acct_str}`"))?;
 
     if !obj.contains_key("Fee") {
+        let capped_default = if allow_high_fee {
+            default_fee_drops
+        } else {
+            default_fee_drops.min(MAX_SAFE_FEE_DROPS)
+        };
         obj.insert(
             "Fee".to_owned(),
-            Value::String(default_fee_drops.to_string()),
+            Value::String(capped_default.to_string()),
         );
     }
-    if !obj.contains_key("Sequence") {
+
+    let fee_drops: u64 = match obj.get("Fee") {
+        Some(Value::String(s)) => s
+            .parse::<u64>()
+            .map_err(|_| format!("invalid `Fee` drops string `{s}`"))?,
+        Some(Value::Number(n)) => {
+            let d = n
+                .as_u64()
+                .ok_or_else(|| "invalid `Fee` drops integer".to_owned())?;
+            obj.insert("Fee".to_owned(), Value::String(d.to_string()));
+            d
+        }
+        _ => return Err("`Fee` must be a drops string or non-negative integer".to_owned()),
+    };
+    if !allow_high_fee && fee_drops > MAX_SAFE_FEE_DROPS {
+        return Err(format!(
+            "Fee {fee_drops} drops exceeds 1 XRP ({MAX_SAFE_FEE_DROPS} drops) safety cap; pass `allow_high_fee: true` to override"
+        ));
+    }
+
+    if !obj.contains_key("Sequence") && !obj.contains_key("TicketSequence") {
         let key = Keylet::account(&acct_id);
         let seq = view
             .read(&key)
-            .ok()
-            .flatten()
+            .map_err(|e| format!("failed to read account state: {e}"))?
             .and_then(|sle| sle.get_u32(&sf::SEQUENCE))
             .unwrap_or(1);
         obj.insert("Sequence".to_owned(), Value::from(seq));
+    }
+    if obj.get("LastLedgerSequence") == Some(&Value::Null) {
+        obj.remove("LastLedgerSequence");
+    } else if !obj.contains_key("LastLedgerSequence") {
+        obj.insert(
+            "LastLedgerSequence".to_owned(),
+            Value::from(validated_seq.saturating_add(DEFAULT_LAST_LEDGER_OFFSET)),
+        );
+    }
+    if let Some(nid) = network_id {
+        if nid > 1024 && !obj.contains_key("NetworkID") {
+            obj.insert("NetworkID".to_owned(), Value::from(nid));
+        }
     }
     if !obj.contains_key("SigningPubKey") {
         obj.insert("SigningPubKey".to_owned(), Value::String(String::new()));
@@ -443,14 +687,23 @@ pub fn simulate_tx_sync(
             let _ = view.raw_insert(Keylet::account(acct_id).key, &sle);
         }
     }
-    let normalized = normalize_tx_json(tx_json, &view, tip.base_fee_drops)?;
+    let default_fee = tip.open_ledger_fee_drops.max(tip.base_fee_drops);
+    let normalized =
+        normalize_tx_json_with_network(tx_json, &view, default_fee, tip.seq, tip.network_id)?;
+    if let Some(err) = backing.sticky_error() {
+        return Err(format!("simulation aborted due to upstream RPC failure: {err}"));
+    }
     let tx_obj = STObject::from_json(&normalized)
         .map_err(|e| format!("failed to parse transaction JSON: {e}"))?;
 
     let flags = ApplyFlags::DRY_RUN | ApplyFlags::PREVERIFIED_SIG;
     let outcome = TransactionEngine::new()
+        .with_network_id(tip.network_id.unwrap_or(0))
         .apply(&mut view, &tx_obj, flags)
         .map_err(|e| format!("tx engine error: {e}"))?;
+    if let Some(err) = backing.sticky_error() {
+        return Err(format!("simulation aborted due to upstream RPC failure: {err}"));
+    }
 
     let diffs = extract_diffs_from_meta(outcome.meta.as_ref());
     Ok(json!({
@@ -595,7 +848,10 @@ impl SandboxManager {
             };
             let drops = xrp_amount.saturating_mul(1_000_000);
             let key = Keylet::account(&acct_id);
-            let sle = if let Ok(Some(mut existing)) = view.read(&key) {
+            let sle = if let Some(mut existing) = view
+                .read(&key)
+                .map_err(|e| format!("failed to read account in sandbox: {e}"))?
+            {
                 let cur: i64 = existing
                     .get_amount(&sf::BALANCE)
                     .and_then(amount_xrp_drops)
@@ -609,6 +865,9 @@ impl SandboxManager {
                 create_account_root(acct_id, drops, 1)
                     .map_err(|e| format!("failed to create account root: {e}"))?
             };
+            if let Some(err) = backing.sticky_error() {
+                return Err(format!("sandbox create aborted due to upstream RPC failure: {err}"));
+            }
             view.raw_insert(key.key, &sle)
                 .map_err(|e| format!("failed to fund account in sandbox: {e}"))?;
             funded_summary.push(json!({
@@ -692,14 +951,26 @@ impl SandboxManager {
         let mut sb = sb_arc.lock().map_err(|_| "sandbox lock poisoned")?;
         sb.last_used = Instant::now();
 
-        let engine = TransactionEngine::new();
+        let _ = sb.backing.take_sticky_error();
+        let engine = TransactionEngine::new().with_network_id(sb.tip.network_id.unwrap_or(0));
         let flags = ApplyFlags::PREVERIFIED_SIG;
         let signer_acct = sandbox_signer_account_id();
         let signer_pk_hex = hex::encode_upper(SANDBOX_SIGNER_PUBKEY);
         let mut results = Vec::with_capacity(txs.len());
 
         for (idx, raw_tx) in txs.iter().enumerate() {
-            let mut normalized = normalize_tx_json(raw_tx, &sb.view, sb.tip.base_fee_drops)?;
+            let default_fee = sb.tip.open_ledger_fee_drops.max(sb.tip.base_fee_drops);
+            let cur_validated_seq = sb.tip.seq.saturating_add(sb.closed_ledgers);
+            let mut normalized = normalize_tx_json_with_network(
+                raw_tx,
+                &sb.view,
+                default_fee,
+                cur_validated_seq,
+                sb.tip.network_id,
+            )?;
+            if let Some(err) = sb.backing.sticky_error() {
+                return Err(format!("tx[{idx}] aborted due to upstream RPC failure: {err}"));
+            }
             // If unsigned, authorize via synthetic sandbox RegularKey so `ApplyFlags::PREVERIFIED_SIG`
             // commits real state mutations into the isolated fork without needing private keys.
             let is_unsigned = normalized
@@ -711,7 +982,11 @@ impl SandboxManager {
                 if let Some(acct_str) = normalized.get("Account").and_then(Value::as_str) {
                     if let Ok(acct_id) = AccountId::from_base58(acct_str) {
                         let key = Keylet::account(&acct_id);
-                        if let Ok(Some(mut sle)) = sb.view.read(&key) {
+                        if let Some(mut sle) = sb
+                            .view
+                            .read(&key)
+                            .map_err(|e| format!("tx[{idx}] account read error: {e}"))?
+                        {
                             let _ = sle.insert(
                                 sf::REGULAR_KEY,
                                 xrpl_codec::STValue::Account(Some(signer_acct)),
@@ -732,6 +1007,9 @@ impl SandboxManager {
             let outcome = engine
                 .apply(&mut sb.view, &tx_obj, flags)
                 .map_err(|e| format!("tx[{idx}] engine error: {e}"))?;
+            if let Some(err) = sb.backing.sticky_error() {
+                return Err(format!("tx[{idx}] aborted due to upstream RPC failure: {err}"));
+            }
             sb.tx_count += 1;
             results.push(json!({
                 "index": idx,
@@ -776,12 +1054,14 @@ impl SandboxManager {
             .map_err(|_| format!("invalid account address `{account}`"))?;
         let key = Keylet::account(&acct_id);
 
-        let forked_sle = sb.view.read(&key).ok().flatten();
+        let forked_sle = sb
+            .view
+            .read(&key)
+            .map_err(|e| format!("sandbox inspect failed: {e}"))?;
         let baseline_sle = sb
             .backing
             .get(&key.key.0)
-            .ok()
-            .flatten()
+            .map_err(|e| format!("sandbox baseline read failed: {e}"))?
             .and_then(|b| deserialize(&b).ok());
 
         let fmt = |sle: Option<&STObject>| -> Value {

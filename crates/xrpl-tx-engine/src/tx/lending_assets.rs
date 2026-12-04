@@ -171,12 +171,10 @@ pub(crate) fn is_frozen_asset(
     account: &AccountId,
     asset: &Issue,
 ) -> Result<bool, TxEngineError> {
-    if is_global_frozen_asset(view, asset)? || is_individual_frozen_asset(view, account, asset)? {
-        return Ok(true);
-    }
     match asset {
-        Issue::Mpt { mpt_id } => vault_pseudo_account_frozen(view, mpt_id),
-        _ => Ok(false),
+        Issue::Mpt { mpt_id } => crate::helpers::is_mpt_frozen(view, account, mpt_id),
+        _ => Ok(is_global_frozen_asset(view, asset)?
+            || is_individual_frozen_asset(view, account, asset)?),
     }
 }
 

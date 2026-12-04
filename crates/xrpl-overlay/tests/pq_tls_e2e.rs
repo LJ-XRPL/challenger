@@ -6,8 +6,8 @@ use rustls::NamedGroup;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use xrpl_overlay::pq_tls::{
-    accept_pq_tls, build_classical_client_connector, build_pq_client_connector,
-    build_pq_server_acceptor, connect_pq_tls,
+    accept_pq_tls, accept_pq_tls_bound, build_classical_client_connector,
+    build_pq_client_connector, build_pq_server_acceptor, connect_pq_tls, connect_pq_tls_bound,
 };
 
 async fn run_handshake(
@@ -74,4 +74,32 @@ async fn pq_tls_negotiates_x25519mlkem768_and_falls_back_to_classical() {
     println!("  X25519MLKEM768 handshake (avg): {pq_ms:.3} ms");
     println!("  X25519         handshake (avg): {cl_ms:.3} ms");
     println!("  Delta:                          {:+.3} ms", pq_ms - cl_ms);
+}
+
+#[tokio::test]
+async fn pq_tls_exporter_session_cookie_matches_between_peers() {
+    let acceptor = build_pq_server_acceptor().unwrap();
+    let pq_client = build_pq_client_connector().unwrap();
+
+    let run_bound = || async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acc = acceptor.clone();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (_tls, kx, cookie) = accept_pq_tls_bound(&acc, sock).await.unwrap();
+            (kx, cookie)
+        });
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let (_tls, c_kx, c_cookie) = connect_pq_tls_bound(&pq_client, sock).await.unwrap();
+        let (s_kx, s_cookie) = srv.await.unwrap();
+        assert_eq!(c_kx, Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(s_kx, Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(c_cookie, s_cookie);
+        c_cookie
+    };
+
+    let c1 = run_bound().await;
+    let c2 = run_bound().await;
+    assert_ne!(c1, c2, "distinct PQ TLS sessions must derive distinct cookies");
 }

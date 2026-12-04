@@ -178,6 +178,59 @@ fn is_rpc_admin(peer: IpAddr, admin: &[(IpAddr, u8)]) -> bool {
         })
 }
 
+fn strip_host_port(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &s[..=end + 1];
+        }
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => s,
+    }
+}
+
+fn is_local_or_bound_host(raw_host: &str, bound_ip: IpAddr) -> bool {
+    let host = strip_host_port(raw_host);
+    if host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host.eq_ignore_ascii_case("[::1]")
+        || host.eq_ignore_ascii_case("::1")
+    {
+        return true;
+    }
+    if !bound_ip.is_unspecified() {
+        let unbracketed = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+            if ip.to_canonical() == bound_ip.to_canonical() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_local_origin(raw_origin: &str) -> bool {
+    let trimmed = raw_origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host = strip_host_port(authority);
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host.eq_ignore_ascii_case("[::1]")
+        || host.eq_ignore_ascii_case("::1")
+}
+
 /// Binds the HTTP JSON-RPC listener with the selected port's admin allowlist.
 pub async fn spawn_rpc_server(
     bind_addr: SocketAddr,
@@ -235,6 +288,8 @@ pub async fn spawn_rpc_server(
                             let h = handle.clone();
                             let s = Arc::clone(&streams);
                             let mut conn_shutdown = shutdown_rx.clone();
+                            let peer_ip = peer.ip();
+                            let bound_ip = local_addr.ip();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let _ip_permit = ip_permit;
@@ -242,7 +297,7 @@ pub async fn spawn_rpc_server(
                                 tokio::select! {
                                     biased;
                                     _ = conn_shutdown.changed() => {}
-                                    () = handle_http_connection(stream, h, is_admin, s) => {}
+                                    () = handle_http_connection(stream, h, is_admin, peer_ip, bound_ip, s) => {}
                                 }
                             });
                         }
@@ -264,6 +319,8 @@ async fn handle_http_connection(
     mut stream: TcpStream,
     handle: ValidatorHandle,
     is_admin: bool,
+    peer_ip: IpAddr,
+    bound_ip: IpAddr,
     streams: Arc<Semaphore>,
 ) {
     let mut buf = Vec::with_capacity(2048);
@@ -299,12 +356,49 @@ async fn handle_http_connection(
                 .fetch_add(1, Ordering::Relaxed);
         }
         let keep_alive = req.keep_alive && req_count < RPC_MAX_REQUESTS_PER_CONN;
+        let is_loopback_peer = peer_ip.to_canonical().is_loopback();
+        let foreign_host = !req
+            .host
+            .as_deref()
+            .is_some_and(|h| is_local_or_bound_host(h, bound_ip));
+        if foreign_host {
+            let _ = write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "application/json; charset=utf-8",
+                None,
+                br#"{"error":"forbidden_host"}"#,
+                false,
+            )
+            .await;
+            return;
+        }
+        let cross_origin = req.origin.as_deref().is_some_and(|o| !is_local_origin(o));
+        let req_is_admin = if is_admin && is_loopback_peer && cross_origin {
+            false
+        } else {
+            is_admin
+        };
 
         if req.method == HttpMethod::Get {
             let full_path = std::str::from_utf8(&buf[req.path_range.clone()]).unwrap_or("/");
             let path = full_path.split('?').next().unwrap_or("/");
             if let Some(ws_key) = req.ws_key.clone() {
                 if matches!(path, "/" | "/ws") {
+                    if cross_origin || (is_loopback_peer && foreign_host) {
+                        let _ = write_http_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            "application/json; charset=utf-8",
+                            None,
+                            br#"{"error":"forbidden_origin"}"#,
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
                     let Ok(_stream_permit) = Arc::clone(&streams).try_acquire_owned() else {
                         let _ = write_http_response(
                             &mut stream,
@@ -323,12 +417,12 @@ async fn handle_http_connection(
                     } else {
                         buf.drain(..req.total_len);
                     }
-                    serve_websocket_rpc(&mut stream, &handle, is_admin, &ws_key, buf).await;
+                    serve_websocket_rpc(&mut stream, &handle, req_is_admin, &ws_key, buf).await;
                     return;
                 }
             }
             let force_live =
-                is_admin && (full_path.contains("live=1") || full_path.contains("verbose=1"));
+                req_is_admin && (full_path.contains("live=1") || full_path.contains("verbose=1"));
             let path_owned = path.to_owned();
             if buf.len() == req.total_len {
                 buf.clear();
@@ -554,10 +648,28 @@ async fn handle_http_connection(
             return;
         }
 
+        let is_json_ct = req
+            .content_type
+            .as_deref()
+            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/json"));
+        if cross_origin && !is_json_ct {
+            let _ = write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "application/json; charset=utf-8",
+                None,
+                br#"{"error":"forbidden_csrf"}"#,
+                false,
+            )
+            .await;
+            return;
+        }
+
         let is_overloaded = process_json_rpc_into(
             &buf[req.body_range.clone()],
             &handle,
-            is_admin,
+            req_is_admin,
             &mut resp_buf,
         )
         .await;
@@ -758,6 +870,9 @@ struct HttpRequestMeta {
     body_range: std::ops::Range<usize>,
     total_len: usize,
     ws_key: Option<String>,
+    host: Option<String>,
+    origin: Option<String>,
+    content_type: Option<String>,
     keep_alive: bool,
 }
 
@@ -847,6 +962,9 @@ async fn read_http_request(
         let mut conn_upgrade = false;
         let mut ws_version_ok = false;
         let mut ws_key: Option<String> = None;
+        let mut host: Option<String> = None;
+        let mut origin: Option<String> = None;
+        let mut content_type: Option<String> = None;
         let mut conn_close = false;
         let mut conn_keep_alive = false;
         for line in lines {
@@ -886,6 +1004,33 @@ async fn read_http_request(
                     ws_key = Some(val.to_owned());
                 } else if key.eq_ignore_ascii_case("sec-websocket-version") {
                     ws_version_ok = val == "13";
+                } else if key.eq_ignore_ascii_case("host") {
+                    if host.is_some() {
+                        return Err(HttpReadError::Protocol(
+                            400,
+                            "Bad Request",
+                            "duplicate Host".to_owned(),
+                        ));
+                    }
+                    host = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("origin") {
+                    if origin.is_some() {
+                        return Err(HttpReadError::Protocol(
+                            400,
+                            "Bad Request",
+                            "duplicate Origin".to_owned(),
+                        ));
+                    }
+                    origin = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("content-type") {
+                    if content_type.is_some() {
+                        return Err(HttpReadError::Protocol(
+                            400,
+                            "Bad Request",
+                            "duplicate Content-Type".to_owned(),
+                        ));
+                    }
+                    content_type = Some(val.to_owned());
                 } else if key.eq_ignore_ascii_case("connection") {
                     for token in val.split(',').map(str::trim) {
                         if token.eq_ignore_ascii_case("close") {
@@ -950,6 +1095,9 @@ async fn read_http_request(
             body_range: header_end..total_needed,
             total_len: total_needed,
             ws_key,
+            host,
+            origin,
+            content_type,
             keep_alive,
         })
     })
@@ -1928,7 +2076,7 @@ mod tests {
         for path in ["/", "/dashboard"] {
             let (head, body) = raw_http_call(
                 rpc_addr,
-                &format!("GET {path} HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n"),
+                &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
             )
             .await;
             assert!(head.starts_with("HTTP/1.1 200 OK"), "head={head}");
@@ -1957,7 +2105,7 @@ mod tests {
             stream
                 .write_all(
                     format!(
-                        "GET {asset_path} HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n"
+                        "GET {asset_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
                     )
                     .as_bytes(),
                 )
@@ -1982,7 +2130,7 @@ mod tests {
         // 2. GET /api/telemetry returns complete JSON snapshot without secrets
         let (t_head, t_body) = raw_http_call(
             rpc_addr,
-            "GET /api/telemetry?verbose=1 HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n",
+            "GET /api/telemetry?verbose=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(t_head.starts_with("HTTP/1.1 200 OK"));
@@ -2010,7 +2158,7 @@ mod tests {
         // 3. GET /metrics returns Prometheus 0.0.4 text format
         let (m_head, m_body) = raw_http_call(
             rpc_addr,
-            "GET /metrics HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n",
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(m_head.starts_with("HTTP/1.1 200 OK"));
@@ -2028,7 +2176,7 @@ mod tests {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut stream = tokio::net::TcpStream::connect(rpc_addr).await.unwrap();
             stream
-                .write_all(b"GET /api/events HTTP/1.1\r\nHost: hermes\r\nAccept: text/event-stream\r\n\r\n")
+                .write_all(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n")
                 .await
                 .unwrap();
             let mut buf = Vec::new();
@@ -2063,14 +2211,14 @@ mod tests {
         // 4. GET /unknown -> 404; PUT / -> 405; POST / -> 200 JSON-RPC
         let (nf_head, _) = raw_http_call(
             rpc_addr,
-            "GET /unknown HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n",
+            "GET /unknown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(nf_head.starts_with("HTTP/1.1 404 Not Found"));
 
         let (put_head, _) = raw_http_call(
             rpc_addr,
-            "PUT / HTTP/1.1\r\nHost: hermes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "PUT / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(put_head.starts_with("HTTP/1.1 405 Method Not Allowed"));
@@ -2079,7 +2227,7 @@ mod tests {
         let (post_head, post_body) = raw_http_call(
             rpc_addr,
             &format!(
-                "POST / HTTP/1.1\r\nHost: hermes\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 rpc_req_body.len(),
                 rpc_req_body
             ),
@@ -2299,5 +2447,104 @@ mod tests {
         // Control frame > 125 bytes rejected
         let mut big_ping = WsReadBuf::new(vec![0x89, 0x80 | 126, 0x00, 126, 1, 2, 3, 4]);
         assert!(big_ping.try_parse_frame().is_err());
+    }
+
+    #[tokio::test]
+    async fn loopback_dns_rebinding_cswsh_and_csrf_guards_work() {
+        let dir = temp_dir("rpc_csrf_cswsh");
+        let ini = "[server]\nport_rpc\n[port_rpc]\nip = 127.0.0.1\nport = 5005\nprotocol = http\nadmin = 127.0.0.1\n";
+        let mut cfg = ValidatorConfig::from_ini_str(ini, &dir).unwrap();
+        cfg.rpc_addr.as_mut().unwrap().set_port(0);
+        cfg.start_fresh = true;
+        let running = ValidatorNode::start(cfg).await.unwrap();
+        let addr = running.handle().rpc_addr().unwrap();
+
+        // 1. DNS-rebinding Host header -> 403 Forbidden
+        let admin_body = r#"{"method":"consensus_info","params":[{}]}"#;
+        let (rebind_head, _) = raw_http_call(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: evil.rebind.attacker.com:5005\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{admin_body}",
+                admin_body.len()
+            ),
+        )
+        .await;
+        assert!(rebind_head.starts_with("HTTP/1.1 403"), "head={rebind_head}");
+
+        // 1b. Missing Host header -> 403 Forbidden
+        let (nohost_head, _) = raw_http_call(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{admin_body}",
+                admin_body.len()
+            ),
+        )
+        .await;
+        assert!(nohost_head.starts_with("HTTP/1.1 403"), "head={nohost_head}");
+
+        // 1c. Duplicate Host / Origin / Content-Type headers -> 400 Bad Request
+        let (dup_host, _) = raw_http_call(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{admin_body}",
+                admin_body.len()
+            ),
+        )
+        .await;
+        assert!(dup_host.starts_with("HTTP/1.1 400"), "head={dup_host}");
+
+        let (dup_origin, _) = raw_http_call(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{admin_body}",
+                admin_body.len()
+            ),
+        )
+        .await;
+        assert!(dup_origin.starts_with("HTTP/1.1 400"), "head={dup_origin}");
+
+        let (dup_ct, _) = raw_http_call(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{admin_body}",
+                admin_body.len()
+            ),
+        )
+        .await;
+        assert!(dup_ct.starts_with("HTTP/1.1 400"), "head={dup_ct}");
+
+        // 2. Cross-origin simple-POST CSRF (`Content-Type: text/plain`) -> 403 Forbidden
+        let (csrf_head, _) = raw_http_call(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{admin_body}",
+                admin_body.len()
+            ),
+        )
+        .await;
+        assert!(csrf_head.starts_with("HTTP/1.1 403"), "head={csrf_head}");
+
+        // 3. Cross-origin fetch even with application/json downgrades admin -> noPermission
+        let (_, xo_resp) = raw_http_call(
+            addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{admin_body}",
+                admin_body.len()
+            ),
+        )
+        .await;
+        let xo_val: Value = serde_json::from_str(&xo_resp).unwrap();
+        assert_eq!(xo_val["result"]["error"], "noPermission");
+
+        // 4. Cross-Site WebSocket Hijacking (`Origin: https://evil.example`) -> 403 Forbidden
+        let (ws_head, _) = raw_http_call(
+            addr,
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(ws_head.starts_with("HTTP/1.1 403"), "head={ws_head}");
+
+        running.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

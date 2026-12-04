@@ -110,11 +110,34 @@ fn build_client_connector_with_provider(
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
-/// Performs an outbound hybrid PQ TLS handshake and returns the stream + negotiated KX group.
-pub async fn connect_pq_tls(
+/// RFC 5705 / RFC 8446 exporter label binding the XRPL overlay session cookie to the
+/// negotiated PQ TLS 1.3 handshake transcript.
+const PQ_SESSION_COOKIE_EXPORTER_LABEL: &[u8] = b"EXPORTER-xrpl-pq-session-cookie";
+
+/// Derives a 32-byte channel-binding session cookie from the negotiated TLS 1.3 session
+/// via `export_keying_material`.
+pub fn export_pq_session_cookie<Data: rustls::SideData>(
+    conn: &rustls::ConnectionCommon<Data>,
+) -> Result<xrpl_crypto::Hash256, OverlayError> {
+    let mut out = [0u8; 32];
+    conn.export_keying_material(&mut out, PQ_SESSION_COOKIE_EXPORTER_LABEL, None)
+        .map_err(|e| OverlayError::Tls(format!("PQ TLS export_keying_material failed: {e}")))?;
+    Ok(xrpl_crypto::Hash256(out))
+}
+
+/// Performs an outbound hybrid PQ TLS handshake and returns the stream, negotiated KX group,
+/// and exporter-bound 32-byte session cookie.
+pub async fn connect_pq_tls_bound(
     connector: &TlsConnector,
     stream: TcpStream,
-) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NamedGroup>), OverlayError> {
+) -> Result<
+    (
+        tokio_rustls::client::TlsStream<TcpStream>,
+        Option<NamedGroup>,
+        xrpl_crypto::Hash256,
+    ),
+    OverlayError,
+> {
     let server_name = ServerName::try_from("challenger.xrpl.local")
         .map_err(|e| OverlayError::Tls(format!("server name: {e}")))?;
     let tls = connector
@@ -122,6 +145,38 @@ pub async fn connect_pq_tls(
         .await
         .map_err(|e| OverlayError::Tls(format!("PQ TLS connect failed: {e}")))?;
     let kx = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+    let cookie = export_pq_session_cookie(tls.get_ref().1)?;
+    Ok((tls, kx, cookie))
+}
+
+/// Accepts an inbound hybrid PQ TLS handshake and returns the stream, negotiated KX group,
+/// and exporter-bound 32-byte session cookie.
+pub async fn accept_pq_tls_bound(
+    acceptor: &TlsAcceptor,
+    stream: TcpStream,
+) -> Result<
+    (
+        tokio_rustls::server::TlsStream<TcpStream>,
+        Option<NamedGroup>,
+        xrpl_crypto::Hash256,
+    ),
+    OverlayError,
+> {
+    let tls = acceptor
+        .accept(stream)
+        .await
+        .map_err(|e| OverlayError::Tls(format!("PQ TLS accept failed: {e}")))?;
+    let kx = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+    let cookie = export_pq_session_cookie(tls.get_ref().1)?;
+    Ok((tls, kx, cookie))
+}
+
+/// Performs an outbound hybrid PQ TLS handshake and returns the stream + negotiated KX group.
+pub async fn connect_pq_tls(
+    connector: &TlsConnector,
+    stream: TcpStream,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NamedGroup>), OverlayError> {
+    let (tls, kx, _cookie) = connect_pq_tls_bound(connector, stream).await?;
     Ok((tls, kx))
 }
 
@@ -130,10 +185,6 @@ pub async fn accept_pq_tls(
     acceptor: &TlsAcceptor,
     stream: TcpStream,
 ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, Option<NamedGroup>), OverlayError> {
-    let tls = acceptor
-        .accept(stream)
-        .await
-        .map_err(|e| OverlayError::Tls(format!("PQ TLS accept failed: {e}")))?;
-    let kx = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+    let (tls, kx, _cookie) = accept_pq_tls_bound(acceptor, stream).await?;
     Ok((tls, kx))
 }

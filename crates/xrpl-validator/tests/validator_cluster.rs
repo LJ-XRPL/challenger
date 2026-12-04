@@ -1883,7 +1883,7 @@ async fn init_cluster_tls_telemetry_dashboard_and_metrics_end_to_end() {
     })
     .to_string();
     let submit_req = format!(
-        "POST / HTTP/1.1\r\nHost: hermes\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         submit_payload.len(),
         submit_payload
     );
@@ -1923,7 +1923,7 @@ async fn init_cluster_tls_telemetry_dashboard_and_metrics_end_to_end() {
     // Query live GET /dashboard, GET /api/telemetry, GET /metrics on node 0
     async fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, String) {
         let mut s = TcpStream::connect(addr).await.unwrap();
-        let req = format!("GET {path} HTTP/1.1\r\nHost: hermes\r\nConnection: close\r\n\r\n");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();

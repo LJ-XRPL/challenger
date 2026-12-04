@@ -72,6 +72,7 @@ pub(crate) struct PublishedTip {
     pub tx_store: Arc<dyn xrpl_nodestore::NodeStore>,
     pub recent_validated: Arc<[(u32, Hash256)]>,
     pub recent_snapshots: Arc<[(Arc<LedgerHeader>, Arc<xrpl_bonneville::StateSnapshot>)]>,
+    pub network_id: Option<u32>,
 }
 
 impl std::fmt::Debug for PublishedTip {
@@ -174,6 +175,7 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         tx_store: ledger_mgr.tx_store(),
         recent_validated,
         recent_snapshots,
+        network_id: ledger_mgr.network_id(),
     })
 }
 
@@ -661,10 +663,11 @@ impl ValidatorHandle {
             }
             let tip = self.validated_tip_rx.borrow().clone();
             let snap_opt = resolve_published_snapshot(&params, &tip);
+            let network_id = tip.network_id;
             let params_owned = params;
             return tokio::task::spawn_blocking(move || {
                 let state_ref = snap_opt.as_ref().map(|(h, s)| (h.as_ref(), s.as_ref()));
-                history_rpc::sign_rpc(&params_owned, state_ref)
+                history_rpc::sign_rpc(&params_owned, state_ref, network_id)
             })
             .await
             .map_err(|_| RpcError::bad_syntax("RPC sign worker panicked"))?;

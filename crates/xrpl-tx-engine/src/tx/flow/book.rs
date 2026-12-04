@@ -582,6 +582,7 @@ pub(super) struct BookStep {
     pub(super) offers_used: u32,
     pub(super) cache_in: Option<STAmount>,
     pub(super) cache_out: Option<STAmount>,
+    pub(super) fatal_ter: Option<TER>,
 }
 
 impl PartialEq for BookStep {
@@ -941,10 +942,15 @@ impl BookStep {
         book_cursor: &mut Hash256,
         book_end: &Hash256,
         offers_used: &mut u32,
+        fatal_ter: &mut Option<TER>,
     ) -> Result<Option<(ActiveOffer, Option<STAmount>)>, TxEngineError> {
         loop {
             if let Some((del_key, del_sle)) = pending_delete.take() {
-                let _ = offer_delete(sb, del_key, del_sle)?;
+                let ter = offer_delete(sb, del_key, del_sle)?;
+                if !ter.is_tes_success() {
+                    *fatal_ter = Some(ter);
+                    return Ok(None);
+                }
             }
 
             let Some(BookTipEntry {
@@ -1429,6 +1435,7 @@ impl BookStep {
             Ok(continue_stepping)
         };
 
+        let mut fatal_ter = None;
         let first_clob = self.next_clob_offer(
             sb,
             af_view,
@@ -1437,7 +1444,12 @@ impl BookStep {
             &mut book_cursor,
             &book_end,
             &mut offers_used,
+            &mut fatal_ter,
         )?;
+        if fatal_ter.is_some() {
+            self.fatal_ter = fatal_ter;
+            return Ok(());
+        }
         let lob_q = first_clob.as_ref().map(|(o, _)| o.quality());
 
         let mut keep_going = true;
@@ -1465,17 +1477,26 @@ impl BookStep {
                         &mut book_cursor,
                         &book_end,
                         &mut offers_used,
+                        &mut fatal_ter,
                     )? {
                         if !exec_offer(sb, ofrs_to_rm, &mut pending_delete, clob, funds)? {
                             break;
                         }
+                    }
+                    if fatal_ter.is_some() {
+                        self.fatal_ter = fatal_ter;
+                        return Ok(());
                     }
                 }
             }
         }
 
         if let Some((del_key, del_sle)) = pending_delete.take() {
-            let _ = offer_delete(sb, del_key, del_sle)?;
+            let ter = offer_delete(sb, del_key, del_sle)?;
+            if !ter.is_tes_success() {
+                self.fatal_ter = Some(ter);
+                return Ok(());
+            }
         }
 
         self.offers_used = offers_used;
@@ -1598,6 +1619,7 @@ impl BookStep {
     ) -> Result<(STAmount, STAmount), TxEngineError> {
         self.cache_in = None;
         self.cache_out = None;
+        self.fatal_ter = None;
         let zero_in = STAmount::zero_for_issue(self.book_in);
         let zero_out = STAmount::zero_for_issue(self.book_out);
         let is_mpt_out = matches!(self.book_out, Issue::Mpt { .. });
@@ -1690,6 +1712,7 @@ impl BookStep {
     ) -> Result<(STAmount, STAmount), TxEngineError> {
         let zero_in = STAmount::zero_for_issue(self.book_in);
         let zero_out = STAmount::zero_for_issue(self.book_out);
+        self.fatal_ter = None;
         let is_mpt_out = matches!(self.book_out, Issue::Mpt { .. });
         let cached_in = self.cache_in.unwrap_or(in_amt);
         let cached_out = self.cache_out.unwrap_or(zero_out);
