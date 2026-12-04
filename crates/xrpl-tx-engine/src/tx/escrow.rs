@@ -1520,11 +1520,29 @@ impl Transactor for EscrowFinish {
             }
         }
 
+        let reserve_n = escrow_owner_count(escrow.get_vl(&sf::BYTECODE));
+        let recycle_reserve = ctx.view.rules().enabled(&feature_ids::SPONSOR)
+            || ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0);
+        if recycle_reserve {
+            crate::tx::sponsor::decrease_owner_count_for_object(
+                ctx.view,
+                &escrow_owner,
+                &escrow,
+                reserve_n,
+            )?;
+        }
+
         match amount {
             STAmount::Xrp {
                 drops: amount_drops,
                 negative: false,
             } => {
+                // Re-peek dest_sle when reserve was recycled so self-escrows preserve OwnerCount.
+                let mut dest_sle = if recycle_reserve {
+                    ctx.view.peek(&dest_k)?.unwrap_or(dest_sle)
+                } else {
+                    dest_sle
+                };
                 let cur_bal = match dest_sle.get_amount(&sf::BALANCE) {
                     Some(STAmount::Xrp { drops, negative }) if !negative => drops,
                     _ => 0,
@@ -1596,13 +1614,14 @@ impl Transactor for EscrowFinish {
         }
 
         // Update destination Balance BEFORE adjusting owner count so self-escrows do not clobber Balance.
-        let reserve_n = escrow_owner_count(escrow.get_vl(&sf::BYTECODE));
-        crate::tx::sponsor::decrease_owner_count_for_object(
-            ctx.view,
-            &escrow_owner,
-            &escrow,
-            reserve_n,
-        )?;
+        if !recycle_reserve {
+            crate::tx::sponsor::decrease_owner_count_for_object(
+                ctx.view,
+                &escrow_owner,
+                &escrow,
+                reserve_n,
+            )?;
+        }
         ctx.view.erase(escrow_k.key, escrow)?;
 
         Ok(TER::TesSuccess)
@@ -1709,6 +1728,17 @@ impl Transactor for EscrowCancel {
             }
         }
 
+        let reserve_n = escrow_owner_count(escrow.get_vl(&sf::BYTECODE));
+        let recycle_reserve = ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0);
+        if recycle_reserve {
+            crate::tx::sponsor::decrease_owner_count_for_object(
+                ctx.view,
+                &escrow_owner,
+                &escrow,
+                reserve_n,
+            )?;
+        }
+
         match amount {
             STAmount::Xrp {
                 drops: amount_drops,
@@ -1785,13 +1815,14 @@ impl Transactor for EscrowCancel {
             }
         }
 
-        let reserve_n = escrow_owner_count(escrow.get_vl(&sf::BYTECODE));
-        crate::tx::sponsor::decrease_owner_count_for_object(
-            ctx.view,
-            &escrow_owner,
-            &escrow,
-            reserve_n,
-        )?;
+        if !recycle_reserve {
+            crate::tx::sponsor::decrease_owner_count_for_object(
+                ctx.view,
+                &escrow_owner,
+                &escrow,
+                reserve_n,
+            )?;
+        }
         ctx.view.erase(escrow_k.key, escrow)?;
 
         Ok(TER::TesSuccess)

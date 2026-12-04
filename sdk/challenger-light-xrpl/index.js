@@ -614,7 +614,65 @@ export function createVerifiedClient(options = {}) {
         submitOpts = { ...opts, autofill: false };
       }
       if (fallback && typeof fallback.submitAndWait === "function") {
-        return fallback.submitAndWait.call(this, txInput, submitOpts);
+        const startLedger = await this.getLedgerIndex().catch(() => null);
+        try {
+          return await fallback.submitAndWait.call(this, txInput, submitOpts);
+        } catch (err) {
+          const msg = String(err?.message || "");
+          if (!/LastLedgerSequence/i.test(msg)) {
+            throw err;
+          }
+          // Under wrapXrplClient, never allow xrpl.js's LastLedgerSequence timeout to report
+          // a definite failure unless verified account_info proves Sequence was not consumed
+          // at a validated ledger > LastLedgerSequence.
+          const lastLedger =
+            txInput && typeof txInput === "object" ? Number(txInput.LastLedgerSequence) : NaN;
+          const txSeq = txInput && typeof txInput === "object" ? Number(txInput.Sequence) : NaN;
+          const isTicketTx =
+            txInput &&
+            typeof txInput === "object" &&
+            txInput.TicketSequence != null &&
+            Number(txInput.TicketSequence) > 0;
+          const account = txInput && typeof txInput === "object" ? txInput.Account : null;
+          if (
+            !isTicketTx &&
+            account &&
+            Number.isInteger(lastLedger) &&
+            lastLedger > 0 &&
+            Number.isInteger(txSeq) &&
+            txSeq > 0
+          ) {
+            try {
+              const acctRes = await this.request({
+                command: "account_info",
+                account,
+                ledger_index: "validated",
+              });
+              const acctVerified = acctRes?.result?._challenger_verified === true;
+              const acctLedgerSeq = Number(acctRes?.result?.ledger_index);
+              const currentSeq = Number(acctRes?.result?.account_data?.Sequence);
+              if (
+                acctVerified &&
+                Number.isInteger(acctLedgerSeq) &&
+                acctLedgerSeq > lastLedger &&
+                Number.isInteger(currentSeq) &&
+                currentSeq <= txSeq
+              ) {
+                throw err;
+              }
+            } catch (verifyErr) {
+              if (verifyErr === err) {
+                throw err;
+              }
+            }
+          }
+          const unknownErr = new Error(
+            `OutcomeUnknown: Transaction was not confirmed before LastLedgerSequence${Number.isInteger(lastLedger) && lastLedger > 0 ? ` ${lastLedger}` : ""} (startLedger=${startLedger ?? "unknown"}); do not blindly retry with a new Sequence without verifying account state`
+          );
+          unknownErr.code = "OutcomeUnknown";
+          unknownErr.cause = err;
+          throw unknownErr;
+        }
       }
       if (txInput && typeof txInput === "object") {
         if (!submitOpts?.wallet || typeof submitOpts.wallet.sign !== "function") {
