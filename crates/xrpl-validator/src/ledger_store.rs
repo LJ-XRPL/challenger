@@ -160,6 +160,9 @@ struct StorageMetrics {
     bonneville_latest_seq: AtomicU32,
     bonneville_last_apply_ms: AtomicU64,
     bonneville_last_diff_entries: AtomicUsize,
+    close_last_preverify_ms: AtomicU64,
+    close_last_tx_exec_ms: AtomicU64,
+    close_last_encode_ms: AtomicU64,
 }
 
 /// Distinguishes acquired-ledger writes from locally closed ledger writes on `ledger-writer`.
@@ -2404,6 +2407,18 @@ impl LedgerManager {
             .store_metrics
             .bonneville_last_diff_entries
             .load(Ordering::Relaxed);
+        let close_last_preverify_ms = self
+            .store_metrics
+            .close_last_preverify_ms
+            .load(Ordering::Relaxed);
+        let close_last_tx_exec_ms = self
+            .store_metrics
+            .close_last_tx_exec_ms
+            .load(Ordering::Relaxed);
+        let close_last_encode_ms = self
+            .store_metrics
+            .close_last_encode_ms
+            .load(Ordering::Relaxed);
 
         if let Some(tx_store) = &self.tx_store {
             let dir = tx_store.dir();
@@ -2448,6 +2463,9 @@ impl LedgerManager {
                 bonneville_latest_seq,
                 bonneville_last_apply_ms,
                 bonneville_last_diff_entries,
+                close_last_preverify_ms,
+                close_last_tx_exec_ms,
+                close_last_encode_ms,
             }
         } else if let Some(mem_store) = &self.memory_store {
             NodeStoreTelemetry {
@@ -2467,6 +2485,9 @@ impl LedgerManager {
                 bonneville_latest_seq,
                 bonneville_last_apply_ms,
                 bonneville_last_diff_entries,
+                close_last_preverify_ms,
+                close_last_tx_exec_ms,
+                close_last_encode_ms,
             }
         } else {
             NodeStoreTelemetry {
@@ -2486,8 +2507,31 @@ impl LedgerManager {
                 bonneville_latest_seq,
                 bonneville_last_apply_ms,
                 bonneville_last_diff_entries,
+                close_last_preverify_ms,
+                close_last_tx_exec_ms,
+                close_last_encode_ms,
             }
         }
+    }
+
+    /// Returns `(preverify_ms, tx_exec_ms, encode_ms, bonneville_apply_ms)` from the
+    /// most recent ledger close.
+    #[must_use]
+    pub fn last_close_phase_ms(&self) -> (u64, u64, u64, u64) {
+        (
+            self.store_metrics
+                .close_last_preverify_ms
+                .load(Ordering::Relaxed),
+            self.store_metrics
+                .close_last_tx_exec_ms
+                .load(Ordering::Relaxed),
+            self.store_metrics
+                .close_last_encode_ms
+                .load(Ordering::Relaxed),
+            self.store_metrics
+                .bonneville_last_apply_ms
+                .load(Ordering::Relaxed),
+        )
     }
 
     /// Computes drops burned in `header`'s ledger close relative to its parent ledger.
@@ -2894,6 +2938,7 @@ impl CloseLedgerJob {
                 })
             }
 
+            let preverify_started = Instant::now();
             let prepared_results: Vec<Result<PreparedTx<'_>, Hash256>> =
                 if allow_parallel && req.ordered_txs.len() >= PARALLEL_PREVERIFY_THRESHOLD {
                     use rayon::prelude::*;
@@ -2933,8 +2978,15 @@ impl CloseLedgerJob {
                 }
             }
 
+            let preverify_ms =
+                u64::try_from(preverify_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            store_metrics
+                .close_last_preverify_ms
+                .store(preverify_ms, Ordering::Relaxed);
+
             // Align with rippled BuildLedger.cpp::applyTransactions: retry passes with
             // ApplyFlags::RETRY followed by a final non-retry pass.
+            let exec_started = Instant::now();
             let mut certain_retry = true;
 
             for pass in 0..LEDGER_TOTAL_PASSES {
@@ -3221,6 +3273,11 @@ impl CloseLedgerJob {
                 }
             }
             let retried_txs: Vec<Hash256> = remaining.into_iter().map(|otx| otx.tx_id).collect();
+            let tx_exec_ms =
+                u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            store_metrics
+                .close_last_tx_exec_ms
+                .store(tx_exec_ms, Ordering::Relaxed);
 
             let validation_amendments = if view.seq().saturating_add(1).is_multiple_of(256) {
                 let enabled_set: BTreeSet<Hash256> = view
@@ -3243,9 +3300,15 @@ impl CloseLedgerJob {
             };
 
             let (header, tx_map, shamap_state) = if view.is_externally_backed() {
+                let encode_started = Instant::now();
                 let changes = view
                     .take_dirty_changes()
                     .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                let encode_ms =
+                    u64::try_from(encode_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                store_metrics
+                    .close_last_encode_ms
+                    .store(encode_ms, Ordering::Relaxed);
                 let flat_lock = flat.as_ref().ok_or_else(|| {
                     ConsensusError::ExecutionFailed("bonneville flat state missing".into())
                 })?;

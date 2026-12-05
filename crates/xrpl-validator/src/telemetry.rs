@@ -780,6 +780,12 @@ pub struct NodeStoreTelemetry {
     pub bonneville_last_apply_ms: u64,
     /// Number of state entries changed in the most recent Bonneville `apply_ledger`.
     pub bonneville_last_diff_entries: usize,
+    /// Wall-clock milliseconds for parallel tx decode, sig preverify, and prefetch in the last close.
+    pub close_last_preverify_ms: u64,
+    /// Wall-clock milliseconds for transaction execution passes in the last close.
+    pub close_last_tx_exec_ms: u64,
+    /// Wall-clock milliseconds for dirty SLE binary encoding in the last close.
+    pub close_last_encode_ms: u64,
 }
 
 /// Escapes a Prometheus `0.0.4` label value (`\`, `"`, `\n`).
@@ -1144,6 +1150,27 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
         "Number of state entries changed in the most recent Bonneville apply_ledger.",
         "gauge",
         snap.nodestore.bonneville_last_diff_entries as u64,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_close_last_preverify_ms",
+        "Wall-clock milliseconds for parallel tx decode, sig preverify, and prefetch in the last ledger close.",
+        "gauge",
+        snap.nodestore.close_last_preverify_ms,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_close_last_tx_exec_ms",
+        "Wall-clock milliseconds for transaction execution passes in the last ledger close.",
+        "gauge",
+        snap.nodestore.close_last_tx_exec_ms,
+    );
+    write_metric_u64(
+        &mut out,
+        "xrpl_close_last_encode_ms",
+        "Wall-clock milliseconds for dirty SLE binary encoding in the last ledger close.",
+        "gauge",
+        snap.nodestore.close_last_encode_ms,
     );
     write_metric_u64(
         &mut out,

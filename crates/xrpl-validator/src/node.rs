@@ -2195,6 +2195,8 @@ impl NodeRuntime {
                 let closed_seq = closed.ledger_seq;
                 self.sync.on_ledger_locally_available(closed_hash);
                 let tx_set_len = done.req.as_ref().map_or(0, |req| req.ordered_txs.len());
+                let (preverify_ms, exec_ms, encode_ms, bonn_ms) =
+                    self.ledger_mgr.last_close_phase_ms();
                 info!(
                     seq = closed_seq,
                     hash = %closed_hash,
@@ -2204,6 +2206,10 @@ impl NodeRuntime {
                     retried = outcome.retried_txs.len(),
                     close_time = closed.close_time,
                     close_ms = self.last_close_ledger_ms,
+                    preverify_ms,
+                    exec_ms,
+                    encode_ms,
+                    bonn_ms,
                     "closed ledger"
                 );
                 let (first_seq, last_seq) = self.ledger_mgr.validated_seq_bounds();
