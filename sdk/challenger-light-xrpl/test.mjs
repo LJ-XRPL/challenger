@@ -4,7 +4,7 @@ import { createVerifiedClient, wrapXrplClient, VERIFIED_COMMANDS } from "./index
 // Mock local challenger-light HTTP server via custom fetch
 const mockFetch = async (url, init) => {
   if (String(url).endsWith("/health")) {
-    return { ok: true, status: 200, json: async () => ({ status: "ok", peers: 4 }) };
+    return { ok: true, status: 200, json: async () => ({ status: "ok", trust_model: "zero-trust-local", peers: 4 }) };
   }
   const body = JSON.parse(init.body);
   if (body.method === "account_info") {
@@ -72,7 +72,7 @@ const bal = await wrapped.getXrpBalance("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh");
 assert.equal(bal, "56786.636999");
 
 const sub = await wrapped.submit("1200002280000000");
-assert.equal(sub.result._challenger_verified, true);
+assert.equal(sub.result._challenger_verified, false);
 assert.equal(sub.result.peers_sent, 4);
 
 const book = await wrapped.request({ command: "book_offers" });
@@ -91,6 +91,9 @@ await assert.rejects(() => strictClient.request({ command: "book_offers" }), /st
 
 assert.equal(VERIFIED_COMMANDS.has("tx"), true);
 assert.equal(VERIFIED_COMMANDS.has("submit"), true);
+assert.equal(VERIFIED_COMMANDS.has("account_lines"), true);
+assert.equal(VERIFIED_COMMANDS.has("account_objects"), true);
+assert.equal(VERIFIED_COMMANDS.has("fee"), true);
 
 await wrapped.disconnect();
 console.log("challenger-light-xrpl: all tests passed ✓");

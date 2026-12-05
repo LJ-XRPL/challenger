@@ -8,19 +8,35 @@
  */
 
 export const VERIFIED_COMMANDS = new Set([
+  "ping",
+  "fee",
   "server_info",
+  "server_state",
   "ledger",
+  "ledger_closed",
+  "ledger_current",
   "account_info",
+  "account_objects",
+  "account_lines",
   "ledger_entry",
   "tx",
   "submit",
+  "subscribe",
+  "unsubscribe",
 ]);
 
-const VALIDATED_READ_COMMANDS = new Set(["ledger", "account_info", "ledger_entry", "tx"]);
+const VALIDATED_READ_COMMANDS = new Set([
+  "ledger",
+  "account_info",
+  "account_objects",
+  "account_lines",
+  "ledger_entry",
+  "tx",
+]);
 const RPC_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_FEE_DROPS = 2_000_000n; // 2 XRP ceiling matching xrpl.js default maxFeeXRP
 const DEFAULT_LEDGER_OFFSET = 20;
-const FEE_SETTINGS_INDEX = "4BC50C9B0D8515D3EAAE1E74B29A95804346C491EE1A95BF25E4AAB854A6A652";
+const FEE_SETTINGS_INDEX = "4BC50C9B0D8515D3EAAE1E74B29A95804346C491EE1A95BF25E4AAB854A6A651";
 const FEE_DROP_FIELDS = ["base_fee", "minimum_fee", "median_fee", "open_ledger_fee"];
 
 const TARGET_BOUND_PROPS = new Set([
@@ -54,6 +70,15 @@ const RECEIVER_BOUND_RPC_HELPERS = new Set([
 
 function isVerifiedResult(cmd, result) {
   if (!result || typeof result !== "object" || result.status !== "success") return false;
+  if (cmd === "fee") {
+    return result.challenger_proof?.verified_locally === true;
+  }
+  if (cmd === "ledger_closed") {
+    return (
+      result.challenger_proof?.verified_locally === true &&
+      result.challenger_proof?.quorum_validated === true
+    );
+  }
   if (!VALIDATED_READ_COMMANDS.has(cmd)) return false;
   return (
     result.validated === true &&
@@ -344,6 +369,163 @@ function timeoutSignal() {
 }
 
 /**
+ * Rippled-compatible WebSocket transport talking to `challenger-light --wallet-ws`
+ * (`ws://127.0.0.1:6006` locally or `wss://<node>.ts.net` over Tailscale Serve).
+ * Supports live `ledgerClosed` stream subscriptions (`on("ledgerClosed", fn)`).
+ */
+export class LocalWalletWsTransport {
+  constructor(url = "ws://127.0.0.1:6006", opts = {}) {
+    this.url = url;
+    this._WebSocket = opts.WebSocket || globalThis.WebSocket;
+    this._timeoutMs = opts.timeoutMs || RPC_TIMEOUT_MS;
+    this._ws = null;
+    this._connected = false;
+    this._nextId = 1;
+    this._pending = new Map();
+    this._listeners = new Map();
+  }
+
+  transportKind() {
+    return "wallet-ws";
+  }
+
+  on(event, fn) {
+    if (!this._listeners.has(event)) this._listeners.set(event, new Set());
+    this._listeners.get(event).add(fn);
+    return this;
+  }
+
+  off(event, fn) {
+    this._listeners.get(event)?.delete(fn);
+    return this;
+  }
+
+  _emit(event, payload) {
+    const set = this._listeners.get(event);
+    if (!set) return;
+    for (const fn of set) {
+      try {
+        fn(payload);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  async connect(connectTimeoutMs = 5_000) {
+    if (this._connected && this._ws) return { status: "ok", url: this.url };
+    if (typeof this._WebSocket !== "function") {
+      throw new Error("Global WebSocket is unavailable; pass opts.WebSocket");
+    }
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const ws = new this._WebSocket(this.url);
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try { ws.close(); } catch {}
+          reject(new Error(`Wallet WebSocket connect timed out (${this.url})`));
+        }
+      }, connectTimeoutMs);
+
+      ws.addEventListener("open", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this._ws = ws;
+        this._connected = true;
+        resolve();
+      });
+      ws.addEventListener("error", () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Wallet WebSocket failed to connect (${this.url})`));
+        }
+      });
+      ws.addEventListener("close", () => {
+        this._connected = false;
+        this._ws = null;
+        for (const [, entry] of this._pending) {
+          clearTimeout(entry.timer);
+          entry.reject(new Error("Wallet WebSocket closed before response"));
+        }
+        this._pending.clear();
+        this._emit("disconnected", { url: this.url });
+      });
+      ws.addEventListener("message", (ev) => {
+        let msg;
+        try {
+          msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+        } catch {
+          return;
+        }
+        if (msg.type === "ledgerClosed") {
+          this._emit("ledgerClosed", msg);
+          return;
+        }
+        if (msg.id != null && this._pending.has(msg.id)) {
+          const entry = this._pending.get(msg.id);
+          this._pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.status === "error") {
+            entry.resolve({
+              result: {
+                status: "error",
+                error: msg.error || "unknownError",
+                error_message: msg.error_message || "request failed",
+                ...(msg.exists !== undefined ? { exists: msg.exists } : {}),
+                ...(msg.challenger_proof ? { challenger_proof: msg.challenger_proof } : {}),
+              },
+            });
+          } else {
+            entry.resolve({
+              result: {
+                status: "success",
+                ...(msg.result && typeof msg.result === "object" ? msg.result : {}),
+              },
+            });
+          }
+        }
+      });
+    });
+    return { status: "ok", url: this.url };
+  }
+
+  disconnect() {
+    this._connected = false;
+    if (this._ws) {
+      try { this._ws.close(); } catch {}
+      this._ws = null;
+    }
+  }
+
+  isConnected() {
+    return this._connected && this._ws !== null;
+  }
+
+  async request(req) {
+    if (!this.isConnected()) {
+      await this.connect();
+    }
+    const { command, method, id: _ignored, ...rest } = req;
+    const cmd = command || method;
+    if (!cmd) throw new Error("Missing request.command");
+    const id = this._nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this._pending.has(id)) {
+          this._pending.delete(id);
+          reject(new Error(`Wallet WebSocket request '${cmd}' timed out`));
+        }
+      }, this._timeoutMs);
+      this._pending.set(id, { resolve, reject, timer });
+      this._ws.send(JSON.stringify({ id, command: cmd, ...rest }));
+    });
+  }
+}
+
+/**
  * Local JSON-RPC transport talking to a desktop/server `challenger-light` daemon
  * (`http://127.0.0.1:5005` by default). Zero relay, direct XRPL/2.3 P2P verification.
  */
@@ -424,7 +606,13 @@ export class LocalLightRpcTransport {
  */
 export function createVerifiedClient(options = {}) {
   const transport =
-    options.lightClient || new LocalLightRpcTransport(options.localRpc || "http://127.0.0.1:5005", options.fetch);
+    options.lightClient ||
+    (options.walletWs
+      ? new LocalWalletWsTransport(options.walletWs, {
+          WebSocket: options.WebSocket,
+          timeoutMs: options.timeoutMs,
+        })
+      : new LocalLightRpcTransport(options.localRpc || "http://127.0.0.1:5005", options.fetch));
   const fallback = options.fallbackClient || null;
   const strict = Boolean(options.strict);
   const maxFeeDrops = resolveMaxFeeDrops(options.maxFeeDrops, DEFAULT_MAX_FEE_DROPS);
@@ -440,6 +628,23 @@ export function createVerifiedClient(options = {}) {
       options.maxFeeXRP ??
       fallback?.maxFeeXRP ??
       String(Number(maxFeeDrops) / 1_000_000),
+
+    transportKind() {
+      if (typeof transport.transportKind === "function") return transport.transportKind();
+      return options.lightClient ? "wasm" : "local-rpc";
+    },
+
+    on(event, fn) {
+      if (typeof transport.on === "function") transport.on(event, fn);
+      else if (typeof fallback?.on === "function") fallback.on(event, fn);
+      return this;
+    },
+
+    off(event, fn) {
+      if (typeof transport.off === "function") transport.off(event, fn);
+      else if (typeof fallback?.off === "function") fallback.off(event, fn);
+      return this;
+    },
 
     async connect() {
       const tasks = [transport.connect()];
@@ -517,6 +722,30 @@ export function createVerifiedClient(options = {}) {
       const whole = drops / 1_000_000n;
       const frac = String(drops % 1_000_000n).padStart(6, "0").replace(/0+$/, "");
       return frac ? `${whole}.${frac}` : `${whole}`;
+    },
+
+    async getAccountLines(address, opts = {}) {
+      const req = { command: "account_lines", account: address, ...opts };
+      const res = await this.request(req);
+      if (res?.result?.error) {
+        throw new Error(res.result.error_message || res.result.error);
+      }
+      if (res?.result?._challenger_verified !== true) {
+        throw new Error("Refusing unverified account_lines response");
+      }
+      return res.result.lines || [];
+    },
+
+    async getAccountObjects(address, opts = {}) {
+      const req = { command: "account_objects", account: address, ...opts };
+      const res = await this.request(req);
+      if (res?.result?.error) {
+        throw new Error(res.result.error_message || res.result.error);
+      }
+      if (res?.result?._challenger_verified !== true) {
+        throw new Error("Refusing unverified account_objects response");
+      }
+      return res.result.account_objects || [];
     },
 
     async autofill(tx, signersCountOrOpts, maybeOpts, ...restArgs) {
@@ -795,6 +1024,9 @@ export function wrapXrplClient(xrplClient, options = {}) {
       if (prop === "relaysStatus") return verified.relaysStatus.bind(verified);
       if (prop === "getLedgerIndex") return (...args) => verified.getLedgerIndex.apply(receiver, args);
       if (prop === "getXrpBalance") return (...args) => verified.getXrpBalance.apply(receiver, args);
+      if (prop === "getAccountLines") return (...args) => verified.getAccountLines.apply(receiver, args);
+      if (prop === "getAccountObjects") return (...args) => verified.getAccountObjects.apply(receiver, args);
+      if (prop === "transportKind") return verified.transportKind.bind(verified);
       if (prop === "autofill") return (...args) => verified.autofill.apply(receiver, args);
       if (prop === "prepareTransaction") {
         return (...args) => verified.prepareTransaction.apply(receiver, args);
@@ -812,4 +1044,34 @@ export function wrapXrplClient(xrplClient, options = {}) {
       return val;
     },
   });
+}
+
+/**
+ * One-line embeddable factory for wallets & dApps.
+ *
+ * Probes a local `challenger-light --wallet-ws` node first (`ws://127.0.0.1:6006`,
+ * 600ms timeout) when `autoLocal !== false`. If running, connects directly with zero
+ * relays; otherwise falls back seamlessly to `options.lightClient` (in-browser WASM)
+ * or `options.localRpc`.
+ */
+export async function createEmbeddedClient(options = {}) {
+  const walletWsUrl = options.walletWs || "ws://127.0.0.1:6006";
+  if (options.autoLocal !== false && !options.lightClient) {
+    const wsTransport = new LocalWalletWsTransport(walletWsUrl, {
+      WebSocket: options.WebSocket,
+      timeoutMs: options.timeoutMs,
+    });
+    try {
+      await wsTransport.connect(options.probeTimeoutMs || 600);
+      return createVerifiedClient({
+        ...options,
+        lightClient: wsTransport,
+      });
+    } catch {
+      wsTransport.disconnect();
+    }
+  }
+  const client = createVerifiedClient(options);
+  await client.connect();
+  return client;
 }
