@@ -4,7 +4,7 @@ import {
   normalizeRelay,
   parseRelayList,
 } from "./challenger-light.js";
-import { initChallengerPay } from "./pay.js";
+import { initChallengerPay } from "./pay.js?v=60";
 
 let payController = null;
 
@@ -575,9 +575,11 @@ document.querySelectorAll("[data-theme-cycle], [data-theme-toggle]").forEach((bt
 /* ---------- Tab Navigation (syncs mobile tabs + tablet/desktop sidebar) ---------- */
 const TAB_TITLES = {
   overview: "Overview",
-  pay: "Pay P2P",
+  pay: "Pay P2P (Experimental)",
+  mesh: "Mesh Network (Experimental)",
   verify: "Verify Account",
   ledger: "Ledger & Audit",
+  squads: "Squad Wars",
   leaderboard: "Uptime Leaderboard",
   settings: "Settings & RPC",
 };
@@ -606,18 +608,53 @@ function onUserActivity() {
   window.addEventListener(evt, onUserActivity, { passive: true });
 });
 
+function closeMobileSidebar() {
+  el("app-sidebar")?.classList.remove("mobile-open");
+  el("sidebar-backdrop")?.classList.remove("open");
+}
+
 function switchTab(tabName) {
   activeTab = tabName;
+  closeMobileSidebar();
   document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tabName}`));
   if (el("workspace-title")) el("workspace-title").textContent = TAB_TITLES[tabName] || "Overview";
   syncCompactMode();
   if (tabName === "leaderboard" && typeof refreshLeaderboard === "function") {
     refreshLeaderboard();
-  }
-  if (tabName === "pay" && payController) {
+  } else if (tabName === "squads" && typeof refreshSquads === "function") {
+    refreshSquads();
+  } else if (tabName === "pay" && payController) {
     payController.onTabOpened();
+  } else if (tabName === "mesh") {
+    const host = el("mesh-shadow-host");
+    if (host && !host.dataset.meshMounted) {
+      host.dataset.meshMounted = "1";
+      import("./mesh-lab.js?v=18")
+        .then((mod) => mod.mountMeshInShadow(host))
+        .catch((err) => {
+          host.dataset.meshMounted = "";
+          console.error("Failed to mount Mesh tab:", err);
+        });
+    }
   }
+}
+
+if (el("mobile-menu-btn")) {
+  el("mobile-menu-btn").addEventListener("click", () => {
+    const sb = el("app-sidebar");
+    const bd = el("sidebar-backdrop");
+    if (!sb) return;
+    const opening = !sb.classList.contains("mobile-open");
+    sb.classList.toggle("mobile-open", opening);
+    bd?.classList.toggle("open", opening);
+  });
+}
+if (el("sidebar-backdrop")) {
+  el("sidebar-backdrop").addEventListener("click", closeMobileSidebar);
+}
+if (el("mobile-sidebar-close")) {
+  el("mobile-sidebar-close").addEventListener("click", closeMobileSidebar);
 }
 
 document.querySelectorAll("[data-tab]").forEach((btn) => {
@@ -751,11 +788,65 @@ function defaultRelayList() {
   const primary = fallbackOriginRelay();
   if (primary.origin === "https://light.lukejudges.com") {
     try {
-      return [primary, normalizeRelay("https://light2.lukejudges.com")];
+      const cached = sessionStorage.getItem("challenger_fastest_relays_v1");
+      if (cached) {
+        const parsed = parseRelayList(cached);
+        if (parsed.length > 0) return parsed;
+      }
+    } catch {}
+    try {
+      return [
+        primary,
+        normalizeRelay("https://us-east.light.lukejudges.com"),
+        normalizeRelay("https://us-west.light.lukejudges.com"),
+        normalizeRelay("https://apac.light.lukejudges.com"),
+        normalizeRelay("https://gcc.lukejudges.com"),
+      ];
     } catch {}
   }
   return [primary];
 }
+
+// Background regional RTT race: if user didn't pin a custom relay, pick the closest live relay from network.json
+(async function autoSelectClosestGlobalRelay() {
+  try {
+    if ((localStorage.getItem("challenger_relay_url") || "").trim()) return;
+    if (location.origin !== "https://light.lukejudges.com") return;
+    if (sessionStorage.getItem("challenger_fastest_relays_v1")) return;
+    const r = await fetch("https://challenger.lukejudges.com/network.json", { cache: "no-store" });
+    if (!r.ok) return;
+    const data = await r.json();
+    const nodes = (data?.nodes || []).filter((n) => n && n.healthy !== false && typeof n.url === "string" && n.url.startsWith("https://"));
+    if (nodes.length < 2) return;
+    const probed = await Promise.all(
+      nodes.map(async (n) => {
+        const u = n.health_url || `${n.url.replace(/\/$/, "")}/health`;
+        const ac = new AbortController();
+        const tm = setTimeout(() => ac.abort(), 2500);
+        const t0 = performance.now();
+        try {
+          const pr = await fetch(u, { cache: "no-store", signal: ac.signal });
+          clearTimeout(tm);
+          return { url: n.url, rtt: pr.ok ? performance.now() - t0 : Infinity };
+        } catch {
+          clearTimeout(tm);
+          return { url: n.url, rtt: Infinity };
+        }
+      })
+    );
+    const live = probed.filter((p) => Number.isFinite(p.rtt)).sort((a, b) => a.rtt - b.rtt);
+    if (!live.length) return;
+    const ordered = live.map((p) => p.url);
+    sessionStorage.setItem("challenger_fastest_relays_v1", ordered.join(","));
+    const curOrigin = state.activeRelays?.[0]?.origin;
+    const bestRtt = live[0].rtt;
+    const curEntry = live.find((p) => p.url === curOrigin);
+    if (curOrigin && ordered[0] !== curOrigin && (!curEntry || curEntry.rtt - bestRtt > 25)) {
+      pushFeed(`Mesh auto-routed to fastest regional relay: ${new URL(ordered[0]).host} (${Math.round(bestRtt)} ms)`);
+      connectRelays(ordered);
+    }
+  } catch { /* non-fatal */ }
+})();
 
 function stripQueryParam(paramName) {
   try {
@@ -1577,13 +1668,224 @@ document.querySelectorAll("[data-copy]").forEach((btn) => {
   });
 });
 
+/* ---------- OTA Service Worker Updates ---------- */
+const otaState = {
+  reg: null,
+  updateReady: false,
+  reloading: false,
+  version: "",
+  lastAutoCheckAt: 0,
+  alreadyUpToDateClicked: false,
+};
+
+function setOtaStatus(msg, tone = "") {
+  const box = el("ota-status-msg");
+  if (!box) return;
+  box.textContent = msg || "";
+  box.style.color = tone === "ok" ? "var(--ok-bright)" : tone === "err" ? "var(--warn)" : "var(--mute)";
+}
+
+function markOtaUpdateReady() {
+  otaState.updateReady = true;
+  otaState.alreadyUpToDateClicked = false;
+  el("ota-update-banner")?.classList.remove("hidden");
+  const btn = el("ota-update-btn");
+  if (btn) {
+    btn.textContent = "Apply Update & Reload";
+    btn.classList.remove("btn-secondary");
+    btn.classList.add("btn-primary");
+    btn.disabled = false;
+  }
+  setOtaStatus("New version downloaded — tap to reload.", "ok");
+}
+
+function querySwVersion() {
+  const ctrl = navigator.serviceWorker?.controller;
+  if (!ctrl) return;
+  try {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = (ev) => {
+      if (ev.data && ev.data.type === "sw_version" && ev.data.version) {
+        otaState.version = ev.data.version;
+        if (el("pwa-version-label")) el("pwa-version-label").textContent = ev.data.version;
+      }
+    };
+    ctrl.postMessage({ type: "GET_VERSION" }, [ch.port2]);
+  } catch {}
+}
+
+function triggerOtaReload() {
+  if (otaState.reloading) return;
+  otaState.reloading = true;
+  setOtaStatus("Applying update…", "ok");
+  const hardReload = () => {
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.set("_ota", String(Date.now()));
+      window.location.replace(u.toString());
+    } catch {
+      window.location.reload();
+    }
+  };
+  const waiting = otaState.reg?.waiting;
+  if (waiting) {
+    try {
+      waiting.postMessage({ type: "SKIP_WAITING" });
+    } catch {}
+    setTimeout(hardReload, 700);
+  } else {
+    hardReload();
+  }
+}
+
+try {
+  const _u = new URL(window.location.href);
+  if (_u.searchParams.has("_ota")) {
+    _u.searchParams.delete("_ota");
+    window.history.replaceState({}, "", _u.toString());
+  }
+} catch {}
+
+async function checkOrApplyOtaUpdate() {
+  const btn = el("ota-update-btn");
+  if (otaState.updateReady) {
+    triggerOtaReload();
+    return;
+  }
+  if (!("serviceWorker" in navigator)) {
+    window.location.reload();
+    return;
+  }
+  if (otaState.alreadyUpToDateClicked) {
+    // Second tap forces a full cache refresh & reload
+    if (btn) btn.disabled = true;
+    setOtaStatus("Refreshing cached app shell…");
+    try {
+      if ("caches" in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if (otaState.reg) await otaState.reg.update();
+    } catch {}
+    window.location.reload();
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+  }
+  setOtaStatus("Checking for newer Challenger Light build…");
+  try {
+    const reg = otaState.reg || (await navigator.serviceWorker.getRegistration());
+    otaState.reg = reg || null;
+    if (!reg) {
+      window.location.reload();
+      return;
+    }
+    const prevVersion = otaState.version;
+    await reg.update();
+
+    if (reg.waiting) {
+      markOtaUpdateReady();
+      triggerOtaReload();
+      return;
+    }
+    if (reg.installing) {
+      setOtaStatus("Downloading new version…", "ok");
+      await new Promise((resolve) => {
+        const sw = reg.installing;
+        const done = () => resolve();
+        sw.addEventListener("statechange", () => {
+          if (sw.state === "installed" || sw.state === "activated" || sw.state === "redundant") done();
+        });
+        setTimeout(done, 8000);
+      });
+      if (reg.waiting || otaState.updateReady) {
+        triggerOtaReload();
+        return;
+      }
+    }
+
+    querySwVersion();
+    if (prevVersion && otaState.version && otaState.version !== prevVersion) {
+      triggerOtaReload();
+      return;
+    }
+    otaState.alreadyUpToDateClicked = true;
+    setOtaStatus(`Up to date${otaState.version ? ` (${otaState.version})` : ""}. Tap again to force refresh.`, "ok");
+    if (btn) {
+      btn.textContent = "Force Refresh App";
+      btn.disabled = false;
+    }
+  } catch (err) {
+    setOtaStatus(`Update check failed: ${err.message}`, "err");
+    if (btn) {
+      btn.textContent = "Check for Update";
+      btn.disabled = false;
+    }
+  }
+}
+
+if (el("ota-update-btn")) {
+  el("ota-update-btn").addEventListener("click", checkOrApplyOtaUpdate);
+}
+if (el("ota-banner-btn")) {
+  el("ota-banner-btn").addEventListener("click", triggerOtaReload);
+}
+if (el("ota-banner-dismiss")) {
+  el("ota-banner-dismiss").addEventListener("click", () => {
+    el("ota-update-banner")?.classList.add("hidden");
+  });
+}
+
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("./sw.js").catch(() => {});
+  let hadController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    querySwVersion();
+    if (hadController) {
+      if (otaState.reloading) {
+        window.location.reload();
+      } else {
+        markOtaUpdateReady();
+      }
+    }
+    hadController = true;
+  });
+
+  navigator.serviceWorker
+    .register("./sw.js", { updateViaCache: "none" })
+    .then((reg) => {
+      otaState.reg = reg;
+      querySwVersion();
+      if (reg.waiting && navigator.serviceWorker.controller) {
+        markOtaUpdateReady();
+      }
+      reg.addEventListener("updatefound", () => {
+        const sw = reg.installing;
+        if (!sw) return;
+        sw.addEventListener("statechange", () => {
+          if (sw.state === "installed" && navigator.serviceWorker.controller) {
+            markOtaUpdateReady();
+          }
+        });
+      });
+      setInterval(() => {
+        if (document.visibilityState === "visible") {
+          reg.update().catch(() => {});
+        }
+      }, 15 * 60 * 1000);
+    })
+    .catch(() => {});
 }
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     lastUserActivityAt = Date.now();
+    if (otaState.reg && Date.now() - otaState.lastAutoCheckAt > 60000) {
+      otaState.lastAutoCheckAt = Date.now();
+      otaState.reg.update().catch(() => {});
+    }
     if (!state.client || !state.client.isConnected()) {
       connectRelays(state.activeRelays || defaultRelayList());
     }
@@ -3903,6 +4205,9 @@ function applyImportedIdentity(data) {
 
   renderMyIdentityCard();
   sendLightHeartbeat(true).then(() => refreshLeaderboard());
+  if (typeof syncPushSubscriptionIfActive === "function") {
+    syncPushSubscriptionIfActive();
+  }
 }
 
 async function createDevicePairCode() {
@@ -4279,3 +4584,975 @@ if (el("lb-share-card-btn")) {
     }
   });
 }
+
+/* ---------- Web Push Notifications & Deep-Link Verification ---------- */
+const PUSH_PREFS_KEY = "challenger_push_prefs_v1";
+const PUSH_WATCHED_KEY = "challenger_push_watched_v1";
+const XRPL_CLASSIC_RE = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+
+const pushState = {
+  vapidKey: "",
+  subscription: null,
+  busy: false,
+  prefs: {
+    node_offline: true,
+    milestones: true,
+    watched_accounts: true,
+    network_fleet: true,
+  },
+  watchedAccounts: [],
+};
+
+function loadPushLocalState() {
+  try {
+    const rawPrefs = localStorage.getItem(PUSH_PREFS_KEY);
+    if (rawPrefs) {
+      const parsed = JSON.parse(rawPrefs);
+      if (parsed && typeof parsed === "object") {
+        pushState.prefs = {
+          node_offline: parsed.node_offline !== false,
+          milestones: parsed.milestones !== false,
+          watched_accounts: parsed.watched_accounts !== false,
+          network_fleet: parsed.network_fleet !== false,
+        };
+      }
+    }
+    const rawWatched = localStorage.getItem(PUSH_WATCHED_KEY);
+    if (rawWatched) {
+      const arr = JSON.parse(rawWatched);
+      if (Array.isArray(arr)) {
+        pushState.watchedAccounts = arr.filter((a) => typeof a === "string" && XRPL_CLASSIC_RE.test(a)).slice(0, 5);
+      }
+    }
+  } catch {}
+}
+
+function savePushLocalState() {
+  try {
+    localStorage.setItem(PUSH_PREFS_KEY, JSON.stringify(pushState.prefs));
+    localStorage.setItem(PUSH_WATCHED_KEY, JSON.stringify(pushState.watchedAccounts));
+  } catch {}
+}
+
+function setPushFeedback(msg, tone = "") {
+  const box = el("push-feedback");
+  if (!box) return;
+  box.textContent = msg || "";
+  box.style.color = tone === "ok" ? "var(--ok-bright)" : tone === "err" ? "var(--warn)" : "var(--mute)";
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const output = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) output[i] = raw.charCodeAt(i);
+  return output;
+}
+
+function renderPushWatchedList() {
+  const listEl = el("push-watched-list");
+  if (!listEl) return;
+  if (!pushState.watchedAccounts.length) {
+    listEl.innerHTML = `<span class="mono muted" style="font-size:0.7rem;">No watched addresses yet.</span>`;
+    return;
+  }
+  listEl.innerHTML = pushState.watchedAccounts
+    .map(
+      (addr) => `
+      <span class="chip mono" style="display:inline-flex;align-items:center;gap:0.4rem;padding:0.28rem 0.55rem;font-size:0.7rem;">
+        <button type="button" data-push-verify="${esc(addr)}" style="background:none;border:0;color:var(--text);font:inherit;cursor:pointer;padding:0;" title="Verify ${esc(addr)} locally">${esc(addr.slice(0, 8))}…${esc(addr.slice(-5))}</button>
+        <button type="button" data-push-unwatch="${esc(addr)}" style="background:none;border:0;color:var(--mute);font:inherit;cursor:pointer;padding:0 0.1rem;" aria-label="Remove ${esc(addr)}">×</button>
+      </span>`
+    )
+    .join("");
+  listEl.querySelectorAll("[data-push-verify]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const addr = btn.dataset.pushVerify;
+      switchTab("verify");
+      if (el("addr-input")) el("addr-input").value = addr;
+      requestAccountProof(addr);
+    });
+  });
+  listEl.querySelectorAll("[data-push-unwatch]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const addr = btn.dataset.pushUnwatch;
+      pushState.watchedAccounts = pushState.watchedAccounts.filter((a) => a !== addr);
+      savePushLocalState();
+      renderPushWatchedList();
+      syncPushSubscriptionIfActive();
+    });
+  });
+}
+
+function renderPushUI() {
+  const pill = el("push-status-pill");
+  const desc = el("push-state-desc");
+  const toggleBtn = el("push-toggle-btn");
+  const testBtn = el("push-test-btn");
+  if (!pill || !toggleBtn) return;
+
+  if (el("push-pref-offline")) el("push-pref-offline").checked = pushState.prefs.node_offline;
+  if (el("push-pref-milestones")) el("push-pref-milestones").checked = pushState.prefs.milestones;
+  if (el("push-pref-accounts")) el("push-pref-accounts").checked = pushState.prefs.watched_accounts;
+  if (el("push-pref-network")) el("push-pref-network").checked = pushState.prefs.network_fleet;
+  renderPushWatchedList();
+
+  const supported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  if (isIos && !isStandalone) {
+    pill.textContent = "Install First (iOS)";
+    pill.classList.remove("ok");
+    if (desc) desc.textContent = "iOS requires installing Challenger Light to your Home Screen (Share → Add to Home Screen) before enabling push notifications.";
+    toggleBtn.textContent = "Install to Home Screen";
+    toggleBtn.disabled = false;
+    if (testBtn) testBtn.style.display = "none";
+    return;
+  }
+
+  if (!supported) {
+    pill.textContent = "Unsupported";
+    pill.classList.remove("ok");
+    if (desc) desc.textContent = "This browser does not support Web Push notifications.";
+    toggleBtn.textContent = "Push Unavailable";
+    toggleBtn.disabled = true;
+    if (testBtn) testBtn.style.display = "none";
+    return;
+  }
+
+  if (Notification.permission === "denied") {
+    pill.textContent = "Blocked";
+    pill.classList.remove("ok");
+    if (desc) desc.textContent = "Notifications are blocked in your browser/OS settings. Re-enable them for this site to receive alerts.";
+    toggleBtn.textContent = "Notifications Blocked";
+    toggleBtn.disabled = true;
+    if (testBtn) testBtn.style.display = "none";
+    return;
+  }
+
+  if (pushState.subscription) {
+    pill.textContent = "Armed";
+    pill.classList.add("ok");
+    if (desc) desc.textContent = "Push alerts are active for this device. Toggle individual triggers or watched XRPL addresses below.";
+    toggleBtn.textContent = pushState.busy ? "Updating…" : "Disable Push Alerts";
+    toggleBtn.disabled = pushState.busy;
+    if (testBtn) {
+      testBtn.style.display = "inline-flex";
+      testBtn.disabled = pushState.busy;
+    }
+  } else {
+    pill.textContent = "Off";
+    pill.classList.remove("ok");
+    if (desc) desc.textContent = "Zero-PII Web Push alerts tied to your local node identity. Tap any alert to jump straight into local SHAMap verification.";
+    toggleBtn.textContent = pushState.busy ? "Enabling…" : "Enable Push Alerts";
+    toggleBtn.disabled = pushState.busy;
+    if (testBtn) testBtn.style.display = "none";
+  }
+}
+
+async function fetchVapidPublicKey() {
+  if (pushState.vapidKey) return pushState.vapidKey;
+  const resp = await fetch(`${LB_API_BASE}/api/light/push/vapid-key`);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.public_key) {
+    throw new Error(data.error || "Could not load VAPID public key");
+  }
+  pushState.vapidKey = data.public_key;
+  return pushState.vapidKey;
+}
+
+async function syncPushSubscriptionToServer(sub) {
+  const subJson = typeof sub.toJSON === "function" ? sub.toJSON() : sub;
+  const resp = await fetch(`${LB_API_BASE}/api/light/push/subscribe`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      node_id: lbState.nodeId,
+      auth_token: lbState.authToken,
+      subscription: {
+        endpoint: subJson.endpoint,
+        keys: subJson.keys,
+      },
+      prefs: pushState.prefs,
+      watched_accounts: pushState.watchedAccounts,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+async function syncPushSubscriptionIfActive() {
+  if (!pushState.subscription) return;
+  try {
+    await syncPushSubscriptionToServer(pushState.subscription);
+    setPushFeedback("Notification preferences synced ✓", "ok");
+  } catch (err) {
+    setPushFeedback(`Sync failed: ${err.message}`, "err");
+  }
+}
+
+async function enablePushNotifications() {
+  if (isIos && !isStandalone) {
+    triggerInstall();
+    return;
+  }
+  pushState.busy = true;
+  renderPushUI();
+  setPushFeedback("Requesting permission…");
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") {
+      setPushFeedback("Notification permission not granted.", "err");
+      return;
+    }
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      const vapidPub = await fetchVapidPublicKey();
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidPub),
+      });
+    }
+    await syncPushSubscriptionToServer(sub);
+    pushState.subscription = sub;
+    setPushFeedback("Push notifications armed ✓", "ok");
+  } catch (err) {
+    setPushFeedback(`Could not enable push: ${err.message}`, "err");
+  } finally {
+    pushState.busy = false;
+    renderPushUI();
+  }
+}
+
+async function disablePushNotifications() {
+  pushState.busy = true;
+  renderPushUI();
+  setPushFeedback("Disabling push alerts…");
+  try {
+    const sub = pushState.subscription;
+    if (sub) {
+      try {
+        await fetch(`${LB_API_BASE}/api/light/push/unsubscribe`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            node_id: lbState.nodeId,
+            auth_token: lbState.authToken,
+            endpoint: sub.endpoint,
+          }),
+        });
+      } catch {}
+      try {
+        await sub.unsubscribe();
+      } catch {}
+    }
+    pushState.subscription = null;
+    setPushFeedback("Push notifications disabled.", "");
+  } finally {
+    pushState.busy = false;
+    renderPushUI();
+  }
+}
+
+async function sendTestPushNotification() {
+  if (!pushState.subscription) return;
+  const btn = el("push-test-btn");
+  if (btn) btn.disabled = true;
+  pushState.awaitingTestAck = true;
+  if (pushState.testAckTimer) clearTimeout(pushState.testAckTimer);
+  setPushFeedback("Sending encrypted Web Push…");
+  try {
+    const resp = await fetch(`${LB_API_BASE}/api/light/push/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: lbState.nodeId,
+        auth_token: lbState.authToken,
+        endpoint: pushState.subscription.endpoint,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      pushState.awaitingTestAck = false;
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    setPushFeedback(`Push accepted by relay (HTTP ${data.status || 201}) — waiting for device…`, "ok");
+    pushState.testAckTimer = setTimeout(() => {
+      if (!pushState.awaitingTestAck) return;
+      pushState.awaitingTestAck = false;
+      if (!otaState.version) {
+        setPushFeedback("Push sent (HTTP 201) but older Service Worker may be active — tap Check for Update above, then retry.", "err");
+      } else {
+        setPushFeedback(`Push sent (HTTP 201) to ${otaState.version} — check Notification Center / Focus mode if no banner appeared.`, "ok");
+      }
+    }, 6000);
+  } catch (err) {
+    pushState.awaitingTestAck = false;
+    setPushFeedback(`Test failed: ${err.message}`, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function handlePushDeepLink(urlStr) {
+  try {
+    const u = new URL(urlStr, location.href);
+    const tab = (u.searchParams.get("tab") || "").trim().toLowerCase();
+    const acct = (u.searchParams.get("account") || "").trim();
+    if (tab && ["overview", "verify", "ledger", "squads", "leaderboard", "settings"].includes(tab)) {
+      switchTab(tab);
+    }
+    if (acct && XRPL_CLASSIC_RE.test(acct)) {
+      switchTab("verify");
+      if (el("addr-input")) el("addr-input").value = acct;
+      const tryVerify = () => {
+        if (state.client) {
+          requestAccountProof(acct);
+        } else {
+          setTimeout(tryVerify, 600);
+        }
+      };
+      tryVerify();
+    }
+  } catch {}
+}
+
+async function initPushNotifications() {
+  loadPushLocalState();
+  renderPushUI();
+
+  if (el("push-toggle-btn")) {
+    el("push-toggle-btn").addEventListener("click", () => {
+      if (pushState.subscription) {
+        disablePushNotifications();
+      } else {
+        enablePushNotifications();
+      }
+    });
+  }
+  if (el("push-test-btn")) {
+    el("push-test-btn").addEventListener("click", sendTestPushNotification);
+  }
+
+  const prefMap = [
+    ["push-pref-offline", "node_offline"],
+    ["push-pref-milestones", "milestones"],
+    ["push-pref-accounts", "watched_accounts"],
+    ["push-pref-network", "network_fleet"],
+  ];
+  prefMap.forEach(([id, key]) => {
+    const cb = el(id);
+    if (!cb) return;
+    cb.addEventListener("change", () => {
+      pushState.prefs[key] = cb.checked;
+      savePushLocalState();
+      syncPushSubscriptionIfActive();
+    });
+  });
+
+  if (el("push-watch-form")) {
+    el("push-watch-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inp = el("push-watch-input");
+      const addr = (inp?.value || "").trim();
+      if (!XRPL_CLASSIC_RE.test(addr)) {
+        setPushFeedback("Enter a valid classic XRPL r... address.", "err");
+        return;
+      }
+      if (pushState.watchedAccounts.includes(addr)) {
+        setPushFeedback("Address is already watched.", "");
+        return;
+      }
+      if (pushState.watchedAccounts.length >= 5) {
+        setPushFeedback("Maximum 5 watched addresses per device.", "err");
+        return;
+      }
+      pushState.watchedAccounts.push(addr);
+      savePushLocalState();
+      if (inp) inp.value = "";
+      renderPushWatchedList();
+      if (pushState.subscription) {
+        syncPushSubscriptionIfActive();
+      } else {
+        setPushFeedback("Saved locally — enable Push Alerts above to receive pings.", "ok");
+      }
+    });
+  }
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", (ev) => {
+      if (!ev.data) return;
+      if (ev.data.type === "push_navigate" && ev.data.url) {
+        handlePushDeepLink(ev.data.url);
+      } else if (ev.data.type === "push_received") {
+        pushState.awaitingTestAck = false;
+        if (pushState.testAckTimer) clearTimeout(pushState.testAckTimer);
+        setPushFeedback(`Received by device (${ev.data.version || "SW"}) ✓ — if no banner popped up, check iOS/macOS Notification settings or Focus mode.`, "ok");
+      } else if (ev.data.type === "push_error") {
+        pushState.awaitingTestAck = false;
+        if (pushState.testAckTimer) clearTimeout(pushState.testAckTimer);
+        setPushFeedback(`Device received push but showNotification failed: ${ev.data.error || "unknown error"}`, "err");
+      }
+    });
+    if ("PushManager" in window) {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const existing = await reg.pushManager.getSubscription();
+        if (existing) {
+          pushState.subscription = existing;
+          renderPushUI();
+        }
+      } catch {}
+    }
+  }
+
+  if (location.search.includes("tab=") || location.search.includes("account=")) {
+    handlePushDeepLink(location.href);
+  }
+}
+
+initPushNotifications();
+
+/* ---------- Squad Wars (Community Clans on the Weekly Sprint) ---------- */
+const sqState = {
+  data: null,
+  mySquad: null,
+  searchQ: "",
+  pendingInviteTag: "",
+  busy: false,
+};
+
+function renderSquadEmblemSvg(tag, size = 56) {
+  const s = String(tag || "SQ").toUpperCase();
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const palettes = [
+    ["#2EE898", "#10B981"],
+    ["#FFB23E", "#F59E0B"],
+    ["#38BDF8", "#0284C7"],
+    ["#F472B6", "#DB2777"],
+    ["#A78BFA", "#7C3AED"],
+    ["#FB7185", "#E11D48"],
+  ];
+  const [c1, c2] = palettes[Math.abs(h) % palettes.length];
+  const initials = s.replace(/[^A-Z0-9]/g, "").slice(0, 3) || "SQ";
+  return `<svg viewBox="0 0 64 64" width="${size}" height="${size}" aria-hidden="true">
+    <path d="M32 4 L56 14 V32 C56 46 45 55 32 60 C19 55 8 46 8 32 V14 Z" fill="#111110" stroke="${c1}" stroke-width="2.5"/>
+    <path d="M32 10 L50 18 V32 C50 42 42 50 32 54 C22 50 14 42 14 32 V18 Z" fill="${c2}" fill-opacity="0.16"/>
+    <text x="32" y="38" text-anchor="middle" fill="${c1}" font-family="Barlow Condensed, sans-serif" font-weight="700" font-size="18" letter-spacing="1">${esc(initials)}</text>
+  </svg>`;
+}
+
+function mySquadInviteUrl(tag) {
+  const base = `${location.origin}${location.pathname}`;
+  const ref = lbState.refCode ? `&ref=${encodeURIComponent(lbState.refCode)}` : "";
+  return `${base}?squad=${encodeURIComponent(tag)}${ref}`;
+}
+
+function setSqFeedback(id, msg, tone = "") {
+  const box = el(id);
+  if (!box) return;
+  box.textContent = msg || "";
+  box.style.color = tone === "ok" ? "var(--ok-bright)" : tone === "err" ? "var(--warn)" : "var(--mute)";
+}
+
+function fmtResetCountdown(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `Resets in ${d}d ${h}h`;
+  if (h > 0) return `Resets in ${h}h ${m}m`;
+  return `Resets in ${m}m`;
+}
+
+function renderSquadsView() {
+  const data = sqState.data;
+  if (!data) return;
+
+  if (el("sq-sprint-title")) el("sq-sprint-title").textContent = `Squad Wars · ${data.sprint_label || "Weekly Sprint"}`;
+  if (el("sq-sprint-countdown")) el("sq-sprint-countdown").textContent = fmtResetCountdown(data.sprint_resets_in_s);
+  if (el("sq-stat-total")) el("sq-stat-total").textContent = String(data.total_squads || 0);
+  if (el("sq-stat-live")) el("sq-stat-live").textContent = String(data.total_live || 0);
+  if (el("sq-stat-members")) el("sq-stat-members").textContent = String(data.total_members || 0);
+
+  const mine = data.my_squad || null;
+  sqState.mySquad = mine;
+
+  const sideBadge = el("side-squad-badge");
+  if (sideBadge) {
+    sideBadge.textContent = mine ? mine.tag.slice(0, 8) : "NEW";
+  }
+
+  const warRoom = el("sq-war-room");
+  const onboard = el("sq-onboard-grid");
+  if (mine) {
+    warRoom?.classList.remove("hidden");
+    onboard?.classList.add("hidden");
+    if (el("sq-my-emblem")) el("sq-my-emblem").innerHTML = renderSquadEmblemSvg(mine.tag, 56);
+    if (el("sq-my-tag")) el("sq-my-tag").textContent = `[${mine.tag}]`;
+    if (el("sq-my-name")) el("sq-my-name").textContent = mine.name;
+    if (el("sq-my-motto")) el("sq-my-motto").textContent = mine.motto || "Zero-trust Mainnet squad.";
+    if (el("sq-my-trophies")) {
+      const tr = Array.isArray(mine.trophies) ? mine.trophies : [];
+      el("sq-my-trophies").innerHTML = tr
+        .map((w) => `<span class="pill ok" style="font-size:0.62rem;">🏆 ${esc(w)}</span>`)
+        .join("");
+    }
+    if (el("sq-my-rank")) el("sq-my-rank").textContent = `#${mine.rank}`;
+    if (el("sq-my-live")) el("sq-my-live").textContent = `${mine.live_count} / ${mine.member_count}`;
+    if (el("sq-my-score")) el("sq-my-score").textContent = fmtDuration(mine.sprint_score_s || 0);
+    if (el("sq-my-mvp")) el("sq-my-mvp").textContent = mine.mvp_callsign || "—";
+
+    const tgtEl = el("sq-next-target");
+    if (tgtEl) {
+      if (mine.rank === 1) {
+        tgtEl.innerHTML = `<strong>🏆 Holding #1 in ${esc(data.sprint_label || "Weekly Sprint")}!</strong> Keep nodes online to defend the crown.`;
+      } else if (mine.next_target) {
+        const nt = mine.next_target;
+        const est = nt.est_close_s > 0 ? ` · closing in ~${esc(fmtDuration(nt.est_close_s))}` : "";
+        tgtEl.innerHTML = `🎯 <strong>${esc(fmtDuration(nt.gap_s))}</strong> behind <strong>#${nt.rank} [${esc(nt.tag)}]</strong>${est}`;
+      } else {
+        tgtEl.textContent = "Recruit operators to climb the Weekly Sprint standings.";
+      }
+    }
+
+    const rosterEl = el("sq-roster-list");
+    if (rosterEl) {
+      const roster = Array.isArray(mine.roster) ? mine.roster : [];
+      if (!roster.length) {
+        rosterEl.innerHTML = `<div class="mono muted" style="padding:0.75rem;font-size:0.74rem;">No active roster data yet.</div>`;
+      } else {
+        rosterEl.innerHTML = roster
+          .map(
+            (m, i) => `
+            <div class="sq-roster-row" style="${m.is_me ? "background:rgba(46,232,152,0.06);" : ""}">
+              <div style="display:flex;align-items:center;gap:0.5rem;min-width:0;">
+                <span class="mono muted" style="width:18px;font-size:0.68rem;">${i + 1}</span>
+                <span style="width:7px;height:7px;border-radius:50%;background:${m.live ? "var(--ok-bright)" : "var(--mute)"};opacity:${m.live ? "1" : "0.35"};flex-shrink:0;"></span>
+                <span style="font-weight:${m.is_me ? "700" : "500"};color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(m.callsign)}${m.is_me ? " (you)" : ""}</span>
+                ${m.qualified ? "" : `<span class="mono muted" style="font-size:0.64rem;">warming up</span>`}
+              </div>
+              <div class="mono" style="font-size:0.72rem;color:var(--ok-bright);flex-shrink:0;">${esc(fmtDuration(m.sprint_score_s || 0))}</div>
+            </div>`
+          )
+          .join("");
+      }
+    }
+  } else {
+    warRoom?.classList.add("hidden");
+    onboard?.classList.remove("hidden");
+  }
+
+  // Pending ?squad= invite banner
+  const invBanner = el("sq-invite-banner");
+  if (invBanner) {
+    if (sqState.pendingInviteTag && (!mine || mine.tag !== sqState.pendingInviteTag)) {
+      const targetSq = (data.squads || []).find((s) => s.tag === sqState.pendingInviteTag);
+      const invBtn = el("sq-invite-join-btn");
+      if (targetSq) {
+        if (el("sq-invite-text")) {
+          el("sq-invite-text").innerHTML = `You were invited to join Squad <strong>[${esc(sqState.pendingInviteTag)}]</strong> · Rank #${targetSq.rank} · ${targetSq.live_count} live.`;
+        }
+        if (invBtn) invBtn.textContent = `Join [${sqState.pendingInviteTag}]`;
+      } else {
+        if (el("sq-invite-text")) {
+          el("sq-invite-text").innerHTML = `Squad <strong>[${esc(sqState.pendingInviteTag)}]</strong> hasn't been launched yet — claim it as Captain!`;
+        }
+        if (invBtn) invBtn.textContent = `Launch [${sqState.pendingInviteTag}]`;
+      }
+      invBanner.classList.remove("hidden");
+    } else {
+      invBanner.classList.add("hidden");
+    }
+  }
+
+  // Helpful copy in Join card when 0 squads exist yet
+  const joinDesc = el("sq-join-desc");
+  if (joinDesc) {
+    if ((data.total_squads || 0) === 0) {
+      joinDesc.innerHTML = `No squads exist yet — <strong>launch the first squad</strong> to claim #1, or enter a tag once a friend shares one.`;
+    } else {
+      joinDesc.innerHTML = `Got a tag from X or Telegram? Enter it below or tap <strong>Join</strong> on any squad in the live standings.`;
+    }
+  }
+
+  // Standings list
+  const listEl = el("sq-standings-list");
+  if (!listEl) return;
+  const rows = Array.isArray(data.squads) ? data.squads : [];
+  if (!rows.length) {
+    listEl.innerHTML = `<div class="mono muted" style="padding:1rem;font-size:0.76rem;">No squads yet — be the first to launch one above!</div>`;
+    return;
+  }
+  listEl.innerHTML = rows
+    .map((s) => {
+      const isMine = mine && mine.tag === s.tag;
+      const medal = s.rank === 1 ? "🥇" : s.rank === 2 ? "🥈" : s.rank === 3 ? "🥉" : `#${s.rank}`;
+      const actionHtml = isMine
+        ? `<span class="pill ok" style="font-size:0.65rem;">YOUR SQUAD</span>`
+        : `<button type="button" class="btn-secondary" data-sq-join="${esc(s.tag)}" style="min-height:30px;padding:0 0.65rem;font-size:0.72rem;">Join</button>`;
+      return `
+        <div class="sq-row ${isMine ? "mine" : ""}">
+          <div class="mono" style="font-weight:700;font-size:0.86rem;color:${s.rank <= 3 ? "var(--ok-bright)" : "var(--mute)"};">${medal}</div>
+          <div style="display:flex;align-items:center;gap:0.65rem;min-width:0;">
+            ${renderSquadEmblemSvg(s.tag, 34)}
+            <div style="min-width:0;">
+              <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                <span class="sq-tag-badge">[${esc(s.tag)}]</span>
+                <strong style="font-size:0.86rem;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(s.name)}</strong>
+              </div>
+              <div class="mono muted" style="font-size:0.68rem;margin-top:0.15rem;">
+                <span class="sq-live-pill">● ${s.live_count} live</span> · ${s.member_count} ${s.member_count === 1 ? "node" : "nodes"}<span class="sq-show-sm"> · ${esc(fmtDuration(s.sprint_score_s || 0))}</span><span class="sq-hide-sm"> · MVP ${esc(s.mvp_callsign || "—")}</span>
+              </div>
+            </div>
+          </div>
+          <div class="mono sq-hide-sm" style="font-size:0.76rem;color:var(--text);text-align:right;">
+            <div>${esc(fmtDuration(s.sprint_score_s || 0))}</div>
+            <div class="muted" style="font-size:0.64rem;">sprint</div>
+          </div>
+          <div class="mono sq-hide-sm" style="font-size:0.72rem;color:var(--mute);text-align:right;">
+            <div>${Number(s.total_ledgers || 0).toLocaleString()}</div>
+            <div style="font-size:0.64rem;">ledgers</div>
+          </div>
+          <div style="text-align:right;">${actionHtml}</div>
+        </div>`;
+    })
+    .join("");
+
+  listEl.querySelectorAll("[data-sq-join]").forEach((btn) => {
+    btn.addEventListener("click", () => joinSquadByTag(btn.dataset.sqJoin));
+  });
+}
+
+async function refreshSquads() {
+  try {
+    const params = new URLSearchParams();
+    if (lbState.nodeId) params.set("node_id", lbState.nodeId);
+    if (sqState.searchQ) params.set("q", sqState.searchQ);
+    const resp = await fetch(`${LB_API_BASE}/api/light/squads?${params.toString()}`);
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data.ok) {
+      sqState.data = data;
+      renderSquadsView();
+    }
+  } catch {}
+}
+
+async function createSquad(tag, name, motto) {
+  if (sqState.busy) return;
+  const cleanTag = String(tag || "").trim().toUpperCase().replace(/[^A-Z0-9\-]/g, "");
+  if (cleanTag.length < 3 || cleanTag.length > 14) {
+    setSqFeedback("sq-create-feedback", "Enter a Squad TAG (3–14 chars: A–Z, 0–9, or hyphen).", "err");
+    return;
+  }
+  sqState.busy = true;
+  setSqFeedback("sq-create-feedback", `Launching [${cleanTag}]…`);
+  try {
+    const resp = await fetch(`${LB_API_BASE}/api/light/squad/create`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: lbState.nodeId,
+        auth_token: lbState.authToken,
+        tag: cleanTag,
+        name: String(name || "").trim() || cleanTag,
+        motto: String(motto || "").trim(),
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    setSqFeedback("sq-create-feedback", `Squad [${data.tag}] launched ✓`, "ok");
+    sqState.pendingInviteTag = "";
+    await refreshSquads();
+  } catch (err) {
+    setSqFeedback("sq-create-feedback", err.message, "err");
+  } finally {
+    sqState.busy = false;
+  }
+}
+
+async function joinSquadByTag(rawTag) {
+  if (sqState.busy) return;
+  const tag = String(rawTag || "").trim().toUpperCase().replace(/[^A-Z0-9\-]/g, "");
+  if (!tag) {
+    setSqFeedback("sq-join-feedback", "Enter a valid squad tag.", "err");
+    return;
+  }
+  sqState.busy = true;
+  setSqFeedback("sq-join-feedback", `Joining [${tag}]…`);
+  setSqFeedback("sq-war-feedback", `Switching to [${tag}]…`);
+  try {
+    const resp = await fetch(`${LB_API_BASE}/api/light/squad/join`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: lbState.nodeId,
+        auth_token: lbState.authToken,
+        tag,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    sqState.pendingInviteTag = "";
+    setSqFeedback("sq-join-feedback", `Joined [${data.tag}] ✓`, "ok");
+    await refreshSquads();
+    setSqFeedback("sq-war-feedback", `Joined [${data.tag}] ✓ — share your invite link to rally teammates.`, "ok");
+  } catch (err) {
+    setSqFeedback("sq-join-feedback", err.message, "err");
+    setSqFeedback("sq-war-feedback", err.message, "err");
+  } finally {
+    sqState.busy = false;
+  }
+}
+
+async function leaveCurrentSquad() {
+  if (sqState.busy || !sqState.mySquad) return;
+  const leaveBtn = el("sq-leave-btn");
+  if (!sqState.confirmLeaveUntil || Date.now() > sqState.confirmLeaveUntil) {
+    sqState.confirmLeaveUntil = Date.now() + 4500;
+    if (leaveBtn) leaveBtn.textContent = "Confirm Leave?";
+    setSqFeedback("sq-war-feedback", "Tap Confirm Leave again within 4s to leave your squad.", "err");
+    setTimeout(() => {
+      if (sqState.confirmLeaveUntil && Date.now() >= sqState.confirmLeaveUntil) {
+        sqState.confirmLeaveUntil = 0;
+        if (leaveBtn) leaveBtn.textContent = "Leave";
+      }
+    }, 4600);
+    return;
+  }
+  sqState.confirmLeaveUntil = 0;
+  if (leaveBtn) leaveBtn.textContent = "Leave";
+  sqState.busy = true;
+  setSqFeedback("sq-war-feedback", "Leaving squad…");
+  try {
+    const resp = await fetch(`${LB_API_BASE}/api/light/squad/leave`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node_id: lbState.nodeId,
+        auth_token: lbState.authToken,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    await refreshSquads();
+  } catch (err) {
+    setSqFeedback("sq-war-feedback", err.message, "err");
+  } finally {
+    sqState.busy = false;
+  }
+}
+
+async function generateSquadCardBlob() {
+  const mine = sqState.mySquad;
+  const data = sqState.data;
+  if (!mine) return null;
+  const W = 1200, H = 630;
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d");
+
+  ctx.fillStyle = "#0D0C0B";
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = "rgba(46, 232, 152, 0.28)";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(24, 24, W - 48, H - 48);
+
+  ctx.font = "600 16px 'IBM Plex Mono', monospace";
+  ctx.fillStyle = "#2EE898";
+  ctx.fillText(`CHALLENGER LIGHT · SQUAD WARS · ${(data?.sprint_label || "WEEKLY SPRINT").toUpperCase()}`, 68, 86);
+
+  ctx.font = "700 68px 'Barlow Condensed', 'Instrument Sans', sans-serif";
+  ctx.fillStyle = "#F3EFE6";
+  ctx.fillText(`[${mine.tag}]  ${mine.name}`, 68, 168);
+
+  ctx.font = "500 22px 'Instrument Sans', sans-serif";
+  ctx.fillStyle = "#9C948A";
+  const subLine = mine.rank === 1
+    ? "Holding #1 on the Mainnet Light Weekly Sprint"
+    : mine.next_target
+      ? `${fmtDuration(mine.next_target.gap_s)} behind #${mine.next_target.rank} [${mine.next_target.tag}] — Join the sprint`
+      : (mine.motto || "Zero-trust XRPL Mainnet light node squad");
+  ctx.fillText(subLine, 68, 214);
+
+  const kpis = [
+    { lbl: "SQUAD RANK", val: `#${mine.rank}`, col: "#2EE898" },
+    { lbl: "LIVE FIGHTERS", val: `${mine.live_count} LIVE`, col: "#F3EFE6" },
+    { lbl: "SPRINT UPTIME", val: fmtDuration(mine.sprint_score_s || 0), col: "#F3EFE6" },
+    { lbl: "WEEKLY MVP", val: (mine.mvp_callsign || "—").slice(0, 12), col: "#FFB23E" },
+  ];
+  const boxW = (W - 136 - 36) / 4;
+  kpis.forEach((k, i) => {
+    const x = 68 + i * (boxW + 12);
+    const y = 276;
+    ctx.fillStyle = "rgba(255,255,255,0.03)";
+    ctx.fillRect(x, y, boxW, 148);
+    ctx.strokeStyle = "rgba(243,239,230,0.14)";
+    ctx.strokeRect(x, y, boxW, 148);
+    ctx.font = "600 15px 'IBM Plex Mono', monospace";
+    ctx.fillStyle = "#9C948A";
+    ctx.fillText(k.lbl, x + 22, y + 42);
+    ctx.font = "700 42px 'Barlow Condensed', 'Instrument Sans', sans-serif";
+    ctx.fillStyle = k.col;
+    ctx.fillText(k.val, x + 22, y + 106);
+  });
+
+  ctx.fillStyle = "rgba(46, 232, 152, 0.08)";
+  ctx.fillRect(68, 474, W - 136, 92);
+  ctx.strokeStyle = "rgba(46, 232, 152, 0.36)";
+  ctx.strokeRect(68, 474, W - 136, 92);
+  ctx.font = "600 16px 'IBM Plex Mono', monospace";
+  ctx.fillStyle = "#CBC5B9";
+  ctx.fillText("JOIN OUR ZERO-TRUST XRPL SQUAD (1 TAP · NO WALLET · +15M BOOST):", 92, 508);
+  ctx.font = "700 22px 'IBM Plex Mono', monospace";
+  ctx.fillStyle = "#2EE898";
+  ctx.fillText(mySquadInviteUrl(mine.tag), 92, 544);
+
+  return new Promise((resolve) => canvas.toBlob((b) => resolve(b), "image/png"));
+}
+
+function initSquadWars() {
+  if (el("sq-create-form")) {
+    el("sq-create-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      createSquad(
+        el("sq-create-tag")?.value || "",
+        el("sq-create-name")?.value || "",
+        el("sq-create-motto")?.value || ""
+      );
+    });
+  }
+  if (el("sq-join-form")) {
+    el("sq-join-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      joinSquadByTag(el("sq-join-tag")?.value || "");
+    });
+  }
+  if (el("sq-invite-join-btn")) {
+    el("sq-invite-join-btn").addEventListener("click", () => {
+      if (!sqState.pendingInviteTag) return;
+      const targetSq = (sqState.data?.squads || []).find((s) => s.tag === sqState.pendingInviteTag);
+      if (targetSq) {
+        joinSquadByTag(sqState.pendingInviteTag);
+      } else {
+        createSquad(sqState.pendingInviteTag, sqState.pendingInviteTag, "");
+      }
+    });
+  }
+  document.querySelectorAll("[data-sq-preset]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const tag = chip.dataset.sqPreset || "";
+      if (el("sq-create-tag")) el("sq-create-tag").value = tag;
+      if (el("sq-create-name") && !el("sq-create-name").value.trim()) {
+        el("sq-create-name").value = tag.replace(/-/g, " ");
+      }
+      el("sq-create-tag")?.focus();
+    });
+  });
+  if (el("sq-create-tag")) {
+    el("sq-create-tag").addEventListener("input", (e) => {
+      e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9\-]/g, "");
+    });
+  }
+  if (el("sq-join-tag")) {
+    el("sq-join-tag").addEventListener("input", (e) => {
+      e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9\-]/g, "");
+    });
+  }
+  if (el("sq-leave-btn")) {
+    el("sq-leave-btn").addEventListener("click", leaveCurrentSquad);
+  }
+  if (el("sq-refresh-btn")) {
+    el("sq-refresh-btn").addEventListener("click", refreshSquads);
+  }
+  if (el("sq-search-input")) {
+    let timer = 0;
+    el("sq-search-input").addEventListener("input", (e) => {
+      sqState.searchQ = e.target.value.trim();
+      clearTimeout(timer);
+      timer = setTimeout(refreshSquads, 220);
+    });
+  }
+  if (el("sq-copy-invite-btn")) {
+    el("sq-copy-invite-btn").addEventListener("click", async () => {
+      if (!sqState.mySquad) return;
+      const btn = el("sq-copy-invite-btn");
+      const orig = btn.textContent;
+      const url = mySquadInviteUrl(sqState.mySquad.tag);
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+      } catch {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = url;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          copied = document.execCommand("copy");
+          ta.remove();
+        } catch {}
+      }
+      btn.textContent = copied ? "Copied ✓" : "Link Shown";
+      setTimeout(() => { btn.textContent = orig; }, 1800);
+      setSqFeedback("sq-war-feedback", copied ? `Copied invite link (${url}) ✓` : url, "ok");
+    });
+  }
+  if (el("sq-share-card-btn")) {
+    el("sq-share-card-btn").addEventListener("click", async () => {
+      if (!sqState.mySquad) return;
+      const btn = el("sq-share-card-btn");
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Rendering…";
+      try {
+        const blob = await generateSquadCardBlob();
+        if (!blob) throw new Error("Card render failed");
+        const fileName = `challenger-squad-${sqState.mySquad.tag.toLowerCase()}.png`;
+        const file = new File([blob], fileName, { type: "image/png" });
+        const shareText = `Join [${sqState.mySquad.tag}] in Challenger Light Squad Wars — we're #${sqState.mySquad.rank} with ${sqState.mySquad.live_count} live XRPL light nodes! ${mySquadInviteUrl(sqState.mySquad.tag)}`;
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: `[${sqState.mySquad.tag}] · Challenger Squad Wars`, text: shareText });
+          btn.textContent = "Shared ✓";
+          setTimeout(() => { btn.textContent = orig; }, 1800);
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        setSqFeedback("sq-war-feedback", "Saved Squad War Card PNG ✓", "ok");
+      } catch {
+        setSqFeedback("sq-war-feedback", "Could not render Squad Card.", "err");
+      } finally {
+        btn.disabled = false;
+        if (btn.textContent === "Rendering…") btn.textContent = orig;
+      }
+    });
+  }
+
+  // Handle ?squad=TAG deep-link
+  const sqParam = (new URLSearchParams(location.search).get("squad") || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9\-]/g, "");
+  if (sqParam && sqParam.length >= 3) {
+    sqState.pendingInviteTag = sqParam;
+    switchTab("squads");
+  }
+  refreshSquads();
+}
+
+initSquadWars();

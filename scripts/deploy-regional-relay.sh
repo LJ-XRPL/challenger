@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Deploy a hardened Challenger Light relay + Caddy auto-TLS on a fresh Ubuntu 24.04 VPS.
+# Usage:
+#   ./deploy-regional-relay.sh <ssh_host> <public_domain> [ssh_key_path]
+# Example:
+#   ./deploy-regional-relay.sh root@1.2.3.4 us-east.light.lukejudges.com ~/.ssh/challenger_mainnet
+set -euo pipefail
+
+SSH_HOST="${1:?Usage: $0 <user@ip> <domain> [ssh_key]}"
+DOMAIN="${2:?Usage: $0 <user@ip> <domain> [ssh_key]}"
+SSH_KEY="${3:-$HOME/.ssh/challenger_mainnet}"
+SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+
+echo "==> [1/4] Streaming challenger-light:latest Docker image to ${SSH_HOST}..."
+ssh "${SSH_OPTS[@]}" "$SSH_HOST" bash -s <<'REMOTE_PREP'
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v docker >/dev/null 2>&1; then
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl ufw fail2ban
+  curl -fsSL https://get.docker.com | sh
+fi
+ufw allow 22/tcp >/dev/null || true
+ufw allow 80/tcp >/dev/null || true
+ufw allow 443/tcp >/dev/null || true
+ufw --force enable >/dev/null || true
+mkdir -p /opt/challenger-relay/caddy
+REMOTE_PREP
+
+sudo -n docker save challenger-light:latest | gzip -1 | ssh "${SSH_OPTS[@]}" "$SSH_HOST" "gunzip | docker load"
+
+echo "==> [2/4] Writing Caddyfile & docker-compose.yml for ${DOMAIN}..."
+ssh "${SSH_OPTS[@]}" "$SSH_HOST" "cat > /opt/challenger-relay/caddy/Caddyfile" <<EOF
+${DOMAIN} {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+    reverse_proxy challenger-relay:8080 {
+        flush_interval -1
+    }
+}
+EOF
+
+ssh "${SSH_OPTS[@]}" "$SSH_HOST" "cat > /opt/challenger-relay/docker-compose.yml" <<'EOF'
+services:
+  challenger-relay:
+    image: challenger-light:latest
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    command:
+      - --listen
+      - 0.0.0.0:8080
+      - --network
+      - mainnet
+      - --peer
+      - r.ripple.com:51235
+      - --peer
+      - s1.ripple.com:51235
+      - --peer
+      - s2.ripple.com:51235
+      - --max-clients
+      - "50000"
+      - --max-clients-per-ip
+      - "64"
+      - --max-connects-per-min
+      - "120"
+      - --max-peers
+      - "16"
+      - --max-proofs-per-min
+      - "180"
+      - --max-global-proofs-per-min
+      - "6000"
+      - --max-inflight-proofs
+      - "128"
+      - --allowed-origin
+      - https://light.lukejudges.com
+      - --allowed-origin
+      - https://challenger.lukejudges.com
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - challenger-relay
+
+volumes:
+  caddy_data:
+  caddy_config:
+EOF
+
+echo "==> [3/4] Starting stack on ${SSH_HOST}..."
+ssh "${SSH_OPTS[@]}" "$SSH_HOST" "cd /opt/challenger-relay && docker compose up -d --force-recreate"
+
+echo "==> [4/4] Verifying https://${DOMAIN}/health..."
+for i in $(seq 1 30); do
+  if out=$(curl -fsS --max-time 4 "https://${DOMAIN}/health" 2>/dev/null); then
+    echo "LIVE (${i}s): ${out}"
+    exit 0
+  fi
+  sleep 2
+done
+echo "WARNING: HTTPS not ready yet — check DNS propagation or 'docker compose logs caddy' on ${SSH_HOST}."
+exit 1

@@ -1,0 +1,1157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://challenger.lukejudges.com https: wss: ws://127.0.0.1:* ws://localhost:*; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0D0C0B">
+  <meta name="color-scheme" content="dark">
+  <title>Challenger Mesh · Free public XRPL endpoint, verified on your device</title>
+  <meta name="description" content="One free public XRP Ledger endpoint for wallets, apps and AI agents. Live routing, live community verifiers and a real-time ledger pulse.">
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" href="./icon-192.png?v=5">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    /* Challenger flagship tokens */
+    :root {
+      --bg: #0D0C0B;
+      --bg2: #131210;
+      --ink: #F3EFE6;
+      --ink2: #CBC5B9;
+      --muted: #9C948A;
+      --rule: rgba(243, 239, 230, .14);
+      --rule2: rgba(243, 239, 230, .30);
+      --ok: #2EE898;
+      --warn: #FFB23E;
+      --err: #FF5C5C;
+      --code: #080807;
+      --r: 2px;
+      --pad: clamp(20px, 3vw, 40px);
+      --display: "Barlow Condensed", "Arial Narrow", sans-serif;
+      --body: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+      --topbar: 56px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--body);
+      font-size: 15px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+    }
+    h1, h2, h3, p, dl, dd, ol { margin: 0; padding: 0; }
+    ol { list-style: none; }
+    a { color: inherit; text-decoration-color: var(--rule2); text-underline-offset: 3px; }
+    a:hover { text-decoration-color: var(--ink); }
+    button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+    :focus-visible { outline: 1px solid var(--ink); outline-offset: 2px; }
+    [hidden] { display: none !important; }
+    body.embed-mode { --topbar: 0px; }
+    body.embed-mode .topbar { display: none; }
+    .ep-main { position: relative; }
+    .ep-veil {
+      position: absolute;
+      inset: 0;
+      z-index: 4;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: color-mix(in srgb, var(--bg, #0d0c0b) 86%, transparent);
+      -webkit-backdrop-filter: blur(8px);
+      backdrop-filter: blur(8px);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+      color: var(--warn);
+      user-select: none;
+    }
+    .ep-veil-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--warn);
+      box-shadow: 0 0 10px var(--warn);
+    }
+
+    /* Contribute to Mesh — clean 1-click card + inline disclosure/ToS */
+    .contrib-single {
+      border: 1px solid var(--rule);
+      background: color-mix(in srgb, var(--bg2) 60%, transparent);
+      border-radius: var(--r);
+      padding: 18px;
+      margin-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .contrib-hero {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .contrib-copy { flex: 1; min-width: 200px; }
+    .contrib-title {
+      font-family: var(--display);
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: .04em;
+      text-transform: uppercase;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .contrib-desc {
+      margin: 5px 0 0;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--muted);
+    }
+    .btn-primary-relay {
+      padding: 11px 18px;
+      border-radius: var(--r);
+      background: var(--ink);
+      color: var(--bg);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: .09em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      transition: opacity .15s;
+    }
+    .btn-primary-relay:hover { opacity: .88; }
+    .btn-primary-relay.active {
+      background: transparent;
+      color: var(--ok);
+      border: 1px solid var(--ok);
+    }
+    .contrib-tos {
+      border-top: 1px solid var(--rule);
+      padding-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .contrib-tos ul {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--ink2);
+    }
+    .contrib-tos-check {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .contrib-tos-check input { margin-top: 3px; accent-color: var(--ok); }
+    .contrib-tos-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .contrib-stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      border-top: 1px solid var(--rule);
+      padding-top: 12px;
+      margin: 0;
+    }
+    .contrib-stats dt {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      color: var(--muted);
+    }
+    .contrib-stats dd {
+      margin: 2px 0 0;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .contrib-adv {
+      border-top: 1px solid var(--rule);
+      padding-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .contrib-adv summary {
+      cursor: pointer;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: .04em;
+      color: var(--muted);
+      list-style: none;
+    }
+    .contrib-adv summary::-webkit-details-marker { display: none; }
+    .contrib-adv summary:hover { color: var(--ink); }
+    .contrib-adv-body {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .contrib-cmd {
+      display: flex;
+      align-items: stretch;
+      border: 1px solid var(--rule2);
+      border-radius: var(--r);
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .contrib-cmd code {
+      flex: 1;
+      min-width: 0;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ok);
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    .contrib-cmd button {
+      padding: 0 12px;
+      border-left: 1px solid var(--rule2);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      color: var(--ink);
+      background: var(--bg2);
+      white-space: nowrap;
+    }
+    .contrib-cmd button:hover { background: var(--ink); color: var(--bg); }
+    .contrib-status {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .contrib-status.ok { color: var(--ok); }
+    .contrib-status.err { color: var(--err); }
+
+    /* Ookla-style Speedtest Gauge */
+    .speedtest-stage {
+      border: 1px solid var(--rule2);
+      background: color-mix(in srgb, var(--bg2) 78%, transparent);
+      border-radius: var(--r);
+      padding: 18px 18px 16px;
+      margin: 12px 0 14px;
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 18px;
+      align-items: center;
+      position: relative;
+      overflow: hidden;
+    }
+    @media (max-width: 680px) {
+      .speedtest-stage { grid-template-columns: 1fr; justify-items: center; }
+    }
+    .st-close {
+      position: absolute;
+      top: 8px;
+      right: 10px;
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--muted);
+      padding: 2px 6px;
+    }
+    .st-close:hover { color: var(--ink); }
+    .st-gauge-wrap {
+      position: relative;
+      width: 220px;
+      height: 146px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+    }
+    .st-svg { width: 220px; height: 124px; overflow: visible; }
+    .st-track {
+      fill: none;
+      stroke: var(--rule2);
+      stroke-width: 11;
+      stroke-linecap: round;
+    }
+    .st-arc {
+      fill: none;
+      stroke: var(--ok);
+      stroke-width: 11;
+      stroke-linecap: round;
+      stroke-dasharray: 251.2;
+      stroke-dashoffset: 251.2;
+      filter: drop-shadow(0 0 10px color-mix(in srgb, var(--ok) 65%, transparent));
+    }
+    .st-dot {
+      fill: var(--ink);
+      stroke: var(--ok);
+      stroke-width: 3;
+      filter: drop-shadow(0 0 8px var(--ok));
+    }
+    .st-readout {
+      position: absolute;
+      top: 56px;
+      left: 0;
+      right: 0;
+      text-align: center;
+      pointer-events: none;
+    }
+    .st-ms {
+      font-family: var(--display);
+      font-size: 36px;
+      font-weight: 700;
+      line-height: 1;
+      color: var(--ink);
+      letter-spacing: .02em;
+    }
+    .st-ms small {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+      margin-left: 3px;
+    }
+    .st-phase {
+      margin-top: 10px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: .09em;
+      text-transform: uppercase;
+      color: var(--ok);
+      white-space: nowrap;
+    }
+    .st-bars {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-width: 0;
+    }
+    .st-bar-row {
+      display: grid;
+      grid-template-columns: 122px minmax(0, 1fr) 58px;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .st-bar-name {
+      color: var(--ink2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .st-bar-row.winner .st-bar-name { color: var(--ok); font-weight: 700; }
+    .st-bar-track {
+      height: 7px;
+      background: var(--bg);
+      border: 1px solid var(--rule);
+      border-radius: 99px;
+      overflow: hidden;
+      position: relative;
+    }
+    .st-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--ok);
+      border-radius: 99px;
+      transition: width 320ms cubic-bezier(.22, 1, .36, 1), background 200ms;
+    }
+    .st-bar-row.probing .st-bar-fill {
+      width: 42%;
+      background: linear-gradient(90deg, transparent, var(--ok), transparent);
+      animation: st-scan 900ms ease-in-out infinite;
+    }
+    .st-bar-row.slow .st-bar-fill { background: var(--warn); }
+    .st-bar-row.fail .st-bar-fill { width: 100%; background: var(--err); opacity: .45; }
+    .st-bar-val { text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; }
+    .st-bar-row.winner .st-bar-val { color: var(--ok); font-weight: 700; }
+    @keyframes st-scan {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(260%); }
+    }
+
+    .label {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .label b { color: var(--ink); font-weight: 500; }
+    .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+    .led {
+      display: inline-block;
+      width: 7px; height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex: none;
+    }
+    .led.ok { background: var(--ok); }
+    .led.warn { background: var(--warn); }
+    .led.err { background: var(--err); }
+
+    /* Top bar */
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      height: var(--topbar);
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+    }
+    .topbar-inner {
+      max-width: 1360px; height: 100%;
+      margin: 0 auto;
+      padding: 0 var(--pad);
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-family: var(--display); font-weight: 700; font-size: 20px;
+      letter-spacing: .06em; text-transform: uppercase; text-decoration: none;
+      white-space: nowrap;
+    }
+    .brand img { width: 22px; height: 22px; border-radius: var(--r); display: block; }
+    .brand .slash { color: var(--muted); font-weight: 600; }
+    .brand .sub { color: var(--ink2); }
+    .top-meta {
+      display: flex; align-items: center; gap: 22px; min-width: 0;
+      font-family: var(--mono); font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+      color: var(--ink2); white-space: nowrap;
+    }
+    .top-meta > span { display: inline-flex; align-items: center; gap: 8px; }
+    .top-meta a { text-decoration: none; color: var(--muted); }
+    .top-meta a:hover { color: var(--ink); }
+    .top-meta a.cta { color: var(--ink); border: 1px solid var(--rule2); border-radius: var(--r); padding: 7px 12px; }
+    .top-meta a.cta:hover { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+    /* Sheet + split */
+    .sheet { max-width: 1560px; margin: 0 auto; padding: 0 var(--pad) 56px; }
+    .split {
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr);
+      border-left: 1px solid var(--rule);
+      border-right: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+    }
+    .col-main { min-width: 0; border-right: 1px solid var(--rule); }
+    .col-inst { min-width: 0; }
+
+    .blk { padding: var(--pad); border-top: 1px solid var(--rule); min-width: 0; }
+    .col-main > .blk:first-child { border-top: 0; }
+    .blk-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 22px; }
+
+    .kicker {
+      display: flex; align-items: baseline; gap: 12px;
+      font-family: var(--mono); font-size: 10.5px; font-weight: 500;
+      letter-spacing: .14em; text-transform: uppercase; color: var(--ink2);
+    }
+    .kicker .kn { color: var(--muted); }
+    .kicker .kr { margin-left: auto; color: var(--muted); }
+
+    /* 01 Hero */
+    .blk-hero .kicker { margin-bottom: clamp(24px, 4vw, 44px); }
+    .hero-title {
+      font-family: var(--display); font-weight: 700; text-transform: uppercase;
+      font-size: clamp(46px, 6.3vw, 92px);
+      line-height: .9; letter-spacing: -.005em;
+      text-wrap: balance;
+    }
+    .hero-title span { display: block; color: var(--muted); }
+    .hero-lede {
+      margin-top: 22px; max-width: 54ch;
+      color: var(--ink2); font-size: 16.5px; line-height: 1.55;
+    }
+    .hero-lede strong { color: var(--ink); font-weight: 600; }
+
+    /* Endpoint bar */
+    .endpoint {
+      margin-top: clamp(26px, 3.4vw, 40px);
+      border: 1px solid var(--rule2);
+      border-radius: var(--r);
+      background: var(--bg2);
+    }
+    .ep-head {
+      display: flex; align-items: stretch; justify-content: space-between;
+      border-bottom: 1px solid var(--rule);
+    }
+    .seg { display: flex; }
+    .seg-btn {
+      padding: 13px 18px;
+      font-family: var(--mono); font-size: 11px; font-weight: 500;
+      letter-spacing: .1em; text-transform: uppercase;
+      color: var(--muted);
+      border-right: 1px solid var(--rule);
+      position: relative;
+    }
+    .seg-btn:hover { color: var(--ink); }
+    .seg-btn[aria-selected="true"] { color: var(--ink); background: var(--bg); }
+    .seg-btn[aria-selected="true"]::after {
+      content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px; background: var(--ink);
+    }
+    .ep-head .label { align-self: center; padding: 0 16px; white-space: nowrap; }
+    .ep-main {
+      display: flex; align-items: stretch;
+      background: var(--code);
+    }
+    .ep-url {
+      flex: 1; min-width: 0;
+      padding: 22px 18px;
+      font-family: var(--mono); font-size: clamp(14px, 1.55vw, 19px); font-weight: 500;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      user-select: all;
+      align-self: center;
+    }
+    .ep-url .scheme { color: var(--ok); }
+    .btn-copy {
+      flex: none;
+      padding: 0 26px; min-width: 132px;
+      background: var(--ink); color: var(--bg);
+      font-family: var(--mono); font-size: 12px; font-weight: 600;
+      letter-spacing: .1em; text-transform: uppercase;
+      border-radius: 0 0 0 0;
+    }
+    .btn-copy:hover { background: #fff; }
+    .btn-copy.done { background: var(--ok); }
+    .ep-hint {
+      padding: 13px 18px;
+      border-top: 1px solid var(--rule);
+      color: var(--ink2); font-size: 13.5px;
+    }
+    .limits {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--rule);
+    }
+    .limits > div { padding: 14px 18px 15px; border-right: 1px solid var(--rule); min-width: 0; }
+    .limits > div:last-child { border-right: 0; }
+    .limits dt { font-family: var(--mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+    .limits dd { margin-top: 5px; font-family: var(--display); font-weight: 700; font-size: 34px; line-height: 1; }
+    .limits small { display: block; margin-top: 6px; font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: .06em; color: var(--muted); text-transform: uppercase; }
+    .ep-foot {
+      display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 11px 18px; border-top: 1px solid var(--rule);
+    }
+
+    .steps {
+      margin-top: 26px;
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-top: 1px solid var(--rule);
+    }
+    .steps li { padding: 14px 16px 0 0; color: var(--ink2); font-size: 13.5px; line-height: 1.45; }
+    .steps li + li { padding-left: 16px; border-left: 1px solid var(--rule); }
+    .steps b { display: block; margin-bottom: 6px; font-family: var(--mono); font-size: 10.5px; font-weight: 500; letter-spacing: .12em; color: var(--muted); }
+    .steps strong { color: var(--ink); font-weight: 600; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 9px 14px;
+      border: 1px solid var(--rule2); border-radius: var(--r);
+      font-family: var(--mono); font-size: 11px; font-weight: 500;
+      letter-spacing: .1em; text-transform: uppercase;
+      color: var(--ink); white-space: nowrap;
+    }
+    .btn:hover { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+    .btn[aria-pressed="true"] { border-color: var(--warn); color: var(--warn); }
+    .btn[aria-pressed="true"]:hover { background: var(--warn); color: var(--bg); }
+    .btn:disabled { opacity: .5; cursor: default; }
+    .btn.sm { padding: 7px 11px; font-size: 10.5px; }
+
+    .tag {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 2px 7px;
+      border: 1px solid var(--rule2); border-radius: var(--r);
+      font-family: var(--mono); font-size: 9.5px; font-weight: 500;
+      letter-spacing: .1em; text-transform: uppercase; color: var(--ink2);
+      white-space: nowrap;
+    }
+    .tag.ok { color: var(--ok); border-color: rgba(46, 232, 152, .45); }
+    .tag.warn { color: var(--warn); border-color: rgba(255, 178, 62, .45); }
+    .tag.err { color: var(--err); border-color: rgba(255, 92, 92, .45); }
+
+    /* 02 Routing */
+    .route-hero {
+      display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(90px, 180px);
+      align-items: end; gap: 22px;
+    }
+    .rtt { display: flex; align-items: baseline; gap: 8px; }
+    .rtt-num { font-family: var(--display); font-weight: 700; font-size: clamp(64px, 7vw, 96px); line-height: .82; font-variant-numeric: tabular-nums; }
+    .rtt-unit { font-family: var(--mono); font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+    .rtt-copy { min-width: 0; padding-bottom: 2px; }
+    .rtt-copy strong { display: block; font-family: var(--display); font-weight: 700; font-size: 24px; letter-spacing: .03em; text-transform: uppercase; line-height: 1.1; }
+    .rtt-copy strong.ok { color: var(--ok); }
+    .rtt-copy strong.warn { color: var(--warn); }
+    .rtt-copy strong.err { color: var(--err); }
+    .rtt-copy span { display: block; margin-top: 4px; color: var(--muted); font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; }
+    .rtt-hist { display: flex; align-items: flex-end; gap: 2px; height: 54px; border-bottom: 1px solid var(--rule2); }
+    .rtt-hist i { flex: 1; min-width: 2px; background: var(--ink2); }
+    .rtt-hist i.last { background: var(--ok); }
+    .rtt-hist i.fail { background: var(--err); }
+
+    .route-line {
+      margin-top: 22px; padding: 12px 14px;
+      background: var(--code); border: 1px solid var(--rule); border-radius: var(--r);
+      font-family: var(--mono); font-size: 12px; color: var(--ink2);
+      overflow-wrap: anywhere;
+    }
+    .route-line b { color: var(--ink); font-weight: 500; }
+    .route-line i { font-style: normal; color: var(--ok); padding: 0 6px; }
+
+    .rows { margin-top: 18px; border: 1px solid var(--rule); border-radius: var(--r); }
+    .relay {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) repeat(3, 64px) auto;
+      align-items: center; gap: 14px;
+      padding: 14px 16px;
+      border-top: 1px solid var(--rule);
+    }
+    .relay:first-child { border-top: 0; }
+    .relay.active { background: var(--bg2); box-shadow: inset 2px 0 0 var(--ok); }
+    .relay.sim.active { box-shadow: inset 2px 0 0 var(--warn); }
+    .relay.down { opacity: .62; }
+    .relay-id { min-width: 0; }
+    .relay-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-family: var(--mono); font-size: 13px; font-weight: 500; }
+    .relay-name > span:first-of-type { overflow-wrap: anywhere; }
+    .relay-sub { margin-top: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+    .relay-cell { text-align: right; }
+    .relay-cell dt { font-family: var(--mono); font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+    .relay-cell dd { font-family: var(--mono); font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
+    .row-empty { padding: 18px 16px; color: var(--muted); font-family: var(--mono); font-size: 12px; }
+    .row-empty.err { color: var(--err); }
+
+    /* 03 Community */
+    .comm-title {
+      font-family: var(--display); font-weight: 700; text-transform: uppercase;
+      font-size: clamp(30px, 3.6vw, 48px); line-height: .96; letter-spacing: .005em;
+      max-width: 18ch;
+    }
+    .comm-title em { font-style: normal; color: var(--ok); font-variant-numeric: tabular-nums; }
+    .stats {
+      margin-top: 24px;
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      border: 1px solid var(--rule); border-radius: var(--r);
+    }
+    .stats > div { padding: 14px 16px; border-right: 1px solid var(--rule); min-width: 0; }
+    .stats > div:last-child { border-right: 0; }
+    .stats dt { font-family: var(--mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+    .stats dd { margin-top: 4px; font-family: var(--display); font-weight: 700; font-size: clamp(28px, 3vw, 38px); line-height: 1; font-variant-numeric: tabular-nums; }
+    .stats dd.ok { color: var(--ok); }
+
+    .ctable { margin-top: 18px; border: 1px solid var(--rule); border-radius: var(--r); }
+    .chead, .crow {
+      display: grid;
+      grid-template-columns: 44px minmax(0, 1fr) 92px 74px 74px 52px;
+      gap: 12px; align-items: center;
+      padding: 0 16px;
+    }
+    .chead {
+      height: 34px; border-bottom: 1px solid var(--rule);
+      font-family: var(--mono); font-size: 9.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted);
+    }
+    .chead .r, .crow .r { text-align: right; }
+    #community-list.all { max-height: 432px; overflow-y: auto; overscroll-behavior: contain; }
+    .crow {
+      width: 100%; height: 43px; text-align: left;
+      border-top: 1px solid var(--rule);
+      font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums;
+      color: var(--ink2);
+    }
+    .crow:first-child { border-top: 0; }
+    .crow:hover { background: var(--bg2); color: var(--ink); }
+    .crow.sel { background: var(--bg2); box-shadow: inset 2px 0 0 var(--ok); color: var(--ink); }
+    .crow .rank { color: var(--muted); }
+    .crow .call { display: flex; align-items: center; gap: 9px; min-width: 0; font-family: var(--body); font-size: 14px; font-weight: 600; color: var(--ink); }
+    .crow .call span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .crow .plat { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .comm-foot { margin-top: 16px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+    .comm-foot p { color: var(--muted); font-size: 13px; }
+    .comm-foot a { color: var(--ink); }
+
+    /* Instrument */
+    .inst { position: sticky; top: var(--topbar); display: flex; flex-direction: column; min-width: 0; }
+    .inst-head {
+      display: flex; justify-content: space-between; align-items: flex-end; gap: 16px;
+      padding: 18px var(--pad) 16px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .inst-title { margin-top: 4px; font-family: var(--display); font-weight: 700; font-size: 26px; letter-spacing: .04em; text-transform: uppercase; line-height: 1; }
+    .inst-seq { text-align: right; min-width: 0; }
+    .inst-seq .seq { display: block; margin-top: 2px; font-family: var(--mono); font-size: clamp(18px, 2vw, 24px); font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1.1; }
+    .inst-seq .seq.tick { color: var(--ok); }
+
+    .inst-canvas {
+      position: relative;
+      width: 100%;
+      height: min(calc(100vh - var(--topbar) - 318px), 100vw);
+      min-height: 320px; max-height: 720px;
+      background: var(--bg);
+      overflow: hidden;
+    }
+    .inst-canvas canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: pan-y; cursor: grab; outline-offset: -3px; }
+    .inst-canvas canvas.drag { cursor: grabbing; }
+    .inst-canvas canvas.hit { cursor: pointer; }
+    .hud { position: absolute; pointer-events: none; font-family: var(--mono); font-size: 9.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); line-height: 1.7; font-variant-numeric: tabular-nums; }
+    .hud b { color: var(--ink2); font-weight: 500; }
+    .hud.tl { top: 14px; left: 16px; }
+    .hud.tr { top: 14px; right: 16px; text-align: right; }
+    .hud.bl { bottom: 12px; left: 16px; }
+    .hud.br { bottom: 12px; right: 16px; text-align: right; }
+    .legend {
+      display: flex; flex-wrap: wrap; gap: 6px 20px;
+      padding: 11px var(--pad);
+      border-top: 1px solid var(--rule);
+      font-family: var(--mono); font-size: 9.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--ink2);
+    }
+    .key { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .key i { display: inline-block; flex: none; }
+    .key .k-node { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); }
+    .key .k-off { width: 3px; height: 3px; margin: 0 1px; background: var(--muted); }
+    .key .k-you { width: 7px; height: 7px; border: 1px solid var(--ink); margin: 0 -1px; }
+    .key .k-relay { width: 6px; height: 6px; background: var(--ok); transform: rotate(45deg); }
+    .key .k-ring { width: 9px; height: 7px; margin: 0 -2px; background: repeating-linear-gradient(90deg, var(--ink2) 0 1px, transparent 1px 3px); }
+    /* registration marks */
+    .inst-canvas::before, .inst-canvas::after {
+      content: ""; position: absolute; width: 9px; height: 9px; pointer-events: none; z-index: 1;
+      border-color: var(--rule2); border-style: solid;
+    }
+    .inst-canvas::before { top: 6px; left: 6px; border-width: 1px 0 0 1px; }
+    .inst-canvas::after { bottom: 6px; right: 6px; border-width: 0 1px 1px 0; }
+
+    .inspector {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 18px;
+      padding: 14px var(--pad);
+      border-top: 1px solid var(--rule);
+      min-height: 72px;
+    }
+    .insp-id { min-width: 0; }
+    .insp-id strong { display: block; font-family: var(--display); font-weight: 700; font-size: 24px; letter-spacing: .03em; text-transform: uppercase; line-height: 1.1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .insp-id .sub { display: block; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .insp-grid { display: grid; grid-template-columns: repeat(4, auto); gap: 0; }
+    .insp-grid > div { padding: 0 14px; border-left: 1px solid var(--rule); }
+    .insp-grid > div:last-child { padding-right: 0; }
+    .insp-grid dt { font-family: var(--mono); font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+    .insp-grid dd { font-family: var(--mono); font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    .tape-wrap { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: end; gap: 14px; padding: 12px var(--pad); border-top: 1px solid var(--rule); }
+    .tape { display: flex; align-items: flex-end; gap: 2px; height: 26px; border-bottom: 1px solid var(--rule); }
+    .tape i { flex: 1; max-width: 8px; min-width: 2px; background: var(--ink2); }
+    .tape i.last { background: var(--ok); }
+    .tape i.ghost { background: var(--rule); height: 1px !important; }
+    .inst-foot {
+      display: flex; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding: 11px var(--pad);
+      border-top: 1px solid var(--rule);
+      font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink2);
+    }
+    .inst-foot > span { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+    .inst-note { padding: 0 var(--pad) 14px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+    /* 04 Dev drawer */
+    .dev { border: 1px solid var(--rule); border-top: 0; }
+    .dev summary {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 20px var(--pad);
+      cursor: pointer; list-style: none;
+    }
+    .dev summary::-webkit-details-marker { display: none; }
+    .dev summary:hover { background: var(--bg2); }
+    .sum-left { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; min-width: 0; }
+    .sum-title { font-family: var(--display); font-weight: 700; font-size: 24px; letter-spacing: .04em; text-transform: uppercase; line-height: 1; }
+    .chev { position: relative; width: 13px; height: 13px; flex: none; }
+    .chev::before, .chev::after { content: ""; position: absolute; background: var(--ink); }
+    .chev::before { left: 0; right: 0; top: 6px; height: 1px; }
+    .chev::after { top: 0; bottom: 0; left: 6px; width: 1px; }
+    .dev[open] .chev::after { display: none; }
+    .dev-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-top: 1px solid var(--rule); }
+    .dev-cell { padding: var(--pad); min-width: 0; }
+    .dev-cell + .dev-cell { border-left: 1px solid var(--rule); }
+    .dev-cell h3 { margin-bottom: 8px; }
+    .dev-cell h3:not(:first-child) { margin-top: 26px; }
+    .note { color: var(--muted); font-size: 13px; max-width: 60ch; }
+    .dev-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .dev-snip-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .dev-snip-head h3 { margin: 0; }
+    pre, .log-box {
+      margin: 0;
+      background: var(--code); border: 1px solid var(--rule); border-radius: var(--r);
+      font-family: var(--mono); font-size: 12px; line-height: 1.65; color: var(--ink2);
+    }
+    pre { padding: 16px; overflow-x: auto; white-space: pre; tab-size: 2; }
+    .log-box { margin-top: 12px; height: 220px; overflow-y: auto; padding: 10px 14px; overscroll-behavior: contain; }
+    .log-line { display: grid; grid-template-columns: 66px minmax(0, 1fr); gap: 10px; overflow-wrap: anywhere; }
+    .log-ts { color: var(--muted); }
+    .log-warn { color: var(--warn); }
+    .log-err { color: var(--err); }
+    .log-ok { color: var(--ink2); }
+    .log-hi { color: var(--ok); }
+
+    .footer {
+      display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+      padding: 22px 0 0;
+      font-family: var(--mono); font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+    }
+
+    .toast {
+      position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+      z-index: 40; max-width: min(560px, calc(100vw - 32px));
+      padding: 11px 16px;
+      background: var(--ink); color: var(--bg);
+      border-radius: var(--r);
+      font-family: var(--mono); font-size: 12px; font-weight: 500;
+      overflow-wrap: anywhere;
+    }
+    .toast.warn { background: var(--warn); }
+
+    /* Responsive */
+    @media (max-width: 1020px) {
+      .split { display: flex; flex-direction: column; }
+      .col-main { display: contents; }
+      .blk-hero { order: 1; }
+      .col-inst { order: 2; border-top: 1px solid var(--rule); }
+      .blk-routing { order: 3; }
+      .blk-community { order: 4; }
+      .inst { position: static; }
+      .inst-canvas { height: min(100vw - 2 * var(--pad), 560px); }
+      .dev-body { grid-template-columns: minmax(0, 1fr); }
+      .dev-cell + .dev-cell { border-left: 0; border-top: 1px solid var(--rule); }
+    }
+    @media (max-width: 680px) {
+      .top-meta .opt { display: none; }
+      .top-meta { gap: 14px; }
+      .ep-head { flex-direction: column; }
+      .ep-head .label { padding: 9px 16px; border-top: 1px solid var(--rule); align-self: stretch; }
+      .seg-btn { flex: 1; }
+      .seg-btn:last-child { border-right: 0; }
+      .ep-main { flex-direction: column; }
+      .btn-copy { padding: 15px; }
+      .limits { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .limits > div:nth-child(2) { border-right: 0; }
+      .limits > div:nth-child(n+3) { border-top: 1px solid var(--rule); }
+      .steps { grid-template-columns: minmax(0, 1fr); }
+      .steps li + li { padding-left: 0; border-left: 0; }
+      .route-hero { grid-template-columns: auto minmax(0, 1fr); }
+      .rtt-hist { grid-column: 1 / -1; }
+      .relay { grid-template-columns: minmax(0, 1fr) auto; }
+      .relay-cells { grid-column: 1 / -1; grid-row: 2; }
+      .chead, .crow { grid-template-columns: 34px minmax(0, 1fr) 62px 46px; }
+      .chead .opt, .crow .opt { display: none; }
+      .inspector { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+      .insp-grid > div:first-child { padding-left: 0; border-left: 0; }
+    }
+    .relay-cells { display: contents; }
+    @media (max-width: 680px) {
+      .relay-cells { display: flex; gap: 22px; }
+      .relay-cell { text-align: left; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { scroll-behavior: auto !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./" aria-label="Challenger Light home">
+        <img src="./icon-192.png?v=5" alt="">
+        <span>Challenger</span><span class="slash">/</span><span class="sub">Mesh</span>
+      </a>
+      <nav class="top-meta" aria-label="Network status">
+        <span><i class="led" id="top-led"></i><span id="top-status">Connecting</span></span>
+        <span class="opt" id="top-ledger">Ledger —</span>
+        <a class="opt" href="https://challenger.lukejudges.com/network.json" target="_blank" rel="noopener">network.json</a>
+        <a class="cta" href="./">Light app →</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="sheet">
+    <div class="split">
+      <div class="col-main">
+        <!-- 01 -->
+        <section class="blk blk-hero" aria-labelledby="hero-title">
+          <p class="kicker"><span class="kn">01</span><span>Public endpoint</span><span class="kr">XRPL Mainnet</span></p>
+          <h1 class="hero-title" id="hero-title">One endpoint. <span>Verified on your device.</span></h1>
+          <p class="hero-lede">
+            A free XRP Ledger endpoint for wallets, apps and AI agents. No sign-up and no API key.
+            Use it with the Challenger SDK or Light app and <strong>every answer is checked against validator signatures on your own device</strong>.
+          </p>
+
+          <div class="endpoint">
+            <div class="ep-head">
+              <div class="seg" id="ep-tabs" role="tablist" aria-label="Endpoint type">
+                <button type="button" class="seg-btn" role="tab" id="tab-ws" data-ep="ws" aria-selected="true" aria-controls="ep-panel">Wallet / RPC</button>
+                <button type="button" class="seg-btn" role="tab" id="tab-auto" data-ep="auto" aria-selected="false" aria-controls="ep-panel" tabindex="-1">Smart Router</button>
+              </div>
+              <p class="label"><b>Free</b> · No API key</p>
+            </div>
+            <div class="ep-main" id="ep-panel" role="tabpanel" aria-labelledby="tab-ws">
+              <code class="ep-url" id="public-endpoint-url" aria-hidden="true">wss://light.lukejudges.com/ws</code>
+              <button type="button" class="btn-copy" id="btn-copy-endpoint" tabindex="-1" aria-hidden="true">Copy URL</button>
+              <div class="ep-veil" role="status" aria-label="Public endpoint coming soon">
+                <span class="ep-veil-dot" aria-hidden="true"></span>
+                <span>Coming Soon &middot; Public Endpoint Opening Shortly</span>
+              </div>
+            </div>
+            <p class="ep-hint" id="ep-hint">Paste this wherever a wallet, app or agent asks for a server address.</p>
+            <dl class="limits" aria-label="Free tier rate limits">
+              <div><dt>Requests</dt><dd>180<small>per min · per IP</small></dd></div>
+              <div><dt>Proofs</dt><dd>180<small>per min · per IP</small></dd></div>
+              <div><dt>Network</dt><dd>12k<small>proofs per min · shared</small></dd></div>
+              <div><dt>Sockets</dt><dd>64<small>open · per IP</small></dd></div>
+            </dl>
+            <div class="ep-foot">
+              <p class="label"><b>Free tier</b> · Limits reset every minute</p>
+              <p class="label">No account · No key</p>
+            </div>
+          </div>
+
+          <ol class="steps">
+            <li><b>01</b><strong>Paste the URL.</strong> That is the whole setup.</li>
+            <li><b>02</b><strong>The router picks</strong> the fastest healthy relay.</li>
+            <li><b>03</b><strong>Your device checks</strong> the answer against the validator quorum.</li>
+          </ol>
+        </section>
+
+        <!-- 02 -->
+        <section class="blk blk-routing" aria-labelledby="routing-title">
+          <div class="blk-head">
+            <p class="kicker" id="routing-title"><span class="kn">02</span><span>Live routing</span></p>
+            <button type="button" class="btn sm" id="btn-find-fastest">Re-test speed</button>
+          </div>
+          <div class="route-hero">
+            <div class="rtt"><span class="rtt-num" id="rtt-num">—</span><span class="rtt-unit">ms</span></div>
+            <div class="rtt-copy">
+              <strong id="rtt-word">Measuring</strong>
+              <span id="rtt-sub">Round trip from this browser to light.lukejudges.com/ready</span>
+            </div>
+            <div class="rtt-hist" id="rtt-hist" role="img" aria-label="Recent round-trip measurements"></div>
+          </div>
+          <p class="route-line" id="route-line">Your device → … → XRPL validators</p>
+          <div class="speedtest-stage" id="speedtest-stage" hidden aria-live="polite">
+            <button type="button" class="st-close" id="btn-st-close" aria-label="Close speedtest">&times;</button>
+            <div class="st-gauge-wrap">
+              <svg class="st-svg" viewBox="0 0 220 124" aria-hidden="true">
+                <path class="st-track" d="M 30 106 A 80 80 0 0 1 190 106" />
+                <path class="st-arc" id="st-arc" d="M 30 106 A 80 80 0 0 1 190 106" />
+                <circle class="st-dot" id="st-dot" cx="30" cy="106" r="5.5" />
+              </svg>
+              <div class="st-readout">
+                <div class="st-ms"><span id="st-ms-num">—</span><small>ms</small></div>
+              </div>
+              <div class="st-phase" id="st-phase">Racing global relays</div>
+            </div>
+            <div class="st-bars" id="st-bars"></div>
+          </div>
+          <div class="rows" id="relay-list">
+            <div class="row-empty">Reading network.json…</div>
+          </div>
+        </section>
+
+        <!-- 03: One-Click Community Relay -->
+        <section class="blk blk-contrib" aria-labelledby="contrib-heading">
+          <div class="blk-head">
+            <p class="kicker"><span class="kn">03</span><span id="contrib-heading">Run a community relay</span></p>
+            <span class="tag ok" id="mesh-edge-badge">1-click · Opt-in</span>
+          </div>
+          <div class="contrib-single">
+            <div class="contrib-hero">
+              <div class="contrib-copy">
+                <span class="contrib-title"><i class="led" id="edge-led"></i>Help Power the Network</span>
+                <p class="contrib-desc">Share spare bandwidth from this device to speed up XRPL verification for people nearby. Stop anytime with one tap.</p>
+              </div>
+              <button type="button" class="btn-primary-relay" id="btn-edge-toggle">Join Mesh Relay</button>
+            </div>
+
+            <!-- Inline Disclosures & ToS (shown on first click) -->
+            <div class="contrib-tos" id="edge-tos-box" hidden>
+              <ul>
+                <li><strong>IP disclosure:</strong> Direct peer connections share your IP address with up to 4 anonymous peers (never linked to your wallet or handle). Use a VPN or the private terminal tunnel below to keep your IP hidden.</li>
+                <li><strong>Bandwidth &amp; battery:</strong> Capped at 25 MB/hr and 30 requests/min. Automatically pauses when this tab is hidden or closed.</li>
+                <li><strong>Terms &amp; Risk:</strong> Experimental, open-source, provided &ldquo;as is&rdquo; with no warranty and not affiliated with Ripple or XRPLF. You are responsible for compliance with your local ISP terms.</li>
+              </ul>
+              <label class="contrib-tos-check">
+                <input type="checkbox" id="chk-edge-tos" />
+                <span>I understand these disclosures and agree to the Community Relay Terms.</span>
+              </label>
+              <div class="contrib-tos-actions">
+                <button type="button" class="btn-primary-relay" id="btn-edge-confirm" disabled>Agree &amp; Start Relay</button>
+                <button type="button" class="btn sm" id="btn-edge-cancel">Cancel</button>
+              </div>
+            </div>
+
+            <!-- Live telemetry (only shown while active) -->
+            <div id="edge-live-wrap" hidden>
+              <dl class="contrib-stats">
+                <div><dt>Peers</dt><dd id="edge-peers">0 / 4</dd></div>
+                <div><dt>Swarm</dt><dd id="edge-swarm">0 online</dd></div>
+                <div><dt>Shared</dt><dd id="edge-served">0 · 0 KB</dd></div>
+              </dl>
+              <div class="contrib-status" id="edge-status" style="margin-top:8px;">Active · 25 MB/hr cap</div>
+            </div>
+
+            <!-- Collapsed advanced option for Mac / Pi / Server (Home IP hidden via tunnel) -->
+            <details class="contrib-adv">
+              <summary>Running a Mac, Raspberry Pi, or server? Private tunnel relay (hides home IP) ▸</summary>
+              <div class="contrib-adv-body">
+                <div class="contrib-cmd">
+                  <code id="native-relay-cmd">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash</code>
+                  <button type="button" id="btn-copy-relay-cmd">Copy</button>
+                </div>
+                <span class="contrib-status">Zero open router ports · hides home IP via Cloudflare Tunnel · auto-registers &amp; auto-prunes on exit.</span>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- 04 -->
+        <section class="blk blk-community" aria-labelledby="comm-title">
+          <div class="blk-head">
+            <p class="kicker"><span class="kn">04</span><span>Community verifiers</span></p>
+            <span class="tag" id="comm-live-chip">Loading</span>
+          </div>
+          <h2 class="comm-title" id="comm-title"><em id="comm-headline-n">—</em> nodes are verifying Mainnet right now</h2>
+          <dl class="stats">
+            <div><dt>Live now</dt><dd class="ok" id="stat-live">—</dd></div>
+            <div><dt>Registered</dt><dd id="stat-total">—</dd></div>
+            <div><dt>Ledgers verified</dt><dd id="stat-ledgers">—</dd></div>
+          </dl>
+          <div class="ctable">
+            <div class="chead" aria-hidden="true">
+              <span>Rank</span><span>Callsign</span><span class="opt">Platform</span><span class="r">Ledgers</span><span class="r opt">Uptime</span><span class="r">Seen</span>
+            </div>
+            <div id="community-list">
+              <div class="row-empty">Loading live fleet…</div>
+            </div>
+          </div>
+          <div class="comm-foot">
+            <button type="button" class="btn sm" id="btn-show-all" hidden>Show all</button>
+            <p>Real people, real devices. Select a row to find it on the sphere. <a href="./">Run your own node →</a></p>
+          </div>
+        </section>
+      </div>
+
+      <!-- Instrument -->
+      <aside class="col-inst" aria-label="Live verification sphere">
+        <div class="inst" id="inst">
+          <header class="inst-head">
+            <div>
+              <p class="label">MI-01 · Mesh instrument</p>
+              <p class="inst-title">Verification sphere</p>
+            </div>
+            <div class="inst-seq">
+              <span class="label">Validated ledger</span>
+              <span class="seq" id="seq-num">—</span>
+            </div>
+          </header>
+          <div class="inst-canvas" id="inst-wrap">
+            <canvas id="globe" tabindex="0" role="img" aria-label="Rotating sphere plotting every live community node. An arc runs from your device to the active relay and up to the ring of XRPL validators. Left and right arrows rotate, up and down arrows step through nodes, Escape releases."></canvas>
+            <div class="hud tl"><b id="hud-live">— live</b><br><span id="hud-plotted">— plotted</span></div>
+            <div class="hud tr">AZ <b id="hud-az">000.0°</b><br>EL <b id="hud-el">+00.0°</b></div>
+            <div class="hud bl">Drag to rotate<br>Click a node</div>
+            <div class="hud br">Since last close<br><b id="hud-t">T+ —</b></div>
+          </div>
+          <div class="legend" aria-label="Legend">
+            <span class="key"><i class="k-node"></i>Live node</span>
+            <span class="key"><i class="k-off"></i>Seen earlier</span>
+            <span class="key"><i class="k-you"></i>Your device</span>
+            <span class="key"><i class="k-relay"></i>Active relay</span>
+            <span class="key"><i class="k-ring"></i><span id="hud-quorum">Validator ring</span></span>
+          </div>
+          <div class="inspector" id="visual-inspector" aria-live="polite">
+            <div class="insp-id">
+              <span class="label" id="insp-kicker">Inspect</span>
+              <strong id="insp-name">Hover or tap a node</strong>
+              <span class="sub" id="insp-sub">Each green point is one live verifier</span>
+            </div>
+            <dl class="insp-grid">
+              <div><dt>Rank</dt><dd id="insp-rank">—</dd></div>
+              <div><dt>Ledgers</dt><dd id="insp-ledgers">—</dd></div>
+              <div><dt>Uptime</dt><dd id="insp-uptime">—</dd></div>
+              <div><dt>Seen</dt><dd id="insp-age">—</dd></div>
+            </dl>
+          </div>
+          <div class="tape-wrap">
+            <span class="label">Ledger closes</span>
+            <div class="tape" id="tape" role="img" aria-label="Time between recent ledger closes"></div>
+            <span class="label"><b id="inst-avg">—</b></span>
+          </div>
+          <footer class="inst-foot">
+            <span><i class="led" id="inst-led"></i><span id="inst-source">Acquiring signal</span></span>
+            <span id="inst-peers">— peers</span>
+          </footer>
+          <p class="inst-note">A schematic, not a map. Challenger does not collect node locations, so each point is placed by its public ID. Size shows ledgers verified.</p>
+        </div>
+      </aside>
+    </div>
+
+    <!-- 04 -->
+    <details class="dev" id="dev-drawer">
+      <summary>
+        <span class="sum-left">
+          <span class="kicker"><span class="kn">04</span></span>
+          <span class="sum-title">Developer &amp; Node Operator Tools</span>
+          <span class="label">Failover lab · Local node · SDK · Router log</span>
+        </span>
+        <span class="chev" aria-hidden="true"></span>
+      </summary>
+      <div class="dev-body">
+        <div class="dev-cell">
+          <h3 class="label">Failover &amp; local simulation</h3>
+          <p class="note">Adds simulated nodes, tagged as such, to the routing table so you can watch the router re-rank and fail over. Nothing here touches the live network.</p>
+          <div class="dev-row">
+            <button type="button" class="btn sm" id="btn-sim-relays" aria-pressed="false">Multi-region relays: Off</button>
+            <button type="button" class="btn sm" id="btn-sim-local" aria-pressed="false">Local node 127.0.0.1:6006: Off</button>
+            <button type="button" class="btn sm" id="btn-test-failover">Trigger failover</button>
+          </div>
+          <h3 class="label">Router log</h3>
+          <p class="note">Events from this page: manifest fetches, probes, failovers and ledger closes.</p>
+          <div class="log-box" id="log-box" role="log" aria-label="Router log"></div>
+        </div>
+        <div class="dev-cell">
+          <div class="dev-snip-head">
+            <h3 class="label">Drop-in wallet / AI agent code</h3>
+            <button type="button" class="btn sm" id="btn-copy-code">Copy snippet</button>
+          </div>
+          <pre id="sdk-snippet"></pre>
+        </div>
+      </div>
+    </details>
+
+    <footer class="footer">
+      <span>Independent community project · Not affiliated with Ripple or the XRPL Foundation</span>
+      <span><a href="./terms.html">Terms &amp; risk disclosure</a></span>
+    </footer>
+  </main>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script type="module" src="./mesh-lab.js?v=5"></script>
+</body>
+</html>
