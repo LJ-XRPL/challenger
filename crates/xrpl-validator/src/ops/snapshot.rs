@@ -79,9 +79,34 @@ pub fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                 flag_val(&args[1..], "--db")
                     .ok_or_else(|| ValidatorError::Config("--db <DIR> is required".to_owned()))?,
             );
-            let (snap, count) = load_and_verify_snapshot(&file)?;
+            let expected_hash_opt = flag_val(&args[1..], "--expected-hash");
+            let allow_unverified = args[1..]
+                .iter()
+                .any(|a| a == "--allow-unverified-snapshot");
+            let expected_hash = match expected_hash_opt {
+                Some(raw) => Some(raw.parse::<xrpl_crypto::Hash256>().map_err(|_| {
+                    ValidatorError::Config(format!("invalid --expected-hash `{raw}`"))
+                })?),
+                None if allow_unverified => None,
+                None => {
+                    return Err(ValidatorError::Config(
+                        "snapshot import requires --expected-hash <LEDGER_HASH> as a trust anchor (or --allow-unverified-snapshot for local dev)"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let (mut snap, count) = load_and_verify_snapshot(&file)?;
             let seq = snap.header.ledger_seq;
             let hash = snap.header.hash256();
+            if let Some(exp) = expected_hash {
+                if hash != exp {
+                    return Err(ValidatorError::Database(format!(
+                        "snapshot ledger hash mismatch: got {hash}, expected {exp}"
+                    )));
+                }
+            }
+            snap.header.validated = true;
+            snap.header.accepted = true;
             fs::create_dir_all(&db)?;
             let mut cfg = ValidatorConfig::default_for_standalone();
             cfg.resolved_node_db_path = db.clone();
@@ -261,9 +286,7 @@ pub fn load_and_verify_snapshot(path: &Path) -> Result<(LedgerSnapshot, usize), 
         .checked_add(hdr_len)
         .filter(|&end| end.checked_add(8).is_some_and(|n| n <= body.len()))
         .ok_or_else(|| ValidatorError::Database("corrupt snapshot header length".to_owned()))?;
-    let mut header = LedgerHeader::decode_raw(&body[pos..hdr_end], false)?;
-    header.validated = true;
-    header.accepted = true;
+    let header = LedgerHeader::decode_raw(&body[pos..hdr_end], false)?;
     pos = hdr_end;
 
     let count = usize::try_from(u64::from_be_bytes(body[pos..pos + 8].try_into().unwrap()))

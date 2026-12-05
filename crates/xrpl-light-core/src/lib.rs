@@ -534,6 +534,17 @@ impl LightVerifier {
                 "publisher manifest sequence rollback rejected".to_owned(),
             ));
         }
+        // Per-blob v2 publisher manifests must never roll back below the envelope's
+        // global publisher manifest sequence or any previously accepted publisher sequence.
+        let min_pub_seq = self
+            .publisher_manifest
+            .map_or(global.sequence, |prev| prev.sequence.max(global.sequence));
+        if self
+            .publisher_manifest
+            .is_none_or(|prev| global.sequence > prev.sequence)
+        {
+            self.publisher_manifest = Some(global);
+        }
 
         let blobs = match (env.version, env.blob, env.signature, env.blobs_v2) {
             (1, Some(blob), Some(signature), None) => vec![SignedBlob {
@@ -564,9 +575,10 @@ impl LightVerifier {
                 },
                 None => global,
             };
-            if self
-                .publisher_manifest
-                .is_some_and(|prev| manifest.sequence < prev.sequence)
+            if manifest.sequence < min_pub_seq
+                || self
+                    .publisher_manifest
+                    .is_some_and(|prev| manifest.sequence < prev.sequence)
             {
                 continue;
             }
@@ -943,9 +955,11 @@ impl LightVerifier {
                 .copied()
                 .unwrap_or(signing_key)
         });
-        let unl_expired = match signing_time {
-            Some(t) => self.is_unl_expired(t),
-            None => self.publisher_revoked || self.unl_expiration.is_some(),
+        let unl_expired = match (now_ripple_epoch, signing_time) {
+            (Some(now), Some(t)) => self.is_unl_expired(now) || self.is_unl_expired(t),
+            (Some(now), None) => self.is_unl_expired(now),
+            (None, Some(t)) => self.is_unl_expired(t),
+            (None, None) => self.publisher_revoked || self.unl_expiration.is_some(),
         };
         let is_full_validation = obj.get_u32(&sf::FLAGS).unwrap_or(0) & VF_FULL_VALIDATION != 0;
         let on_unl = resolved.is_some() && !unl_expired;

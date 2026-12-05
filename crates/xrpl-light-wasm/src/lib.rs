@@ -22,6 +22,22 @@ fn check_max_len(label: &str, len: usize, max: usize) -> Result<(), String> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = Date, js_name = now)]
+    fn js_date_now_ms() -> f64;
+}
+
+/// Returns current Ripple epoch seconds (Unix seconds minus 946684800) from JS `Date.now()`
+/// on wasm32 targets so browser verifiers enforce `SigningTime` freshness and UNL expiry.
+#[cfg(target_arch = "wasm32")]
+fn current_ripple_epoch() -> u32 {
+    const RIPPLE_EPOCH_OFFSET: i64 = 946_684_800;
+    let unix_secs = (js_date_now_ms() / 1000.0).floor() as i64;
+    unix_secs.saturating_sub(RIPPLE_EPOCH_OFFSET).max(0) as u32
+}
+
 /// Stateful browser-side verifier for Challenger Light.
 #[wasm_bindgen]
 pub struct LightVerifier {
@@ -77,8 +93,14 @@ impl LightVerifier {
     }
 
     /// Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
-    /// checks UNL membership, and updates quorum state.
+    /// checks UNL membership and wall-clock `SigningTime` freshness, and updates quorum state.
     pub fn verify_validation_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        #[cfg(target_arch = "wasm32")]
+        let res = self
+            .inner
+            .verify_validation_bytes_at(bytes, current_ripple_epoch())
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        #[cfg(not(target_arch = "wasm32"))]
         let res = self
             .inner
             .verify_validation_bytes(bytes)

@@ -124,6 +124,22 @@ impl ValidatorList {
             self.listed.clear();
             return Ok(());
         }
+        if self.publisher.is_some_and(|m| {
+            m.sequence > global.sequence || (m.sequence == global.sequence && m != global)
+        }) {
+            return Err("publisher manifest sequence rollback rejected");
+        }
+        // Advance the publisher manifest immediately if the envelope carries a newer one,
+        // so an obsolete signing key cannot remain authorized if blob selection fails.
+        if self
+            .publisher
+            .is_none_or(|m| global.sequence > m.sequence)
+        {
+            self.publisher = Some(global);
+        }
+        let min_pub_seq = self
+            .publisher
+            .map_or(global.sequence, |m| m.sequence.max(global.sequence));
         let blobs = match (env.version, env.blob, env.signature, env.blobs_v2) {
             (1, Some(blob), Some(signature), None) => vec![SignedBlob {
                 blob,
@@ -155,10 +171,19 @@ impl ValidatorList {
                 self.listed.clear();
                 return Ok(());
             }
-            if self.publisher.is_some_and(|m| {
-                m.sequence > manifest.sequence || (m.sequence == manifest.sequence && m != manifest)
-            }) {
+            if manifest.sequence < min_pub_seq
+                || self.publisher.is_some_and(|m| {
+                    m.sequence > manifest.sequence
+                        || (m.sequence == manifest.sequence && m != manifest)
+                })
+            {
                 continue;
+            }
+            if self
+                .publisher
+                .is_none_or(|m| manifest.sequence > m.sequence)
+            {
+                self.publisher = Some(manifest);
             }
             let Ok(raw) = decode_base64(&entry.blob) else {
                 if multi {

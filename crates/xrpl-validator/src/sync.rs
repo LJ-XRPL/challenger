@@ -1264,6 +1264,24 @@ impl SyncEngine {
                         return Ok(None);
                     }
                 };
+                if let Some(expected_seq) = self
+                    .pending_ledgers
+                    .get(&hash)
+                    .and_then(|entry| entry.ledger_seq)
+                {
+                    if expected_seq != 0 && expected_seq != header.ledger_seq {
+                        warn!(
+                            %hash,
+                            expected_seq,
+                            got_seq = header.ledger_seq,
+                            "ignoring LiBase response with mismatched ledger_seq"
+                        );
+                        self.stalled_peers.insert(peer_id, now_ms);
+                        self.peer_model.record_reply(peer_id, 100, 0, 1, true, false);
+                        self.send_base_request(hash, now_ms, overlay).await;
+                        return Ok(None);
+                    }
+                }
                 self.stalled_peers.remove(&peer_id);
                 self.cancel_hedged_base_slots(hash, now_ms);
                 let state_root = state_root_wire.map(ToOwned::to_owned);
