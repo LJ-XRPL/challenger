@@ -1210,13 +1210,36 @@ impl NodeRuntime {
     }
 
     async fn gossip_endpoints(&mut self) {
-        let Some(msg) = self.build_endpoints_message().await else {
+        if self.cfg.standalone {
             return;
-        };
-        let sent = self.overlay.broadcast(&PeerMessage::Endpoints(msg)).await;
-        if sent > 0 {
-            self.inc_tx("mtENDPOINTS", sent as u64);
         }
+        let listen_port = self.overlay.local_addr().port();
+        if listen_port == 0 {
+            return;
+        }
+        let overlay = self.overlay.clone();
+        // Run periodic endpoint gossip off the consensus event loop so querying peers
+        // and broadcasting TMEndpoints never stalls `on_tick`.
+        tokio::spawn(async move {
+            let mut endpoints_v2 = Vec::with_capacity(9);
+            endpoints_v2.push(TMEndpointV2 {
+                endpoint: format!("0.0.0.0:{listen_port}"),
+                hops: 0,
+            });
+            for peer in overlay.peers().await.into_iter().take(8) {
+                if peer.state == PeerState::Active && peer.addr.port() != 0 {
+                    endpoints_v2.push(TMEndpointV2 {
+                        endpoint: peer.addr.to_string(),
+                        hops: 1,
+                    });
+                }
+            }
+            let msg = TMEndpoints {
+                version: 2,
+                endpoints_v2,
+            };
+            let _ = overlay.broadcast(&PeerMessage::Endpoints(msg)).await;
+        });
     }
 
     async fn handle_overlay_event(&mut self, ev: OverlayEvent) {

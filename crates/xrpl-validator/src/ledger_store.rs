@@ -1154,6 +1154,15 @@ impl LedgerManager {
 
     /// Returns a [`StateSnapshot`] for `header` if Bonneville retains `(seq, account_hash)`.
     fn flat_snapshot_for(&self, header: &LedgerHeader) -> Option<Arc<StateSnapshot>> {
+        if let Some(snap) = self
+            .flat_lookup
+            .as_ref()
+            .and_then(NodeLookupHandle::latest_snapshot)
+        {
+            if snap.seq() == header.ledger_seq && snap.root_hash() == header.account_hash {
+                return Some(snap);
+            }
+        }
         let flat_lock = self.flat.as_ref()?;
         let guard = flat_lock.lock().ok()?;
         if guard.root_at(header.ledger_seq) != Some(header.account_hash) {

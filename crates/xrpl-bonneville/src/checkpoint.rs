@@ -625,6 +625,7 @@ impl FlatState {
             self.sync()?;
         }
         let dir = self.cfg.dir.clone();
+        self.arena.materialize_free_lists();
         let meta = encode_meta(self, exclude_segs);
         let snap = self.arena.snapshot();
         let total = write_tmp_from_snapshot(&dir, &meta, &snap, durable)?;

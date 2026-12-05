@@ -9,11 +9,9 @@
 use hashbrown::HashTable;
 
 use crate::arena::{Arena, ArenaSnapshot};
-use crate::util::{le_u32, le_u64};
+use crate::util::le_u64;
 use crate::Hash;
 
-/// Byte offset of the free-slot marker word inside both leaf and inner slab entries.
-const MARK_OFF: usize = 32;
 /// Bit shift of the inner node slab class in a 32-bit inner node reference.
 const CLASS_SHIFT: u32 = 28;
 
@@ -94,7 +92,7 @@ impl HashIndex {
                     let mut idx = 0u32;
                     for c in 0..slab.chunk_count() {
                         for slot in slab.used_chunk(c).chunks_exact(entry_size) {
-                            if le_u32(&slot[MARK_OFF..MARK_OFF + 4]) != 0 {
+                            if !slab.is_free(idx) {
                                 let h = le_u64(&slot[..8]);
                                 let n = class_bits | idx;
                                 table.insert_unique(h, n, |&m| table_hash(&arena.inner(m).hash()));
@@ -112,7 +110,7 @@ impl HashIndex {
                 let mut idx = 0u32;
                 for c in 0..slab.chunk_count() {
                     for slot in slab.used_chunk(c).chunks_exact(entry_size) {
-                        if le_u32(&slot[MARK_OFF..MARK_OFF + 4]) != 0 {
+                        if !slab.is_free(idx) {
                             let h = le_u64(&slot[..8]);
                             table.insert_unique(h, idx, |&m| table_hash(&arena.leaf_hash(m)));
                         }

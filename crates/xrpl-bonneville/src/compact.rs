@@ -537,6 +537,7 @@ impl FlatState {
 
         let checkpoint_seq = self.latest_seq();
         let checkpoint_root = self.root_hash();
+        self.arena.materialize_free_lists();
         let meta = checkpoint::encode_meta(self, Some(&source_set));
         let arena = self.arena.snapshot();
         let checkpoint_bytes = checkpoint::serialized_size(meta.len(), &arena);

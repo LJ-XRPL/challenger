@@ -15,6 +15,7 @@
 //! immutable once hashed (path copying), which is what lets many ledger versions
 //! share them. Freed entries are chained through an intrusive free list.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::log::Loc;
@@ -35,6 +36,10 @@ const MARK_OFF: usize = 32;
 /// CoW `Arc::make_mut` copies small when `StateSnapshot` shares chunks with live commits.
 const LEAF_CHUNK_SHIFT: u32 = 10;
 const INNER_CHUNK_SHIFT: u32 = 8;
+/// Minimum free slots in a shared chunk before preferring to recycle it over
+/// bump-allocating into the tail chunk. Batches CoW chunk copies by 32x-64x.
+const LEAF_RECYCLE_MIN_FREE: usize = 64;
+const INNER_RECYCLE_MIN_FREE: usize = 32;
 const CLASS_SHIFT: u32 = 28;
 const INDEX_MASK: u32 = (1 << CLASS_SHIFT) - 1;
 
@@ -47,6 +52,12 @@ pub(crate) enum Slot {
 }
 
 /// Fixed-size-entry slab stored in equally sized CoW chunks (no reallocation on growth).
+///
+/// Free slots are tracked out-of-band (`free_bits` + chunk-grouped `free_by_chunk`) so
+/// freeing retired nodes never mutates shared CoW chunks, and allocations drain one chunk
+/// at a time instead of triggering `Arc::make_mut` across hundreds of scattered chunks.
+/// The intrusive on-disk free list (`free_head` + zero marker word) is materialized only
+/// right before checkpointing so the on-disk checkpoint format stays 100% compatible.
 pub(crate) struct Slab {
     entry: usize,
     shift: u32,
@@ -55,6 +66,12 @@ pub(crate) struct Slab {
     len: u32,
     free_head: u32,
     free_count: u32,
+    free_bits: Vec<u64>,
+    free_by_chunk: HashMap<u32, Vec<u32>>,
+    ready_chunks: Vec<u32>,
+    active_alloc_chunk: Option<u32>,
+    free_list_dirty: bool,
+    restore_valid: bool,
 }
 
 /// Immutable point-in-time view of a [`Slab`]'s chunk table.
@@ -110,7 +127,57 @@ impl Slab {
             len: 0,
             free_head: NIL,
             free_count: 0,
+            free_bits: Vec::new(),
+            free_by_chunk: HashMap::new(),
+            ready_chunks: Vec::new(),
+            active_alloc_chunk: None,
+            free_list_dirty: false,
+            restore_valid: true,
         }
+    }
+
+    #[inline]
+    fn recycle_min_free(&self) -> usize {
+        if self.shift == LEAF_CHUNK_SHIFT {
+            LEAF_RECYCLE_MIN_FREE
+        } else {
+            INNER_RECYCLE_MIN_FREE
+        }
+    }
+
+    #[inline]
+    fn set_free_bit(&mut self, idx: u32) {
+        let word = (idx >> 6) as usize;
+        if word >= self.free_bits.len() {
+            self.free_bits.resize(word + 1, 0);
+        }
+        self.free_bits[word] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn clear_free_bit(&mut self, idx: u32) {
+        let word = (idx >> 6) as usize;
+        if let Some(w) = self.free_bits.get_mut(word) {
+            *w &= !(1u64 << (idx & 63));
+        }
+    }
+
+    fn pop_from_chunk(&mut self, cid: u32) -> Option<u32> {
+        let idx = self.free_by_chunk.get_mut(&cid)?.pop()?;
+        if self
+            .free_by_chunk
+            .get(&cid)
+            .is_some_and(Vec::is_empty)
+        {
+            self.free_by_chunk.remove(&cid);
+            if self.active_alloc_chunk == Some(cid) {
+                self.active_alloc_chunk = None;
+            }
+        }
+        self.clear_free_bit(idx);
+        self.free_count -= 1;
+        self.free_list_dirty = true;
+        Some(idx)
     }
 
     #[inline]
@@ -160,12 +227,68 @@ impl Slab {
     }
 
     fn alloc(&mut self) -> u32 {
-        if self.free_head != NIL {
-            let idx = self.free_head;
-            self.free_head = le_u32(&self.slot(idx)[..4]);
-            self.free_count -= 1;
+        // 1. Keep draining the current active chunk so all slots in it share one CoW copy.
+        if let Some(cid) = self.active_alloc_chunk {
+            if let Some(idx) = self.pop_from_chunk(cid) {
+                return idx;
+            }
+            self.active_alloc_chunk = None;
+        }
+        // 2. Pick a chunk that has accumulated enough free slots to amortize its CoW copy.
+        while let Some(cid) = self.ready_chunks.pop() {
+            if self
+                .free_by_chunk
+                .get(&cid)
+                .is_some_and(|v| !v.is_empty())
+            {
+                self.active_alloc_chunk = Some(cid);
+                if let Some(idx) = self.pop_from_chunk(cid) {
+                    return idx;
+                }
+            }
+        }
+        // 3. If the tail chunk is unshared (strong_count == 1) and has free slots, reuse
+        //    from it with zero CoW copies.
+        if self.len > 0 && self.free_count > 0 {
+            let tail_cid = (self.len - 1) >> self.shift;
+            if self
+                .chunks
+                .get(tail_cid as usize)
+                .is_some_and(|c| Arc::strong_count(c) == 1)
+                && self
+                    .free_by_chunk
+                    .get(&tail_cid)
+                    .is_some_and(|v| !v.is_empty())
+            {
+                self.active_alloc_chunk = Some(tail_cid);
+                if let Some(idx) = self.pop_from_chunk(tail_cid) {
+                    return idx;
+                }
+            }
+        }
+        // 4. Bump-allocate into the tail chunk while fragmentation is below ~12.5%,
+        //    avoiding CoW copies of shared chunks that only have a handful of free slots.
+        let frag_cap = (self.len / 8).max(4096);
+        if self.len < self.max_len && self.free_count < frag_cap {
+            let idx = self.len;
+            if (idx >> self.shift) as usize == self.chunks.len() {
+                self.chunks.push(Arc::new(vec![0u8; self.chunk_bytes()]));
+            }
+            self.len += 1;
+            let words = (self.len as usize).div_ceil(64);
+            if self.free_bits.len() < words {
+                self.free_bits.resize(words, 0);
+            }
             return idx;
         }
+        // 5. Fallback: pick the chunk with the most free slots (keeps RAM strictly bounded).
+        if let Some((&best_cid, _)) = self.free_by_chunk.iter().max_by_key(|(_, v)| v.len()) {
+            self.active_alloc_chunk = Some(best_cid);
+            if let Some(idx) = self.pop_from_chunk(best_cid) {
+                return idx;
+            }
+        }
+        // Final fallback if free_by_chunk is empty.
         let idx = self.len;
         assert!(
             idx < self.max_len,
@@ -177,23 +300,57 @@ impl Slab {
             self.chunks.push(Arc::new(vec![0u8; self.chunk_bytes()]));
         }
         self.len += 1;
+        let words = (self.len as usize).div_ceil(64);
+        if self.free_bits.len() < words {
+            self.free_bits.resize(words, 0);
+        }
         idx
     }
 
     fn free(&mut self, idx: u32) {
         debug_assert!(!self.is_free(idx), "double free of arena entry {idx}");
-        let head = self.free_head;
-        let s = self.slot_mut(idx);
-        s[..4].copy_from_slice(&head.to_le_bytes());
-        s[MARK_OFF..MARK_OFF + 4].fill(0);
-        self.free_head = idx;
+        self.set_free_bit(idx);
         self.free_count += 1;
+        self.free_list_dirty = true;
+        let cid = idx >> self.shift;
+        let min_free = self.recycle_min_free();
+        let entry = self.free_by_chunk.entry(cid).or_default();
+        entry.push(idx);
+        if entry.len() == min_free {
+            self.ready_chunks.push(cid);
+        }
     }
 
-    /// `true` if `idx` is on the free list (its marker word is zero).
+    /// `true` if `idx` is on the free list (O(1) out-of-band bitmap check).
     #[inline]
     pub(crate) fn is_free(&self, idx: u32) -> bool {
-        le_u32(&self.slot(idx)[MARK_OFF..MARK_OFF + 4]) == 0
+        let word = (idx >> 6) as usize;
+        self.free_bits
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << (idx & 63))) != 0)
+    }
+
+    /// Writes the intrusive on-disk free list (`free_head` + zero marker word) into slab
+    /// chunks before checkpoint serialization so `checkpoint.bin` stays 100% compatible.
+    pub(crate) fn materialize_free_list(&mut self) {
+        if !self.free_list_dirty {
+            return;
+        }
+        let mut all_free: Vec<u32> = Vec::with_capacity(self.free_count as usize);
+        for slots in self.free_by_chunk.values() {
+            all_free.extend_from_slice(slots);
+        }
+        // Sort by index so all writes to each chunk happen contiguously.
+        all_free.sort_unstable();
+        let mut head = NIL;
+        for idx in all_free {
+            let s = self.slot_mut(idx);
+            s[..4].copy_from_slice(&head.to_le_bytes());
+            s[MARK_OFF..MARK_OFF + 4].fill(0);
+            head = idx;
+        }
+        self.free_head = head;
+        self.free_list_dirty = false;
     }
 
     /// Entries handed out so far, including freed ones (high-water mark).
@@ -239,6 +396,13 @@ impl Slab {
         self.len = meta.len;
         self.free_head = meta.free_head;
         self.free_count = meta.free_count;
+        self.free_bits.clear();
+        self.free_bits.resize((meta.len as usize).div_ceil(64), 0);
+        self.free_by_chunk.clear();
+        self.ready_chunks.clear();
+        self.active_alloc_chunk = None;
+        self.free_list_dirty = false;
+        self.restore_valid = true;
         let per = self.chunk_entries();
         let n_chunks = (meta.len as usize).div_ceil(per);
         self.chunks.reserve_exact(n_chunks);
@@ -248,20 +412,50 @@ impl Slab {
             fill(&mut chunk[..used])?;
             self.chunks.push(Arc::new(chunk));
         }
-        Ok(())
-    }
-
-    /// Verifies that the intrusive free list has exact length `self.free_count`,
-    /// every index is `< self.len`, and every visited slot has its free marker word zero.
-    pub(crate) fn validate_free_list(&self) -> bool {
-        let mut cur = self.free_head;
+        // Populate out-of-band free_bits + free_by_chunk from the checkpoint's intrusive
+        // free list and verify its integrity in a single pass.
+        let mut cur = meta.free_head;
         let mut count = 0u32;
+        let min_free = self.recycle_min_free();
         while cur != NIL {
-            if cur >= self.len || count >= self.free_count || !self.is_free(cur) {
-                return false;
+            if cur >= self.len
+                || count >= self.free_count
+                || le_u32(&self.slot(cur)[MARK_OFF..MARK_OFF + 4]) != 0
+                || self.is_free(cur)
+            {
+                self.restore_valid = false;
+                break;
+            }
+            self.set_free_bit(cur);
+            let cid = cur >> self.shift;
+            let entry = self.free_by_chunk.entry(cid).or_default();
+            entry.push(cur);
+            if entry.len() == min_free {
+                self.ready_chunks.push(cid);
             }
             cur = le_u32(&self.slot(cur)[..4]);
             count += 1;
+        }
+        if count != self.free_count {
+            self.restore_valid = false;
+        }
+        Ok(())
+    }
+
+    /// Verifies that the free list has exact length `self.free_count` and every
+    /// index is `< self.len`.
+    pub(crate) fn validate_free_list(&self) -> bool {
+        if !self.restore_valid {
+            return false;
+        }
+        let mut count = 0u32;
+        for slots in self.free_by_chunk.values() {
+            for &idx in slots {
+                if idx >= self.len || !self.is_free(idx) {
+                    return false;
+                }
+                count += 1;
+            }
         }
         count == self.free_count
     }
@@ -271,6 +465,12 @@ impl Slab {
         self.len = 0;
         self.free_head = NIL;
         self.free_count = 0;
+        self.free_bits.clear();
+        self.free_by_chunk.clear();
+        self.ready_chunks.clear();
+        self.active_alloc_chunk = None;
+        self.free_list_dirty = false;
+        self.restore_valid = true;
     }
 }
 
@@ -560,6 +760,14 @@ impl Arena {
         ArenaSnapshot {
             leaves: self.leaves.snapshot(),
             inner: std::array::from_fn(|i| self.inner[i].snapshot()),
+        }
+    }
+
+    /// Materializes intrusive on-disk free lists across all slabs prior to checkpointing.
+    pub(crate) fn materialize_free_lists(&mut self) {
+        self.leaves.materialize_free_list();
+        for s in &mut self.inner {
+            s.materialize_free_list();
         }
     }
 

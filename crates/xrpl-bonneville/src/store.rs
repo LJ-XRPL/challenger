@@ -308,6 +308,7 @@ pub(crate) struct NodeLookupInner {
     pub(crate) index: HashIndex,
     pub(crate) arena: Arc<ArenaSnapshot>,
     pub(crate) segments: Arc<SegmentTable>,
+    pub(crate) latest_snapshot: Option<Arc<StateSnapshot>>,
 }
 
 /// Concurrent handle for by-hash SHAMap node lookups (`MIN\0` / `MLN\0` and wire format)
@@ -329,6 +330,14 @@ impl std::fmt::Debug for NodeLookupHandle {
 }
 
 impl NodeLookupHandle {
+    /// Returns the cached immutable [`StateSnapshot`] of the latest committed ledger
+    /// in O(1) without acquiring `Mutex<FlatState>` or cloning slab chunk tables.
+    #[must_use]
+    pub fn latest_snapshot(&self) -> Option<Arc<StateSnapshot>> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.latest_snapshot.as_ref().map(Arc::clone)
+    }
+
     /// Serves a tree node by its hash in `rippled` wire format (same as
     /// [`FlatState::node_by_hash`]).
     pub fn node_by_hash(&self, hash: &Hash) -> Result<Option<Vec<u8>>, FlatStateError> {
@@ -494,6 +503,7 @@ impl FlatState {
             index: HashIndex::default(),
             arena: Arc::new(arena.snapshot()),
             segments: log.snapshot(),
+            latest_snapshot: None,
         }));
         Self {
             cfg,
@@ -681,6 +691,19 @@ impl FlatState {
     }
 
     /// Refreshes the arena and segment snapshots visible to [`NodeLookupHandle`] readers.
+    fn update_latest_snapshot(guard: &mut NodeLookupInner, versions: &VecDeque<Version>) {
+        guard.latest_snapshot = versions.back().map(|v| {
+            Arc::new(StateSnapshot {
+                seq: v.seq,
+                root: v.root,
+                root_hash: v.root_hash,
+                header: Arc::from(v.header.as_slice()),
+                arena: Arc::clone(&guard.arena),
+                segments: Arc::clone(&guard.segments),
+            })
+        });
+    }
+
     pub(crate) fn refresh_lookup_snapshot(&self) {
         if self.cfg.hash_index == HashIndexMode::Off {
             return;
@@ -688,6 +711,7 @@ impl FlatState {
         let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
         guard.arena = Arc::new(self.arena.snapshot());
         guard.segments = self.log.snapshot();
+        Self::update_latest_snapshot(&mut guard, &self.versions);
     }
 
     // ---- reads --------------------------------------------------------------
@@ -1211,6 +1235,7 @@ impl FlatState {
             // Release the old snapshot's Arc refs before freeing retired nodes so chunks
             // not pinned by an external StateSnapshot mutate in place without CoW copies.
             if cfg.hash_index != HashIndexMode::Off {
+                guard.latest_snapshot = None;
                 guard.arena = Arc::new(Arena::new().snapshot());
             }
             while versions.len() > cfg.retention as usize {
@@ -1220,6 +1245,7 @@ impl FlatState {
         if cfg.hash_index != HashIndexMode::Off {
             guard.arena = Arc::new(arena.snapshot());
             guard.segments = log.snapshot();
+            Self::update_latest_snapshot(&mut guard, versions);
         }
     }
 
@@ -1296,6 +1322,7 @@ impl FlatState {
             // Release the old snapshot's Arc refs before freeing retired nodes so chunks
             // not pinned by an external StateSnapshot mutate in place without CoW copies.
             if cfg.hash_index != HashIndexMode::Off {
+                guard.latest_snapshot = None;
                 guard.arena = Arc::new(Arena::new().snapshot());
             }
             while versions.len() > cfg.retention as usize {
@@ -1305,6 +1332,7 @@ impl FlatState {
         if cfg.hash_index != HashIndexMode::Off {
             guard.arena = Arc::new(arena.snapshot());
             guard.segments = log.snapshot();
+            Self::update_latest_snapshot(&mut guard, versions);
         }
     }
 
@@ -1387,12 +1415,14 @@ impl FlatState {
         } = self;
         let mut guard = lookup.write().unwrap_or_else(|e| e.into_inner());
         if cfg.hash_index != HashIndexMode::Off {
+            guard.latest_snapshot = None;
             guard.arena = Arc::new(Arena::new().snapshot());
         }
         Self::drop_oldest_inner(cfg.hash_index, versions, arena, log, &mut guard.index);
         if cfg.hash_index != HashIndexMode::Off {
             guard.arena = Arc::new(arena.snapshot());
             guard.segments = log.snapshot();
+            Self::update_latest_snapshot(&mut guard, versions);
         }
     }
 
@@ -1974,6 +2004,7 @@ impl FlatState {
         {
             let mut guard = self.lookup.write().unwrap_or_else(|e| e.into_inner());
             guard.index.clear();
+            guard.latest_snapshot = None;
             guard.arena = Arc::new(self.arena.snapshot());
         }
         remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
