@@ -27,7 +27,9 @@ use crate::flags::{
 };
 
 const LSF_ACCEPTED: u32 = 0x0001_0000;
-use crate::helpers::{is_mpt_frozen, mul_ratio, offer_delete, read_account, QUALITY_ONE};
+use crate::helpers::{
+    is_mpt_frozen, is_pseudo_account, mul_ratio, offer_delete, read_account, QUALITY_ONE,
+};
 
 #[inline]
 fn multiply_rate(amount: &STAmount, rate: u32, round_up: bool) -> Result<STAmount, TxEngineError> {
@@ -420,11 +422,19 @@ fn check_require_auth_iou(
     let Some(line) = view.read(&Keylet::ripple_state(account, issuer, currency))? else {
         return Ok(false);
     };
-    Ok(line.is_flag(if account > issuer {
+    if line.is_flag(if account > issuer {
         LSF_LOW_AUTH
     } else {
         LSF_HIGH_AUTH
-    }))
+    }) {
+        return Ok(true);
+    }
+    if view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0)
+        && read_account(view, account)?.is_some_and(|sle| is_pseudo_account(&sle))
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn with_issue(amount: STAmount, issue: Issue) -> STAmount {
@@ -1463,5 +1473,64 @@ mod tests {
 
         assert_eq!(legacy.1, STAmount::xrp(4).unwrap());
         assert_eq!(fixed.1, STAmount::xrp(3).unwrap());
+    }
+
+    #[test]
+    fn check_require_auth_iou_exempts_pseudo_account_under_fix_cleanup_3_4_0() {
+        use crate::amendments::Rules;
+        use crate::fees::FeeSettings;
+        use crate::helpers::create_account_root;
+        use crate::view::OpenView;
+
+        let issuer = AccountId([0x10; 20]);
+        let pseudo = AccountId([0x20; 20]);
+        let normal = AccountId([0x30; 20]);
+        let vol = Currency::from_iso("VOL").unwrap();
+        let issue = Issue::iou(vol, issuer).unwrap();
+
+        let build_view = |enable_fix340: bool| {
+            let mut rules = Rules::empty();
+            if enable_fix340 {
+                rules.enable(feature_ids::FIX_CLEANUP3_4_0);
+            }
+            let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+
+            let mut iss_sle = create_account_root(issuer, 10_000_000, 1).unwrap();
+            iss_sle.set_u32(sf::FLAGS, LSF_REQUIRE_AUTH).unwrap();
+            view.raw_insert(Keylet::account(&issuer).key, &iss_sle)
+                .unwrap();
+
+            let mut pseudo_sle = create_account_root(pseudo, 0, 0).unwrap();
+            pseudo_sle
+                .set_h256(sf::AMMID, Hash256([0xAA; 32]))
+                .unwrap();
+            view.raw_insert(Keylet::account(&pseudo).key, &pseudo_sle)
+                .unwrap();
+
+            let normal_sle = create_account_root(normal, 10_000_000, 1).unwrap();
+            view.raw_insert(Keylet::account(&normal).key, &normal_sle)
+                .unwrap();
+
+            for acct in [pseudo, normal] {
+                let mut rs = STObject::new();
+                rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                    .unwrap();
+                rs.set_u32(sf::FLAGS, 0).unwrap();
+                view.raw_insert(Keylet::ripple_state(&acct, &issuer, &vol).key, &rs)
+                    .unwrap();
+            }
+            view
+        };
+
+        // Pre-fixCleanup3_4_0: neither pseudo-account nor normal account is authorized without the flag.
+        let view_pre = build_view(false);
+        assert!(!check_require_auth_iou(&view_pre, &issue, &pseudo).unwrap());
+        assert!(!check_require_auth_iou(&view_pre, &issue, &normal).unwrap());
+
+        // Post-fixCleanup3_4_0: pseudo-account is implicitly authorized when a trustline exists;
+        // normal account still requires the issuer's auth flag.
+        let view_post = build_view(true);
+        assert!(check_require_auth_iou(&view_post, &issue, &pseudo).unwrap());
+        assert!(!check_require_auth_iou(&view_post, &issue, &normal).unwrap());
     }
 }

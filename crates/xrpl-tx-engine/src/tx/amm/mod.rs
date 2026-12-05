@@ -318,11 +318,15 @@ fn require_auth_asset(
             } else {
                 sle_rs.is_flag(LSF_HIGH_AUTH)
             };
-            Ok(if authorized {
-                TER::TesSuccess
-            } else {
-                TER::TecNoAuth
-            })
+            if authorized {
+                return Ok(TER::TesSuccess);
+            }
+            if view.rules().enabled(&feature_ids::FIX_CLEANUP3_4_0)
+                && read_account(view, account)?.is_some_and(|sle| is_pseudo_account(&sle))
+            {
+                return Ok(TER::TesSuccess);
+            }
+            Ok(TER::TecNoAuth)
         }
         Issue::Mpt { mpt_id } => is_mpt_authorized(view, account, mpt_id, false),
     }
