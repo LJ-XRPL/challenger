@@ -8,10 +8,15 @@
 
 mod peer_model;
 mod proof_router;
+mod submit_preflight;
 use peer_model::PeerDecisionModel;
 use proof_router::{
     execute_hedged, is_local_hub_target, HedgeError, ProofRouter, TxProofCache, HOT_PREWARM_CAP,
     HOT_PREWARM_CONCURRENCY, HEDGE_1_DELAY, TX_PROOF_CACHE_CAPACITY, TX_PROOF_CACHE_TTL,
+};
+use submit_preflight::{
+    AccountPreflightState, HubSubmitResult, PreflightContext, PreflightRejection,
+    DEFAULT_MIN_FEE_DROPS, DEFAULT_SUBMIT_RPC_TIMEOUT,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -36,12 +41,12 @@ use tokio::sync::{broadcast, oneshot, Mutex, Notify, RwLock, Semaphore};
 use tower::ServiceExt as _;
 use tracing::{debug, info, warn};
 use xrpl_codec::sf;
-use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
+use xrpl_crypto::{AccountId, Hash256, KeyType, NodePrivateKey, SecretKey};
 use xrpl_light_core::LightVerifier;
 use xrpl_overlay::{
     OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId,
     PeerMessage, TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType,
-    TMProofPathResponse, TMTransaction, TransactionStatus, TransportMode,
+    TMProofPathResponse, TransportMode,
 };
 use xrpl_shamap::{
     DecodedNode, LedgerHeader, SHAMapNodeID, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN,
@@ -175,6 +180,7 @@ struct CliConfig {
     max_peers: usize,
     allowed_origins: Vec<String>,
     trust_cf_headers: bool,
+    submit_rpc: Option<String>,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -201,6 +207,7 @@ where
     let mut max_peers: usize = 6;
     let mut allowed_origins: Vec<String> = Vec::new();
     let mut trust_cf_headers = false;
+    let mut submit_rpc: Option<String> = None;
 
     let mut args = iter.into_iter();
     while let Some(raw_arg) = args.next() {
@@ -341,6 +348,20 @@ where
             "--trust-cf-headers" => {
                 trust_cf_headers = true;
             }
+            "--submit-rpc" => {
+                let v = args
+                    .next()
+                    .ok_or("--submit-rpc requires an http:// or https:// URL")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+                if !v.starts_with("http://") && !v.starts_with("https://") {
+                    return Err(format!(
+                        "invalid --submit-rpc '{v}': must start with http:// or https://"
+                    ));
+                }
+                submit_rpc = Some(v);
+            }
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
     }
@@ -371,6 +392,7 @@ where
         max_peers,
         allowed_origins,
         trust_cf_headers,
+        submit_rpc,
     })
 }
 
@@ -398,6 +420,7 @@ OPTIONS:
   --max-peers <N>                   Maximum outbound XRPL peer connections (default: 6)
   --allowed-origin <ORIGIN>         Allowlisted browser Origin for /ws (repeatable)
   --trust-cf-headers                Trust CF-Connecting-IP from loopback/RFC1918 proxies
+  --submit-rpc <URL>                Optional local XRPL hub JSON-RPC URL for submit fast-path
   -h, --help                        Show this help"
     );
 }
@@ -672,6 +695,8 @@ struct AppState {
     proof_peer_timeouts: AtomicU64,
     rejected_connections: AtomicU64,
     rate_limited_requests: AtomicU64,
+    submit_preflight_rejected: AtomicU64,
+    submit_hub_forwarded: AtomicU64,
     rate_limits: Mutex<RateLimitMap>,
     submit_rate_limits: Mutex<RateLimitMap>,
     connect_rate_limits: Mutex<RateLimitMap>,
@@ -1119,6 +1144,8 @@ async fn main() {
         proof_peer_timeouts: AtomicU64::new(0),
         rejected_connections: AtomicU64::new(0),
         rate_limited_requests: AtomicU64::new(0),
+        submit_preflight_rejected: AtomicU64::new(0),
+        submit_hub_forwarded: AtomicU64::new(0),
         rate_limits: Mutex::new(RateLimitMap::new()),
         submit_rate_limits: Mutex::new(RateLimitMap::new()),
         connect_rate_limits: Mutex::new(RateLimitMap::new()),
@@ -1909,6 +1936,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "proof_peer_timeouts": state.proof_peer_timeouts.load(Ordering::Relaxed),
         "rejected_connections": state.rejected_connections.load(Ordering::Relaxed),
         "rate_limited_requests": state.rate_limited_requests.load(Ordering::Relaxed),
+        "submit_preflight_rejected": state.submit_preflight_rejected.load(Ordering::Relaxed),
+        "submit_hub_forwarded": state.submit_hub_forwarded.load(Ordering::Relaxed),
         "banned_ips": active_bans,
         "latest_ledger_seq": if latest > 0 { Some(latest) } else { None },
         "unl_cached": state.cached_unl.read().await.is_some(),
@@ -2501,7 +2530,7 @@ async fn handle_ws_client(
                                 let reply_tx = direct_tx.clone();
                                 tokio::spawn(async move {
                                     let _permits = (conn_permit, global_permit);
-                                    let res = handle_submit_tx(&st, id, tx_blob).await;
+                                    let res = handle_submit_tx(&st, ip, id, tx_blob).await;
                                     if let Ok(j) = serde_json::to_string(&res) {
                                         let _ = reply_tx.send(j).await;
                                     }
@@ -2806,12 +2835,10 @@ async fn handle_rippled_rpc(
             let Some(tx_blob) = req.get("tx_blob").and_then(|t| t.as_str()) else {
                 return err("invalidParams", "missing 'tx_blob'");
             };
-            match handle_submit_tx(state, "rpc-submit".to_owned(), tx_blob.to_owned()).await {
-                ServerMsg::SubmitRes {
+            match execute_submit(state, client_ip, tx_blob).await {
+                SubmitOutcome::EdgeRelayed {
                     tx_hash,
                     peers_sent,
-                    error: None,
-                    ..
                 } => ok(serde_json::json!({
                     "accepted": true,
                     "engine_result": "tesSUCCESS",
@@ -2820,73 +2847,281 @@ async fn handle_rippled_rpc(
                     "tx_blob": tx_blob,
                     "tx_hash": tx_hash,
                     "peers_sent": peers_sent,
+                    "preflight": "edge",
                 })),
-                ServerMsg::SubmitRes {
-                    error: Some(e), ..
-                } => err("temMALFORMED", &e),
-                _ => err("internal", "submit failed"),
+                SubmitOutcome::Hub {
+                    result: hub,
+                    fallback_tx_hash,
+                } => {
+                    let mut obj = serde_json::json!({
+                        "accepted": hub.accepted,
+                        "engine_result": hub.engine_result,
+                        "engine_result_code": hub.engine_result_code,
+                        "engine_result_message": hub.engine_result_message,
+                        "tx_blob": tx_blob,
+                        "tx_hash": hub.tx_hash.unwrap_or(fallback_tx_hash),
+                        "preflight": "hub",
+                    });
+                    if let Some(tx_json) = hub.tx_json {
+                        obj["tx_json"] = tx_json;
+                    }
+                    ok(obj)
+                }
+                SubmitOutcome::Rejected(rej) => {
+                    let mut obj = serde_json::json!({
+                        "accepted": false,
+                        "engine_result": rej.engine_result,
+                        "engine_result_code": rej.engine_result_code,
+                        "engine_result_message": rej.engine_result_message,
+                        "tx_blob": tx_blob,
+                        "preflight": "edge",
+                    });
+                    if let Some(tx_hash) = rej.tx_hash {
+                        obj["tx_hash"] = serde_json::Value::String(tx_hash);
+                    }
+                    ok(obj)
+                }
+                SubmitOutcome::Error(msg) => err("internal", &msg),
             }
         }
         _ => err("unknownCmd", &format!("Command '{cmd}' is not supported on light relay")),
     }
 }
 
-async fn handle_submit_tx(state: &Arc<AppState>, id: String, tx_blob_hex: String) -> ServerMsg {
-    const MAX_TX_BLOB_BYTES: usize = 7 * 1024;
-    let make_err = |msg: String| ServerMsg::SubmitRes {
-        id: id.clone(),
-        tx_hash: None,
-        peers_sent: 0,
-        error: Some(msg),
+enum SubmitOutcome {
+    EdgeRelayed {
+        tx_hash: String,
+        peers_sent: usize,
+    },
+    Hub {
+        result: HubSubmitResult,
+        fallback_tx_hash: String,
+    },
+    Rejected(PreflightRejection),
+    Error(String),
+}
+
+async fn current_min_fee_drops(state: &Arc<AppState>) -> u64 {
+    let Some((h, _seq, raw_hdr)) = latest_quorum_ledger_info(state).await else {
+        return DEFAULT_MIN_FEE_DROPS;
     };
-    let trimmed = tx_blob_hex.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TX_BLOB_BYTES * 2 {
-        return make_err("tx_blob is empty or exceeds size limit".to_owned());
-    }
-    let Ok(raw_tx) = hex::decode(trimmed) else {
-        return make_err("malformed hex tx_blob".to_owned());
+    let Ok(key_bytes) = hex::decode(FEE_SETTINGS_KEYLET_HEX) else {
+        return DEFAULT_MIN_FEE_DROPS;
     };
-    let tm_tx = TMTransaction {
-        raw_transaction: raw_tx,
-        status: TransactionStatus::TsNew,
-        receive_timestamp: None,
-        deferred: None,
+    let Ok(key_arr) = <[u8; 32]>::try_from(key_bytes.as_slice()) else {
+        return DEFAULT_MIN_FEE_DROPS;
     };
-    let tx_obj = match tm_tx.decode_stobject() {
-        Ok(o) => o,
-        Err(e) => return make_err(format!("invalid canonical XRPL transaction: {e}")),
+    let proof_key: ProofKey = (h, Hash256(key_arr), TMLedgerMapType::LmAccountState);
+    let cached = {
+        let cache = state.proof_cache.read().await;
+        cache.get(&proof_key).map(|(_, resp)| resp.path.clone())
     };
-    if tx_obj.get_vl(&sf::TXN_SIGNATURE).is_none() && tx_obj.get_array(&sf::SIGNERS).is_none() {
-        return make_err("unsigned transaction rejected (sign locally in your wallet)".to_owned());
-    }
-    if tx_obj.get_account(&sf::ACCOUNT).is_none() || tx_obj.get_amount(&sf::FEE).is_none() {
-        return make_err("transaction missing required Account or Fee field".to_owned());
-    }
-    if let Some(sig) = tx_obj.get_vl(&sf::TXN_SIGNATURE) {
-        if sig.is_empty() || sig.len() > 72 {
-            return make_err("invalid TxnSignature length".to_owned());
-        }
-        if let Some(pk) = tx_obj.get_vl(&sf::SIGNING_PUB_KEY) {
-            if !pk.is_empty() && pk.len() != 33 {
-                return make_err("invalid SigningPubKey length (expected 33 bytes)".to_owned());
+    let Some(path) = cached else {
+        return DEFAULT_MIN_FEE_DROPS;
+    };
+    let ev = state.edge_verifier.read().await;
+    if let Ok(verified) = ev.verify_state_proof_bytes(
+        h.as_bytes(),
+        (!raw_hdr.is_empty()).then_some(raw_hdr.as_slice()),
+        &key_arr,
+        &path,
+    ) {
+        if let Some(sle) = verified.entry {
+            if let Some(v) = sle.get_u64(&sf::BASE_FEE) {
+                if v > DEFAULT_MIN_FEE_DROPS {
+                    return v;
+                }
             }
         }
     }
-    let tx_id = tm_tx.transaction_id();
-    if !state.record_tx_if_new(tx_id).await {
-        return make_err("duplicate transaction already relayed recently".to_owned());
+    DEFAULT_MIN_FEE_DROPS
+}
+
+async fn fetch_account_preflight_state(
+    state: &Arc<AppState>,
+    client_ip: IpAddr,
+    account: &AccountId,
+) -> Option<AccountPreflightState> {
+    let (h, _seq, raw_hdr) = latest_quorum_ledger_info(state).await?;
+    let account_addr = account.to_base58();
+    let key_hex = xrpl_light_core::account_to_keylet_hex(&account_addr).ok()?;
+    let pr = tokio::time::timeout(
+        Duration::from_millis(800),
+        handle_proof_request(
+            state,
+            client_ip,
+            "preflight-acct".to_owned(),
+            hex::encode(h.as_bytes()),
+            key_hex,
+            "state".to_owned(),
+        ),
+    )
+    .await
+    .ok()?;
+    let (path_hex, header_opt) = match pr {
+        ServerMsg::ProofRes {
+            path_hex,
+            ledger_header_hex,
+            error: None,
+            ..
+        } => (path_hex, ledger_header_hex),
+        _ => return None,
+    };
+    let path: Vec<Vec<u8>> = path_hex
+        .iter()
+        .filter_map(|p| hex::decode(p).ok())
+        .collect();
+    let hdr_bytes = header_opt
+        .and_then(|hx| hex::decode(hx).ok())
+        .unwrap_or(raw_hdr);
+    let ev = state.edge_verifier.read().await;
+    let verified = ev
+        .verify_account_proof_bytes(
+            h.as_bytes(),
+            (!hdr_bytes.is_empty()).then_some(hdr_bytes.as_slice()),
+            &account_addr,
+            &path,
+        )
+        .ok()?;
+    if !verified.included {
+        return None;
     }
-    let tx_hash = hex::encode(tx_id.as_bytes()).to_uppercase();
-    let peers_sent = state.overlay.broadcast_transaction(tm_tx).await;
+    let sequence = verified.sequence?;
+    let balance_drops = verified.balance_drops?.parse::<u64>().ok()?;
+    Some(AccountPreflightState {
+        sequence,
+        balance_drops,
+    })
+}
+
+async fn execute_submit(
+    state: &Arc<AppState>,
+    client_ip: IpAddr,
+    tx_blob_hex: &str,
+) -> SubmitOutcome {
+    let decoded = match submit_preflight::decode_and_validate_static(tx_blob_hex) {
+        Ok(d) => d,
+        Err(rej) => {
+            state
+                .submit_preflight_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return SubmitOutcome::Rejected(rej);
+        }
+    };
+
+    let ctx = PreflightContext {
+        min_fee_drops: current_min_fee_drops(state).await,
+        latest_ledger_seq: state.latest_ledger_seq.load(Ordering::Relaxed),
+        account: fetch_account_preflight_state(state, client_ip, &decoded.account).await,
+    };
+
+    if let Err(rej) = submit_preflight::validate_against_context(&decoded, &ctx) {
+        state
+            .submit_preflight_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return SubmitOutcome::Rejected(rej);
+    }
+
+    if let Some(ref hub_url) = state.config.submit_rpc {
+        match submit_preflight::forward_submit_to_hub(
+            hub_url,
+            tx_blob_hex,
+            DEFAULT_SUBMIT_RPC_TIMEOUT,
+        )
+        .await
+        {
+            Ok(hub_res) => {
+                state.submit_hub_forwarded.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    tx_hash = %hub_res.tx_hash.as_deref().unwrap_or(&decoded.tx_hash),
+                    engine_result = %hub_res.engine_result,
+                    "forwarded signed tx_blob to local submit-rpc hub"
+                );
+                return SubmitOutcome::Hub {
+                    result: hub_res,
+                    fallback_tx_hash: decoded.tx_hash,
+                };
+            }
+            Err(e) => {
+                warn!(
+                    tx_hash = %decoded.tx_hash,
+                    error = %e,
+                    "submit-rpc hub forward failed; falling back to P2P broadcast"
+                );
+            }
+        }
+    }
+
+    if !state.record_tx_if_new(decoded.tx_id).await {
+        return SubmitOutcome::Error("duplicate transaction already relayed recently".to_owned());
+    }
+    let tx_hash = decoded.tx_hash;
+    let peers_sent = state.overlay.broadcast_transaction(decoded.tm_tx).await;
     if peers_sent == 0 {
-        return make_err("no connected XRPL peers available to broadcast".to_owned());
+        return SubmitOutcome::Error("no connected XRPL peers available to broadcast".to_owned());
     }
     info!(tx_hash = %tx_hash, peers_sent, "relayed signed tx_blob to XRPL P2P hubs");
-    ServerMsg::SubmitRes {
-        id,
-        tx_hash: Some(tx_hash),
+    SubmitOutcome::EdgeRelayed {
+        tx_hash,
         peers_sent,
-        error: None,
+    }
+}
+
+async fn handle_submit_tx(
+    state: &Arc<AppState>,
+    client_ip: IpAddr,
+    id: String,
+    tx_blob_hex: String,
+) -> ServerMsg {
+    match execute_submit(state, client_ip, &tx_blob_hex).await {
+        SubmitOutcome::EdgeRelayed {
+            tx_hash,
+            peers_sent,
+        } => ServerMsg::SubmitRes {
+            id,
+            tx_hash: Some(tx_hash),
+            peers_sent,
+            error: None,
+        },
+        SubmitOutcome::Hub {
+            result: hub,
+            fallback_tx_hash,
+        } => {
+            let tx_hash = Some(hub.tx_hash.unwrap_or(fallback_tx_hash));
+            if hub.accepted {
+                ServerMsg::SubmitRes {
+                    id,
+                    tx_hash,
+                    peers_sent: 1,
+                    error: None,
+                }
+            } else {
+                ServerMsg::SubmitRes {
+                    id,
+                    tx_hash,
+                    peers_sent: 0,
+                    error: Some(format!(
+                        "{}: {}",
+                        hub.engine_result, hub.engine_result_message
+                    )),
+                }
+            }
+        }
+        SubmitOutcome::Rejected(rej) => ServerMsg::SubmitRes {
+            id,
+            tx_hash: rej.tx_hash,
+            peers_sent: 0,
+            error: Some(format!(
+                "{}: {}",
+                rej.engine_result, rej.engine_result_message
+            )),
+        },
+        SubmitOutcome::Error(msg) => ServerMsg::SubmitRes {
+            id,
+            tx_hash: None,
+            peers_sent: 0,
+            error: Some(msg),
+        },
     }
 }
 
@@ -3490,11 +3725,24 @@ mod tests {
         let default_cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
         assert!(!default_cfg.trust_cf_headers);
         assert_eq!(default_cfg.max_clients_per_ip, 16);
+        assert!(default_cfg.submit_rpc.is_none());
 
-        let prod_cfg =
-            parse_args_from(["--trust-cf-headers", "--max-clients-per-ip", "24"]).unwrap();
+        let prod_cfg = parse_args_from([
+            "--trust-cf-headers",
+            "--max-clients-per-ip",
+            "24",
+            "--submit-rpc",
+            "http://127.0.0.1:5098",
+        ])
+        .unwrap();
         assert!(prod_cfg.trust_cf_headers);
         assert_eq!(prod_cfg.max_clients_per_ip, 24);
+        assert_eq!(
+            prod_cfg.submit_rpc.as_deref(),
+            Some("http://127.0.0.1:5098")
+        );
+
+        assert!(parse_args_from(["--submit-rpc", "ftp://bad.example"]).is_err());
     }
 
     #[test]
@@ -3556,6 +3804,8 @@ mod tests {
             proof_peer_timeouts: AtomicU64::new(0),
             rejected_connections: AtomicU64::new(0),
             rate_limited_requests: AtomicU64::new(0),
+            submit_preflight_rejected: AtomicU64::new(0),
+            submit_hub_forwarded: AtomicU64::new(0),
             rate_limits: Mutex::new(RateLimitMap::new()),
             submit_rate_limits: Mutex::new(RateLimitMap::new()),
             connect_rate_limits: Mutex::new(RateLimitMap::new()),
