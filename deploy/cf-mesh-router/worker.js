@@ -117,18 +117,19 @@ function isEfficient(node, tipSeq, st, now) {
   if (!node || !node.healthy || typeof node.url !== "string" || !node.url.startsWith("https://")) {
     return false;
   }
-  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 2) {
+  // Allow up to 5 ledgers (~17s) skew across multi-region manifest probes.
+  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 5) {
     return false;
   }
   if (Number(node.peers || 0) < 2) {
     return false;
   }
+  // Note: rpc_telemetry.errors includes client-side RPC errors (actMalformed, actNotFound,
+  // slowDown), so do NOT blacklist a healthy relay on cumulative RPC error counts; rely on
+  // the worker's own live HTTP/WS error EWMA (isToxic) and internal p95 latency gate.
   const tel = node.rpc_telemetry;
-  if (tel && Number(tel.samples || 0) >= 10) {
-    const errRate = Number(tel.errors || 0) / Math.max(1, Number(tel.total || tel.samples));
-    if (errRate > 0.15 || Number(tel.p95_ms || 0) > 500) {
-      return false;
-    }
+  if (tel && Number(tel.samples || 0) >= 10 && Number(tel.p95_ms || 0) > 1000) {
+    return false;
   }
   return !isToxic(st, now);
 }
