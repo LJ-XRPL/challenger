@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Online contextual-bandit peer decision model for `xrpl-light-relay`
 //! (ported from `xrpl-validator::sync::peer_model` with regional slow-peer eviction).
 //!

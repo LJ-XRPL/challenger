@@ -7,7 +7,12 @@
 //! publisher's signature locally in WASM), and optionally serves the static Challenger Light PWA.
 
 mod peer_model;
-use peer_model::{PeerContext, PeerDecisionModel};
+mod proof_router;
+use peer_model::PeerDecisionModel;
+use proof_router::{
+    execute_hedged, is_local_hub_target, HedgeError, ProofRouter, TxProofCache, HOT_PREWARM_CAP,
+    HOT_PREWARM_CONCURRENCY, HEDGE_1_DELAY, TX_PROOF_CACHE_CAPACITY, TX_PROOF_CACHE_TTL,
+};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -58,8 +63,6 @@ const DEVNET_PUBLISHER_KEY: &str =
 const DEVNET_PEERS: &[&str] = &["s.devnet.rippletest.net:51235"];
 
 const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
-const PROOF_HEDGE_DELAY: Duration = Duration::from_millis(60);
-const PROOF_FIRST_TRY_TIMEOUT: Duration = Duration::from_millis(350);
 const PROOF_CACHE_TTL: Duration = Duration::from_secs(90);
 const PROOF_CACHE_CAPACITY: usize = 16_384;
 const FEE_SETTINGS_KEYLET_HEX: &str =
@@ -159,6 +162,7 @@ struct CliConfig {
     listen: SocketAddr,
     network: Network,
     peers: Vec<String>,
+    has_explicit_peers: bool,
     unl_url: String,
     publisher_key: String,
     static_dir: Option<PathBuf>,
@@ -341,6 +345,7 @@ where
         }
     }
 
+    let has_explicit_peers = !peers.is_empty();
     if peers.is_empty() {
         peers = network
             .default_peers()
@@ -353,6 +358,7 @@ where
         listen,
         network,
         peers,
+        has_explicit_peers,
         unl_url: unl_url.unwrap_or_else(|| network.default_unl_url().to_owned()),
         publisher_key: publisher_key.unwrap_or_else(|| network.publisher_key().to_owned()),
         static_dir,
@@ -635,17 +641,18 @@ struct AppState {
     config: CliConfig,
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
-    pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
+    pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<(PeerId, TMProofPathResponse)>>>>,
     cookie_to_proof: Mutex<HashMap<u32, (ProofKey, bool, Instant)>>,
     peer_model: std::sync::Mutex<PeerDecisionModel>,
+    proof_router: std::sync::Mutex<ProofRouter>,
     next_cookie: AtomicU64,
     cookie_secret: u32,
     proof_cache: RwLock<HashMap<ProofKey, (Instant, TMProofPathResponse)>>,
+    tx_proof_cache: std::sync::Mutex<TxProofCache>,
     proof_neg_cache: RwLock<HashMap<ProofKey, (Instant, String)>>,
     hot_state_keys: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
     recent_tx_hashes: Mutex<HashMap<Hash256, Instant>>,
     banned_ips: Mutex<HashMap<IpAddr, Instant>>,
-    proof_rr: AtomicUsize,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     cached_unl: RwLock<Option<String>>,
     edge_verifier: RwLock<LightVerifier>,
@@ -661,6 +668,8 @@ struct AppState {
     proofs_served: AtomicU64,
     proof_cache_hits: AtomicU64,
     proof_coalesced: AtomicU64,
+    proof_hedged: AtomicU64,
+    proof_peer_timeouts: AtomicU64,
     rejected_connections: AtomicU64,
     rate_limited_requests: AtomicU64,
     rate_limits: Mutex<RateLimitMap>,
@@ -850,8 +859,9 @@ impl AppState {
                 true
             }
         };
-        // Proactively pre-warm FeeSettings + top-16 hot recently-queried accounts once per new
-        // validated ledger close so active wallets get <1 ms cache hits even on relay-only regions.
+        // Proactively pre-warm FeeSettings + top-64 hot recently-queried accounts once per new
+        // validated ledger close with bounded concurrency so active wallets get <1 ms cache hits
+        // without starving live client requests.
         if is_new && u64::from(seq) > prev {
             let st = Arc::clone(self);
             let lh_hex = hex::encode(hash.as_bytes());
@@ -865,15 +875,20 @@ impl AppState {
                     .map(|(k, (_, c))| (k.clone(), *c))
                     .collect();
                 ranked.sort_by(|a, b| b.1.cmp(&a.1));
-                for (k, _) in ranked.into_iter().take(16) {
+                for (k, _) in ranked.into_iter().take(HOT_PREWARM_CAP) {
                     keys_to_warm.push(k);
                 }
             }
             tokio::spawn(async move {
+                let sem = Arc::new(Semaphore::new(HOT_PREWARM_CONCURRENCY));
                 for (i, k) in keys_to_warm.into_iter().enumerate() {
+                    let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                        break;
+                    };
                     let st2 = Arc::clone(&st);
                     let lh2 = lh_hex.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = handle_proof_request(
                             &st2,
                             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -918,6 +933,10 @@ impl AppState {
     }
 
     async fn get_cached_proof(&self, key: &ProofKey) -> Option<TMProofPathResponse> {
+        if key.2 == TMLedgerMapType::LmTransaction {
+            let mut guard = self.tx_proof_cache.lock().ok()?;
+            return guard.get(&(key.0, key.1), Instant::now());
+        }
         let guard = self.proof_cache.read().await;
         let (ts, resp) = guard.get(key)?;
         if ts.elapsed() <= PROOF_CACHE_TTL {
@@ -928,6 +947,12 @@ impl AppState {
     }
 
     async fn put_cached_proof(&self, key: ProofKey, resp: TMProofPathResponse) {
+        if key.2 == TMLedgerMapType::LmTransaction {
+            if let Ok(mut guard) = self.tx_proof_cache.lock() {
+                guard.put((key.0, key.1), resp, Instant::now());
+            }
+            return;
+        }
         let mut guard = self.proof_cache.write().await;
         if guard.len() >= PROOF_CACHE_CAPACITY {
             let now = Instant::now();
@@ -1063,14 +1088,18 @@ async fn main() {
         pending_proofs: Mutex::new(HashMap::new()),
         cookie_to_proof: Mutex::new(HashMap::new()),
         peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
+        proof_router: std::sync::Mutex::new(ProofRouter::new()),
         next_cookie: AtomicU64::new(1),
         cookie_secret,
         proof_cache: RwLock::new(HashMap::new()),
+        tx_proof_cache: std::sync::Mutex::new(TxProofCache::new(
+            TX_PROOF_CACHE_CAPACITY,
+            TX_PROOF_CACHE_TTL,
+        )),
         proof_neg_cache: RwLock::new(HashMap::new()),
         hot_state_keys: std::sync::Mutex::new(HashMap::new()),
         recent_tx_hashes: Mutex::new(HashMap::new()),
         banned_ips: Mutex::new(HashMap::new()),
-        proof_rr: AtomicUsize::new(0),
         discovered_peers: Mutex::new(VecDeque::with_capacity(DISCOVERED_PEERS_CAPACITY)),
         cached_unl: RwLock::new(None),
         edge_verifier: RwLock::new(edge_verifier),
@@ -1086,6 +1115,8 @@ async fn main() {
         proofs_served: AtomicU64::new(0),
         proof_cache_hits: AtomicU64::new(0),
         proof_coalesced: AtomicU64::new(0),
+        proof_hedged: AtomicU64::new(0),
+        proof_peer_timeouts: AtomicU64::new(0),
         rejected_connections: AtomicU64::new(0),
         rate_limited_requests: AtomicU64::new(0),
         rate_limits: Mutex::new(RateLimitMap::new()),
@@ -1272,6 +1303,11 @@ async fn run_peer_connector(state: Arc<AppState>) {
                                         if let Ok(mut pm) = state.peer_model.lock() {
                                             pm.observe_connect_rtt(peer_id, connect_ms);
                                         }
+                                        if let Ok(mut pr) = state.proof_router.lock() {
+                                            let is_local = is_local_hub_target(target, addr.ip());
+                                            let is_cfg = state.config.has_explicit_peers || is_local;
+                                            pr.register_peer(peer_id, connect_ms, is_cfg, is_local);
+                                        }
                                         info!(peer_id = %peer_id, addr = %addr, connect_ms, "connected to XRPL hub");
                                         break;
                                     }
@@ -1314,6 +1350,10 @@ async fn run_peer_connector(state: Arc<AppState>) {
                         if let Ok(mut pm) = state.peer_model.lock() {
                             pm.observe_connect_rtt(peer_id, connect_ms);
                         }
+                        if let Ok(mut pr) = state.proof_router.lock() {
+                            let is_local = is_local_peer_ip(addr.ip());
+                            pr.register_peer(peer_id, connect_ms, false, is_local);
+                        }
                         info!(peer_id = %peer_id, addr = %addr, connect_ms, "connected to discovered peer");
                     }
                     Err(e) => {
@@ -1337,6 +1377,9 @@ async fn run_peer_connector(state: Arc<AppState>) {
                     let _ = state.overlay.disconnect(worst_id).await;
                     if let Ok(mut pm) = state.peer_model.lock() {
                         pm.remove_peer(worst_id);
+                    }
+                    if let Ok(mut pr) = state.proof_router.lock() {
+                        pr.remove_peer(worst_id);
                     }
                 }
             }
@@ -1422,6 +1465,9 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
             } => {
                 if let Ok(mut pm) = state.peer_model.lock() {
                     pm.remove_peer(peer_id);
+                }
+                if let Ok(mut pr) = state.proof_router.lock() {
+                    pr.remove_peer(peer_id);
                 }
                 warn!(peer_id = %peer_id, reason = %reason, "peer disconnected");
                 broadcast_peer_list(&state).await;
@@ -1687,19 +1733,24 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                     continue;
                                 }
                                 if is_corrupt {
+                                    let elapsed_ms = sent_at.elapsed().as_millis() as u64;
                                     if let Ok(mut pm) = state.peer_model.lock() {
-                                        pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, false, true);
+                                        pm.record_reply(peer_id, elapsed_ms, false, true);
+                                    }
+                                    if let Ok(mut pr) = state.proof_router.lock() {
+                                        pr.record_timeout(peer_id, Instant::now());
                                     }
                                     continue;
                                 }
                                 state.cookie_to_proof.lock().await.remove(&cookie);
+                                let rtt_ms = sent_at.elapsed().as_millis() as u64;
                                 if let Ok(mut pm) = state.peer_model.lock() {
-                                    pm.record_reply(
-                                        peer_id,
-                                        sent_at.elapsed().as_millis() as u64,
-                                        is_usable,
-                                        false,
-                                    );
+                                    pm.record_reply(peer_id, rtt_ms, is_usable, false);
+                                }
+                                if is_usable {
+                                    if let Ok(mut pr) = state.proof_router.lock() {
+                                        pr.record_success(peer_id, rtt_ms, Instant::now());
+                                    }
                                 }
                                 if is_usable && cache_verdict == Some(true) {
                                     state.put_cached_proof(proof_key, resp.clone()).await;
@@ -1708,7 +1759,7 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                     state.pending_proofs.lock().await.remove(&proof_key)
                                 {
                                     for tx in waiters {
-                                        let _ = tx.send(resp.clone());
+                                        let _ = tx.send((peer_id, resp.clone()));
                                     }
                                 }
                             }
@@ -1854,6 +1905,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "proofs_served": state.proofs_served.load(Ordering::Relaxed),
         "proof_cache_hits": state.proof_cache_hits.load(Ordering::Relaxed),
         "proof_coalesced": state.proof_coalesced.load(Ordering::Relaxed),
+        "proof_hedged": state.proof_hedged.load(Ordering::Relaxed),
+        "proof_peer_timeouts": state.proof_peer_timeouts.load(Ordering::Relaxed),
         "rejected_connections": state.rejected_connections.load(Ordering::Relaxed),
         "rate_limited_requests": state.rate_limited_requests.load(Ordering::Relaxed),
         "banned_ips": active_bans,
@@ -2887,10 +2940,10 @@ async fn handle_proof_request(
     if map_type == TMLedgerMapType::LmAccountState && !id.starts_with("prewarm-") {
         if let Ok(mut hot) = state.hot_state_keys.lock() {
             let norm_key = key_hex.to_ascii_uppercase();
-            if hot.len() >= 256 && !hot.contains_key(&norm_key) {
+            if hot.len() >= 512 && !hot.contains_key(&norm_key) {
                 let now = Instant::now();
                 hot.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(90));
-                if hot.len() >= 256 {
+                if hot.len() >= 512 {
                     hot.clear();
                 }
             }
@@ -2930,7 +2983,7 @@ async fn handle_proof_request(
     if !is_first {
         state.proof_coalesced.fetch_add(1, Ordering::Relaxed);
         return match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
-            Ok(Ok(resp)) => {
+            Ok(Ok((_winner, resp))) => {
                 state.proofs_served.fetch_add(1, Ordering::Relaxed);
                 format_proof_res(id, ledger_hash_hex, key_hex, map_type_str, resp)
             }
@@ -2956,7 +3009,8 @@ async fn handle_proof_request(
         return make_err("rate limit exceeded".to_owned());
     }
 
-    // 3. Request depths 0..=63 along `key` in a single 1-RTT packet with unpredictable cookie.
+    // 3. Request depths 0..=63 along `key` in a single 1-RTT packet with per-attempt
+    //    unpredictable cookies, hedging #1 -> #2 (300ms) -> #3 (700ms).
     let itype = match map_type {
         TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
         TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
@@ -2967,154 +3021,86 @@ async fn handle_proof_request(
             node_ids.push(nid.to_bytes());
         }
     }
-    let sent_at = Instant::now();
-    let cookie = {
-        let mut guard = state.cookie_to_proof.lock().await;
-        let mut c = state.next_unpredictable_cookie();
-        while guard.contains_key(&c) {
-            c = state.next_unpredictable_cookie();
-        }
-        guard.insert(c, (proof_key, peers.len() > 1, sent_at));
-        c
-    };
 
-    let msg = PeerMessage::GetLedger(TMGetLedger {
-        itype,
-        ltype: Some(TMLedgerType::LtClosed),
-        ledger_hash: Some(ledger_hash),
-        ledger_seq: None,
-        node_ids,
-        request_cookie: Some(u64::from(cookie)),
-        query_type: None,
-        query_depth: Some(1),
-    });
+    let plan = state
+        .proof_router
+        .lock()
+        .map(|pr| pr.build_hedge_plan(&peers, Instant::now()))
+        .unwrap_or_default();
 
-    let rr = state.proof_rr.fetch_add(1, Ordering::Relaxed);
-    let local_indices: Vec<usize> = peers
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| is_local_peer_ip(p.addr.ip()).then_some(i))
-        .collect();
-    let (idx, secondary_idx, adaptive_first_ms, use_fast_hedge, dual_cast_now) = if !local_indices.is_empty() {
-        (
-            local_indices[rr % local_indices.len()],
-            None,
-            PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
-            false,
-            false,
-        )
-    } else {
-        let pm = state.peer_model.lock().ok();
-        let ctx = PeerContext {
-            overlay_rtt_ms: 120,
-            seq_lag: 0.0,
-            is_backfill: false,
-            stalled: false,
-        };
-        let mut ranked: Vec<(usize, f64)> = peers
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (i, pm.as_ref().map_or(0.0, |m| m.score(p.id, ctx))))
-            .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let best_i = ranked.first().map(|x| x.0).unwrap_or(0);
-        let second_i = ranked.get(1).map(|x| x.0);
-        let primary_rtt = pm
-            .as_ref()
-            .and_then(|m| m.peer_rtt_ms(peers[best_i].id))
-            .unwrap_or(100.0);
-        let first_ms = pm.as_ref().map_or(
-            PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
-            |m| m.slot_timeout_ms(peers[best_i].id, PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64),
-        );
-        // If best peer is >40ms away (e.g. APAC/GCC), dual-cast to top-2 peers immediately (0ms hedge)
-        let dual_now = second_i.is_some() && primary_rtt > 40.0;
-        (best_i, second_i, first_ms, second_i.is_some() && !dual_now, dual_now)
-    };
-    let primary = peers[idx].id;
-
-    let outcome: Result<TMProofPathResponse, String> = async {
-        let primary_ok = state.overlay.send_to(primary, &msg).await.is_ok();
-        if dual_cast_now {
-            let sec_ok = if let Some(sec_i) = secondary_idx {
-                state.overlay.send_to(peers[sec_i].id, &msg).await.is_ok()
-            } else {
-                false
+    let issued_cookies = Arc::new(Mutex::new(Vec::<u32>::with_capacity(plan.len())));
+    let hedge_outcome = execute_hedged(&plan, PROOF_TIMEOUT, &mut rx, |peer_id, has_fallback| {
+        let state = Arc::clone(state);
+        let issued_cookies = Arc::clone(&issued_cookies);
+        let node_ids = node_ids.clone();
+        async move {
+            let cookie = {
+                let mut guard = state.cookie_to_proof.lock().await;
+                let mut c = state.next_unpredictable_cookie();
+                while guard.contains_key(&c) {
+                    c = state.next_unpredictable_cookie();
+                }
+                guard.insert(c, (proof_key, has_fallback, Instant::now()));
+                c
             };
-            if !primary_ok && !sec_ok {
-                return Err("failed to send proof request to peers".to_owned());
-            }
-        } else if !primary_ok {
-            if let Some(sec_i) = secondary_idx {
-                if state.overlay.send_to(peers[sec_i].id, &msg).await.is_err() {
-                    return Err("failed to send proof request to peers".to_owned());
-                }
-            } else if peers.len() > 1 {
-                let fallback = peers[(idx + 1) % peers.len()].id;
-                if state.overlay.send_to(fallback, &msg).await.is_err() {
-                    return Err("failed to send proof request to peers".to_owned());
-                }
-            } else {
-                return Err("failed to send proof request to peer".to_owned());
-            }
+            issued_cookies.lock().await.push(cookie);
+            let msg = PeerMessage::GetLedger(TMGetLedger {
+                itype,
+                ltype: Some(TMLedgerType::LtClosed),
+                ledger_hash: Some(ledger_hash),
+                ledger_seq: None,
+                node_ids,
+                request_cookie: Some(u64::from(cookie)),
+                query_type: None,
+                query_depth: Some(1),
+            });
+            state.overlay.send_to(peer_id, &msg).await.is_ok()
         }
-
-        // Speculative 60ms hedge to 2nd-best peer for non-local relays (cuts APAC/GCC tail RTT in half).
-        let mut waited_ms: u64 = 0;
-        if use_fast_hedge && adaptive_first_ms > PROOF_HEDGE_DELAY.as_millis() as u64 {
-            match tokio::time::timeout(PROOF_HEDGE_DELAY, &mut rx).await {
-                Ok(Ok(resp)) => return Ok(resp),
-                Ok(Err(_)) => return Err("proof request cancelled".to_owned()),
-                Err(_) => {
-                    waited_ms = PROOF_HEDGE_DELAY.as_millis() as u64;
-                    if let Some(sec_i) = secondary_idx {
-                        let _ = state.overlay.send_to(peers[sec_i].id, &msg).await;
-                    }
-                }
-            }
-        }
-
-        let first_wait = if peers.len() > 1 {
-            Duration::from_millis(adaptive_first_ms.saturating_sub(waited_ms).max(40))
-        } else {
-            PROOF_TIMEOUT
-        };
-
-        match tokio::time::timeout(first_wait, &mut rx).await {
-            Ok(Ok(resp)) => return Ok(resp),
-            Ok(Err(_)) => return Err("proof request cancelled".to_owned()),
-            Err(_) if peers.len() > 1 => {
-                if let Ok(mut pm) = state.peer_model.lock() {
-                    pm.record_timeout(primary, adaptive_first_ms);
-                }
-                if let Some(entry) = state.cookie_to_proof.lock().await.get_mut(&cookie) {
-                    entry.1 = false;
-                }
-                for (i, p) in peers.iter().enumerate() {
-                    if i != idx && Some(i) != secondary_idx {
-                        let _ = state.overlay.send_to(p.id, &msg).await;
-                    }
-                }
-            }
-            Err(_) => return Err("timed out waiting for peer proof response".to_owned()),
-        }
-
-        let remaining = PROOF_TIMEOUT.saturating_sub(PROOF_FIRST_TRY_TIMEOUT);
-        match tokio::time::timeout(remaining, rx).await {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(_)) => Err("proof request cancelled".to_owned()),
-            Err(_) => Err("timed out waiting for peer proof response".to_owned()),
-        }
-    }
+    })
     .await;
 
-    state.cookie_to_proof.lock().await.remove(&cookie);
-    match outcome {
-        Ok(resp) => {
+    {
+        let cookies = issued_cookies.lock().await;
+        let mut guard = state.cookie_to_proof.lock().await;
+        for c in cookies.iter() {
+            guard.remove(c);
+        }
+    }
+
+    if hedge_outcome.hedges_sent > 0 {
+        state
+            .proof_hedged
+            .fetch_add(hedge_outcome.hedges_sent, Ordering::Relaxed);
+    }
+    if !hedge_outcome.timed_out_peers.is_empty() {
+        let now = Instant::now();
+        state
+            .proof_peer_timeouts
+            .fetch_add(hedge_outcome.timed_out_peers.len() as u64, Ordering::Relaxed);
+        if let Ok(mut pr) = state.proof_router.lock() {
+            for &peer_id in &hedge_outcome.timed_out_peers {
+                pr.record_timeout(peer_id, now);
+            }
+        }
+        if let Ok(mut pm) = state.peer_model.lock() {
+            let timeout_ms = HEDGE_1_DELAY.as_millis() as u64;
+            for &peer_id in &hedge_outcome.timed_out_peers {
+                pm.record_timeout(peer_id, timeout_ms);
+            }
+        }
+    }
+
+    match hedge_outcome.result {
+        Ok((_winner, resp)) => {
             state.proofs_served.fetch_add(1, Ordering::Relaxed);
             format_proof_res(id, ledger_hash_hex, key_hex, map_type_str, resp)
         }
-        Err(err) => {
+        Err(err_kind) => {
+            let err = match err_kind {
+                HedgeError::SendFailed => "failed to send proof request to peers".to_owned(),
+                HedgeError::Cancelled => "proof request cancelled".to_owned(),
+                HedgeError::Timeout => "timed out waiting for peer proof response".to_owned(),
+            };
             state.pending_proofs.lock().await.remove(&proof_key);
             state.put_neg_cached_proof(proof_key, err.clone()).await;
             make_err(err)
@@ -3539,14 +3525,18 @@ mod tests {
             pending_proofs: Mutex::new(HashMap::new()),
             cookie_to_proof: Mutex::new(HashMap::new()),
             peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
+            proof_router: std::sync::Mutex::new(ProofRouter::new()),
             next_cookie: AtomicU64::new(1),
             cookie_secret: 0x1234_5678,
             proof_cache: RwLock::new(HashMap::new()),
+            tx_proof_cache: std::sync::Mutex::new(TxProofCache::new(
+                TX_PROOF_CACHE_CAPACITY,
+                TX_PROOF_CACHE_TTL,
+            )),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
-            proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
@@ -3562,6 +3552,8 @@ mod tests {
             proofs_served: AtomicU64::new(0),
             proof_cache_hits: AtomicU64::new(0),
             proof_coalesced: AtomicU64::new(0),
+            proof_hedged: AtomicU64::new(0),
+            proof_peer_timeouts: AtomicU64::new(0),
             rejected_connections: AtomicU64::new(0),
             rate_limited_requests: AtomicU64::new(0),
             rate_limits: Mutex::new(RateLimitMap::new()),
