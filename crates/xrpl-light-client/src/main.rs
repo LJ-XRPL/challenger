@@ -8,6 +8,7 @@ mod pay_cli;
 mod stateless;
 mod stateless_exec;
 mod tui;
+mod wallet_ws;
 
 use std::io::IsTerminal;
 
@@ -135,6 +136,8 @@ struct CliConfig {
     pair_code: Option<String>,
     leaderboard: bool,
     upgrade: bool,
+    wallet_ws: Option<SocketAddr>,
+    wallet_ws_allow_any_origin: bool,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -162,8 +165,10 @@ where
     let mut pair_code: Option<String> = None;
     let mut leaderboard = true;
     let mut upgrade = false;
+    let mut wallet_ws: Option<SocketAddr> = None;
+    let mut wallet_ws_allow_any_origin = false;
 
-    let mut args = iter.into_iter();
+    let mut args = iter.into_iter().peekable();
     while let Some(raw_arg) = args.next() {
         let arg = raw_arg.as_ref();
         match arg {
@@ -177,6 +182,8 @@ USAGE:
 
 OPTIONS:
   --rpc <ADDR>             Local JSON-RPC bind address (default: 127.0.0.1:5005)
+  --wallet-ws [ADDR]       Enable rippled-compatible WebSocket server for wallets (default: 127.0.0.1:6006)
+  --wallet-ws-allow-any-origin  Allow non-loopback/web Origin & Host headers on --wallet-ws (e.g. behind Tailscale Serve)
   --network <NET>          mainnet | testnet | devnet (default: mainnet)
   --peer <HOST:PORT>       XRPL hub to dial directly over TLS (repeatable)
   --unl-url <URL>          Override signed UNL publisher URL
@@ -206,6 +213,29 @@ OPTIONS:
                 let v = args.next().ok_or("--rpc requires host:port")?;
                 let v = v.as_ref();
                 rpc_listen = v.parse().map_err(|e| format!("invalid --rpc '{v}': {e}"))?;
+            }
+            "--wallet-ws" => {
+                let default_addr: SocketAddr = wallet_ws::DEFAULT_WALLET_WS_ADDR
+                    .parse()
+                    .expect("valid default wallet ws addr");
+                if let Some(next) = args.peek() {
+                    if !next.as_ref().starts_with('-') {
+                        let v = args.next().unwrap();
+                        let v_str = v.as_ref();
+                        wallet_ws = Some(
+                            v_str
+                                .parse()
+                                .map_err(|e| format!("invalid --wallet-ws '{v_str}': {e}"))?,
+                        );
+                    } else {
+                        wallet_ws = Some(default_addr);
+                    }
+                } else {
+                    wallet_ws = Some(default_addr);
+                }
+            }
+            "--wallet-ws-allow-any-origin" => {
+                wallet_ws_allow_any_origin = true;
             }
             "--network" => {
                 let v = args.next().ok_or("--network requires a value")?;
@@ -335,6 +365,8 @@ OPTIONS:
         pair_code,
         leaderboard,
         upgrade,
+        wallet_ws,
+        wallet_ws_allow_any_origin,
     })
 }
 
@@ -607,6 +639,8 @@ struct ClientState {
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     rpc_requests: AtomicU64,
     started_at: Instant,
+    ledger_tx: tokio::sync::broadcast::Sender<wallet_ws::LedgerClosedEvent>,
+    last_broadcast_seq: AtomicU32,
 }
 
 #[derive(Deserialize)]
@@ -707,6 +741,7 @@ async fn main() {
         None
     };
 
+    let (ledger_tx, _) = tokio::sync::broadcast::channel(64);
     let state = Arc::new(ClientState {
         config: config.clone(),
         overlay,
@@ -721,6 +756,8 @@ async fn main() {
         discovered_peers: Mutex::new(VecDeque::with_capacity(64)),
         rpc_requests: AtomicU64::new(0),
         started_at: Instant::now(),
+        ledger_tx,
+        last_broadcast_seq: AtomicU32::new(0),
     });
 
     // Fetch and cryptographically verify the signed UNL locally.
@@ -772,6 +809,19 @@ async fn main() {
         .expect("failed to bind local JSON-RPC listener");
     let rpc_url = format!("http://{}", config.rpc_listen);
 
+    if let Some(ws_addr) = config.wallet_ws {
+        if let Err(e) = wallet_ws::spawn_wallet_ws_server(
+            Arc::clone(&state),
+            ws_addr,
+            config.wallet_ws_allow_any_origin,
+        )
+        .await
+        {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+
     let identity = tui::load_or_create_identity(config.callsign.as_deref());
     let lb_snap = Arc::new(RwLock::new(tui::LeaderboardSnapshot::default()));
     if config.leaderboard && config.network == Network::Mainnet {
@@ -797,12 +847,17 @@ async fn main() {
          Callsign:   {} (id: {})\n  \
          JSON-RPC:   {rpc_url}  (POST / or /rpc)\n  \
          Health:     {rpc_url}/health\n  \
-         Methods:    server_info, ledger, account_info, ledger_entry, submit, tx, verify_witness\n  \
+         Methods:    server_info, server_state, fee, ping, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, verify_witness\n  \
          Quick test: curl -s {rpc_url} -H 'Content-Type: application/json' -d '{{\"method\":\"server_info\",\"params\":[{{}}]}}'\n",
         config.network.as_str(),
         identity.callsign,
         &identity.node_id[..8],
     );
+    if let Some(ws_addr) = config.wallet_ws {
+        println!(
+            "  Wallet WS:  ws://{ws_addr}  (rippled-compatible WebSocket for Xaman / Crossmark / GemWallet / xrpl.js)\n"
+        );
+    }
     if let Some(pk) = proposer_pubkey_banner {
         println!(
             "  Stateless:  ENABLED (on-device P2P proposer, zero third-party hub)\n  \
@@ -989,8 +1044,11 @@ async fn run_overlay_loop(
                                     state.verifier.read().await.header_by_hash(&arr).is_none();
                                 if need_header && (requested_headers.insert(lh) || vr.quorum_met) {
                                     request_ledger_header(&state.overlay, peer_id, lh).await;
-                                } else if vr.quorum_met && state.config.stateless_verify {
-                                    maybe_spawn_stateless_verify(&state).await;
+                                } else if vr.quorum_met {
+                                    maybe_broadcast_quorum_ledger(&state).await;
+                                    if state.config.stateless_verify {
+                                        maybe_spawn_stateless_verify(&state).await;
+                                    }
                                 }
                                 if vr.quorum_met && state.config.stateless_propose {
                                     let prop_res = state
@@ -1060,8 +1118,11 @@ async fn run_overlay_loop(
                                     .await
                                     .verify_ledger_header_bytes(raw_118)
                                     .ok();
-                                if state.config.stateless_verify && verified_hdr.is_some() {
-                                    maybe_spawn_stateless_verify(&state).await;
+                                if verified_hdr.is_some() {
+                                    maybe_broadcast_quorum_ledger(&state).await;
+                                    if state.config.stateless_verify {
+                                        maybe_spawn_stateless_verify(&state).await;
+                                    }
                                 }
                             }
                         }
@@ -1135,6 +1196,39 @@ fn extract_raw_header(raw: &[u8]) -> Option<&[u8]> {
     } else {
         None
     }
+}
+
+async fn maybe_broadcast_quorum_ledger(state: &Arc<ClientState>) {
+    if state.ledger_tx.receiver_count() == 0 {
+        return;
+    }
+    let event = {
+        let v = state.verifier.read().await;
+        let Some(h) = v.latest_quorum_header() else {
+            return;
+        };
+        let prev = state.last_broadcast_seq.load(Ordering::Relaxed);
+        if h.ledger_seq <= prev {
+            return;
+        }
+        if state
+            .last_broadcast_seq
+            .compare_exchange(prev, h.ledger_seq, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        wallet_ws::LedgerClosedEvent {
+            ledger_seq: h.ledger_seq,
+            ledger_hash: hex::encode(h.hash).to_uppercase(),
+            close_time: h.close_time,
+            validated_ledgers: wallet_ws::validated_ledgers_range(&v),
+            fee_base: 10,
+            reserve_base: 1_000_000,
+            reserve_inc: 200_000,
+        }
+    };
+    let _ = state.ledger_tx.send(event);
 }
 
 async fn maybe_spawn_stateless_verify(state: &Arc<ClientState>) {
@@ -1978,6 +2072,31 @@ async fn rpc_handler(
     let param = req.params.first().cloned().unwrap_or_else(|| json!({}));
 
     match req.method.as_str() {
+        "ping" => json_response(StatusCode::OK, json!({ "result": { "status": "success" } })),
+        "fee" => json_response(
+            StatusCode::OK,
+            json!({ "result": wallet_ws::handle_fee_value(&state).await }),
+        ),
+        "server_state" => json_response(
+            StatusCode::OK,
+            json!({ "result": wallet_ws::handle_server_state_value(&state).await }),
+        ),
+        "ledger_closed" => json_response(
+            StatusCode::OK,
+            json!({ "result": wallet_ws::handle_ledger_closed_value(&state).await }),
+        ),
+        "ledger_current" => json_response(
+            StatusCode::OK,
+            json!({ "result": wallet_ws::handle_ledger_current_value(&state).await }),
+        ),
+        "account_objects" => json_response(
+            StatusCode::OK,
+            json!({ "result": wallet_ws::handle_account_objects_value(&state, &param).await }),
+        ),
+        "account_lines" => json_response(
+            StatusCode::OK,
+            json!({ "result": wallet_ws::handle_account_lines_value(&state, &param).await }),
+        ),
         "server_info" => handle_server_info(&state).await,
         "ledger" => handle_ledger(&state, &param).await,
         "account_info" => handle_account_info(&state, &param).await,
@@ -1988,7 +2107,7 @@ async fn rpc_handler(
         other => rpc_err(
             "unknownCmd",
             &format!(
-                "unsupported method '{other}' (supported: server_info, ledger, account_info, ledger_entry, submit, tx, verify_witness)"
+                "unsupported method '{other}' (supported: ping, fee, server_info, server_state, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, verify_witness)"
             ),
         ),
     }
@@ -3444,6 +3563,8 @@ mod tests {
             discovered_peers: Mutex::new(VecDeque::new()),
             rpc_requests: AtomicU64::new(0),
             started_at: Instant::now(),
+            ledger_tx: tokio::sync::broadcast::channel(16).0,
+            last_broadcast_seq: AtomicU32::new(0),
         });
 
         let body_json = |resp: Response| async move {

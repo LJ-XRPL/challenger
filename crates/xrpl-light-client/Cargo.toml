@@ -14,7 +14,7 @@ name = "challenger-light"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
 hex.workspace = true
 openssl.workspace = true
 serde.workspace = true
