@@ -446,6 +446,21 @@ enum StateStore {
     Lazy(Arc<dyn LazyStateProvider>),
 }
 
+/// Saved parent state pushed by [`OpenView::push_layer`] so nested atomic scopes
+/// (e.g. `Batch` outer + per-inner-tx views, mirroring `rippled::OpenView(kBatchView, view)`)
+/// execute in O(touched keys) with zero full-view cloning.
+#[derive(Debug, Clone)]
+struct ViewLayer {
+    header_drops: u64,
+    tx_count: u32,
+    tx_ids: HashSet<[u8; 32]>,
+    sle_cache: HashMap<Hash256, Option<STObject>>,
+    dirty_keys: BTreeSet<Hash256>,
+    pending_txs: Vec<([u8; 32], Vec<u8>)>,
+    saved_in_memory_deferred: Option<bool>,
+    write_log_len: usize,
+}
+
 /// Concrete `SHAMap`- or [`StateBacking`]-backed ledger view (`rippled::OpenView` / `Ledger`).
 #[derive(Debug)]
 pub struct OpenView {
@@ -462,6 +477,11 @@ pub struct OpenView {
     /// Optional read-only overlay snapshot of a parent `OpenView`'s `sle_cache`,
     /// used for O(1) speculative fork views in Block-STM parallel execution.
     base_overlay: Option<Arc<HashMap<Hash256, Option<STObject>>>>,
+    /// Move-based stack of read-only parent layers (outermost first, nearest parent last).
+    parent_layers: Vec<ViewLayer>,
+    /// Buffered `(tx_id, payload)` entries for `tx_map` added while layered; flushed to
+    /// `tx_map` only when the outermost layer commits to the root view.
+    pending_txs: Vec<([u8; 32], Vec<u8>)>,
     /// Per-ledger decoded SLE write cache (`Some(sle)` = live, `None` = erased).
     sle_cache: HashMap<Hash256, Option<STObject>>,
     /// Per-ledger decoded SLE read-through cache (avoids repeated `SHAMap` decode during preclaim).
@@ -486,6 +506,8 @@ impl Clone for OpenView {
             read_tracker: self.read_tracker.clone(),
             succ_tracker: self.succ_tracker.clone(),
             base_overlay: self.base_overlay.clone(),
+            parent_layers: self.parent_layers.clone(),
+            pending_txs: self.pending_txs.clone(),
             sle_cache: self.sle_cache.clone(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: self.dirty_keys.clone(),
@@ -533,6 +555,8 @@ impl OpenView {
             read_tracker: None,
             succ_tracker: None,
             base_overlay: None,
+            parent_layers: Vec::new(),
+            pending_txs: Vec::new(),
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -627,6 +651,8 @@ impl OpenView {
             read_tracker: None,
             succ_tracker: None,
             base_overlay: None,
+            parent_layers: Vec::new(),
+            pending_txs: Vec::new(),
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -662,6 +688,8 @@ impl OpenView {
             read_tracker: None,
             succ_tracker: None,
             base_overlay: None,
+            parent_layers: Vec::new(),
+            pending_txs: Vec::new(),
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -713,6 +741,8 @@ impl OpenView {
             read_tracker: None,
             succ_tracker: None,
             base_overlay: None,
+            parent_layers: Vec::new(),
+            pending_txs: Vec::new(),
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -751,6 +781,8 @@ impl OpenView {
             read_tracker: None,
             succ_tracker: None,
             base_overlay: None,
+            parent_layers: Vec::new(),
+            pending_txs: Vec::new(),
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -853,6 +885,8 @@ impl OpenView {
             read_tracker: Some(read_tracker),
             succ_tracker: Some(succ_tracker),
             base_overlay: Some(base_overlay),
+            parent_layers: Vec::new(),
+            pending_txs: Vec::new(),
             sle_cache: HashMap::new(),
             read_cache: Mutex::new(HashMap::new()),
             dirty_keys: BTreeSet::new(),
@@ -1154,6 +1188,105 @@ impl OpenView {
         Ok(())
     }
 
+    /// Pushes a new empty transactional layer on top of `self` in O(1) with zero cloning
+    /// (mirroring `rippled::OpenView(kBatchView, view)`).
+    ///
+    /// Mutations land exclusively in the top layer; reads and `succ()` fall through
+    /// parent layers cleanly. Pair every `push_layer` with either [`Self::commit_layer`]
+    /// or [`Self::discard_layer`].
+    pub fn push_layer(&mut self) {
+        let saved_in_memory_deferred = match &mut self.state {
+            StateStore::InMemory { deferred, .. } if !*deferred => {
+                *deferred = true;
+                Some(false)
+            }
+            _ => None,
+        };
+        let layer = ViewLayer {
+            header_drops: self.header.drops,
+            tx_count: self.tx_count,
+            tx_ids: std::mem::take(&mut self.tx_ids),
+            sle_cache: std::mem::take(&mut self.sle_cache),
+            dirty_keys: std::mem::take(&mut self.dirty_keys),
+            pending_txs: std::mem::take(&mut self.pending_txs),
+            saved_in_memory_deferred,
+            write_log_len: self.write_log.as_ref().map_or(0, Vec::len),
+        };
+        self.parent_layers.push(layer);
+    }
+
+    /// Discards the top layer in O(1), restoring the untouched parent state.
+    pub fn discard_layer(&mut self) {
+        let Some(parent) = self.parent_layers.pop() else {
+            return;
+        };
+        self.header.drops = parent.header_drops;
+        self.tx_count = parent.tx_count;
+        self.tx_ids = parent.tx_ids;
+        self.sle_cache = parent.sle_cache;
+        self.dirty_keys = parent.dirty_keys;
+        self.pending_txs = parent.pending_txs;
+        if let Some(log) = &mut self.write_log {
+            log.truncate(parent.write_log_len);
+        }
+        if let Some(false) = parent.saved_in_memory_deferred {
+            if let StateStore::InMemory { deferred, .. } = &mut self.state {
+                *deferred = false;
+            }
+        }
+    }
+
+    /// Commits the top layer's delta into its parent in O(touched keys).
+    pub fn commit_layer(&mut self) -> Result<(), TxEngineError> {
+        let Some(parent) = self.parent_layers.pop() else {
+            return Ok(());
+        };
+        let child_sle_cache = std::mem::replace(&mut self.sle_cache, parent.sle_cache);
+        let child_dirty_keys = std::mem::replace(&mut self.dirty_keys, parent.dirty_keys);
+        let child_tx_ids = std::mem::replace(&mut self.tx_ids, parent.tx_ids);
+        let child_pending_txs = std::mem::replace(&mut self.pending_txs, parent.pending_txs);
+
+        for (k, v) in child_sle_cache {
+            self.sle_cache.insert(k, v);
+        }
+        self.dirty_keys.extend(child_dirty_keys);
+        self.tx_ids.extend(child_tx_ids);
+
+        if self.parent_layers.is_empty() {
+            for (tx_id, payload) in child_pending_txs {
+                self.tx_map.insert(tx_id, payload)?;
+            }
+            if let Some(false) = parent.saved_in_memory_deferred {
+                if let StateStore::InMemory { deferred, .. } = &mut self.state {
+                    *deferred = false;
+                }
+                self.flush_state()?;
+            }
+        } else {
+            self.pending_txs.extend(child_pending_txs);
+        }
+        Ok(())
+    }
+
+    /// Looks up `key` across the active delta, `parent_layers` (nearest parent first),
+    /// and `base_overlay`. Returns `Some(Some(sle))` for live, `Some(None)` for tombstone,
+    /// or `None` when the key is not present in any overlay layer.
+    #[inline]
+    fn lookup_overlay(&self, key: &Hash256) -> Option<Option<&STObject>> {
+        if let Some(v) = self.sle_cache.get(key) {
+            return Some(v.as_ref());
+        }
+        for layer in self.parent_layers.iter().rev() {
+            if let Some(v) = layer.sle_cache.get(key) {
+                return Some(v.as_ref());
+            }
+        }
+        if let Some(v) = self.base_overlay.as_ref().and_then(|ov| ov.get(key)) {
+            return Some(v.as_ref());
+        }
+        None
+    }
+
     /// Deletes an SLE directly from the state `SHAMap` (`rawErase`).
     pub fn raw_erase(&mut self, key: &Hash256) -> Result<bool, TxEngineError> {
         if let Some(log) = &mut self.write_log {
@@ -1167,14 +1300,10 @@ impl OpenView {
             self.sle_cache.insert(*key, None);
             return Ok(map.try_delete(key.as_bytes())?);
         }
-        let existed = match self.sle_cache.get(key) {
+        let existed = match self.lookup_overlay(key) {
             Some(Some(_)) => true,
             Some(None) => false,
-            None => match self.base_overlay.as_ref().and_then(|ov| ov.get(key)) {
-                Some(Some(_)) => true,
-                Some(None) => false,
-                None => self.base_get(key.as_bytes())?.is_some(),
-            },
+            None => self.base_get(key.as_bytes())?.is_some(),
         };
         self.sle_cache.insert(*key, None);
         self.dirty_keys.insert(*key);
@@ -1188,7 +1317,7 @@ impl OpenView {
         tx_bytes: &[u8],
         meta_bytes: Option<&[u8]>,
     ) -> Result<(), TxEngineError> {
-        if self.tx_ids.contains(tx_id.as_bytes()) {
+        if self.tx_exists(&tx_id) {
             return Err(TxEngineError::InvalidViewOperation(
                 "duplicate transaction id in ledger",
             ));
@@ -1204,7 +1333,11 @@ impl OpenView {
                 ));
             }
         };
-        self.tx_map.insert(*tx_id.as_bytes(), payload)?;
+        if self.parent_layers.is_empty() {
+            self.tx_map.insert(*tx_id.as_bytes(), payload)?;
+        } else {
+            self.pending_txs.push((*tx_id.as_bytes(), payload));
+        }
         self.tx_ids.insert(*tx_id.as_bytes());
         self.tx_count = self.tx_count.saturating_add(1);
         Ok(())
@@ -1306,18 +1439,7 @@ impl ReadView for OpenView {
                 guard.insert(keylet.key);
             }
         }
-        if let Some(cached) = self.sle_cache.get(&keylet.key) {
-            let Some(sle) = cached else {
-                return Ok(None);
-            };
-            check_keylet_type(keylet, sle)?;
-            return Ok(Some(sle.clone()));
-        }
-        if let Some(cached) = self
-            .base_overlay
-            .as_ref()
-            .and_then(|ov| ov.get(&keylet.key))
-        {
+        if let Some(cached) = self.lookup_overlay(&keylet.key) {
             let Some(sle) = cached else {
                 return Ok(None);
             };
@@ -1353,18 +1475,7 @@ impl ReadView for OpenView {
                 guard.insert(keylet.key);
             }
         }
-        if let Some(cached) = self.sle_cache.get(&keylet.key) {
-            let Some(sle) = cached else {
-                return Ok(false);
-            };
-            check_keylet_type(keylet, sle)?;
-            return Ok(true);
-        }
-        if let Some(cached) = self
-            .base_overlay
-            .as_ref()
-            .and_then(|ov| ov.get(&keylet.key))
-        {
+        if let Some(cached) = self.lookup_overlay(&keylet.key) {
             let Some(sle) = cached else {
                 return Ok(false);
             };
@@ -1400,12 +1511,15 @@ impl ReadView for OpenView {
         if let Some(tracker) = &self.succ_tracker {
             tracker.store(true, Ordering::Relaxed);
         }
-        if self.base_overlay.is_none() && (!self.is_deferred() || self.sle_cache.is_empty()) {
+        if self.parent_layers.is_empty()
+            && self.base_overlay.is_none()
+            && (!self.is_deferred() || self.sle_cache.is_empty())
+        {
             return self
                 .base_succ(key.as_bytes(), limit.map(Hash256::as_bytes))
                 .map(Hash256);
         }
-        let cache_cand = self
+        let mut overlay_cand: Option<Hash256> = self
             .sle_cache
             .iter()
             .filter_map(|(k, v)| {
@@ -1413,17 +1527,40 @@ impl ReadView for OpenView {
             })
             .min();
 
-        let overlay_cand = self.base_overlay.as_ref().and_then(|ov| {
-            ov.iter()
+        for layer in self.parent_layers.iter().rev() {
+            let cand = layer
+                .sle_cache
+                .iter()
                 .filter_map(|(k, v)| {
                     (v.is_some()
-                        && !self.sle_cache.contains_key(k)
                         && k > key
-                        && limit.is_none_or(|lim| k < lim))
+                        && limit.is_none_or(|lim| k < lim)
+                        && overlay_cand.is_none_or(|cur| k < &cur)
+                        && matches!(self.lookup_overlay(k), Some(Some(_))))
                     .then_some(*k)
                 })
-                .min()
-        });
+                .min();
+            if let Some(c) = cand {
+                overlay_cand = Some(overlay_cand.map_or(c, |cur| cur.min(c)));
+            }
+        }
+
+        if let Some(ov) = &self.base_overlay {
+            let cand = ov
+                .iter()
+                .filter_map(|(k, v)| {
+                    (v.is_some()
+                        && k > key
+                        && limit.is_none_or(|lim| k < lim)
+                        && overlay_cand.is_none_or(|cur| k < &cur)
+                        && matches!(self.lookup_overlay(k), Some(Some(_))))
+                    .then_some(*k)
+                })
+                .min();
+            if let Some(c) = cand {
+                overlay_cand = Some(overlay_cand.map_or(c, |cur| cur.min(c)));
+            }
+        }
 
         let mut base_cand = None;
         let mut cursor = *key;
@@ -1431,13 +1568,7 @@ impl ReadView for OpenView {
             .base_succ(cursor.as_bytes(), limit.map(Hash256::as_bytes))
             .map(Hash256)
         {
-            let erased_in_cache = matches!(self.sle_cache.get(&next), Some(None));
-            let erased_in_overlay = !self.sle_cache.contains_key(&next)
-                && self
-                    .base_overlay
-                    .as_ref()
-                    .is_some_and(|ov| matches!(ov.get(&next), Some(None)));
-            if erased_in_cache || erased_in_overlay {
+            if matches!(self.lookup_overlay(&next), Some(None)) {
                 cursor = next;
                 continue;
             }
@@ -1445,14 +1576,17 @@ impl ReadView for OpenView {
             break;
         }
 
-        [cache_cand, overlay_cand, base_cand]
-            .into_iter()
-            .flatten()
-            .min()
+        [overlay_cand, base_cand].into_iter().flatten().min()
     }
 
     fn tx_exists(&self, tx_id: &Hash256) -> bool {
-        self.tx_ids.contains(tx_id.as_bytes())
+        let raw = tx_id.as_bytes();
+        self.tx_ids.contains(raw)
+            || self
+                .parent_layers
+                .iter()
+                .rev()
+                .any(|layer| layer.tx_ids.contains(raw))
     }
 
     fn tx_count(&self) -> u32 {

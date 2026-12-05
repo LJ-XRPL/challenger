@@ -40,6 +40,11 @@ const INNER_CHUNK_SHIFT: u32 = 8;
 /// bump-allocating into the tail chunk. Batches CoW chunk copies by 32x-64x.
 const LEAF_RECYCLE_MIN_FREE: usize = 64;
 const INNER_RECYCLE_MIN_FREE: usize = 32;
+/// 2-level chunk directory: 64 chunks per directory block cuts `Slab::snapshot()`
+/// atomic refcount ops by 64x (~50,000 -> ~780 `Arc` clones per ledger close).
+const DIR_SHIFT: usize = 6;
+const DIR_LEN: usize = 1 << DIR_SHIFT;
+const DIR_MASK: usize = DIR_LEN - 1;
 const CLASS_SHIFT: u32 = 28;
 const INDEX_MASK: u32 = (1 << CLASS_SHIFT) - 1;
 
@@ -62,7 +67,8 @@ pub(crate) struct Slab {
     entry: usize,
     shift: u32,
     max_len: u32,
-    chunks: Vec<Arc<Vec<u8>>>,
+    dir: Vec<Arc<Vec<Arc<Vec<u8>>>>>,
+    chunk_count: usize,
     len: u32,
     free_head: u32,
     free_count: u32,
@@ -74,13 +80,14 @@ pub(crate) struct Slab {
     restore_valid: bool,
 }
 
-/// Immutable point-in-time view of a [`Slab`]'s chunk table.
+/// Immutable point-in-time view of a [`Slab`]'s 2-level chunk directory.
 #[derive(Clone)]
 pub(crate) struct SlabSnapshot {
     entry: usize,
     shift: u32,
     len: u32,
-    chunks: Arc<[Arc<Vec<u8>>]>,
+    chunk_count: usize,
+    dir: Arc<[Arc<Vec<Arc<Vec<u8>>>>]>,
 }
 
 impl SlabSnapshot {
@@ -91,20 +98,21 @@ impl SlabSnapshot {
 
     #[inline]
     pub(crate) fn slot(&self, idx: u32) -> &[u8] {
-        let chunk = &self.chunks[(idx >> self.shift) as usize];
+        let c = (idx >> self.shift) as usize;
+        let chunk = &self.dir[c >> DIR_SHIFT][c & DIR_MASK];
         let off = (idx as usize & (self.chunk_entries() - 1)) * self.entry;
         &chunk[off..off + self.entry]
     }
 
     pub(crate) fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.chunk_count
     }
 
     /// Used bytes of chunk `i` (the last chunk may be partially used).
     pub(crate) fn used_chunk(&self, i: usize) -> &[u8] {
         let per = self.chunk_entries();
         let used = (self.len as usize).saturating_sub(i * per).min(per);
-        &self.chunks[i][..used * self.entry]
+        &self.dir[i >> DIR_SHIFT][i & DIR_MASK][..used * self.entry]
     }
 }
 
@@ -123,7 +131,8 @@ impl Slab {
             entry,
             shift,
             max_len,
-            chunks: Vec::new(),
+            dir: Vec::new(),
+            chunk_count: 0,
             len: 0,
             free_head: NIL,
             free_count: 0,
@@ -134,6 +143,29 @@ impl Slab {
             free_list_dirty: false,
             restore_valid: true,
         }
+    }
+
+    fn push_chunk(&mut self, chunk: Vec<u8>) {
+        let d = self.chunk_count >> DIR_SHIFT;
+        if d == self.dir.len() {
+            let mut block = Vec::with_capacity(DIR_LEN);
+            block.push(Arc::new(chunk));
+            self.dir.push(Arc::new(block));
+        } else {
+            Arc::make_mut(&mut self.dir[d]).push(Arc::new(chunk));
+        }
+        self.chunk_count += 1;
+    }
+
+    #[inline]
+    fn chunk_is_unshared(&self, cid: usize) -> bool {
+        let d = cid >> DIR_SHIFT;
+        self.dir.get(d).is_some_and(|block| {
+            Arc::strong_count(block) == 1
+                && block
+                    .get(cid & DIR_MASK)
+                    .is_some_and(|c| Arc::strong_count(c) == 1)
+        })
     }
 
     #[inline]
@@ -192,27 +224,30 @@ impl Slab {
 
     #[inline]
     pub(crate) fn slot(&self, idx: u32) -> &[u8] {
-        let chunk = &self.chunks[(idx >> self.shift) as usize];
+        let c = (idx >> self.shift) as usize;
+        let chunk = &self.dir[c >> DIR_SHIFT][c & DIR_MASK];
         let off = (idx as usize & (self.chunk_entries() - 1)) * self.entry;
         &chunk[off..off + self.entry]
     }
 
     pub(crate) fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.chunk_count
     }
 
     /// Used bytes of chunk `i` (the last chunk may be partially used).
     pub(crate) fn used_chunk(&self, i: usize) -> &[u8] {
         let per = self.chunk_entries();
         let used = (self.len as usize).saturating_sub(i * per).min(per);
-        &self.chunks[i][..used * self.entry]
+        &self.dir[i >> DIR_SHIFT][i & DIR_MASK][..used * self.entry]
     }
 
     #[inline]
     fn slot_mut(&mut self, idx: u32) -> &mut [u8] {
         let entries = self.chunk_entries();
         let entry = self.entry;
-        let chunk = Arc::make_mut(&mut self.chunks[(idx >> self.shift) as usize]);
+        let c = (idx >> self.shift) as usize;
+        let block = Arc::make_mut(&mut self.dir[c >> DIR_SHIFT]);
+        let chunk = Arc::make_mut(&mut block[c & DIR_MASK]);
         let off = (idx as usize & (entries - 1)) * entry;
         &mut chunk[off..off + entry]
     }
@@ -222,7 +257,8 @@ impl Slab {
             entry: self.entry,
             shift: self.shift,
             len: self.len,
-            chunks: Arc::from(self.chunks.as_slice()),
+            chunk_count: self.chunk_count,
+            dir: Arc::from(self.dir.as_slice()),
         }
     }
 
@@ -251,10 +287,7 @@ impl Slab {
         //    from it with zero CoW copies.
         if self.len > 0 && self.free_count > 0 {
             let tail_cid = (self.len - 1) >> self.shift;
-            if self
-                .chunks
-                .get(tail_cid as usize)
-                .is_some_and(|c| Arc::strong_count(c) == 1)
+            if self.chunk_is_unshared(tail_cid as usize)
                 && self
                     .free_by_chunk
                     .get(&tail_cid)
@@ -271,8 +304,8 @@ impl Slab {
         let frag_cap = (self.len / 8).max(4096);
         if self.len < self.max_len && self.free_count < frag_cap {
             let idx = self.len;
-            if (idx >> self.shift) as usize == self.chunks.len() {
-                self.chunks.push(Arc::new(vec![0u8; self.chunk_bytes()]));
+            if (idx >> self.shift) as usize == self.chunk_count {
+                self.push_chunk(vec![0u8; self.chunk_bytes()]);
             }
             self.len += 1;
             let words = (self.len as usize).div_ceil(64);
@@ -296,8 +329,8 @@ impl Slab {
             self.max_len,
             self.entry
         );
-        if (idx >> self.shift) as usize == self.chunks.len() {
-            self.chunks.push(Arc::new(vec![0u8; self.chunk_bytes()]));
+        if (idx >> self.shift) as usize == self.chunk_count {
+            self.push_chunk(vec![0u8; self.chunk_bytes()]);
         }
         self.len += 1;
         let words = (self.len as usize).div_ceil(64);
@@ -363,10 +396,11 @@ impl Slab {
         u64::from(self.len - self.free_count)
     }
 
-    /// Bytes of RAM held by this slab (whole chunks plus the chunk table).
+    /// Bytes of RAM held by this slab (whole chunks plus the 2-level chunk directory).
     pub(crate) fn capacity_bytes(&self) -> u64 {
-        (self.chunks.len() * self.chunk_bytes()
-            + self.chunks.capacity() * std::mem::size_of::<Arc<Vec<u8>>>()) as u64
+        (self.chunk_count * self.chunk_bytes()
+            + self.chunk_count * std::mem::size_of::<Arc<Vec<u8>>>()
+            + self.dir.capacity() * std::mem::size_of::<Arc<Vec<Arc<Vec<u8>>>>>()) as u64
     }
 
     pub(crate) fn meta(&self) -> SlabMeta {
@@ -392,7 +426,8 @@ impl Slab {
         mut fill: impl FnMut(&mut [u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         debug_assert_eq!(meta.entry as usize, self.entry);
-        self.chunks.clear();
+        self.dir.clear();
+        self.chunk_count = 0;
         self.len = meta.len;
         self.free_head = meta.free_head;
         self.free_count = meta.free_count;
@@ -405,12 +440,12 @@ impl Slab {
         self.restore_valid = true;
         let per = self.chunk_entries();
         let n_chunks = (meta.len as usize).div_ceil(per);
-        self.chunks.reserve_exact(n_chunks);
+        self.dir.reserve_exact(n_chunks.div_ceil(DIR_LEN));
         for i in 0..n_chunks {
             let mut chunk = vec![0u8; self.chunk_bytes()];
             let used = self.used_in_chunk(i, meta.len) * self.entry;
             fill(&mut chunk[..used])?;
-            self.chunks.push(Arc::new(chunk));
+            self.push_chunk(chunk);
         }
         // Populate out-of-band free_bits + free_by_chunk from the checkpoint's intrusive
         // free list and verify its integrity in a single pass.
@@ -461,7 +496,8 @@ impl Slab {
     }
 
     fn clear(&mut self) {
-        self.chunks = Vec::new();
+        self.dir = Vec::new();
+        self.chunk_count = 0;
         self.len = 0;
         self.free_head = NIL;
         self.free_count = 0;

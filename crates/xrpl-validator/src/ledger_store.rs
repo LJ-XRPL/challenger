@@ -2853,6 +2853,19 @@ impl CloseLedgerJob {
                 })
             }
 
+            fn uses_orderbook_succ(tx_obj: &STObject) -> bool {
+                let Some(raw_type) = tx_obj.get_u16(&sf::TRANSACTION_TYPE) else {
+                    return false;
+                };
+                match TransactionType::from_u16(raw_type) {
+                    Some(TransactionType::OfferCreate) => true,
+                    Some(TransactionType::Payment) => {
+                        tx_obj.get(&sf::PATHS).is_some() || tx_obj.get(&sf::SEND_MAX).is_some()
+                    }
+                    _ => false,
+                }
+            }
+
             fn is_block_stm_barrier(tx_obj: &STObject) -> bool {
                 if xrpl_tx_engine::is_pseudo_tx(tx_obj) {
                     return true;
@@ -3057,8 +3070,22 @@ impl CloseLedgerJob {
                         let mut cursor = 0usize;
                         let mut waves_run = 0usize;
                         let mut last_write_cursor: HashMap<Hash256, usize> = HashMap::new();
-                        let mut spec_slots: Vec<SpecSlot> =
-                            (0..win_len).map(|_| SpecSlot::Pending).collect();
+                        // Pre-mark orderbook-scanning txs (OfferCreate, path/SendMax Payment)
+                        // as ForceSequential so they execute once instead of running speculatively
+                        // in parallel, tripping `succ_tracker`, getting discarded, and re-running.
+                        let mut spec_slots: Vec<SpecSlot> = remaining_slots[win_start..win_end]
+                            .iter()
+                            .map(|slot| {
+                                if slot
+                                    .as_ref()
+                                    .is_some_and(|ptx| uses_orderbook_succ(&ptx.tx_obj))
+                                {
+                                    SpecSlot::ForceSequential
+                                } else {
+                                    SpecSlot::Pending
+                                }
+                            })
+                            .collect();
                         let tx_senders: Vec<Option<AccountId>> = remaining_slots
                             [win_start..win_end]
                             .iter()

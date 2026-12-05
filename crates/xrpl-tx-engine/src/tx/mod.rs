@@ -310,33 +310,46 @@ fn apply_batch_transactions_with_flags(
     let inner_flags = ApplyFlags::BATCH
         | (outer_flags & (ApplyFlags::FAIL_HARD | ApplyFlags::RETRY | ApplyFlags::UNLIMITED));
 
-    // Clone the full `OpenView` (preserving Bonneville `StateBacking`, `sle_cache`,
-    // `dirty_keys`, `tx_count`, `tx_ids`, `read_tracker`, and `lazy_provider`).
-    // Previously `OpenView::from_maps` dropped `backing` and reset `tx_count` to 0,
-    // causing every `Batch` inner tx under Bonneville to see an empty ledger.
-    let mut whole_batch_view = view.clone();
+    // Mirror `rippled`'s `OpenView(kBatchView, view)` layered views via O(1) move-based
+    // layers instead of `view.clone()`, eliminating O(N^2) full-ledger cloning on Batch-heavy
+    // ledgers while keeping rollback 100% atomic (parent layers are never mutated).
+    view.push_layer();
 
     let mut applied: usize = 0;
     for (wrapper, inner_tx) in raw_txs.iter() {
         if view.rules().enabled(&feature_ids::FIX_BATCH_V1_2) && *wrapper != sf::RAW_TRANSACTION {
+            view.discard_layer();
             return Ok(false);
         }
-        let mut per_tx_view = whole_batch_view.clone();
-        let result = apply_inner_batch_tx(
-            &mut per_tx_view,
+        view.push_layer();
+        let result = match apply_inner_batch_tx(
+            view,
             inner_tx,
             inner_flags,
             load_fee_track,
             network_id,
             parent_batch_id,
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                view.discard_layer();
+                view.discard_layer();
+                return Err(e);
+            }
+        };
         if result.applied && (result.ter.is_tes_success() || result.ter.is_tec_claim()) {
-            whole_batch_view = per_tx_view;
+            if let Err(e) = view.commit_layer() {
+                view.discard_layer();
+                return Err(e);
+            }
             applied += 1;
+        } else {
+            view.discard_layer();
         }
 
         if !result.ter.is_tes_success() {
             if (mode & TF_ALL_OR_NOTHING) != 0 {
+                view.discard_layer();
                 return Ok(false);
             }
             if (mode & TF_UNTIL_FAILURE) != 0 {
@@ -348,9 +361,10 @@ fn apply_batch_transactions_with_flags(
     }
 
     if applied != 0 {
-        *view = whole_batch_view;
+        view.commit_layer()?;
         Ok(true)
     } else {
+        view.discard_layer();
         Ok(false)
     }
 }
