@@ -642,6 +642,7 @@ struct AppState {
     cookie_secret: u32,
     proof_cache: RwLock<HashMap<ProofKey, (Instant, TMProofPathResponse)>>,
     proof_neg_cache: RwLock<HashMap<ProofKey, (Instant, String)>>,
+    hot_state_keys: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
     recent_tx_hashes: Mutex<HashMap<Hash256, Instant>>,
     banned_ips: Mutex<HashMap<IpAddr, Instant>>,
     proof_rr: AtomicUsize,
@@ -849,21 +850,41 @@ impl AppState {
                 true
             }
         };
-        // Proactively pre-warm FeeSettings once per new validated ledger close so every wallet
-        // gets a <1 ms cache hit on `fee` lookups.
+        // Proactively pre-warm FeeSettings + top-16 hot recently-queried accounts once per new
+        // validated ledger close so active wallets get <1 ms cache hits even on relay-only regions.
         if is_new && u64::from(seq) > prev {
             let st = Arc::clone(self);
             let lh_hex = hex::encode(hash.as_bytes());
+            let mut keys_to_warm = vec![FEE_SETTINGS_KEYLET_HEX.to_owned()];
+            if let Ok(mut hot) = self.hot_state_keys.lock() {
+                let now = Instant::now();
+                hot.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(90));
+                let mut ranked: Vec<(String, u32)> = hot
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != FEE_SETTINGS_KEYLET_HEX)
+                    .map(|(k, (_, c))| (k.clone(), *c))
+                    .collect();
+                ranked.sort_by(|a, b| b.1.cmp(&a.1));
+                for (k, _) in ranked.into_iter().take(16) {
+                    keys_to_warm.push(k);
+                }
+            }
             tokio::spawn(async move {
-                let _ = handle_proof_request(
-                    &st,
-                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                    "prewarm-fee".to_owned(),
-                    lh_hex,
-                    FEE_SETTINGS_KEYLET_HEX.to_owned(),
-                    "state".to_owned(),
-                )
-                .await;
+                for (i, k) in keys_to_warm.into_iter().enumerate() {
+                    let st2 = Arc::clone(&st);
+                    let lh2 = lh_hex.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_proof_request(
+                            &st2,
+                            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                            format!("prewarm-{i}"),
+                            lh2,
+                            k,
+                            "state".to_owned(),
+                        )
+                        .await;
+                    });
+                }
             });
         }
     }
@@ -1046,6 +1067,7 @@ async fn main() {
         cookie_secret,
         proof_cache: RwLock::new(HashMap::new()),
         proof_neg_cache: RwLock::new(HashMap::new()),
+        hot_state_keys: std::sync::Mutex::new(HashMap::new()),
         recent_tx_hashes: Mutex::new(HashMap::new()),
         banned_ips: Mutex::new(HashMap::new()),
         proof_rr: AtomicUsize::new(0),
@@ -2860,6 +2882,23 @@ async fn handle_proof_request(
     let key = Hash256(key_arr);
     let proof_key = (ledger_hash, key, map_type);
 
+    // Track hot external state keys for proactive next-ledger pre-warming
+    if map_type == TMLedgerMapType::LmAccountState && !id.starts_with("prewarm-") {
+        if let Ok(mut hot) = state.hot_state_keys.lock() {
+            let norm_key = key_hex.to_ascii_uppercase();
+            if hot.len() >= 256 && !hot.contains_key(&norm_key) {
+                let now = Instant::now();
+                hot.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(90));
+                if hot.len() >= 256 {
+                    hot.clear();
+                }
+            }
+            let entry = hot.entry(norm_key).or_insert((Instant::now(), 0));
+            entry.0 = Instant::now();
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
     // 1. Fast path: serve from verified 25s positive cache or 20s negative cache BEFORE taking
     //    any per-IP/global inflight slot or charging the global upstream proof budget.
     if let Some(resp) = state.get_cached_proof(&proof_key).await {
@@ -2955,11 +2994,12 @@ async fn handle_proof_request(
         .enumerate()
         .filter_map(|(i, p)| is_local_peer_ip(p.addr.ip()).then_some(i))
         .collect();
-    let (idx, secondary_idx, adaptive_first_ms, use_fast_hedge) = if !local_indices.is_empty() {
+    let (idx, secondary_idx, adaptive_first_ms, use_fast_hedge, dual_cast_now) = if !local_indices.is_empty() {
         (
             local_indices[rr % local_indices.len()],
             None,
             PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
+            false,
             false,
         )
     } else {
@@ -2978,16 +3018,32 @@ async fn handle_proof_request(
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         let best_i = ranked.first().map(|x| x.0).unwrap_or(0);
         let second_i = ranked.get(1).map(|x| x.0);
+        let primary_rtt = pm
+            .as_ref()
+            .and_then(|m| m.peer_rtt_ms(peers[best_i].id))
+            .unwrap_or(100.0);
         let first_ms = pm.as_ref().map_or(
             PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
             |m| m.slot_timeout_ms(peers[best_i].id, PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64),
         );
-        (best_i, second_i, first_ms, second_i.is_some())
+        // If best peer is >40ms away (e.g. APAC/GCC), dual-cast to top-2 peers immediately (0ms hedge)
+        let dual_now = second_i.is_some() && primary_rtt > 40.0;
+        (best_i, second_i, first_ms, second_i.is_some() && !dual_now, dual_now)
     };
     let primary = peers[idx].id;
 
     let outcome: Result<TMProofPathResponse, String> = async {
-        if state.overlay.send_to(primary, &msg).await.is_err() {
+        let primary_ok = state.overlay.send_to(primary, &msg).await.is_ok();
+        if dual_cast_now {
+            let sec_ok = if let Some(sec_i) = secondary_idx {
+                state.overlay.send_to(peers[sec_i].id, &msg).await.is_ok()
+            } else {
+                false
+            };
+            if !primary_ok && !sec_ok {
+                return Err("failed to send proof request to peers".to_owned());
+            }
+        } else if !primary_ok {
             if let Some(sec_i) = secondary_idx {
                 if state.overlay.send_to(peers[sec_i].id, &msg).await.is_err() {
                     return Err("failed to send proof request to peers".to_owned());
@@ -3486,6 +3542,7 @@ mod tests {
             cookie_secret: 0x1234_5678,
             proof_cache: RwLock::new(HashMap::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
+            hot_state_keys: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
             proof_rr: AtomicUsize::new(0),

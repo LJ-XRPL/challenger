@@ -196,6 +196,11 @@ impl PeerDecisionModel {
         st.timeout_ewma = (1.0 - EWMA_ALPHA) * st.timeout_ewma + EWMA_ALPHA;
     }
 
+    /// Returns the current EWMA RTT estimate in ms for `peer`, if known.
+    pub(crate) fn peer_rtt_ms(&self, peer: PeerId) -> Option<f64> {
+        self.peers.get(&peer).map(|st| st.rtt_ewma_ms)
+    }
+
     /// Counts how many connected peers currently have an EWMA RTT below `threshold_ms`.
     pub(crate) fn fast_peer_count(&self, peers: &[PeerInfo], threshold_ms: f64) -> usize {
         peers
