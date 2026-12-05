@@ -353,7 +353,7 @@ impl PitwallReplayer {
             }
 
             // Lazy read-tracking discovery loop: converge on the exact minimal pre-state slice.
-            for pass in 0..64 {
+            for pass in 0..128 {
                 let (mut view, tracker) = build_tx_view(
                     &parent,
                     seq,
@@ -376,7 +376,7 @@ impl PitwallReplayer {
                     .into_iter()
                     .filter(|k| !probed.contains(k))
                     .collect();
-                if missing.is_empty() || pass == 63 {
+                if missing.is_empty() || pass == 127 {
                     let _ = apply_res?;
                     break;
                 }
@@ -671,9 +671,10 @@ impl PitwallReplayer {
                         }
                     }
                     if added_any {
-                        // Re-run read-tracking convergence to pull any owner/trustline
-                        // entries referenced by the newly seeded book offers.
-                        for _ in 0..16 {
+                        // Re-run read-tracking convergence to pull any owner/trustline/dir
+                        // entries referenced by the newly seeded book offers (up to 256 passes
+                        // so deep multi-hop order books with up to 64 offers fully converge).
+                        for _ in 0..256 {
                             let (mut view, tracker) = build_tx_view(
                                 &parent,
                                 seq,
