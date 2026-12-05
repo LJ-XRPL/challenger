@@ -521,15 +521,26 @@ impl Transactor for OfferCreate {
             Some(send_max),
             domain_id,
         )?;
+        // Mirror `rippled`'s `OfferCreate::flowCross`: non-`tesSUCCESS` flow outcomes
+        // (`tecPATH_DRY`, `tecPATH_PARTIAL`, `tefEXCEPTION` from `actualOut > outReq` sum
+        // rounding, `telFAILED_PROCESSING` from max tries, etc.) leave `psb` uncrossed,
+        // still remove any `removable_offers`, and fall through to place the full offer.
+        // Only fatal ledger-corruption errors (e.g. `tefBAD_LEDGER` from `offer_delete`)
+        // abort and discard the sandbox.
         if !flow_out.ter.is_tes_success()
             && !flow_out.ter.is_tec_claim()
             && !flow_out.ter.is_ter_retry()
+            && !matches!(flow_out.ter, TER::TefException | TER::TelFailedProcessing)
         {
             drop(flow_sb);
             drop(psb);
             return Ok(flow_out.ter);
         }
-        flow_sb.into_commit().apply_to_parent(&mut psb)?;
+        if flow_out.ter.is_tes_success() {
+            flow_sb.into_commit().apply_to_parent(&mut psb)?;
+        } else {
+            drop(flow_sb);
+        }
         let unfunded_deletes = flow_out.removable_offers;
 
         for &rm_key in &unfunded_deletes {
@@ -706,5 +717,191 @@ impl Transactor for OfferCreate {
         psb.into_commit().apply_to_parent(&mut sb)?;
         sb.into_commit().apply_to_parent(ctx.view)?;
         Ok(TER::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::tx::TransactionEngine;
+    use crate::fees::FeeSettings;
+    use crate::helpers::create_account_root;
+    use crate::view::OpenView;
+    use xrpl_codec::TransactionType;
+
+    fn set_trustline(
+        view: &mut OpenView,
+        acct: AccountId,
+        issuer: AccountId,
+        currency: Currency,
+        balance: STAmount,
+    ) {
+        let key = Keylet::ripple_state(&acct, &issuer, &currency).key;
+        let low_is_acct = acct < issuer;
+        let signed_bal = if low_is_acct {
+            balance
+        } else {
+            balance.neg()
+        };
+        let mut rs = STObject::new();
+        rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs.set_u32(sf::FLAGS, 0).unwrap();
+        rs.set_amount(sf::BALANCE, signed_bal).unwrap();
+        let limit_acct = STAmount::iou(1_000_000_000, 0, currency, acct).unwrap();
+        let limit_iss = STAmount::iou(0, 0, currency, issuer).unwrap();
+        if low_is_acct {
+            rs.set_amount(sf::LOW_LIMIT, limit_acct).unwrap();
+            rs.set_amount(sf::HIGH_LIMIT, limit_iss).unwrap();
+        } else {
+            rs.set_amount(sf::LOW_LIMIT, limit_iss).unwrap();
+            rs.set_amount(sf::HIGH_LIMIT, limit_acct).unwrap();
+        }
+        view.raw_insert(key, &rs).unwrap();
+    }
+
+    fn make_offer_tx(
+        pk: &xrpl_crypto::PublicKey,
+        acct: AccountId,
+        seq: u32,
+        taker_gets: STAmount,
+        taker_pays: STAmount,
+        flags: u32,
+    ) -> STObject {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_u32(sf::FLAGS, flags).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        tx.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+        tx.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+        tx
+    }
+
+    #[test]
+    fn offer_create_places_uncrossed_offer_when_flow_returns_tef_exception() {
+        let engine = TransactionEngine::new();
+        let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+
+        let gw_btc = AccountId([0x11; 20]);
+        let gw_usd = AccountId([0x22; 20]);
+        let (maker_apk, _) = xrpl_crypto::Seed::from_bytes([0x33; 16])
+            .derive_account_keypair(xrpl_crypto::KeyType::Ed25519)
+            .unwrap();
+        let maker = maker_apk.account_id();
+        let maker_pk = maker_apk.0;
+        let (taker_apk, _) = xrpl_crypto::Seed::from_bytes([0x44; 16])
+            .derive_account_keypair(xrpl_crypto::KeyType::Ed25519)
+            .unwrap();
+        let taker = taker_apk.account_id();
+        let taker_pk = taker_apk.0;
+        let btc = Currency::from_iso("BTC").unwrap();
+        let usd = Currency::from_iso("USD").unwrap();
+
+        for acct in [gw_btc, gw_usd, maker, taker] {
+            let sle = create_account_root(acct, 20_000_000_000, 1).unwrap();
+            view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+        }
+
+        // Maker holds USD to sell for BTC; Taker holds BTC to sell for USD.
+        set_trustline(
+            &mut view,
+            maker,
+            gw_usd,
+            usd,
+            STAmount::iou(1_000_000, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+        );
+        set_trustline(
+            &mut view,
+            maker,
+            gw_btc,
+            btc,
+            STAmount::iou(0, 0, btc, AccountId::NO_ACCOUNT).unwrap(),
+        );
+        set_trustline(
+            &mut view,
+            taker,
+            gw_btc,
+            btc,
+            STAmount::iou(100, 0, btc, AccountId::NO_ACCOUNT).unwrap(),
+        );
+        set_trustline(
+            &mut view,
+            taker,
+            gw_usd,
+            usd,
+            STAmount::iou(0, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+        );
+
+        // Five resting fills split across direct (BTC->USD) and autobridged (BTC->XRP->USD)
+        // strands with interleaved qualities so `flow()` executes 5 separate iterations.
+        // After 4 iterations `sum_amounts` is 170.3964622598885, leaving 47.42514774011150
+        // for iteration 5; sorting all 5 outputs in `sum_amounts` rounds up to
+        // 217.8216100000001 > 217.82161, causing `flow()` to return `tefEXCEPTION`
+        // (matching mainnet#108783271/tx148).
+        let resting = [
+            // Iter 1 (direct, ~44708 USD/BTC)
+            (
+                STAmount::iou(2_682_520_528_202_153, -14, usd, gw_usd).unwrap(),
+                STAmount::iou(60, -5, btc, gw_btc).unwrap(),
+            ),
+            // Iter 2 (bridge, ~43941 USD/BTC)
+            (
+                STAmount::xrp(944_731_955).unwrap(),
+                STAmount::iou(215, -6, btc, gw_btc).unwrap(),
+            ),
+            (
+                STAmount::iou(9_447_319_555_480_910, -15, usd, gw_usd).unwrap(),
+                STAmount::xrp(944_731_955).unwrap(),
+            ),
+            // Iter 3 (direct, ~43617 USD/BTC)
+            (
+                STAmount::iou(5_364_957_496_895_444, -14, usd, gw_usd).unwrap(),
+                STAmount::iou(123, -5, btc, gw_btc).unwrap(),
+            ),
+            // Iter 4 (bridge, ~43034 USD/BTC)
+            (
+                STAmount::xrp(8_050_000_000).unwrap(),
+                STAmount::iou(187, -5, btc, gw_btc).unwrap(),
+            ),
+            (
+                STAmount::iou(8_047_436_245_343_166, -14, usd, gw_usd).unwrap(),
+                STAmount::xrp(8_050_000_000).unwrap(),
+            ),
+            // Iter 5 (direct, ~42735 USD/BTC)
+            (
+                STAmount::iou(50, 0, usd, gw_usd).unwrap(),
+                STAmount::iou(117, -5, btc, gw_btc).unwrap(),
+            ),
+        ];
+        for (i, (gets, pays)) in resting.iter().enumerate() {
+            let tx = make_offer_tx(&maker_pk, maker, (i + 1) as u32, *gets, *pays, 0);
+            let res = engine
+                .apply(&mut view, &tx, ApplyFlags::PREVERIFIED_SIG)
+                .unwrap();
+            assert_eq!(res.ter, TER::TesSuccess);
+        }
+
+        // Taker creates a passive offer selling 0.00512 BTC for 217.82161 USD.
+        let taker_gets = STAmount::iou(512, -5, btc, gw_btc).unwrap();
+        let taker_pays = STAmount::iou(21_782_161, -5, usd, gw_usd).unwrap();
+        let tx = make_offer_tx(&taker_pk, taker, 1, taker_gets, taker_pays, TF_PASSIVE);
+        let res = engine
+            .apply(&mut view, &tx, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res.ter, TER::TesSuccess);
+
+        // The full uncrossed offer must be placed on the book.
+        let placed = view
+            .read(&Keylet::offer(&taker, 1))
+            .unwrap()
+            .expect("uncrossed offer should be placed");
+        assert_eq!(placed.get_amount(&sf::TAKER_GETS), Some(taker_gets));
+        assert_eq!(placed.get_amount(&sf::TAKER_PAYS), Some(taker_pays));
     }
 }
