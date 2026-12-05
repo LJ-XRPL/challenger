@@ -1277,15 +1277,31 @@ impl TMLedgerData {
                 "use from_ledger_base for LiBase".to_owned(),
             ));
         }
+        const MAX_LEDGER_DATA_REPLY_BYTES: usize = 8 * 1024 * 1024;
         let fat_leaves = info_type != TMLedgerInfoType::LiTsCandidate;
         let depth = query_depth.min(MAX_QUERY_DEPTH);
         let mut nodes = Vec::new();
         let mut seen = HashSet::new();
+        let mut seen_wanted = HashSet::new();
+        let mut total_bytes: usize = 0;
 
         'outer: for wanted in node_ids {
+            if !seen_wanted.insert(wanted.to_bytes()) {
+                continue;
+            }
+            if seen_wanted.len() > SOFT_MAX_REPLY_NODES {
+                break;
+            }
             let fat = map.get_node_fat(wanted, depth, fat_leaves)?;
             for (id, wire_bytes) in fat {
                 if seen.insert(id.to_bytes()) {
+                    let node_len = wire_bytes.len().saturating_add(33);
+                    if !nodes.is_empty()
+                        && total_bytes.saturating_add(node_len) > MAX_LEDGER_DATA_REPLY_BYTES
+                    {
+                        break 'outer;
+                    }
+                    total_bytes = total_bytes.saturating_add(node_len);
                     nodes.push(TMLedgerNode::from_shamap_node(&id, wire_bytes, use_v2_3));
                     if nodes.len() >= SOFT_MAX_REPLY_NODES {
                         break 'outer;

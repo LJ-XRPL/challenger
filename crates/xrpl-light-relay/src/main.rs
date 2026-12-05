@@ -79,6 +79,7 @@ const MAX_PER_IP_INFLIGHT_PROOFS: usize = 12;
 
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_CONN_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 const WS_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -172,6 +173,7 @@ struct CliConfig {
     allowed_origins: Vec<String>,
     trust_cf_headers: bool,
     edge_secret: Option<String>,
+    trusted_proxies: Vec<IpAddr>,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -202,6 +204,7 @@ where
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let mut trusted_proxies: Vec<IpAddr> = Vec::new();
 
     let mut args = iter.into_iter();
     while let Some(raw_arg) = args.next() {
@@ -353,6 +356,17 @@ where
                     edge_secret = Some(v);
                 }
             }
+            "--trusted-proxy" => {
+                let raw = args
+                    .next()
+                    .ok_or("--trusted-proxy requires an IP address")?;
+                let ip: IpAddr = raw
+                    .as_ref()
+                    .trim()
+                    .parse()
+                    .map_err(|e| format!("invalid --trusted-proxy '{}': {e}", raw.as_ref()))?;
+                trusted_proxies.push(ip.to_canonical());
+            }
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
     }
@@ -382,6 +396,7 @@ where
         allowed_origins,
         trust_cf_headers,
         edge_secret,
+        trusted_proxies,
     })
 }
 
@@ -1120,6 +1135,9 @@ fn should_request_header(requested: &mut HashMap<Hash256, Instant>, hash: Hash25
 fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+            let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
             !v4.is_private()
                 && !v4.is_loopback()
                 && !v4.is_link_local()
@@ -1127,12 +1145,19 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 && !v4.is_documentation()
                 && !v4.is_unspecified()
                 && !v4.is_multicast()
+                && !is_cgnat
+                && !is_benchmark
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public_ip(IpAddr::V4(v4));
             }
-            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !v6.is_unique_local()
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !is_link_local
         }
     }
 }
@@ -1330,6 +1355,12 @@ async fn main() {
         .expect("failed to bind HTTP/WS listener");
     info!(addr = %config.listen, "relay listening");
 
+    // Global accept-level TCP connection semaphore to prevent unbounded task/memory exhaustion
+    // before HTTP/WebSocket handlers run.
+    let tcp_conn_sem = Arc::new(tokio::sync::Semaphore::new(
+        config.max_clients.saturating_add(1024),
+    ));
+
     loop {
         let (tcp_stream, remote_addr) = match listener.accept().await {
             Ok(conn) => conn,
@@ -1339,9 +1370,14 @@ async fn main() {
                 continue;
             }
         };
+        let Ok(tcp_permit) = Arc::clone(&tcp_conn_sem).try_acquire_owned() else {
+            debug!(%remote_addr, "dropping TCP connection: global accept cap reached");
+            continue;
+        };
         let _ = tcp_stream.set_nodelay(true);
         let app_clone = app.clone();
         tokio::spawn(async move {
+            let _tcp_permit = tcp_permit;
             let io = TokioIo::new(tcp_stream);
             let upgrade_started = Arc::new(Notify::new());
             let upgrade_signal = Arc::clone(&upgrade_started);
@@ -1374,6 +1410,9 @@ async fn main() {
                 _ = upgrade_deadline => {
                     debug!(%remote_addr, "HTTP/WS upgrade handshake timed out after 10s");
                 }
+                _ = tokio::time::sleep(HTTP_CONN_TIMEOUT) => {
+                    debug!(%remote_addr, "plain HTTP connection timed out after 30s");
+                }
             }
         });
     }
@@ -1384,54 +1423,9 @@ async fn run_peer_connector(state: Arc<AppState>) {
     loop {
         let current = state.overlay.peers().await;
         if current.len() < state.config.max_peers {
-            // 1. Dial configured seed hubs if needed.
-            if current.len() < state.config.peers.len().min(state.config.max_peers) {
-                for target in &state.config.peers {
-                    let connected_addrs: HashSet<SocketAddr> = state
-                        .overlay
-                        .peers()
-                        .await
-                        .into_iter()
-                        .map(|p| p.addr)
-                        .collect();
-                    match lookup_host(target).await {
-                        Ok(addrs) => {
-                            for addr in addrs {
-                                if connected_addrs.contains(&addr) {
-                                    continue;
-                                }
-                                info!(target = %target, addr = %addr, "dialing XRPL hub");
-                                let dial_t0 = Instant::now();
-                                match state
-                                    .overlay
-                                    .connect_with_mode(addr, TransportMode::Tls)
-                                    .await
-                                {
-                                    Ok(peer_id) => {
-                                        let connect_ms = dial_t0.elapsed().as_millis() as u64;
-                                        if let Ok(mut pm) = state.peer_model.lock() {
-                                            pm.observe_connect_rtt(peer_id, connect_ms);
-                                        }
-                                        info!(peer_id = %peer_id, addr = %addr, connect_ms, "connected to XRPL hub");
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        warn!(target = %target, addr = %addr, error = %e, "hub dial failed");
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => warn!(target = %target, error = %e, "DNS lookup failed"),
-                    }
-                }
-            }
-
-            // 2. Top up remaining slots from mtENDPOINTS-discovered public peers.
-            while state.overlay.peers().await.len() < state.config.max_peers {
-                let next_addr = { state.discovered_peers.lock().await.pop_front() };
-                let Some(addr) = next_addr else {
-                    break;
-                };
+            // 1. Always ensure configured seed hubs are dialed (cannot be starved by mtENDPOINTS).
+            let mut seed_addrs: HashSet<SocketAddr> = HashSet::new();
+            for target in &state.config.peers {
                 let connected_addrs: HashSet<SocketAddr> = state
                     .overlay
                     .peers()
@@ -1439,7 +1433,59 @@ async fn run_peer_connector(state: Arc<AppState>) {
                     .into_iter()
                     .map(|p| p.addr)
                     .collect();
-                if connected_addrs.contains(&addr) {
+                match lookup_host(target).await {
+                    Ok(addrs) => {
+                        let resolved: Vec<SocketAddr> = addrs.collect();
+                        for &a in &resolved {
+                            seed_addrs.insert(a);
+                        }
+                        if resolved.iter().any(|a| connected_addrs.contains(a)) {
+                            continue;
+                        }
+                        if connected_addrs.len() >= state.config.max_peers {
+                            break;
+                        }
+                        for addr in resolved {
+                            info!(target = %target, addr = %addr, "dialing XRPL hub");
+                            match state
+                                .overlay
+                                .connect_with_mode(addr, TransportMode::Tls)
+                                .await
+                            {
+                                Ok(peer_id) => {
+                                    info!(peer_id = %peer_id, addr = %addr, "connected to XRPL hub");
+                                    break;
+                                }
+                                Err(e) => {
+                                    warn!(target = %target, addr = %addr, error = %e, "hub dial failed");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => warn!(target = %target, error = %e, "DNS lookup failed"),
+                }
+            }
+
+            // 2. Top up remaining slots from mtENDPOINTS-discovered public peers,
+            // reserving slots for any currently disconnected seed hubs.
+            let seed_reserve = state.config.peers.len().min(state.config.max_peers);
+            let max_discovered_peers = state.config.max_peers.saturating_sub(seed_reserve);
+            loop {
+                let peers_now = state.overlay.peers().await;
+                let discovered_connected = peers_now
+                    .iter()
+                    .filter(|p| !seed_addrs.contains(&p.addr))
+                    .count();
+                if peers_now.len() >= state.config.max_peers
+                    || discovered_connected >= max_discovered_peers
+                {
+                    break;
+                }
+                let next_addr = { state.discovered_peers.lock().await.pop_front() };
+                let Some(addr) = next_addr else {
+                    break;
+                };
+                if peers_now.iter().any(|p| p.addr == addr) {
                     continue;
                 }
                 debug!(addr = %addr, "dialing discovered XRPL peer");
@@ -2282,6 +2328,16 @@ async fn ws_upgrade_common(
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
+    let client_ip = if mesh_routed {
+        client_ip
+    } else {
+        extract_client_ip_with_proxies(
+            &headers,
+            addr.ip(),
+            state.config.trust_cf_headers,
+            &state.config.trusted_proxies,
+        )
+    };
     if state.is_ip_banned(client_ip).await {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
         return (
@@ -2418,7 +2474,21 @@ fn extract_client_ip_with_edge(
 /// is enabled AND the peer socket is loopback, RFC1918/Docker bridge, or Tailscale CGNAT/ULA.
 /// Never falls back to spoofable `X-Forwarded-For`.
 fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr, trust_cf_headers: bool) -> IpAddr {
-    if trust_cf_headers && is_trusted_proxy_ip(peer_ip) {
+    extract_client_ip_with_proxies(headers, peer_ip, trust_cf_headers, &[])
+}
+
+fn extract_client_ip_with_proxies(
+    headers: &HeaderMap,
+    peer_ip: IpAddr,
+    trust_cf_headers: bool,
+    trusted_proxies: &[IpAddr],
+) -> IpAddr {
+    let proxy_allowed = if trusted_proxies.is_empty() {
+        is_trusted_proxy_ip(peer_ip)
+    } else {
+        trusted_proxies.contains(&peer_ip.to_canonical())
+    };
+    if trust_cf_headers && proxy_allowed {
         if let Some(ip) = headers
             .get("cf-connecting-ip")
             .and_then(|v| v.to_str().ok())

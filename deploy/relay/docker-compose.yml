@@ -10,6 +10,13 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    pids_limit: 512
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ulimits:
       nofile:
         soft: 65536
@@ -31,7 +38,7 @@ services:
       - "${MAX_CLIENTS:-15000}"
       - "--max-proofs-per-min"
       - "${MAX_PROOFS_PER_MIN:-120}"
-      - "--trust-forwarded-for"
+      - "--trust-cf-headers"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 30s

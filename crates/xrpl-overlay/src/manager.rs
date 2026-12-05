@@ -50,8 +50,14 @@ pub struct OverlayConfig {
     pub listen_addr: SocketAddr,
     /// Optional XRPL network ID enforced during handshakes.
     pub network_id: Option<u32>,
-    /// Maximum simultaneous connected peers (default `21`).
+    /// Maximum simultaneous connected peers (default `32`).
     pub max_peers: usize,
+    /// Optional cap on simultaneous inbound peers. When `None` and `max_peers >= 4`,
+    /// 25% of `max_peers` slots are reserved for outbound connections to prevent
+    /// inbound eclipse starvation.
+    pub max_inbound_peers: Option<usize>,
+    /// Maximum simultaneous inbound peers from a single non-loopback IP (default `2`).
+    pub max_inbound_per_ip: usize,
     /// Timeout for TCP dial + HTTP/1.1 Upgrade handshake (default `15s`).
     pub handshake_timeout: Duration,
     /// Keepalive `TMPing` send interval (default `60s`).
@@ -120,6 +126,8 @@ impl OverlayConfig {
             listen_addr,
             network_id: None,
             max_peers: 32,
+            max_inbound_peers: None,
+            max_inbound_per_ip: 2,
             handshake_timeout: Duration::from_secs(15),
             ping_interval: Duration::from_secs(60),
             ping_timeout: Duration::from_secs(60),
@@ -136,6 +144,19 @@ impl OverlayConfig {
             verify_consensus_signatures: true,
             tx_dedup_capacity: DEFAULT_TX_DEDUP_CAPACITY,
             tx_relay_fanout: DEFAULT_TX_RELAY_FANOUT,
+        }
+    }
+
+    fn effective_max_inbound_peers(&self) -> usize {
+        match self.max_inbound_peers {
+            Some(cap) => cap.min(self.max_peers),
+            None => {
+                if self.max_peers >= 4 {
+                    self.max_peers.saturating_sub(self.max_peers / 4).max(1)
+                } else {
+                    self.max_peers
+                }
+            }
         }
     }
 
@@ -669,10 +690,38 @@ struct AcceptingReservation {
 }
 
 impl AcceptingReservation {
-    fn try_acquire(table: &Arc<RwLock<PeerTable>>, max_peers: usize) -> Option<Self> {
+    fn try_acquire(
+        table: &Arc<RwLock<PeerTable>>,
+        max_peers: usize,
+        max_inbound: usize,
+        peer_ip: std::net::IpAddr,
+        max_inbound_per_ip: usize,
+    ) -> Option<Self> {
         let mut tbl = table.write().expect("peer table lock poisoned");
-        if tbl.by_id.len() + tbl.accepting_inbound >= max_peers {
+        let inbound_count = tbl
+            .by_id
+            .values()
+            .filter(|h| h.snapshot().direction == PeerDirection::Inbound)
+            .count();
+        if tbl.by_id.len() + tbl.accepting_inbound >= max_peers
+            || inbound_count + tbl.accepting_inbound >= max_inbound
+        {
             return None;
+        }
+        let canonical_ip = peer_ip.to_canonical();
+        if !canonical_ip.is_loopback() && max_inbound_per_ip > 0 {
+            let same_ip = tbl
+                .by_id
+                .values()
+                .filter(|h| {
+                    let snap = h.snapshot();
+                    snap.direction == PeerDirection::Inbound
+                        && snap.addr.ip().to_canonical() == canonical_ip
+                })
+                .count();
+            if same_ip >= max_inbound_per_ip {
+                return None;
+            }
         }
         tbl.accepting_inbound += 1;
         Some(Self {
@@ -720,9 +769,30 @@ async fn handle_inbound_owned(
         return;
     }
 
+    let max_inbound = inner.config.effective_max_inbound_peers();
     let is_full = {
         let tbl = inner.table.read().expect("peer table lock poisoned");
-        tbl.by_id.len() >= inner.config.max_peers
+        let inbound_count = tbl
+            .by_id
+            .values()
+            .filter(|h| h.snapshot().direction == PeerDirection::Inbound)
+            .count();
+        let ip_full = {
+            let canonical_ip = peer_addr.ip().to_canonical();
+            !canonical_ip.is_loopback()
+                && inner.config.max_inbound_per_ip > 0
+                && tbl
+                    .by_id
+                    .values()
+                    .filter(|h| {
+                        let snap = h.snapshot();
+                        snap.direction == PeerDirection::Inbound
+                            && snap.addr.ip().to_canonical() == canonical_ip
+                    })
+                    .count()
+                    >= inner.config.max_inbound_per_ip
+        };
+        tbl.by_id.len() >= inner.config.max_peers || inbound_count >= max_inbound || ip_full
     };
     if is_full {
         let addrs = redirect_addrs(&inner.table);
@@ -812,8 +882,13 @@ async fn handle_inbound_owned(
         }
     };
 
-    let Some(reservation) = AcceptingReservation::try_acquire(&inner.table, inner.config.max_peers)
-    else {
+    let Some(reservation) = AcceptingReservation::try_acquire(
+        &inner.table,
+        inner.config.max_peers,
+        max_inbound,
+        peer_addr.ip(),
+        inner.config.max_inbound_per_ip,
+    ) else {
         let addrs = redirect_addrs(&inner.table);
         let reject_timeout = inner.config.handshake_timeout.min(Duration::from_secs(5));
         let _ = tokio::time::timeout(reject_timeout, async {

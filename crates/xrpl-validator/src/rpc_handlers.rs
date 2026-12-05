@@ -669,9 +669,17 @@ impl NodeRuntime {
             Value::String(hex::encode_upper(header.tx_hash)),
         );
 
+        const MAX_LEDGER_INLINE_TXS: usize = 4096;
+        const MAX_LEDGER_INLINE_ACCOUNTS: usize = 2048;
+
         if transactions {
             let mut txs_json = Vec::new();
             for (key, payload) in tx_map.iter() {
+                if txs_json.len() >= MAX_LEDGER_INLINE_TXS {
+                    return Err(RpcError::invalid_params(
+                        "ledger has too many transactions for inline expansion; query by tx hash or ledger_data",
+                    ));
+                }
                 txs_json.push(crate::history_rpc::format_ledger_tx_entry(
                     key,
                     payload,
@@ -689,6 +697,11 @@ impl NodeRuntime {
         if let Some(state_map) = state_map.as_ref().filter(|_| accounts) {
             let mut accts_json = Vec::new();
             for (key, payload) in state_map.iter() {
+                if accts_json.len() >= MAX_LEDGER_INLINE_ACCOUNTS {
+                    return Err(RpcError::invalid_params(
+                        "ledger has too many state entries for inline accounts/full; use paginated ledger_data",
+                    ));
+                }
                 let key_hex = hex::encode_upper(key);
                 if !expand {
                     accts_json.push(Value::String(key_hex));
