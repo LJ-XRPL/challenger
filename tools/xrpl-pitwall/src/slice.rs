@@ -493,6 +493,17 @@ impl PitwallReplayer {
                 }
             }
 
+            let mut expected_inner_metas: BTreeMap<String, String> = BTreeMap::new();
+            for &child_idx in &child_indices {
+                let child_tx = &cur.txs[child_idx];
+                if !child_tx.tx_hash.is_empty() {
+                    expected_inner_metas.insert(
+                        child_tx.tx_hash.to_ascii_uppercase(),
+                        child_tx.meta_blob.to_ascii_uppercase(),
+                    );
+                }
+            }
+
             let net_prefix = if self.opts.network_label.is_empty() {
                 "xrpl"
             } else {
@@ -524,6 +535,7 @@ impl PitwallReplayer {
                     .collect(),
                 expected_ter: expected_ter.clone(),
                 expected_meta_blob: rtx.meta_blob.clone(),
+                expected_inner_metas,
                 expected_post_state,
                 provenance: Some(FixtureProvenance {
                     network: Some(net_prefix.to_string()),
@@ -601,10 +613,20 @@ impl PitwallReplayer {
                         // 2) Seed up to 16 live top-of-book offers from `parent_seq`, skipping
                         // offers deleted earlier in this ledger and reading modified ones from
                         // `ledger_state` rather than overwriting with stale `parent_seq` bytes.
-                        if let Ok(offers) = self
+                        let offers_res = match self
                             .rpc
                             .book_top_offer_keys(parent_seq, tp, tg, book_limit)
                             .await
+                        {
+                            Ok(o) => Ok(o),
+                            Err(_) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                self.rpc
+                                    .book_top_offer_keys(parent_seq, tp, tg, book_limit)
+                                    .await
+                            }
+                        };
+                        if let Ok(offers) = offers_res
                         {
                             let live_offers: Vec<_> = offers
                                 .into_iter()
@@ -978,6 +1000,15 @@ fn extract_book_hops(
         }
     };
 
+    let xrp = serde_json::json!({ "currency": "XRP" });
+    let mut push_pair_and_autoxrp = |a: &serde_json::Value, b: &serde_json::Value| {
+        push_hop(a, b);
+        if *a != xrp && *b != xrp {
+            push_hop(a, &xrp);
+            push_hop(&xrp, b);
+        }
+    };
+
     if tx_type == "OfferCreate" {
         let (Some(taker_gets), Some(taker_pays)) = (
             json.get("TakerGets").and_then(amount_to_issue),
@@ -985,12 +1016,7 @@ fn extract_book_hops(
         ) else {
             return Vec::new();
         };
-        push_hop(&taker_gets, &taker_pays);
-        let xrp = serde_json::json!({ "currency": "XRP" });
-        if taker_gets != xrp && taker_pays != xrp {
-            push_hop(&taker_gets, &xrp);
-            push_hop(&xrp, &taker_pays);
-        }
+        push_pair_and_autoxrp(&taker_gets, &taker_pays);
         return hops;
     }
 
@@ -1002,7 +1028,7 @@ fn extract_book_hops(
         .and_then(amount_to_issue)
         .unwrap_or_else(|| dest_issue.clone());
 
-    push_hop(&send_issue, &dest_issue);
+    push_pair_and_autoxrp(&send_issue, &dest_issue);
 
     if let Some(paths) = json.get("Paths").and_then(|v| v.as_array()) {
         for path in paths {
@@ -1017,18 +1043,30 @@ fn extract_book_hops(
                 if let Some(c) = obj.get("currency").and_then(|x| x.as_str()) {
                     let next = if c == "XRP" {
                         serde_json::json!({ "currency": "XRP" })
-                    } else if let Some(iss) = obj.get("issuer").and_then(|x| x.as_str()) {
+                    } else if let Some(iss) = obj
+                        .get("issuer")
+                        .or_else(|| obj.get("account"))
+                        .and_then(|x| x.as_str())
+                    {
                         serde_json::json!({ "currency": c, "issuer": iss })
                     } else if let Some(iss) = cur.get("issuer").and_then(|x| x.as_str()) {
                         serde_json::json!({ "currency": c, "issuer": iss })
                     } else {
                         continue;
                     };
-                    push_hop(&cur, &next);
+                    push_pair_and_autoxrp(&cur, &next);
                     cur = next;
+                } else if let Some(acct) = obj.get("account").and_then(|x| x.as_str()) {
+                    if let Some(c) = cur.get("currency").and_then(|x| x.as_str()) {
+                        if c != "XRP" {
+                            let next = serde_json::json!({ "currency": c, "issuer": acct });
+                            push_pair_and_autoxrp(&cur, &next);
+                            cur = next;
+                        }
+                    }
                 }
             }
-            push_hop(&cur, &dest_issue);
+            push_pair_and_autoxrp(&cur, &dest_issue);
         }
     }
 

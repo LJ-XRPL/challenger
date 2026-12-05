@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use xrpl_codec::{deserialize, deserialize_with_options, stobject_to_json};
+use xrpl_codec::{
+    deserialize, deserialize_with_options, read_vl, sf, stobject_to_json, transaction_id,
+};
 use xrpl_crypto::Hash256;
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 use xrpl_tx_engine::amendments::{retired_amendment_ids, Rules};
@@ -102,6 +104,10 @@ pub struct TxReproducer {
     pub expected_ter: String,
     /// Expected `rippled` canonical binary `TransactionMetaData` (uppercase hex).
     pub expected_meta_blob: String,
+    /// Expected canonical binary `TransactionMetaData` (uppercase hex) for each committed
+    /// inner transaction of an outer `Batch`, keyed by uppercase 64-char inner `tx_hash`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expected_inner_metas: BTreeMap<String, String>,
     /// Expected post-state SLEs for all modified/created/deleted keys (`None` = deleted).
     #[serde(default)]
     pub expected_post_state: BTreeMap<String, Option<String>>,
@@ -137,6 +143,10 @@ pub struct ExecResponse {
     pub ter: String,
     /// Canonical binary `TransactionMetaData` hex (empty string if not applied).
     pub meta_blob: String,
+    /// Canonical binary `TransactionMetaData` hex for each committed inner `Batch` transaction,
+    /// keyed by uppercase 64-char inner `tx_hash`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inner_metas: BTreeMap<String, String>,
     /// Post-state SLE bytes (uppercase hex, or `None` if deleted) for keys in `expected_post_state`.
     #[serde(default)]
     pub post_state: BTreeMap<String, Option<String>>,
@@ -213,6 +223,39 @@ pub fn eval_builtin_with_view(
         None => Vec::new(),
     };
 
+    let mut inner_metas = BTreeMap::new();
+    if !repro.expected_inner_metas.is_empty() {
+        let mut candidate_ids: Vec<Hash256> = Vec::new();
+        if let Some(raw_txns) = tx_obj.get_array(&sf::RAW_TRANSACTIONS) {
+            for (_w, inner_tx) in raw_txns.iter() {
+                if let Ok(id) = transaction_id(inner_tx) {
+                    if !candidate_ids.contains(&id) {
+                        candidate_ids.push(id);
+                    }
+                }
+            }
+        }
+        for k_hex in repro.expected_inner_metas.keys() {
+            if let Ok(id) = decode_hash256(k_hex) {
+                if !candidate_ids.contains(&id) {
+                    candidate_ids.push(id);
+                }
+            }
+        }
+        for id in candidate_ids {
+            if let Some(leaf) = view
+                .tx_map()
+                .try_get(id.as_bytes())
+                .map_err(|e| PitwallError::TxEngine(e.into()))?
+            {
+                let mut cur: &[u8] = leaf;
+                let _ = read_vl(&mut cur)?;
+                let meta_b = read_vl(&mut cur)?;
+                inner_metas.insert(hex::encode_upper(id.as_bytes()), hex::encode_upper(meta_b));
+            }
+        }
+    }
+
     let mut post_state = BTreeMap::new();
     for k_hex in repro.expected_post_state.keys() {
         let key = decode_hash256(k_hex)?;
@@ -228,6 +271,7 @@ pub fn eval_builtin_with_view(
         ExecResponse {
             ter: actual_ter,
             meta_blob: hex::encode_upper(&actual_meta_bytes),
+            inner_metas,
             post_state,
         },
         view,
@@ -250,7 +294,7 @@ pub fn compare_exec_response(
 
     let expected_meta_bytes = hex::decode(&repro.expected_meta_blob)?;
     let actual_meta_bytes = hex::decode(&actual.meta_blob)?;
-    let meta_matched = actual_meta_bytes == expected_meta_bytes;
+    let mut meta_matched = actual_meta_bytes == expected_meta_bytes;
     if !meta_matched {
         diffs.push(format!(
             "TxMeta binary mismatch: actual_len={} expected_len={}",
@@ -266,6 +310,49 @@ pub fn compare_exec_response(
                 stobject_to_json(&expected_obj),
             ) {
                 diff_json_objects("meta", &aj, &ej, &mut diffs);
+            }
+        }
+    }
+
+    if !repro.expected_inner_metas.is_empty() {
+        for (inner_hash, exp_hex) in &repro.expected_inner_metas {
+            let short = &inner_hash[..12.min(inner_hash.len())];
+            match actual.inner_metas.get(inner_hash) {
+                None => {
+                    meta_matched = false;
+                    diffs.push(format!("Inner Batch tx {short} missing (not committed)"));
+                }
+                Some(act_hex) => {
+                    let exp_b = hex::decode(exp_hex)?;
+                    let act_b = hex::decode(act_hex)?;
+                    if act_b != exp_b {
+                        meta_matched = false;
+                        diffs.push(format!(
+                            "Inner Batch TxMeta mismatch [{short}]: actual_len={} expected_len={}",
+                            act_b.len(),
+                            exp_b.len()
+                        ));
+                        if let (Ok(ao), Ok(eo)) = (deserialize(&act_b), deserialize(&exp_b)) {
+                            if let (Ok(aj), Ok(ej)) =
+                                (stobject_to_json(&ao), stobject_to_json(&eo))
+                            {
+                                diff_json_objects(
+                                    &format!("inner_meta[{short}]"),
+                                    &aj,
+                                    &ej,
+                                    &mut diffs,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for act_hash in actual.inner_metas.keys() {
+            if !repro.expected_inner_metas.contains_key(act_hash) {
+                meta_matched = false;
+                let short = &act_hash[..12.min(act_hash.len())];
+                diffs.push(format!("Unexpected inner Batch tx {short} committed"));
             }
         }
     }
