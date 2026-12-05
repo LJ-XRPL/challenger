@@ -63,7 +63,7 @@ docker run -d \
   --max-clients 500 \
   --max-clients-per-ip 16 \
   --max-connects-per-min 60 \
-  --max-peers 8 \
+  --max-peers 6 \
   --max-proofs-per-min 60 \
   --max-global-proofs-per-min 1200 \
   --max-inflight-proofs 32 \

@@ -2220,7 +2220,8 @@ async fn handle_ws_client(
     let conn_inflight = Arc::new(Semaphore::new(12));
     let mut frame_window: VecDeque<Instant> = VecDeque::with_capacity(64);
     let mut bad_frames: u32 = 0;
-    let mut compact_mode = false;
+    let mut compact_mode = true;
+    slot.set_compact(true);
     let mut last_client_activity = Instant::now();
     let mut ping_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + WS_PING_INTERVAL,
