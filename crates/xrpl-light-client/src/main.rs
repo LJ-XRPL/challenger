@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -641,6 +641,11 @@ struct ClientState {
     started_at: Instant,
     ledger_tx: tokio::sync::broadcast::Sender<wallet_ws::LedgerClosedEvent>,
     last_broadcast_seq: AtomicU32,
+    fee_cache: RwLock<Option<wallet_ws::CachedFeeSettings>>,
+    fee_fetch_lock: Mutex<()>,
+    account_objects_sem: tokio::sync::Semaphore,
+    object_proof_sem: tokio::sync::Semaphore,
+    recent_submits: Mutex<HashMap<[u8; 32], Instant>>,
 }
 
 #[derive(Deserialize)]
@@ -742,6 +747,7 @@ async fn main() {
     };
 
     let (ledger_tx, _) = tokio::sync::broadcast::channel(64);
+    let (account_objects_sem, object_proof_sem) = wallet_ws::new_wallet_semaphores();
     let state = Arc::new(ClientState {
         config: config.clone(),
         overlay,
@@ -758,6 +764,11 @@ async fn main() {
         started_at: Instant::now(),
         ledger_tx,
         last_broadcast_seq: AtomicU32::new(0),
+        fee_cache: RwLock::new(None),
+        fee_fetch_lock: Mutex::new(()),
+        account_objects_sem,
+        object_proof_sem,
+        recent_submits: Mutex::new(HashMap::new()),
     });
 
     // Fetch and cryptographically verify the signed UNL locally.
@@ -802,6 +813,7 @@ async fn main() {
         .route("/", post(rpc_handler))
         .route("/rpc", post(rpc_handler))
         .route("/health", get(health_handler))
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(Arc::clone(&state));
 
     let listener = tokio::net::TcpListener::bind(config.rpc_listen)
@@ -1202,6 +1214,7 @@ async fn maybe_broadcast_quorum_ledger(state: &Arc<ClientState>) {
     if state.ledger_tx.receiver_count() == 0 {
         return;
     }
+    let (fee_base, reserve_base, reserve_inc) = wallet_ws::peek_cached_fee_settings(state).await;
     let event = {
         let v = state.verifier.read().await;
         let Some(h) = v.latest_quorum_header() else {
@@ -1223,9 +1236,9 @@ async fn maybe_broadcast_quorum_ledger(state: &Arc<ClientState>) {
             ledger_hash: hex::encode(h.hash).to_uppercase(),
             close_time: h.close_time,
             validated_ledgers: wallet_ws::validated_ledgers_range(&v),
-            fee_base: 10,
-            reserve_base: 1_000_000,
-            reserve_inc: 200_000,
+            fee_base,
+            reserve_base,
+            reserve_inc,
         }
     };
     let _ = state.ledger_tx.send(event);
@@ -2299,12 +2312,17 @@ async fn handle_server_info(state: &Arc<ClientState>) -> Response {
     let peers = state.overlay.peers().await.len();
     let proposer_status = state.proposer.lock().await.status_json();
     let verifier_status = state.verify_stats.status_json().await;
+    let (base_fee, reserve_base, reserve_inc) = wallet_ws::peek_cached_fee_settings(state).await;
     let v = state.verifier.read().await;
+    let complete_ledgers = wallet_ws::validated_ledgers_range(&v);
     let validated_ledger = v.latest_quorum_header().map(|h| {
         json!({
             "seq": h.ledger_seq,
             "hash": hex::encode(h.hash).to_uppercase(),
             "close_time": h.close_time,
+            "base_fee_xrp": (base_fee as f64) / 1_000_000.0,
+            "reserve_base_xrp": (reserve_base as f64) / 1_000_000.0,
+            "reserve_inc_xrp": (reserve_inc as f64) / 1_000_000.0,
         })
     });
     json_response(
@@ -2313,10 +2331,12 @@ async fn handle_server_info(state: &Arc<ClientState>) -> Response {
             "result": {
                 "status": "success",
                 "info": {
-                    "build_version": "challenger-light-0.1.0",
+                    "build_version": format!("challenger-light-{}", env!("CARGO_PKG_VERSION")),
+                    "complete_ledgers": complete_ledgers,
+                    "load_factor": 1,
                     "network": state.config.network.as_str(),
                     "peers": peers,
-                    "server_state": if validated_ledger.is_some() { "connected" } else { "syncing" },
+                    "server_state": if validated_ledger.is_some() { "full" } else { "syncing" },
                     "trust_model": "zero-trust-local",
                     "unl_validators": v.unl_count(),
                     "quorum_required": v.quorum_required(),
@@ -2491,7 +2511,7 @@ async fn handle_ledger(state: &Arc<ClientState>, param: &Value) -> Response {
 }
 
 async fn handle_account_info(state: &Arc<ClientState>, param: &Value) -> Response {
-    let Some(account) = param.get("account").and_then(Value::as_str) else {
+    let Some(account) = param.get("account").and_then(Value::as_str).map(str::trim) else {
         return rpc_err("invalidParams", "missing 'account' parameter");
     };
     let key = match account_keylet_bytes(account) {
@@ -2718,7 +2738,11 @@ async fn handle_submit(state: &Arc<ClientState>, param: &Value) -> Response {
             "missing 'tx_blob' (hex-encoded signed transaction; sign locally in your wallet)",
         );
     };
-    let raw_tx = match hex::decode(tx_blob_hex.trim()) {
+    let tx_blob_trimmed = tx_blob_hex.trim();
+    if tx_blob_trimmed.len() > 128 * 1024 {
+        return rpc_err("invalidParams", "tx_blob exceeds 64 KiB maximum size");
+    }
+    let raw_tx = match hex::decode(tx_blob_trimmed) {
         Ok(b) if !b.is_empty() => b,
         _ => return rpc_err("invalidParams", "malformed hex 'tx_blob'"),
     };
@@ -2751,13 +2775,45 @@ async fn handle_submit(state: &Arc<ClientState>, param: &Value) -> Response {
         deferred: None,
     };
     let tx_id = tm_tx.transaction_id();
-    let tx_hash_hex = hex::encode(tx_id.as_bytes()).to_uppercase();
+    let tx_id_bytes = *tx_id.as_bytes();
+    let tx_hash_hex = hex::encode(tx_id_bytes).to_uppercase();
     let mut tx_json = match stobject_to_json(&tx_obj) {
         Ok(v) => v,
         Err(e) => return rpc_err("internal", &format!("failed to render tx_json: {e}")),
     };
     if let Some(obj) = tx_json.as_object_mut() {
         obj.insert("hash".to_owned(), json!(tx_hash_hex));
+    }
+
+    // Deduplicate identical tx_hash broadcasts within 30s to protect P2P hub reputation.
+    {
+        let mut recent = state.recent_submits.lock().await;
+        let now = Instant::now();
+        recent.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
+        if recent.contains_key(&tx_id_bytes) {
+            return json_response(
+                StatusCode::OK,
+                json!({
+                    "result": {
+                        "status": "success",
+                        "broadcast": true,
+                        "applied": false,
+                        "accepted": false,
+                        "deduplicated": true,
+                        "engine_result": "terQUEUED",
+                        "engine_result_code": -89,
+                        "engine_result_message": "Transaction already broadcast within the last 30s; verify inclusion via tx proof.",
+                        "tx_hash": tx_hash_hex,
+                        "tx_blob": tx_blob_trimmed.to_uppercase(),
+                        "tx_json": tx_json,
+                    }
+                }),
+            );
+        }
+        if recent.len() >= 1024 {
+            recent.clear();
+        }
+        recent.insert(tx_id_bytes, now);
     }
 
     let peers_sent = state.overlay.broadcast_transaction(tm_tx).await;
@@ -3565,6 +3621,11 @@ mod tests {
             started_at: Instant::now(),
             ledger_tx: tokio::sync::broadcast::channel(16).0,
             last_broadcast_seq: AtomicU32::new(0),
+            fee_cache: RwLock::new(None),
+            fee_fetch_lock: Mutex::new(()),
+            account_objects_sem: tokio::sync::Semaphore::new(4),
+            object_proof_sem: tokio::sync::Semaphore::new(16),
+            recent_submits: Mutex::new(HashMap::new()),
         });
 
         let body_json = |resp: Response| async move {

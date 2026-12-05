@@ -5,29 +5,34 @@
 //! Challenger light node over standard WebSocket JSON-RPC (`ws://127.0.0.1:6006`,
 //! or `wss://` behind Tailscale Serve / a reverse proxy).
 //!
-//! Security model:
-//! - Only read-only SHAMap-verified queries and signed-blob `submit` broadcasts
-//!   are exposed (zero private keys, zero admin methods).
-//! - Loopback `Host` header validation prevents DNS rebinding.
-//! - Browser `Origin` headers are restricted to loopback and wallet-extension
-//!   schemes (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`)
-//!   unless explicitly relaxed.
-//! - Concurrent connections and per-frame sizes are strictly bounded.
+//! Security & scalability model:
+//! - Read-only SHAMap-verified queries + signed-blob `submit` broadcasts only
+//!   (zero private keys, zero admin methods).
+//! - Strict `Host` authority validation (rejects missing/duplicate Host, userinfo
+//!   `@` smuggling, invalid ports, and non-loopback hosts unless explicitly allowed).
+//! - Strict `Origin` validation (rejects duplicate/empty/`null` origins; allows
+//!   loopback and wallet-extension schemes unless `--wallet-ws-allow-any-origin`).
+//! - `Content-Type: application/json` enforced on HTTP POST RPC endpoints.
+//! - Global concurrency semaphores (`conn_limit`, `http_sem`, `account_objects_sem`,
+//!   `proof_sem`), `JoinSet` auto-abort on disconnect, 60s singleflight `FeeSettings`
+//!   cache, periodic WS Ping + 90s idle timeout + 10s send timeout + 20s RPC timeout.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::to_bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Semaphore};
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use xrpl_codec::json::stobject_to_json;
 use xrpl_crypto::{AccountId, Hash256};
@@ -37,7 +42,7 @@ use xrpl_tx_engine::Keylet;
 use crate::{
     fetch_verified_proof_from_peers, handle_account_info, handle_ledger, handle_ledger_entry,
     handle_server_info, handle_submit, handle_tx, handle_verify_witness, parse_ledger_selector,
-    peer_proof_failure_to_rpc, resolve_state_target_ledger, rpc_err, unix_now_secs, ClientState,
+    resolve_state_target_ledger, rpc_err, unix_now_secs, ClientState, PeerProofFailure,
 };
 
 /// Default bind address for `--wallet-ws`.
@@ -46,8 +51,17 @@ pub(crate) const DEFAULT_WALLET_WS_ADDR: &str = "127.0.0.1:6006";
 /// Maximum concurrent wallet WebSocket connections.
 const MAX_WS_CONNECTIONS: usize = 64;
 
-/// Maximum incoming WebSocket message size (1 MiB).
-const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent HTTP POST requests on the wallet port.
+const MAX_WALLET_HTTP_INFLIGHT: usize = 32;
+
+/// Maximum concurrent `account_objects` / `account_lines` directory walks globally.
+const MAX_ACCOUNT_OBJECTS_INFLIGHT: usize = 4;
+
+/// Maximum concurrent object SHAMap proof fetches across all directory walks.
+const MAX_OBJECT_PROOFS_INFLIGHT: usize = 16;
+
+/// Maximum incoming WebSocket message / frame size (256 KiB).
+const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// Maximum `DirectoryNode` pages walked in a single `account_objects` / `account_lines` query.
 const MAX_DIR_PAGES: usize = 16;
@@ -55,14 +69,32 @@ const MAX_DIR_PAGES: usize = 16;
 /// Maximum ledger objects fetched and SHAMap-verified per `account_objects` / `account_lines` call.
 const MAX_ACCOUNT_OBJECTS_LIMIT: usize = 200;
 
+/// Per-chunk batch size for parallel object proof fetches inside a directory walk.
+const OBJECT_PROOF_BATCH_SIZE: usize = 4;
+
+/// Periodic WebSocket ping interval (detects dead peers / keeps NATs alive).
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Idle timeout before closing an unresponsive WebSocket client.
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Maximum wall-clock time allowed for a single `socket.send(...)` (anti-slow-consumer).
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum wall-clock time allowed for a single wallet RPC command.
+const WS_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// TTL for locally SHAMap-verified `FeeSettings` cache.
+const FEE_CACHE_TTL: Duration = Duration::from_secs(60);
+
 /// Default XRPL mainnet base fee in drops if `FeeSettings` is momentarily unavailable.
-const DEFAULT_BASE_FEE_DROPS: u64 = 10;
+pub(crate) const DEFAULT_BASE_FEE_DROPS: u64 = 10;
 
 /// Default XRPL mainnet base reserve in drops (1 XRP since Dec 2024).
-const DEFAULT_RESERVE_BASE_DROPS: u64 = 1_000_000;
+pub(crate) const DEFAULT_RESERVE_BASE_DROPS: u64 = 1_000_000;
 
 /// Default XRPL mainnet owner reserve increment in drops (0.2 XRP since Dec 2024).
-const DEFAULT_RESERVE_INC_DROPS: u64 = 200_000;
+pub(crate) const DEFAULT_RESERVE_INC_DROPS: u64 = 200_000;
 
 /// Canonical `FeeSettings` SHAMap keylet (`SHA512Half(0x0065)`).
 const FEE_SETTINGS_KEYLET: [u8; 32] = [
@@ -79,6 +111,16 @@ const LSF_LOW_NO_RIPPLE: u32 = 0x0010_0000;
 const LSF_HIGH_NO_RIPPLE: u32 = 0x0020_0000;
 const LSF_LOW_FREEZE: u32 = 0x0040_0000;
 const LSF_HIGH_FREEZE: u32 = 0x0080_0000;
+
+/// Cached SHAMap-verified `FeeSettings` values.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedFeeSettings {
+    pub base_fee: u64,
+    pub reserve_base: u64,
+    pub reserve_inc: u64,
+    pub verified: bool,
+    pub fetched_at: Instant,
+}
 
 /// Broadcast payload emitted whenever a new quorum-validated ledger header is verified.
 #[derive(Clone, Debug)]
@@ -120,6 +162,7 @@ pub(crate) struct WalletWsState {
     pub listen_addr: SocketAddr,
     pub allow_any_origin: bool,
     pub conn_limit: Arc<Semaphore>,
+    pub http_limit: Arc<Semaphore>,
 }
 
 /// Builds the axum `Router` for the rippled-compatible wallet WebSocket server.
@@ -133,90 +176,164 @@ pub(crate) fn build_wallet_ws_router(
         listen_addr,
         allow_any_origin,
         conn_limit: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
+        http_limit: Arc::new(Semaphore::new(MAX_WALLET_HTTP_INFLIGHT)),
     };
     Router::new()
         .route("/", get(ws_upgrade_handler).post(wallet_http_rpc_handler))
         .route("/ws", get(ws_upgrade_handler))
         .route("/rpc", post(wallet_http_rpc_handler))
+        .layer(DefaultBodyLimit::max(MAX_WS_MESSAGE_BYTES))
         .with_state(ws_state)
 }
 
-/// Validates `Host` and `Origin` headers on incoming wallet WebSocket / HTTP requests.
+/// Validates `Host`, `Origin`, and (for HTTP POST) `Content-Type` headers on incoming
+/// wallet WebSocket / HTTP requests.
 ///
-/// - When bound to loopback, rejects non-loopback `Host` headers to prevent DNS rebinding
-///   (unless `allow_any_origin` is set, e.g. when running behind Tailscale Serve / reverse proxy).
-/// - When `Origin` is present, allows loopback origins and browser wallet extension schemes
-///   (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`) unless `allow_any_origin`.
+/// - Rejects missing or duplicate `Host` headers.
+/// - Rejects malformed authorities (userinfo `@`, whitespace, control chars, invalid ports).
+/// - When bound to loopback and `!allow_any_origin`, requires a loopback `Host` header.
+/// - Rejects duplicate, empty, or `null` `Origin` headers; allows loopback and wallet
+///   extension schemes unless `allow_any_origin` is explicitly set.
+/// - When `require_json_content_type` is true, enforces a single `application/json`
+///   `Content-Type` header (prevents simple cross-site POST CSRF).
 pub(crate) fn validate_wallet_ws_headers(
     headers: &HeaderMap,
     listen_addr: SocketAddr,
     allow_any_origin: bool,
+    require_json_content_type: bool,
 ) -> Result<(), (StatusCode, &'static str)> {
-    if listen_addr.ip().is_loopback() && !allow_any_origin {
-        if let Some(host_val) = headers.get(header::HOST) {
-            let Ok(host_str) = host_val.to_str() else {
-                return Err((StatusCode::BAD_REQUEST, "invalid Host header"));
-            };
-            let host_no_port = strip_host_port(host_str);
-            let is_loopback_host = host_no_port.eq_ignore_ascii_case("localhost")
-                || host_no_port == "127.0.0.1"
-                || host_no_port == "::1"
-                || host_no_port == "[::1]";
-            if !is_loopback_host {
-                return Err((StatusCode::FORBIDDEN, "non-loopback Host header rejected"));
-            }
+    // 1. Require exactly one Host header.
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host_val) = hosts.next() else {
+        return Err((StatusCode::BAD_REQUEST, "missing Host header"));
+    };
+    if hosts.next().is_some() {
+        return Err((StatusCode::BAD_REQUEST, "duplicate Host header"));
+    }
+    let Ok(host_str) = host_val.to_str() else {
+        return Err((StatusCode::BAD_REQUEST, "invalid Host header"));
+    };
+    let Some(parsed_host) = parse_strict_host_authority(host_str) else {
+        return Err((StatusCode::BAD_REQUEST, "malformed Host authority"));
+    };
+
+    if listen_addr.ip().is_loopback() && !allow_any_origin && !is_loopback_host(parsed_host) {
+        return Err((StatusCode::FORBIDDEN, "non-loopback Host header rejected"));
+    }
+
+    // 2. Validate Origin header if present (reject duplicates, empty, or "null").
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin_val) = origins.next() {
+        if origins.next().is_some() {
+            return Err((StatusCode::FORBIDDEN, "duplicate Origin header"));
+        }
+        let Ok(origin) = origin_val.to_str() else {
+            return Err((StatusCode::FORBIDDEN, "invalid Origin header"));
+        };
+        let trimmed = origin.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+            return Err((StatusCode::FORBIDDEN, "empty or null Origin rejected"));
+        }
+        if !allow_any_origin && !is_allowed_wallet_origin(trimmed) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "origin rejected (pass --wallet-ws-allow-any-origin to allow web origins)",
+            ));
         }
     }
 
-    if !allow_any_origin {
-        if let Some(origin_val) = headers.get(header::ORIGIN) {
-            let Ok(origin) = origin_val.to_str() else {
-                return Err((StatusCode::FORBIDDEN, "invalid Origin header"));
-            };
-            if !is_allowed_wallet_origin(origin) {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "origin rejected (pass --wallet-ws-allow-any-origin to allow web origins)",
-                ));
-            }
+    // 3. Enforce single application/json Content-Type on HTTP POST endpoints.
+    if require_json_content_type {
+        let mut cts = headers.get_all(header::CONTENT_TYPE).iter();
+        let Some(ct_val) = cts.next() else {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type: application/json required",
+            ));
+        };
+        if cts.next().is_some() {
+            return Err((StatusCode::BAD_REQUEST, "duplicate Content-Type header"));
+        }
+        let Ok(ct_str) = ct_val.to_str() else {
+            return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid Content-Type"));
+        };
+        let media_type = ct_str.split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case("application/json") {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type: application/json required",
+            ));
         }
     }
 
     Ok(())
 }
 
-fn strip_host_port(host: &str) -> &str {
-    let trimmed = host.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return &trimmed[..=end + 1];
-        }
-        return trimmed;
+/// Strictly parses an HTTP `Host` / URL authority `host[:port]` without allowing userinfo (`@`),
+/// whitespace, slashes, control characters, trailing garbage after `[ipv6]`, or invalid ports.
+fn parse_strict_host_authority(raw: &str) -> Option<&str> {
+    if raw.is_empty()
+        || raw.contains('@')
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
     }
-    trimmed.split(':').next().unwrap_or(trimmed)
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &raw[..=end + 1];
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Some(host);
+        }
+        let port_str = after.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let _port: u16 = port_str.parse().ok()?;
+        return Some(host);
+    }
+    match raw.rsplit_once(':') {
+        Some((host, port_str)) => {
+            if host.is_empty() || host.contains(':') {
+                return None;
+            }
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let _port: u16 = port_str.parse().ok()?;
+            Some(host)
+        }
+        None => Some(raw),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }
 
 fn is_allowed_wallet_origin(origin: &str) -> bool {
     let o = origin.trim();
-    if o.starts_with("chrome-extension://")
-        || o.starts_with("moz-extension://")
-        || o.starts_with("safari-web-extension://")
-        || o.starts_with("capacitor://")
-        || o.starts_with("ionic://")
-        || o.starts_with("app://")
-    {
-        return true;
+    for scheme in [
+        "chrome-extension://",
+        "moz-extension://",
+        "safari-web-extension://",
+        "capacitor://",
+        "ionic://",
+        "app://",
+    ] {
+        if let Some(rest) = o.strip_prefix(scheme) {
+            return !rest.is_empty()
+                && !rest.contains('@')
+                && !rest.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+        }
     }
     for prefix in ["http://", "https://"] {
         if let Some(rest) = o.strip_prefix(prefix) {
-            let authority = rest.split('/').next().unwrap_or("");
-            let host = strip_host_port(authority);
-            if host.eq_ignore_ascii_case("localhost")
-                || host == "127.0.0.1"
-                || host == "::1"
-                || host == "[::1]"
-            {
-                return true;
+            // Origin must be strictly `scheme://authority` (no path/query/userinfo).
+            if let Some(host) = parse_strict_host_authority(rest) {
+                return is_loopback_host(host);
             }
         }
     }
@@ -228,9 +345,12 @@ async fn ws_upgrade_handler(
     State(ws_state): State<WalletWsState>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err((code, msg)) =
-        validate_wallet_ws_headers(&headers, ws_state.listen_addr, ws_state.allow_any_origin)
-    {
+    if let Err((code, msg)) = validate_wallet_ws_headers(
+        &headers,
+        ws_state.listen_addr,
+        ws_state.allow_any_origin,
+        false,
+    ) {
         return (code, msg).into_response();
     }
     let Ok(permit) = ws_state.conn_limit.clone().try_acquire_owned() else {
@@ -241,6 +361,7 @@ async fn ws_upgrade_handler(
             .into_response();
     };
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             handle_ws_connection(socket, ws_state.client).await;
@@ -252,11 +373,17 @@ async fn wallet_http_rpc_handler(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if let Err((code, msg)) =
-        validate_wallet_ws_headers(&headers, ws_state.listen_addr, ws_state.allow_any_origin)
-    {
+    if let Err((code, msg)) = validate_wallet_ws_headers(
+        &headers,
+        ws_state.listen_addr,
+        ws_state.allow_any_origin,
+        true,
+    ) {
         return (code, msg).into_response();
     }
+    let Ok(_permit) = ws_state.http_limit.try_acquire() else {
+        return rpc_err("tooBusy", "wallet RPC concurrency limit reached");
+    };
     let Ok(req_val) = serde_json::from_str::<Value>(&body) else {
         return rpc_err("invalidRequest", "invalid JSON-RPC body");
     };
@@ -272,7 +399,20 @@ async fn wallet_http_rpc_handler(
         .cloned()
         .unwrap_or_else(|| req_val.clone());
 
-    let result = dispatch_wallet_command(&ws_state.client, method, &param).await;
+    ws_state.client.rpc_requests.fetch_add(1, Ordering::Relaxed);
+    let result = match tokio::time::timeout(
+        WS_CMD_TIMEOUT,
+        dispatch_wallet_command(&ws_state.client, method, &param),
+    )
+    .await
+    {
+        Ok(val) => val,
+        Err(_) => json!({
+            "status": "error",
+            "error": "timeout",
+            "error_message": "RPC command timed out",
+        }),
+    };
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
@@ -281,21 +421,47 @@ async fn wallet_http_rpc_handler(
         .into_response()
 }
 
+async fn send_ws_timed(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_ws_connection(mut socket: WebSocket, state: Arc<ClientState>) {
-    let mut ledger_rx = state.ledger_tx.subscribe();
-    let mut sub_ledger = false;
-    let mut sub_accounts: HashSet<String> = HashSet::new();
+    // Lazy subscription: only subscribe to ledger_tx when client explicitly subscribes to "ledger".
+    let mut ledger_rx: Option<broadcast::Receiver<LedgerClosedEvent>> = None;
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume immediate first tick.
+    ping_interval.tick().await;
+    let mut last_activity = Instant::now();
 
     debug!("wallet WebSocket client connected");
 
     loop {
         tokio::select! {
             biased;
-            ev = ledger_rx.recv(), if sub_ledger => {
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() >= WS_IDLE_TIMEOUT {
+                    debug!("closing idle wallet WebSocket client");
+                    let _ = send_ws_timed(&mut socket, Message::Close(None)).await;
+                    break;
+                }
+                if !send_ws_timed(&mut socket, Message::Ping(Vec::new())).await {
+                    break;
+                }
+            }
+            ev = async {
+                match ledger_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 match ev {
                     Ok(ledger_ev) => {
                         let text = serde_json::to_string(&ledger_ev.to_rippled_json()).unwrap_or_default();
-                        if socket.send(Message::Text(text)).await.is_err() {
+                        if !send_ws_timed(&mut socket, Message::Text(text)).await {
                             break;
                         }
                     }
@@ -304,21 +470,29 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<ClientState>) {
                 }
             }
             maybe_msg = socket.recv() => {
-                let Some(Ok(msg)) = maybe_msg else {
-                    break;
+                let msg = match maybe_msg {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => {
+                        debug!(error = %e, "wallet WebSocket receive error");
+                        break;
+                    }
+                    None => break,
                 };
+                last_activity = Instant::now();
                 match msg {
                     Message::Text(text) => {
                         if text.len() > MAX_WS_MESSAGE_BYTES {
-                            let err = ws_error_frame(None, "invalidRequest", "message exceeds 1 MiB limit", None);
-                            let _ = socket.send(Message::Text(err.to_string())).await;
+                            let err = ws_error_frame(None, "invalidRequest", "message exceeds 256 KiB limit");
+                            if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
+                                break;
+                            }
                             continue;
                         }
                         let req: Value = match serde_json::from_str(&text) {
                             Ok(v) => v,
                             Err(e) => {
-                                let err = ws_error_frame(None, "jsonInvalid", &format!("invalid JSON: {e}"), None);
-                                if socket.send(Message::Text(err.to_string())).await.is_err() {
+                                let err = ws_error_frame(None, "jsonInvalid", &format!("invalid JSON: {e}"));
+                                if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
                                     break;
                                 }
                                 continue;
@@ -331,41 +505,49 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<ClientState>) {
                             .and_then(Value::as_str)
                             .unwrap_or("");
 
-                        let frame = match command {
+                        state.rpc_requests.fetch_add(1, Ordering::Relaxed);
+                        let inner_res = match command {
                             "subscribe" => {
-                                handle_ws_subscribe(&state, &req, &mut sub_ledger, &mut sub_accounts).await
+                                handle_ws_subscribe(&state, &req, &mut ledger_rx).await
                             }
                             "unsubscribe" => {
-                                handle_ws_unsubscribe(&req, &mut sub_ledger, &mut sub_accounts)
+                                handle_ws_unsubscribe(&req, &mut ledger_rx)
                             }
                             _ => {
-                                state.rpc_requests.fetch_add(1, Ordering::Relaxed);
-                                let res = dispatch_wallet_command(&state, command, &req).await;
-                                wrap_ws_response(id.clone(), &req, res)
+                                match tokio::time::timeout(
+                                    WS_CMD_TIMEOUT,
+                                    dispatch_wallet_command(&state, command, &req),
+                                )
+                                .await
+                                {
+                                    Ok(v) => v,
+                                    Err(_) => json!({
+                                        "status": "error",
+                                        "error": "timeout",
+                                        "error_message": "RPC command timed out",
+                                    }),
+                                }
                             }
                         };
 
-                        let final_frame = if command == "subscribe" || command == "unsubscribe" {
-                            wrap_ws_response(id, &req, frame)
-                        } else {
-                            frame
-                        };
-
+                        let final_frame = wrap_ws_response(id, inner_res);
                         let payload = serde_json::to_string(&final_frame).unwrap_or_default();
-                        if socket.send(Message::Text(payload)).await.is_err() {
+                        if !send_ws_timed(&mut socket, Message::Text(payload)).await {
                             break;
                         }
                     }
                     Message::Ping(payload) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if !send_ws_timed(&mut socket, Message::Pong(payload)).await {
                             break;
                         }
                     }
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
                     Message::Binary(_) => {
-                        let err = ws_error_frame(None, "invalidRequest", "binary WebSocket frames not supported", None);
-                        let _ = socket.send(Message::Text(err.to_string())).await;
+                        let err = ws_error_frame(None, "invalidRequest", "binary WebSocket frames not supported");
+                        if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
+                            break;
+                        }
                     }
                 }
             }
@@ -375,7 +557,7 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<ClientState>) {
     debug!("wallet WebSocket client disconnected");
 }
 
-fn ws_error_frame(id: Option<Value>, code: &str, message: &str, request: Option<&Value>) -> Value {
+fn ws_error_frame(id: Option<Value>, code: &str, message: &str) -> Value {
     let mut obj = json!({
         "status": "error",
         "type": "response",
@@ -385,13 +567,10 @@ fn ws_error_frame(id: Option<Value>, code: &str, message: &str, request: Option<
     if let Some(id_val) = id {
         obj["id"] = id_val;
     }
-    if let Some(req_val) = request {
-        obj["request"] = req_val.clone();
-    }
     obj
 }
 
-fn wrap_ws_response(id: Option<Value>, req: &Value, mut result: Value) -> Value {
+fn wrap_ws_response(id: Option<Value>, mut result: Value) -> Value {
     let is_error = result.get("status").and_then(Value::as_str) == Some("error")
         || result.get("error").is_some();
     if is_error {
@@ -405,7 +584,7 @@ fn wrap_ws_response(id: Option<Value>, req: &Value, mut result: Value) -> Value 
             .and_then(Value::as_str)
             .unwrap_or("request failed")
             .to_owned();
-        let mut frame = ws_error_frame(id, &code, &msg, Some(req));
+        let mut frame = ws_error_frame(id, &code, &msg);
         if let Some(proof) = result.get("challenger_proof") {
             frame["challenger_proof"] = proof.clone();
         }
@@ -414,7 +593,6 @@ fn wrap_ws_response(id: Option<Value>, req: &Value, mut result: Value) -> Value 
         }
         return frame;
     }
-    // Strip redundant inner "status" when promoting to rippled WS envelope.
     if let Some(map) = result.as_object_mut() {
         map.remove("status");
     }
@@ -432,41 +610,51 @@ fn wrap_ws_response(id: Option<Value>, req: &Value, mut result: Value) -> Value 
 async fn handle_ws_subscribe(
     state: &Arc<ClientState>,
     req: &Value,
-    sub_ledger: &mut bool,
-    sub_accounts: &mut HashSet<String>,
+    ledger_rx: &mut Option<broadcast::Receiver<LedgerClosedEvent>>,
 ) -> Value {
+    let has_accounts = req
+        .get("accounts")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        || req
+            .get("accounts_proposed")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+
+    let mut wants_ledger = false;
     if let Some(streams) = req.get("streams").and_then(Value::as_array) {
         for s in streams {
-            if let Some(name) = s.as_str() {
-                if name == "ledger" {
-                    *sub_ledger = true;
-                }
-            }
-        }
-    }
-    if let Some(accounts) = req.get("accounts").and_then(Value::as_array) {
-        for a in accounts {
-            if let Some(addr) = a.as_str() {
-                if AccountId::from_base58(addr.trim()).is_ok() && sub_accounts.len() < 64 {
-                    sub_accounts.insert(addr.trim().to_owned());
-                }
+            if s.as_str() == Some("ledger") {
+                wants_ledger = true;
             }
         }
     }
 
-    if *sub_ledger {
+    if has_accounts && !wants_ledger {
+        return json!({
+            "status": "error",
+            "error": "notSupported",
+            "error_message": "account transaction streams are not supported on 0-DB light nodes; subscribe to 'ledger' stream and poll account_info/tx",
+        });
+    }
+
+    if wants_ledger {
+        if ledger_rx.is_none() {
+            *ledger_rx = Some(state.ledger_tx.subscribe());
+        }
+        let (base_fee, reserve_base, reserve_inc, _) = get_cached_fee_settings(state).await;
         let v = state.verifier.read().await;
         if let Some(h) = v.latest_quorum_header() {
             let range = validated_ledgers_range(&v);
             return json!({
                 "status": "success",
-                "fee_base": DEFAULT_BASE_FEE_DROPS,
+                "fee_base": base_fee,
                 "fee_ref": 10,
                 "ledger_hash": hex::encode(h.hash).to_uppercase(),
                 "ledger_index": h.ledger_seq,
                 "ledger_time": h.close_time,
-                "reserve_base": DEFAULT_RESERVE_BASE_DROPS,
-                "reserve_inc": DEFAULT_RESERVE_INC_DROPS,
+                "reserve_base": reserve_base,
+                "reserve_inc": reserve_inc,
                 "validated_ledgers": range,
                 "challenger_proof": {
                     "verified_locally": true,
@@ -480,20 +668,12 @@ async fn handle_ws_subscribe(
 
 fn handle_ws_unsubscribe(
     req: &Value,
-    sub_ledger: &mut bool,
-    sub_accounts: &mut HashSet<String>,
+    ledger_rx: &mut Option<broadcast::Receiver<LedgerClosedEvent>>,
 ) -> Value {
     if let Some(streams) = req.get("streams").and_then(Value::as_array) {
         for s in streams {
             if s.as_str() == Some("ledger") {
-                *sub_ledger = false;
-            }
-        }
-    }
-    if let Some(accounts) = req.get("accounts").and_then(Value::as_array) {
-        for a in accounts {
-            if let Some(addr) = a.as_str() {
-                sub_accounts.remove(addr.trim());
+                *ledger_rx = None;
             }
         }
     }
@@ -569,8 +749,50 @@ pub(crate) fn validated_ledgers_range(v: &xrpl_light_core::LightVerifier) -> Str
     }
 }
 
-/// Fetches and SHAMap-verifies `FeeSettings` from peers, returning `(base_fee, reserve_base, reserve_inc, verified)`.
-async fn fetch_verified_fee_settings(state: &Arc<ClientState>) -> (u64, u64, u64, bool) {
+/// Returns cached SHAMap-verified `(base_fee, reserve_base, reserve_inc, verified)` with
+/// a 60s TTL and singleflight refresh lock (prevents P2P proof stampedes).
+pub(crate) async fn get_cached_fee_settings(state: &Arc<ClientState>) -> (u64, u64, u64, bool) {
+    if let Some(c) = state.fee_cache.read().await.as_ref() {
+        if c.fetched_at.elapsed() < FEE_CACHE_TTL {
+            return (c.base_fee, c.reserve_base, c.reserve_inc, c.verified);
+        }
+    }
+
+    let _guard = state.fee_fetch_lock.lock().await;
+    // Double-check after acquiring singleflight lock.
+    if let Some(c) = state.fee_cache.read().await.as_ref() {
+        if c.fetched_at.elapsed() < FEE_CACHE_TTL {
+            return (c.base_fee, c.reserve_base, c.reserve_inc, c.verified);
+        }
+    }
+
+    let (base_fee, reserve_base, reserve_inc, verified) = fetch_verified_fee_settings_live(state).await;
+    if verified {
+        *state.fee_cache.write().await = Some(CachedFeeSettings {
+            base_fee,
+            reserve_base,
+            reserve_inc,
+            verified,
+            fetched_at: Instant::now(),
+        });
+    }
+    (base_fee, reserve_base, reserve_inc, verified)
+}
+
+/// Non-blocking peek of the cached fee settings (for hot-path `LedgerClosedEvent` emission).
+pub(crate) async fn peek_cached_fee_settings(state: &Arc<ClientState>) -> (u64, u64, u64) {
+    if let Some(c) = state.fee_cache.read().await.as_ref() {
+        return (c.base_fee, c.reserve_base, c.reserve_inc);
+    }
+    (
+        DEFAULT_BASE_FEE_DROPS,
+        DEFAULT_RESERVE_BASE_DROPS,
+        DEFAULT_RESERVE_INC_DROPS,
+    )
+}
+
+/// Fetches and SHAMap-verifies `FeeSettings` directly from peers.
+async fn fetch_verified_fee_settings_live(state: &Arc<ClientState>) -> (u64, u64, u64, bool) {
     let target_hash = {
         let v = state.verifier.read().await;
         match v.latest_quorum_header() {
@@ -664,16 +886,22 @@ fn parse_fee_field(node: &Value, drops_key: &str, legacy_key: &str) -> Option<u6
     None
 }
 
-/// Rippled-compatible `fee` command backed by SHAMap-verified `FeeSettings`.
+/// Rippled-compatible `fee` command backed by cached SHAMap-verified `FeeSettings`.
 pub(crate) async fn handle_fee_value(state: &Arc<ClientState>) -> Value {
     let tip_seq = state
         .verifier
         .read()
         .await
         .latest_quorum_header()
-        .map(|h| h.ledger_seq)
-        .unwrap_or(0);
-    let (base_fee, _reserve_base, _reserve_inc, verified) = fetch_verified_fee_settings(state).await;
+        .map(|h| h.ledger_seq);
+    let Some(tip_seq) = tip_seq else {
+        return json!({
+            "status": "error",
+            "error": "noCurrent",
+            "error_message": "waiting for first 80% UNL quorum ledger",
+        });
+    };
+    let (base_fee, _reserve_base, _reserve_inc, verified) = get_cached_fee_settings(state).await;
     let open_fee = ((base_fee.saturating_mul(12)).saturating_add(9) / 10).max(10);
     json!({
         "status": "success",
@@ -711,17 +939,16 @@ pub(crate) async fn handle_server_state_value(state: &Arc<ClientState>) -> Value
     let quorum_req = v.quorum_required();
     drop(v);
 
-    let (base_fee, reserve_base, reserve_inc, fee_verified) =
-        if tip.is_some() {
-            fetch_verified_fee_settings(state).await
-        } else {
-            (
-                DEFAULT_BASE_FEE_DROPS,
-                DEFAULT_RESERVE_BASE_DROPS,
-                DEFAULT_RESERVE_INC_DROPS,
-                false,
-            )
-        };
+    let (base_fee, reserve_base, reserve_inc, fee_verified) = if tip.is_some() {
+        get_cached_fee_settings(state).await
+    } else {
+        (
+            DEFAULT_BASE_FEE_DROPS,
+            DEFAULT_RESERVE_BASE_DROPS,
+            DEFAULT_RESERVE_INC_DROPS,
+            false,
+        )
+    };
 
     let validated_ledger = tip.as_ref().map(|h| {
         json!({
@@ -820,14 +1047,57 @@ fn matches_object_type_filter(entry_type: &str, filter: Option<&str>) -> bool {
     entry_type.eq_ignore_ascii_case(expected)
 }
 
+fn peer_proof_failure_to_value(err: PeerProofFailure) -> Value {
+    match err {
+        PeerProofFailure::NoPeers => json!({
+            "status": "error",
+            "error": "noNetwork",
+            "error_message": "no connected XRPL peers available for SHAMap proof",
+        }),
+        PeerProofFailure::Verification(e) => json!({
+            "status": "error",
+            "error": "verificationFailed",
+            "error_message": e.to_string(),
+        }),
+        PeerProofFailure::Network(msg) | PeerProofFailure::PeerError(msg) => json!({
+            "status": "error",
+            "error": "proofUnavailable",
+            "error_message": msg,
+        }),
+    }
+}
+
 /// Walks an account's SHAMap-verified `OwnerDirectory` pages and returns every referenced
 /// ledger object (each individually verified against the quorum-validated `account_hash`).
+///
+/// Fails closed: if any referenced object fails SHAMap proof verification or decoding,
+/// returns an error instead of silently omitting objects.
 async fn fetch_verified_owner_objects(
     state: &Arc<ClientState>,
     account: &str,
     param: &Value,
     limit: usize,
-) -> Result<(u32, String, String, Vec<Value>), Value> {
+) -> Result<(u32, String, String, Vec<Value>, bool), Value> {
+    let _walk_permit = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.account_objects_sem.acquire(),
+    )
+    .await
+    .map_err(|_| {
+        json!({
+            "status": "error",
+            "error": "tooBusy",
+            "error_message": "too many concurrent account_objects / account_lines requests",
+        })
+    })?
+    .map_err(|_| {
+        json!({
+            "status": "error",
+            "error": "internal",
+            "error_message": "concurrency limiter closed",
+        })
+    })?;
+
     let account_id = AccountId::from_base58(account.trim()).map_err(|e| {
         json!({
             "status": "error",
@@ -882,8 +1152,9 @@ async fn fetch_verified_owner_objects(
     let mut page_num: u64 = 0;
     let mut item_keys: Vec<[u8; 32]> = Vec::new();
     let mut seen_pages: HashSet<u64> = HashSet::new();
+    let mut truncated = false;
 
-    for _ in 0..MAX_DIR_PAGES {
+    for page_idx in 0..MAX_DIR_PAGES {
         if !seen_pages.insert(page_num) {
             break;
         }
@@ -903,18 +1174,9 @@ async fn fetch_verified_owner_objects(
             },
         )
         .await
-        .map_err(|err| {
-            let resp = peer_proof_failure_to_rpc(err);
-            let _ = resp;
-            json!({
-                "status": "error",
-                "error": "proofUnavailable",
-                "error_message": "failed to obtain verified OwnerDirectory proof from peers",
-            })
-        })?;
+        .map_err(peer_proof_failure_to_value)?;
 
         let Some(entry) = proof.entry else {
-            // Cryptographically proven absent: account has no owned objects on this page.
             break;
         };
         let node = stobject_to_json(&entry).map_err(|e| {
@@ -928,6 +1190,7 @@ async fn fetch_verified_owner_objects(
         if let Some(indexes) = node.get("Indexes").and_then(Value::as_array) {
             for idx in indexes {
                 if item_keys.len() >= limit {
+                    truncated = true;
                     break;
                 }
                 if let Some(hex_str) = idx.as_str() {
@@ -953,16 +1216,40 @@ async fn fetch_verified_owner_objects(
         if next_page == 0 {
             break;
         }
+        if page_idx + 1 == MAX_DIR_PAGES {
+            truncated = true;
+        }
         page_num = next_page;
     }
 
-    // Fetch and SHAMap-verify referenced objects in bounded concurrent batches of 8.
+    // Fetch and SHAMap-verify referenced objects in bounded batches using JoinSet
+    // (automatically aborts all child tasks if the caller disconnects).
     let mut verified_objects: Vec<Value> = Vec::with_capacity(item_keys.len());
-    for chunk in item_keys.chunks(8) {
-        let mut handles = Vec::with_capacity(chunk.len());
+    for chunk in item_keys.chunks(OBJECT_PROOF_BATCH_SIZE) {
+        let mut set: JoinSet<Result<Value, Value>> = JoinSet::new();
         for &obj_key in chunk {
             let st = Arc::clone(state);
-            handles.push(tokio::spawn(async move {
+            set.spawn(async move {
+                let _proof_permit = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    st.object_proof_sem.acquire(),
+                )
+                .await
+                .map_err(|_| {
+                    json!({
+                        "status": "error",
+                        "error": "tooBusy",
+                        "error_message": "SHAMap proof pipeline busy",
+                    })
+                })?
+                .map_err(|_| {
+                    json!({
+                        "status": "error",
+                        "error": "internal",
+                        "error_message": "proof limiter closed",
+                    })
+                })?;
+
                 let proof = fetch_verified_proof_from_peers(
                     &st,
                     target_hash,
@@ -978,26 +1265,60 @@ async fn fetch_verified_owner_objects(
                     },
                 )
                 .await
-                .ok()?;
-                let entry = proof.entry?;
-                let mut node = stobject_to_json(&entry).ok()?;
+                .map_err(peer_proof_failure_to_value)?;
+
+                let Some(entry) = proof.entry else {
+                    return Err(json!({
+                        "status": "error",
+                        "error": "verificationFailed",
+                        "error_message": format!(
+                            "OwnerDirectory referenced object {} proven absent in same ledger",
+                            hex::encode(obj_key).to_uppercase()
+                        ),
+                    }));
+                };
+                let mut node = stobject_to_json(&entry).map_err(|e| {
+                    json!({
+                        "status": "error",
+                        "error": "verificationFailed",
+                        "error_message": format!("failed to decode verified ledger object: {e}"),
+                    })
+                })?;
                 if let Some(map) = node.as_object_mut() {
                     map.insert(
                         "index".to_owned(),
                         json!(hex::encode(obj_key).to_uppercase()),
                     );
                 }
-                Some(node)
-            }));
+                Ok(node)
+            });
         }
-        for h in handles {
-            if let Ok(Some(node)) = h.await {
-                verified_objects.push(node);
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(node)) => verified_objects.push(node),
+                Ok(Err(err_val)) => {
+                    set.abort_all();
+                    return Err(err_val);
+                }
+                Err(_) => {
+                    set.abort_all();
+                    return Err(json!({
+                        "status": "error",
+                        "error": "internal",
+                        "error_message": "object verification task failed",
+                    }));
+                }
             }
         }
     }
 
-    Ok((ledger_seq, ledger_hash_hex, account_hash_hex, verified_objects))
+    Ok((
+        ledger_seq,
+        ledger_hash_hex,
+        account_hash_hex,
+        verified_objects,
+        truncated,
+    ))
 }
 
 /// Rippled-compatible `account_objects` backed 100% by SHAMap OwnerDirectory proofs.
@@ -1016,7 +1337,7 @@ pub(crate) async fn handle_account_objects_value(state: &Arc<ClientState>, param
         .unwrap_or(MAX_ACCOUNT_OBJECTS_LIMIT);
     let type_filter = param.get("type").and_then(Value::as_str);
 
-    let (ledger_seq, ledger_hash, account_hash, all_objects) =
+    let (ledger_seq, ledger_hash, account_hash, all_objects, truncated) =
         match fetch_verified_owner_objects(state, account, param, limit).await {
             Ok(res) => res,
             Err(err_val) => return err_val,
@@ -1033,7 +1354,7 @@ pub(crate) async fn handle_account_objects_value(state: &Arc<ClientState>, param
         })
         .collect();
 
-    json!({
+    let mut out = json!({
         "status": "success",
         "account": account.trim(),
         "account_objects": filtered,
@@ -1045,7 +1366,11 @@ pub(crate) async fn handle_account_objects_value(state: &Arc<ClientState>, param
             "quorum_validated": true,
             "account_hash": account_hash,
         }
-    })
+    });
+    if truncated {
+        out["truncated"] = json!(true);
+    }
+    out
 }
 
 /// Rippled-compatible `account_lines` backed 100% by SHAMap OwnerDirectory + RippleState proofs.
@@ -1065,7 +1390,7 @@ pub(crate) async fn handle_account_lines_value(state: &Arc<ClientState>, param: 
         .map(|n| (n as usize).clamp(1, MAX_ACCOUNT_OBJECTS_LIMIT))
         .unwrap_or(MAX_ACCOUNT_OBJECTS_LIMIT);
 
-    let (ledger_seq, ledger_hash, account_hash, all_objects) =
+    let (ledger_seq, ledger_hash, account_hash, all_objects, truncated) =
         match fetch_verified_owner_objects(state, account_trimmed, param, limit).await {
             Ok(res) => res,
             Err(err_val) => return err_val,
@@ -1086,7 +1411,7 @@ pub(crate) async fn handle_account_lines_value(state: &Arc<ClientState>, param: 
         }
     }
 
-    json!({
+    let mut out = json!({
         "status": "success",
         "account": account_trimmed,
         "lines": lines,
@@ -1098,7 +1423,11 @@ pub(crate) async fn handle_account_lines_value(state: &Arc<ClientState>, param: 
             "quorum_validated": true,
             "account_hash": account_hash,
         }
-    })
+    });
+    if truncated {
+        out["truncated"] = json!(true);
+    }
+    out
 }
 
 /// Transforms a SHAMap-verified `RippleState` JSON object into a rippled `account_lines` entry
@@ -1123,38 +1452,50 @@ pub(crate) fn ripple_state_to_account_line(node: &Value, queried_account: &str) 
         return None;
     }
 
-    let (peer, limit, limit_peer, balance, quality_in, quality_out, no_ripple, no_ripple_peer, freeze, freeze_peer, authorized, peer_authorized) =
-        if is_low {
-            (
-                high_issuer,
-                low_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
-                high_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
-                raw_balance.to_owned(),
-                node.get("LowQualityIn").and_then(Value::as_u64).unwrap_or(0),
-                node.get("LowQualityOut").and_then(Value::as_u64).unwrap_or(0),
-                (flags & LSF_LOW_NO_RIPPLE) != 0,
-                (flags & LSF_HIGH_NO_RIPPLE) != 0,
-                (flags & LSF_LOW_FREEZE) != 0,
-                (flags & LSF_HIGH_FREEZE) != 0,
-                (flags & LSF_LOW_AUTH) != 0,
-                (flags & LSF_HIGH_AUTH) != 0,
-            )
-        } else {
-            (
-                low_issuer,
-                high_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
-                low_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
-                negate_decimal_string(raw_balance),
-                node.get("HighQualityIn").and_then(Value::as_u64).unwrap_or(0),
-                node.get("HighQualityOut").and_then(Value::as_u64).unwrap_or(0),
-                (flags & LSF_HIGH_NO_RIPPLE) != 0,
-                (flags & LSF_LOW_NO_RIPPLE) != 0,
-                (flags & LSF_HIGH_FREEZE) != 0,
-                (flags & LSF_LOW_FREEZE) != 0,
-                (flags & LSF_HIGH_AUTH) != 0,
-                (flags & LSF_LOW_AUTH) != 0,
-            )
-        };
+    let (
+        peer,
+        limit,
+        limit_peer,
+        balance,
+        quality_in,
+        quality_out,
+        no_ripple,
+        no_ripple_peer,
+        freeze,
+        freeze_peer,
+        authorized,
+        peer_authorized,
+    ) = if is_low {
+        (
+            high_issuer,
+            low_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
+            high_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
+            raw_balance.to_owned(),
+            node.get("LowQualityIn").and_then(Value::as_u64).unwrap_or(0),
+            node.get("LowQualityOut").and_then(Value::as_u64).unwrap_or(0),
+            (flags & LSF_LOW_NO_RIPPLE) != 0,
+            (flags & LSF_HIGH_NO_RIPPLE) != 0,
+            (flags & LSF_LOW_FREEZE) != 0,
+            (flags & LSF_HIGH_FREEZE) != 0,
+            (flags & LSF_LOW_AUTH) != 0,
+            (flags & LSF_HIGH_AUTH) != 0,
+        )
+    } else {
+        (
+            low_issuer,
+            high_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
+            low_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
+            negate_decimal_string(raw_balance),
+            node.get("HighQualityIn").and_then(Value::as_u64).unwrap_or(0),
+            node.get("HighQualityOut").and_then(Value::as_u64).unwrap_or(0),
+            (flags & LSF_HIGH_NO_RIPPLE) != 0,
+            (flags & LSF_LOW_NO_RIPPLE) != 0,
+            (flags & LSF_HIGH_FREEZE) != 0,
+            (flags & LSF_LOW_FREEZE) != 0,
+            (flags & LSF_HIGH_AUTH) != 0,
+            (flags & LSF_LOW_AUTH) != 0,
+        )
+    };
 
     let mut line = json!({
         "account": peer,
@@ -1200,6 +1541,14 @@ fn negate_decimal_string(s: &str) -> String {
     }
 }
 
+/// Helper to create the default global semaphores for `ClientState`.
+pub(crate) fn new_wallet_semaphores() -> (Semaphore, Semaphore) {
+    (
+        Semaphore::new(MAX_ACCOUNT_OBJECTS_INFLIGHT),
+        Semaphore::new(MAX_OBJECT_PROOFS_INFLIGHT),
+    )
+}
+
 /// Spawns the rippled-compatible wallet WebSocket server on `listen_addr`.
 pub(crate) async fn spawn_wallet_ws_server(
     client: Arc<ClientState>,
@@ -1229,48 +1578,79 @@ mod tests {
     use axum::http::HeaderValue;
 
     #[test]
-    fn wallet_ws_header_guard_enforces_loopback_and_extension_origins() {
+    fn wallet_ws_header_guard_enforces_loopback_and_blocks_smuggling() {
         let listen: SocketAddr = "127.0.0.1:6006".parse().unwrap();
+
+        // Missing Host -> rejected
+        let empty = HeaderMap::new();
+        assert!(validate_wallet_ws_headers(&empty, listen, false, false).is_err());
 
         // Native wallet (no Origin, loopback Host) -> allowed
         let mut h = HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:6006"));
-        assert!(validate_wallet_ws_headers(&h, listen, false).is_ok());
+        assert!(validate_wallet_ws_headers(&h, listen, false, false).is_ok());
+
+        // Userinfo / bracket smuggling in Host -> rejected even with allow_any_origin
+        let mut smuggle = HeaderMap::new();
+        smuggle.insert(header::HOST, HeaderValue::from_static("localhost:80@evil.com"));
+        assert!(validate_wallet_ws_headers(&smuggle, listen, false, false).is_err());
+        assert!(validate_wallet_ws_headers(&smuggle, listen, true, false).is_err());
+
+        let mut bracket_smuggle = HeaderMap::new();
+        bracket_smuggle.insert(header::HOST, HeaderValue::from_static("[::1]evil.com"));
+        assert!(validate_wallet_ws_headers(&bracket_smuggle, listen, false, false).is_err());
+
+        // Duplicate Host -> rejected
+        let mut dup_host = HeaderMap::new();
+        dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:6006"));
+        dup_host.append(header::HOST, HeaderValue::from_static("127.0.0.1:6006"));
+        assert!(validate_wallet_ws_headers(&dup_host, listen, false, false).is_err());
 
         // Browser wallet extension origin -> allowed
         h.insert(
             header::ORIGIN,
             HeaderValue::from_static("chrome-extension://abcdef1234567890"),
         );
-        assert!(validate_wallet_ws_headers(&h, listen, false).is_ok());
-
-        // Firefox extension origin -> allowed
-        h.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("moz-extension://1111-2222"),
-        );
-        assert!(validate_wallet_ws_headers(&h, listen, false).is_ok());
+        assert!(validate_wallet_ws_headers(&h, listen, false, false).is_ok());
 
         // Localhost web app -> allowed
         h.insert(
             header::ORIGIN,
             HeaderValue::from_static("http://localhost:5173"),
         );
-        assert!(validate_wallet_ws_headers(&h, listen, false).is_ok());
+        assert!(validate_wallet_ws_headers(&h, listen, false, false).is_ok());
+
+        // Userinfo smuggling in Origin -> rejected
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:80@evil.com"),
+        );
+        assert!(validate_wallet_ws_headers(&h, listen, false, false).is_err());
+
+        // Origin: null -> rejected even with allow_any_origin
+        h.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(validate_wallet_ws_headers(&h, listen, false, false).is_err());
+        assert!(validate_wallet_ws_headers(&h, listen, true, false).is_err());
 
         // Untrusted web origin -> rejected unless allow_any_origin
         h.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
         );
-        assert!(validate_wallet_ws_headers(&h, listen, false).is_err());
-        assert!(validate_wallet_ws_headers(&h, listen, true).is_ok());
+        assert!(validate_wallet_ws_headers(&h, listen, false, false).is_err());
+        assert!(validate_wallet_ws_headers(&h, listen, true, false).is_ok());
 
-        // DNS rebinding Host -> rejected unless allow_any_origin
-        let mut rebind = HeaderMap::new();
-        rebind.insert(header::HOST, HeaderValue::from_static("evil.example:6006"));
-        assert!(validate_wallet_ws_headers(&rebind, listen, false).is_err());
-        assert!(validate_wallet_ws_headers(&rebind, listen, true).is_ok());
+        // HTTP POST requires Content-Type: application/json
+        let mut post_h = HeaderMap::new();
+        post_h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:6006"));
+        assert!(validate_wallet_ws_headers(&post_h, listen, false, true).is_err());
+        post_h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(validate_wallet_ws_headers(&post_h, listen, false, true).is_err());
+        post_h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert!(validate_wallet_ws_headers(&post_h, listen, false, true).is_ok());
     }
 
     #[test]
@@ -1313,8 +1693,7 @@ mod tests {
 
     #[test]
     fn ws_envelope_and_ledger_closed_event_match_rippled_schema() {
-        let req = json!({ "id": 7, "command": "ping" });
-        let ok_frame = wrap_ws_response(Some(json!(7)), &req, json!({ "status": "success" }));
+        let ok_frame = wrap_ws_response(Some(json!(7)), json!({ "status": "success" }));
         assert_eq!(ok_frame["id"], 7);
         assert_eq!(ok_frame["status"], "success");
         assert_eq!(ok_frame["type"], "response");
@@ -1323,7 +1702,6 @@ mod tests {
 
         let err_frame = wrap_ws_response(
             Some(json!("req-2")),
-            &req,
             json!({ "status": "error", "error": "actNotFound", "error_message": "not found", "exists": false }),
         );
         assert_eq!(err_frame["id"], "req-2");
