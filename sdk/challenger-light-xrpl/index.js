@@ -1355,3 +1355,196 @@ export async function createEmbeddedClient(options = {}) {
   await client.connect();
   return client;
 }
+
+/**
+ * Default public bootstrap manifest URL. Pass `options.networkUrl` or `options.networkUrls`
+ * to override or migrate seamlessly across domains.
+ */
+export const DEFAULT_NETWORK_URL = "https://challenger.lukejudges.com/network.json";
+
+const DEFAULT_FALLBACK_RELAYS = [
+  {
+    id: "eu-hetzner-primary",
+    url: "https://light.lukejudges.com",
+    ws_url: "wss://light.lukejudges.com/ws",
+    ready_url: "https://light.lukejudges.com/ready",
+    kind: "relay",
+    region: "eu-central",
+    tier: "free",
+    healthy: true,
+  },
+];
+
+/**
+ * Fetches the public Challenger network manifest (`/network.json`) and races the top
+ * candidate nodes directly from the user's device, returning them sorted fastest-first.
+ *
+ * Options:
+ *   - `networkUrl`: primary manifest URL (default: `DEFAULT_NETWORK_URL`)
+ *   - `networkUrls`: ordered fallback list of manifest URLs (ideal for domain migrations)
+ *   - `maxRace`: number of top candidates to race in parallel (default: 3)
+ *   - `probeTimeoutMs`: per-node readiness probe timeout in ms (default: 2500)
+ *   - `tier`: optional filter (`"free"` | `"x402"`)
+ *   - `fetch`: optional custom `fetch` implementation
+ */
+export async function discoverBestNodes(options = {}) {
+  const fetchImpl = options.fetch || globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    throw new Error("Global fetch is unavailable; pass options.fetch");
+  }
+  const urls = Array.isArray(options.networkUrls) && options.networkUrls.length > 0
+    ? options.networkUrls
+    : [options.networkUrl || DEFAULT_NETWORK_URL];
+  const probeTimeoutMs = options.probeTimeoutMs || 2500;
+  const maxRace = Math.max(1, Math.min(8, Number(options.maxRace) || 3));
+
+  let manifest = null;
+  for (const url of urls) {
+    try {
+      const sig =
+        typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(5000)
+          : undefined;
+      const resp = await fetchImpl(url, { signal: sig });
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      if (data && Array.isArray(data.nodes) && data.nodes.length > 0) {
+        manifest = data;
+        break;
+      }
+    } catch {
+      // Try next bootstrap URL
+    }
+  }
+
+  let candidates = (manifest?.nodes || DEFAULT_FALLBACK_RELAYS).filter(
+    (n) => n && typeof n.url === "string" && n.healthy !== false
+  );
+  if (options.tier) {
+    candidates = candidates.filter((n) => n.tier === options.tier);
+  }
+  if (candidates.length === 0) {
+    candidates = [...DEFAULT_FALLBACK_RELAYS];
+  }
+
+  const toRace = candidates.slice(0, maxRace);
+  const rest = candidates.slice(maxRace).map((node) => ({
+    ...node,
+    reachable: null,
+    rttMs: Infinity,
+  }));
+
+  const probed = await Promise.all(
+    toRace.map(async (node) => {
+      const readyUrl = node.ready_url || `${node.url.replace(/\/+$/, "")}/ready`;
+      const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      try {
+        const sig =
+          typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(probeTimeoutMs)
+            : undefined;
+        const resp = await fetchImpl(readyUrl, { signal: sig });
+        const rttMs = Math.round(
+          (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0
+        );
+        return {
+          ...node,
+          reachable: resp.ok,
+          rttMs: resp.ok ? rttMs : Infinity,
+        };
+      } catch {
+        return {
+          ...node,
+          reachable: false,
+          rttMs: Infinity,
+        };
+      }
+    })
+  );
+
+  probed.sort((a, b) => {
+    if (a.reachable !== b.reachable) return a.reachable ? -1 : 1;
+    return a.rttMs - b.rttMs;
+  });
+
+  const ranked = [...probed, ...rest];
+  return {
+    manifestUrl: manifest ? urls[0] : null,
+    network: manifest?.network || "mainnet",
+    localWsDefault: manifest?.local_ws_default || "ws://127.0.0.1:6006",
+    rankedNodes: ranked,
+    bestNode: ranked[0] || null,
+    relayUrls: ranked.filter((n) => n.kind === "relay").map((n) => n.url),
+  };
+}
+
+/**
+ * Zero-config auto-routing client for wallets, dApps, and AI agents.
+ *
+ * 1. Probes the user's local `challenger-light --wallet-ws` (`ws://127.0.0.1:6006`) first.
+ * 2. Otherwise fetches `/network.json`, races the top healthy nodes on-device, and
+ *    connects directly to the fastest node (passing sorted failover URLs to
+ *    `options.relayFactory(relayUrls)` for browser WASM or connecting via WebSocket).
+ */
+export async function createAutoClient(options = {}) {
+  const walletWsUrl = options.walletWs || "ws://127.0.0.1:6006";
+  if (options.autoLocal !== false) {
+    const wsTransport = new LocalWalletWsTransport(walletWsUrl, {
+      WebSocket: options.WebSocket,
+      timeoutMs: options.timeoutMs,
+      autoReconnect: options.autoReconnect,
+      keepaliveMs: options.keepaliveMs,
+      reconnectBaseMs: options.reconnectBaseMs,
+      reconnectMaxMs: options.reconnectMaxMs,
+    });
+    try {
+      await wsTransport.connect(options.localProbeTimeoutMs || 500);
+      const client = createVerifiedClient({
+        ...options,
+        lightClient: wsTransport,
+      });
+      if (
+        !options.strict &&
+        options.fallbackClient &&
+        typeof options.fallbackClient.connect === "function" &&
+        !options.fallbackClient.isConnected?.()
+      ) {
+        await options.fallbackClient.connect();
+      }
+      client.selectedNode = () => ({
+        id: "local-wallet-ws",
+        url: walletWsUrl,
+        kind: "wallet-ws",
+        region: "local",
+        tier: "local",
+        rttMs: 0,
+      });
+      client.rankedNodes = () => [client.selectedNode()];
+      return client;
+    } catch {
+      wsTransport.disconnect();
+    }
+  }
+
+  const discovery = await discoverBestNodes(options);
+  let lightTransport = options.lightClient || null;
+
+  if (!lightTransport && typeof options.relayFactory === "function" && discovery.relayUrls.length > 0) {
+    lightTransport = await options.relayFactory(discovery.relayUrls, discovery);
+  } else if (!lightTransport && discovery.bestNode?.kind === "wallet-ws" && discovery.bestNode.ws_url) {
+    lightTransport = new LocalWalletWsTransport(discovery.bestNode.ws_url, {
+      WebSocket: options.WebSocket,
+      timeoutMs: options.timeoutMs,
+    });
+  }
+
+  const client = createVerifiedClient({
+    ...options,
+    walletWs: undefined,
+    lightClient: lightTransport || undefined,
+  });
+  await client.connect();
+  client.selectedNode = () => discovery.bestNode;
+  client.rankedNodes = () => discovery.rankedNodes;
+  return client;
+}

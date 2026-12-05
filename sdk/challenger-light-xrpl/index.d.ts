@@ -189,6 +189,54 @@ export interface VerifiedXrplClient {
   ): Promise<{ result: Record<string, unknown> }>;
 }
 
+export declare const DEFAULT_NETWORK_URL: string;
+
+export interface NetworkNode {
+  id: string;
+  url: string;
+  ws_url?: string;
+  ready_url?: string;
+  health_url?: string;
+  kind: "relay" | "wallet-ws" | string;
+  region?: string;
+  tier?: "free" | "x402" | "local" | string;
+  x402?: Record<string, unknown> | null;
+  capabilities?: string[];
+  healthy?: boolean;
+  reachable?: boolean | null;
+  rttMs?: number;
+}
+
+export interface NodeDiscoveryOptions {
+  networkUrl?: string;
+  networkUrls?: string[];
+  maxRace?: number;
+  probeTimeoutMs?: number;
+  tier?: string;
+  fetch?: typeof fetch;
+}
+
+export interface NodeDiscoveryResult {
+  manifestUrl: string | null;
+  network: string;
+  localWsDefault: string;
+  rankedNodes: NetworkNode[];
+  bestNode: NetworkNode | null;
+  relayUrls: string[];
+}
+
+export interface AutoClientOptions extends EmbeddedClientOptions, NodeDiscoveryOptions {
+  localProbeTimeoutMs?: number;
+  relayFactory?: (relayUrls: string[], discovery: NodeDiscoveryResult) => LightTransport | Promise<LightTransport>;
+}
+
+export function discoverBestNodes(options?: NodeDiscoveryOptions): Promise<NodeDiscoveryResult>;
+export function createAutoClient(options?: AutoClientOptions): Promise<
+  VerifiedXrplClient & {
+    selectedNode(): NetworkNode | null;
+    rankedNodes(): NetworkNode[];
+  }
+>;
 export function createVerifiedClient(options?: VerifiedClientOptions): VerifiedXrplClient;
 export function createEmbeddedClient(options?: EmbeddedClientOptions): Promise<VerifiedXrplClient>;
 export function wrapXrplClient<T extends object>(
