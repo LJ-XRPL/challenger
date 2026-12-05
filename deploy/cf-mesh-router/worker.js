@@ -117,19 +117,18 @@ function isEfficient(node, tipSeq, st, now) {
   if (!node || !node.healthy || typeof node.url !== "string" || !node.url.startsWith("https://")) {
     return false;
   }
-  // Allow up to 5 ledgers (~17s) skew across multi-region manifest probes.
-  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 5) {
+  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 2) {
     return false;
   }
   if (Number(node.peers || 0) < 2) {
     return false;
   }
-  // Note: rpc_telemetry.errors includes client-side RPC errors (actMalformed, actNotFound,
-  // slowDown), so do NOT blacklist a healthy relay on cumulative RPC error counts; rely on
-  // the worker's own live HTTP/WS error EWMA (isToxic) and internal p95 latency gate.
   const tel = node.rpc_telemetry;
-  if (tel && Number(tel.samples || 0) >= 10 && Number(tel.p95_ms || 0) > 1000) {
-    return false;
+  if (tel && Number(tel.samples || 0) >= 10) {
+    const errRate = Number(tel.errors || 0) / Math.max(1, Number(tel.total || tel.samples));
+    if (errRate > 0.15 || Number(tel.p95_ms || 0) > 500) {
+      return false;
+    }
   }
   return !isToxic(st, now);
 }
@@ -247,9 +246,156 @@ function rankCandidates(nodes, cf) {
   return eligible;
 }
 
+function isTrustedCoreOrigin(baseUrl) {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "lukejudges.com" || host.endsWith(".lukejudges.com");
+  } catch {
+    return false;
+  }
+}
+
+function buildForwardHeaders(request, env, baseUrl) {
+  const h = new Headers(request.headers);
+  // Only forward edge auth + real client IP to our own trusted *.lukejudges.com relays
+  // so EDGE_SECRET is never exposed to third-party community relays.
+  if (isTrustedCoreOrigin(baseUrl)) {
+    const clientIp = request.headers.get("CF-Connecting-IP");
+    if (clientIp) h.set("X-Challenger-Client-IP", clientIp);
+    if (env && env.EDGE_SECRET) h.set("X-Challenger-Edge-Key", env.EDGE_SECRET);
+  }
+  return h;
+}
+
+function toHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out.toUpperCase();
+}
+
+function decodeBinaryLedgerJS(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let pos = 0;
+  const seq = dv.getUint32(pos, true); pos += 4;
+  const hlen = dv.getUint32(pos, true); pos += 4;
+  const headerHex = toHex(buf.subarray(pos, pos + hlen)); pos += hlen;
+  const txCount = dv.getUint32(pos, true); pos += 4;
+  const transactions = [];
+  for (let i = 0; i < txCount; i++) {
+    const tlen = dv.getUint32(pos, true); pos += 4;
+    const txBlob = toHex(buf.subarray(pos, pos + tlen)); pos += tlen;
+    const mlen = dv.getUint32(pos, true); pos += 4;
+    const metaBlob = toHex(buf.subarray(pos, pos + mlen)); pos += mlen;
+    transactions.push({ tx_blob: txBlob, meta: metaBlob });
+  }
+  return { ledger_index: seq, header_hex: headerHex, tx_count: txCount, transactions };
+}
+
+async function handleR2ArchiveLedger(request, env, ctx, seq) {
+  if (!env || !env.ARCHIVE) {
+    return new Response(JSON.stringify({ error: "r2_archive_not_bound" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+    });
+  }
+  const cache = caches.default;
+  const cacheKey = new Request(`https://mesh.lukejudges.com/archive/ledger/${seq}`, { method: "GET" });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    const hit = new Response(cached.body, cached);
+    hit.headers.set("X-Challenger-Archive", "edge-cache");
+    return hit;
+  }
+
+  const packSize = 1000;
+  const base = Math.floor(seq / packSize) * packSize;
+  const key = `ledgers_v2/${String(base).padStart(9, "0")}.cpack`;
+  const footerBytes = packSize * 12 + 20;
+
+  const footObj = await env.ARCHIVE.get(key, { range: { suffix: footerBytes } });
+  if (!footObj) {
+    return new Response(JSON.stringify({ error: "ledger_not_archived", seq, pack: key }), {
+      status: 404,
+      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+    });
+  }
+  const footBuf = new Uint8Array(await footObj.arrayBuffer());
+  if (footBuf.length < footerBytes) {
+    return new Response(JSON.stringify({ error: "corrupt_pack_footer" }), { status: 500 });
+  }
+  const fdv = new DataView(footBuf.buffer, footBuf.byteOffset, footBuf.byteLength);
+  const trailerOff = footBuf.length - 20;
+  const version = fdv.getUint32(trailerOff + 8, true);
+  const packBase = fdv.getUint32(trailerOff + 12, true);
+  const packCount = fdv.getUint32(trailerOff + 16, true);
+  if (version !== 2 || seq < packBase || seq >= packBase + packCount) {
+    return new Response(JSON.stringify({ error: "unsupported_pack_or_oob", version, packBase }), { status: 500 });
+  }
+
+  const slotOff = (seq - packBase) * 12;
+  const offset = Number(fdv.getBigUint64(slotOff, true));
+  const length = fdv.getUint32(slotOff + 8, true);
+  if (length === 0) {
+    return new Response(JSON.stringify({ error: "ledger_missing_in_pack", seq }), { status: 404 });
+  }
+
+  const segObj = await env.ARCHIVE.get(key, { range: { offset, length } });
+  if (!segObj) {
+    return new Response(JSON.stringify({ error: "r2_range_read_failed" }), { status: 502 });
+  }
+  const ds = new DecompressionStream("gzip");
+  const plainBuf = new Uint8Array(await new Response(segObj.body.pipeThrough(ds)).arrayBuffer());
+  const parsed = decodeBinaryLedgerJS(plainBuf);
+
+  const resp = new Response(JSON.stringify({ status: "success", validated: true, result: parsed }), {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "public, max-age=31536000, immutable",
+      "Access-Control-Allow-Origin": "*",
+      "X-Challenger-Archive": "r2-range",
+      "X-Challenger-Pack": key,
+    },
+  });
+  ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+  return resp;
+}
+
 export default {
-  async fetch(request, _env, ctx) {
+  async fetch(request, env, ctx) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization",
+          "Access-Control-Max-Age": "86400",
+        },
+      });
+    }
     const url = new URL(request.url);
+
+    // Native Cloudflare R2 Lakehouse edge endpoints (zero origin hops!)
+    if (url.pathname === "/archive/manifest" && env && env.ARCHIVE) {
+      const m = await env.ARCHIVE.get("manifest.json");
+      if (!m) return new Response(JSON.stringify({ error: "manifest_not_found" }), { status: 404 });
+      return new Response(m.body, {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=30",
+          "Access-Control-Allow-Origin": "*",
+        },
+      });
+    }
+    if (url.pathname.startsWith("/archive/ledger/")) {
+      const seq = Number(url.pathname.slice("/archive/ledger/".length));
+      if (Number.isInteger(seq) && seq >= 32570) {
+        return handleR2ArchiveLedger(request, env, ctx, seq);
+      }
+      return new Response(JSON.stringify({ error: "invalid_ledger_seq" }), { status: 400 });
+    }
     const nodes = await getNodes(ctx);
     const ranked = rankCandidates(nodes, request.cf);
 
@@ -295,7 +441,10 @@ export default {
         const base = cand.node.url.replace(/\/$/, "");
         const t0 = Date.now();
         try {
-          const resp = await fetch(`${base}${targetPath}${url.search}`, request);
+          const resp = await fetch(`${base}${targetPath}${url.search}`, {
+            method: request.method,
+            headers: buildForwardHeaders(request, env, base),
+          });
           const rtt = Date.now() - t0;
           if (resp.status === 101 || resp.webSocket) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
@@ -318,8 +467,9 @@ export default {
       try {
         const resp = await fetch(`${base}${httpPath}${url.search}`, {
           method: request.method,
-          headers: request.headers,
+          headers: buildForwardHeaders(request, env, base),
           body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+          signal: AbortSignal.timeout(3000),
         });
         const rtt = Date.now() - t0;
         if (resp.ok || resp.status < 500) {

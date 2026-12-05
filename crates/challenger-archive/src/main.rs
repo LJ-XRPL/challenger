@@ -1,0 +1,919 @@
+//! Challenger Archive — Immutable R2 Lakehouse + Tiny Tip XRPL full-history archiver.
+//!
+//! Backfills closed XRPL ledgers in parallel, verifies parent_hash chains, packs 1,000-ledger
+//! zstd-compressed `CHALPACK` files + account index shards, and uploads them to Cloudflare R2
+//! (or a local staging directory) for stateless byte-range reads by Cloudflare Workers & relays.
+
+mod binary;
+mod pack;
+mod r2;
+mod xrpla;
+
+use binary::{decode_binary_ledger, encode_binary_ledger, encode_roaring_account_index, BinaryLedger};
+use pack::{encode_pack_with_codec, read_ledger_from_pack_with_dict, PackCodec, PackEntry};
+use r2::{ObjectStore, R2Client};
+use roaring::RoaringBitmap;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tracing::{info, warn};
+use xrpl_codec::{deserialize as decode_stobject, STObject, STValue};
+
+const DEFAULT_RPCS: &[&str] = &[
+    "https://s2.ripple.com:51234",
+    "https://xrplcluster.com",
+];
+
+#[derive(Debug, Clone)]
+struct Config {
+    from_seq: u32,
+    to_seq: u32,
+    pack_size: u32,
+    workers: usize,
+    zstd_level: i32,
+    rpcs: Vec<String>,
+    local_dir: Option<PathBuf>,
+    r2_endpoint: Option<String>,
+    r2_bucket: Option<String>,
+    r2_access_key: Option<String>,
+    r2_secret_key: Option<String>,
+    verify_read: Option<u32>,
+    progress_file: Option<PathBuf>,
+    overwrite: bool,
+    binary_mode: bool,
+    from_xrpla: bool,
+    xrpla_mirror: String,
+    use_gzip: bool,
+    dict_path: Option<PathBuf>,
+    train_dict: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut from_seq: Option<u32> = None;
+    let mut to_seq: Option<u32> = None;
+    let mut pack_size: u32 = 1000;
+    let mut workers: usize = 16;
+    let mut zstd_level: i32 = 3;
+    let mut rpcs: Vec<String> = Vec::new();
+    let mut local_dir: Option<PathBuf> = None;
+    let mut r2_endpoint = std::env::var("R2_ENDPOINT").ok().filter(|s| !s.is_empty());
+    let mut r2_bucket = std::env::var("R2_BUCKET").ok().filter(|s| !s.is_empty());
+    let r2_access_key = std::env::var("R2_ACCESS_KEY_ID").ok().filter(|s| !s.is_empty());
+    let r2_secret_key = std::env::var("R2_SECRET_ACCESS_KEY").ok().filter(|s| !s.is_empty());
+    let mut verify_read: Option<u32> = None;
+    let mut progress_file: Option<PathBuf> = None;
+    let mut overwrite = false;
+    let mut binary_mode = false;
+    let mut from_xrpla = false;
+    let mut xrpla_mirror = xrpla::DEFAULT_XRPLA_MIRROR.to_owned();
+    let mut use_gzip = false;
+    let mut dict_path: Option<PathBuf> = None;
+    let mut train_dict: Option<PathBuf> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--from" => {
+                from_seq = Some(
+                    args.next()
+                        .ok_or("--from requires ledger seq")?
+                        .parse()
+                        .map_err(|_| "invalid --from")?,
+                );
+            }
+            "--to" => {
+                to_seq = Some(
+                    args.next()
+                        .ok_or("--to requires ledger seq")?
+                        .parse()
+                        .map_err(|_| "invalid --to")?,
+                );
+            }
+            "--pack-size" => {
+                pack_size = args
+                    .next()
+                    .ok_or("--pack-size requires N")?
+                    .parse()
+                    .map_err(|_| "invalid --pack-size")?;
+            }
+            "--workers" => {
+                workers = args
+                    .next()
+                    .ok_or("--workers requires N")?
+                    .parse()
+                    .map_err(|_| "invalid --workers")?;
+            }
+            "--zstd-level" => {
+                zstd_level = args
+                    .next()
+                    .ok_or("--zstd-level requires 1..19")?
+                    .parse()
+                    .map_err(|_| "invalid --zstd-level")?;
+            }
+            "--rpc" => {
+                rpcs.push(args.next().ok_or("--rpc requires URL")?);
+            }
+            "--local-dir" => {
+                local_dir = Some(PathBuf::from(args.next().ok_or("--local-dir requires path")?));
+            }
+            "--r2-endpoint" => r2_endpoint = Some(args.next().ok_or("--r2-endpoint requires URL")?),
+            "--r2-bucket" => r2_bucket = Some(args.next().ok_or("--r2-bucket requires name")?),
+            "--verify-read" => {
+                verify_read = Some(
+                    args.next()
+                        .ok_or("--verify-read requires ledger seq")?
+                        .parse()
+                        .map_err(|_| "invalid --verify-read")?,
+                );
+            }
+            "--progress-file" => {
+                progress_file = Some(PathBuf::from(
+                    args.next().ok_or("--progress-file requires path")?,
+                ));
+            }
+            "--overwrite" => {
+                overwrite = true;
+            }
+            "--binary" => {
+                binary_mode = true;
+            }
+            "--from-xrpla" => {
+                from_xrpla = true;
+                binary_mode = true;
+            }
+            "--xrpla-mirror" => {
+                xrpla_mirror = args.next().ok_or("--xrpla-mirror requires URL")?;
+            }
+            "--codec" => {
+                let c = args.next().ok_or("--codec requires gzip|zstd")?;
+                use_gzip = match c.as_str() {
+                    "gzip" => true,
+                    "zstd" => false,
+                    _ => return Err(format!("unknown --codec {c} (use gzip or zstd)")),
+                };
+            }
+            "--dict" => {
+                dict_path = Some(PathBuf::from(args.next().ok_or("--dict requires path")?));
+            }
+            "--train-dict" => {
+                train_dict = Some(PathBuf::from(args.next().ok_or("--train-dict requires path")?));
+            }
+            "-h" | "--help" => {
+                println!(
+                    "challenger-archive — Immutable R2 Lakehouse XRPL archiver\n\
+                     \nUSAGE:\n  challenger-archive --from <SEQ> --to <SEQ> [OPTIONS]\n\
+                     \nOPTIONS:\n  --pack-size <N>        Ledgers per CHALPACK (default 1000)\n  --workers <N>          Parallel RPC fetchers (default 16)\n  --zstd-level <1..19>   Zstd compression level (default 3)\n  --rpc <URL>            Full-history JSON-RPC endpoint (repeatable)\n  --local-dir <DIR>      Write packs locally instead of R2\n  --r2-endpoint <URL>    Cloudflare R2 S3 endpoint (or R2_ENDPOINT env)\n  --r2-bucket <NAME>     Cloudflare R2 bucket name (or R2_BUCKET env)\n  --verify-read <SEQ>    Read back a ledger from the store and print summary"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown arg: {other}")),
+        }
+    }
+
+    if rpcs.is_empty() {
+        rpcs = DEFAULT_RPCS.iter().map(|s| (*s).to_owned()).collect();
+    }
+
+    Ok(Config {
+        from_seq: from_seq.unwrap_or(0),
+        to_seq: to_seq.unwrap_or(0),
+        pack_size: pack_size.max(1),
+        workers: workers.clamp(1, 64),
+        zstd_level: zstd_level.clamp(1, 19),
+        rpcs,
+        local_dir,
+        r2_endpoint,
+        r2_bucket,
+        r2_access_key,
+        r2_secret_key,
+        verify_read,
+        progress_file,
+        overwrite,
+        binary_mode,
+        from_xrpla,
+        xrpla_mirror,
+        use_gzip,
+        dict_path,
+        train_dict,
+    })
+}
+
+fn build_store(cfg: &Config) -> Result<ObjectStore, String> {
+    if let Some(dir) = &cfg.local_dir {
+        return Ok(ObjectStore::Local(dir.clone()));
+    }
+    let endpoint = cfg
+        .r2_endpoint
+        .clone()
+        .ok_or("missing R2_ENDPOINT (or pass --local-dir for local staging)")?;
+    let bucket = cfg.r2_bucket.clone().ok_or("missing R2_BUCKET")?;
+    let ak = cfg.r2_access_key.clone().ok_or("missing R2_ACCESS_KEY_ID")?;
+    let sk = cfg.r2_secret_key.clone().ok_or("missing R2_SECRET_ACCESS_KEY")?;
+    Ok(ObjectStore::R2(R2Client::new(endpoint, bucket, ak, sk)))
+}
+
+async fn fetch_ledger_rpc(
+    http: &reqwest::Client,
+    rpcs: &[String],
+    seq: u32,
+    binary: bool,
+) -> Result<Value, String> {
+    let body = json!({
+        "method": "ledger",
+        "params": [{
+            "ledger_index": seq,
+            "transactions": true,
+            "expand": true,
+            "binary": binary
+        }]
+    });
+    let mut last_err = String::new();
+    for attempt in 0..12usize {
+        let url = &rpcs[(seq as usize + attempt) % rpcs.len()];
+        match http.post(url).json(&body).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if v.pointer("/result/validated").and_then(|b| b.as_bool()) == Some(true) {
+                        if let Some(ledger) = v.pointer("/result/ledger") {
+                            return Ok(ledger.clone());
+                        }
+                    }
+                    last_err = format!("unvalidated or missing ledger {seq} from {url}");
+                }
+            }
+            Ok(resp) => last_err = format!("HTTP {} from {url}", resp.status()),
+            Err(e) => last_err = format!("{url}: {e}"),
+        }
+        let backoff_ms = (250u64 * (attempt as u64 + 1)).min(5000);
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+    }
+    Err(format!("failed to fetch ledger {seq}: {last_err}"))
+}
+
+fn sha512_half_prefixed(prefix: &[u8; 4], body: &[u8]) -> [u8; 32] {
+    let mut h = Sha512::new();
+    h.update(prefix);
+    h.update(body);
+    let full = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&full[..32]);
+    out
+}
+
+/// Verifies cryptographic `parent_hash` continuity across sequential binary ledgers
+/// using `SHA512Half("LWR\0" || header_118B)` — independent of any mirror or catalog.
+fn verify_binary_header_chain(ledgers: &[BinaryLedger]) -> Result<(), String> {
+    let mut prev: Option<(u32, [u8; 32])> = None;
+    for bl in ledgers {
+        if bl.header.len() != 118 {
+            return Err(format!("ledger {} header len {} != 118", bl.seq, bl.header.len()));
+        }
+        if let Some((pseq, phash)) = prev {
+            if bl.seq == pseq + 1 {
+                // Canonical 118-byte XRPL header: seq(4) + coins(8) + parent_hash(32) at [12..44]
+                if &bl.header[12..44] != phash.as_slice() {
+                    return Err(format!("header parent_hash chain broken at ledger {}", bl.seq));
+                }
+            }
+        }
+        let lhash = sha512_half_prefixed(b"LWR\0", &bl.header);
+        prev = Some((bl.seq, lhash));
+    }
+    Ok(())
+}
+
+fn collect_accounts_stobject(obj: &STObject, out: &mut BTreeSet<[u8; 20]>) {
+    for (_, val) in obj.iter() {
+        match val {
+            STValue::Account(Some(acc)) => {
+                out.insert(*acc.as_bytes());
+            }
+            STValue::Object(inner) => collect_accounts_stobject(inner, out),
+            STValue::Array(arr) => {
+                for (_, item) in arr.iter() {
+                    collect_accounts_stobject(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn ledger_json_to_binary(val: &Value, seq: u32, roar_idx: &mut BTreeMap<[u8; 20], RoaringBitmap>) -> Result<Vec<u8>, String> {
+    let header_hex = val
+        .get("ledger_data")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let header = hex::decode(header_hex).map_err(|e| format!("bad ledger_data hex at {seq}: {e}"))?;
+    let mut txs = Vec::new();
+    let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
+    if let Some(arr) = val.get("transactions").and_then(|t| t.as_array()) {
+        for tx in arr {
+            let tx_hex = tx.get("tx_blob").and_then(|s| s.as_str()).unwrap_or("");
+            let meta_hex = tx.get("meta").and_then(|s| s.as_str()).unwrap_or("");
+            let tx_bytes = hex::decode(tx_hex).unwrap_or_default();
+            let meta_bytes = hex::decode(meta_hex).unwrap_or_default();
+            if let Ok(obj) = decode_stobject(&tx_bytes) {
+                collect_accounts_stobject(&obj, &mut seen);
+            }
+            if let Ok(obj) = decode_stobject(&meta_bytes) {
+                collect_accounts_stobject(&obj, &mut seen);
+            }
+            txs.push((tx_bytes, meta_bytes));
+        }
+    }
+    for acct in seen {
+        roar_idx.entry(acct).or_default().insert(seq);
+    }
+    Ok(encode_binary_ledger(&BinaryLedger { seq, header, txs }))
+}
+
+fn extract_accounts_from_ledger(ledger: &Value, seq: u32, acct_idx: &mut BTreeMap<String, Vec<u32>>) {
+    let Some(txs) = ledger.get("transactions").and_then(|t| t.as_array()) else {
+        return;
+    };
+    let mut seen_in_ledger: BTreeSet<&str> = BTreeSet::new();
+    for tx in txs {
+        for field in ["Account", "Destination", "Owner", "Issuer"] {
+            if let Some(a) = tx.get(field).and_then(|v| v.as_str()) {
+                if a.starts_with('r') && a.len() >= 25 && a.len() <= 35 {
+                    seen_in_ledger.insert(a);
+                }
+            }
+        }
+        if let Some(nodes) = tx.pointer("/metaData/AffectedNodes").and_then(|n| n.as_array()) {
+            for node in nodes {
+                for kind in ["CreatedNode", "ModifiedNode", "DeletedNode"] {
+                    if let Some(obj) = node.get(kind) {
+                        for sub in ["NewFields", "FinalFields"] {
+                            if let Some(a) = obj.pointer(&format!("/{sub}/Account")).and_then(|v| v.as_str()) {
+                                if a.starts_with('r') {
+                                    seen_in_ledger.insert(a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for acct in seen_in_ledger {
+        acct_idx.entry(acct.to_owned()).or_default().push(seq);
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), String> {
+    tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let cfg = parse_args()?;
+    let store = build_store(&cfg)?;
+
+    if let Some(train_out) = &cfg.train_dict {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let catalog = xrpla::fetch_catalog(&http, &cfg.xrpla_mirror).await?;
+        let sample_range = catalog.ranges.last().ok_or("empty xrpla catalog")?;
+        let dir = xrpla::fetch_xrpp_directory(&http, &cfg.xrpla_mirror, sample_range).await?;
+        let seg = dir.segments.last().ok_or("empty xrpp directory")?;
+        info!(seq = seg.first, count = seg.count, "fetching live mainnet segment to train 112KB zstd dict");
+        let seg_bytes = xrpla::fetch_xrpp_segment(&http, &cfg.xrpla_mirror, sample_range, seg).await?;
+        let seg_digest = seg.digest;
+        let dict = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let ledgers = xrpla::decode_xrph_segment(&seg_bytes, &seg_digest)?;
+            verify_binary_header_chain(&ledgers)?;
+            let samples: Vec<Vec<u8>> = ledgers.iter().take(400).map(encode_binary_ledger).collect();
+            zstd::dict::from_samples(&samples, 112 * 1024).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if let Some(p) = train_out.parent() {
+            tokio::fs::create_dir_all(p).await.map_err(|e| e.to_string())?;
+        }
+        tokio::fs::write(train_out, &dict).await.map_err(|e| e.to_string())?;
+        store.put("dicts/xrpl-v1.zdict", dict.clone(), "application/octet-stream").await?;
+        info!(bytes = dict.len(), path = %train_out.display(), "trained & uploaded dicts/xrpl-v1.zdict to R2");
+        return Ok(());
+    }
+
+    let dict_bytes: Option<Vec<u8>> = match &cfg.dict_path {
+        Some(p) => Some(tokio::fs::read(p).await.map_err(|e| format!("read --dict {}: {e}", p.display()))?),
+        None => None,
+    };
+
+    if let Some(seq) = cfg.verify_read {
+        let base = (seq / cfg.pack_size) * cfg.pack_size;
+        let key = if dict_bytes.is_some() {
+            format!("ledgers_v3/{base:09}.cpack")
+        } else if cfg.binary_mode {
+            format!("ledgers_v2/{base:09}.cpack")
+        } else {
+            format!("ledgers/{base:09}.pack")
+        };
+        let pack_bytes = store
+            .get(&key)
+            .await?
+            .ok_or_else(|| format!("pack {key} not found"))?;
+        let raw = read_ledger_from_pack_with_dict(&pack_bytes, seq, dict_bytes.as_deref())?
+            .ok_or_else(|| format!("ledger {seq} missing in {key}"))?;
+        if cfg.binary_mode {
+            let bl = decode_binary_ledger(&raw)?;
+            println!(
+                "VERIFIED BINARY READ seq={} header_bytes={} txs={} raw_binary_bytes={}",
+                bl.seq,
+                bl.header.len(),
+                bl.txs.len(),
+                raw.len()
+            );
+        } else {
+            let v: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let tx_count = v.get("transactions").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0);
+            println!(
+                "VERIFIED READ seq={} hash={} parent={} txs={} raw_bytes={}",
+                seq,
+                v.get("ledger_hash").and_then(|s| s.as_str()).unwrap_or("?"),
+                v.get("parent_hash").and_then(|s| s.as_str()).unwrap_or("?"),
+                tx_count,
+                raw.len()
+            );
+        }
+        return Ok(());
+    }
+
+    if cfg.from_seq == 0 || cfg.to_seq < cfg.from_seq {
+        return Err("provide --from <SEQ> --to <SEQ> (with from <= to)".into());
+    }
+
+    let http = Arc::new(
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(cfg.workers)
+            .build()
+            .map_err(|e| e.to_string())?,
+    );
+
+    let codec = if let Some(d) = dict_bytes {
+        PackCodec::ZstdDict(cfg.zstd_level, d)
+    } else if cfg.use_gzip {
+        PackCodec::Gzip
+    } else {
+        PackCodec::Zstd(cfg.zstd_level)
+    };
+
+    if cfg.from_xrpla {
+        return run_xrpla_bootstrap(&cfg, &store, &http, Arc::new(codec)).await;
+    }
+
+    let first_base = (cfg.from_seq / cfg.pack_size) * cfg.pack_size;
+    let last_base = (cfg.to_seq / cfg.pack_size) * cfg.pack_size;
+    let mut bases: Vec<u32> = Vec::new();
+    let mut b = first_base;
+    while b <= last_base {
+        bases.push(b);
+        b = b.saturating_add(cfg.pack_size);
+    }
+    // Backfill newest-first so recent history becomes queryable immediately!
+    bases.reverse();
+
+    let total_packs = bases.len();
+    let packs_done = AtomicU64::new(0);
+    let total_raw_bytes = AtomicU64::new(0);
+    let total_comp_bytes = AtomicU64::new(0);
+    let t_start = Instant::now();
+
+    info!(
+        from = cfg.from_seq,
+        to = cfg.to_seq,
+        pack_size = cfg.pack_size,
+        packs = total_packs,
+        workers = cfg.workers,
+        "starting Challenger R2 Lakehouse backfill (newest-first)"
+    );
+
+    for base in bases {
+        let pack_key = if cfg.binary_mode {
+            format!("ledgers_v2/{base:09}.cpack")
+        } else {
+            format!("ledgers/{base:09}.pack")
+        };
+        if !cfg.overwrite && store.exists(&pack_key).await? {
+            packs_done.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        let seq_start = base.max(cfg.from_seq);
+        let seq_end = (base + cfg.pack_size - 1).min(cfg.to_seq);
+        let sem = Arc::new(Semaphore::new(cfg.workers));
+        let mut handles = Vec::with_capacity((seq_end - seq_start + 1) as usize);
+
+        for seq in seq_start..=seq_end {
+            let permit = sem.clone().acquire_owned().await.unwrap();
+            let h = Arc::clone(&http);
+            let rpcs = cfg.rpcs.clone();
+            let bin = cfg.binary_mode;
+            handles.push(tokio::spawn(async move {
+                let _p = permit;
+                let res = fetch_ledger_rpc(&h, &rpcs, seq, bin).await;
+                (seq, res)
+            }));
+        }
+
+        let mut ledgers: BTreeMap<u32, Value> = BTreeMap::new();
+        for h in handles {
+            let (seq, res) = h.await.map_err(|e| e.to_string())?;
+            ledgers.insert(seq, res?);
+        }
+
+        // Verify cryptographic parent_hash chain across all sequential ledgers in the pack!
+        let mut prev_hash: Option<String> = None;
+        let mut prev_seq: Option<u32> = None;
+        let mut entries: Vec<PackEntry> = Vec::with_capacity(ledgers.len());
+        let mut acct_idx: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> = BTreeMap::new();
+        let mut raw_sum: u64 = 0;
+
+        for (seq, val) in &ledgers {
+            let lhash = val.get("ledger_hash").and_then(|s| s.as_str()).unwrap_or("").to_owned();
+            let phash = val.get("parent_hash").and_then(|s| s.as_str()).unwrap_or("");
+            if let (Some(ps), Some(ph)) = (prev_seq, &prev_hash) {
+                if *seq == ps + 1 && !ph.is_empty() && !phash.is_empty() && ph != phash {
+                    warn!(seq, expected = %ph, got = %phash, "parent_hash chain mismatch!");
+                    return Err(format!("parent_hash chain broken at ledger {seq}"));
+                }
+            }
+            prev_seq = Some(*seq);
+            prev_hash = Some(lhash);
+
+            let blob = if cfg.binary_mode {
+                ledger_json_to_binary(val, *seq, &mut roar_idx)?
+            } else {
+                extract_accounts_from_ledger(val, *seq, &mut acct_idx);
+                serde_json::to_vec(val).map_err(|e| e.to_string())?
+            };
+            raw_sum += blob.len() as u64;
+            entries.push(PackEntry { seq: *seq, json_bytes: blob });
+        }
+
+        let pack_blob = encode_pack_with_codec(base, cfg.pack_size, &entries, &codec)?;
+        let comp_len = pack_blob.len() as u64;
+        store.put(&pack_key, pack_blob, "application/octet-stream").await?;
+
+        let accounts_count = if cfg.binary_mode {
+            let roar_raw = encode_roaring_account_index(&roar_idx)?;
+            let roar_zst = zstd::encode_all(roar_raw.as_slice(), cfg.zstd_level).map_err(|e| e.to_string())?;
+            let idx_key = format!("acct_idx_v2/{base:09}.roar.zst");
+            store.put(&idx_key, roar_zst, "application/zstd").await?;
+            roar_idx.len()
+        } else {
+            let idx_json = serde_json::to_vec(&acct_idx).map_err(|e| e.to_string())?;
+            let idx_zst = zstd::encode_all(idx_json.as_slice(), cfg.zstd_level).map_err(|e| e.to_string())?;
+            let idx_key = format!("acct_idx/{base:09}.json.zst");
+            store.put(&idx_key, idx_zst, "application/zstd").await?;
+            acct_idx.len()
+        };
+
+        let done = packs_done.fetch_add(1, Ordering::Relaxed) + 1;
+        let r_tot = total_raw_bytes.fetch_add(raw_sum, Ordering::Relaxed) + raw_sum;
+        let c_tot = total_comp_bytes.fetch_add(comp_len, Ordering::Relaxed) + comp_len;
+        let ratio = if c_tot > 0 { r_tot as f64 / c_tot as f64 } else { 1.0 };
+        let elapsed = t_start.elapsed().as_secs_f64().max(0.001);
+        let lps = (done * cfg.pack_size as u64) as f64 / elapsed;
+        let rem_ledgers = (total_packs as u64).saturating_sub(done) * cfg.pack_size as u64;
+        let eta_hours = if lps > 0.0 { (rem_ledgers as f64 / lps) / 3600.0 } else { 0.0 };
+
+        info!(
+            pack = %pack_key,
+            ledgers = entries.len(),
+            accounts = accounts_count,
+            raw_kb = raw_sum / 1024,
+            comp_kb = comp_len / 1024,
+            ratio = format!("{ratio:.2}x"),
+            lps = format!("{lps:.1}"),
+            eta_h = format!("{eta_hours:.1}"),
+            progress = format!("{done}/{total_packs}"),
+            "archived & verified pack"
+        );
+
+        let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let prog_json = serde_json::to_vec_pretty(&json!({
+            "schema": "challenger-archive-v1",
+            "pack_size": cfg.pack_size,
+            "from_seq": cfg.from_seq,
+            "to_seq": cfg.to_seq,
+            "current_pack_seq": base,
+            "packs_done": done,
+            "total_packs": total_packs,
+            "raw_bytes": r_tot,
+            "compressed_bytes": c_tot,
+            "compression_ratio": (ratio * 100.0).round() / 100.0,
+            "ledgers_per_sec": (lps * 10.0).round() / 10.0,
+            "eta_hours": (eta_hours * 10.0).round() / 10.0,
+            "updated_at": now_s,
+        }))
+        .map_err(|e| e.to_string())?;
+
+        if let Some(pf) = &cfg.progress_file {
+            if let Some(p) = pf.parent() {
+                let _ = tokio::fs::create_dir_all(p).await;
+            }
+            let tmp = pf.with_extension("tmp");
+            if tokio::fs::write(&tmp, &prog_json).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp, pf).await;
+            }
+        }
+        if done % 10 == 0 || done == 1 {
+            let _ = store.put("manifest.json", prog_json, "application/json").await;
+        }
+    }
+
+    let manifest = serde_json::to_vec_pretty(&json!({
+        "schema": "challenger-archive-v1",
+        "pack_size": cfg.pack_size,
+        "from_seq": cfg.from_seq,
+        "to_seq": cfg.to_seq,
+        "packs_written": packs_done.load(Ordering::Relaxed),
+        "raw_bytes": total_raw_bytes.load(Ordering::Relaxed),
+        "compressed_bytes": total_comp_bytes.load(Ordering::Relaxed),
+        "updated_at": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+    }))
+    .map_err(|e| e.to_string())?;
+    store.put("manifest.json", manifest, "application/json").await?;
+
+    info!("backfill complete!");
+    Ok(())
+}
+
+async fn run_xrpla_bootstrap(
+    cfg: &Config,
+    store: &ObjectStore,
+    http: &reqwest::Client,
+    codec: Arc<PackCodec>,
+) -> Result<(), String> {
+    let is_v3 = matches!(*codec, PackCodec::ZstdDict(_, _));
+    let pack_prefix = if is_v3 { "ledgers_v3" } else { "ledgers_v2" };
+    let acct_prefix = if is_v3 { "acct_idx_v3" } else { "acct_idx_v2" };
+    let tx_prefix = if is_v3 { "tx_idx_v3" } else { "tx_idx_v2" };
+    let catalog = xrpla::fetch_catalog(http, &cfg.xrpla_mirror).await?;
+    let mut ranges = catalog.ranges;
+    // Newest-first so recent history becomes live on R2 immediately!
+    ranges.reverse();
+
+    let min_target = if cfg.from_seq > 0 { cfg.from_seq } else { catalog.first };
+    let max_target = if cfg.to_seq > 0 {
+        cfg.to_seq
+    } else {
+        ranges.first().map(|r| r.last).unwrap_or(0)
+    };
+
+    info!(
+        generation = catalog.generation,
+        ranges = ranges.len(),
+        from = min_target,
+        to = max_target,
+        pack_size = cfg.pack_size,
+        gzip = cfg.use_gzip,
+        "starting zero-trust xrpla -> Challenger R2 Lakehouse v2 bootstrap"
+    );
+
+    let t_start = Instant::now();
+    let packs_done = Arc::new(AtomicU64::new(0));
+    let ledgers_done = Arc::new(AtomicU64::new(0));
+    let total_raw = Arc::new(AtomicU64::new(0));
+    let total_comp = Arc::new(AtomicU64::new(0));
+
+    let concurrency = cfg.workers.clamp(1, 16);
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut handles = Vec::new();
+
+    for range in ranges {
+        if range.last < min_target || range.first > max_target {
+            continue;
+        }
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let cfg_c = cfg.clone();
+        let store_c = store.clone();
+        let http_c = http.clone();
+        let packs_done_c = Arc::clone(&packs_done);
+        let ledgers_done_c = Arc::clone(&ledgers_done);
+        let total_raw_c = Arc::clone(&total_raw);
+        let total_comp_c = Arc::clone(&total_comp);
+        let codec_c = Arc::clone(&codec);
+
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let dir = match xrpla::fetch_xrpp_directory(&http_c, &cfg_c.xrpla_mirror, &range).await {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!(object = %range.object, err = %e, "skipping range on dir fetch error");
+                    return Ok::<(), String>(());
+                }
+            };
+            let mut segs = dir.segments;
+            segs.reverse();
+            let mut pending: BTreeMap<u32, Vec<BinaryLedger>> = BTreeMap::new();
+
+            for seg in &segs {
+                let seg_last = seg.first + seg.count - 1;
+                if seg_last < min_target || seg.first > max_target {
+                    continue;
+                }
+                if !cfg_c.overwrite {
+                    let b0 = (seg.first.max(min_target) / cfg_c.pack_size) * cfg_c.pack_size;
+                    let b1 = (seg_last.min(max_target) / cfg_c.pack_size) * cfg_c.pack_size;
+                    let mut all_exist = true;
+                    let mut b = b0;
+                    while b <= b1 {
+                        if !store_c.exists(&format!("{pack_prefix}/{b:09}.cpack")).await.unwrap_or(false) {
+                            all_exist = false;
+                            break;
+                        }
+                        b += cfg_c.pack_size;
+                    }
+                    if all_exist {
+                        continue;
+                    }
+                }
+
+                let seg_bytes = xrpla::fetch_xrpp_segment(&http_c, &cfg_c.xrpla_mirror, &range, seg).await?;
+                let seg_digest = seg.digest;
+                let ledgers = tokio::task::spawn_blocking(move || {
+                    xrpla::decode_xrph_segment(&seg_bytes, &seg_digest)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+
+                for bl in ledgers {
+                    if bl.seq < min_target || bl.seq > max_target {
+                        continue;
+                    }
+                    let base = (bl.seq / cfg_c.pack_size) * cfg_c.pack_size;
+                    pending.entry(base).or_default().push(bl);
+                }
+
+                let ready_bases: Vec<u32> = pending
+                    .iter()
+                    .filter(|(&base, v)| {
+                        let expected_start = base.max(min_target).max(range.first);
+                        let expected_end = (base + cfg_c.pack_size - 1).min(max_target).min(range.last);
+                        let expected_len = (expected_end.saturating_sub(expected_start) + 1) as usize;
+                        v.len() >= expected_len
+                    })
+                    .map(|(&b, _)| b)
+                    .collect();
+
+                for base in ready_bases {
+                    if let Some(mut bucket) = pending.remove(&base) {
+                        bucket.sort_by_key(|l| l.seq);
+                        bucket.dedup_by_key(|l| l.seq);
+                        let pack_key = format!("{pack_prefix}/{base:09}.cpack");
+                        if !cfg_c.overwrite && store_c.exists(&pack_key).await? {
+                            continue;
+                        }
+                        let pack_size = cfg_c.pack_size;
+                        let zstd_level = cfg_c.zstd_level;
+                        let codec_inner = Arc::clone(&codec_c);
+                        let (pack_blob, roar_zst, txfp_zst, accounts_cnt, raw_sum, n_ledgers) =
+                            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, usize, u64, usize), String> {
+                                use rayon::prelude::*;
+                                verify_binary_header_chain(&bucket)?;
+                                let per_ledger: Vec<(PackEntry, u64, BTreeSet<[u8; 20]>, Vec<([u8; 8], u32)>, u32)> = bucket
+                                    .par_iter()
+                                    .map(|bl| {
+                                        let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
+                                        let mut fps: Vec<([u8; 8], u32)> = Vec::with_capacity(bl.txs.len());
+                                        for (tx_b, meta_b) in &bl.txs {
+                                            let txh = sha512_half_prefixed(b"TXN\0", tx_b);
+                                            let mut p8 = [0u8; 8];
+                                            p8.copy_from_slice(&txh[..8]);
+                                            fps.push((p8, bl.seq));
+                                            if let Ok(obj) = decode_stobject(tx_b) {
+                                                collect_accounts_stobject(&obj, &mut seen);
+                                            }
+                                            if let Ok(obj) = decode_stobject(meta_b) {
+                                                collect_accounts_stobject(&obj, &mut seen);
+                                            }
+                                        }
+                                        let encoded = encode_binary_ledger(bl);
+                                        let len = encoded.len() as u64;
+                                        (PackEntry { seq: bl.seq, json_bytes: encoded }, len, seen, fps, bl.seq)
+                                    })
+                                    .collect();
+                                let mut entries = Vec::with_capacity(per_ledger.len());
+                                let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> = BTreeMap::new();
+                                let mut all_fps: Vec<([u8; 8], u32)> = Vec::new();
+                                let mut raw_sum = 0u64;
+                                for (entry, len, seen, mut fps, seq) in per_ledger {
+                                    raw_sum += len;
+                                    for acct in seen {
+                                        roar_idx.entry(acct).or_default().insert(seq);
+                                    }
+                                    all_fps.append(&mut fps);
+                                    entries.push(entry);
+                                }
+                                all_fps.sort_unstable_by_key(|(p8, _)| *p8);
+                                let mut txfp_raw = Vec::with_capacity(12 + all_fps.len() * 12);
+                                txfp_raw.extend_from_slice(b"CHALTXFP");
+                                txfp_raw.extend_from_slice(&(all_fps.len() as u32).to_le_bytes());
+                                for (p8, seq) in &all_fps {
+                                    txfp_raw.extend_from_slice(p8);
+                                    txfp_raw.extend_from_slice(&seq.to_le_bytes());
+                                }
+                                let n = entries.len();
+                                let pack_blob = encode_pack_with_codec(base, pack_size, &entries, &codec_inner)?;
+                                let roar_raw = encode_roaring_account_index(&roar_idx)?;
+                                let roar_zst = zstd::encode_all(roar_raw.as_slice(), zstd_level).map_err(|e| e.to_string())?;
+                                let txfp_zst = zstd::encode_all(txfp_raw.as_slice(), zstd_level).map_err(|e| e.to_string())?;
+                                Ok((pack_blob, roar_zst, txfp_zst, roar_idx.len(), raw_sum, n))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())??;
+
+                        let comp_len = pack_blob.len() as u64;
+                        let idx_key = format!("{acct_prefix}/{base:09}.roar.zst");
+                        let tx_key = format!("{tx_prefix}/{base:09}.txfp.zst");
+                        let (r1, r2, r3) = tokio::join!(
+                            store_c.put(&pack_key, pack_blob, "application/octet-stream"),
+                            store_c.put(&idx_key, roar_zst, "application/zstd"),
+                            store_c.put(&tx_key, txfp_zst, "application/zstd")
+                        );
+                        r1?;
+                        r2?;
+                        r3?;
+
+                        let pd = packs_done_c.fetch_add(1, Ordering::Relaxed) + 1;
+                        let ld = ledgers_done_c.fetch_add(n_ledgers as u64, Ordering::Relaxed) + n_ledgers as u64;
+                        let r_tot = total_raw_c.fetch_add(raw_sum, Ordering::Relaxed) + raw_sum;
+                        let c_tot = total_comp_c.fetch_add(comp_len, Ordering::Relaxed) + comp_len;
+                        let elapsed = t_start.elapsed().as_secs_f64().max(0.001);
+                        let lps = ld as f64 / elapsed;
+                        let ratio = if c_tot > 0 { r_tot as f64 / c_tot as f64 } else { 1.0 };
+
+                        info!(
+                            pack = %pack_key,
+                            ledgers = n_ledgers,
+                            accounts = accounts_cnt,
+                            comp_kb = comp_len / 1024,
+                            ratio = format!("{ratio:.2}x"),
+                            lps = format!("{lps:.1}"),
+                            packs_done = pd,
+                            "repacked verified xrpla -> R2 CHALPACK v2"
+                        );
+
+                        if pd % 5 == 0 || pd == 1 {
+                            let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                            let prog_json = serde_json::to_vec_pretty(&json!({
+                                "schema": if is_v3 { "challenger-archive-v3" } else { "challenger-archive-v2" },
+                                "codec": if is_v3 { "zstd-dict" } else if cfg_c.use_gzip { "gzip" } else { "zstd" },
+                                "dict": if is_v3 { Some("dicts/xrpl-v1.zdict") } else { None },
+                                "pack_size": cfg_c.pack_size,
+                                "from_seq": min_target,
+                                "to_seq": max_target,
+                                "current_pack_seq": base,
+                                "packs_done": pd,
+                                "ledgers_done": ld,
+                                "raw_bytes": r_tot,
+                                "compressed_bytes": c_tot,
+                                "compression_ratio": (ratio * 100.0).round() / 100.0,
+                                "ledgers_per_sec": (lps * 10.0).round() / 10.0,
+                                "updated_at": now_s,
+                            }))
+                            .unwrap_or_default();
+                            if let Some(pf) = &cfg_c.progress_file {
+                                let tmp = pf.with_extension("tmp");
+                                if tokio::fs::write(&tmp, &prog_json).await.is_ok() {
+                                    let _ = tokio::fs::rename(&tmp, pf).await;
+                                }
+                            }
+                            if pd % 20 == 0 || pd == 1 {
+                                let _ = store_c.put("manifest.json", prog_json, "application/json").await;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }));
+    }
+
+    for h in handles {
+        if let Err(e) = h.await {
+            warn!(err = %e, "worker join error");
+        }
+    }
+
+    info!(
+        packs_done = packs_done.load(Ordering::Relaxed),
+        ledgers_done = ledgers_done.load(Ordering::Relaxed),
+        "xrpla bootstrap complete!"
+    );
+    Ok(())
+}

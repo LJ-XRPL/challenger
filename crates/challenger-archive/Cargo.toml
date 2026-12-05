@@ -1,0 +1,25 @@
+[package]
+name = "challenger-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Challenger Immutable R2 Lakehouse + Tiny Tip XRPL full-history archiver"
+
+[dependencies]
+bytes.workspace = true
+flate2 = "1.0"
+hex.workspace = true
+hmac = "0.12"
+rayon.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+roaring = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+xrpl-codec.workspace = true
+zstd = "0.13"
