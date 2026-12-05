@@ -3063,3 +3063,189 @@ fn amm_bid_preclaim_bounds_and_invalid_lp_asset() {
         TER::TemBadAmmTokens
     );
 }
+
+#[test]
+fn amm_withdraw_lp_token_adjusts_lp_tokens_under_fix_amm_v1_3() {
+    let (gw_pk, gw_sk, gw) = keypair(90);
+    let (alice_pk, alice_sk, alice) = keypair(91);
+    let (bob_pk, bob_sk, bob) = keypair(92);
+    let usd = Currency::from_iso("USD").unwrap();
+    let mut view = setup_ledger(
+        &[
+            (gw, 1000 * XRP, 1),
+            (alice, 5000 * XRP, 1),
+            (bob, 5000 * XRP, 1),
+        ],
+        amm_rules(),
+    );
+    set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
+    trust_and_fund(
+        &mut view, alice, &alice_pk, &alice_sk, 1, gw, &gw_pk, &gw_sk, 2, usd, 10_000_000, 100_000,
+    );
+    trust_and_fund(
+        &mut view, bob, &bob_pk, &bob_sk, 1, gw, &gw_pk, &gw_sk, 3, usd, 10_000_000, 100_000,
+    );
+
+    let (amm_acct, kl, usd_issue, _) = create_xrp_usd_amm(
+        &mut view,
+        alice,
+        &alice_pk,
+        &alice_sk,
+        100 * XRP,
+        10_000,
+        usd,
+        gw,
+        100,
+    );
+    let lp_cur = lp_token_currency(&Issue::Xrp, &usd_issue);
+
+    // Bob deposits 100% equal -> pool has 2_000_000 LP (1 ULP at 16 digits = 1e-9)
+    let mut dep = base_tx(TransactionType::AMMDeposit, bob, next_seq(&view, &bob), 10);
+    dep.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LP_TOKEN)
+        .unwrap();
+    dep.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    dep.set_issue(sf::ASSET2, usd_issue).unwrap();
+    dep.set_amount(
+        sf::LP_TOKEN_OUT,
+        STAmount::iou(1_000_000, 0, lp_cur, amm_acct).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(dep, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+
+    // Dust LP withdraw below lpt_bal ULP adjusts to 0 under fixAMMv1_3 -> TecAmmInvalidTokens
+    let mut w_dust = base_tx(TransactionType::AMMWithdraw, bob, next_seq(&view, &bob), 10);
+    w_dust
+        .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LP_TOKEN)
+        .unwrap();
+    w_dust.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    w_dust.set_issue(sf::ASSET2, usd_issue).unwrap();
+    w_dust
+        .set_amount(
+            sf::LP_TOKEN_IN,
+            STAmount::iou(1, -12, lp_cur, amm_acct).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(w_dust, &bob_pk, &bob_sk)).ter,
+        TER::TecAmmInvalidTokens
+    );
+
+    // Sub-ULP tail on a normal tfLPToken withdrawal is truncated via adjust_lp_tokens
+    // lpt_bal = 2e6 (1 ULP = 1e-9); lp_in = 100.0000000009 (100_000_000_000_9 * 10^-10)
+    // (lp_in - 2e6) + 2e6 under Downward rounding drops the 9e-10 tail -> burns 100.000000000.
+    let lp_in = STAmount::iou(1_000_000_000_009, -10, lp_cur, amm_acct).unwrap();
+    let mut w_tail = base_tx(TransactionType::AMMWithdraw, bob, next_seq(&view, &bob), 10);
+    w_tail
+        .set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LP_TOKEN)
+        .unwrap();
+    w_tail.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    w_tail.set_issue(sf::ASSET2, usd_issue).unwrap();
+    w_tail.set_amount(sf::LP_TOKEN_IN, lp_in).unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(w_tail, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+    let amm_after = view.read(&kl).unwrap().unwrap();
+    let lpt_after = amm_after.get_amount(&sf::LP_TOKEN_BALANCE).unwrap();
+    let expected_lpt = STAmount::iou(1_999_900, 0, lp_cur, amm_acct).unwrap();
+    assert_eq!(lpt_after, expected_lpt);
+}
+
+#[test]
+fn amm_withdraw_all_uses_amm_asset_order_and_credits_xrp_before_reserve_check() {
+    let (gw_pk, gw_sk, gw) = keypair(93);
+    let (alice_pk, alice_sk, alice) = keypair(94);
+    let (bob_pk, bob_sk, bob) = keypair(95);
+    let usd = Currency::from_iso("USD").unwrap();
+    let eur = Currency::from_iso("EUR").unwrap();
+    let mut view = setup_ledger(
+        &[
+            (gw, 1000 * XRP, 1),
+            (alice, 5000 * XRP, 1),
+            (bob, 5000 * XRP, 1),
+        ],
+        amm_rules(),
+    );
+    set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
+    trust_and_fund(
+        &mut view, alice, &alice_pk, &alice_sk, 1, gw, &gw_pk, &gw_sk, 2, usd, 10_000_000, 100_000,
+    );
+
+    // Create AMM with ammSle.Asset = XRP, ammSle.Asset2 = USD
+    let (_amm_acct, _kl, usd_issue, _) = create_xrp_usd_amm(
+        &mut view,
+        alice,
+        &alice_pk,
+        &alice_sk,
+        100 * XRP,
+        10_000,
+        usd,
+        gw,
+        100,
+    );
+
+    // Bob has no USD trustline; he deposits 10 XRP single-sided to receive LP tokens
+    // and adds an EUR trustline so OwnerCount = 2 (LP line + EUR line).
+    let mut dep = base_tx(TransactionType::AMMDeposit, bob, next_seq(&view, &bob), 10);
+    dep.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_SINGLE_ASSET)
+        .unwrap();
+    dep.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    dep.set_issue(sf::ASSET2, usd_issue).unwrap();
+    dep.set_amount(sf::AMOUNT, STAmount::xrp(10 * XRP).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(dep, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+    assert!(view
+        .read(&Keylet::ripple_state(&bob, &gw, &usd))
+        .unwrap()
+        .is_none());
+
+    // Create an EUR trustline so Bob's OwnerCount is 2 (LP line + EUR line)
+    let mut add_eur = base_tx(TransactionType::TrustSet, bob, next_seq(&view, &bob), 10);
+    add_eur
+        .set_amount(sf::LIMIT_AMOUNT, STAmount::iou(1000, 0, eur, gw).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(add_eur, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+
+    // Lower Bob's XRP balance to just above reserve(2) but below reserve(3):
+    // base_reserve = 10 XRP, inc_reserve = 2 XRP -> reserve(2) = 14 XRP, reserve(3) = 16 XRP.
+    // Spend down to 14.5 XRP; withdrawing ~5 XRP brings him to ~19.5 XRP >= 16 XRP.
+    let bob_kl = Keylet::account(&bob);
+    let bob_sle = view.read(&bob_kl).unwrap().unwrap();
+    assert_eq!(bob_sle.get_u32(&sf::OWNER_COUNT).unwrap(), 2);
+    let cur_xrp = bob_sle.get_amount(&sf::BALANCE).unwrap().mantissa();
+    let spend = cur_xrp - (14 * XRP + 500_000) - 10;
+    let mut drain = base_tx(TransactionType::Payment, bob, next_seq(&view, &bob), 10);
+    drain.set_account(sf::DESTINATION, alice).unwrap();
+    drain
+        .set_amount(sf::AMOUNT, STAmount::xrp(spend).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(drain, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+
+    // Submit AMMWithdraw tfWithdrawAll with tx.Asset = USD, tx.Asset2 = XRP (reversed vs ammSle)
+    let mut wd = base_tx(TransactionType::AMMWithdraw, bob, next_seq(&view, &bob), 10);
+    wd.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_WITHDRAW_ALL)
+        .unwrap();
+    wd.set_issue(sf::ASSET, usd_issue).unwrap();
+    wd.set_issue(sf::ASSET2, Issue::Xrp).unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(wd, &bob_pk, &bob_sk)).ter,
+        TER::TesSuccess
+    );
+    // Bob now holds the newly created USD trustline and received XRP
+    assert!(view
+        .read(&Keylet::ripple_state(&bob, &gw, &usd))
+        .unwrap()
+        .is_some());
+}

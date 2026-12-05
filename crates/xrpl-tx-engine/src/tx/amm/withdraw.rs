@@ -278,11 +278,17 @@ impl Transactor for AMMWithdraw {
             .get_account(&sf::ACCOUNT)
             .ok_or(TxEngineError::MissingField("Account"))?;
 
+        let amm_asset1 = amm_sle
+            .get_issue(&sf::ASSET)
+            .ok_or(TxEngineError::MissingField("Asset"))?;
+        let amm_asset2 = amm_sle
+            .get_issue(&sf::ASSET2)
+            .ok_or(TxEngineError::MissingField("Asset2"))?;
         let (bal1, bal2, lpt_bal_raw) = amm_holds(
             ctx.view,
             &amm_sle,
-            &asset1,
-            &asset2,
+            &amm_asset1,
+            &amm_asset2,
             FreezeHandling::IgnoreFreeze,
         )?;
         let lp_holds = amm_lp_holds(ctx.view, &asset1, &asset2, &amm_acct, &account, false)?;
@@ -312,6 +318,9 @@ impl Transactor for AMMWithdraw {
                     let frac = Number::from_amount(&frac_st);
                     let a1 = get_rounded_asset(&rules, &bal1, frac, IsDeposit::No)?;
                     let a2 = get_rounded_asset(&rules, &bal2, frac, IsDeposit::No)?;
+                    if a1.is_zero() || a2.is_zero() {
+                        return Ok(TER::TecAmmFailed);
+                    }
                     (a1, Some(a2), tok)
                 }
             }
@@ -329,15 +338,26 @@ impl Transactor for AMMWithdraw {
                 if tok == lpt_bal {
                     (bal1, Some(bal2), tok)
                 } else {
-                    let frac_st = tok.div(&lpt_bal, Some(lpt_bal.issue()))?;
+                    let tok_adj = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+                        adjust_lp_tokens(&lpt_bal, &tok, IsDeposit::No)?
+                    } else {
+                        tok
+                    };
+                    if rules.enabled(&feature_ids::FIX_AM_MV1_3) && tok_adj.is_zero() {
+                        return Ok(TER::TecAmmInvalidTokens);
+                    }
+                    let frac_st = tok_adj.div(&lpt_bal, Some(lpt_bal.issue()))?;
                     let frac = Number::from_amount(&frac_st);
                     let a1 = get_rounded_asset(&rules, &bal1, frac, IsDeposit::No)?;
                     let a2 = get_rounded_asset(&rules, &bal2, frac, IsDeposit::No)?;
+                    if a1.is_zero() || a2.is_zero() {
+                        return Ok(TER::TecAmmFailed);
+                    }
                     let (a1, a2, tok_f) = adjust_amounts_by_lp_tokens(
                         &a1,
                         &a2,
                         &lpt_bal,
-                        &tok,
+                        &tok_adj,
                         IsDeposit::No,
                         &rules,
                     )?;
@@ -509,7 +529,15 @@ impl Transactor for AMMWithdraw {
                 } else {
                     bal2
                 };
-                if tok == lpt_bal {
+                let tok_adj = if rules.enabled(&feature_ids::FIX_AM_MV1_3) {
+                    adjust_lp_tokens(&lpt_bal, &tok, IsDeposit::No)?
+                } else {
+                    tok
+                };
+                if rules.enabled(&feature_ids::FIX_AM_MV1_3) && tok_adj.is_zero() {
+                    return Ok(TER::TecAmmInvalidTokens);
+                }
+                if tok_adj == lpt_bal {
                     let other_bal = if amt_min.issue() == bal1.issue() {
                         bal2
                     } else {
@@ -519,11 +547,11 @@ impl Transactor for AMMWithdraw {
                         return Ok(TER::TecAmmBalance);
                     }
                 }
-                let a_out = amm_asset_out(&bal, &lpt_bal, &tok, tfee, &rules)?;
+                let a_out = amm_asset_out(&bal, &lpt_bal, &tok_adj, tfee, &rules)?;
                 if !amt_min.is_zero() && a_out < amt_min {
                     return Ok(TER::TecAmmFailed);
                 }
-                (a_out, None, tok)
+                (a_out, None, tok_adj)
             }
             TF_LIMIT_LP_TOKEN => {
                 let amt_min = ctx
@@ -574,48 +602,70 @@ impl Transactor for AMMWithdraw {
             _ => return Ok(TER::TemMalformed),
         };
 
-        // Check reserve if withdrawing an asset creates a new RippleState/MPToken for `account`
-        let mut new_owner_objs = 0i32;
-        for w_amt in [Some(w1), w2_opt].into_iter().flatten() {
-            match w_amt.issue() {
-                Issue::Xrp => {}
-                Issue::Iou { currency, issuer } => {
-                    if account != issuer
-                        && ctx
-                            .view
-                            .read(&Keylet::ripple_state(&account, &issuer, &currency))?
-                            .is_none()
-                    {
-                        new_owner_objs += 1;
+        // Match rippled `AMMWithdraw::withdraw`: check reserve per asset right before
+        // sending it (so withdrawing XRP first increases the account's XRP balance
+        // before creating a trustline/MPToken for asset2), then redeem LP tokens.
+        let check_sufficient_reserve =
+            |view: &dyn ApplyView, issue: &Issue| -> Result<TER, TxEngineError> {
+                if !rules.enabled(&feature_ids::FIX_AM_MV1_2) || matches!(issue, Issue::Xrp) {
+                    return Ok(TER::TesSuccess);
+                }
+                let missing = match issue {
+                    Issue::Xrp => false,
+                    Issue::Iou { currency, issuer } => {
+                        account != *issuer
+                            && view
+                                .read(&Keylet::ripple_state(&account, issuer, currency))?
+                                .is_none()
+                    }
+                    Issue::Mpt { mpt_id } => {
+                        let issuer = mpt_issuer(mpt_id)?;
+                        account != issuer
+                            && view
+                                .read(&Keylet::mptoken(
+                                    &Keylet::mptoken_issuance(mpt_id).key,
+                                    &account,
+                                ))?
+                                .is_none()
+                    }
+                };
+                if missing {
+                    let acct_sle = read_account(view, &account)?
+                        .ok_or(TxEngineError::MissingField("Account"))?;
+                    let owner_count = acct_sle.get_u32(&sf::OWNER_COUNT).unwrap_or(0);
+                    let reserve = if owner_count < 2 {
+                        0
+                    } else {
+                        account_reserve_apply(view, &acct_sle, 1)
+                    };
+                    let bal_drops = acct_sle
+                        .get_amount(&sf::BALANCE)
+                        .map_or(0u64, |a| a.mantissa());
+                    let balance_adj = ctx.pre_fee_balance.max(bal_drops);
+                    if balance_adj < reserve {
+                        return Ok(TER::TecInsufficientReserve);
                     }
                 }
-                Issue::Mpt { mpt_id } => {
-                    let issuer = mpt_issuer(&mpt_id)?;
-                    if account != issuer
-                        && ctx
-                            .view
-                            .read(&Keylet::mptoken(
-                                &Keylet::mptoken_issuance(&mpt_id).key,
-                                &account,
-                            ))?
-                            .is_none()
-                    {
-                        new_owner_objs += 1;
-                    }
-                }
-            }
+                Ok(TER::TesSuccess)
+            };
+
+        // Send withdrawn assets (AMM -> account, waive transfer fee)
+        let res1 = check_sufficient_reserve(ctx.view, &w1.issue())?;
+        if res1 != TER::TesSuccess {
+            return Ok(res1);
         }
-        if new_owner_objs > 0 {
-            let liq = xrp_liquid_apply(ctx.view, &account, new_owner_objs)?;
-            if liq == 0 {
-                let acct_sle = read_account(ctx.view, &account)?
-                    .ok_or(TxEngineError::MissingField("Account"))?;
-                let bal_drops = acct_sle
-                    .get_amount(&sf::BALANCE)
-                    .map_or(0u64, |a| a.mantissa());
-                if bal_drops < account_reserve_apply(ctx.view, &acct_sle, new_owner_objs) {
-                    return Ok(TER::TecInsufficientReserve);
-                }
+        let r1 = account_send(ctx.view, &amm_acct, &account, &w1, &amm_acct, WaiveFee::Yes)?;
+        if r1 != TER::TesSuccess {
+            return Ok(r1);
+        }
+        if let Some(w2) = w2_opt {
+            let res2 = check_sufficient_reserve(ctx.view, &w2.issue())?;
+            if res2 != TER::TesSuccess {
+                return Ok(res2);
+            }
+            let r2 = account_send(ctx.view, &amm_acct, &account, &w2, &amm_acct, WaiveFee::Yes)?;
+            if r2 != TER::TesSuccess {
+                return Ok(r2);
             }
         }
 
@@ -630,18 +680,6 @@ impl Transactor for AMMWithdraw {
         )?;
         if r_lp != TER::TesSuccess {
             return Ok(r_lp);
-        }
-
-        // Send withdrawn assets (AMM -> account, waive transfer fee)
-        let r1 = account_send(ctx.view, &amm_acct, &account, &w1, &amm_acct, WaiveFee::Yes)?;
-        if r1 != TER::TesSuccess {
-            return Ok(r1);
-        }
-        if let Some(w2) = w2_opt {
-            let r2 = account_send(ctx.view, &amm_acct, &account, &w2, &amm_acct, WaiveFee::Yes)?;
-            if r2 != TER::TesSuccess {
-                return Ok(r2);
-            }
         }
 
         let new_lpt = lpt_bal.sub(&lp_burn)?;
