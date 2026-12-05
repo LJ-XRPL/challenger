@@ -632,7 +632,8 @@ struct ClientState {
     proposer: Mutex<stateless::StatelessProposer>,
     verify_stats: StatelessVerifyStats,
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
-    cookie_to_proof: Mutex<HashMap<u32, (PeerId, ProofKey, oneshot::Sender<TMProofPathResponse>)>>,
+    cookie_to_proof:
+        std::sync::Mutex<HashMap<u32, (PeerId, ProofKey, oneshot::Sender<TMProofPathResponse>)>>,
     pending_raw_ledger_data: Mutex<HashMap<u32, (PeerId, oneshot::Sender<TMLedgerData>)>>,
     next_cookie: AtomicU64,
     proof_rr: AtomicUsize,
@@ -755,7 +756,7 @@ async fn main() {
         proposer: Mutex::new(proposer),
         verify_stats: StatelessVerifyStats::new(config.stateless_verify),
         pending_proofs: Mutex::new(HashMap::new()),
-        cookie_to_proof: Mutex::new(HashMap::new()),
+        cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
         pending_raw_ledger_data: Mutex::new(HashMap::new()),
         next_cookie: AtomicU64::new(1),
         proof_rr: AtomicUsize::new(0),
@@ -1155,7 +1156,10 @@ async fn run_overlay_loop(
                                 let _ = raw_tx.send(data);
                             } else {
                                 let proof_waiter = {
-                                    let mut g = state.cookie_to_proof.lock().await;
+                                    let mut g = state
+                                        .cookie_to_proof
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     if g.get(&cookie).is_some_and(|(pid, _, _)| *pid == peer_id) {
                                         g.remove(&cookie).map(|(_, pk, tx)| (pk, tx))
                                     } else {
@@ -1681,6 +1685,21 @@ where
     Err(last_err)
 }
 
+struct CookieGuard {
+    state: Arc<ClientState>,
+    cookie: u32,
+}
+
+impl Drop for CookieGuard {
+    fn drop(&mut self) {
+        self.state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.cookie);
+    }
+}
+
 async fn request_proof_from_single_peer(
     state: &Arc<ClientState>,
     peer_id: PeerId,
@@ -1700,18 +1719,31 @@ async fn request_proof_from_single_peer(
             node_ids.push(nid.to_bytes());
         }
     }
-    let mut rnd_bytes = [0u8; 4];
-    let _ = openssl::rand::rand_bytes(&mut rnd_bytes);
-    let cookie = ((u32::from_ne_bytes(rnd_bytes)
-        ^ (state.next_cookie.fetch_add(1, Ordering::Relaxed) as u32))
-        & 0x7fff_ffff)
-        .max(1);
     let (tx, rx) = oneshot::channel();
-    state
-        .cookie_to_proof
-        .lock()
-        .await
-        .insert(cookie, (peer_id, proof_key, tx));
+    let cookie = {
+        let mut guard = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cookie;
+        loop {
+            let mut rnd_bytes = [0u8; 4];
+            let _ = openssl::rand::rand_bytes(&mut rnd_bytes);
+            cookie = ((u32::from_ne_bytes(rnd_bytes)
+                ^ (state.next_cookie.fetch_add(1, Ordering::Relaxed) as u32))
+                & 0x7fff_ffff)
+                .max(1);
+            if !guard.contains_key(&cookie) {
+                break;
+            }
+        }
+        guard.insert(cookie, (peer_id, proof_key, tx));
+        cookie
+    };
+    let _cookie_guard = CookieGuard {
+        state: Arc::clone(state),
+        cookie,
+    };
 
     let req = PeerMessage::GetLedger(TMGetLedger {
         itype,
@@ -1724,16 +1756,12 @@ async fn request_proof_from_single_peer(
         query_depth: Some(1),
     });
     if state.overlay.send_to(peer_id, &req).await.is_err() {
-        state.cookie_to_proof.lock().await.remove(&cookie);
         return Err("failed to send proof request to peer".to_owned());
     }
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(_)) => Err("proof request cancelled".to_owned()),
-        Err(_) => {
-            state.cookie_to_proof.lock().await.remove(&cookie);
-            Err("timed out waiting for peer proof".to_owned())
-        }
+        Err(_) => Err("timed out waiting for peer proof".to_owned()),
     }
 }
 
@@ -3612,7 +3640,7 @@ mod tests {
             proposer: Mutex::new(proposer),
             verify_stats: StatelessVerifyStats::new(false),
             pending_proofs: Mutex::new(HashMap::new()),
-            cookie_to_proof: Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
             pending_raw_ledger_data: Mutex::new(HashMap::new()),
             next_cookie: AtomicU64::new(1),
             proof_rr: AtomicUsize::new(0),

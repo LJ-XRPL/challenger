@@ -697,9 +697,17 @@ impl LightVerifier {
     }
 
     /// Decodes a compact `0x04` proposal payload, cryptographically verifies its `PRP\0` signature,
+    /// checks `close_time` clock bounds (`now ± 300s` on native targets) and UNL expiration,
     /// resolves ephemeral → master UNL identity, and updates live consensus round convergence state.
     pub fn verify_proposal_bytes(&mut self, bytes: &[u8]) -> Result<ProposalResult, LightError> {
-        self.verify_proposal_bytes_at(bytes, None)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.verify_proposal_bytes_at(bytes, Some(system_ripple_epoch_now()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.verify_proposal_bytes_at(bytes, None)
+        }
     }
 
     /// Decodes a compact `0x04` proposal payload, cryptographically verifies its `PRP\0` signature,
@@ -2389,7 +2397,7 @@ mod tests {
             .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&prop_body])
             .unwrap();
         let zero_prop = pack_proposal_wire(1, 0, &prev, &tx_set, val.1 .1.as_bytes(), &prop_sig.0);
-        assert!(verifier.verify_proposal_bytes(&zero_prop).is_err());
+        assert!(verifier.verify_proposal_bytes_at(&zero_prop, Some(300)).is_err());
 
         // Advance quorum to ledger_seq = 5000, then verify replay floor rejects seq 4000.
         let (tip_hdr, tip_raw) = make_test_header(5000, [0u8; 32], [0u8; 32], 300);
@@ -2476,10 +2484,10 @@ mod tests {
             .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&prop_body])
             .unwrap();
         let mut wire = pack_proposal_wire(1, 200, &prev, &tx_set, val.1.as_bytes(), &sig.0);
-        assert!(verifier.verify_proposal_bytes(&wire).is_ok());
+        assert!(verifier.verify_proposal_bytes_at(&wire, Some(200)).is_ok());
         wire.push(0x99);
-        assert!(verifier.verify_proposal_bytes(&wire).is_err());
-        assert!(verifier.verify_proposal_bytes(&vec![0u8; 1025]).is_err());
+        assert!(verifier.verify_proposal_bytes_at(&wire, Some(200)).is_err());
+        assert!(verifier.verify_proposal_bytes_at(&vec![0u8; 1025], Some(200)).is_err());
     }
 
     #[test]

@@ -82,6 +82,9 @@ const WS_MAX_FRAME_BYTES: usize = 16 * 1024;
 const WS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
 const WS_MAX_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const STATIC_CACHE_MAX_FILES: usize = 64;
+const STATIC_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const QUORUM_HASHES_CAPACITY: usize = 256;
 
 const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
 
@@ -393,7 +396,7 @@ OPTIONS:
   --max-peers <N>                   Maximum outbound XRPL peer connections (default: 6)
   --allowed-origin <ORIGIN>         Allowlisted browser Origin for /ws (repeatable)
   --trust-cf-headers                Trust CF-Connecting-IP from loopback/RFC1918 proxies
-  --trust-forwarded-for             Trust leftmost X-Forwarded-For IP from loopback/private proxies
+  --trust-forwarded-for             Trust rightmost untrusted X-Forwarded-For IP from loopback/private proxies
   -h, --help                        Show this help"
     );
 }
@@ -629,26 +632,94 @@ impl RateLimitMap {
     }
 }
 
+struct BoundedTtlMap<K, V> {
+    map: HashMap<K, (Instant, V)>,
+    order: VecDeque<K>,
+    max_entries: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedTtlMap<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn get(&self, key: &K, ttl: Duration) -> Option<&V> {
+        let (ts, val) = self.map.get(key)?;
+        if ts.elapsed() <= ttl {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn contains_fresh(&self, key: &K, ttl: Duration, now: Instant) -> bool {
+        self.map
+            .get(key)
+            .is_some_and(|(ts, _)| now.duration_since(*ts) < ttl)
+    }
+
+    fn insert(&mut self, key: K, val: V, ttl: Duration, now: Instant) {
+        if !self.map.contains_key(&key) && self.map.len() >= self.max_entries {
+            self.map.retain(|_, (ts, _)| now.duration_since(*ts) <= ttl);
+            self.order.retain(|k| self.map.contains_key(k));
+            while self.map.len() >= self.max_entries {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.map.remove(&oldest);
+            }
+        }
+        if self.map.insert(key.clone(), (now, val)).is_none() {
+            self.order.push_back(key);
+        }
+        if self.order.len() > self.max_entries.saturating_mul(2) {
+            self.order.retain(|k| self.map.contains_key(k));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedStaticFile {
+    bytes: Arc<[u8]>,
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    etag: String,
+    mime: &'static str,
+}
+
 type ProofKey = (Hash256, Hash256, TMLedgerMapType);
 type CachedHeader = (Hash256, u32, Arc<Vec<u8>>);
 type CachedValidation = ((Hash256, String), Arc<Vec<u8>>);
 
 struct AppState {
     config: CliConfig,
+    canonical_static_dir: Option<PathBuf>,
+    static_cache: RwLock<HashMap<PathBuf, CachedStaticFile>>,
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
     cookie_to_proof: Mutex<HashMap<u32, (ProofKey, bool)>>,
     next_cookie: AtomicU64,
     cookie_secret: u32,
-    proof_cache: RwLock<HashMap<ProofKey, (Instant, TMProofPathResponse)>>,
-    proof_neg_cache: RwLock<HashMap<ProofKey, (Instant, String)>>,
-    recent_tx_hashes: Mutex<HashMap<Hash256, Instant>>,
+    proof_cache: RwLock<BoundedTtlMap<ProofKey, TMProofPathResponse>>,
+    proof_neg_cache: RwLock<BoundedTtlMap<ProofKey, String>>,
+    recent_tx_hashes: Mutex<BoundedTtlMap<Hash256, ()>>,
     banned_ips: Mutex<HashMap<IpAddr, Instant>>,
     proof_rr: AtomicUsize,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     cached_unl: RwLock<Option<String>>,
     edge_verifier: RwLock<LightVerifier>,
+    quorum_hashes: RwLock<HashSet<[u8; 32]>>,
+    quorum_hash_order: Mutex<VecDeque<[u8; 32]>>,
     recent_headers: RwLock<VecDeque<CachedHeader>>,
     recent_validations: RwLock<VecDeque<CachedValidation>>,
     latest_ledger_seq: AtomicU64,
@@ -798,42 +869,49 @@ impl AppState {
     }
 
     async fn get_neg_cached_proof(&self, key: &ProofKey) -> Option<String> {
-        let guard = self.proof_neg_cache.read().await;
-        let (ts, err) = guard.get(key)?;
-        if ts.elapsed() < Duration::from_secs(20) {
-            Some(err.clone())
-        } else {
-            None
-        }
+        self.proof_neg_cache
+            .read()
+            .await
+            .get(key, Duration::from_secs(20))
+            .cloned()
     }
 
     async fn put_neg_cached_proof(&self, key: ProofKey, err: String) {
-        let mut guard = self.proof_neg_cache.write().await;
-        if guard.len() >= 4096 {
-            let now = Instant::now();
-            guard.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(20));
-            if guard.len() >= 4096 {
-                guard.clear();
-            }
-        }
-        guard.insert(key, (Instant::now(), err));
+        self.proof_neg_cache.write().await.insert(
+            key,
+            err,
+            Duration::from_secs(20),
+            Instant::now(),
+        );
     }
 
     async fn record_tx_if_new(&self, hash: Hash256) -> bool {
         let mut guard = self.recent_tx_hashes.lock().await;
         let now = Instant::now();
         let ttl = Duration::from_secs(60);
-        if guard.len() >= 4096 {
-            guard.retain(|_, ts| now.duration_since(*ts) < ttl);
-            if guard.len() >= 4096 {
-                guard.clear();
-            }
-        }
-        if guard.get(&hash).is_some_and(|ts| now.duration_since(*ts) < ttl) {
+        if guard.contains_fresh(&hash, ttl, now) {
             return false;
         }
-        guard.insert(hash, now);
+        guard.insert(hash, (), ttl, now);
         true
+    }
+
+    async fn record_quorum_hash(&self, hash: [u8; 32]) {
+        let mut set = self.quorum_hashes.write().await;
+        if !set.insert(hash) {
+            return;
+        }
+        let mut order = self.quorum_hash_order.lock().await;
+        if order.len() >= QUORUM_HASHES_CAPACITY {
+            if let Some(old) = order.pop_front() {
+                set.remove(&old);
+            }
+        }
+        order.push_back(hash);
+    }
+
+    async fn is_quorum_hash(&self, hash: &[u8; 32]) -> bool {
+        self.quorum_hashes.read().await.contains(hash)
     }
 
     /// Records a quorum-validated ledger header and advances `latest_ledger_seq`.
@@ -879,25 +957,18 @@ impl AppState {
     }
 
     async fn get_cached_proof(&self, key: &ProofKey) -> Option<TMProofPathResponse> {
-        let guard = self.proof_cache.read().await;
-        let (ts, resp) = guard.get(key)?;
-        if ts.elapsed() <= PROOF_CACHE_TTL {
-            Some(resp.clone())
-        } else {
-            None
-        }
+        self.proof_cache
+            .read()
+            .await
+            .get(key, PROOF_CACHE_TTL)
+            .cloned()
     }
 
     async fn put_cached_proof(&self, key: ProofKey, resp: TMProofPathResponse) {
-        let mut guard = self.proof_cache.write().await;
-        if guard.len() >= PROOF_CACHE_CAPACITY {
-            let now = Instant::now();
-            guard.retain(|_, (ts, _)| now.duration_since(*ts) <= PROOF_CACHE_TTL);
-            if guard.len() >= PROOF_CACHE_CAPACITY {
-                guard.clear();
-            }
-        }
-        guard.insert(key, (Instant::now(), resp));
+        self.proof_cache
+            .write()
+            .await
+            .insert(key, resp, PROOF_CACHE_TTL, Instant::now());
     }
 
     async fn add_discovered_peer(&self, addr: SocketAddr) {
@@ -1019,22 +1090,37 @@ async fn main() {
     let _ = openssl::rand::rand_bytes(&mut secret_bytes);
     let cookie_secret = u32::from_ne_bytes(secret_bytes);
 
+    let canonical_static_dir = match &config.static_dir {
+        Some(dir) => match tokio::fs::canonicalize(dir).await {
+            Ok(canon) => Some(canon),
+            Err(e) => {
+                warn!(dir = %dir.display(), error = %e, "failed to canonicalize --static-dir");
+                None
+            }
+        },
+        None => None,
+    };
+
     let state = Arc::new(AppState {
         config: config.clone(),
+        canonical_static_dir,
+        static_cache: RwLock::new(HashMap::new()),
         overlay: overlay.clone(),
         broadcast_tx,
         pending_proofs: Mutex::new(HashMap::new()),
         cookie_to_proof: Mutex::new(HashMap::new()),
         next_cookie: AtomicU64::new(1),
         cookie_secret,
-        proof_cache: RwLock::new(HashMap::new()),
-        proof_neg_cache: RwLock::new(HashMap::new()),
-        recent_tx_hashes: Mutex::new(HashMap::new()),
+        proof_cache: RwLock::new(BoundedTtlMap::new(PROOF_CACHE_CAPACITY)),
+        proof_neg_cache: RwLock::new(BoundedTtlMap::new(PROOF_CACHE_CAPACITY)),
+        recent_tx_hashes: Mutex::new(BoundedTtlMap::new(PROOF_CACHE_CAPACITY)),
         banned_ips: Mutex::new(HashMap::new()),
         proof_rr: AtomicUsize::new(0),
         discovered_peers: Mutex::new(VecDeque::with_capacity(DISCOVERED_PEERS_CAPACITY)),
         cached_unl: RwLock::new(None),
         edge_verifier: RwLock::new(edge_verifier),
+        quorum_hashes: RwLock::new(HashSet::with_capacity(QUORUM_HASHES_CAPACITY)),
+        quorum_hash_order: Mutex::new(VecDeque::with_capacity(QUORUM_HASHES_CAPACITY)),
         recent_headers: RwLock::new(VecDeque::with_capacity(RECENT_HEADERS_CAPACITY)),
         recent_validations: RwLock::new(VecDeque::with_capacity(RECENT_VALIDATIONS_CAPACITY)),
         latest_ledger_seq: AtomicU64::new(0),
@@ -1154,6 +1240,10 @@ async fn main() {
         .expect("failed to bind HTTP/WS listener");
     info!(addr = %config.listen, "relay listening");
 
+    let tcp_conn_sem = Arc::new(Semaphore::new(
+        config.max_clients.saturating_mul(2).max(256),
+    ));
+
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -1172,9 +1262,15 @@ async fn main() {
                 }
             }
         };
+        let Ok(tcp_permit) = Arc::clone(&tcp_conn_sem).try_acquire_owned() else {
+            state.rejected_connections.fetch_add(1, Ordering::Relaxed);
+            drop(tcp_stream);
+            continue;
+        };
         let _ = tcp_stream.set_nodelay(true);
         let app_clone = app.clone();
         tokio::spawn(async move {
+            let _tcp_permit = tcp_permit;
             let io = TokioIo::new(tcp_stream);
             let upgrade_started = Arc::new(Notify::new());
             let upgrade_signal = Arc::clone(&upgrade_started);
@@ -1397,6 +1493,11 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
                 peer_id, message, ..
             } => match message {
                 PeerMessage::ProposeSet(prop) => {
+                    if state.active_clients.load(Ordering::Relaxed)
+                        <= state.compact_clients.load(Ordering::Relaxed)
+                    {
+                        continue;
+                    }
                     if prop.node_pub_key.len() <= u8::MAX as usize
                         && prop.signature.len() <= u16::MAX as usize
                     {
@@ -1505,6 +1606,7 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
                         let lh = Hash256(lh_bytes);
 
                         if quorum_met {
+                            state.record_quorum_hash(lh_bytes).await;
                             if let Some((seq, hdr_frame)) = unvalidated_header_frames.remove(&lh) {
                                 state.record_quorum_header(lh, seq, hdr_frame).await;
                             } else if let Some(seq) = verified_hdr_seq {
@@ -1584,6 +1686,7 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
                                 }
                                 let frame = pack_binary_frame(BIN_TAG_LEDGER_HEADER, raw_118);
                                 if hr.quorum_validated {
+                                    state.record_quorum_hash(header.hash).await;
                                     unvalidated_header_frames.remove(&hash);
                                     state
                                         .record_quorum_header(
@@ -1860,7 +1963,20 @@ async fn ready_handler(State(state): State<Arc<AppState>>) -> Response {
     (status, headers, body.to_string()).into_response()
 }
 
-async fn metrics_handler(State(state): State<Arc<AppState>>) -> Response {
+async fn metrics_handler(
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let client_ip = extract_client_ip(
+        &headers,
+        addr.ip(),
+        state.config.trust_cf_headers,
+        state.config.trust_forwarded_for,
+    );
+    if !is_trusted_proxy_ip(client_ip) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let peers = state.overlay.peers().await.len();
     let clients = state.active_clients.load(Ordering::Relaxed);
     let compact_clients = state.compact_clients.load(Ordering::Relaxed);
@@ -2127,8 +2243,8 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
 }
 
 /// Extracts the normalized client IP, reading `CF-Connecting-IP` when `--trust-cf-headers`
-/// is enabled and/or the leftmost `X-Forwarded-For` IP when `--trust-forwarded-for` is enabled,
-/// ONLY when the peer socket is loopback, RFC1918/Docker bridge, or Tailscale CGNAT/ULA.
+/// is enabled and/or the rightmost untrusted `X-Forwarded-For` IP when `--trust-forwarded-for`
+/// is enabled, ONLY when the peer socket is loopback, RFC1918/Docker bridge, or Tailscale CGNAT/ULA.
 fn extract_client_ip(
     headers: &HeaderMap,
     peer_ip: IpAddr,
@@ -2146,17 +2262,57 @@ fn extract_client_ip(
             }
         }
         if trust_forwarded_for {
-            if let Some(ip) = headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .and_then(|first| first.trim().parse::<IpAddr>().ok())
-            {
+            let mut rightmost_valid: Option<IpAddr> = None;
+            for val in headers.get_all("x-forwarded-for").iter().rev() {
+                if let Ok(s) = val.to_str() {
+                    for part in s.rsplit(',') {
+                        if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                            if rightmost_valid.is_none() {
+                                rightmost_valid = Some(ip);
+                            }
+                            if !is_trusted_proxy_ip(ip) {
+                                return normalize_client_ip(ip);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ip) = rightmost_valid {
                 return normalize_client_ip(ip);
             }
         }
     }
     normalize_client_ip(peer_ip)
+}
+
+fn broadcast_item_to_ws_message(item: BroadcastItem, compact_mode: bool) -> Option<Message> {
+    match item {
+        BroadcastItem::Text {
+            text,
+            skip_in_compact,
+        } => {
+            if compact_mode && skip_in_compact {
+                None
+            } else {
+                Some(Message::Text(text.as_ref().clone()))
+            }
+        }
+        BroadcastItem::HeaderOrManifest(bytes) => Some(Message::Binary(bytes.as_ref().clone())),
+        BroadcastItem::Validation { bytes, surplus } => {
+            if compact_mode && surplus {
+                None
+            } else {
+                Some(Message::Binary(bytes.as_ref().clone()))
+            }
+        }
+        BroadcastItem::Proposal(bytes) => {
+            if compact_mode {
+                None
+            } else {
+                Some(Message::Binary(bytes.as_ref().clone()))
+            }
+        }
+    }
 }
 
 async fn ws_send_timeout(
@@ -2285,41 +2441,48 @@ async fn handle_ws_client(
                 }
             }
             bcast = rx.recv() => {
-                match bcast {
-                    Ok(BroadcastItem::Text { text, skip_in_compact }) => {
-                        if compact_mode && skip_in_compact {
-                            continue;
-                        }
-                        if !ws_send_timeout(&mut ws_tx, Message::Text(text.as_ref().clone())).await {
-                            break;
-                        }
-                    }
-                    Ok(BroadcastItem::HeaderOrManifest(bytes)) => {
-                        if !ws_send_timeout(&mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
-                            break;
-                        }
-                    }
-                    Ok(BroadcastItem::Validation { bytes, surplus }) => {
-                        if compact_mode && surplus {
-                            continue;
-                        }
-                        if !ws_send_timeout(&mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
-                            break;
-                        }
-                    }
-                    Ok(BroadcastItem::Proposal(bytes)) => {
-                        if compact_mode {
-                            continue;
-                        }
-                        if !ws_send_timeout(&mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
-                            break;
-                        }
-                    }
+                let first_msg = match bcast {
+                    Ok(item) => broadcast_item_to_ws_message(item, compact_mode),
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         state.lagged_drops.fetch_add(n, Ordering::Relaxed);
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
+                };
+                let Some(msg) = first_msg else {
+                    continue;
+                };
+                if !ws_feed_timeout(&mut ws_tx, msg).await {
+                    break;
+                }
+                let mut closed = false;
+                let mut send_failed = false;
+                let mut extra_fed = 0usize;
+                let mut drained = 0usize;
+                while extra_fed < 15 && drained < 64 {
+                    match rx.try_recv() {
+                        Ok(item) => {
+                            drained += 1;
+                            if let Some(next_msg) = broadcast_item_to_ws_message(item, compact_mode) {
+                                if !ws_feed_timeout(&mut ws_tx, next_msg).await {
+                                    send_failed = true;
+                                    break;
+                                }
+                                extra_fed += 1;
+                            }
+                        }
+                        Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                            state.lagged_drops.fetch_add(n, Ordering::Relaxed);
+                        }
+                        Err(broadcast::error::TryRecvError::Empty) => break,
+                        Err(broadcast::error::TryRecvError::Closed) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if send_failed || !ws_flush_timeout(&mut ws_tx).await || closed {
+                    break;
                 }
             }
             Some(text) = direct_rx.recv() => {
@@ -2600,8 +2763,8 @@ async fn handle_proof_request(
     };
 
     // Reject ledger hashes the relay has not seen quorum-validated (prevents upstream DoS
-    // with random/unvalidated ledger hashes).
-    if !state.edge_verifier.read().await.is_quorum_validated(&lh_arr) {
+    // with random/unvalidated ledger hashes) without contending on edge_verifier's write lock.
+    if !state.is_quorum_hash(&lh_arr).await {
         return make_err("ledger_hash has not been quorum-validated by this relay".to_owned());
     }
 
@@ -2888,8 +3051,30 @@ fn has_unsafe_path_component(rel: &Path) -> bool {
     false
 }
 
-async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Response {
-    let Some(root) = &state.config.static_dir else {
+fn if_none_match_matches(req_headers: &HeaderMap, etag: &str) -> bool {
+    for val in req_headers.get_all(header::IF_NONE_MATCH) {
+        if let Ok(s) = val.to_str() {
+            for tag in s.split(',') {
+                let candidate = tag.trim();
+                if candidate == "*" {
+                    return true;
+                }
+                let stripped = candidate.strip_prefix("W/").unwrap_or(candidate);
+                if stripped == etag {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn static_handler(
+    uri: Uri,
+    req_headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let Some(canonical_dir) = &state.canonical_static_dir else {
         return (
             StatusCode::NOT_FOUND,
             "xrpl-light-relay: connect via WebSocket at /ws, health at /health, UNL at /unl",
@@ -2908,70 +3093,148 @@ async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Respons
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let Ok(canonical_dir) = tokio::fs::canonicalize(root).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     let full = canonical_dir.join(&rel);
-    let Ok(canonical_file) = tokio::fs::canonicalize(&full).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !canonical_file.starts_with(&canonical_dir) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-
-    let Ok(meta) = tokio::fs::metadata(&canonical_file).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !meta.is_file() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    if meta.len() > MAX_STATIC_FILE_BYTES {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    }
-
-    match tokio::fs::read(&canonical_file).await {
-        Ok(bytes) => {
-            let mime = mime_for_path(&canonical_file);
-            let cache_ctl = match canonical_file
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
+    let cached = state.static_cache.read().await.get(&full).cloned();
+    let entry = if let Some(hit) = cached {
+        match tokio::fs::metadata(&full).await {
+            Ok(meta)
+                if meta.is_file()
+                    && meta.len() == hit.len
+                    && meta.modified().ok() == hit.mtime =>
             {
-                "wasm" | "png" | "jpg" | "jpeg" | "webp" | "svg" => {
-                    "public, max-age=3600, s-maxage=3600"
-                }
-                _ => "no-cache, must-revalidate",
-            };
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctl));
-            headers.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-            headers.insert(
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("strict-origin-when-cross-origin"),
-            );
-            headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(STATIC_CSP),
-            );
-            if is_cross_origin_static_asset(req_path) {
-                headers.insert(
-                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                    HeaderValue::from_static("*"),
-                );
-                headers.insert(
-                    HeaderName::from_static("cross-origin-resource-policy"),
-                    HeaderValue::from_static("cross-origin"),
-                );
+                hit
             }
-            (StatusCode::OK, headers, bytes).into_response()
+            Ok(meta) if meta.is_file() => {
+                if meta.len() > MAX_STATIC_FILE_BYTES {
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                }
+                let Ok(canonical_file) = tokio::fs::canonicalize(&full).await else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                if !canonical_file.starts_with(canonical_dir) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let Ok(bytes) = tokio::fs::read(&canonical_file).await else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                let etag = format!(
+                    "\"{}\"",
+                    hex::encode(&xrpl_crypto::sha512_half(&bytes)[..16])
+                );
+                let fresh = CachedStaticFile {
+                    bytes: Arc::from(bytes),
+                    mtime: meta.modified().ok(),
+                    len: meta.len(),
+                    etag,
+                    mime: mime_for_path(&canonical_file),
+                };
+                insert_static_cache(&state.static_cache, full, fresh.clone()).await;
+                fresh
+            }
+            _ => {
+                state.static_cache.write().await.remove(&full);
+                return StatusCode::NOT_FOUND.into_response();
+            }
         }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    } else {
+        let Ok(canonical_file) = tokio::fs::canonicalize(&full).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !canonical_file.starts_with(canonical_dir) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let Ok(meta) = tokio::fs::metadata(&canonical_file).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !meta.is_file() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if meta.len() > MAX_STATIC_FILE_BYTES {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        let Ok(bytes) = tokio::fs::read(&canonical_file).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let etag = format!(
+            "\"{}\"",
+            hex::encode(&xrpl_crypto::sha512_half(&bytes)[..16])
+        );
+        let fresh = CachedStaticFile {
+            bytes: Arc::from(bytes),
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+            etag,
+            mime: mime_for_path(&canonical_file),
+        };
+        insert_static_cache(&state.static_cache, full, fresh.clone()).await;
+        fresh
+    };
+
+    let cache_ctl = match rel.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "wasm" | "png" | "jpg" | "jpeg" | "webp" | "svg" => {
+            "public, max-age=3600, s-maxage=3600"
+        }
+        _ => "no-cache, must-revalidate",
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(entry.mime));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_ctl));
+    if let Ok(etag_val) = HeaderValue::from_str(&entry.etag) {
+        headers.insert(header::ETAG, etag_val);
     }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(STATIC_CSP),
+    );
+    if is_cross_origin_static_asset(req_path) {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        headers.insert(
+            HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("cross-origin"),
+        );
+    }
+
+    if if_none_match_matches(&req_headers, &entry.etag) {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    (StatusCode::OK, headers, entry.bytes.to_vec()).into_response()
+}
+
+async fn insert_static_cache(
+    cache_lock: &RwLock<HashMap<PathBuf, CachedStaticFile>>,
+    key: PathBuf,
+    entry: CachedStaticFile,
+) {
+    let entry_len = entry.bytes.len();
+    if entry_len > STATIC_CACHE_MAX_BYTES {
+        return;
+    }
+    let mut cache = cache_lock.write().await;
+    cache.remove(&key);
+    let mut total_bytes: usize = cache.values().map(|v| v.bytes.len()).sum();
+    while cache.len() >= STATIC_CACHE_MAX_FILES
+        || total_bytes.saturating_add(entry_len) > STATIC_CACHE_MAX_BYTES
+    {
+        let Some(evict_key) = cache.keys().next().cloned() else {
+            break;
+        };
+        if let Some(removed) = cache.remove(&evict_key) {
+            total_bytes = total_bytes.saturating_sub(removed.bytes.len());
+        }
+    }
+    cache.insert(key, entry);
 }
 
 fn is_cross_origin_static_asset(req_path: &str) -> bool {
@@ -3074,7 +3337,7 @@ mod tests {
         xff_only.insert("x-forwarded-for", "203.0.113.77, 10.0.0.1".parse().unwrap());
         assert_eq!(extract_client_ip(&xff_only, lo, true, false), lo);
 
-        // When --trust-forwarded-for is true, leftmost XFF IP is trusted ONLY from proxy IPs.
+        // When --trust-forwarded-for is true, rightmost untrusted XFF IP is trusted ONLY from proxy IPs.
         assert_eq!(
             extract_client_ip(&xff_only, lo, false, true),
             "203.0.113.77".parse::<IpAddr>().unwrap()
@@ -3084,6 +3347,31 @@ mod tests {
             "203.0.113.77".parse::<IpAddr>().unwrap()
         );
         assert_eq!(extract_client_ip(&xff_only, pub_ip, false, true), pub_ip);
+
+        // Spoofed leftmost XFF IPs are ignored: rightmost untrusted IP wins.
+        let mut spoofed_xff = HeaderMap::new();
+        spoofed_xff.insert("x-forwarded-for", "1.2.3.4, 5.6.7.8".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&spoofed_xff, lo, false, true),
+            "5.6.7.8".parse::<IpAddr>().unwrap()
+        );
+
+        // Multiple XFF headers + trailing private hop: rightmost untrusted IP across all headers wins.
+        let mut multi_xff = HeaderMap::new();
+        multi_xff.append("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        multi_xff.append("x-forwarded-for", "5.6.7.8, 10.0.0.1".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&multi_xff, lo, false, true),
+            "5.6.7.8".parse::<IpAddr>().unwrap()
+        );
+
+        // If all XFF IPs are private/trusted, fall back to the rightmost valid IP.
+        let mut all_private_xff = HeaderMap::new();
+        all_private_xff.insert("x-forwarded-for", "10.0.0.2, 10.0.0.1".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&all_private_xff, lo, false, true),
+            "10.0.0.1".parse::<IpAddr>().unwrap()
+        );
 
         // When both flags are set, CF-Connecting-IP takes precedence over X-Forwarded-For.
         assert_eq!(
@@ -3280,20 +3568,24 @@ mod tests {
 
         let state = Arc::new(AppState {
             config: cfg.clone(),
+            canonical_static_dir: None,
+            static_cache: RwLock::new(HashMap::new()),
             overlay,
             broadcast_tx,
             pending_proofs: Mutex::new(HashMap::new()),
             cookie_to_proof: Mutex::new(HashMap::new()),
             next_cookie: AtomicU64::new(1),
             cookie_secret: 0x1234_5678,
-            proof_cache: RwLock::new(HashMap::new()),
-            proof_neg_cache: RwLock::new(HashMap::new()),
-            recent_tx_hashes: Mutex::new(HashMap::new()),
+            proof_cache: RwLock::new(BoundedTtlMap::new(PROOF_CACHE_CAPACITY)),
+            proof_neg_cache: RwLock::new(BoundedTtlMap::new(PROOF_CACHE_CAPACITY)),
+            recent_tx_hashes: Mutex::new(BoundedTtlMap::new(PROOF_CACHE_CAPACITY)),
             banned_ips: Mutex::new(HashMap::new()),
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
+            quorum_hashes: RwLock::new(HashSet::new()),
+            quorum_hash_order: Mutex::new(VecDeque::new()),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),
@@ -3359,8 +3651,23 @@ mod tests {
         let ready_resp = ready_handler(State(Arc::clone(&state))).await;
         assert_eq!(ready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        // 5. /metrics returns Prometheus text with all required counters.
-        let metrics_resp = metrics_handler(State(Arc::clone(&state))).await;
+        // 5. /metrics returns 403 for public IPs and Prometheus text for loopback/private IPs.
+        let lo_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let pub_addr: SocketAddr = "203.0.113.50:12345".parse().unwrap();
+        let forbidden_resp = metrics_handler(
+            HeaderMap::new(),
+            ConnectInfo(pub_addr),
+            State(Arc::clone(&state)),
+        )
+        .await;
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+        let metrics_resp = metrics_handler(
+            HeaderMap::new(),
+            ConnectInfo(lo_addr),
+            State(Arc::clone(&state)),
+        )
+        .await;
         assert_eq!(metrics_resp.status(), StatusCode::OK);
         let body_bytes = axum::body::to_bytes(metrics_resp.into_body(), 16 * 1024)
             .await
@@ -3376,5 +3683,51 @@ mod tests {
         ] {
             assert!(body_str.contains(metric), "missing metric: {metric}");
         }
+    }
+
+    #[test]
+    fn bounded_ttl_map_evicts_oldest_without_wiping() {
+        let mut map = BoundedTtlMap::new(3);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        map.insert(1u32, "a", ttl, now);
+        map.insert(2u32, "b", ttl, now);
+        map.insert(3u32, "c", ttl, now);
+        assert_eq!(map.len(), 3);
+
+        // Inserting a 4th key evicts only the oldest (1), keeping 2 and 3.
+        map.insert(4u32, "d", ttl, now);
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&1, ttl), None);
+        assert_eq!(map.get(&2, ttl), Some(&"b"));
+        assert_eq!(map.get(&3, ttl), Some(&"c"));
+        assert_eq!(map.get(&4, ttl), Some(&"d"));
+    }
+
+    #[test]
+    fn if_none_match_handles_strong_weak_and_wildcard_etags() {
+        let etag = "\"abc123\"";
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_NONE_MATCH, "\"abc123\"".parse().unwrap());
+        assert!(if_none_match_matches(&h, etag));
+
+        let mut h_weak = HeaderMap::new();
+        h_weak.insert(header::IF_NONE_MATCH, "W/\"abc123\"".parse().unwrap());
+        assert!(if_none_match_matches(&h_weak, etag));
+
+        let mut h_list = HeaderMap::new();
+        h_list.insert(
+            header::IF_NONE_MATCH,
+            "\"other\", \"abc123\"".parse().unwrap(),
+        );
+        assert!(if_none_match_matches(&h_list, etag));
+
+        let mut h_star = HeaderMap::new();
+        h_star.insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+        assert!(if_none_match_matches(&h_star, etag));
+
+        let mut h_miss = HeaderMap::new();
+        h_miss.insert(header::IF_NONE_MATCH, "\"different\"".parse().unwrap());
+        assert!(!if_none_match_matches(&h_miss, etag));
     }
 }

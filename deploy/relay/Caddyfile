@@ -3,6 +3,8 @@
 # X-Forwarded-For header with the actual connecting peer IP before proxying over loopback.
 relay.example.com {
     encode zstd gzip
+    @metrics path /metrics
+    respond @metrics 404
     reverse_proxy 127.0.0.1:8080 {
         header_up X-Forwarded-For {remote_host}
     }
