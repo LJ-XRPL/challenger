@@ -7,6 +7,21 @@
 use wasm_bindgen::prelude::*;
 use xrpl_light_core::{account_to_keylet_hex, LightVerifier as CoreVerifier};
 
+const MAX_UNL_JSON: usize = 2 * 1024 * 1024;
+const MAX_MANIFEST_HEX: usize = 8 * 1024;
+const MAX_VALIDATION_HEX: usize = 8 * 1024;
+const MAX_HEADER_HEX: usize = 512;
+const MAX_HASH_HEX: usize = 128;
+const MAX_PROOF_PATH_JSON: usize = 512 * 1024;
+
+fn check_max_len(label: &str, len: usize, max: usize) -> Result<(), String> {
+    if len > max {
+        Err(format!("{label} exceeds maximum length of {max} bytes ({len} bytes)"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Stateful browser-side verifier for Challenger Light.
 #[wasm_bindgen]
 pub struct LightVerifier {
@@ -25,6 +40,8 @@ impl LightVerifier {
 
     /// Cryptographically verifies a signed UNL JSON document against the pinned publisher key.
     pub fn ingest_unl(&mut self, unl_json: &str, now_ripple_epoch: u32) -> Result<String, JsValue> {
+        check_max_len("unl_json", unl_json.len(), MAX_UNL_JSON)
+            .map_err(|e| JsValue::from_str(&e))?;
         let summary = self
             .inner
             .ingest_unl(unl_json, now_ripple_epoch)
@@ -40,7 +57,10 @@ impl LightVerifier {
 
     /// Hex wrapper around [`Self::ingest_manifest_bytes`].
     pub fn ingest_manifest(&mut self, raw_hex: &str) -> Result<bool, JsValue> {
-        let bytes = hex::decode(raw_hex.trim())
+        let trimmed = raw_hex.trim();
+        check_max_len("manifest hex", trimmed.len(), MAX_MANIFEST_HEX)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let bytes = hex::decode(trimmed)
             .map_err(|e| JsValue::from_str(&format!("invalid manifest hex: {e}")))?;
         Ok(self.inner.ingest_manifest_bytes(&bytes))
     }
@@ -67,11 +87,44 @@ impl LightVerifier {
             .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
     }
 
+    /// Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
+    /// enforces `±300s` `SigningTime` clock-skew bounds against `now_ripple_epoch`, checks UNL
+    /// membership, and updates quorum state.
+    pub fn verify_validation_bytes_at(
+        &mut self,
+        raw: &[u8],
+        now_ripple_epoch: u32,
+    ) -> Result<String, JsValue> {
+        let res = self
+            .inner
+            .verify_validation_bytes_at(raw, now_ripple_epoch)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&res)
+            .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
+    }
+
     /// Hex wrapper around [`Self::verify_validation_bytes`].
     pub fn verify_validation(&mut self, raw_hex: &str) -> Result<String, JsValue> {
-        let bytes = hex::decode(raw_hex.trim())
+        let trimmed = raw_hex.trim();
+        check_max_len("validation hex", trimmed.len(), MAX_VALIDATION_HEX)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let bytes = hex::decode(trimmed)
             .map_err(|e| JsValue::from_str(&format!("invalid validation hex: {e}")))?;
         self.verify_validation_bytes(&bytes)
+    }
+
+    /// Hex wrapper around [`Self::verify_validation_bytes_at`].
+    pub fn verify_validation_at(
+        &mut self,
+        raw_hex: &str,
+        now_ripple_epoch: u32,
+    ) -> Result<String, JsValue> {
+        let trimmed = raw_hex.trim();
+        check_max_len("validation hex", trimmed.len(), MAX_VALIDATION_HEX)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let bytes = hex::decode(trimmed)
+            .map_err(|e| JsValue::from_str(&format!("invalid validation hex: {e}")))?;
+        self.verify_validation_bytes_at(&bytes, now_ripple_epoch)
     }
 
     /// Decodes a 118-byte (or 150-byte) raw `LedgerHeader` slice, recomputes its `LWR\0` hash,
@@ -87,7 +140,10 @@ impl LightVerifier {
 
     /// Hex wrapper around [`Self::verify_ledger_header_bytes`].
     pub fn verify_ledger_header(&mut self, raw_hex: &str) -> Result<String, JsValue> {
-        let bytes = hex::decode(raw_hex.trim())
+        let trimmed = raw_hex.trim();
+        check_max_len("header hex", trimmed.len(), MAX_HEADER_HEX)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let bytes = hex::decode(trimmed)
             .map_err(|e| JsValue::from_str(&format!("invalid header hex: {e}")))?;
         self.verify_ledger_header_bytes(&bytes)
     }
@@ -100,18 +156,28 @@ impl LightVerifier {
         address: &str,
         path_hex_json: &str,
     ) -> Result<String, JsValue> {
-        let lh_bytes = hex::decode(ledger_hash_hex.trim())
+        let lh_trimmed = ledger_hash_hex.trim();
+        check_max_len("ledger_hash hex", lh_trimmed.len(), MAX_HASH_HEX)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let lh_bytes = hex::decode(lh_trimmed)
             .map_err(|e| JsValue::from_str(&format!("invalid ledger_hash hex: {e}")))?;
         let lh: [u8; 32] = lh_bytes
             .try_into()
             .map_err(|_| JsValue::from_str("ledger_hash must be 32 bytes"))?;
         let hdr_bytes = match ledger_header_hex {
-            Some(h) => Some(
-                hex::decode(h.trim())
-                    .map_err(|e| JsValue::from_str(&format!("invalid header hex: {e}")))?,
-            ),
+            Some(h) => {
+                let h_trimmed = h.trim();
+                check_max_len("header hex", h_trimmed.len(), MAX_HEADER_HEX)
+                    .map_err(|e| JsValue::from_str(&e))?;
+                Some(
+                    hex::decode(h_trimmed)
+                        .map_err(|e| JsValue::from_str(&format!("invalid header hex: {e}")))?,
+                )
+            }
             None => None,
         };
+        check_max_len("path_hex_json", path_hex_json.len(), MAX_PROOF_PATH_JSON)
+            .map_err(|e| JsValue::from_str(&e))?;
         let path_hex: Vec<String> = serde_json::from_str(path_hex_json)
             .map_err(|e| JsValue::from_str(&format!("invalid path_hex_json: {e}")))?;
         let mut path = Vec::with_capacity(path_hex.len());
@@ -150,23 +216,36 @@ impl LightVerifier {
         tx_hash_hex: &str,
         path_hex_json: &str,
     ) -> Result<String, JsValue> {
-        let lh_bytes = hex::decode(ledger_hash_hex.trim())
+        let lh_trimmed = ledger_hash_hex.trim();
+        check_max_len("ledger_hash hex", lh_trimmed.len(), MAX_HASH_HEX)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let lh_bytes = hex::decode(lh_trimmed)
             .map_err(|e| JsValue::from_str(&format!("invalid ledger_hash hex: {e}")))?;
         let lh: [u8; 32] = lh_bytes
             .try_into()
             .map_err(|_| JsValue::from_str("ledger_hash must be 32 bytes"))?;
-        let tx_bytes = hex::decode(tx_hash_hex.trim())
+        let tx_trimmed = tx_hash_hex.trim();
+        check_max_len("tx_hash hex", tx_trimmed.len(), MAX_HASH_HEX)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let tx_bytes = hex::decode(tx_trimmed)
             .map_err(|e| JsValue::from_str(&format!("invalid tx_hash hex: {e}")))?;
         let tx_hash: [u8; 32] = tx_bytes
             .try_into()
             .map_err(|_| JsValue::from_str("tx_hash must be 32 bytes"))?;
         let hdr_bytes = match ledger_header_hex {
-            Some(h) => Some(
-                hex::decode(h.trim())
-                    .map_err(|e| JsValue::from_str(&format!("invalid header hex: {e}")))?,
-            ),
+            Some(h) => {
+                let h_trimmed = h.trim();
+                check_max_len("header hex", h_trimmed.len(), MAX_HEADER_HEX)
+                    .map_err(|e| JsValue::from_str(&e))?;
+                Some(
+                    hex::decode(h_trimmed)
+                        .map_err(|e| JsValue::from_str(&format!("invalid header hex: {e}")))?,
+                )
+            }
             None => None,
         };
+        check_max_len("path_hex_json", path_hex_json.len(), MAX_PROOF_PATH_JSON)
+            .map_err(|e| JsValue::from_str(&e))?;
         let path_hex: Vec<String> = serde_json::from_str(path_hex_json)
             .map_err(|e| JsValue::from_str(&format!("invalid path_hex_json: {e}")))?;
         let mut path = Vec::with_capacity(path_hex.len());
@@ -193,22 +272,31 @@ impl LightVerifier {
         key_hex: &str,
         path_hex_json: &str,
     ) -> Result<String, String> {
-        let lh_bytes = hex::decode(ledger_hash_hex.trim())
+        let lh_trimmed = ledger_hash_hex.trim();
+        check_max_len("ledger_hash hex", lh_trimmed.len(), MAX_HASH_HEX)?;
+        let lh_bytes = hex::decode(lh_trimmed)
             .map_err(|e| format!("invalid ledger_hash hex: {e}"))?;
         let lh: [u8; 32] = lh_bytes
             .try_into()
             .map_err(|_| "ledger_hash must be 32 bytes".to_owned())?;
+        let key_trimmed = key_hex.trim();
+        check_max_len("key hex", key_trimmed.len(), MAX_HASH_HEX)?;
         let key_bytes =
-            hex::decode(key_hex.trim()).map_err(|e| format!("invalid key hex: {e}"))?;
+            hex::decode(key_trimmed).map_err(|e| format!("invalid key hex: {e}"))?;
         let key: [u8; 32] = key_bytes
             .try_into()
             .map_err(|_| "key must be 32 bytes".to_owned())?;
         let hdr_bytes = match ledger_header_hex {
-            Some(h) => Some(
-                hex::decode(h.trim()).map_err(|e| format!("invalid header hex: {e}"))?,
-            ),
+            Some(h) => {
+                let h_trimmed = h.trim();
+                check_max_len("header hex", h_trimmed.len(), MAX_HEADER_HEX)?;
+                Some(
+                    hex::decode(h_trimmed).map_err(|e| format!("invalid header hex: {e}"))?,
+                )
+            }
             None => None,
         };
+        check_max_len("path_hex_json", path_hex_json.len(), MAX_PROOF_PATH_JSON)?;
         let path_hex: Vec<String> = serde_json::from_str(path_hex_json)
             .map_err(|e| format!("invalid path_hex_json: {e}"))?;
         let mut path = Vec::with_capacity(path_hex.len());

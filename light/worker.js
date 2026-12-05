@@ -50,7 +50,12 @@ async function handleMessage(msg) {
         const payload = view.subarray(1);
         if (tag === 0x01) {
           const t0 = performance.now();
-          const res = JSON.parse(verifier.verify_validation_bytes(payload));
+          const rippleEpoch = Math.floor(Date.now() / 1000) - 946684800;
+          const rawJson =
+            typeof verifier.verify_validation_bytes_at === "function"
+              ? verifier.verify_validation_bytes_at(payload, rippleEpoch)
+              : verifier.verify_validation_bytes(payload);
+          const res = JSON.parse(rawJson);
           const us = Math.round((performance.now() - t0) * 1000);
           self.postMessage({ type: "validation_verified", res, us });
         } else if (tag === 0x02) {
@@ -76,7 +81,12 @@ async function handleMessage(msg) {
       case "validation": {
         if (!verifier) return;
         const t0 = performance.now();
-        const res = JSON.parse(verifier.verify_validation(msg.rawHex));
+        const rippleEpoch = Math.floor(Date.now() / 1000) - 946684800;
+        const rawJson =
+          typeof verifier.verify_validation_at === "function"
+            ? verifier.verify_validation_at(msg.rawHex, rippleEpoch)
+            : verifier.verify_validation(msg.rawHex);
+        const res = JSON.parse(rawJson);
         const us = Math.round((performance.now() - t0) * 1000);
         self.postMessage({ type: "validation_verified", res, us });
         break;

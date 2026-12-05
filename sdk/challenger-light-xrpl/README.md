@@ -2,34 +2,39 @@
 
 Drop-in embeddable zero-trust XRPL light-client library for wallets, browser extensions, Node.js services, and `xrpl.js` apps.
 
-Verifies 80% UNL validator quorum (`VAL\0`) and 16-way SHAMap Merkle proofs locally for `account_info`, `account_lines`, `account_objects`, `fee`, `ledger`, `ledger_closed`, `ledger_entry`, `server_info`, `server_state`, `tx`, `submit`, and live `ledgerClosed` WebSocket streams.
+Verifies 80% UNL validator quorum (`VAL\0`) and 16-way SHAMap Merkle proofs locally:
+- **Core verified methods (`CORE_VERIFIED_COMMANDS` — browser WASM & local daemon):** `account_info`, `ledger`, `ledger_entry`, `tx`, `submit`, `server_info`.
+- **Full local daemon methods (`WALLET_WS_VERIFIED_COMMANDS` — `challenger-light --wallet-ws` & local JSON-RPC):** adds `account_lines`, `account_objects`, `fee`, `server_state`, `ledger_closed`, `ledger_current`, `ping`, plus live `ledgerClosed` WebSocket subscriptions (`streams: ["ledger"]` on `--wallet-ws`).
 
-## 1. Zero-Build Browser Embed (Hosted ESM)
+## 1. Install / Embed
 
-```html
-<script type="module">
-  import { createEmbeddedClient } from "https://light.lukejudges.com/embed/challenger-xrpl.js";
+For production wallets, pin `challenger-light-xrpl` via npm/workspace (or vendor with Subresource Integrity hashes) rather than importing an unpinned remote URL:
 
-  const client = await createEmbeddedClient({
-    walletWs: "ws://127.0.0.1:6006", // auto-detects local challenger-light --wallet-ws
-  });
+```js
+import { createEmbeddedClient } from "challenger-light-xrpl";
 
-  const balance = await client.getXrpBalance("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh");
-  const lines   = await client.getAccountLines("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", { limit: 10 });
-  console.log({ balance, trustlines: lines.length, transport: client.transportKind() });
-</script>
+const client = await createEmbeddedClient({
+  walletWs: "ws://127.0.0.1:6006", // probes local challenger-light --wallet-ws (600ms) first
+  // lightClient: wasmClient,      // automatic fallback if no local daemon is running
+});
+
+const balance = await client.getXrpBalance("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh");
+console.log({ balance, transport: client.transportKind() });
 ```
+
+For quick prototyping in a browser `<script type="module">`, a hosted ESM mirror is available at `https://light.lukejudges.com/embed/challenger-xrpl.js`.
 
 ## 2. 2-Line `xrpl.js` Wallet Upgrade
 
-Wrap any existing `xrpl.Client` so every balance, fee, trustline, object, and tx proof is verified locally while historical/DEX calls (`account_tx`, `book_offers`) continue working seamlessly:
+Wrap any existing `xrpl.Client` so every supported read is verified locally while unsupported or historical/DEX calls (`account_tx`, `book_offers`, `accounts` subscriptions) fall through seamlessly to your cluster:
 
 ```js
 import { Client } from "xrpl";
 import { wrapXrplClient } from "challenger-light-xrpl";
 
 const client = wrapXrplClient(new Client("wss://xrplcluster.com"), {
-  walletWs: "ws://127.0.0.1:6006", // or localRpc: "http://127.0.0.1:5005"
+  walletWs: "ws://127.0.0.1:6006", // or localRpc: "http://127.0.0.1:5005" or lightClient: wasmClient
+  maxFeeDrops: 2_000_000n,         // clamps fee/server_info/server_state on both verified & fallback paths
 });
 await client.connect();
 
@@ -56,6 +61,8 @@ client.on("ledgerClosed", (ev) => {
 await client.request({ command: "subscribe", streams: ["ledger"] });
 ```
 
+`LocalWalletWsTransport` includes automatic reconnect with exponential backoff (500ms → 10s), 25s `ping` keepalive, and automatic `ledger` stream re-subscription after reconnect.
+
 ## 4. Strict Mode (Zero Unverified RPCs)
 
-Pass `strict: true` to fail closed on any method that cannot be cryptographically proven locally (`account_tx`, `book_offers`, etc.).
+Pass `strict: true` to fail closed on any method not supported by the active verified transport (`account_tx`, `book_offers`, non-ledger subscriptions, etc.). In strict mode, `fallbackClient` is never connected or called (including `submitAndWait()`), and direct `client.connection` access on wrapped clients is blocked.

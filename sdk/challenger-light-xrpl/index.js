@@ -1,29 +1,53 @@
 /**
  * challenger-light-xrpl — Drop-in zero-trust adapter for `xrpl.js`.
  *
- * Routes verified methods (`server_info`, `ledger`, `account_info`, `ledger_entry`, `tx`, `submit`)
- * through Challenger Light (either a local zero-relay `challenger-light` JSON-RPC daemon or a
- * browser multi-relay WASM `ChallengerLightClient`), while optionally falling back to a standard
- * `xrpl.js` `Client` for unverified convenience methods (`account_tx`, `book_offers`, `fee`, etc.).
+ * Routes verified methods through Challenger Light (either a local zero-relay `challenger-light`
+ * `--wallet-ws` / JSON-RPC daemon or a browser multi-relay WASM `ChallengerLightClient`),
+ * while optionally falling back to a standard `xrpl.js` `Client` for unverified convenience
+ * methods (`account_tx`, `book_offers`, etc.).
  */
 
-export const VERIFIED_COMMANDS = new Set([
-  "ping",
-  "fee",
+export const CORE_VERIFIED_COMMANDS = new Set([
   "server_info",
-  "server_state",
   "ledger",
-  "ledger_closed",
-  "ledger_current",
   "account_info",
-  "account_objects",
-  "account_lines",
   "ledger_entry",
   "tx",
   "submit",
+]);
+
+export const WALLET_WS_VERIFIED_COMMANDS = new Set([
+  ...CORE_VERIFIED_COMMANDS,
+  "ping",
+  "fee",
+  "server_state",
+  "ledger_closed",
+  "ledger_current",
+  "account_objects",
+  "account_lines",
+]);
+
+export const VERIFIED_COMMANDS = new Set([
+  ...WALLET_WS_VERIFIED_COMMANDS,
   "subscribe",
   "unsubscribe",
 ]);
+
+function transportSupportsCommand(transport, cmd) {
+  if (typeof transport?.supportsCommand === "function") {
+    return Boolean(transport.supportsCommand(cmd));
+  }
+  return CORE_VERIFIED_COMMANDS.has(cmd);
+}
+
+function isLedgerOnlyStreamSubscription(req) {
+  if (!req || typeof req !== "object") return false;
+  const activeKeys = Object.keys(req).filter(
+    (k) => k !== "command" && k !== "method" && k !== "id" && req[k] !== undefined
+  );
+  if (activeKeys.length !== 1 || activeKeys[0] !== "streams") return false;
+  return Array.isArray(req.streams) && req.streams.length === 1 && req.streams[0] === "ledger";
+}
 
 const VALIDATED_READ_COMMANDS = new Set([
   "ledger",
@@ -239,6 +263,17 @@ function clampFallbackServerStateResult(result, maxFeeDrops) {
   }
 }
 
+function clampFeeResponses(cmd, result, maxFeeDrops) {
+  if (!result || typeof result !== "object") return;
+  if (cmd === "fee") {
+    clampFallbackFeeResult(result, maxFeeDrops);
+  } else if (cmd === "server_info") {
+    clampFallbackServerInfoResult(result, maxFeeDrops);
+  } else if (cmd === "server_state") {
+    clampFallbackServerStateResult(result, maxFeeDrops);
+  }
+}
+
 function parseFeeSettingsDrops(node, dropsField, legacyField, legacyIsHex = false) {
   if (node[dropsField] != null) {
     const raw = String(node[dropsField]).trim();
@@ -378,8 +413,18 @@ export class LocalWalletWsTransport {
     this.url = url;
     this._WebSocket = opts.WebSocket || globalThis.WebSocket;
     this._timeoutMs = opts.timeoutMs || RPC_TIMEOUT_MS;
+    this._autoReconnect = opts.autoReconnect !== false;
+    this._keepaliveMs = opts.keepaliveMs ?? 25_000;
+    this._reconnectBaseMs = opts.reconnectBaseMs ?? 500;
+    this._reconnectMaxMs = opts.reconnectMaxMs ?? 10_000;
+    this._reconnectAttempts = 0;
+    this._reconnectTimer = null;
+    this._keepaliveTimer = null;
+    this._manualDisconnect = false;
+    this._subscribedLedger = false;
     this._ws = null;
     this._connected = false;
+    this._connectPromise = null;
     this._nextId = 1;
     this._pending = new Map();
     this._listeners = new Map();
@@ -387,6 +432,14 @@ export class LocalWalletWsTransport {
 
   transportKind() {
     return "wallet-ws";
+  }
+
+  supportsCommand(cmd) {
+    return (
+      WALLET_WS_VERIFIED_COMMANDS.has(cmd) ||
+      cmd === "subscribe" ||
+      cmd === "unsubscribe"
+    );
   }
 
   on(event, fn) {
@@ -412,12 +465,65 @@ export class LocalWalletWsTransport {
     }
   }
 
+  _clearKeepalive() {
+    if (this._keepaliveTimer) {
+      clearInterval(this._keepaliveTimer);
+      this._keepaliveTimer = null;
+    }
+  }
+
+  _startKeepalive() {
+    this._clearKeepalive();
+    if (!this._keepaliveMs || this._keepaliveMs <= 0) return;
+    this._keepaliveTimer = setInterval(() => {
+      if (!this.isConnected()) return;
+      this.request({ command: "ping" }).catch(() => {
+        // Keepalive failures will trigger close/reconnect if the socket drops
+      });
+    }, this._keepaliveMs);
+    this._keepaliveTimer?.unref?.();
+  }
+
+  _clearReconnectTimer() {
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+  }
+
+  _scheduleReconnect() {
+    if (!this._autoReconnect || this._manualDisconnect || this._reconnectTimer) return;
+    const delay = Math.min(
+      this._reconnectBaseMs * 2 ** this._reconnectAttempts,
+      this._reconnectMaxMs
+    );
+    this._reconnectAttempts += 1;
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._manualDisconnect || this.isConnected()) return;
+      this.connect()
+        .then(() => {
+          this._emit("reconnected", { url: this.url });
+          if (this._subscribedLedger) {
+            this.request({ command: "subscribe", streams: ["ledger"] }).catch(() => {});
+          }
+        })
+        .catch(() => {
+          this._scheduleReconnect();
+        });
+    }, delay);
+    this._reconnectTimer?.unref?.();
+  }
+
   async connect(connectTimeoutMs = 5_000) {
-    if (this._connected && this._ws) return { status: "ok", url: this.url };
+    this._manualDisconnect = false;
+    this._clearReconnectTimer();
+    if (this.isConnected()) return { status: "ok", url: this.url };
+    if (this._connectPromise) return this._connectPromise;
     if (typeof this._WebSocket !== "function") {
       throw new Error("Global WebSocket is unavailable; pass opts.WebSocket");
     }
-    await new Promise((resolve, reject) => {
+    this._connectPromise = new Promise((resolve, reject) => {
       let settled = false;
       const ws = new this._WebSocket(this.url);
       const timer = setTimeout(() => {
@@ -429,12 +535,17 @@ export class LocalWalletWsTransport {
       }, connectTimeoutMs);
 
       ws.addEventListener("open", () => {
-        if (settled) return;
+        if (settled) {
+          try { ws.close(); } catch {}
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         this._ws = ws;
         this._connected = true;
-        resolve();
+        this._reconnectAttempts = 0;
+        this._startKeepalive();
+        resolve({ status: "ok", url: this.url });
       });
       ws.addEventListener("error", () => {
         if (!settled) {
@@ -444,16 +555,26 @@ export class LocalWalletWsTransport {
         }
       });
       ws.addEventListener("close", () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Wallet WebSocket closed before open (${this.url})`));
+          return;
+        }
+        if (this._ws !== ws) return;
         this._connected = false;
         this._ws = null;
+        this._clearKeepalive();
         for (const [, entry] of this._pending) {
           clearTimeout(entry.timer);
           entry.reject(new Error("Wallet WebSocket closed before response"));
         }
         this._pending.clear();
         this._emit("disconnected", { url: this.url });
+        this._scheduleReconnect();
       });
       ws.addEventListener("message", (ev) => {
+        if (this._ws !== ws) return;
         let msg;
         try {
           msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
@@ -488,20 +609,31 @@ export class LocalWalletWsTransport {
           }
         }
       });
+    }).finally(() => {
+      this._connectPromise = null;
     });
-    return { status: "ok", url: this.url };
+    return this._connectPromise;
   }
 
   disconnect() {
+    this._manualDisconnect = true;
     this._connected = false;
-    if (this._ws) {
-      try { this._ws.close(); } catch {}
-      this._ws = null;
+    this._clearKeepalive();
+    this._clearReconnectTimer();
+    const ws = this._ws;
+    this._ws = null;
+    for (const [, entry] of this._pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error("Wallet WebSocket disconnected"));
+    }
+    this._pending.clear();
+    if (ws) {
+      try { ws.close(); } catch {}
     }
   }
 
   isConnected() {
-    return this._connected && this._ws !== null;
+    return this._connected && this._ws !== null && this._ws.readyState === 1;
   }
 
   async request(req) {
@@ -511,6 +643,15 @@ export class LocalWalletWsTransport {
     const { command, method, id: _ignored, ...rest } = req;
     const cmd = command || method;
     if (!cmd) throw new Error("Missing request.command");
+    if (cmd === "subscribe" && isLedgerOnlyStreamSubscription(req)) {
+      this._subscribedLedger = true;
+    } else if (cmd === "unsubscribe" && isLedgerOnlyStreamSubscription(req)) {
+      this._subscribedLedger = false;
+    }
+    const ws = this._ws;
+    if (!ws || ws.readyState !== 1) {
+      throw new Error(`Wallet WebSocket is not open (readyState=${ws?.readyState ?? "none"})`);
+    }
     const id = this._nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -520,7 +661,13 @@ export class LocalWalletWsTransport {
         }
       }, this._timeoutMs);
       this._pending.set(id, { resolve, reject, timer });
-      this._ws.send(JSON.stringify({ id, command: cmd, ...rest }));
+      try {
+        ws.send(JSON.stringify({ id, command: cmd, ...rest }));
+      } catch (err) {
+        clearTimeout(timer);
+        this._pending.delete(id);
+        reject(err);
+      }
     });
   }
 }
@@ -534,6 +681,14 @@ export class LocalLightRpcTransport {
     this.url = url.replace(/\/+$/, "");
     this._fetch = fetchImpl;
     this._connected = false;
+  }
+
+  transportKind() {
+    return "local-rpc";
+  }
+
+  supportsCommand(cmd) {
+    return WALLET_WS_VERIFIED_COMMANDS.has(cmd);
   }
 
   async connect() {
@@ -611,11 +766,16 @@ export function createVerifiedClient(options = {}) {
       ? new LocalWalletWsTransport(options.walletWs, {
           WebSocket: options.WebSocket,
           timeoutMs: options.timeoutMs,
+          autoReconnect: options.autoReconnect,
+          keepaliveMs: options.keepaliveMs,
+          reconnectBaseMs: options.reconnectBaseMs,
+          reconnectMaxMs: options.reconnectMaxMs,
         })
       : new LocalLightRpcTransport(options.localRpc || "http://127.0.0.1:5005", options.fetch));
   const fallback = options.fallbackClient || null;
   const strict = Boolean(options.strict);
   const maxFeeDrops = resolveMaxFeeDrops(options.maxFeeDrops, DEFAULT_MAX_FEE_DROPS);
+  const transportUnsubscribers = new Map();
 
   return {
     feeCushion:
@@ -635,20 +795,47 @@ export function createVerifiedClient(options = {}) {
     },
 
     on(event, fn) {
-      if (typeof transport.on === "function") transport.on(event, fn);
-      else if (typeof fallback?.on === "function") fallback.on(event, fn);
+      if (typeof transport.on === "function") {
+        const ret = transport.on(event, fn);
+        if (typeof ret === "function") {
+          let byFn = transportUnsubscribers.get(event);
+          if (!byFn) {
+            byFn = new Map();
+            transportUnsubscribers.set(event, byFn);
+          }
+          byFn.set(fn, ret);
+        }
+      } else if (!strict && typeof fallback?.on === "function") {
+        fallback.on(event, fn);
+      }
       return this;
     },
 
     off(event, fn) {
-      if (typeof transport.off === "function") transport.off(event, fn);
-      else if (typeof fallback?.off === "function") fallback.off(event, fn);
+      const byFn = transportUnsubscribers.get(event);
+      const unsub = byFn?.get(fn);
+      if (typeof unsub === "function") {
+        unsub();
+        byFn.delete(fn);
+        if (byFn.size === 0) transportUnsubscribers.delete(event);
+        return this;
+      }
+      if (typeof transport.off === "function") {
+        transport.off(event, fn);
+      } else if (!strict && typeof fallback?.off === "function") {
+        fallback.off(event, fn);
+      }
       return this;
     },
 
     async connect() {
       const tasks = [transport.connect()];
-      if (fallback && typeof fallback.connect === "function" && !fallback.isConnected?.()) {
+      if (
+        !strict &&
+        fallback &&
+        typeof fallback.connect === "function" &&
+        !fallback.isConnected?.()
+      ) {
         tasks.push(fallback.connect());
       }
       await Promise.all(tasks);
@@ -656,7 +843,9 @@ export function createVerifiedClient(options = {}) {
 
     async disconnect() {
       if (typeof transport.disconnect === "function") await transport.disconnect();
-      if (fallback && typeof fallback.disconnect === "function") await fallback.disconnect();
+      if (!strict && fallback && typeof fallback.disconnect === "function") {
+        await fallback.disconnect();
+      }
     },
 
     isConnected() {
@@ -669,13 +858,16 @@ export function createVerifiedClient(options = {}) {
 
     async request(req) {
       const cmd = req.command || req.method;
-      if (VERIFIED_COMMANDS.has(cmd)) {
+      const isSubCmd = cmd === "subscribe" || cmd === "unsubscribe";
+      const canUseTransport = isSubCmd
+        ? isLedgerOnlyStreamSubscription(req) && transportSupportsCommand(transport, cmd)
+        : transportSupportsCommand(transport, cmd);
+
+      if (canUseTransport) {
         const res = await transport.request(req);
         if (res && res.result && typeof res.result === "object") {
           annotateVerification(cmd, res.result);
-          if (cmd === "server_info") {
-            clampFallbackServerInfoResult(res.result, maxFeeDrops);
-          }
+          clampFeeResponses(cmd, res.result, maxFeeDrops);
         }
         return res;
       }
@@ -688,13 +880,7 @@ export function createVerifiedClient(options = {}) {
       const res = await fallback.request(req);
       if (res && res.result && typeof res.result === "object") {
         res.result._challenger_verified = false;
-        if (cmd === "fee") {
-          clampFallbackFeeResult(res.result, maxFeeDrops);
-        } else if (cmd === "server_info") {
-          clampFallbackServerInfoResult(res.result, maxFeeDrops);
-        } else if (cmd === "server_state") {
-          clampFallbackServerStateResult(res.result, maxFeeDrops);
-        }
+        clampFeeResponses(cmd, res.result, maxFeeDrops);
       }
       return res;
     },
@@ -842,7 +1028,7 @@ export function createVerifiedClient(options = {}) {
         txInput = prepared;
         submitOpts = { ...opts, autofill: false };
       }
-      if (fallback && typeof fallback.submitAndWait === "function") {
+      if (!strict && fallback && typeof fallback.submitAndWait === "function") {
         const startLedger = await this.getLedgerIndex().catch(() => null);
         try {
           return await fallback.submitAndWait.call(this, txInput, submitOpts);
@@ -903,100 +1089,143 @@ export function createVerifiedClient(options = {}) {
           throw unknownErr;
         }
       }
-      if (txInput && typeof txInput === "object") {
+
+      let txBlob;
+      let txHash;
+      if (typeof txInput === "string") {
+        txBlob = txInput;
+        txHash = submitOpts?.txHash || submitOpts?.hash;
+      } else if (txInput && typeof txInput === "object") {
         if (!submitOpts?.wallet || typeof submitOpts.wallet.sign !== "function") {
           throw new Error(
             "submitAndWait() with a transaction object requires opts.wallet with local .sign()"
           );
         }
         const signed = submitOpts.wallet.sign(txInput, submitOpts.multisign);
-        const txBlob = typeof signed === "string" ? signed : signed?.tx_blob;
-        const txHash = typeof signed === "object" ? signed?.hash : undefined;
+        txBlob = typeof signed === "string" ? signed : signed?.tx_blob;
+        txHash = typeof signed === "object" ? signed?.hash : undefined;
         if (!txBlob || typeof txBlob !== "string") {
           throw new Error("opts.wallet.sign() did not return a signed tx_blob");
         }
-        const submitRes = await this.request({ command: "submit", tx_blob: txBlob });
-        const hash =
-          txHash || submitRes?.result?.tx_json?.hash || submitRes?.result?.tx_hash;
-        if (!hash) {
-          return submitRes;
-        }
-        const lastLedger = Number(txInput.LastLedgerSequence);
-        const startLedger = await this.getLedgerIndex().catch(() => null);
-        while (true) {
-          let txRes = null;
-          try {
-            txRes = await this.request({ command: "tx", transaction: hash });
-          } catch {
-            txRes = null;
-          }
-          if (txRes?.result?.validated === true) {
-            return txRes;
-          }
-          if (Number.isInteger(lastLedger) && lastLedger > 0) {
-            const currentLedger = await this.getLedgerIndex();
-            if (currentLedger > lastLedger) {
-              // Before declaring definite failure, check explicit ledgers in [startLedger..=lastLedger]
-              // and/or verified account_info Sequence so a limited search window or withheld proof
-              // can never mislead callers into double-paying.
-              if (Number.isInteger(startLedger) && startLedger > 0 && lastLedger - startLedger <= 32) {
-                for (let seq = startLedger; seq <= lastLedger; seq++) {
-                  try {
-                    const explicitRes = await this.request({
-                      command: "tx",
-                      transaction: hash,
-                      ledger_index: seq,
-                    });
-                    if (explicitRes?.result?.validated === true) {
-                      return explicitRes;
-                    }
-                  } catch {
-                    // Ledger not cached or proof unavailable; fall through to Sequence check.
-                  }
-                }
-              }
-              const txSeq = Number(txInput.Sequence);
-              const isTicketTx = txInput.TicketSequence != null && Number(txInput.TicketSequence) > 0;
-              if (!isTicketTx && txInput.Account && Number.isInteger(txSeq) && txSeq > 0) {
-                try {
-                  const acctRes = await this.request({
-                    command: "account_info",
-                    account: txInput.Account,
-                    ledger_index: "validated",
-                  });
-                  const acctVerified = acctRes?.result?._challenger_verified === true;
-                  const acctLedgerSeq = Number(acctRes?.result?.ledger_index);
-                  const currentSeq = Number(acctRes?.result?.account_data?.Sequence);
-                  if (
-                    acctVerified &&
-                    Number.isInteger(acctLedgerSeq) &&
-                    acctLedgerSeq > lastLedger &&
-                    Number.isInteger(currentSeq) &&
-                    currentSeq <= txSeq
-                  ) {
-                    throw new Error(
-                      `Transaction ${hash} was not validated before LastLedgerSequence ${lastLedger} (verified Sequence ${currentSeq} <= ${txSeq} at ledger ${acctLedgerSeq})`
-                    );
-                  }
-                } catch (err) {
-                  if (err?.message?.includes("was not validated before LastLedgerSequence")) {
-                    throw err;
-                  }
-                }
-              }
-              const unknownErr = new Error(
-                `OutcomeUnknown: Transaction ${hash} was not confirmed in the searched window before LastLedgerSequence ${lastLedger}; do not blindly retry with a new Sequence without verifying account state`
-              );
-              unknownErr.code = "OutcomeUnknown";
-              throw unknownErr;
-            }
-          } else {
-            return txRes;
-          }
-          await new Promise((r) => setTimeout(r, 1000));
-        }
+      } else {
+        throw new Error("submitAndWait() requires a signed tx_blob hex string or transaction object");
       }
-      return this.submit(txInput, submitOpts);
+
+      const submitRes = await this.request({ command: "submit", tx_blob: txBlob });
+      const hash =
+        txHash ||
+        submitRes?.result?.tx_json?.hash ||
+        submitRes?.result?.tx_hash ||
+        submitRes?.result?.hash;
+      if (!hash) {
+        return submitRes;
+      }
+      const txMetaObj =
+        txInput && typeof txInput === "object"
+          ? txInput
+          : submitRes?.result?.tx_json && typeof submitRes.result.tx_json === "object"
+            ? submitRes.result.tx_json
+            : null;
+      const lastLedger = Number(
+        txMetaObj?.LastLedgerSequence ?? submitOpts?.lastLedgerSequence
+      );
+      const startLedger = await this.getLedgerIndex().catch(() => null);
+      const pollIntervalMs =
+        Number.isFinite(Number(submitOpts?.pollIntervalMs)) && Number(submitOpts?.pollIntervalMs) >= 0
+          ? Number(submitOpts.pollIntervalMs)
+          : 1000;
+      const maxWaitMs =
+        Number.isFinite(Number(submitOpts?.timeoutMs)) && Number(submitOpts?.timeoutMs) > 0
+          ? Number(submitOpts.timeoutMs)
+          : 20_000;
+      const startedAt = Date.now();
+
+      while (true) {
+        let txRes = null;
+        try {
+          txRes = await this.request({ command: "tx", transaction: hash });
+        } catch {
+          txRes = null;
+        }
+        if (txRes?.result?.validated === true && txRes?.result?._challenger_verified === true) {
+          return txRes;
+        }
+        if (Number.isInteger(lastLedger) && lastLedger > 0) {
+          let currentLedger = null;
+          try {
+            currentLedger = await this.getLedgerIndex();
+          } catch {
+            currentLedger = null;
+          }
+          if (Number.isInteger(currentLedger) && currentLedger > lastLedger) {
+            // Before declaring definite failure, check explicit ledgers in [startLedger..=lastLedger]
+            // and/or verified account_info Sequence so a limited search window or withheld proof
+            // can never mislead callers into double-paying.
+            if (Number.isInteger(startLedger) && startLedger > 0 && lastLedger - startLedger <= 32) {
+              for (let seq = startLedger; seq <= lastLedger; seq++) {
+                try {
+                  const explicitRes = await this.request({
+                    command: "tx",
+                    transaction: hash,
+                    ledger_index: seq,
+                  });
+                  if (
+                    explicitRes?.result?.validated === true &&
+                    explicitRes?.result?._challenger_verified === true
+                  ) {
+                    return explicitRes;
+                  }
+                } catch {
+                  // Ledger not cached or proof unavailable; fall through to Sequence check.
+                }
+              }
+            }
+            const txSeq = Number(txMetaObj?.Sequence);
+            const isTicketTx =
+              txMetaObj?.TicketSequence != null && Number(txMetaObj.TicketSequence) > 0;
+            const account = txMetaObj?.Account;
+            if (!isTicketTx && account && Number.isInteger(txSeq) && txSeq > 0) {
+              try {
+                const acctRes = await this.request({
+                  command: "account_info",
+                  account,
+                  ledger_index: "validated",
+                });
+                const acctVerified = acctRes?.result?._challenger_verified === true;
+                const acctLedgerSeq = Number(acctRes?.result?.ledger_index);
+                const currentSeq = Number(acctRes?.result?.account_data?.Sequence);
+                if (
+                  acctVerified &&
+                  Number.isInteger(acctLedgerSeq) &&
+                  acctLedgerSeq > lastLedger &&
+                  Number.isInteger(currentSeq) &&
+                  currentSeq <= txSeq
+                ) {
+                  throw new Error(
+                    `Transaction ${hash} was not validated before LastLedgerSequence ${lastLedger} (verified Sequence ${currentSeq} <= ${txSeq} at ledger ${acctLedgerSeq})`
+                  );
+                }
+              } catch (err) {
+                if (err?.message?.includes("was not validated before LastLedgerSequence")) {
+                  throw err;
+                }
+              }
+            }
+            const unknownErr = new Error(
+              `OutcomeUnknown: Transaction ${hash} was not confirmed in the searched window before LastLedgerSequence ${lastLedger}; do not blindly retry with a new Sequence without verifying account state`
+            );
+            unknownErr.code = "OutcomeUnknown";
+            throw unknownErr;
+          }
+        } else if (Date.now() - startedAt >= maxWaitMs) {
+          const unknownErr = new Error(
+            `OutcomeUnknown: Transaction ${hash} was not verified within ${maxWaitMs}ms; do not blindly retry with a new Sequence without verifying account state`
+          );
+          unknownErr.code = "OutcomeUnknown";
+          throw unknownErr;
+        }
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+      }
     },
   };
 }
@@ -1006,10 +1235,12 @@ export function createVerifiedClient(options = {}) {
  *
  * Returns a Proxy that transparently intercepts `request()`, `connect()`, `disconnect()`,
  * `getXrpBalance()`, `autofill()`, `prepareTransaction()`, `submit()`, `submitAndWait()`,
- * and `xrpl.Client` RPC helpers so verified reads execute locally through Challenger Light
- * while EventEmitter/socket internals remain bound to the underlying `xrpl.js` `Client`.
+ * `feeCushion`, `maxFeeXRP`, and `xrpl.Client` RPC helpers so verified reads execute locally
+ * through Challenger Light while EventEmitter/socket internals remain bound to the underlying
+ * `xrpl.js` `Client`.
  */
 export function wrapXrplClient(xrplClient, options = {}) {
+  const strict = Boolean(options.strict);
   const verified = createVerifiedClient({
     ...options,
     fallbackClient: xrplClient,
@@ -1017,6 +1248,13 @@ export function wrapXrplClient(xrplClient, options = {}) {
 
   return new Proxy(xrplClient, {
     get(target, prop, receiver) {
+      if (prop === "feeCushion") return verified.feeCushion;
+      if (prop === "maxFeeXRP") return verified.maxFeeXRP;
+      if (prop === "connection" && strict) {
+        throw new Error(
+          "Direct access to client.connection is blocked in strict mode (use verified request() instead)"
+        );
+      }
       if (prop === "request") return verified.request.bind(verified);
       if (prop === "connect") return verified.connect.bind(verified);
       if (prop === "disconnect") return verified.disconnect.bind(verified);
@@ -1033,6 +1271,23 @@ export function wrapXrplClient(xrplClient, options = {}) {
       }
       if (prop === "submit") return (...args) => verified.submit.apply(receiver, args);
       if (prop === "submitAndWait") return (...args) => verified.submitAndWait.apply(receiver, args);
+      if (prop === "on" || prop === "off") {
+        return (event, fn, ...rest) => {
+          if (event === "ledgerClosed" && verified.transportKind() === "wallet-ws") {
+            verified[prop](event, fn);
+            return receiver;
+          }
+          if (strict) {
+            verified[prop](event, fn);
+            return receiver;
+          }
+          const targetMethod = Reflect.get(target, prop, target);
+          if (typeof targetMethod === "function") {
+            targetMethod.call(target, event, fn, ...rest);
+          }
+          return receiver;
+        };
+      }
       if (TARGET_BOUND_PROPS.has(prop)) {
         const val = Reflect.get(target, prop, target);
         return typeof val === "function" ? val.bind(target) : val;
@@ -1043,6 +1298,13 @@ export function wrapXrplClient(xrplClient, options = {}) {
       }
       return val;
     },
+    set(target, prop, value) {
+      if (prop === "feeCushion" || prop === "maxFeeXRP") {
+        verified[prop] = value;
+        return true;
+      }
+      return Reflect.set(target, prop, value, target);
+    },
   });
 }
 
@@ -1050,28 +1312,46 @@ export function wrapXrplClient(xrplClient, options = {}) {
  * One-line embeddable factory for wallets & dApps.
  *
  * Probes a local `challenger-light --wallet-ws` node first (`ws://127.0.0.1:6006`,
- * 600ms timeout) when `autoLocal !== false`. If running, connects directly with zero
- * relays; otherwise falls back seamlessly to `options.lightClient` (in-browser WASM)
+ * 600ms timeout) when `autoLocal !== false` — even if `options.lightClient` is provided.
+ * If running, connects directly with zero relays (and connects `fallbackClient` unless
+ * `strict: true`); otherwise falls back seamlessly to `options.lightClient` (in-browser WASM)
  * or `options.localRpc`.
  */
 export async function createEmbeddedClient(options = {}) {
   const walletWsUrl = options.walletWs || "ws://127.0.0.1:6006";
-  if (options.autoLocal !== false && !options.lightClient) {
+  if (options.autoLocal !== false) {
     const wsTransport = new LocalWalletWsTransport(walletWsUrl, {
       WebSocket: options.WebSocket,
       timeoutMs: options.timeoutMs,
+      autoReconnect: options.autoReconnect,
+      keepaliveMs: options.keepaliveMs,
+      reconnectBaseMs: options.reconnectBaseMs,
+      reconnectMaxMs: options.reconnectMaxMs,
     });
     try {
       await wsTransport.connect(options.probeTimeoutMs || 600);
-      return createVerifiedClient({
+      const client = createVerifiedClient({
         ...options,
         lightClient: wsTransport,
       });
+      if (
+        !options.strict &&
+        options.fallbackClient &&
+        typeof options.fallbackClient.connect === "function" &&
+        !options.fallbackClient.isConnected?.()
+      ) {
+        await options.fallbackClient.connect();
+      }
+      return client;
     } catch {
       wsTransport.disconnect();
     }
   }
-  const client = createVerifiedClient(options);
+  const fallbackOptions =
+    options.autoLocal !== false && (options.lightClient || options.localRpc)
+      ? { ...options, walletWs: undefined }
+      : options;
+  const client = createVerifiedClient(fallbackOptions);
   await client.connect();
   return client;
 }

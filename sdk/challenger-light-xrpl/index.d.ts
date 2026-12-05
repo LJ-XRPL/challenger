@@ -1,3 +1,5 @@
+export declare const CORE_VERIFIED_COMMANDS: Set<string>;
+export declare const WALLET_WS_VERIFIED_COMMANDS: Set<string>;
 export declare const VERIFIED_COMMANDS: Set<string>;
 
 export interface RelayStatus {
@@ -12,10 +14,22 @@ export interface LightTransport {
   disconnect(): void | Promise<void>;
   isConnected(): boolean;
   request(req: Record<string, unknown>): Promise<{ result: Record<string, unknown> }>;
+  supportsCommand?(cmd: string): boolean;
   relaysStatus?(): RelayStatus[];
   transportKind?(): "wallet-ws" | "local-rpc" | "wasm";
-  on?(event: string, fn: (payload: Record<string, unknown>) => void): this;
+  on?(event: string, fn: (payload: Record<string, unknown>) => void): this | (() => void);
   off?(event: string, fn: (payload: Record<string, unknown>) => void): this;
+}
+
+export interface LocalWalletWsOptions {
+  WebSocket?: typeof WebSocket;
+  timeoutMs?: number;
+  /** Reconnect automatically with exponential backoff (500ms -> 10s) on unexpected disconnect (default: `true`). */
+  autoReconnect?: boolean;
+  /** Periodic `ping` keepalive interval in ms (default: 25000; set 0 to disable). */
+  keepaliveMs?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
 }
 
 export interface VerifiedClientOptions {
@@ -33,17 +47,29 @@ export interface VerifiedClientOptions {
     request(req: Record<string, unknown>): Promise<{ result: Record<string, unknown> }>;
     on?(event: string, fn: (...args: unknown[]) => void): unknown;
     off?(event: string, fn: (...args: unknown[]) => void): unknown;
+    feeCushion?: number;
+    maxFeeXRP?: string;
   };
-  /** If `true`, throws on unverified methods instead of falling back. */
+  /** If `true`, throws on unverified methods instead of falling back, and never connects `fallbackClient`. */
   strict?: boolean;
   /** Maximum autofilled fee ceiling in drops (default: 2_000_000n = 2 XRP). */
   maxFeeDrops?: bigint | number | string;
+  /** Fee cushion multiplier exposed for `xrpl.js` compatibility (default: 1.2). */
+  feeCushion?: number;
+  /** Max fee in XRP exposed for `xrpl.js` compatibility (derived from `maxFeeDrops` by default). */
+  maxFeeXRP?: string;
   /** Optional custom `fetch` implementation. */
   fetch?: typeof fetch;
   /** Optional custom `WebSocket` constructor. */
   WebSocket?: typeof WebSocket;
   /** Per-request timeout in ms (default: 15000). */
   timeoutMs?: number;
+  /** Reconnect automatically on unexpected `--wallet-ws` disconnect (default: `true`). */
+  autoReconnect?: boolean;
+  /** Keepalive `ping` interval in ms for `--wallet-ws` (default: 25000). */
+  keepaliveMs?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
 }
 
 export interface EmbeddedClientOptions extends VerifiedClientOptions {
@@ -53,12 +79,45 @@ export interface EmbeddedClientOptions extends VerifiedClientOptions {
   probeTimeoutMs?: number;
 }
 
+export interface AutofillOptions {
+  signersCount?: number;
+  sponsorSignersCount?: number;
+  maxFeeDrops?: bigint | number | string;
+}
+
+export interface LocalWalletSigner {
+  sign(
+    tx: Record<string, unknown>,
+    multisign?: boolean | string
+  ): string | { tx_blob: string; hash?: string };
+  classicAddress?: string;
+  address?: string;
+}
+
+export interface SubmitOptions {
+  wallet?: LocalWalletSigner;
+  autofill?: boolean;
+  multisign?: boolean | string;
+  signersCount?: number;
+  maxFeeDrops?: bigint | number | string;
+}
+
+export interface SubmitAndWaitOptions extends SubmitOptions {
+  txHash?: string;
+  hash?: string;
+  lastLedgerSequence?: number;
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+  [key: string]: unknown;
+}
+
 export class LocalWalletWsTransport implements LightTransport {
-  constructor(url?: string, opts?: { WebSocket?: typeof WebSocket; timeoutMs?: number });
+  constructor(url?: string, opts?: LocalWalletWsOptions);
   connect(connectTimeoutMs?: number): Promise<{ status: string; url: string }>;
   disconnect(): void;
   isConnected(): boolean;
   transportKind(): "wallet-ws";
+  supportsCommand(cmd: string): boolean;
   on(event: string, fn: (payload: Record<string, unknown>) => void): this;
   off(event: string, fn: (payload: Record<string, unknown>) => void): this;
   request(req: Record<string, unknown>): Promise<{ result: Record<string, unknown> }>;
@@ -69,6 +128,8 @@ export class LocalLightRpcTransport implements LightTransport {
   connect(): Promise<unknown>;
   disconnect(): void;
   isConnected(): boolean;
+  transportKind(): "local-rpc";
+  supportsCommand(cmd: string): boolean;
   request(req: Record<string, unknown>): Promise<{ result: Record<string, unknown> }>;
 }
 
@@ -84,18 +145,53 @@ export interface VerifiedXrplClient {
   off(event: string, fn: (payload: Record<string, unknown>) => void): this;
   request(req: Record<string, unknown>): Promise<{ result: Record<string, unknown> }>;
   getLedgerIndex(): Promise<number>;
-  getXrpBalance(address: string, opts?: { ledger_index?: number | string; ledger_hash?: string }): Promise<string>;
-  getAccountLines(address: string, opts?: { peer?: string; limit?: number }): Promise<Record<string, unknown>[]>;
-  getAccountObjects(address: string, opts?: { type?: string; limit?: number }): Promise<Record<string, unknown>[]>;
-  autofill(tx: Record<string, unknown>, signersCount?: number): Promise<Record<string, unknown>>;
-  prepareTransaction(tx: Record<string, unknown>, signersCount?: number): Promise<Record<string, unknown>>;
-  submit(txBlob: string): Promise<{ result: Record<string, unknown> }>;
+  getXrpBalance(
+    address: string,
+    opts?: { ledger_index?: number | string; ledger_hash?: string }
+  ): Promise<string>;
+  getAccountLines(
+    address: string,
+    opts?: { peer?: string; limit?: number }
+  ): Promise<Record<string, unknown>[]>;
+  getAccountObjects(
+    address: string,
+    opts?: { type?: string; limit?: number }
+  ): Promise<Record<string, unknown>[]>;
+  autofill(
+    tx: Record<string, unknown>,
+    signersCount?: number,
+    opts?: AutofillOptions
+  ): Promise<Record<string, unknown>>;
+  autofill(
+    tx: Record<string, unknown>,
+    opts: AutofillOptions
+  ): Promise<Record<string, unknown>>;
+  prepareTransaction(
+    tx: Record<string, unknown>,
+    signersCount?: number,
+    opts?: AutofillOptions
+  ): Promise<Record<string, unknown>>;
+  prepareTransaction(
+    tx: Record<string, unknown>,
+    opts: AutofillOptions
+  ): Promise<Record<string, unknown>>;
+  submit(
+    txBlob: string,
+    opts?: SubmitOptions
+  ): Promise<{ result: Record<string, unknown> }>;
+  submit(
+    txObj: Record<string, unknown>,
+    opts: SubmitOptions
+  ): Promise<{ result: Record<string, unknown> }>;
   submitAndWait(
     txInput: string | Record<string, unknown>,
-    opts?: Record<string, unknown>
+    opts?: SubmitAndWaitOptions
   ): Promise<{ result: Record<string, unknown> }>;
 }
 
 export function createVerifiedClient(options?: VerifiedClientOptions): VerifiedXrplClient;
 export function createEmbeddedClient(options?: EmbeddedClientOptions): Promise<VerifiedXrplClient>;
-export function wrapXrplClient<T extends object>(xrplClient: T, options?: VerifiedClientOptions): T & VerifiedXrplClient;
+export function wrapXrplClient<T extends object>(
+  xrplClient: T,
+  options?: VerifiedClientOptions
+): T & VerifiedXrplClient;

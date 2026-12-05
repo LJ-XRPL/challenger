@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -70,6 +70,7 @@ const RECENT_HEADERS_CAPACITY: usize = 32;
 const RECENT_VALIDATIONS_CAPACITY: usize = 96;
 const MAX_RATE_LIMIT_IPS: usize = 16_384;
 const MAX_PER_IP_INFLIGHT_PROOFS: usize = 8;
+const MAX_INFLIGHT_SUBMITS: usize = 32;
 
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -165,6 +166,7 @@ struct CliConfig {
     max_peers: usize,
     allowed_origins: Vec<String>,
     trust_cf_headers: bool,
+    trust_forwarded_for: bool,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -186,11 +188,12 @@ where
     let mut max_clients_per_ip: usize = 16;
     let mut max_connects_per_min: usize = 30;
     let mut max_proofs_per_min: usize = 60;
-    let mut max_global_proofs_per_min: usize = 1200;
+    let mut max_global_proofs_per_min: usize = 12_000;
     let mut max_inflight_proofs: usize = 64;
     let mut max_peers: usize = 6;
     let mut allowed_origins: Vec<String> = Vec::new();
     let mut trust_cf_headers = false;
+    let mut trust_forwarded_for = false;
 
     let mut args = iter.into_iter();
     while let Some(raw_arg) = args.next() {
@@ -331,6 +334,9 @@ where
             "--trust-cf-headers" => {
                 trust_cf_headers = true;
             }
+            "--trust-forwarded-for" => {
+                trust_forwarded_for = true;
+            }
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
     }
@@ -359,6 +365,7 @@ where
         max_peers,
         allowed_origins,
         trust_cf_headers,
+        trust_forwarded_for,
     })
 }
 
@@ -381,11 +388,12 @@ OPTIONS:
   --max-clients-per-ip <N>          Maximum concurrent WebSocket clients per IP/64 (default: 16)
   --max-connects-per-min <N>        Maximum WebSocket upgrades per IP/64 per minute (default: 30)
   --max-proofs-per-min <N>          Per-IP/64 proof request rate limit (default: 60)
-  --max-global-proofs-per-min <N>   Global upstream proof budget per minute (default: 1200)
-  --max-inflight-proofs <N>         Maximum global concurrent proof/submit tasks (default: 64)
+  --max-global-proofs-per-min <N>   Global upstream proof budget per minute (default: 12000)
+  --max-inflight-proofs <N>         Maximum global concurrent proof tasks (default: 64)
   --max-peers <N>                   Maximum outbound XRPL peer connections (default: 6)
   --allowed-origin <ORIGIN>         Allowlisted browser Origin for /ws (repeatable)
   --trust-cf-headers                Trust CF-Connecting-IP from loopback/RFC1918 proxies
+  --trust-forwarded-for             Trust leftmost X-Forwarded-For IP from loopback/private proxies
   -h, --help                        Show this help"
     );
 }
@@ -651,6 +659,8 @@ struct AppState {
     proposals_relayed: AtomicU64,
     non_unl_filtered: AtomicU64,
     proofs_served: AtomicU64,
+    submits_relayed: AtomicU64,
+    lagged_drops: AtomicU64,
     proof_cache_hits: AtomicU64,
     proof_coalesced: AtomicU64,
     rejected_connections: AtomicU64,
@@ -660,6 +670,7 @@ struct AppState {
     connect_rate_limits: Mutex<RateLimitMap>,
     global_proof_window: Mutex<VecDeque<Instant>>,
     inflight_upstream: Arc<Semaphore>,
+    inflight_submit: Arc<Semaphore>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     started_at: Instant,
 }
@@ -976,7 +987,9 @@ async fn main() {
         peers = ?config.peers,
         static_dir = ?config.static_dir,
         trust_cf_headers = config.trust_cf_headers,
+        trust_forwarded_for = config.trust_forwarded_for,
         max_clients_per_ip = config.max_clients_per_ip,
+        max_global_proofs_per_min = config.max_global_proofs_per_min,
         "starting xrpl-light-relay"
     );
 
@@ -1032,6 +1045,8 @@ async fn main() {
         proposals_relayed: AtomicU64::new(0),
         non_unl_filtered: AtomicU64::new(0),
         proofs_served: AtomicU64::new(0),
+        submits_relayed: AtomicU64::new(0),
+        lagged_drops: AtomicU64::new(0),
         proof_cache_hits: AtomicU64::new(0),
         proof_coalesced: AtomicU64::new(0),
         rejected_connections: AtomicU64::new(0),
@@ -1041,6 +1056,7 @@ async fn main() {
         connect_rate_limits: Mutex::new(RateLimitMap::new()),
         global_proof_window: Mutex::new(VecDeque::new()),
         inflight_upstream: Arc::new(Semaphore::new(config.max_inflight_proofs.max(1))),
+        inflight_submit: Arc::new(Semaphore::new(MAX_INFLIGHT_SUBMITS)),
         inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
         started_at: Instant::now(),
     });
@@ -1127,6 +1143,8 @@ async fn main() {
     let app = Router::new()
         .route("/ws", get(ws_handler))
         .route("/health", get(health_handler))
+        .route("/ready", get(ready_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/unl", get(unl_handler))
         .fallback(get(static_handler))
         .with_state(Arc::clone(&state));
@@ -1136,13 +1154,22 @@ async fn main() {
         .expect("failed to bind HTTP/WS listener");
     info!(addr = %config.listen, "relay listening");
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
     loop {
-        let (tcp_stream, remote_addr) = match listener.accept().await {
-            Ok(conn) => conn,
-            Err(e) => {
-                warn!(error = %e, "tcp accept error");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+        let (tcp_stream, remote_addr) = tokio::select! {
+            _ = &mut shutdown => {
+                info!("stopping HTTP/WS listener and shutting down overlay");
+                break;
+            }
+            accept_res = listener.accept() => match accept_res {
+                Ok(conn) => conn,
+                Err(e) => {
+                    warn!(error = %e, "tcp accept error");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             }
         };
         let _ = tcp_stream.set_nodelay(true);
@@ -1182,6 +1209,39 @@ async fn main() {
                 }
             }
         });
+    }
+
+    drop(listener);
+    overlay.shutdown().await;
+    info!("xrpl-light-relay shutdown complete");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("received SIGINT, initiating graceful shutdown");
+        }
+        _ = terminate => {
+            info!("received SIGTERM, initiating graceful shutdown");
+        }
     }
 }
 
@@ -1586,7 +1646,11 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
                                 if !check_proof_response_bounds(&resp) {
                                     continue;
                                 }
-                                let cache_verdict = verify_proof_for_cache(&state, &resp).await;
+                                let cache_verdict = if resp.error.is_some() {
+                                    None
+                                } else {
+                                    verify_proof_for_cache(&state, &resp).await
+                                };
                                 let is_corrupt = cache_verdict == Some(false);
                                 let is_usable =
                                     resp.error.is_none() && !resp.path.is_empty() && !is_corrupt;
@@ -1599,6 +1663,11 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: OverlayEventReceiv
                                 state.cookie_to_proof.lock().await.remove(&cookie);
                                 if is_usable && cache_verdict == Some(true) {
                                     state.put_cached_proof(proof_key, resp.clone()).await;
+                                } else if let Some(peer_err) = resp.error.as_ref() {
+                                    let err_str = format!("{peer_err:?}");
+                                    if !is_transient_proof_error(&err_str) {
+                                        state.put_neg_cached_proof(proof_key, err_str).await;
+                                    }
                                 }
                                 if let Some(waiters) =
                                     state.pending_proofs.lock().await.remove(&proof_key)
@@ -1748,6 +1817,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "proposals_relayed": state.proposals_relayed.load(Ordering::Relaxed),
         "non_unl_filtered": state.non_unl_filtered.load(Ordering::Relaxed),
         "proofs_served": state.proofs_served.load(Ordering::Relaxed),
+        "submits_relayed": state.submits_relayed.load(Ordering::Relaxed),
+        "lagged_drops": state.lagged_drops.load(Ordering::Relaxed),
         "proof_cache_hits": state.proof_cache_hits.load(Ordering::Relaxed),
         "proof_coalesced": state.proof_coalesced.load(Ordering::Relaxed),
         "rejected_connections": state.rejected_connections.load(Ordering::Relaxed),
@@ -1764,6 +1835,71 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         HeaderValue::from_static("application/json"),
     );
     (StatusCode::OK, headers, body.to_string()).into_response()
+}
+
+async fn ready_handler(State(state): State<Arc<AppState>>) -> Response {
+    let peers = state.overlay.peers().await.len();
+    let unl_cached = state.cached_unl.read().await.is_some();
+    let ready = peers > 0 && unl_cached;
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = serde_json::json!({
+        "ready": ready,
+        "peers": peers,
+        "unl_cached": unl_cached,
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    (status, headers, body.to_string()).into_response()
+}
+
+async fn metrics_handler(State(state): State<Arc<AppState>>) -> Response {
+    let peers = state.overlay.peers().await.len();
+    let clients = state.active_clients.load(Ordering::Relaxed);
+    let compact_clients = state.compact_clients.load(Ordering::Relaxed);
+    let proofs_total = state.proofs_served.load(Ordering::Relaxed);
+    let submits_total = state.submits_relayed.load(Ordering::Relaxed);
+    let lagged_drops_total = state.lagged_drops.load(Ordering::Relaxed);
+    let latest_ledger_seq = state.latest_ledger_seq.load(Ordering::Relaxed);
+
+    let body = format!(
+        "\
+# HELP challenger_relay_clients Active WebSocket clients connected to the relay.\n\
+# TYPE challenger_relay_clients gauge\n\
+challenger_relay_clients {clients}\n\
+# HELP challenger_relay_compact_clients Active WebSocket clients in compact broadcast mode.\n\
+# TYPE challenger_relay_compact_clients gauge\n\
+challenger_relay_compact_clients {compact_clients}\n\
+# HELP challenger_relay_peers Active outbound XRPL overlay peers.\n\
+# TYPE challenger_relay_peers gauge\n\
+challenger_relay_peers {peers}\n\
+# HELP challenger_relay_proofs_total Total Merkle proofs served to clients.\n\
+# TYPE challenger_relay_proofs_total counter\n\
+challenger_relay_proofs_total {proofs_total}\n\
+# HELP challenger_relay_submits_total Total signed transactions broadcast to XRPL peers.\n\
+# TYPE challenger_relay_submits_total counter\n\
+challenger_relay_submits_total {submits_total}\n\
+# HELP challenger_relay_lagged_drops_total Total broadcast frames dropped due to slow WebSocket clients.\n\
+# TYPE challenger_relay_lagged_drops_total counter\n\
+challenger_relay_lagged_drops_total {lagged_drops_total}\n\
+# HELP challenger_relay_latest_ledger_seq Latest quorum-validated XRPL ledger sequence observed.\n\
+# TYPE challenger_relay_latest_ledger_seq gauge\n\
+challenger_relay_latest_ledger_seq {latest_ledger_seq}\n"
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    (StatusCode::OK, headers, body).into_response()
 }
 
 async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -1908,7 +2044,12 @@ async fn ws_handler(
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
-    let client_ip = extract_client_ip(&headers, addr.ip(), state.config.trust_cf_headers);
+    let client_ip = extract_client_ip(
+        &headers,
+        addr.ip(),
+        state.config.trust_cf_headers,
+        state.config.trust_forwarded_for,
+    );
     if state.is_ip_banned(client_ip).await {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
         return (
@@ -1985,17 +2126,34 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Extracts the normalized client IP, reading `CF-Connecting-IP` ONLY when `--trust-cf-headers`
-/// is enabled AND the peer socket is loopback, RFC1918/Docker bridge, or Tailscale CGNAT/ULA.
-/// Never falls back to spoofable `X-Forwarded-For`.
-fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr, trust_cf_headers: bool) -> IpAddr {
-    if trust_cf_headers && is_trusted_proxy_ip(peer_ip) {
-        if let Some(ip) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return normalize_client_ip(ip);
+/// Extracts the normalized client IP, reading `CF-Connecting-IP` when `--trust-cf-headers`
+/// is enabled and/or the leftmost `X-Forwarded-For` IP when `--trust-forwarded-for` is enabled,
+/// ONLY when the peer socket is loopback, RFC1918/Docker bridge, or Tailscale CGNAT/ULA.
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_ip: IpAddr,
+    trust_cf_headers: bool,
+    trust_forwarded_for: bool,
+) -> IpAddr {
+    if is_trusted_proxy_ip(peer_ip) {
+        if trust_cf_headers {
+            if let Some(ip) = headers
+                .get("cf-connecting-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            {
+                return normalize_client_ip(ip);
+            }
+        }
+        if trust_forwarded_for {
+            if let Some(ip) = headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .and_then(|first| first.trim().parse::<IpAddr>().ok())
+            {
+                return normalize_client_ip(ip);
+            }
         }
     }
     normalize_client_ip(peer_ip)
@@ -2007,6 +2165,25 @@ async fn ws_send_timeout(
 ) -> bool {
     matches!(
         tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn ws_feed_timeout(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    msg: Message,
+) -> bool {
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.feed(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn ws_flush_timeout(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) -> bool {
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.flush()).await,
         Ok(Ok(()))
     )
 }
@@ -2037,7 +2214,7 @@ async fn handle_ws_client(
         },
     };
     if let Ok(json) = serde_json::to_string(&hello) {
-        if !ws_send_timeout(&mut ws_tx, Message::Text(json)).await {
+        if !ws_feed_timeout(&mut ws_tx, Message::Text(json)).await {
             return;
         }
     }
@@ -2052,7 +2229,7 @@ async fn handle_ws_client(
         .map(|(_, _, frame)| Arc::clone(frame))
         .collect();
     for frame in recent.into_iter().rev() {
-        if !ws_send_timeout(&mut ws_tx, Message::Binary(frame.as_ref().clone())).await {
+        if !ws_feed_timeout(&mut ws_tx, Message::Binary(frame.as_ref().clone())).await {
             return;
         }
     }
@@ -2065,17 +2242,25 @@ async fn handle_ws_client(
         .map(|(_, frame)| Arc::clone(frame))
         .collect();
     for frame in recent_vals {
-        if !ws_send_timeout(&mut ws_tx, Message::Binary(frame.as_ref().clone())).await {
+        if !ws_feed_timeout(&mut ws_tx, Message::Binary(frame.as_ref().clone())).await {
             return;
         }
+    }
+    if !ws_flush_timeout(&mut ws_tx).await {
+        return;
     }
 
     let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(32);
     let conn_inflight = Arc::new(Semaphore::new(4));
     let mut frame_window: VecDeque<Instant> = VecDeque::with_capacity(64);
     let mut bad_frames: u32 = 0;
-    let mut compact_mode = false;
+    let mut compact_mode = true;
+    slot.set_compact(true);
     let mut last_client_activity = Instant::now();
+    let idle_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(
+        last_client_activity + WS_CLIENT_IDLE_TIMEOUT,
+    ));
+    tokio::pin!(idle_sleep);
     let mut ping_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + WS_PING_INTERVAL,
         WS_PING_INTERVAL,
@@ -2086,10 +2271,8 @@ async fn handle_ws_client(
     const MAX_BAD_FRAMES: u32 = 10;
 
     loop {
-        let idle_deadline = tokio::time::Instant::from_std(last_client_activity + WS_CLIENT_IDLE_TIMEOUT);
-
         tokio::select! {
-            _ = tokio::time::sleep_until(idle_deadline) => {
+            _ = &mut idle_sleep => {
                 debug!(%ip, "closing stalled half-open WebSocket after 45s inactivity");
                 break;
             }
@@ -2132,7 +2315,10 @@ async fn handle_ws_client(
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        state.lagged_drops.fetch_add(n, Ordering::Relaxed);
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -2144,6 +2330,9 @@ async fn handle_ws_client(
             incoming = ws_rx.next() => {
                 if incoming.as_ref().is_some_and(Result::is_ok) {
                     last_client_activity = Instant::now();
+                    idle_sleep.as_mut().reset(tokio::time::Instant::from_std(
+                        last_client_activity + WS_CLIENT_IDLE_TIMEOUT,
+                    ));
                 }
                 if matches!(
                     incoming,
@@ -2256,7 +2445,7 @@ async fn handle_ws_client(
                                     }
                                     continue;
                                 };
-                                let Ok(global_permit) = Arc::clone(&state.inflight_upstream).try_acquire_owned() else {
+                                let Ok(submit_permit) = Arc::clone(&state.inflight_submit).try_acquire_owned() else {
                                     state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
                                     let err = ServerMsg::SubmitRes {
                                         id,
@@ -2274,7 +2463,7 @@ async fn handle_ws_client(
                                 let st = Arc::clone(&state);
                                 let reply_tx = direct_tx.clone();
                                 tokio::spawn(async move {
-                                    let _permits = (conn_permit, global_permit);
+                                    let _permits = (conn_permit, submit_permit);
                                     let res = handle_submit_tx(&st, id, tx_blob).await;
                                     if let Ok(j) = serde_json::to_string(&res) {
                                         let _ = reply_tx.send(j).await;
@@ -2364,6 +2553,7 @@ async fn handle_submit_tx(state: &Arc<AppState>, id: String, tx_blob_hex: String
     if peers_sent == 0 {
         return make_err("no connected XRPL peers available to broadcast".to_owned());
     }
+    state.submits_relayed.fetch_add(1, Ordering::Relaxed);
     info!(tx_hash = %tx_hash, peers_sent, "relayed signed tx_blob to XRPL P2P hubs");
     ServerMsg::SubmitRes {
         id,
@@ -2436,17 +2626,27 @@ async fn handle_proof_request(
         return make_err("relay has no connected XRPL peers yet".to_owned());
     }
 
-    // 2. Coalesce concurrent identical requests so only the first caller hits a hub.
+    // 2. Fast coalesce: if an identical proof request is already in flight, join it without
+    //    consuming per-IP/global inflight permits or charging the global proof budget.
     let (tx, mut rx) = oneshot::channel();
-    let is_first = {
+    let mut tx_opt = Some(tx);
+    let already_pending = {
         let mut pending = state.pending_proofs.lock().await;
-        let entry = pending.entry(proof_key).or_default();
-        let first = entry.is_empty();
-        entry.push(tx);
-        first
+        if let Some(waiters) = pending.get_mut(&proof_key) {
+            if !waiters.is_empty() {
+                if let Some(t) = tx_opt.take() {
+                    waiters.push(t);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
     };
 
-    if !is_first {
+    if already_pending {
         state.proof_coalesced.fetch_add(1, Ordering::Relaxed);
         return match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
             Ok(Ok(resp)) => {
@@ -2458,21 +2658,42 @@ async fn handle_proof_request(
         };
     }
 
-    // 3. Only the upstream-sending request acquires per-IP inflight, global inflight, and
-    //    charges the global proof budget. Release pending_proofs if any limit is hit.
+    // 3. Acquire per-IP inflight, global inflight, and global proof budget BEFORE inserting
+    //    into `pending_proofs` so a limit rejection can never cancel coalesced waiters.
     let Some(_per_ip_permit) = state.try_acquire_per_ip_inflight(client_ip) else {
-        state.pending_proofs.lock().await.remove(&proof_key);
         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         return make_err("too many concurrent upstream proof requests from this IP".to_owned());
     };
     let Ok(_global_permit) = Arc::clone(&state.inflight_upstream).try_acquire_owned() else {
-        state.pending_proofs.lock().await.remove(&proof_key);
         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         return make_err("relay busy; try again shortly".to_owned());
     };
     if !state.try_charge_global_proof_budget().await {
-        state.pending_proofs.lock().await.remove(&proof_key);
         return make_err("rate limit exceeded".to_owned());
+    }
+
+    let is_first = {
+        let mut pending = state.pending_proofs.lock().await;
+        let entry = pending.entry(proof_key).or_default();
+        let first = entry.is_empty();
+        if let Some(t) = tx_opt.take() {
+            entry.push(t);
+        }
+        first
+    };
+
+    if !is_first {
+        drop(_global_permit);
+        drop(_per_ip_permit);
+        state.proof_coalesced.fetch_add(1, Ordering::Relaxed);
+        return match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
+            Ok(Ok(resp)) => {
+                state.proofs_served.fetch_add(1, Ordering::Relaxed);
+                format_proof_res(id, ledger_hash_hex, key_hex, map_type_str, resp)
+            }
+            Ok(Err(_)) => make_err("proof request cancelled".to_owned()),
+            Err(_) => make_err("timed out waiting for peer proof response".to_owned()),
+        };
     }
 
     // 3. Request depths 0..=63 along `key` in a single 1-RTT packet with unpredictable cookie.
@@ -2561,10 +2782,21 @@ async fn handle_proof_request(
         }
         Err(err) => {
             state.pending_proofs.lock().await.remove(&proof_key);
-            state.put_neg_cached_proof(proof_key, err.clone()).await;
+            if !is_transient_proof_error(&err) {
+                state.put_neg_cached_proof(proof_key, err.clone()).await;
+            }
             make_err(err)
         }
     }
+}
+
+fn is_transient_proof_error(err: &str) -> bool {
+    err.contains("timed out")
+        || err.contains("failed to send")
+        || err.contains("cancelled")
+        || err.contains("no connected XRPL peers")
+        || err.contains("relay busy")
+        || err.contains("rate limit")
 }
 
 /// Converts a `TMLedgerData(LiAsNode/LiTxNode)` reply into a `TMProofPathResponse` ordered from
@@ -2726,13 +2958,39 @@ async fn static_handler(uri: Uri, State(state): State<Arc<AppState>>) -> Respons
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(STATIC_CSP),
             );
+            if is_cross_origin_static_asset(req_path) {
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    HeaderValue::from_static("*"),
+                );
+                headers.insert(
+                    HeaderName::from_static("cross-origin-resource-policy"),
+                    HeaderValue::from_static("cross-origin"),
+                );
+            }
             (StatusCode::OK, headers, bytes).into_response()
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
+fn is_cross_origin_static_asset(req_path: &str) -> bool {
+    let lower = req_path.trim_start_matches('/').to_ascii_lowercase();
+    lower.starts_with("embed/")
+        || lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".wasm")
+        || lower.ends_with(".d.ts")
+}
+
 fn mime_for_path(path: &Path) -> &'static str {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".d.ts"))
+    {
+        return "text/typescript; charset=utf-8";
+    }
     match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
@@ -2797,24 +3055,41 @@ mod tests {
         let pub_ip: IpAddr = "198.51.100.7".parse().unwrap();
 
         // Disabled by default: CF-Connecting-IP and XFF ignored even on loopback!
-        assert_eq!(extract_client_ip(&headers, lo, false), lo);
-        assert_eq!(extract_client_ip(&headers, bridge, false), bridge);
+        assert_eq!(extract_client_ip(&headers, lo, false, false), lo);
+        assert_eq!(extract_client_ip(&headers, bridge, false, false), bridge);
 
         // Enabled: CF-Connecting-IP trusted ONLY on loopback / RFC1918, never on public peer IP!
         assert_eq!(
-            extract_client_ip(&headers, lo, true),
+            extract_client_ip(&headers, lo, true, false),
             "203.0.113.42".parse::<IpAddr>().unwrap()
         );
         assert_eq!(
-            extract_client_ip(&headers, bridge, true),
+            extract_client_ip(&headers, bridge, true, false),
             "203.0.113.42".parse::<IpAddr>().unwrap()
         );
-        assert_eq!(extract_client_ip(&headers, pub_ip, true), pub_ip);
+        assert_eq!(extract_client_ip(&headers, pub_ip, true, false), pub_ip);
 
-        // X-Forwarded-For alone is NEVER trusted even when --trust-cf-headers is true.
+        // X-Forwarded-For alone is NEVER trusted when --trust-forwarded-for is false.
         let mut xff_only = HeaderMap::new();
-        xff_only.insert("x-forwarded-for", "203.0.113.77".parse().unwrap());
-        assert_eq!(extract_client_ip(&xff_only, lo, true), lo);
+        xff_only.insert("x-forwarded-for", "203.0.113.77, 10.0.0.1".parse().unwrap());
+        assert_eq!(extract_client_ip(&xff_only, lo, true, false), lo);
+
+        // When --trust-forwarded-for is true, leftmost XFF IP is trusted ONLY from proxy IPs.
+        assert_eq!(
+            extract_client_ip(&xff_only, lo, false, true),
+            "203.0.113.77".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            extract_client_ip(&xff_only, bridge, false, true),
+            "203.0.113.77".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(extract_client_ip(&xff_only, pub_ip, false, true), pub_ip);
+
+        // When both flags are set, CF-Connecting-IP takes precedence over X-Forwarded-For.
+        assert_eq!(
+            extract_client_ip(&headers, lo, true, true),
+            "203.0.113.42".parse::<IpAddr>().unwrap()
+        );
     }
 
     #[test]
@@ -2830,24 +3105,30 @@ mod tests {
 
         // When trust_cf_headers == false, Tailscale peer IP is NOT trusted for CF-Connecting-IP.
         assert_eq!(
-            extract_client_ip(&headers, tailscale_v4, false),
+            extract_client_ip(&headers, tailscale_v4, false, false),
             tailscale_v4
         );
         assert_eq!(
-            extract_client_ip(&headers, tailscale_ula, false),
+            extract_client_ip(&headers, tailscale_ula, false, false),
             normalize_client_ip(tailscale_ula)
         );
 
         // When trust_cf_headers == true, Tailscale CGNAT (100.64.0.0/10) and ULA ARE trusted.
-        assert_eq!(extract_client_ip(&headers, tailscale_v4, true), cf_client);
-        assert_eq!(extract_client_ip(&headers, tailscale_ula, true), cf_client);
+        assert_eq!(
+            extract_client_ip(&headers, tailscale_v4, true, false),
+            cf_client
+        );
+        assert_eq!(
+            extract_client_ip(&headers, tailscale_ula, true, false),
+            cf_client
+        );
 
         // Public IPs (including 100.128.0.1 outside 100.64.0.0/10 and 198.51.100.7) are NEVER trusted.
         assert_eq!(
-            extract_client_ip(&headers, non_cgnat_100, true),
+            extract_client_ip(&headers, non_cgnat_100, true, false),
             non_cgnat_100
         );
-        assert_eq!(extract_client_ip(&headers, pub_ip, true), pub_ip);
+        assert_eq!(extract_client_ip(&headers, pub_ip, true, false), pub_ip);
     }
 
     #[test]
@@ -2936,12 +3217,44 @@ mod tests {
     fn cli_trust_cf_headers_and_per_ip_flags_parse() {
         let default_cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
         assert!(!default_cfg.trust_cf_headers);
+        assert!(!default_cfg.trust_forwarded_for);
         assert_eq!(default_cfg.max_clients_per_ip, 16);
+        assert_eq!(default_cfg.max_global_proofs_per_min, 12_000);
 
-        let prod_cfg =
-            parse_args_from(["--trust-cf-headers", "--max-clients-per-ip", "24"]).unwrap();
+        let prod_cfg = parse_args_from([
+            "--trust-cf-headers",
+            "--trust-forwarded-for",
+            "--max-clients-per-ip",
+            "24",
+            "--max-global-proofs-per-min",
+            "24000",
+        ])
+        .unwrap();
         assert!(prod_cfg.trust_cf_headers);
+        assert!(prod_cfg.trust_forwarded_for);
         assert_eq!(prod_cfg.max_clients_per_ip, 24);
+        assert_eq!(prod_cfg.max_global_proofs_per_min, 24_000);
+    }
+
+    #[test]
+    fn cross_origin_static_assets_match_embed_and_module_extensions() {
+        assert!(is_cross_origin_static_asset("embed/challenger-xrpl.js"));
+        assert!(is_cross_origin_static_asset("/embed/anything.json"));
+        assert!(is_cross_origin_static_asset("pkg/xrpl_light_wasm.js"));
+        assert!(is_cross_origin_static_asset("pkg/xrpl_light_wasm_bg.wasm"));
+        assert!(is_cross_origin_static_asset("pkg/xrpl_light_wasm.d.ts"));
+        assert!(!is_cross_origin_static_asset("index.html"));
+        assert!(!is_cross_origin_static_asset("style.css"));
+    }
+
+    #[test]
+    fn transient_proof_errors_are_never_negatively_cached() {
+        assert!(is_transient_proof_error("timed out waiting for peer proof response"));
+        assert!(is_transient_proof_error("failed to send proof request to peers"));
+        assert!(is_transient_proof_error("failed to send proof request to peer"));
+        assert!(is_transient_proof_error("proof request cancelled"));
+        assert!(!is_transient_proof_error("NoLedger"));
+        assert!(!is_transient_proof_error("NoNode"));
     }
 
     #[test]
@@ -2991,6 +3304,8 @@ mod tests {
             proposals_relayed: AtomicU64::new(0),
             non_unl_filtered: AtomicU64::new(0),
             proofs_served: AtomicU64::new(0),
+            submits_relayed: AtomicU64::new(0),
+            lagged_drops: AtomicU64::new(0),
             proof_cache_hits: AtomicU64::new(0),
             proof_coalesced: AtomicU64::new(0),
             rejected_connections: AtomicU64::new(0),
@@ -3000,6 +3315,7 @@ mod tests {
             connect_rate_limits: Mutex::new(RateLimitMap::new()),
             global_proof_window: Mutex::new(VecDeque::new()),
             inflight_upstream: Arc::new(Semaphore::new(cfg.max_inflight_proofs.max(1))),
+            inflight_submit: Arc::new(Semaphore::new(MAX_INFLIGHT_SUBMITS)),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             started_at: Instant::now(),
         });
@@ -3035,5 +3351,30 @@ mod tests {
         assert!(state.try_acquire_per_ip_inflight(ip2).is_some());
         drop(guards);
         assert!(state.try_acquire_per_ip_inflight(ip1).is_some());
+
+        // 3. Dedicated submit semaphore is isolated from proof inflight semaphore.
+        assert_eq!(state.inflight_submit.available_permits(), MAX_INFLIGHT_SUBMITS);
+
+        // 4. /ready returns 503 when peers == 0 or unl_cached == false.
+        let ready_resp = ready_handler(State(Arc::clone(&state))).await;
+        assert_eq!(ready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 5. /metrics returns Prometheus text with all required counters.
+        let metrics_resp = metrics_handler(State(Arc::clone(&state))).await;
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(metrics_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body_str = std::str::from_utf8(&body_bytes).unwrap();
+        for metric in [
+            "challenger_relay_clients",
+            "challenger_relay_peers",
+            "challenger_relay_proofs_total",
+            "challenger_relay_submits_total",
+            "challenger_relay_lagged_drops_total",
+            "challenger_relay_latest_ledger_seq",
+        ] {
+            assert!(body_str.contains(metric), "missing metric: {metric}");
+        }
     }
 }

@@ -31,8 +31,9 @@ services:
       - "${MAX_CLIENTS:-15000}"
       - "--max-proofs-per-min"
       - "${MAX_PROOFS_PER_MIN:-120}"
+      - "--trust-forwarded-for"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health | grep -q '\"status\":\"ok\"'"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 30s
       timeout: 5s
       retries: 3

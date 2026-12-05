@@ -577,7 +577,12 @@ impl LightVerifier {
             let Ok(sig) = hex::decode(entry.signature.trim()) else {
                 continue;
             };
-            if !manifest.signing.unwrap().verify(&raw_blob, &sig) {
+            let Some(signing) = manifest.signing else {
+                return Err(LightError::Verification(
+                    "publisher manifest missing signing key".to_owned(),
+                ));
+            };
+            if !signing.verify(&raw_blob, &sig) {
                 continue;
             }
             let Ok(list) = serde_json::from_slice::<UnlList>(&raw_blob) else {
@@ -634,6 +639,12 @@ impl LightVerifier {
             }
         }
 
+        if listed.is_empty() {
+            return Err(LightError::Verification(
+                "UNL contains zero valid validators".to_owned(),
+            ));
+        }
+
         if self.unl_validators != listed {
             for vals in self.validations_by_ledger.values_mut() {
                 vals.retain(|k, _| listed.contains(k));
@@ -663,7 +674,11 @@ impl LightVerifier {
         let Some(m) = Manifest::decode(bytes) else {
             return false;
         };
-        if !self.unl_validators.contains(&m.master) {
+        if m.master == self.pinned_publisher && m.sequence == u32::MAX && m.signing.is_none() {
+            self.revoke_publisher();
+            return true;
+        }
+        if self.publisher_revoked || !self.unl_validators.contains(&m.master) {
             return false;
         }
         self.record_manifest(m)
@@ -684,6 +699,19 @@ impl LightVerifier {
     /// Decodes a compact `0x04` proposal payload, cryptographically verifies its `PRP\0` signature,
     /// resolves ephemeral → master UNL identity, and updates live consensus round convergence state.
     pub fn verify_proposal_bytes(&mut self, bytes: &[u8]) -> Result<ProposalResult, LightError> {
+        self.verify_proposal_bytes_at(bytes, None)
+    }
+
+    /// Decodes a compact `0x04` proposal payload, cryptographically verifies its `PRP\0` signature,
+    /// enforces optional `±300s` `close_time` clock-skew bounds when `now_ripple_epoch` is `Some`,
+    /// checks UNL expiration against `now_ripple_epoch.unwrap_or(close_time)`, and updates live
+    /// consensus round convergence state.
+    pub fn verify_proposal_bytes_at(
+        &mut self,
+        raw: &[u8],
+        now_ripple_epoch: Option<u32>,
+    ) -> Result<ProposalResult, LightError> {
+        let bytes = raw;
         if bytes.len() < 75 || bytes.len() > MAX_PROPOSAL_BYTES {
             return Err(LightError::Encoding(format!(
                 "invalid proposal payload length {} (expected 75..={MAX_PROPOSAL_BYTES})",
@@ -696,6 +724,13 @@ impl LightVerifier {
             return Err(LightError::Verification(
                 "proposal close_time cannot be zero when UNL is loaded".to_owned(),
             ));
+        }
+        if let Some(now) = now_ripple_epoch {
+            if close_time == 0 || close_time.abs_diff(now) > MAX_VALIDATION_CLOCK_SKEW_SECS {
+                return Err(LightError::Verification(format!(
+                    "proposal close_time {close_time} outside allowed ±{MAX_VALIDATION_CLOCK_SKEW_SECS}s window around {now}"
+                )));
+            }
         }
         let mut previous_ledger = [0u8; 32];
         previous_ledger.copy_from_slice(&bytes[8..40]);
@@ -739,7 +774,7 @@ impl LightVerifier {
                 .copied()
                 .unwrap_or(signing_pk)
         });
-        let unl_expired = self.is_unl_expired(close_time);
+        let unl_expired = self.is_unl_expired(now_ripple_epoch.unwrap_or(close_time));
         let in_unl = valid_sig && resolved.is_some() && !unl_expired;
         if valid_sig {
             self.total_verified_proposals += 1;
@@ -1388,8 +1423,17 @@ impl LightVerifier {
         self.unl_validators.clear();
         self.validations_by_ledger.clear();
         self.validations_order.clear();
+        self.quorum_ledgers.clear();
+        self.quorum_order.clear();
+        self.headers.clear();
+        self.headers_order.clear();
+        self.unvalidated_headers.clear();
+        self.unvalidated_headers_order.clear();
+        self.latest_quorum_hash = None;
+        self.latest_quorum_seq = 0;
         self.proposals_by_prev.clear();
         self.proposals_order.clear();
+        self.latest_proposal_round = None;
     }
 
     fn resolve_active_unl_master(&self, signing_key: NodePublicKey) -> Option<NodePublicKey> {
@@ -1420,6 +1464,11 @@ impl LightVerifier {
         ledger_hash: &[u8; 32],
         ledger_header_bytes: Option<&[u8]>,
     ) -> Result<LedgerHeader, LightError> {
+        if self.publisher_revoked {
+            return Err(LightError::Verification(
+                "UNL publisher key has been revoked".to_owned(),
+            ));
+        }
         if !self.quorum_ledgers.contains(ledger_hash) {
             return Err(LightError::LedgerNotQuorumValidated(*ledger_hash));
         }
@@ -1462,7 +1511,9 @@ impl LightVerifier {
                 return false;
             }
             if let Some(old_signing) = prev.signing {
-                self.ephemeral_to_master.remove(&old_signing);
+                if self.ephemeral_to_master.get(&old_signing) == Some(&m.master) {
+                    self.ephemeral_to_master.remove(&old_signing);
+                }
             }
         }
         if let Some(signing) = m.signing {
@@ -1575,6 +1626,18 @@ pub fn account_keylet_bytes(address: &str) -> Result<[u8; 32], LightError> {
 /// Converts a classic `r...` XRPL address into its 32-byte `AccountRoot` SHAMap keylet hex.
 pub fn account_to_keylet_hex(address: &str) -> Result<String, LightError> {
     Ok(hex::encode(account_keylet_bytes(address)?))
+}
+
+/// Returns the canonical 32-byte `FeeSettings` SHAMap keylet (`SHA-512Half(0x00 || 'e')`).
+#[must_use]
+pub fn fee_settings_keylet_bytes() -> [u8; 32] {
+    sha512_half_chunks(&[&[0x00, b'e']])
+}
+
+/// Returns the canonical 32-byte `FeeSettings` SHAMap keylet as lowercase hex.
+#[must_use]
+pub fn fee_settings_keylet_hex() -> String {
+    hex::encode(fee_settings_keylet_bytes())
 }
 
 /// Decodes a canonical 118-byte (or 150-byte) `LedgerHeader`.
@@ -2729,6 +2792,133 @@ mod tests {
         assert_eq!(
             synthesize_tx_delivery(&tx_plain, &meta_fail, &tx_check_cash, &meta_da, 90_000_000, 800_000_000),
             (false, None)
+        );
+    }
+
+    #[test]
+    fn p2p_publisher_revocation_clears_quorum_and_fails_closed() {
+        let pub_m = make_keypair(151);
+        let pub_e = make_keypair(152);
+        let val = (make_keypair(153), make_keypair(154));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        let (hdr, raw_hdr) = make_test_header(100, [0u8; 32], [0u8; 32], 250);
+        let v = make_validation_bytes(&val.1 .0, &val.1 .1, hdr.hash, 100, VF_FULL_VALIDATION, 250);
+        assert!(verifier.verify_validation_bytes_at(&v, 250).unwrap().quorum_met);
+        assert!(verifier.verify_ledger_header_bytes(&raw_hdr).unwrap().quorum_validated);
+        assert!(verifier.latest_quorum_tip().is_some());
+        assert!(verifier.is_quorum_validated(&hdr.hash));
+
+        // Live P2P revocation manifest signed by pinned_publisher revokes publisher and clears quorum state.
+        let mut bad_revoke = make_manifest_bytes(&pub_m.0, &pub_m.1, None, u32::MAX);
+        let last = bad_revoke.len() - 1;
+        bad_revoke[last] ^= 0xFF;
+        assert!(!verifier.ingest_manifest_bytes(&bad_revoke));
+        assert!(verifier.is_quorum_validated(&hdr.hash));
+
+        let good_revoke = make_manifest_bytes(&pub_m.0, &pub_m.1, None, u32::MAX);
+        assert!(verifier.ingest_manifest_bytes(&good_revoke));
+        assert!(verifier.is_unl_expired(250));
+        assert_eq!(verifier.unl_count(), 0);
+        assert!(!verifier.is_quorum_validated(&hdr.hash));
+        assert!(verifier.latest_quorum_tip().is_none());
+        assert!(verifier.latest_quorum_header().is_none());
+
+        // Proof verification fails closed with publisher revoked error.
+        let err = verifier
+            .verify_account_proof_bytes(
+                &hdr.hash,
+                Some(&raw_hdr),
+                "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                &[],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("UNL publisher key has been revoked"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn empty_unl_rejected_and_proposal_clock_skew_enforced() {
+        let pub_m = make_keypair(161);
+        let pub_e = make_keypair(162);
+        let val = (make_keypair(163), make_keypair(164));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        // 0-validator UNL must be rejected.
+        let empty_unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &[],
+        );
+        let err = verifier.ingest_unl(&empty_unl, 200).unwrap_err();
+        assert!(err.to_string().contains("zero valid validators"));
+
+        // Load valid 1-validator UNL.
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            1000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 500).unwrap();
+
+        let mk_prop = |close_time: u32| {
+            let prev = [0x11u8; 32];
+            let tx_set = [0x22u8; 32];
+            let mut body = [0u8; 72];
+            body[0..4].copy_from_slice(&1u32.to_be_bytes());
+            body[4..8].copy_from_slice(&close_time.to_be_bytes());
+            body[8..40].copy_from_slice(&prev);
+            body[40..72].copy_from_slice(&tx_set);
+            let sig = val
+                .1
+                 .0
+                .sign_prefixed(KeyType::Ed25519, HashPrefix::Proposal, &[&body])
+                .unwrap();
+            pack_proposal_wire(1, close_time, &prev, &tx_set, val.1 .1.as_bytes(), &sig.0)
+        };
+
+        // Within ±300s and before UNL expiration (1000) -> accepted and in_unl.
+        let ok_res = verifier
+            .verify_proposal_bytes_at(&mk_prop(500), Some(500))
+            .unwrap();
+        assert!(ok_res.valid_sig);
+        assert!(ok_res.in_unl);
+
+        // Outside ±300s clock skew -> rejected.
+        assert!(verifier
+            .verify_proposal_bytes_at(&mk_prop(500), Some(500 + MAX_VALIDATION_CLOCK_SKEW_SECS + 1))
+            .is_err());
+
+        // Within clock skew of now=1100, but now >= UNL expiration (1000) -> not in_unl.
+        let exp_res = verifier
+            .verify_proposal_bytes_at(&mk_prop(990), Some(1100))
+            .unwrap();
+        assert!(exp_res.valid_sig);
+        assert!(!exp_res.in_unl);
+
+        assert_eq!(
+            fee_settings_keylet_hex(),
+            "4bc50c9b0d8515d3eaae1e74b29a95804346c491ee1a95bf25e4aab854a6a651"
         );
     }
 }

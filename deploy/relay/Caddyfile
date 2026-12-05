@@ -1,4 +1,6 @@
 # Replace with your domain for automatic Let's Encrypt HTTPS + WSS.
+# Pairs with `--trust-forwarded-for` on xrpl-light-relay: overwrites any client-supplied
+# X-Forwarded-For header with the actual connecting peer IP before proxying over loopback.
 relay.example.com {
     encode zstd gzip
     reverse_proxy 127.0.0.1:8080 {
