@@ -63,6 +63,8 @@ pub(crate) struct PublishedTip {
     pub lcl_hash: Hash256,
     pub validated_header: Option<Arc<LedgerHeader>>,
     pub validated_snapshot: Option<Arc<xrpl_bonneville::StateSnapshot>>,
+    pub rules: xrpl_tx_engine::Rules,
+    pub fees: xrpl_tx_engine::FeeSettings,
     pub durable_seq: u32,
     pub durable_hash: Hash256,
     pub ledger_closed_envelope: Arc<[u8]>,
@@ -166,6 +168,8 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
         lcl_hash,
         validated_header,
         validated_snapshot,
+        rules: ledger_mgr.rules(),
+        fees: ledger_mgr.fees(),
         durable_seq,
         durable_hash,
         ledger_closed_envelope,
@@ -282,7 +286,20 @@ pub(crate) enum NodeCommand {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
+    Simulate {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
     RipplePathFind {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    NicheRpc {
+        method: String,
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
+    SubmitMultisigned {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
@@ -678,16 +695,27 @@ impl ValidatorHandle {
         // Pure-RAM RecordCache hits run inline with zero `spawn_blocking` thread hop;
         // cold-disk misses automatically fall back to `spawn_blocking` so async workers
         // never block on disk I/O.
+        if method == "channel_verify" {
+            return crate::niche_rpc::channel_verify(&params);
+        }
+        if method == "version" {
+            return Ok(crate::niche_rpc::version_rpc());
+        }
+        if method == "server_definitions" {
+            return Ok(crate::niche_rpc::server_definitions_rpc());
+        }
         if matches!(
             method,
             "account_info"
                 | "ledger_data"
                 | "book_offers"
                 | "ripple_path_find"
+                | "simulate"
                 | "ledger_entry"
                 | "account_objects"
                 | "account_lines"
-        ) {
+        ) || crate::niche_rpc::is_niche_state_method(method)
+        {
             if self.cmd_tx.is_closed() {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
             }
@@ -713,6 +741,9 @@ impl ValidatorHandle {
                 }
                 let method_owned = method.to_owned();
                 let params_owned = params;
+                let rules = tip.rules.clone();
+                let fees = tip.fees;
+                let network_id = tip.network_id;
                 return tokio::task::spawn_blocking(move || match method_owned.as_str() {
                     "account_info" => {
                         history_rpc::account_info_from_snapshot(&header, &snap, true, &params_owned)
@@ -723,9 +754,20 @@ impl ValidatorHandle {
                     "book_offers" => {
                         history_rpc::book_offers_from_snapshot(&header, &snap, true, &params_owned)
                     }
-                    "ripple_path_find" => history_rpc::ripple_path_find_from_snapshot(
+                    "ripple_path_find" => crate::pathfind_rpc::ripple_path_find_from_snapshot(
                         &header,
-                        &snap,
+                        snap,
+                        rules,
+                        fees,
+                        true,
+                        &params_owned,
+                    ),
+                    "simulate" => crate::simulate_rpc::simulate_from_snapshot(
+                        &header,
+                        snap,
+                        rules,
+                        fees,
+                        network_id,
                         true,
                         &params_owned,
                     ),
@@ -744,6 +786,17 @@ impl ValidatorHandle {
                         true,
                         &params_owned,
                     ),
+                    m if crate::niche_rpc::is_niche_state_method(m) => {
+                        crate::niche_rpc::run_niche_from_snapshot(
+                            m,
+                            &header,
+                            snap,
+                            rules,
+                            fees,
+                            true,
+                            &params_owned,
+                        )
+                    }
                     _ => unreachable!(),
                 })
                 .await
@@ -766,9 +819,17 @@ impl ValidatorHandle {
             "account_objects" => NodeCommand::AccountObjects { params, reply: tx },
             "account_lines" => NodeCommand::AccountLines { params, reply: tx },
             "book_offers" => NodeCommand::BookOffers { params, reply: tx },
+            "simulate" => NodeCommand::Simulate { params, reply: tx },
             "ripple_path_find" => NodeCommand::RipplePathFind { params, reply: tx },
+            "submit_multisigned" => NodeCommand::SubmitMultisigned { params, reply: tx },
+            "transaction_entry" => NodeCommand::Tx { params, reply: tx },
             "submit" => NodeCommand::Submit { params, reply: tx },
             "feature" => NodeCommand::Feature { params, reply: tx },
+            m if crate::niche_rpc::is_niche_state_method(m) => NodeCommand::NicheRpc {
+                method: m.to_owned(),
+                params,
+                reply: tx,
+            },
             _ => {
                 return Err(RpcError::unknown_cmd(format!("Unknown method `{method}`.")));
             }

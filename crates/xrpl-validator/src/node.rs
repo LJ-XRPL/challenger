@@ -1127,6 +1127,8 @@ impl NodeRuntime {
                 lcl_hash,
                 validated_header: prev.validated_header.clone(),
                 validated_snapshot: prev.validated_snapshot.clone(),
+                rules: prev.rules.clone(),
+                fees: prev.fees,
                 durable_seq,
                 durable_hash,
                 ledger_closed_envelope: Arc::clone(&prev.ledger_closed_envelope),

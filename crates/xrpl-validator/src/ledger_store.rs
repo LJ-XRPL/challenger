@@ -110,8 +110,19 @@ fn open_flat(dir: &Path) -> Result<Arc<Mutex<FlatState>>, ValidatorError> {
 
 /// [`StateBacking`] adapter that serves `OpenView` reads and `succ` scans directly
 /// from a lock-free Bonneville [`StateSnapshot`] with zero in-RAM `SHAMap`.
-struct BonnevilleBacking {
+pub(crate) struct BonnevilleBacking {
+    pub(crate) snap: Arc<StateSnapshot>,
+}
+
+/// Builds a throwaway [`OpenView`] directly over an immutable Bonneville [`StateSnapshot`]
+/// for lock-free read/simulation RPCs (`simulate`, `ripple_path_find`, and niche state RPCs).
+pub(crate) fn open_view_from_bonneville(
+    header: &LedgerHeader,
     snap: Arc<StateSnapshot>,
+    rules: Rules,
+    fees: FeeSettings,
+) -> OpenView {
+    OpenView::new_open_backed(header, Arc::new(BonnevilleBacking { snap }), rules, fees)
 }
 
 impl std::fmt::Debug for BonnevilleBacking {

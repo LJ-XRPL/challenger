@@ -153,21 +153,108 @@ impl NodeRuntime {
                     let _ = reply.send(result);
                 }
             }
+            NodeCommand::Simulate { params, reply } => {
+                let result =
+                    self.resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, is_open, validated)| {
+                            let rules = self
+                                .ledger_mgr
+                                .rules_for_snapshot(&snap)
+                                .unwrap_or_else(|_| self.ledger_mgr.rules());
+                            let fees = self.ledger_mgr.fees();
+                            crate::simulate_rpc::simulate_from_ledger_snapshot(
+                                &snap,
+                                is_open,
+                                validated,
+                                rules,
+                                fees,
+                                self.cfg.network_id,
+                                &params,
+                            )
+                        });
+                let _ = reply.send(result);
+            }
             NodeCommand::RipplePathFind { params, reply } => {
-                if let Some((header, snap, validated)) =
-                    self.try_resolve_bonneville_snapshot(&params, "validated")
-                {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::history_rpc::ripple_path_find_from_snapshot(
-                            &header, &snap, validated, &params,
-                        ));
-                    });
+                let result =
+                    self.resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, is_open, validated)| {
+                            let rules = self
+                                .ledger_mgr
+                                .rules_for_snapshot(&snap)
+                                .unwrap_or_else(|_| self.ledger_mgr.rules());
+                            let fees = self.ledger_mgr.fees();
+                            crate::pathfind_rpc::ripple_path_find_from_ledger_snapshot(
+                                &snap,
+                                is_open,
+                                validated,
+                                rules,
+                                fees,
+                                &params,
+                            )
+                        });
+                let _ = reply.send(result);
+            }
+            NodeCommand::NicheRpc {
+                method,
+                params,
+                reply,
+            } => {
+                let result =
+                    self.resolve_target_ledger(&params, "validated")
+                        .and_then(|(snap, is_open, validated)| {
+                            let rules = self
+                                .ledger_mgr
+                                .rules_for_snapshot(&snap)
+                                .unwrap_or_else(|_| self.ledger_mgr.rules());
+                            let fees = self.ledger_mgr.fees();
+                            let view = OpenView::from_maps(
+                                snap.header.clone(),
+                                snap.state_map.clone(),
+                                snap.tx_map.clone(),
+                                rules,
+                                fees,
+                                true,
+                            );
+                            crate::niche_rpc::run_niche_on_view(
+                                &method,
+                                &view,
+                                &snap.header,
+                                is_open,
+                                validated,
+                                &params,
+                            )
+                        });
+                let _ = reply.send(result);
+            }
+            NodeCommand::SubmitMultisigned { params, reply } => {
+                let res = if self.bootstrap.is_some() {
+                    Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
                 } else {
-                    let result = self.resolve_target_ledger(&params, "validated").and_then(
-                        |(snap, _, _)| crate::history_rpc::ripple_path_find(&snap, &params),
-                    );
-                    let _ = reply.send(result);
-                }
+                    match params.get("tx_json") {
+                        Some(tx_val) if tx_val.is_object() => {
+                            match xrpl_codec::stobject_from_json(tx_val)
+                                .and_then(|o| xrpl_codec::serialize(&o))
+                            {
+                                Ok(raw) => {
+                                    let mut fwd = serde_json::Map::new();
+                                    fwd.insert(
+                                        "tx_blob".to_owned(),
+                                        Value::String(hex::encode_upper(raw)),
+                                    );
+                                    if let Some(fh) = params.get("fail_hard") {
+                                        fwd.insert("fail_hard".to_owned(), fh.clone());
+                                    }
+                                    self.handle_submit_rpc(&Value::Object(fwd)).await
+                                }
+                                Err(e) => Err(RpcError::invalid_transaction(format!(
+                                    "Invalid tx_json: {e}"
+                                ))),
+                            }
+                        }
+                        _ => Err(RpcError::invalid_params("Missing field 'tx_json'.")),
+                    }
+                };
+                let _ = reply.send(res);
             }
             NodeCommand::Submit { params, reply } => {
                 let res = if self.bootstrap.is_some() {
