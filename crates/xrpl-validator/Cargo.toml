@@ -25,6 +25,7 @@ xrpl-overlay.workspace = true
 xrpl-consensus.workspace = true
 xrpl-tx-engine.workspace = true
 xrpl-bonneville.workspace = true
+xrpl-tui-arcade = { path = "../xrpl-tui-arcade" }
 xrpl-decider = { workspace = true, optional = true }
 tokio.workspace = true
 openssl.workspace = true

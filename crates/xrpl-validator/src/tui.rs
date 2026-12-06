@@ -17,6 +17,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::error::ValidatorError;
+use xrpl_tui_arcade::{
+    ArcadeState, ArcadeTheme, NodeHud, parse_key as parse_arcade_key,
+};
 
 // ---------------------------------------------------------------------------
 // ANSI Truecolor Palette & Live Color Themes
@@ -418,10 +421,12 @@ impl TuiArgs {
          \x20 -h, --help            Show tui help\n\n\
          Controls:\n\
          \x20 u                     Toggle 35-validator UNL quorum grid\n\
-         \x20 g                     Toggle Braille telemetry oscilloscope\n\
+         \x20 s                     Toggle Braille telemetry oscilloscope (Scope)\n\
+         \x20 g                     Toggle Node Arcade (Snake / Tetris / Breakout / Invaders)\n\
          \x20 t                     Cycle live color theme\n\
          \x20 n / l / o / p / r     Peers / Logs / Web / Pause / Refresh\n\
-         \x20 ? / q / Ctrl-C        Help / Quit\n\
+         \x20 h / ? / Esc           Help / Back (close overlay)\n\
+         \x20 q / Ctrl-C            Quit\n\
          \x20 1-9 / Tab             Switch active node in multi-node mode\n"
     }
 }
@@ -1002,9 +1007,9 @@ pub struct TuiViewState {
     pub show_peers: bool,
     /// Live 35-validator UNL quorum grid (`u`).
     pub show_unl: bool,
-    /// High-res Braille telemetry oscilloscope (`g`).
+    /// High-res Braille telemetry oscilloscope (`s`).
     pub show_scope: bool,
-    /// Show hotkey reference card (`?`).
+    /// Show hotkey reference card (`h` / `?`).
     pub show_help: bool,
     /// Active live color theme (`t`).
     pub theme: TuiTheme,
@@ -1014,6 +1019,107 @@ pub struct TuiViewState {
     pub tick_count: usize,
     /// Transient status toast shown in the bottom bar (e.g. `Opened dashboard`).
     pub toast: Option<String>,
+}
+
+impl TuiViewState {
+    fn has_overlay(&self) -> bool {
+        self.show_help || self.show_unl || self.show_scope || self.show_peers || self.full_logs
+    }
+
+    fn clear_overlays(&mut self) {
+        self.show_help = false;
+        self.show_unl = false;
+        self.show_scope = false;
+        self.show_peers = false;
+        self.full_logs = false;
+    }
+}
+
+/// Maps a Pitwall [`ThemePalette`] to an [`ArcadeTheme`] so the Node Arcade
+/// inherits the active live TUI color theme seamlessly.
+#[must_use]
+fn to_arcade_theme(palette: ThemePalette) -> ArcadeTheme {
+    ArcadeTheme {
+        primary: palette.primary,
+        accent: palette.accent,
+        warn: palette.warn,
+        danger: palette.danger,
+        muted: palette.muted,
+        border: palette.border,
+        bright: palette.bright,
+        soft: palette.soft,
+    }
+}
+
+/// Builds the 1-line pinned [`NodeHud`] displayed at the top of the Node Arcade.
+#[must_use]
+fn build_arcade_hud(node: Option<&NodeState>, multi_node: bool) -> NodeHud {
+    let Some(node) = node else {
+        return NodeHud::default();
+    };
+    let label = if multi_node {
+        format!("CHALLENGER · {}", node.label)
+    } else {
+        "CHALLENGER NODE".to_owned()
+    };
+
+    if let Some(snap) = &node.snapshot {
+        let validated_seq = json_u64(snap, &["ledger", "validated", "ledger_seq"]);
+        let lcl_seq = json_u64(snap, &["ledger", "lcl", "ledger_seq"]);
+        let ledger_seq = if validated_seq > 0 {
+            Some(validated_seq)
+        } else if lcl_seq > 0 {
+            Some(lcl_seq)
+        } else {
+            None
+        };
+
+        let lcl_vals = json_u64(snap, &["consensus", "lcl_validations_count"]);
+        let unl_size = json_u64(snap, &["consensus", "unl_size"]);
+        let state = json_str(snap, &["node", "server_state"]);
+        let quorum_text = if unl_size > 0 {
+            format!("{lcl_vals}/{unl_size} UNL")
+        } else if !state.is_empty() {
+            state.to_ascii_uppercase()
+        } else {
+            "SYNCING".to_owned()
+        };
+
+        let peers = json_u64(snap, &["overlay", "peer_count"]) as usize;
+        let lag = json_u64(snap, &["runtime", "validated_tip_lag_ledgers"]);
+        let close_ms = json_u64(snap, &["runtime", "last_close_ledger_ms"]);
+        let extra = if close_ms > 0 {
+            format!("lag {lag} | {close_ms}ms")
+        } else {
+            format!("lag {lag}")
+        };
+
+        NodeHud {
+            label,
+            ledger_seq,
+            quorum_text,
+            peers,
+            extra,
+        }
+    } else {
+        let quorum_text = if node.last_error.is_some() {
+            "OFFLINE".to_owned()
+        } else {
+            "CONNECTING".to_owned()
+        };
+        let extra = node
+            .last_error
+            .as_deref()
+            .map(|e| truncate_plain(e, 24))
+            .unwrap_or_default();
+        NodeHud {
+            label,
+            ledger_seq: None,
+            quorum_text,
+            peers: 0,
+            extra,
+        }
+    }
 }
 
 /// RAII guard that enters alternate screen + non-blocking cbreak mode and
@@ -1099,6 +1205,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
 
     let mut active_idx: usize = 0;
     let mut view = TuiViewState::default();
+    let mut arcade: Option<ArcadeState> = None;
     let poll_interval = Duration::from_millis(args.interval_ms.max(50));
     let mut next_poll = Instant::now();
     let mut force_poll = true;
@@ -1209,6 +1316,76 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
             next_poll = Instant::now() + poll_interval;
         }
 
+        if let Some(ref mut arc) = arcade {
+            arc.tick(Instant::now());
+
+            let render_arcade_frame = |arc: &ArcadeState,
+                                       nodes: &[NodeState],
+                                       active_idx: usize,
+                                       theme: TuiTheme| {
+                let (cols, rows) = query_terminal_size();
+                let hud = build_arcade_hud(
+                    nodes.get(active_idx).or_else(|| nodes.first()),
+                    nodes.len() > 1,
+                );
+                let arcade_theme = to_arcade_theme(theme.palette());
+                let frame = arc.render(&hud, &arcade_theme, cols, rows);
+                let mut stdout = io::stdout().lock();
+                let _ = stdout.write_all(frame.as_bytes());
+                let _ = stdout.flush();
+            };
+
+            render_arcade_frame(arc, &nodes, active_idx, view.theme);
+            need_redraw = false;
+
+            // Read raw stdin bytes in chunks so 3-byte arrow sequences (\x1b[A..\x1b[D)
+            // are preserved intact for `xrpl_tui_arcade::parse_key`.
+            let mut quit = false;
+            let mut close_arcade = false;
+            if let Ok(n) = io::stdin().read(&mut key_buf) {
+                if n > 0 {
+                    let slice = &key_buf[..n];
+                    if slice.contains(&0x03) {
+                        quit = true;
+                    } else if let Some(key) = parse_arcade_key(slice) {
+                        if arc.handle_key(key) {
+                            close_arcade = true;
+                        } else {
+                            render_arcade_frame(arc, &nodes, active_idx, view.theme);
+                        }
+                    }
+                }
+            }
+
+            if quit {
+                break;
+            }
+            if close_arcade {
+                arcade = None;
+                need_redraw = true;
+                continue;
+            }
+
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        if let Some(ref mut s) = sigint { s.recv().await; } else { std::future::pending::<()>().await; }
+                    } => { break; }
+                    _ = async {
+                        if let Some(ref mut s) = sigterm { s.recv().await; } else { std::future::pending::<()>().await; }
+                    } => { break; }
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+
+            #[cfg(not(unix))]
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            continue;
+        }
+
         if need_redraw {
             let (cols, rows) = query_terminal_size();
             let frame = render_frame_with_state(&nodes, active_idx, cols, rows, &view);
@@ -1233,9 +1410,13 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
         let mut quit = false;
         if let Ok(n) = io::stdin().read(&mut key_buf) {
             let slice = &key_buf[..n];
-            // Treat a lone ESC byte as quit (ignore multi-byte arrow/CSI escape sequences).
+            // Treat a lone ESC byte as back / close active overlay (ignore multi-byte CSI sequences).
             if slice == [0x1b] {
-                quit = true;
+                if view.has_overlay() {
+                    view.clear_overlays();
+                    view.toast = None;
+                    need_redraw = true;
+                }
             } else {
                 for &b in slice {
                     match b {
@@ -1273,7 +1454,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                             view.toast = None;
                             need_redraw = true;
                         }
-                        b'g' | b'G' => {
+                        b's' | b'S' => {
                             view.show_scope = !view.show_scope;
                             view.show_unl = false;
                             view.show_peers = false;
@@ -1281,6 +1462,12 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                             view.show_help = false;
                             view.toast = None;
                             need_redraw = true;
+                        }
+                        b'g' | b'G' => {
+                            arcade = Some(ArcadeState::new());
+                            view.toast = None;
+                            need_redraw = true;
+                            break;
                         }
                         b'l' | b'L' => {
                             view.full_logs = !view.full_logs;
@@ -2484,7 +2671,7 @@ fn render_unl_grid_card(node: &NodeState, width: usize, palette: ThemePalette) -
     render_titled_card(&title, palette.primary, &rows, width, palette)
 }
 
-/// Renders the full-width Braille sub-pixel Telemetry Oscilloscope view (`g` hotkey).
+/// Renders the full-width Braille sub-pixel Telemetry Oscilloscope view (`s` hotkey).
 fn render_scope_card(node: &NodeState, width: usize, palette: ThemePalette) -> Vec<String> {
     let inner = width.saturating_sub(4);
     let chart_w = inner.max(16);
@@ -2726,7 +2913,11 @@ fn render_help_card(multi_node: bool, width: usize, palette: ThemePalette) -> Ve
             palette.bright, palette.soft
         ),
         format!(
-            "{BOLD}{}g{RESET}                  {}Toggle Braille sub-pixel telemetry oscilloscope{RESET}",
+            "{BOLD}{}s{RESET}                  {}Toggle Braille sub-pixel telemetry oscilloscope (Scope){RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}g{RESET}                  {}Toggle Node Arcade (Snake / Tetris / Breakout / Invaders){RESET}",
             palette.bright, palette.soft
         ),
         format!(
@@ -2758,7 +2949,11 @@ fn render_help_card(multi_node: bool, width: usize, palette: ThemePalette) -> Ve
             palette.bright, palette.soft
         ),
         format!(
-            "{BOLD}{}q / Esc / Ctrl-C{RESET}   {}Quit TUI cleanly{RESET}",
+            "{BOLD}{}Esc{RESET}                {}Back / close active overlay{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}q / Ctrl-C{RESET}         {}Quit TUI cleanly{RESET}",
             palette.bright, palette.soft
         ),
     ];
@@ -2769,7 +2964,7 @@ fn render_help_card(multi_node: bool, width: usize, palette: ThemePalette) -> Ve
         ));
     }
     rows.push(format!(
-        "{BOLD}{}? / h{RESET}              {}Toggle this hotkey reference{RESET}",
+        "{BOLD}{}h / ?{RESET}              {}Toggle this hotkey reference{RESET}",
         palette.bright, palette.soft
     ));
     render_titled_card("KEYBOARD SHORTCUTS", palette.accent, &rows, width, palette)
@@ -2787,17 +2982,17 @@ fn render_bottom_bar(
     let peers_label = if view.show_peers { "dash" } else { "peers" };
     let log_label = if view.full_logs { "dash" } else { "logs" };
     let pause_label = if view.paused { "resume" } else { "pause" };
-    let compact = width < 118;
+    let compact = width < 130;
 
     let b = palette.bright;
     let m = palette.muted;
     let mut nav = if compact {
         format!(
-            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}g{RESET}{m} {scope_label} · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
+            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
         )
     } else {
         format!(
-            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}g{RESET}{m} {scope_label} · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}o{RESET}{m} web · {RESET}{BOLD}{b}p{RESET}{m} {pause_label} · {RESET}{BOLD}{b}r{RESET}{m} refresh · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
+            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}o{RESET}{m} web · {RESET}{BOLD}{b}p{RESET}{m} {pause_label} · {RESET}{BOLD}{b}r{RESET}{m} refresh · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
         )
     };
     if view.full_logs {
@@ -4339,5 +4534,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn arcade_theme_mapping_hud_and_unified_hotkeys() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        node.apply_snapshot(mock_telemetry(), Instant::now());
+
+        // Single-node HUD
+        let hud = build_arcade_hud(Some(&node), false);
+        assert_eq!(hud.label, "CHALLENGER NODE");
+        assert_eq!(hud.ledger_seq, Some(128));
+        assert_eq!(hud.quorum_text, "5/5 UNL");
+        assert_eq!(hud.peers, 4);
+        assert_eq!(hud.extra, "lag 0 | 11ms");
+
+        // Multi-node HUD includes node label
+        let multi_hud = build_arcade_hud(Some(&node), true);
+        assert_eq!(multi_hud.label, "CHALLENGER · node0:5005");
+
+        // Offline node HUD
+        let mut offline = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        offline.last_error = Some("connection refused".to_owned());
+        let offline_hud = build_arcade_hud(Some(&offline), false);
+        assert_eq!(offline_hud.ledger_seq, None);
+        assert_eq!(offline_hud.quorum_text, "OFFLINE");
+        assert_eq!(offline_hud.peers, 0);
+        assert_eq!(offline_hud.extra, "connection refused");
+
+        // Theme mapping preserves all 8 palette slots for every TuiTheme
+        let arcade = ArcadeState::with_scores(xrpl_tui_arcade::HighScores::default(), false);
+        for theme in TuiTheme::ALL {
+            let pal = theme.palette();
+            let at = to_arcade_theme(pal);
+            assert_eq!(at.primary, pal.primary);
+            assert_eq!(at.accent, pal.accent);
+            assert_eq!(at.warn, pal.warn);
+            assert_eq!(at.danger, pal.danger);
+            assert_eq!(at.muted, pal.muted);
+            assert_eq!(at.border, pal.border);
+            assert_eq!(at.bright, pal.bright);
+            assert_eq!(at.soft, pal.soft);
+
+            let frame = arcade.render(&hud, &at, 100, 30);
+            assert!(frame.contains("CHALLENGER NODE"));
+            assert!(frame.contains("#128"));
+            assert!(frame.contains("5/5 UNL"));
+            assert!(frame.contains("CHALLENGER PITWALL ARCADE"));
+            assert!(frame.contains(at.primary));
+        }
+
+        // Unified hotkeys documented in help card and footer bar
+        let help_view = TuiViewState {
+            show_help: true,
+            ..TuiViewState::default()
+        };
+        let help_frame = render_frame_with_state(&[node.clone()], 0, 120, 32, &help_view);
+        assert!(help_frame.contains("Toggle Braille sub-pixel telemetry oscilloscope (Scope)"));
+        assert!(help_frame.contains("Toggle Node Arcade"));
+        assert!(help_frame.contains("Back / close active overlay"));
+        assert!(help_frame.contains("Quit TUI cleanly"));
+
+        let dash_frame = render_frame(&[node], 0, 120, 32);
+        let bottom = dash_frame.lines().last().expect("bottom bar");
+        assert!(bottom.contains("scope"));
+        assert!(bottom.contains("arcade"));
+
+        // Overlay helper clears all active overlays for Esc handling
+        let mut view = TuiViewState {
+            show_scope: true,
+            show_help: true,
+            ..TuiViewState::default()
+        };
+        assert!(view.has_overlay());
+        view.clear_overlays();
+        assert!(!view.has_overlay());
     }
 }
