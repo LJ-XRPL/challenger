@@ -64,11 +64,13 @@ challenger-light --join-mesh \
 | Key | Action |
 |---|---|
 | `g` | **Node Arcade** — 4 pure-Rust ANSI games (`1` Chain Runner / Snake, `2` Mempool Drop / Tetris, `3` Quorum Breaker / Breakout, `4` Sybil Invaders / Space Invaders) with live top HUD & high scores (`~/.challenger/arcade_scores.json`) |
+| `r` | **Run / Stop Mesh Relay live** on `--mesh-listen` (default `0.0.0.0:8080`) with a live Mesh Relay Performance card (`clients`, `rpcs`, `errs`, `p50/p95 ms`, `proofs`, heartbeat status) |
+| `m` | **Mesh Relay Fleet Performance** panel on `challenger tui` (all regional & community relays from `/network.json`) |
 | `t` | Cycle color theme (`Pitwall Emerald`, `Amber CRT`, `Synthwave Neon`, `Paper Pro Mono`) |
 | `s` | Toggle compact / expanded stats (or Scope oscilloscope on `challenger tui`) |
 | `u` | UNL Validators overlay |
 | `n` | Peers & Mesh Network overlay |
 | `l` | Leaderboard focus (or Logs on `challenger tui`) |
-| `p` / `r` | Pause / Resume · Force refresh |
+| `p` / `f` | Pause / Resume · Force refresh (`Space` / `f`) |
 | `h` / `?` | Help hotkey legend |
 | `Esc` / `q` | Close overlay · Clean quit |
