@@ -306,6 +306,10 @@ const HEARTBEAT_HISTORY_CAP: usize = 24;
 const RIPPLE_EPOCH_UNIX: u64 = 946_684_800;
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_RPC_URL: &str = "http://127.0.0.1:5005";
+/// Default Challenger Mesh directory manifest URL polled in the background.
+pub const DEFAULT_MESH_MANIFEST_URL: &str = "https://challenger.lukejudges.com/network.json";
+const MESH_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const MESH_POLL_TIMEOUT: Duration = Duration::from_secs(3);
 
 // ---------------------------------------------------------------------------
 // CLI Arguments
@@ -320,6 +324,8 @@ pub struct TuiArgs {
     pub logs: Vec<PathBuf>,
     /// Telemetry polling interval in milliseconds (default `500`).
     pub interval_ms: u64,
+    /// Challenger Mesh `/network.json` manifest URL for live relay fleet telemetry.
+    pub mesh_manifest: String,
     /// Render a single frame to stdout without alternate screen or raw mode, then exit.
     pub once: bool,
     /// Print `tui` help.
@@ -332,6 +338,7 @@ impl Default for TuiArgs {
             rpcs: vec![DEFAULT_RPC_URL.to_owned()],
             logs: Vec::new(),
             interval_ms: 500,
+            mesh_manifest: DEFAULT_MESH_MANIFEST_URL.to_owned(),
             once: false,
             help: false,
         }
@@ -391,6 +398,16 @@ impl TuiArgs {
                     let val = &s["--interval-ms=".len()..];
                     parsed.interval_ms = parse_interval_ms(val)?;
                 }
+                "--mesh-manifest" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing URL after --mesh-manifest".to_owned())
+                    })?;
+                    parsed.mesh_manifest = normalize_mesh_manifest_url(&val)?;
+                }
+                s if s.starts_with("--mesh-manifest=") => {
+                    let val = &s["--mesh-manifest=".len()..];
+                    parsed.mesh_manifest = normalize_mesh_manifest_url(val)?;
+                }
                 "--once" => parsed.once = true,
                 "--help" | "-h" => parsed.help = true,
                 other => {
@@ -417,11 +434,13 @@ impl TuiArgs {
          \x20 --rpc <URL>           Validator RPC base URL (repeatable; default: http://127.0.0.1:5005)\n\
          \x20 --log <PATH>          Optional validator log file for recent tail (repeatable)\n\
          \x20 --interval-ms <MS>    Telemetry refresh interval in ms (default: 500, min: 50)\n\
+         \x20 --mesh-manifest <URL> Mesh relay manifest URL (default: https://challenger.lukejudges.com/network.json)\n\
          \x20 --once                Render a single frame to stdout without raw mode / alt screen\n\
          \x20 -h, --help            Show tui help\n\n\
          Controls:\n\
          \x20 u                     Toggle 35-validator UNL quorum grid\n\
          \x20 s                     Toggle Braille telemetry oscilloscope (Scope)\n\
+         \x20 m                     Toggle Mesh Relay Fleet performance table\n\
          \x20 g                     Toggle Node Arcade (Snake / Tetris / Breakout / Invaders)\n\
          \x20 t                     Cycle live color theme\n\
          \x20 n / l / o / p / r     Peers / Logs / Web / Pause / Refresh\n\
@@ -442,6 +461,22 @@ fn normalize_rpc_url(raw: &str) -> Result<String, ValidatorError> {
         Ok(trimmed.to_owned())
     } else {
         Ok(format!("http://{trimmed}"))
+    }
+}
+
+fn normalize_mesh_manifest_url(raw: &str) -> Result<String, ValidatorError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidatorError::Config(
+            "empty URL provided for --mesh-manifest".to_owned(),
+        ));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(ValidatorError::Config(format!(
+            "--mesh-manifest URL must start with http:// or https:// (got `{trimmed}`)"
+        )))
     }
 }
 
@@ -636,6 +671,187 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
         data = &data[size + 2..];
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Challenger Mesh Relay Fleet Telemetry (/network.json)
+// ---------------------------------------------------------------------------
+
+/// Live performance telemetry for a single Challenger Mesh relay node,
+/// parsed from `/network.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RelayNodeTelemetry {
+    /// Unique relay identifier (e.g. `eu-relayer`, `us-east-relayer`).
+    pub id: String,
+    /// Geographic region label (e.g. `eu-central`, `us-east`).
+    pub region: String,
+    /// Whether the mesh directory's latest health probe succeeded.
+    pub healthy: bool,
+    /// Number of connected XRPL overlay peers.
+    pub peers: u64,
+    /// Number of active WebSocket/RPC clients.
+    pub clients: u64,
+    /// Latest quorum-validated ledger sequence observed by this relay.
+    pub latest_ledger_seq: u32,
+    /// Total state/tx proofs served.
+    pub proofs_served: u64,
+    /// Proofs satisfied from the in-memory proof cache.
+    pub proof_cache_hits: u64,
+    /// Concurrent identical proof requests coalesced onto an in-flight lookup.
+    pub proof_coalesced: u64,
+    /// Hedged secondary proof lookups issued after slow primary peer response.
+    pub proof_hedged: u64,
+    /// Upstream peer proof requests that timed out.
+    pub proof_peer_timeouts: u64,
+    /// Transaction submits rejected locally during preflight validation.
+    pub submit_preflight_rejected: u64,
+    /// Transaction submits forwarded upstream to an XRPL hub.
+    pub submit_hub_forwarded: u64,
+    /// Total JSON-RPC requests handled.
+    pub rpc_total: u64,
+    /// Total JSON-RPC error responses.
+    pub rpc_errors: u64,
+    /// Median (p50) RPC latency in milliseconds, if samples exist.
+    pub p50_ms: Option<u64>,
+    /// 95th percentile (p95) RPC latency in milliseconds, if samples exist.
+    pub p95_ms: Option<u64>,
+    /// 99th percentile (p99) RPC latency in milliseconds, if samples exist.
+    pub p99_ms: Option<u64>,
+}
+
+impl RelayNodeTelemetry {
+    /// Proof cache hit percentage (`0..=100`), or `None` when no proofs have been served.
+    #[must_use]
+    pub fn cache_hit_pct(&self) -> Option<u64> {
+        if self.proofs_served == 0 {
+            None
+        } else {
+            Some(
+                self.proof_cache_hits
+                    .min(self.proofs_served)
+                    .saturating_mul(100)
+                    / self.proofs_served,
+            )
+        }
+    }
+}
+
+fn relay_u64(node: &Value, key: &str) -> u64 {
+    node.get(key)
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            node.get("telemetry")
+                .and_then(|t| t.get(key))
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(0)
+}
+
+fn relay_opt_u64(node: &Value, key: &str, rpc_key: &str) -> Option<u64> {
+    node.get(key).and_then(Value::as_u64).or_else(|| {
+        node.get("rpc_telemetry")
+            .and_then(|r| r.get(rpc_key))
+            .and_then(Value::as_u64)
+    })
+}
+
+/// Parses a Challenger Mesh `/network.json` payload into a list of [`RelayNodeTelemetry`].
+///
+/// Accepts both flat per-node metric fields (as emitted by `challenger-mesh`) and
+/// nested `rpc_telemetry` / `telemetry` sub-objects.
+pub fn parse_mesh_manifest(body: &str) -> Result<Vec<RelayNodeTelemetry>, String> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("invalid mesh manifest JSON: {e}"))?;
+    let nodes = root
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "mesh manifest missing `nodes` array".to_owned())?;
+
+    let mut out = Vec::with_capacity(nodes.len());
+    for item in nodes {
+        if !item.is_object() {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_owned();
+        let region = item
+            .get("region")
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .to_owned();
+        let healthy = item
+            .get("healthy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let peers = item
+            .get("peers")
+            .or_else(|| item.get("peers_connected"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let clients = relay_u64(item, "clients");
+        let latest_ledger_seq = item
+            .get("latest_ledger_seq")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let proofs_served = relay_u64(item, "proofs_served");
+        let proof_cache_hits = relay_u64(item, "proof_cache_hits");
+        let proof_coalesced = relay_u64(item, "proof_coalesced");
+        let proof_hedged = relay_u64(item, "proof_hedged");
+        let proof_peer_timeouts = relay_u64(item, "proof_peer_timeouts");
+        let submit_preflight_rejected = relay_u64(item, "submit_preflight_rejected");
+        let submit_hub_forwarded = relay_u64(item, "submit_hub_forwarded");
+        let rpc_total = relay_opt_u64(item, "rpc_total", "total")
+            .or_else(|| relay_opt_u64(item, "rpc_total", "rpc_total"))
+            .unwrap_or(0);
+        let rpc_errors = relay_opt_u64(item, "rpc_errors", "errors")
+            .or_else(|| relay_opt_u64(item, "rpc_errors", "rpc_errors"))
+            .unwrap_or(0);
+        let p50_ms = relay_opt_u64(item, "p50_ms", "p50_ms");
+        let p95_ms = relay_opt_u64(item, "p95_ms", "p95_ms");
+        let p99_ms = relay_opt_u64(item, "p99_ms", "p99_ms");
+
+        out.push(RelayNodeTelemetry {
+            id,
+            region,
+            healthy,
+            peers,
+            clients,
+            latest_ledger_seq,
+            proofs_served,
+            proof_cache_hits,
+            proof_coalesced,
+            proof_hedged,
+            proof_peer_timeouts,
+            submit_preflight_rejected,
+            submit_hub_forwarded,
+            rpc_total,
+            rpc_errors,
+            p50_ms,
+            p95_ms,
+            p99_ms,
+        });
+    }
+    Ok(out)
+}
+
+async fn fetch_mesh_manifest(url: &str) -> Result<Vec<RelayNodeTelemetry>, String> {
+    let (status, body) = xrpl_overlay::http::http_request(
+        "GET",
+        url,
+        None,
+        &[("Accept", "application/json")],
+        MESH_POLL_TIMEOUT,
+        MAX_HTTP_RESPONSE_BYTES,
+    )
+    .await?;
+    if status != 200 {
+        return Err(format!("mesh manifest HTTP {status}"));
+    }
+    parse_mesh_manifest(&body)
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,6 +1225,8 @@ pub struct TuiViewState {
     pub show_unl: bool,
     /// High-res Braille telemetry oscilloscope (`s`).
     pub show_scope: bool,
+    /// Mesh Relay Fleet performance table (`m`).
+    pub show_mesh: bool,
     /// Show hotkey reference card (`h` / `?`).
     pub show_help: bool,
     /// Active live color theme (`t`).
@@ -1019,17 +1237,25 @@ pub struct TuiViewState {
     pub tick_count: usize,
     /// Transient status toast shown in the bottom bar (e.g. `Opened dashboard`).
     pub toast: Option<String>,
+    /// Latest Challenger Mesh relay fleet telemetry polled from `/network.json`.
+    pub mesh_relays: Vec<RelayNodeTelemetry>,
 }
 
 impl TuiViewState {
     fn has_overlay(&self) -> bool {
-        self.show_help || self.show_unl || self.show_scope || self.show_peers || self.full_logs
+        self.show_help
+            || self.show_unl
+            || self.show_scope
+            || self.show_mesh
+            || self.show_peers
+            || self.full_logs
     }
 
     fn clear_overlays(&mut self) {
         self.show_help = false;
         self.show_unl = false;
         self.show_scope = false;
+        self.show_mesh = false;
         self.show_peers = false;
         self.full_logs = false;
     }
@@ -1211,6 +1437,23 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
     let mut force_poll = true;
     let mut need_redraw = true;
 
+    // Non-blocking background poller for the Challenger Mesh `/network.json` manifest.
+    // Runs every 10s with a 3s timeout and stays silent on offline/error so it never
+    // blocks validator telemetry or keyboard input.
+    let (mesh_tx, mut mesh_rx) =
+        tokio::sync::watch::channel::<Vec<RelayNodeTelemetry>>(Vec::new());
+    let mesh_url = args.mesh_manifest.clone();
+    let mesh_task = tokio::spawn(async move {
+        loop {
+            if let Ok(relays) = fetch_mesh_manifest(&mesh_url).await {
+                if mesh_tx.send(relays).is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(MESH_POLL_INTERVAL).await;
+        }
+    });
+
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -1274,11 +1517,16 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
             }
         }
         if abort_from_splash {
+            mesh_task.abort();
             return Ok(());
         }
     }
 
     loop {
+        if mesh_rx.has_changed().unwrap_or(false) {
+            view.mesh_relays = mesh_rx.borrow_and_update().clone();
+            need_redraw = true;
+        }
         let now = Instant::now();
         let log_lines = if view.full_logs || view.log_filter != LogFilter::All {
             200
@@ -1448,6 +1696,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                         b'u' | b'U' => {
                             view.show_unl = !view.show_unl;
                             view.show_scope = false;
+                            view.show_mesh = false;
                             view.show_peers = false;
                             view.full_logs = false;
                             view.show_help = false;
@@ -1457,6 +1706,17 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                         b's' | b'S' => {
                             view.show_scope = !view.show_scope;
                             view.show_unl = false;
+                            view.show_mesh = false;
+                            view.show_peers = false;
+                            view.full_logs = false;
+                            view.show_help = false;
+                            view.toast = None;
+                            need_redraw = true;
+                        }
+                        b'm' | b'M' => {
+                            view.show_mesh = !view.show_mesh;
+                            view.show_unl = false;
+                            view.show_scope = false;
                             view.show_peers = false;
                             view.full_logs = false;
                             view.show_help = false;
@@ -1474,6 +1734,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                             view.show_peers = false;
                             view.show_unl = false;
                             view.show_scope = false;
+                            view.show_mesh = false;
                             view.show_help = false;
                             view.toast = None;
                             force_poll = true;
@@ -1484,6 +1745,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                             view.full_logs = false;
                             view.show_unl = false;
                             view.show_scope = false;
+                            view.show_mesh = false;
                             view.show_help = false;
                             view.toast = None;
                             need_redraw = true;
@@ -1517,6 +1779,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                             view.show_peers = false;
                             view.show_unl = false;
                             view.show_scope = false;
+                            view.show_mesh = false;
                             view.full_logs = false;
                             view.toast = None;
                             need_redraw = true;
@@ -1574,6 +1837,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    mesh_task.abort();
     Ok(())
 }
 
@@ -1642,6 +1906,14 @@ pub fn render_frame_with_state(
         out_lines.extend(render_unl_grid_card(node, width, palette));
     } else if view.show_scope {
         out_lines.extend(render_scope_card(node, width, palette));
+    } else if view.show_mesh {
+        let max_relay_rows = rows.saturating_sub(out_lines.len() + 7).clamp(6, 40);
+        out_lines.extend(render_mesh_fleet_card(
+            &view.mesh_relays,
+            width,
+            max_relay_rows,
+            palette,
+        ));
     } else if view.show_peers {
         let max_peer_rows = rows.saturating_sub(out_lines.len() + 6).clamp(6, 40);
         out_lines.extend(render_peers_card(node, width, max_peer_rows, palette));
@@ -1699,6 +1971,15 @@ pub fn render_frame_with_state(
                 view.log_filter,
                 width,
                 max_log_lines,
+                palette,
+            ));
+        }
+
+        // 4b. Compact 1-line Challenger Mesh Relay Fleet summary when live data is available
+        if !view.mesh_relays.is_empty() {
+            out_lines.push(render_mesh_fleet_summary_line(
+                &view.mesh_relays,
+                width,
                 palette,
             ));
         }
@@ -2867,6 +3148,215 @@ fn render_peers_card(
     render_titled_card(&title, palette.accent, &rows, width, palette)
 }
 
+fn render_mesh_fleet_summary_line(
+    relays: &[RelayNodeTelemetry],
+    width: usize,
+    palette: ThemePalette,
+) -> String {
+    let total = relays.len();
+    let live = relays.iter().filter(|r| r.healthy).count();
+    let total_clients: u64 = relays.iter().map(|r| r.clients).sum();
+    let total_proofs: u64 = relays.iter().map(|r| r.proofs_served).sum();
+    let total_cache_hits: u64 = relays
+        .iter()
+        .map(|r| r.proof_cache_hits.min(r.proofs_served))
+        .sum();
+    let total_hedged: u64 = relays.iter().map(|r| r.proof_hedged).sum();
+
+    let cache_str = if total_proofs > 0 {
+        format!("{}% cache", total_cache_hits.saturating_mul(100) / total_proofs)
+    } else {
+        "- cache".to_owned()
+    };
+    let health_color = if live == total && total > 0 {
+        palette.primary
+    } else if live > 0 {
+        palette.warn
+    } else {
+        palette.danger
+    };
+
+    let line = format!(
+        " {BOLD}{}MESH FLEET{RESET} {}│{RESET} {health_color}{live}/{total} relays{RESET} {}·{RESET} {}{} clients{RESET} {}·{RESET} {}{cache_str}{RESET} {}·{RESET} {}{} hedged{RESET} {BOLD}{}[m]{RESET}",
+        palette.accent,
+        palette.border,
+        palette.muted,
+        palette.bright,
+        format_commas(total_clients),
+        palette.muted,
+        palette.primary,
+        palette.muted,
+        palette.accent,
+        format_commas(total_hedged),
+        palette.bright,
+    );
+    truncate_visible(&line, width)
+}
+
+fn render_mesh_fleet_card(
+    relays: &[RelayNodeTelemetry],
+    width: usize,
+    max_rows: usize,
+    palette: ThemePalette,
+) -> Vec<String> {
+    let inner = width.saturating_sub(4);
+    if relays.is_empty() {
+        return render_titled_card(
+            "MESH RELAY FLEET",
+            palette.accent,
+            &[format!(
+                "{}Awaiting Challenger Mesh relay fleet telemetry (/network.json)...{RESET}",
+                palette.muted
+            )],
+            width,
+            palette,
+        );
+    }
+
+    let total = relays.len();
+    let live = relays.iter().filter(|r| r.healthy).count();
+    let total_clients: u64 = relays.iter().map(|r| r.clients).sum();
+    let total_proofs: u64 = relays.iter().map(|r| r.proofs_served).sum();
+    let total_cache_hits: u64 = relays
+        .iter()
+        .map(|r| r.proof_cache_hits.min(r.proofs_served))
+        .sum();
+    let total_hedged: u64 = relays.iter().map(|r| r.proof_hedged).sum();
+    let agg_cache_str = if total_proofs > 0 {
+        format!("{}%", total_cache_hits.saturating_mul(100) / total_proofs)
+    } else {
+        "-".to_owned()
+    };
+    let health_color = if live == total {
+        palette.primary
+    } else if live > 0 {
+        palette.warn
+    } else {
+        palette.danger
+    };
+
+    let title = format!("MESH RELAY FLEET ({live}/{total} LIVE)");
+    let mut rows = Vec::with_capacity(max_rows.min(relays.len()) + 4);
+
+    // Summary header bar
+    rows.push(format!(
+        "{}LIVE {RESET}{BOLD}{health_color}{live}/{total}{RESET}  {}·{RESET}  {}CLIENTS {RESET}{BOLD}{}{}{RESET}  {}·{RESET}  {}PROOFS {RESET}{BOLD}{}{}{RESET}  {}·{RESET}  {}CACHE {RESET}{BOLD}{}{agg_cache_str}{RESET}  {}·{RESET}  {}HEDGED {RESET}{BOLD}{}{}{RESET}",
+        palette.muted,
+        palette.border,
+        palette.muted,
+        palette.bright,
+        format_commas(total_clients),
+        palette.border,
+        palette.muted,
+        palette.bright,
+        format_commas(total_proofs),
+        palette.border,
+        palette.muted,
+        palette.primary,
+        palette.border,
+        palette.muted,
+        palette.accent,
+        format_commas(total_hedged),
+    ));
+    rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
+
+    let sep = if inner >= 112 { "  " } else { " " };
+    let id_w = if inner >= 112 { 16 } else { 15 };
+    let reg_w = 10;
+
+    rows.push(format!(
+        "{}{:<id_w$}{sep}{:<reg_w$}{sep}{:<2}{sep}{:>7}{sep}{:>7}{sep}{:>6}{sep}{:>6}{sep}{:>4}{sep}{:>10}{sep}{:>11}{sep}{:>10}{RESET}",
+        palette.muted,
+        "RELAY",
+        "REGION",
+        "ST",
+        "CLIENTS",
+        "PROOFS",
+        "CACHE%",
+        "HEDGED",
+        "TMO",
+        "PREFLT/HUB",
+        "RPC p50/p95",
+        "TIP"
+    ));
+    rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
+
+    for relay in relays.iter().take(max_rows) {
+        let id = truncate_plain(&relay.id, id_w);
+        let region = truncate_plain(&relay.region, reg_w);
+        let (st_color, st_icon) = if relay.healthy {
+            (palette.primary, "● ")
+        } else {
+            (palette.danger, "○ ")
+        };
+        let clients_str = format_count(relay.clients);
+        let proofs_str = format_count(relay.proofs_served);
+        let (cache_color, cache_str) = match relay.cache_hit_pct() {
+            Some(pct) if pct >= 80 => (palette.primary, format!("{pct}%")),
+            Some(pct) if pct >= 50 => (palette.warn, format!("{pct}%")),
+            Some(pct) => (palette.soft, format!("{pct}%")),
+            None => (palette.muted, "-".to_owned()),
+        };
+        let hedged_color = if relay.proof_hedged > 0 {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        let hedged_str = format_count(relay.proof_hedged);
+        let tmo_color = if relay.proof_peer_timeouts > 0 {
+            palette.warn
+        } else {
+            palette.muted
+        };
+        let tmo_str = format_count(relay.proof_peer_timeouts);
+        let preflt_hub_str = format!(
+            "{}/{}",
+            format_count(relay.submit_preflight_rejected),
+            format_count(relay.submit_hub_forwarded)
+        );
+        let (rpc_lat_color, rpc_lat_str) = match (relay.p50_ms, relay.p95_ms) {
+            (Some(p50), Some(p95)) => {
+                let c = if p95 < 100 {
+                    palette.primary
+                } else if p95 < 300 {
+                    palette.warn
+                } else {
+                    palette.danger
+                };
+                (c, format!("{p50}/{p95}ms"))
+            }
+            (Some(p50), None) => (palette.soft, format!("{p50}/-ms")),
+            _ => (palette.muted, "-".to_owned()),
+        };
+        let (tip_color, tip_str) = if relay.latest_ledger_seq > 0 {
+            (palette.accent, format!("#{}", relay.latest_ledger_seq))
+        } else {
+            (palette.muted, "-".to_owned())
+        };
+
+        rows.push(format!(
+            "{}{:<id_w$}{RESET}{sep}{}{:<reg_w$}{RESET}{sep}{st_color}{st_icon}{RESET}{sep}{}{:>7}{RESET}{sep}{}{:>7}{RESET}{sep}{cache_color}{:>6}{RESET}{sep}{hedged_color}{:>6}{RESET}{sep}{tmo_color}{:>4}{RESET}{sep}{}{:>10}{RESET}{sep}{rpc_lat_color}{:>11}{RESET}{sep}{tip_color}{:>10}{RESET}",
+            palette.bright,
+            id,
+            palette.soft,
+            region,
+            palette.bright,
+            clients_str,
+            palette.soft,
+            proofs_str,
+            cache_str,
+            hedged_str,
+            tmo_str,
+            palette.soft,
+            preflt_hub_str,
+            rpc_lat_str,
+            tip_str,
+        ));
+    }
+
+    render_titled_card(&title, palette.accent, &rows, width, palette)
+}
+
 fn render_log_card(
     node: &NodeState,
     filter: LogFilter,
@@ -2914,6 +3404,10 @@ fn render_help_card(multi_node: bool, width: usize, palette: ThemePalette) -> Ve
         ),
         format!(
             "{BOLD}{}s{RESET}                  {}Toggle Braille sub-pixel telemetry oscilloscope (Scope){RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
+            "{BOLD}{}m{RESET}                  {}Toggle Mesh Relay Fleet performance table{RESET}",
             palette.bright, palette.soft
         ),
         format!(
@@ -2979,6 +3473,7 @@ fn render_bottom_bar(
 ) -> String {
     let unl_label = if view.show_unl { "dash" } else { "unl" };
     let scope_label = if view.show_scope { "dash" } else { "scope" };
+    let mesh_label = if view.show_mesh { "dash" } else { "relays" };
     let peers_label = if view.show_peers { "dash" } else { "peers" };
     let log_label = if view.full_logs { "dash" } else { "logs" };
     let pause_label = if view.paused { "resume" } else { "pause" };
@@ -2986,17 +3481,19 @@ fn render_bottom_bar(
 
     let b = palette.bright;
     let m = palette.muted;
-    let mut nav = if compact {
-        format!(
-            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
-        )
+    let mut nav = if view.full_logs {
+        format!("{BOLD}{b}f{RESET}{m} filter · {RESET}")
     } else {
-        format!(
-            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}o{RESET}{m} web · {RESET}{BOLD}{b}p{RESET}{m} {pause_label} · {RESET}{BOLD}{b}r{RESET}{m} refresh · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
-        )
+        String::new()
     };
-    if view.full_logs {
-        nav.push_str(&format!("{m} · {RESET}{BOLD}{b}f{RESET}{m} filter{RESET}"));
+    if compact {
+        nav.push_str(&format!(
+            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}m{RESET}{m} {mesh_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
+        ));
+    } else {
+        nav.push_str(&format!(
+            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}m{RESET}{m} {mesh_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}o{RESET}{m} web · {RESET}{BOLD}{b}p{RESET}{m} {pause_label} · {RESET}{BOLD}{b}r{RESET}{m} refresh · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
+        ));
     }
     if multi_node && !compact {
         nav.push_str(&format!(
@@ -3505,6 +4002,19 @@ fn format_count(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+fn format_commas(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn format_ripple_hms(ripple_secs: u32) -> String {
@@ -4603,11 +5113,342 @@ mod tests {
         // Overlay helper clears all active overlays for Esc handling
         let mut view = TuiViewState {
             show_scope: true,
+            show_mesh: true,
             show_help: true,
             ..TuiViewState::default()
         };
         assert!(view.has_overlay());
         view.clear_overlays();
         assert!(!view.has_overlay());
+    }
+
+    #[test]
+    fn parse_mesh_manifest_flag_and_network_json() {
+        // CLI flag default & overrides
+        let def = TuiArgs::parse_from(Vec::<String>::new()).unwrap();
+        assert_eq!(def.mesh_manifest, DEFAULT_MESH_MANIFEST_URL);
+
+        let custom = TuiArgs::parse_from([
+            "--mesh-manifest",
+            "https://mesh.example.org/network.json",
+        ])
+        .unwrap();
+        assert_eq!(
+            custom.mesh_manifest,
+            "https://mesh.example.org/network.json"
+        );
+
+        let eq_flag =
+            TuiArgs::parse_from(["--mesh-manifest=http://127.0.0.1:8090/network.json"]).unwrap();
+        assert_eq!(
+            eq_flag.mesh_manifest,
+            "http://127.0.0.1:8090/network.json"
+        );
+
+        assert!(TuiArgs::parse_from(["--mesh-manifest"]).is_err());
+        assert!(TuiArgs::parse_from(["--mesh-manifest", "not-a-url"]).is_err());
+        assert!(TuiArgs::help_text().contains("--mesh-manifest"));
+
+        // Parse /network.json with both flat fields and nested rpc_telemetry
+        let manifest = json!({
+            "schema": "challenger-network-v1",
+            "nodes": [
+                {
+                    "id": "eu-relayer",
+                    "region": "eu-central",
+                    "healthy": true,
+                    "peers": 18,
+                    "clients": 84,
+                    "latest_ledger_seq": 95_432_100,
+                    "proofs_served": 1000,
+                    "proof_cache_hits": 920,
+                    "proof_coalesced": 45,
+                    "proof_hedged": 312,
+                    "proof_peer_timeouts": 2,
+                    "submit_preflight_rejected": 14,
+                    "submit_hub_forwarded": 480,
+                    "rpc_total": 12_500,
+                    "rpc_errors": 7,
+                    "p50_ms": 11,
+                    "p95_ms": 42,
+                    "p99_ms": 88
+                },
+                {
+                    "id": "us-east-relayer",
+                    "region": "us-east",
+                    "healthy": true,
+                    "peers": 15,
+                    "clients": 62,
+                    "latest_ledger_seq": 95_432_100,
+                    "proofs_served": 500,
+                    "proof_cache_hits": 445,
+                    "proof_coalesced": 18,
+                    "proof_hedged": 190,
+                    "proof_peer_timeouts": 0,
+                    "submit_preflight_rejected": 3,
+                    "submit_hub_forwarded": 210,
+                    "rpc_telemetry": {
+                        "total": 8_200,
+                        "errors": 2,
+                        "p50_ms": 15,
+                        "p95_ms": 54,
+                        "p99_ms": 112
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let relays = parse_mesh_manifest(&manifest).expect("valid manifest");
+        assert_eq!(relays.len(), 2);
+
+        assert_eq!(relays[0].id, "eu-relayer");
+        assert_eq!(relays[0].region, "eu-central");
+        assert!(relays[0].healthy);
+        assert_eq!(relays[0].peers, 18);
+        assert_eq!(relays[0].clients, 84);
+        assert_eq!(relays[0].latest_ledger_seq, 95_432_100);
+        assert_eq!(relays[0].proofs_served, 1000);
+        assert_eq!(relays[0].proof_cache_hits, 920);
+        assert_eq!(relays[0].cache_hit_pct(), Some(92));
+        assert_eq!(relays[0].proof_coalesced, 45);
+        assert_eq!(relays[0].proof_hedged, 312);
+        assert_eq!(relays[0].proof_peer_timeouts, 2);
+        assert_eq!(relays[0].submit_preflight_rejected, 14);
+        assert_eq!(relays[0].submit_hub_forwarded, 480);
+        assert_eq!(relays[0].rpc_total, 12_500);
+        assert_eq!(relays[0].rpc_errors, 7);
+        assert_eq!(relays[0].p50_ms, Some(11));
+        assert_eq!(relays[0].p95_ms, Some(42));
+        assert_eq!(relays[0].p99_ms, Some(88));
+
+        // Nested rpc_telemetry fallback
+        assert_eq!(relays[1].id, "us-east-relayer");
+        assert_eq!(relays[1].rpc_total, 8_200);
+        assert_eq!(relays[1].rpc_errors, 2);
+        assert_eq!(relays[1].p50_ms, Some(15));
+        assert_eq!(relays[1].p95_ms, Some(54));
+        assert_eq!(relays[1].p99_ms, Some(112));
+        assert_eq!(relays[1].cache_hit_pct(), Some(89));
+
+        assert!(parse_mesh_manifest("not json").is_err());
+        assert!(parse_mesh_manifest("{}").is_err());
+    }
+
+    #[test]
+    fn render_mesh_relay_fleet_overlay_and_compact_summary_line() {
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        node.apply_snapshot(mock_telemetry(), Instant::now());
+
+        let sample_relays = vec![
+            RelayNodeTelemetry {
+                id: "eu-relayer".to_owned(),
+                region: "eu-central".to_owned(),
+                healthy: true,
+                peers: 18,
+                clients: 80,
+                latest_ledger_seq: 95_432_100,
+                proofs_served: 1000,
+                proof_cache_hits: 920,
+                proof_coalesced: 40,
+                proof_hedged: 402,
+                proof_peer_timeouts: 1,
+                submit_preflight_rejected: 12,
+                submit_hub_forwarded: 340,
+                rpc_total: 10_000,
+                rpc_errors: 4,
+                p50_ms: Some(12),
+                p95_ms: Some(45),
+                p99_ms: Some(90),
+            },
+            RelayNodeTelemetry {
+                id: "us-east-relayer".to_owned(),
+                region: "us-east".to_owned(),
+                healthy: true,
+                peers: 16,
+                clients: 61,
+                latest_ledger_seq: 95_432_100,
+                proofs_served: 1000,
+                proof_cache_hits: 900,
+                proof_coalesced: 30,
+                proof_hedged: 500,
+                proof_peer_timeouts: 0,
+                submit_preflight_rejected: 5,
+                submit_hub_forwarded: 220,
+                rpc_total: 8_000,
+                rpc_errors: 1,
+                p50_ms: Some(18),
+                p95_ms: Some(62),
+                p99_ms: Some(110),
+            },
+            RelayNodeTelemetry {
+                id: "us-west-relayer".to_owned(),
+                region: "us-west".to_owned(),
+                healthy: true,
+                peers: 14,
+                clients: 45,
+                latest_ledger_seq: 95_432_100,
+                proofs_served: 500,
+                proof_cache_hits: 455,
+                proof_coalesced: 12,
+                proof_hedged: 250,
+                proof_peer_timeouts: 0,
+                submit_preflight_rejected: 2,
+                submit_hub_forwarded: 110,
+                rpc_total: 4_500,
+                rpc_errors: 0,
+                p50_ms: Some(21),
+                p95_ms: Some(74),
+                p99_ms: Some(130),
+            },
+            RelayNodeTelemetry {
+                id: "apac-relayer".to_owned(),
+                region: "ap-south".to_owned(),
+                healthy: true,
+                peers: 15,
+                clients: 35,
+                latest_ledger_seq: 95_432_100,
+                proofs_served: 500,
+                proof_cache_hits: 455,
+                proof_coalesced: 10,
+                proof_hedged: 150,
+                proof_peer_timeouts: 3,
+                submit_preflight_rejected: 1,
+                submit_hub_forwarded: 95,
+                rpc_total: 3_200,
+                rpc_errors: 2,
+                p50_ms: Some(28),
+                p95_ms: Some(95),
+                p99_ms: Some(180),
+            },
+            RelayNodeTelemetry {
+                id: "gcc-relayer".to_owned(),
+                region: "me-central".to_owned(),
+                healthy: true,
+                peers: 12,
+                clients: 20,
+                latest_ledger_seq: 95_432_100,
+                proofs_served: 0,
+                proof_cache_hits: 0,
+                proof_coalesced: 0,
+                proof_hedged: 100,
+                proof_peer_timeouts: 0,
+                submit_preflight_rejected: 0,
+                submit_hub_forwarded: 40,
+                rpc_total: 1_000,
+                rpc_errors: 0,
+                p50_ms: Some(30),
+                p95_ms: Some(88),
+                p99_ms: Some(140),
+            },
+            RelayNodeTelemetry {
+                id: "community-jp-1".to_owned(),
+                region: "ap-east".to_owned(),
+                healthy: false,
+                peers: 0,
+                clients: 0,
+                latest_ledger_seq: 0,
+                proofs_served: 0,
+                proof_cache_hits: 0,
+                proof_coalesced: 0,
+                proof_hedged: 0,
+                proof_peer_timeouts: 4,
+                submit_preflight_rejected: 0,
+                submit_hub_forwarded: 0,
+                rpc_total: 0,
+                rpc_errors: 0,
+                p50_ms: None,
+                p95_ms: None,
+                p99_ms: None,
+            },
+        ];
+
+        // 1. Main dashboard without mesh data hides MESH FLEET line, shows `m relays` in bottom bar
+        let empty_dash = render_frame(&[node.clone()], 0, 120, 32);
+        assert!(!empty_dash.contains("MESH FLEET"));
+        assert!(empty_dash.lines().last().unwrap().contains("relays"));
+
+        // 2. Main dashboard with mesh data renders compact 1-line MESH FLEET summary
+        let dash_with_mesh_view = TuiViewState {
+            mesh_relays: sample_relays.clone(),
+            ..TuiViewState::default()
+        };
+        for width in [80usize, 120usize] {
+            let dash = render_frame_with_state(&[node.clone()], 0, width, 34, &dash_with_mesh_view);
+            assert!(dash.contains("MESH FLEET"));
+            assert!(dash.contains("5/6 relays"));
+            assert!(dash.contains("241 clients"));
+            assert!(dash.contains("91% cache"));
+            assert!(dash.contains("1,402 hedged"));
+            for line in dash.lines() {
+                let vis = visible_width(line);
+                assert!(
+                    vis <= width,
+                    "dashboard with mesh summary exceeded width {width} (got {vis}): {line}"
+                );
+            }
+        }
+
+        // 3. `m` overlay renders full Mesh Relay Fleet table + summary header bar
+        let mesh_view = TuiViewState {
+            show_mesh: true,
+            mesh_relays: sample_relays,
+            ..TuiViewState::default()
+        };
+        for width in [80usize, 120usize] {
+            let frame = render_frame_with_state(&[node.clone()], 0, width, 34, &mesh_view);
+            assert!(frame.contains("MESH RELAY FLEET (5/6 LIVE)"));
+            assert!(frame.contains("LIVE"));
+            assert!(frame.contains("241"));
+            assert!(frame.contains("3,000"));
+            assert!(frame.contains("91%"));
+            assert!(frame.contains("1,402"));
+            assert!(frame.contains("RELAY"));
+            assert!(frame.contains("REGION"));
+            assert!(frame.contains("CLIENTS"));
+            assert!(frame.contains("PROOFS"));
+            assert!(frame.contains("CACHE%"));
+            assert!(frame.contains("HEDGED"));
+            assert!(frame.contains("eu-relayer"));
+            assert!(frame.contains("us-east-relayer"));
+            assert!(frame.contains("us-west-relayer"));
+            assert!(frame.contains("apac-relayer"));
+            assert!(frame.contains("gcc-relayer"));
+            assert!(frame.contains("community-jp-1"));
+            assert!(frame.contains("●"));
+            assert!(frame.contains("○"));
+            if width >= 120 {
+                assert!(frame.contains("PREFLT/HUB"));
+                assert!(frame.contains("RPC p50/p95"));
+                assert!(frame.contains("TIP"));
+                assert!(frame.contains("12/340"));
+                assert!(frame.contains("12/45ms"));
+                assert!(frame.contains("#95432100"));
+            }
+            for line in frame.lines() {
+                let vis = visible_width(line);
+                assert!(
+                    vis <= width,
+                    "mesh overlay exceeded width {width} (got {vis}): {line}"
+                );
+            }
+        }
+
+        // 4. Empty `m` overlay renders awaiting placeholder cleanly
+        let empty_mesh_view = TuiViewState {
+            show_mesh: true,
+            ..TuiViewState::default()
+        };
+        let empty_mesh = render_frame_with_state(&[node.clone()], 0, 100, 30, &empty_mesh_view);
+        assert!(empty_mesh.contains("MESH RELAY FLEET"));
+        assert!(empty_mesh.contains("Awaiting Challenger Mesh relay fleet telemetry"));
+
+        // 5. Help card documents `m` hotkey
+        let help_view = TuiViewState {
+            show_help: true,
+            ..TuiViewState::default()
+        };
+        let help_frame = render_frame_with_state(&[node], 0, 120, 32, &help_view);
+        assert!(help_frame.contains("Toggle Mesh Relay Fleet performance table"));
     }
 }
