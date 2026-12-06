@@ -21,7 +21,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -1339,16 +1339,7 @@ async fn main() {
         tokio::spawn(run_overlay_loop(st, event_rx));
     }
 
-    let app = Router::new()
-        .route("/ws", get(ws_handler))
-        .route("/rpc", get(ws_rpc_handler).post(http_rpc_handler))
-        .route("/", get(static_handler).post(http_rpc_handler))
-        .route("/health", get(health_handler))
-        .route("/ready", get(health_handler))
-        .route("/unl", get(unl_handler))
-        .fallback(get(static_handler))
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(Arc::clone(&state));
+    let app = build_app_router(Arc::clone(&state));
 
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
@@ -1416,6 +1407,19 @@ async fn main() {
             }
         });
     }
+}
+
+fn build_app_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/rpc", get(ws_rpc_handler).post(http_rpc_handler))
+        .route("/", get(static_handler).post(http_rpc_handler))
+        .route("/health", get(health_handler))
+        .route("/ready", get(health_handler))
+        .route("/unl", get(unl_handler))
+        .fallback(get(static_handler))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(state)
 }
 
 async fn run_peer_connector(state: Arc<AppState>) {
@@ -4035,5 +4039,116 @@ mod tests {
         assert!(RpcTelemetry::is_relay_fault_error("internal"));
         assert!(RpcTelemetry::is_relay_fault_error("noNetwork"));
         assert!(RpcTelemetry::is_relay_fault_error("timed out waiting for peer proof response"));
+    }
+
+    #[tokio::test]
+    async fn router_serves_get_root_html_alongside_post_rpc_and_health() {
+        use axum::http::Request;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "challenger-relay-route-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html><html><body>OK</body></html>")
+            .unwrap();
+
+        let priv_key = NodePrivateKey::from_secret_key(SecretKey::random());
+        let pub_key = priv_key.derive_public_key(KeyType::Secp256k1).unwrap();
+        let mut overlay_cfg =
+            OverlayConfig::new(pub_key, priv_key, "127.0.0.1:0".parse().unwrap());
+        overlay_cfg.max_peers = 1;
+        let (overlay, _event_rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let (broadcast_tx, _) = broadcast::channel::<BroadcastItem>(16);
+
+        let mut cfg = parse_args_from(["--static-dir", tmp.to_str().unwrap()]).unwrap();
+        cfg.max_clients = 16;
+        let edge_verifier = LightVerifier::new(&cfg.publisher_key).unwrap();
+        let state = Arc::new(AppState {
+            config: cfg,
+            overlay,
+            broadcast_tx,
+            pending_proofs: Mutex::new(HashMap::new()),
+            cookie_to_proof: Mutex::new(HashMap::new()),
+            peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
+            next_cookie: AtomicU64::new(1),
+            cookie_secret: 0x1234_5678,
+            proof_cache: RwLock::new(HashMap::new()),
+            proof_neg_cache: RwLock::new(HashMap::new()),
+            hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            recent_tx_hashes: Mutex::new(HashMap::new()),
+            banned_ips: Mutex::new(HashMap::new()),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            cached_unl: RwLock::new(None),
+            edge_verifier: RwLock::new(edge_verifier),
+            recent_headers: RwLock::new(VecDeque::new()),
+            recent_validations: RwLock::new(VecDeque::new()),
+            latest_ledger_seq: AtomicU64::new(0),
+            active_clients: AtomicUsize::new(0),
+            compact_clients: AtomicUsize::new(0),
+            mesh_clients: AtomicUsize::new(0),
+            mesh_connections_total: AtomicU64::new(0),
+            rpc_telemetry: RpcTelemetry::new(),
+            active_per_ip: std::sync::Mutex::new(HashMap::new()),
+            validations_relayed: AtomicU64::new(0),
+            proposals_relayed: AtomicU64::new(0),
+            non_unl_filtered: AtomicU64::new(0),
+            proofs_served: AtomicU64::new(0),
+            proof_cache_hits: AtomicU64::new(0),
+            proof_coalesced: AtomicU64::new(0),
+            rejected_connections: AtomicU64::new(0),
+            rate_limited_requests: AtomicU64::new(0),
+            rate_limits: Mutex::new(RateLimitMap::new()),
+            rpc_rate_limits: Mutex::new(RateLimitMap::new()),
+            submit_rate_limits: Mutex::new(RateLimitMap::new()),
+            connect_rate_limits: Mutex::new(RateLimitMap::new()),
+            global_proof_window: Mutex::new(VecDeque::new()),
+            inflight_upstream: Arc::new(Semaphore::new(4)),
+            inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
+            started_at: Instant::now(),
+        });
+
+        let app = build_app_router(state);
+        let remote: SocketAddr = "127.0.0.1:42424".parse().unwrap();
+
+        // 1. GET / must return 200 text/html (never 405 Method Not Allowed)
+        let mut get_root = Request::builder().method("GET").uri("/").body(Body::empty()).unwrap();
+        get_root.extensions_mut().insert(ConnectInfo(remote));
+        let resp = app.clone().oneshot(get_root).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+        assert!(ct.contains("text/html"), "expected text/html, got {ct}");
+
+        // 2. POST /rpc must return 200 JSON for server_info
+        let mut post_rpc = Request::builder()
+            .method("POST")
+            .uri("/rpc")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"method":"server_info","params":[{}]}"#))
+            .unwrap();
+        post_rpc.extensions_mut().insert(ConnectInfo(remote));
+        let resp = app.clone().oneshot(post_rpc).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. POST / must also return 200 JSON
+        let mut post_root = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"command":"ping"}"#))
+            .unwrap();
+        post_root.extensions_mut().insert(ConnectInfo(remote));
+        let resp = app.clone().oneshot(post_root).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. GET /health must return 200 JSON
+        let mut get_health = Request::builder().method("GET").uri("/health").body(Body::empty()).unwrap();
+        get_health.extensions_mut().insert(ConnectInfo(remote));
+        let resp = app.oneshot(get_health).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -786,7 +786,10 @@ function defaultRelayList() {
     } catch {}
   }
   const primary = fallbackOriginRelay();
-  if (primary.origin === "https://light.lukejudges.com") {
+  const isOfficialHost =
+    primary.origin === "https://light.lukejudges.com" ||
+    location.hostname.endsWith(".pages.dev");
+  if (isOfficialHost) {
     try {
       const cached = sessionStorage.getItem("challenger_fastest_relays_v1");
       if (cached) {
@@ -796,7 +799,7 @@ function defaultRelayList() {
     } catch {}
     try {
       return [
-        primary,
+        normalizeRelay("https://mesh.lukejudges.com"),
         normalizeRelay("https://us-east.light.lukejudges.com"),
         normalizeRelay("https://us-west.light.lukejudges.com"),
         normalizeRelay("https://apac.light.lukejudges.com"),
@@ -811,7 +814,10 @@ function defaultRelayList() {
 (async function autoSelectClosestGlobalRelay() {
   try {
     if ((localStorage.getItem("challenger_relay_url") || "").trim()) return;
-    if (location.origin !== "https://light.lukejudges.com") return;
+    if (
+      location.origin !== "https://light.lukejudges.com" &&
+      !location.hostname.endsWith(".pages.dev")
+    ) return;
     if (sessionStorage.getItem("challenger_fastest_relays_v1")) return;
     const r = await fetch("https://challenger.lukejudges.com/network.json", { cache: "no-store" });
     if (!r.ok) return;
