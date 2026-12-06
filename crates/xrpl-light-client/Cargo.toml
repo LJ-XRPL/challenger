@@ -28,4 +28,5 @@ xrpl-crypto.workspace = true
 xrpl-light-core.workspace = true
 xrpl-overlay.workspace = true
 xrpl-shamap.workspace = true
+xrpl-tui-arcade = { path = "../xrpl-tui-arcade" }
 xrpl-tx-engine.workspace = true

@@ -5,8 +5,9 @@
 //! live Uptime Leaderboard shared with the Light Node PWA).
 
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
+use xrpl_tui_arcade::{parse_key, ArcadeState, ArcadeTheme, NodeHud};
 
 use crate::ClientState;
 
@@ -910,12 +912,391 @@ fn next_tier_progress(uptime_s: u64) -> (&'static str, f64, &'static str) {
     }
 }
 
-struct ScreenGuard;
-impl Drop for ScreenGuard {
-    fn drop(&mut self) {
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?25h\x1b[?1049l\x1b[0m");
+// ---------------------------------------------------------------------------
+// Live 24-bit ANSI Truecolor Themes (Pitwall Emerald / Amber CRT / Synthwave / Paper Pro)
+// ---------------------------------------------------------------------------
+
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+
+/// Resolved ANSI color palette for [`TuiTheme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub primary: &'static str,
+    pub accent: &'static str,
+    pub warn: &'static str,
+    pub danger: &'static str,
+    pub muted: &'static str,
+    pub border: &'static str,
+    pub bright: &'static str,
+    pub soft: &'static str,
+}
+
+impl ThemePalette {
+    /// Converts this palette to an [`ArcadeTheme`] so live theme switching applies
+    /// seamlessly inside the Node Arcade (`g`).
+    #[must_use]
+    pub const fn to_arcade_theme(self) -> ArcadeTheme {
+        ArcadeTheme {
+            primary: self.primary,
+            accent: self.accent,
+            warn: self.warn,
+            danger: self.danger,
+            muted: self.muted,
+            border: self.border,
+            bright: self.bright,
+            soft: self.soft,
+        }
+    }
+}
+
+/// Interactive color themes cycled via the `t` hotkey.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuiTheme {
+    #[default]
+    PitwallEmerald,
+    AmberCrt,
+    SynthwaveNeon,
+    PaperProMono,
+}
+
+impl TuiTheme {
+    /// All supported TUI themes in cycle order.
+    #[cfg(test)]
+    pub const ALL: [Self; 4] = [
+        Self::PitwallEmerald,
+        Self::AmberCrt,
+        Self::SynthwaveNeon,
+        Self::PaperProMono,
+    ];
+
+    /// Cycles to the next theme.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::PitwallEmerald => Self::AmberCrt,
+            Self::AmberCrt => Self::SynthwaveNeon,
+            Self::SynthwaveNeon => Self::PaperProMono,
+            Self::PaperProMono => Self::PitwallEmerald,
+        }
+    }
+
+    /// Human-readable display name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PitwallEmerald => "Pitwall Emerald",
+            Self::AmberCrt => "Amber CRT",
+            Self::SynthwaveNeon => "Synthwave Neon",
+            Self::PaperProMono => "Paper Pro Mono",
+        }
+    }
+
+    /// Returns the ANSI truecolor palette for this theme.
+    #[must_use]
+    pub const fn palette(self) -> ThemePalette {
+        match self {
+            Self::PitwallEmerald => ThemePalette {
+                primary: "\x1b[38;2;46;232;152m",  // #2ee898 emerald
+                accent: "\x1b[38;2;56;189;248m",   // #38bdf8 sky cyan
+                warn: "\x1b[38;2;255;178;62m",     // #ffb23e amber
+                danger: "\x1b[38;2;255;82;64m",    // #ff5240 signal red
+                muted: "\x1b[38;2;156;148;138m",   // warm slate
+                border: "\x1b[38;2;74;70;65m",     // dim divider
+                bright: "\x1b[38;2;243;239;230m",  // salt ink
+                soft: "\x1b[38;2;203;213;225m",    // soft foreground
+            },
+            Self::AmberCrt => ThemePalette {
+                primary: "\x1b[38;2;255;176;0m",   // phosphor amber
+                accent: "\x1b[38;2;255;215;64m",   // bright gold
+                warn: "\x1b[38;2;255;238;88m",     // CRT yellow
+                danger: "\x1b[38;2;255;82;82m",    // CRT crimson
+                muted: "\x1b[38;2;168;124;50m",    // dim ochre
+                border: "\x1b[38;2;110;76;24m",    // dark ochre border
+                bright: "\x1b[38;2;255;243;196m",  // warm phosphor white
+                soft: "\x1b[38;2;245;208;122m",    // soft amber
+            },
+            Self::SynthwaveNeon => ThemePalette {
+                primary: "\x1b[38;2;244;63;212m",  // hot magenta
+                accent: "\x1b[38;2;34;211;238m",   // electric cyan
+                warn: "\x1b[38;2;250;204;21m",     // neon yellow
+                danger: "\x1b[38;2;251;113;133m",  // neon rose
+                muted: "\x1b[38;2;167;139;250m",   // lavender slate
+                border: "\x1b[38;2;109;40;217m",   // violet border
+                bright: "\x1b[38;2;248;250;252m",  // pure white
+                soft: "\x1b[38;2;196;241;249m",    // icy cyan
+            },
+            Self::PaperProMono => ThemePalette {
+                primary: "\x1b[38;2;248;250;252m", // crisp bright white
+                accent: "\x1b[38;2;226;232;240m",  // light e-ink gray
+                warn: "\x1b[38;2;203;213;225m",    // soft gray
+                danger: "\x1b[38;2;255;255;255m",  // pure white contrast
+                muted: "\x1b[38;2;148;163;184m",   // dim slate
+                border: "\x1b[38;2;100;116;139m",  // slate border
+                bright: "\x1b[38;2;255;255;255m",  // pure white
+                soft: "\x1b[38;2;203;213;225m",    // soft gray
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Hotkey State Machine & Overlays
+// ---------------------------------------------------------------------------
+
+/// Active full-screen or focused overlay in the light-node TUI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuiOverlay {
+    #[default]
+    None,
+    /// Built-in 4-game Node Arcade (`g`).
+    Arcade,
+    /// UNL Validators & quorum status overlay (`u`).
+    Unl,
+    /// Connected XRPL peers & mesh relay overlay (`n`).
+    Peers,
+    /// Expanded Uptime Leaderboard focus view (`l`).
+    Leaderboard,
+    /// Unified hotkey legend overlay (`h` / `?`).
+    Help,
+}
+
+/// Action returned after applying a raw stdin key sequence in dashboard mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    None,
+    Redraw,
+    Refresh,
+    Quit,
+}
+
+/// Interactive display state for `challenger-light`'s TUI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuiViewState {
+    pub theme: TuiTheme,
+    pub overlay: TuiOverlay,
+    pub compact_stats: bool,
+    pub paused: bool,
+    pub toast: Option<String>,
+}
+
+impl TuiViewState {
+    /// Applies raw stdin bytes while in dashboard / overlay mode (outside Arcade).
+    pub fn apply_key(&mut self, bytes: &[u8]) -> KeyAction {
+        if bytes.is_empty() {
+            return KeyAction::None;
+        }
+        // Bare ESC closes the active overlay back to the main dashboard.
+        if bytes == [0x1b] {
+            if self.overlay != TuiOverlay::None {
+                self.overlay = TuiOverlay::None;
+                self.toast = None;
+                return KeyAction::Redraw;
+            }
+            return KeyAction::None;
+        }
+        // Ignore multi-byte escape sequences (arrows, function keys) outside Arcade.
+        if bytes[0] == 0x1b {
+            return KeyAction::None;
+        }
+
+        let mut action = KeyAction::None;
+        for &b in bytes {
+            match b {
+                b'q' | b'Q' | 0x03 => return KeyAction::Quit,
+                b'g' | b'G' => {
+                    self.overlay = if self.overlay == TuiOverlay::Arcade {
+                        TuiOverlay::None
+                    } else {
+                        TuiOverlay::Arcade
+                    };
+                    self.toast = None;
+                    action = KeyAction::Redraw;
+                }
+                b't' | b'T' => {
+                    self.theme = self.theme.cycle();
+                    self.toast = Some(format!("Theme: {}", self.theme.name()));
+                    action = KeyAction::Redraw;
+                }
+                b's' | b'S' => {
+                    self.compact_stats = !self.compact_stats;
+                    self.toast = Some(if self.compact_stats {
+                        "Stats: compact".to_owned()
+                    } else {
+                        "Stats: expanded".to_owned()
+                    });
+                    action = KeyAction::Redraw;
+                }
+                b'u' | b'U' => {
+                    self.overlay = if self.overlay == TuiOverlay::Unl {
+                        TuiOverlay::None
+                    } else {
+                        TuiOverlay::Unl
+                    };
+                    self.toast = None;
+                    action = KeyAction::Redraw;
+                }
+                b'n' | b'N' => {
+                    self.overlay = if self.overlay == TuiOverlay::Peers {
+                        TuiOverlay::None
+                    } else {
+                        TuiOverlay::Peers
+                    };
+                    self.toast = None;
+                    action = KeyAction::Redraw;
+                }
+                b'l' | b'L' => {
+                    self.overlay = if self.overlay == TuiOverlay::Leaderboard {
+                        TuiOverlay::None
+                    } else {
+                        TuiOverlay::Leaderboard
+                    };
+                    self.toast = None;
+                    action = KeyAction::Redraw;
+                }
+                b'p' | b'P' => {
+                    self.paused = !self.paused;
+                    self.toast = Some(if self.paused {
+                        "Paused (press p to resume)".to_owned()
+                    } else {
+                        "Resumed".to_owned()
+                    });
+                    action = if self.paused {
+                        KeyAction::Redraw
+                    } else {
+                        KeyAction::Refresh
+                    };
+                }
+                b'r' | b'R' => {
+                    self.toast = Some("Refreshed".to_owned());
+                    action = KeyAction::Refresh;
+                }
+                b'h' | b'H' | b'?' => {
+                    self.overlay = if self.overlay == TuiOverlay::Help {
+                        TuiOverlay::None
+                    } else {
+                        TuiOverlay::Help
+                    };
+                    self.toast = None;
+                    action = KeyAction::Redraw;
+                }
+                _ => {}
+            }
+        }
+        action
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal Size & RAII Raw-Mode / Alt-Screen Guard (zero-dependency `stty`)
+// ---------------------------------------------------------------------------
+
+/// Queries `(cols, rows)` via `stty size`, falling back to `COLUMNS`/`LINES` or `(100, 32)`.
+#[must_use]
+pub fn query_terminal_size() -> (usize, usize) {
+    if let Some(output) = run_stty(&["size"]) {
+        if let Ok(text) = std::str::from_utf8(&output.stdout) {
+            let mut parts = text.split_whitespace();
+            if let (Some(rows_s), Some(cols_s)) = (parts.next(), parts.next()) {
+                if let (Ok(rows), Ok(cols)) = (rows_s.parse::<usize>(), cols_s.parse::<usize>()) {
+                    if cols >= 40 && rows >= 10 {
+                        return (cols, rows);
+                    }
+                }
+            }
+        }
+    }
+
+    let cols = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&c| c >= 40)
+        .unwrap_or(100);
+    let rows = std::env::var("LINES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&r| r >= 10)
+        .unwrap_or(32);
+    (cols, rows)
+}
+
+fn run_stty(args: &[&str]) -> Option<std::process::Output> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("stty");
+        cmd.arg("-f")
+            .arg("/dev/tty")
+            .args(args)
+            .stderr(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Some(out);
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = Command::new("stty");
+        cmd.arg("-F")
+            .arg("/dev/tty")
+            .args(args)
+            .stderr(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Some(out);
+            }
+        }
+    }
+    Command::new("stty")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+}
+
+/// RAII guard that enters alternate screen + non-blocking cbreak mode and
+/// unconditionally restores terminal mode, cursor, and primary screen on drop
+/// (normal exit, Ctrl-C, or panic).
+struct TerminalGuard {
+    saved_stty: Option<String>,
+    alt_screen_active: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> Self {
+        let saved_stty = run_stty(&["-g"])
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        // Keep `isig` enabled so Ctrl-C always delivers SIGINT immediately on both
+        // macOS and Linux.
+        let _ = run_stty(&["-icanon", "-echo", "min", "0", "time", "0"]);
+
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
         let _ = out.flush();
+
+        Self {
+            saved_stty,
+            alt_screen_active: true,
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.alt_screen_active {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
+            let _ = out.flush();
+            self.alt_screen_active = false;
+        }
+        if let Some(ref saved) = self.saved_stty {
+            let _ = run_stty(&[saved.as_str()]);
+        }
     }
 }
 
@@ -925,31 +1306,176 @@ pub async fn run_tui(
     snap: Arc<RwLock<LeaderboardSnapshot>>,
     leaderboard_enabled: bool,
 ) {
-    let _guard = ScreenGuard;
+    let _guard = TerminalGuard::enter();
     let pfp = render_pfp_rows(&identity.node_id);
-    {
-        let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?1049h\x1b[?25l");
-        let _ = out.flush();
-    }
 
+    let mut view = TuiViewState::default();
+    let mut arcade = ArcadeState::new();
     let mut hw_sampler = MachineMetricsSampler::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    let mut tick_idx: u64 = 0;
+    let mut key_buf = [0u8; 32];
+
+    let mut frame_tick = tokio::time::interval(Duration::from_millis(50));
+    frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut last_dashboard_render = Instant::now() - Duration::from_secs(1);
+    let mut last_hw_sample = Instant::now();
+    let mut need_redraw = true;
+
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 break;
             }
-            _ = tick.tick() => {
-                if tick_idx % 2 == 0 {
-                    hw_sampler.sample_sync();
+            _ = frame_tick.tick() => {
+                // 1. Poll non-blocking keyboard input (`stty min 0 time 0`).
+                let mut quit = false;
+                if let Ok(n) = io::stdin().read(&mut key_buf) {
+                    if n > 0 {
+                        let slice = &key_buf[..n];
+                        if view.overlay == TuiOverlay::Arcade {
+                            if slice.contains(&0x03) {
+                                quit = true;
+                            } else if let Some(key) = parse_key(slice) {
+                                if arcade.handle_key(key) {
+                                    view.overlay = TuiOverlay::None;
+                                    view.toast = None;
+                                }
+                                need_redraw = true;
+                            } else if slice.len() == 1 && matches!(slice[0], b't' | b'T') {
+                                view.theme = view.theme.cycle();
+                                need_redraw = true;
+                            }
+                        } else {
+                            match view.apply_key(slice) {
+                                KeyAction::Quit => quit = true,
+                                KeyAction::Redraw => {
+                                    need_redraw = true;
+                                }
+                                KeyAction::Refresh => {
+                                    hw_sampler.sample_sync();
+                                    last_hw_sample = Instant::now();
+                                    need_redraw = true;
+                                }
+                                KeyAction::None => {}
+                            }
+                        }
+                    }
                 }
-                tick_idx = tick_idx.wrapping_add(1);
-                render_frame(&state, &identity, &pfp, &snap, leaderboard_enabled, &hw_sampler.metrics).await;
+                if quit {
+                    break;
+                }
+
+                // 2. Sample host hardware every 1s.
+                if last_hw_sample.elapsed() >= Duration::from_secs(1) {
+                    hw_sampler.sample_sync();
+                    last_hw_sample = Instant::now();
+                }
+
+                // 3. Render either the 50ms Node Arcade or the 500ms dashboard/overlay.
+                if view.overlay == TuiOverlay::Arcade {
+                    arcade.tick(Instant::now());
+                    render_arcade_frame(&state, &snap, &view, &arcade).await;
+                    need_redraw = false;
+                } else {
+                    let due = !view.paused
+                        && last_dashboard_render.elapsed() >= Duration::from_millis(500);
+                    if need_redraw || due {
+                        render_frame(
+                            &state,
+                            &identity,
+                            &pfp,
+                            &snap,
+                            leaderboard_enabled,
+                            &hw_sampler.metrics,
+                            &view,
+                        )
+                        .await;
+                        last_dashboard_render = Instant::now();
+                        need_redraw = false;
+                    }
+                }
             }
         }
     }
+}
+
+async fn render_arcade_frame(
+    state: &ClientState,
+    snap: &RwLock<LeaderboardSnapshot>,
+    view: &TuiViewState,
+    arcade: &ArcadeState,
+) {
+    let peers = state.overlay.peers().await.len();
+    let (unl_count, quorum_req, tip_seq) = {
+        let v = state.verifier.read().await;
+        (
+            v.unl_count(),
+            v.quorum_required(),
+            v.latest_quorum_header().map(|h| u64::from(h.ledger_seq)),
+        )
+    };
+    let rank = snap.read().await.rank;
+
+    let quorum_text = if unl_count > 0 {
+        format!("{quorum_req}/{unl_count} UNL")
+    } else {
+        "SYNCING UNL".to_owned()
+    };
+    let mut extra_parts = Vec::new();
+    if let Some(r) = rank {
+        extra_parts.push(format!("rank #{r}"));
+    }
+    if state.mesh_metrics.enabled {
+        extra_parts.push(format!(
+            "MESH: SERVING ({})",
+            state.mesh_metrics.active_clients.load(Ordering::Relaxed)
+        ));
+    }
+    extra_parts.push(view.theme.name().to_owned());
+
+    let hud = NodeHud {
+        label: "CHALLENGER LIGHT".to_owned(),
+        ledger_seq: tip_seq,
+        quorum_text,
+        peers,
+        extra: extra_parts.join(" | "),
+    };
+    let (cols, rows) = query_terminal_size();
+    let arcade_theme = view.theme.palette().to_arcade_theme();
+    let frame = arcade.render(&hud, &arcade_theme, cols, rows);
+
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(frame.as_bytes());
+    let _ = out.flush();
+}
+
+fn format_footer_line(pal: &ThemePalette, view: &TuiViewState, mesh_enabled: bool, mesh_clients: usize) -> String {
+    let mut footer = format!(
+        " {}g{} Arcade · {}t{} Theme · {}s{} Stats · {}u{} UNL · {}n{} Peers · {}l{} Board · {}p{} Pause · {}?{} Help · {}q{} Quit",
+        pal.accent, pal.muted,
+        pal.accent, pal.muted,
+        pal.accent, pal.muted,
+        pal.accent, pal.muted,
+        pal.accent, pal.muted,
+        pal.accent, pal.muted,
+        pal.accent, pal.muted,
+        pal.accent, pal.muted,
+        pal.accent, pal.muted,
+    );
+    if mesh_enabled {
+        footer.push_str(&format!(
+            "  {}│{} {}{BOLD}MESH: SERVING{RESET} {}({} ws){RESET}",
+            pal.border, RESET, pal.primary, pal.muted, mesh_clients
+        ));
+    }
+    if view.paused {
+        footer.push_str(&format!("  {}│{} {}{BOLD}PAUSED{RESET}", pal.border, RESET, pal.warn));
+    }
+    if let Some(ref toast) = view.toast {
+        footer.push_str(&format!("  {}│{} {}{toast}{RESET}", pal.border, RESET, pal.accent));
+    }
+    footer.push_str(RESET);
+    footer
 }
 
 async fn render_frame(
@@ -959,9 +1485,12 @@ async fn render_frame(
     snap: &RwLock<LeaderboardSnapshot>,
     leaderboard_enabled: bool,
     hw: &MachineMetrics,
+    view: &TuiViewState,
 ) {
-    let peers = state.overlay.peers().await.len();
-    let (unl_count, quorum_req, sigs, props, tip_seq, tip_hash, acct_hash) = {
+    let pal = view.theme.palette();
+    let peer_list = state.overlay.peers().await;
+    let peers = peer_list.len();
+    let (unl_count, quorum_req, sigs, props, round, tip_seq, tip_hash, acct_hash, recent_count) = {
         let v = state.verifier.read().await;
         let tip = v.latest_quorum_header().cloned();
         (
@@ -969,6 +1498,7 @@ async fn render_frame(
             v.quorum_required(),
             v.total_verified_sigs(),
             v.total_verified_proposals(),
+            v.latest_proposal_round().map(|p| p.propose_seq),
             tip.as_ref().map(|h| h.ledger_seq).unwrap_or(0),
             tip.as_ref()
                 .map(|h| hex::encode(h.hash)[..14].to_owned())
@@ -976,144 +1506,349 @@ async fn render_frame(
             tip.as_ref()
                 .map(|h| hex::encode(h.account_hash)[..14].to_owned())
                 .unwrap_or_else(|| "—".to_owned()),
+            v.recent_quorum_headers(256).len(),
         )
     };
     let rpc_reqs = state.rpc_requests.load(Ordering::Relaxed);
     let session_up = state.started_at.elapsed().as_secs();
     let lb = snap.read().await.clone();
+    let mesh_enabled = state.mesh_metrics.enabled;
+    let mesh_clients = state.mesh_metrics.active_clients.load(Ordering::Relaxed);
+    let mesh_proofs = state.mesh_metrics.proofs_served.load(Ordering::Relaxed);
 
     let (tier_name, tier_prog, next_tier) = next_tier_progress(lb.uptime_s.max(session_up));
     let rank_str = lb.rank.map(|r| format!("#{r}")).unwrap_or_else(|| "—".to_owned());
     let live_dot = if tip_seq > 0 {
-        "\x1b[38;2;46;232;152m● LIVE\x1b[0m"
+        format!("{}● LIVE{RESET}", pal.primary)
     } else {
-        "\x1b[38;2;255;178;62m● SYNCING\x1b[0m"
+        format!("{}● SYNCING{RESET}", pal.warn)
     };
 
-    let c_ink = "\x1b[38;2;243;239;230m";
-    let c_mut = "\x1b[38;2;156;148;138m";
-    let c_ok = "\x1b[38;2;46;232;152m";
-    let c_warn = "\x1b[38;2;255;178;62m";
-    let c_dim = "\x1b[38;2;74;70;65m";
-    let r = "\x1b[0m";
+    let c_ink = pal.bright;
+    let c_mut = pal.muted;
+    let c_ok = pal.primary;
+    let c_warn = pal.warn;
+    let c_acc = pal.accent;
+    let c_dim = pal.border;
+    let r = RESET;
 
     let mut f = String::with_capacity(4096);
     f.push_str("\x1b[H\x1b[J");
 
     // Header
+    let mesh_hdr = if mesh_enabled {
+        format!(" {c_dim}│{r} {c_ok}{BOLD}MESH: SERVING{r}")
+    } else {
+        String::new()
+    };
     f.push_str(&format!(
-        "{c_ink}\x1b[1m CHALLENGER LIGHT {r} {c_dim}│{r} {c_ok}ZERO-TRUST XRPL{r} {c_dim}│{r} {c_warn}{}{r} {c_dim}│{r} {live_dot} {c_dim}│{r} {c_mut}RPC http://{}{r}\n",
+        "{c_ink}{BOLD} CHALLENGER LIGHT {r} {c_dim}│{r} {c_ok}ZERO-TRUST XRPL{r} {c_dim}│{r} {c_warn}{}{r} {c_dim}│{r} {live_dot}{mesh_hdr} {c_dim}│{r} {c_mut}RPC http://{}{r}\n",
         state.config.network.as_str().to_ascii_uppercase(),
         state.config.rpc_listen
     ));
-    f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(86)));
+    f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(94)));
 
-    // Identity + Verification Grid (5 lines matching the 5x5 PFP!)
-    let tip_display = if tip_seq > 0 {
-        format!("{c_ok}\x1b[1m#{}{r}", fmt_num(u64::from(tip_seq)))
-    } else {
-        format!("{c_warn}waiting for 80% quorum…{r}")
-    };
-    let quorum_bar = if unl_count > 0 {
-        bar(if tip_seq > 0 { 1.0 } else { 0.25 }, 16)
-    } else {
-        bar(0.0, 16)
-    };
-    let tier_bar = bar(tier_prog, 16);
+    match view.overlay {
+        TuiOverlay::Unl => {
+            f.push_str(&format!(
+                " {c_ink}{BOLD}UNL VALIDATORS & QUORUM OVERLAY{r}  {c_mut}(press Esc or u to return){r}\n\n"
+            ));
+            let quorum_bar = if unl_count > 0 {
+                bar(if tip_seq > 0 { 1.0 } else { 0.25 }, 28)
+            } else {
+                bar(0.0, 28)
+            };
+            f.push_str(&format!(
+                " {c_mut}UNL STATUS:{r}      {}\n",
+                if unl_count > 0 {
+                    format!("{c_ok}{BOLD}VERIFIED & CACHED{r} ({unl_count} trusted validators)")
+                } else {
+                    format!("{c_warn}FETCHING SIGNED UNL…{r}")
+                }
+            ));
+            f.push_str(&format!(
+                " {c_mut}QUORUM BAR:{r}      [{quorum_bar}] {c_ink}{quorum_req}/{unl_count}{r} required (80%)\n"
+            ));
+            f.push_str(&format!(
+                " {c_mut}VERIFIED TIP:{r}    {c_ok}{BOLD}#{}{r}  {c_mut}hash:{r} {c_ink}{tip_hash}{r}  {c_mut}state:{r} {c_ink}{acct_hash}{r}\n",
+                fmt_num(u64::from(tip_seq))
+            ));
+            f.push_str(&format!(
+                " {c_mut}VERIFIED SIGS:{r}   {c_ink}{}{r} VAL\\0   {c_mut}PROPOSALS:{r} {c_ink}{}{r} PRP\\0\n",
+                fmt_num(sigs),
+                fmt_num(props)
+            ));
+            f.push_str(&format!(
+                " {c_mut}CONSENSUS ROUND:{r} {c_acc}{}{r}   {c_mut}RECENT HEADERS CACHED:{r} {c_ink}{recent_count}{r}\n",
+                round
+                    .map(|seq| format!("#{}", fmt_num(u64::from(seq))))
+                    .unwrap_or_else(|| "—".to_owned())
+            ));
+            f.push_str(&format!(
+                " {c_mut}UNL SOURCE:{r}      {c_ink}{}{r}\n",
+                state.config.unl_url
+            ));
+            f.push_str(&format!(
+                " {c_mut}PUBLISHER KEY:{r}   {c_mut}{}{r}\n\n",
+                &state.config.publisher_key[..state.config.publisher_key.len().min(48)]
+            ));
+        }
+        TuiOverlay::Peers => {
+            f.push_str(&format!(
+                " {c_ink}{BOLD}PEERS & MESH NETWORK OVERLAY{r}  {c_mut}(press Esc or n to return){r}\n\n"
+            ));
+            f.push_str(&format!(
+                " {c_mut}CONNECTED XRPL HUBS:{r} {c_ok}{BOLD}{peers}{r}/{}\n",
+                state.config.max_peers
+            ));
+            if peer_list.is_empty() {
+                f.push_str(&format!("   {c_warn}Dialing XRPL hubs…{r}\n"));
+            } else {
+                f.push_str(&format!(
+                    "   {c_mut}{:<8} {:<24} {:<10} {:<30}{r}\n",
+                    "PEER ID", "ADDRESS", "TLS", "USER-AGENT"
+                ));
+                for p in &peer_list {
+                    let tls_label = if p.tls {
+                        p.tls_version.as_deref().unwrap_or("TLS")
+                    } else {
+                        "PLAIN"
+                    };
+                    let ua = p.user_agent.as_deref().unwrap_or("—");
+                    f.push_str(&format!(
+                        "   {c_acc}{:<8}{r} {c_ink}{:<24}{r} {c_ok}{:<10}{r} {c_mut}{:<30}{r}\n",
+                        p.id,
+                        p.addr.to_string(),
+                        tls_label,
+                        ua.chars().take(30).collect::<String>()
+                    ));
+                }
+            }
+            f.push('\n');
+            f.push_str(&format!(" {c_ink}{BOLD}MESH RELAY STATUS{r}\n"));
+            if mesh_enabled {
+                let reg_ok = state.mesh_metrics.last_register_ok.load(Ordering::Relaxed);
+                let rpc_tot = state.mesh_metrics.rpc_total.load(Ordering::Relaxed);
+                let rpc_err = state.mesh_metrics.rpc_errors.load(Ordering::Relaxed);
+                f.push_str(&format!(
+                    "   {c_mut}STATE:{r}         {c_ok}{BOLD}MESH: SERVING{r} on {c_ink}{}{r}\n",
+                    state.mesh_metrics.listen
+                ));
+                f.push_str(&format!(
+                    "   {c_mut}PUBLIC URL:{r}    {c_ink}{}{r}  {c_mut}REGION:{r} {c_acc}{}{r}\n",
+                    state.mesh_metrics.public_url.as_deref().unwrap_or("(local / unregistered)"),
+                    state.mesh_metrics.region.as_deref().unwrap_or("auto")
+                ));
+                f.push_str(&format!(
+                    "   {c_mut}WS CLIENTS:{r}    {c_ok}{mesh_clients}{r}/{}  {c_mut}PROOFS SERVED:{r} {c_ink}{}{r}\n",
+                    state.mesh_metrics.max_clients,
+                    fmt_num(mesh_proofs)
+                ));
+                f.push_str(&format!(
+                    "   {c_mut}RPC TELEMETRY:{r} {c_ink}{}{r} total · {c_warn}{}{r} errors · {c_mut}REGISTRY:{r} {}\n\n",
+                    fmt_num(rpc_tot),
+                    fmt_num(rpc_err),
+                    if state.mesh_metrics.public_url.is_none() {
+                        format!("{c_mut}disabled{r}")
+                    } else if reg_ok {
+                        format!("{c_ok}registered{r}")
+                    } else {
+                        format!("{c_warn}pending{r}")
+                    }
+                ));
+            } else {
+                f.push_str(&format!(
+                    "   {c_mut}Inactive — pass {c_acc}--join-mesh{r}{c_mut} (and optional {c_acc}--mesh-url https://...{r}{c_mut}) to serve public relay traffic.{r}\n\n"
+                ));
+            }
+        }
+        TuiOverlay::Leaderboard => {
+            f.push_str(&format!(
+                " {c_ink}{BOLD}UPTIME LEADERBOARD FOCUS{r}  {c_ok}{} live{r} {c_dim}·{r} {c_mut}{} nodes · {} ledgers verified · (Esc/l return){r}\n\n",
+                fmt_num(lb.live_count),
+                fmt_num(lb.total_count),
+                fmt_num(lb.total_ledgers_verified)
+            ));
+            f.push_str(&format!(
+                " {c_mut}YOUR NODE:{r} {c_ok}{BOLD}{}{r}  {c_mut}RANK:{r} {c_warn}{rank_str}{r}  {c_mut}TIER:{r} {c_acc}{tier_name}{r}  {c_mut}UPTIME:{r} {c_ink}{}{r}  {c_mut}STREAK:{r} {c_ink}{}{r}\n\n",
+                identity.callsign,
+                fmt_dur(lb.uptime_s.max(session_up)),
+                fmt_dur(lb.streak_s.max(session_up))
+            ));
+            render_leaderboard_table(&mut f, &lb, identity, &pal);
+            f.push('\n');
+        }
+        TuiOverlay::Help => {
+            f.push_str(&format!(
+                " {c_ink}{BOLD}UNIFIED HOTKEY LEGEND{r}  {c_mut}(press Esc, h, or ? to close){r}\n\n"
+            ));
+            let rows = [
+                ("g / G", "Toggle Node Arcade (Snake, Tetris, Breakout, Sybil Invaders)"),
+                ("t / T", "Cycle 4 truecolor themes (Pitwall Emerald, Amber CRT, Synthwave Neon, Paper Pro Mono)"),
+                ("s / S", "Toggle compact / expanded node stats view"),
+                ("u / U", "Toggle UNL Validators & 80% quorum overlay"),
+                ("n / N", "Toggle Peers / Network & Mesh Relay overlay"),
+                ("l / L", "Toggle Uptime Leaderboard focus view"),
+                ("p / P", "Pause / Resume live UI refresh"),
+                ("r / R", "Force immediate refresh"),
+                ("h / ?", "Toggle this Help overlay"),
+                ("Esc", "Close active overlay and return to main dashboard"),
+                ("q / Ctrl-C", "Clean quit (restores terminal state)"),
+            ];
+            for (k, desc) in rows {
+                f.push_str(&format!("   {c_acc}{BOLD}{:<12}{r} {c_ink}{desc}{r}\n", k));
+            }
+            f.push_str(&format!(
+                "\n {c_mut}Active theme: {c_ok}{}{r}  {c_dim}│{r}  {c_mut}Docs: https://light.lukejudges.com{r}\n\n",
+                view.theme.name()
+            ));
+        }
+        TuiOverlay::None | TuiOverlay::Arcade => {
+            // Identity + Verification Grid (5 lines matching the 5x5 PFP!)
+            let tip_display = if tip_seq > 0 {
+                format!("{c_ok}{BOLD}#{}{r}", fmt_num(u64::from(tip_seq)))
+            } else {
+                format!("{c_warn}waiting for 80% quorum…{r}")
+            };
+            let quorum_bar = if unl_count > 0 {
+                bar(if tip_seq > 0 { 1.0 } else { 0.25 }, 16)
+            } else {
+                bar(0.0, 16)
+            };
+            let tier_bar = bar(tier_prog, 16);
 
-    f.push_str(&format!(
-        " {}   {c_ink}\x1b[1m{:<22}{r} {c_warn}[{}]{r}   {c_dim}│{r} {c_mut}VERIFIED TIP:{r} {}\n",
-        pfp[0], identity.callsign, tier_name, tip_display
-    ));
-    f.push_str(&format!(
-        " {}   {c_mut}RANK:{r} {c_ok}\x1b[1m{:<8}{r} {c_mut}UPTIME:{r} {c_ink}{:<10}{r}  {c_dim}│{r} {c_mut}HASH:{r} {c_ink}{tip_hash}{r}  {c_mut}STATE:{r} {c_ink}{acct_hash}{r}\n",
-        pfp[1], rank_str, fmt_dur(lb.uptime_s.max(session_up))
-    ));
-    f.push_str(&format!(
-        " {}   {c_mut}STREAK:{r} {c_ink}{:<6}{r} {c_mut}LEDGERS:{r} {c_ink}{:<9}{r}  {c_dim}│{r} {c_mut}UNL:{r}  [{quorum_bar}] {c_ink}{quorum_req}/{unl_count}{r} VAL\\0\n",
-        pfp[2],
-        fmt_dur(lb.streak_s.max(session_up)),
-        fmt_num(lb.ledgers_verified)
-    ));
-    f.push_str(&format!(
-        " {}   {c_mut}NEXT:{r} [{tier_bar}] {c_mut}{:<14}{r} {c_dim}│{r} {c_mut}SIGS:{r} {c_ink}{:<9}{r} {c_mut}PROPS:{r} {c_ink}{:<8}{r}\n",
-        pfp[3],
-        next_tier,
-        fmt_num(sigs),
-        fmt_num(props)
-    ));
-    f.push_str(&format!(
-        " {}   {c_mut}ID:{r} {c_dim}{}{r}  {c_mut}BOARD:{r} {:<10}  {c_dim}│{r} {c_mut}HUBS:{r} {c_ok}{:<4}{r} {c_mut}RPC CALLS:{r} {c_ink}{:<8}{r} {c_mut}SESSION:{r} {c_ink}{}{r}\n",
-        pfp[4],
-        &identity.node_id[..8],
-        if leaderboard_enabled { format!("{c_ok}ON{r}") } else { format!("{c_mut}OFF{r}") },
-        peers,
-        fmt_num(rpc_reqs),
-        fmt_dur(session_up)
-    ));
+            f.push_str(&format!(
+                " {}   {c_ink}{BOLD}{:<22}{r} {c_warn}[{}]{r}   {c_dim}│{r} {c_mut}VERIFIED TIP:{r} {}\n",
+                pfp[0], identity.callsign, tier_name, tip_display
+            ));
+            f.push_str(&format!(
+                " {}   {c_mut}RANK:{r} {c_ok}{BOLD}{:<8}{r} {c_mut}UPTIME:{r} {c_ink}{:<10}{r}  {c_dim}│{r} {c_mut}HASH:{r} {c_ink}{tip_hash}{r}  {c_mut}STATE:{r} {c_ink}{acct_hash}{r}\n",
+                pfp[1], rank_str, fmt_dur(lb.uptime_s.max(session_up))
+            ));
+            f.push_str(&format!(
+                " {}   {c_mut}STREAK:{r} {c_ink}{:<6}{r} {c_mut}LEDGERS:{r} {c_ink}{:<9}{r}  {c_dim}│{r} {c_mut}UNL:{r}  [{quorum_bar}] {c_ink}{quorum_req}/{unl_count}{r} VAL\\0\n",
+                pfp[2],
+                fmt_dur(lb.streak_s.max(session_up)),
+                fmt_num(lb.ledgers_verified)
+            ));
+            f.push_str(&format!(
+                " {}   {c_mut}NEXT:{r} [{tier_bar}] {c_mut}{:<14}{r} {c_dim}│{r} {c_mut}SIGS:{r} {c_ink}{:<9}{r} {c_mut}PROPS:{r} {c_ink}{:<8}{r}\n",
+                pfp[3],
+                next_tier,
+                fmt_num(sigs),
+                fmt_num(props)
+            ));
+            f.push_str(&format!(
+                " {}   {c_mut}ID:{r} {c_dim}{}{r}  {c_mut}BOARD:{r} {:<10}  {c_dim}│{r} {c_mut}HUBS:{r} {c_ok}{:<4}{r} {c_mut}RPC CALLS:{r} {c_ink}{:<8}{r} {c_mut}SESSION:{r} {c_ink}{}{r}\n",
+                pfp[4],
+                &identity.node_id[..8],
+                if leaderboard_enabled { format!("{c_ok}ON{r}") } else { format!("{c_mut}OFF{r}") },
+                peers,
+                fmt_num(rpc_reqs),
+                fmt_dur(session_up)
+            ));
 
-    // Machine & Node Hardware Utilization strip
-    f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(86)));
-    let cpu_bar = util_bar(hw.host_cpu_pct / 100.0, 14);
-    let cpu_spark = mini_sparkline(&hw.cpu_history_x10, 12);
-    let mem_frac = if hw.mem_total_bytes > 0 {
-        hw.mem_used_bytes as f64 / hw.mem_total_bytes as f64
-    } else {
-        0.0
-    };
-    let mem_bar = util_bar(mem_frac, 14);
-    let node_mem_pct = if hw.mem_total_bytes > 0 {
-        (hw.rss_bytes as f64 / hw.mem_total_bytes as f64) * 100.0
-    } else {
-        0.0
-    };
-    let disk_frac = if hw.disk_total_bytes > 0 {
-        hw.disk_used_bytes as f64 / hw.disk_total_bytes as f64
-    } else {
-        0.0
-    };
-    let disk_bar = util_bar(disk_frac, 14);
+            // Machine & Node Hardware Utilization strip (compact vs expanded via `s`)
+            f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(94)));
+            let cpu_bar = util_bar(hw.host_cpu_pct / 100.0, 14);
+            let cpu_spark = mini_sparkline(&hw.cpu_history_x10, 12);
+            let mem_frac = if hw.mem_total_bytes > 0 {
+                hw.mem_used_bytes as f64 / hw.mem_total_bytes as f64
+            } else {
+                0.0
+            };
+            let mem_bar = util_bar(mem_frac, 14);
+            let node_mem_pct = if hw.mem_total_bytes > 0 {
+                (hw.rss_bytes as f64 / hw.mem_total_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            let disk_frac = if hw.disk_total_bytes > 0 {
+                hw.disk_used_bytes as f64 / hw.disk_total_bytes as f64
+            } else {
+                0.0
+            };
+            let disk_bar = util_bar(disk_frac, 14);
 
-    f.push_str(&format!(
-        " {c_ink}\x1b[1mMACHINE UTILIZATION{r}  {c_mut}{} cores · load {:.2} · node RSS {c_ok}{}{r} {c_mut}({:.2}% of RAM){r}\n",
-        hw.cpu_cores,
-        hw.load_1m,
-        fmt_bytes_iec(hw.rss_bytes),
-        node_mem_pct
-    ));
-    f.push_str(&format!(
-        " {c_mut}CPU {r} [{cpu_bar}] {c_ink}{:>5.1}%{r} {c_mut}host ·{r} {c_ok}{:>4.1}%{r} {c_mut}node{r}   {c_ok}{cpu_spark}{r}   {c_dim}│{r} {c_mut}THREADS:{r} {c_ink}{}{r}\n",
-        hw.host_cpu_pct,
-        hw.proc_cpu_pct,
-        hw.threads.max(1)
-    ));
-    if hw.mem_total_bytes > 0 {
-        let disk_summary = if hw.disk_total_bytes > 0 {
-            format!(
-                "[{disk_bar}] {c_ink}{:>4.0}%{r} {c_mut}({}/{}){r}",
-                disk_frac * 100.0,
-                fmt_bytes_iec(hw.disk_used_bytes),
-                fmt_bytes_iec(hw.disk_total_bytes)
-            )
-        } else {
-            format!("{c_ok}0 B chain DB (stateless){r}")
-        };
-        f.push_str(&format!(
-            " {c_mut}RAM {r} [{mem_bar}] {c_ink}{:>5.1}%{r} {c_mut}({}/{}){r} {c_dim}│{r} {c_mut}DISK:{r} {disk_summary}\n",
-            mem_frac * 100.0,
-            fmt_bytes_iec(hw.mem_used_bytes),
-            fmt_bytes_iec(hw.mem_total_bytes)
-        ));
+            if view.compact_stats {
+                f.push_str(&format!(
+                    " {c_ink}{BOLD}STATS (COMPACT){r}  {c_mut}CPU:{r} {c_ink}{:>4.1}%{r} ({c_ok}{:>4.1}%{r} node)  {c_mut}RSS:{r} {c_ok}{}{r}  {c_mut}LOAD:{r} {c_ink}{:.2}{r}  {c_mut}THREADS:{r} {c_ink}{}{r}\n",
+                    hw.host_cpu_pct,
+                    hw.proc_cpu_pct,
+                    fmt_bytes_iec(hw.rss_bytes),
+                    hw.load_1m,
+                    hw.threads.max(1)
+                ));
+            } else {
+                f.push_str(&format!(
+                    " {c_ink}{BOLD}MACHINE UTILIZATION{r}  {c_mut}{} cores · load {:.2} · node RSS {c_ok}{}{r} {c_mut}({:.2}% of RAM){r}\n",
+                    hw.cpu_cores,
+                    hw.load_1m,
+                    fmt_bytes_iec(hw.rss_bytes),
+                    node_mem_pct
+                ));
+                f.push_str(&format!(
+                    " {c_mut}CPU {r} [{cpu_bar}] {c_ink}{:>5.1}%{r} {c_mut}host ·{r} {c_ok}{:>4.1}%{r} {c_mut}node{r}   {c_ok}{cpu_spark}{r}   {c_dim}│{r} {c_mut}THREADS:{r} {c_ink}{}{r}\n",
+                    hw.host_cpu_pct,
+                    hw.proc_cpu_pct,
+                    hw.threads.max(1)
+                ));
+                if hw.mem_total_bytes > 0 {
+                    let disk_summary = if hw.disk_total_bytes > 0 {
+                        format!(
+                            "[{disk_bar}] {c_ink}{:>4.0}%{r} {c_mut}({}/{}){r}",
+                            disk_frac * 100.0,
+                            fmt_bytes_iec(hw.disk_used_bytes),
+                            fmt_bytes_iec(hw.disk_total_bytes)
+                        )
+                    } else {
+                        format!("{c_ok}0 B chain DB (stateless){r}")
+                    };
+                    f.push_str(&format!(
+                        " {c_mut}RAM {r} [{mem_bar}] {c_ink}{:>5.1}%{r} {c_mut}({}/{}){r} {c_dim}│{r} {c_mut}DISK:{r} {disk_summary}\n",
+                        mem_frac * 100.0,
+                        fmt_bytes_iec(hw.mem_used_bytes),
+                        fmt_bytes_iec(hw.mem_total_bytes)
+                    ));
+                }
+            }
+
+            // Leaderboard section
+            f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(94)));
+            f.push_str(&format!(
+                " {c_ink}{BOLD}UPTIME LEADERBOARD{r}  {c_ok}{} live{r} {c_dim}·{r} {c_mut}{} nodes · {} ledgers verified{r}\n",
+                fmt_num(lb.live_count),
+                fmt_num(lb.total_count),
+                fmt_num(lb.total_ledgers_verified)
+            ));
+            render_leaderboard_table(&mut f, &lb, identity, &pal);
+        }
     }
 
-    // Leaderboard section
-    f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(86)));
+    f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(94)));
     f.push_str(&format!(
-        " {c_ink}\x1b[1mUPTIME LEADERBOARD{r}  {c_ok}{} live{r} {c_dim}·{r} {c_mut}{} nodes · {} ledgers verified{r}\n",
-        fmt_num(lb.live_count),
-        fmt_num(lb.total_count),
-        fmt_num(lb.total_ledgers_verified)
+        "{}\n",
+        format_footer_line(&pal, view, mesh_enabled, mesh_clients)
     ));
+
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(f.as_bytes());
+    let _ = out.flush();
+}
+
+fn render_leaderboard_table(
+    f: &mut String,
+    lb: &LeaderboardSnapshot,
+    identity: &NodeIdentity,
+    pal: &ThemePalette,
+) {
+    let c_ink = pal.bright;
+    let c_mut = pal.muted;
+    let c_ok = pal.primary;
+    let c_warn = pal.warn;
+    let c_dim = pal.border;
+    let r = RESET;
+
     f.push_str(&format!(
         " {c_mut}{:<4} {:<24} {:<11} {:>9} {:>9} {:>10}  {:<10}{r}\n",
         "#", "NODE", "TIER", "UPTIME", "STREAK", "LEDGERS", "PLATFORM"
@@ -1161,15 +1896,6 @@ async fn render_frame(
             ));
         }
     }
-
-    f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(86)));
-    f.push_str(&format!(
-        " {c_mut}Ctrl+C quit · --no-tui plain logs · --callsign NAME rename · https://light.lukejudges.com{r}\n"
-    ));
-
-    let mut out = io::stdout();
-    let _ = out.write_all(f.as_bytes());
-    let _ = out.flush();
 }
 
 #[cfg(test)]
@@ -1198,5 +1924,105 @@ mod tests {
         let (du, dt) = parse_df_pk_bytes(df).unwrap();
         assert_eq!(du, 41_943_040 * 1024);
         assert_eq!(dt, 104_857_600 * 1024);
+    }
+
+    #[test]
+    fn theme_cycles_through_all_four_themes_and_maps_to_arcade() {
+        let mut theme = TuiTheme::default();
+        assert_eq!(theme, TuiTheme::PitwallEmerald);
+        assert_eq!(theme.name(), "Pitwall Emerald");
+
+        theme = theme.cycle();
+        assert_eq!(theme, TuiTheme::AmberCrt);
+        assert_eq!(theme.name(), "Amber CRT");
+
+        theme = theme.cycle();
+        assert_eq!(theme, TuiTheme::SynthwaveNeon);
+        assert_eq!(theme.name(), "Synthwave Neon");
+
+        theme = theme.cycle();
+        assert_eq!(theme, TuiTheme::PaperProMono);
+        assert_eq!(theme.name(), "Paper Pro Mono");
+
+        theme = theme.cycle();
+        assert_eq!(theme, TuiTheme::PitwallEmerald);
+
+        for t in TuiTheme::ALL {
+            let pal = t.palette();
+            let arcade = pal.to_arcade_theme();
+            assert_eq!(arcade.primary, pal.primary);
+            assert_eq!(arcade.accent, pal.accent);
+            assert_eq!(arcade.border, pal.border);
+        }
+    }
+
+    #[test]
+    fn hotkey_state_transitions_and_overlays() {
+        let mut v = TuiViewState::default();
+        assert_eq!(v.overlay, TuiOverlay::None);
+        assert!(!v.compact_stats);
+        assert!(!v.paused);
+
+        // Toggle Arcade (`g` / `G`)
+        assert_eq!(v.apply_key(b"g"), KeyAction::Redraw);
+        assert_eq!(v.overlay, TuiOverlay::Arcade);
+        assert_eq!(v.apply_key(&[0x1b]), KeyAction::Redraw);
+        assert_eq!(v.overlay, TuiOverlay::None);
+
+        // Cycle theme (`t`)
+        assert_eq!(v.apply_key(b"t"), KeyAction::Redraw);
+        assert_eq!(v.theme, TuiTheme::AmberCrt);
+        assert_eq!(v.toast.as_deref(), Some("Theme: Amber CRT"));
+
+        // Toggle compact stats (`s`)
+        assert_eq!(v.apply_key(b"s"), KeyAction::Redraw);
+        assert!(v.compact_stats);
+        assert_eq!(v.apply_key(b"S"), KeyAction::Redraw);
+        assert!(!v.compact_stats);
+
+        // Overlays: UNL (`u`), Peers (`n`), Leaderboard (`l`), Help (`h` / `?`)
+        assert_eq!(v.apply_key(b"u"), KeyAction::Redraw);
+        assert_eq!(v.overlay, TuiOverlay::Unl);
+        assert_eq!(v.apply_key(b"n"), KeyAction::Redraw);
+        assert_eq!(v.overlay, TuiOverlay::Peers);
+        assert_eq!(v.apply_key(b"l"), KeyAction::Redraw);
+        assert_eq!(v.overlay, TuiOverlay::Leaderboard);
+        assert_eq!(v.apply_key(b"?"), KeyAction::Redraw);
+        assert_eq!(v.overlay, TuiOverlay::Help);
+        assert_eq!(v.apply_key(b"h"), KeyAction::Redraw);
+        assert_eq!(v.overlay, TuiOverlay::None);
+
+        // Pause / resume (`p`) and force refresh (`r`)
+        assert_eq!(v.apply_key(b"p"), KeyAction::Redraw);
+        assert!(v.paused);
+        assert_eq!(v.apply_key(b"P"), KeyAction::Refresh);
+        assert!(!v.paused);
+        assert_eq!(v.apply_key(b"r"), KeyAction::Refresh);
+
+        // Quit (`q` and Ctrl-C)
+        assert_eq!(v.apply_key(b"q"), KeyAction::Quit);
+        assert_eq!(v.apply_key(&[0x03]), KeyAction::Quit);
+    }
+
+    #[test]
+    fn footer_includes_unified_hotkeys_and_mesh_serving_badge() {
+        let v = TuiViewState::default();
+        let pal = v.theme.palette();
+
+        let plain = format_footer_line(&pal, &v, false, 0);
+        assert!(plain.contains("Arcade"));
+        assert!(plain.contains("Theme"));
+        assert!(plain.contains("Stats"));
+        assert!(plain.contains("UNL"));
+        assert!(plain.contains("Peers"));
+        assert!(plain.contains("Board"));
+        assert!(plain.contains("Pause"));
+        assert!(plain.contains("Help"));
+        assert!(plain.contains("Quit"));
+        assert!(!plain.contains("MESH: SERVING"));
+
+        let mesh = format_footer_line(&pal, &v, true, 12);
+        assert!(mesh.contains("MESH: SERVING"));
+        assert!(mesh.contains("(12 ws)"));
     }
 }
