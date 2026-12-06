@@ -44,3 +44,31 @@ challenger-light --stateless-verify
 - **`--stateless-propose`**: Collects live `TMTransaction`s directly from connected XRPL P2P peers into a bounded on-device mempool, builds a canonical `SHAMapKind::TransactionNoMeta` candidate `tx_set` on each 80% UNL quorum close, signs a `TMProposeSet` (`PRP\0`) on-device, and broadcasts it directly to peers.
 - **`--stateless-verify`**: Fetches closed ledger `tx_set`s (`TMGetLedger(LiTxNode)`), executes transactions through `xrpl-tx-engine` backed by a lazy `SparseSHAMap` `ReadView` (`LiAsNode` proofs + `succ` witness traversal), and verifies the computed `LWR\0` `ledger_hash` bit-for-bit against the 80% UNL quorum hash.
 - `challenger-light` never blind-signs `STValidation` (`VAL\0`) votes.
+
+## Built-in Mesh Relay Serving (`--join-mesh`)
+
+Share your light node's bandwidth directly with the global Challenger Mesh (`wss://mesh.lukejudges.com/`) without running a separate relay binary:
+
+```bash
+challenger-light --join-mesh \
+  --mesh-listen 0.0.0.0:8080 \
+  --mesh-url https://relay.yourdomain.com \
+  --mesh-region eu-central
+```
+
+- Serves `GET /health`, `GET /ready`, `GET /rpc` (WebSocket with live `ledgerClosed` stream), and `POST /rpc` using the already-running `ClientState` (zero duplicate P2P connections, bounded 1,000 global / 64 per-IP concurrent WS clients).
+- When `--mesh-url https://...` is set, heartbeats every 60s to `https://challenger.lukejudges.com/api/mesh/register` so the Mini-Jev geo-bandit automatically routes nearby users to your node.
+
+## Interactive TUI & Unified Hotkeys (shared with `challenger tui`)
+
+| Key | Action |
+|---|---|
+| `g` | **Node Arcade** — 4 pure-Rust ANSI games (`1` Chain Runner / Snake, `2` Mempool Drop / Tetris, `3` Quorum Breaker / Breakout, `4` Sybil Invaders / Space Invaders) with live top HUD & high scores (`~/.challenger/arcade_scores.json`) |
+| `t` | Cycle color theme (`Pitwall Emerald`, `Amber CRT`, `Synthwave Neon`, `Paper Pro Mono`) |
+| `s` | Toggle compact / expanded stats (or Scope oscilloscope on `challenger tui`) |
+| `u` | UNL Validators overlay |
+| `n` | Peers & Mesh Network overlay |
+| `l` | Leaderboard focus (or Logs on `challenger tui`) |
+| `p` / `r` | Pause / Resume · Force refresh |
+| `h` / `?` | Help hotkey legend |
+| `Esc` / `q` | Close overlay · Clean quit |

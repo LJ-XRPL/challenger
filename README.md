@@ -39,6 +39,8 @@ cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
 challenger-light
 # Or enable on-device stateless proposing / 0-DB shadow validation (zero third-party hub):
 challenger-light --stateless-propose --stateless-verify
+# Or share bandwidth with the global mesh (wss://mesh.lukejudges.com/) directly from your light node:
+challenger-light --join-mesh --mesh-url https://relay.yourdomain.com
 curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'
 
 # Phone PWA + 1-Command Self-Hosted Relay (deploy/relay/)
@@ -90,8 +92,9 @@ Full timing details: [challenger.lukejudges.com/benchmarks](https://challenger.l
 | [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
 | [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
 | [`xrpl-light-core`](crates/xrpl-light-core) | Pure-Rust zero-trust verifier shared by WASM, laptop local RPC, and mobile UniFFI |
-| [`xrpl-light-relay`](crates/xrpl-light-relay) | Stateless, untrusted `XRPL/2.3` peer-to-WebSocket relay for Challenger Light |
-| [`xrpl-light-client`](crates/xrpl-light-client) | `challenger-light` zero-trust local JSON-RPC (`127.0.0.1:5005`) + on-device `--stateless-propose` |
+| [`xrpl-light-relay`](crates/xrpl-light-relay) | Stateless, untrusted `XRPL/2.3` peer-to-WebSocket relay with hedged proof routing & edge `submit` pre-flight |
+| [`xrpl-light-client`](crates/xrpl-light-client) | `challenger-light` zero-trust local JSON-RPC (`127.0.0.1:5005`), `--join-mesh` relay serving, & `--stateless-propose` |
+| [`xrpl-tui-arcade`](crates/xrpl-tui-arcade) | Zero-dependency pure-Rust 24-bit ANSI TUI Arcade (`g` hotkey in `challenger tui` & `challenger-light`: Snake, Tetris, Breakout, Space Invaders) |
 | [`xrpl-light-wasm`](crates/xrpl-light-wasm) | 290 KB WebAssembly verifier + drop-in JS SDK (`light/challenger-light.js`) |
 | [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI Swift (iOS) and Kotlin (Android) bindings around `xrpl-light-core` |
 | [`xrpl-mcp`](crates/xrpl-mcp) | Native Rust MCP (`2025-03-26`) & OpenAPI 3.1 server with in-process simulation and Mainnet-fork sandboxes |

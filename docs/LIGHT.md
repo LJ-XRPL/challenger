@@ -191,6 +191,8 @@ In `--stateless-propose` / `--stateless-verify` modes, `challenger-light`:
 - **`--stateless-verify`**: Acquires each closed ledger's `tx_set` over P2P (`TMGetLedger(LiTxNode)`), executes every transaction through the full [`xrpl-tx-engine`](../crates/xrpl-tx-engine) on top of a lazy [`SparseSHAMap`](../crates/xrpl-shamap/src/sparse.rs) `ReadView` (fetching & verifying `LiAsNode` proofs and `succ` subtrees on demand), recomputes the canonical `account_hash`, `transaction_hash`, `drops`, and `LWR\0` `ledger_hash`, and checks exact bit-for-bit parity against the 80% UNL quorum hash. Verified live on XRPL Devnet (`#113,063`, 12 txs, 15 on-demand `LiAsNode` witness fetches → exact `LWR\0` match `F462802033D14E2F05EC24F5CB640B9940F473FFB4A5A5F6F46EF1314E2EC81D`).
 - Exposes `verify_witness` over local JSON-RPC and live `stateless_proposer` / `stateless_verifier` metrics in `server_info` and `/health`.
 - **Safety boundary:** Never blind-signs `STValidation` (`VAL\0`) votes.
+- **Built-in Mesh Relay (`--join-mesh`):** Run `challenger-light --join-mesh --mesh-listen 0.0.0.0:8080 --mesh-url https://relay.yourdomain.com` to serve `/health`, `/ready`, and `/rpc` (HTTP + WS) directly from your light node and auto-register with the Mini-Jev geo-router on `wss://mesh.lukejudges.com/`.
+- **Unified TUI & Node Arcade (`g` hotkey):** Both `challenger-light` and `challenger tui` share unified hotkeys (`g` Arcade with Snake, Tetris, Breakout & Space Invaders, `t` Theme, `s` Stats/Scope, `u` UNL, `n` Peers, `l` Board/Logs, `p` Pause, `r` Refresh, `h`/`?` Help, `Esc` Back, `q` Quit).
 
 ### 4. Rebuild WASM from source
 
