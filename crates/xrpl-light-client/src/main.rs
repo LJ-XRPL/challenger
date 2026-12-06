@@ -682,6 +682,7 @@ struct ClientState {
     object_proof_sem: tokio::sync::Semaphore,
     recent_submits: Mutex<HashMap<[u8; 32], Instant>>,
     mesh_metrics: Arc<mesh_relay::MeshMetrics>,
+    mesh_controller: Arc<mesh_relay::MeshRelayController>,
 }
 
 #[derive(Deserialize)]
@@ -782,9 +783,15 @@ async fn main() {
         None
     };
 
+    let identity = tui::load_or_create_identity(config.callsign.as_deref());
     let (ledger_tx, _) = tokio::sync::broadcast::channel(64);
     let (account_objects_sem, object_proof_sem) = wallet_ws::new_wallet_semaphores();
     let mesh_metrics = Arc::new(mesh_relay::MeshMetrics::from_config(&config.mesh));
+    let mesh_controller = Arc::new(mesh_relay::MeshRelayController::new(
+        config.mesh.clone(),
+        identity.callsign.clone(),
+        Arc::clone(&mesh_metrics),
+    ));
     let state = Arc::new(ClientState {
         config: config.clone(),
         overlay,
@@ -807,6 +814,7 @@ async fn main() {
         object_proof_sem,
         recent_submits: Mutex::new(HashMap::new()),
         mesh_metrics,
+        mesh_controller,
     });
 
     // Fetch and cryptographically verify the signed UNL locally.
@@ -872,20 +880,13 @@ async fn main() {
         }
     }
 
-    let identity = tui::load_or_create_identity(config.callsign.as_deref());
     let lb_snap = Arc::new(RwLock::new(tui::LeaderboardSnapshot::default()));
     if config.leaderboard && config.network == Network::Mainnet {
         tui::spawn_leaderboard_loop(Arc::clone(&state), identity.clone(), Arc::clone(&lb_snap));
     }
 
     if config.mesh.enabled {
-        if let Err(e) = mesh_relay::spawn_mesh_relay(
-            Arc::clone(&state),
-            Arc::clone(&state.mesh_metrics),
-            identity.callsign.clone(),
-        )
-        .await
-        {
+        if let Err(e) = state.mesh_controller.start(Arc::clone(&state)).await {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
@@ -3713,6 +3714,11 @@ mod tests {
             object_proof_sem: tokio::sync::Semaphore::new(16),
             recent_submits: Mutex::new(HashMap::new()),
             mesh_metrics: Arc::new(mesh_relay::MeshMetrics::from_config(&mesh_relay::MeshConfig::default())),
+            mesh_controller: Arc::new(mesh_relay::MeshRelayController::new(
+                mesh_relay::MeshConfig::default(),
+                "Test-Node".to_owned(),
+                Arc::new(mesh_relay::MeshMetrics::from_config(&mesh_relay::MeshConfig::default())),
+            )),
         });
 
         let body_json = |resp: Response| async move {

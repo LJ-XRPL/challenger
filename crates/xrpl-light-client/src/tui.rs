@@ -1067,6 +1067,7 @@ pub enum KeyAction {
     None,
     Redraw,
     Refresh,
+    ToggleRelay,
     Quit,
 }
 
@@ -1168,6 +1169,9 @@ impl TuiViewState {
                     };
                 }
                 b'r' | b'R' => {
+                    action = KeyAction::ToggleRelay;
+                }
+                b' ' | b'f' | b'F' => {
                     self.toast = Some("Refreshed".to_owned());
                     action = KeyAction::Refresh;
                 }
@@ -1356,6 +1360,22 @@ pub async fn run_tui(
                                     last_hw_sample = Instant::now();
                                     need_redraw = true;
                                 }
+                                KeyAction::ToggleRelay => {
+                                    match state.mesh_controller.toggle(Arc::clone(&state)).await {
+                                        Ok(true) => {
+                                            let addr = state.mesh_metrics.listen_addr();
+                                            view.toast =
+                                                Some(format!("Mesh Relay STARTED on {addr}"));
+                                        }
+                                        Ok(false) => {
+                                            view.toast = Some("Mesh Relay STOPPED".to_owned());
+                                        }
+                                        Err(e) => {
+                                            view.toast = Some(format!("Relay bind error: {e}"));
+                                        }
+                                    }
+                                    need_redraw = true;
+                                }
                                 KeyAction::None => {}
                             }
                         }
@@ -1425,7 +1445,7 @@ async fn render_arcade_frame(
     if let Some(r) = rank {
         extra_parts.push(format!("rank #{r}"));
     }
-    if state.mesh_metrics.enabled {
+    if state.mesh_metrics.is_serving() {
         extra_parts.push(format!(
             "MESH: SERVING ({})",
             state.mesh_metrics.active_clients.load(Ordering::Relaxed)
@@ -1449,9 +1469,53 @@ async fn render_arcade_frame(
     let _ = out.flush();
 }
 
-fn format_footer_line(pal: &ThemePalette, view: &TuiViewState, mesh_enabled: bool, mesh_clients: usize) -> String {
+fn format_mesh_relay_card(
+    pal: &ThemePalette,
+    snap: &crate::mesh_relay::MeshRelaySnapshot,
+) -> String {
+    let c_ink = pal.bright;
+    let c_mut = pal.muted;
+    let c_ok = pal.primary;
+    let c_warn = pal.warn;
+    let c_acc = pal.accent;
+    let r = RESET;
+
+    if !snap.serving {
+        return format!(
+            " {c_ink}{BOLD}MESH RELAY{r}  {c_mut}○ OFF — press {c_acc}[r]{r}{c_mut} to run relay on {c_ink}{}{r}{c_mut} & share bandwidth{r}\n",
+            snap.listen_addr
+        );
+    }
+
+    let err_col = if snap.rpc_errors > 0 { c_warn } else { c_ink };
+    let mut out = format!(
+        " {c_ink}{BOLD}MESH RELAY{r}  {c_ok}{BOLD}● SERVING{r} {c_ink}{}{r}  {c_mut}clients{r} {c_ok}{}{r}/{} · {c_mut}rpcs{r} {c_ink}{}{r} · {c_mut}errs{r} {err_col}{}{r} · {c_mut}p50{r} {c_ink}{}ms{r} / {c_mut}p95{r} {c_ink}{}ms{r} · {c_mut}proofs{r} {c_ink}{}{r}  {c_acc}[r]{r} {c_mut}stop{r}\n",
+        snap.listen_addr,
+        snap.clients,
+        snap.max_clients,
+        fmt_num(snap.rpc_total),
+        fmt_num(snap.rpc_errors),
+        snap.p50_ms,
+        snap.p95_ms,
+        fmt_num(snap.proofs_served),
+    );
+    if let Some(ref url) = snap.public_url {
+        let hb_badge = match (snap.last_reg_ok, snap.last_reg_secs_ago) {
+            (Some(true), Some(secs)) => format!("{c_ok}● heartbeat ok {secs}s ago{r}"),
+            (Some(false), Some(secs)) => format!("{c_warn}● heartbeat err {secs}s ago{r}"),
+            _ => format!("{c_warn}○ heartbeat pending{r}"),
+        };
+        out.push_str(&format!(
+            "             {c_mut}PUBLIC:{r} {c_ink}{url}{r}  {hb_badge}\n"
+        ));
+    }
+    out
+}
+
+fn format_footer_line(pal: &ThemePalette, view: &TuiViewState, mesh_serving: bool, mesh_clients: usize) -> String {
     let mut footer = format!(
-        " {}g{} Arcade · {}t{} Theme · {}s{} Stats · {}u{} UNL · {}n{} Peers · {}l{} Board · {}p{} Pause · {}?{} Help · {}q{} Quit",
+        " {}g{} Arcade · {}r{} Relay · {}t{} Theme · {}s{} Stats · {}u{} UNL · {}n{} Peers · {}l{} Board · {}p{} Pause · {}?{} Help · {}q{} Quit",
+        pal.accent, pal.muted,
         pal.accent, pal.muted,
         pal.accent, pal.muted,
         pal.accent, pal.muted,
@@ -1462,7 +1526,7 @@ fn format_footer_line(pal: &ThemePalette, view: &TuiViewState, mesh_enabled: boo
         pal.accent, pal.muted,
         pal.accent, pal.muted,
     );
-    if mesh_enabled {
+    if mesh_serving {
         footer.push_str(&format!(
             "  {}│{} {}{BOLD}MESH: SERVING{RESET} {}({} ws){RESET}",
             pal.border, RESET, pal.primary, pal.muted, mesh_clients
@@ -1512,9 +1576,9 @@ async fn render_frame(
     let rpc_reqs = state.rpc_requests.load(Ordering::Relaxed);
     let session_up = state.started_at.elapsed().as_secs();
     let lb = snap.read().await.clone();
-    let mesh_enabled = state.mesh_metrics.enabled;
-    let mesh_clients = state.mesh_metrics.active_clients.load(Ordering::Relaxed);
-    let mesh_proofs = state.mesh_metrics.proofs_served.load(Ordering::Relaxed);
+    let mesh_snap = state.mesh_metrics.snapshot();
+    let mesh_serving = mesh_snap.serving;
+    let mesh_clients = mesh_snap.clients;
 
     let (tier_name, tier_prog, next_tier) = next_tier_progress(lb.uptime_s.max(session_up));
     let rank_str = lb.rank.map(|r| format!("#{r}")).unwrap_or_else(|| "—".to_owned());
@@ -1536,7 +1600,7 @@ async fn render_frame(
     f.push_str("\x1b[H\x1b[J");
 
     // Header
-    let mesh_hdr = if mesh_enabled {
+    let mesh_hdr = if mesh_serving {
         format!(" {c_dim}│{r} {c_ok}{BOLD}MESH: SERVING{r}")
     } else {
         String::new()
@@ -1625,40 +1689,46 @@ async fn render_frame(
                 }
             }
             f.push('\n');
-            f.push_str(&format!(" {c_ink}{BOLD}MESH RELAY STATUS{r}\n"));
-            if mesh_enabled {
-                let reg_ok = state.mesh_metrics.last_register_ok.load(Ordering::Relaxed);
-                let rpc_tot = state.mesh_metrics.rpc_total.load(Ordering::Relaxed);
-                let rpc_err = state.mesh_metrics.rpc_errors.load(Ordering::Relaxed);
+            f.push_str(&format!(" {c_ink}{BOLD}MESH RELAY PERFORMANCE{r}\n"));
+            if mesh_snap.serving {
+                let hb_str = if mesh_snap.public_url.is_none() {
+                    format!("{c_mut}disabled (local only){r}")
+                } else {
+                    match (mesh_snap.last_reg_ok, mesh_snap.last_reg_secs_ago) {
+                        (Some(true), Some(secs)) => format!("{c_ok}registered ({secs}s ago){r}"),
+                        (Some(false), Some(secs)) => format!("{c_warn}failed ({secs}s ago){r}"),
+                        _ => format!("{c_warn}pending{r}"),
+                    }
+                };
                 f.push_str(&format!(
-                    "   {c_mut}STATE:{r}         {c_ok}{BOLD}MESH: SERVING{r} on {c_ink}{}{r}\n",
-                    state.mesh_metrics.listen
+                    "   {c_mut}STATE:{r}         {c_ok}{BOLD}● SERVING{r} on {c_ink}{}{r}  {c_acc}[r]{r} {c_mut}stop{r}\n",
+                    mesh_snap.listen_addr
                 ));
                 f.push_str(&format!(
                     "   {c_mut}PUBLIC URL:{r}    {c_ink}{}{r}  {c_mut}REGION:{r} {c_acc}{}{r}\n",
-                    state.mesh_metrics.public_url.as_deref().unwrap_or("(local / unregistered)"),
-                    state.mesh_metrics.region.as_deref().unwrap_or("auto")
+                    mesh_snap.public_url.as_deref().unwrap_or("(local / unregistered)"),
+                    mesh_snap.region.as_deref().unwrap_or("auto")
                 ));
                 f.push_str(&format!(
-                    "   {c_mut}WS CLIENTS:{r}    {c_ok}{mesh_clients}{r}/{}  {c_mut}PROOFS SERVED:{r} {c_ink}{}{r}\n",
-                    state.mesh_metrics.max_clients,
-                    fmt_num(mesh_proofs)
+                    "   {c_mut}WS CLIENTS:{r}    {c_ok}{}{r}/{}  {c_mut}PROOFS SERVED:{r} {c_ink}{}{r}\n",
+                    mesh_snap.clients,
+                    mesh_snap.max_clients,
+                    fmt_num(mesh_snap.proofs_served)
                 ));
                 f.push_str(&format!(
-                    "   {c_mut}RPC TELEMETRY:{r} {c_ink}{}{r} total · {c_warn}{}{r} errors · {c_mut}REGISTRY:{r} {}\n\n",
-                    fmt_num(rpc_tot),
-                    fmt_num(rpc_err),
-                    if state.mesh_metrics.public_url.is_none() {
-                        format!("{c_mut}disabled{r}")
-                    } else if reg_ok {
-                        format!("{c_ok}registered{r}")
-                    } else {
-                        format!("{c_warn}pending{r}")
-                    }
+                    "   {c_mut}RPC TELEMETRY:{r} {c_ink}{}{r} total · {c_warn}{}{r} errors · {c_mut}p50{r} {c_ink}{}ms{r} / {c_mut}p95{r} {c_ink}{}ms{r}\n",
+                    fmt_num(mesh_snap.rpc_total),
+                    fmt_num(mesh_snap.rpc_errors),
+                    mesh_snap.p50_ms,
+                    mesh_snap.p95_ms
+                ));
+                f.push_str(&format!(
+                    "   {c_mut}HEARTBEAT:{r}     {hb_str}\n\n"
                 ));
             } else {
                 f.push_str(&format!(
-                    "   {c_mut}Inactive — pass {c_acc}--join-mesh{r}{c_mut} (and optional {c_acc}--mesh-url https://...{r}{c_mut}) to serve public relay traffic.{r}\n\n"
+                    "   {c_mut}○ OFF — press {c_acc}[r]{r}{c_mut} to start relay on {c_ink}{}{r}{c_mut} & share bandwidth (or pass {c_acc}--join-mesh{r}{c_mut}).{r}\n\n",
+                    mesh_snap.listen_addr
                 ));
             }
         }
@@ -1684,13 +1754,14 @@ async fn render_frame(
             ));
             let rows = [
                 ("g / G", "Toggle Node Arcade (Snake, Tetris, Breakout, Sybil Invaders)"),
+                ("r / R", "Start / Stop built-in Mesh Relay server"),
                 ("t / T", "Cycle 4 truecolor themes (Pitwall Emerald, Amber CRT, Synthwave Neon, Paper Pro Mono)"),
                 ("s / S", "Toggle compact / expanded node stats view"),
                 ("u / U", "Toggle UNL Validators & 80% quorum overlay"),
                 ("n / N", "Toggle Peers / Network & Mesh Relay overlay"),
                 ("l / L", "Toggle Uptime Leaderboard focus view"),
                 ("p / P", "Pause / Resume live UI refresh"),
-                ("r / R", "Force immediate refresh"),
+                ("Space / f", "Force immediate UI refresh"),
                 ("h / ?", "Toggle this Help overlay"),
                 ("Esc", "Close active overlay and return to main dashboard"),
                 ("q / Ctrl-C", "Clean quit (restores terminal state)"),
@@ -1813,6 +1884,10 @@ async fn render_frame(
                 }
             }
 
+            // Live Mesh Relay Performance card
+            f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(94)));
+            f.push_str(&format_mesh_relay_card(&pal, &mesh_snap));
+
             // Leaderboard section
             f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(94)));
             f.push_str(&format!(
@@ -1828,7 +1903,7 @@ async fn render_frame(
     f.push_str(&format!("{c_dim}{}{r}\n", "─".repeat(94)));
     f.push_str(&format!(
         "{}\n",
-        format_footer_line(&pal, view, mesh_enabled, mesh_clients)
+        format_footer_line(&pal, view, mesh_serving, mesh_clients)
     ));
 
     let mut out = io::stdout().lock();
@@ -1992,12 +2067,16 @@ mod tests {
         assert_eq!(v.apply_key(b"h"), KeyAction::Redraw);
         assert_eq!(v.overlay, TuiOverlay::None);
 
-        // Pause / resume (`p`) and force refresh (`r`)
+        // Pause / resume (`p`), toggle relay (`r` / `R`), and force refresh (`Space` / `f`)
         assert_eq!(v.apply_key(b"p"), KeyAction::Redraw);
         assert!(v.paused);
         assert_eq!(v.apply_key(b"P"), KeyAction::Refresh);
         assert!(!v.paused);
-        assert_eq!(v.apply_key(b"r"), KeyAction::Refresh);
+        assert_eq!(v.apply_key(b"r"), KeyAction::ToggleRelay);
+        assert_eq!(v.apply_key(b"R"), KeyAction::ToggleRelay);
+        assert_eq!(v.apply_key(b" "), KeyAction::Refresh);
+        assert_eq!(v.apply_key(b"f"), KeyAction::Refresh);
+        assert_eq!(v.apply_key(b"F"), KeyAction::Refresh);
 
         // Quit (`q` and Ctrl-C)
         assert_eq!(v.apply_key(b"q"), KeyAction::Quit);
@@ -2011,6 +2090,7 @@ mod tests {
 
         let plain = format_footer_line(&pal, &v, false, 0);
         assert!(plain.contains("Arcade"));
+        assert!(plain.contains("Relay"));
         assert!(plain.contains("Theme"));
         assert!(plain.contains("Stats"));
         assert!(plain.contains("UNL"));
@@ -2024,5 +2104,62 @@ mod tests {
         let mesh = format_footer_line(&pal, &v, true, 12);
         assert!(mesh.contains("MESH: SERVING"));
         assert!(mesh.contains("(12 ws)"));
+    }
+
+    #[test]
+    fn mesh_relay_card_renders_off_and_serving_states() {
+        let pal = TuiTheme::default().palette();
+        let listen_addr: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+
+        let off_snap = crate::mesh_relay::MeshRelaySnapshot {
+            serving: false,
+            listen_addr,
+            public_url: None,
+            region: None,
+            clients: 0,
+            max_clients: 1000,
+            rpc_total: 0,
+            rpc_errors: 0,
+            proofs_served: 0,
+            p50_ms: 0,
+            p95_ms: 0,
+            last_reg_ok: None,
+            last_reg_secs_ago: None,
+        };
+        let off_card = format_mesh_relay_card(&pal, &off_snap);
+        assert!(off_card.contains("MESH RELAY"));
+        assert!(off_card.contains("OFF"));
+        assert!(off_card.contains("[r]"));
+        assert!(off_card.contains("0.0.0.0:8080"));
+        assert!(off_card.contains("share bandwidth"));
+
+        let serving_snap = crate::mesh_relay::MeshRelaySnapshot {
+            serving: true,
+            listen_addr,
+            public_url: Some("https://relay.example.com".to_owned()),
+            region: Some("eu-central".to_owned()),
+            clients: 12,
+            max_clients: 1000,
+            rpc_total: 482,
+            rpc_errors: 0,
+            proofs_served: 140,
+            p50_ms: 1,
+            p95_ms: 4,
+            last_reg_ok: Some(true),
+            last_reg_secs_ago: Some(7),
+        };
+        let serving_card = format_mesh_relay_card(&pal, &serving_snap);
+        assert!(serving_card.contains("MESH RELAY"));
+        assert!(serving_card.contains("SERVING"));
+        assert!(serving_card.contains("0.0.0.0:8080"));
+        assert!(serving_card.contains("12"));
+        assert!(serving_card.contains("/1000"));
+        assert!(serving_card.contains("482"));
+        assert!(serving_card.contains("1ms"));
+        assert!(serving_card.contains("4ms"));
+        assert!(serving_card.contains("140"));
+        assert!(serving_card.contains("stop"));
+        assert!(serving_card.contains("https://relay.example.com"));
+        assert!(serving_card.contains("heartbeat ok 7s ago"));
     }
 }

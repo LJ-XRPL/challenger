@@ -8,7 +8,7 @@
 //! When `--mesh-url https://...` is provided, also runs a non-fatal 60-second
 //! registration heartbeat against `https://challenger.lukejudges.com/api/mesh/register`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, options, post};
 use axum::Router;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, watch, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::wallet_ws::{
@@ -95,11 +95,59 @@ impl Default for MeshConfig {
     }
 }
 
+/// Bounded ring buffer capacity for RPC latency percentile tracking.
+const LATENCY_RING_CAP: usize = 256;
+
+#[derive(Debug, Default)]
+struct LatencyRing {
+    samples: VecDeque<u64>,
+}
+
+impl LatencyRing {
+    fn push(&mut self, ms: u64) {
+        if self.samples.len() >= LATENCY_RING_CAP {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(ms);
+    }
+
+    fn percentiles(&self) -> (u64, u64) {
+        if self.samples.is_empty() {
+            return (0, 0);
+        }
+        let mut sorted: Vec<u64> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let p50_idx = (n.saturating_sub(1)) * 50 / 100;
+        let p95_idx = (n.saturating_sub(1)) * 95 / 100;
+        (sorted[p50_idx], sorted[p95_idx])
+    }
+}
+
+/// Snapshot of live mesh relay performance telemetry for TUI rendering and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshRelaySnapshot {
+    pub serving: bool,
+    pub listen_addr: SocketAddr,
+    pub public_url: Option<String>,
+    pub region: Option<String>,
+    pub clients: usize,
+    pub max_clients: usize,
+    pub rpc_total: u64,
+    pub rpc_errors: u64,
+    pub proofs_served: u64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub last_reg_ok: Option<bool>,
+    pub last_reg_secs_ago: Option<u64>,
+}
+
 /// Shared live telemetry for the mesh relay (read by `/health` and the TUI).
 #[derive(Debug)]
 pub struct MeshMetrics {
-    pub enabled: bool,
-    pub listen: SocketAddr,
+    pub serving: AtomicBool,
+    listen: StdMutex<SocketAddr>,
+    configured_listen: SocketAddr,
     pub public_url: Option<String>,
     pub region: Option<String>,
     pub active_clients: AtomicUsize,
@@ -109,14 +157,16 @@ pub struct MeshMetrics {
     pub rpc_ok: AtomicU64,
     pub rpc_errors: AtomicU64,
     pub registrations_ok: AtomicU64,
-    pub last_register_ok: AtomicBool,
+    last_reg: StdMutex<Option<(bool, Instant)>>,
+    rpc_latencies: StdMutex<LatencyRing>,
 }
 
 impl MeshMetrics {
     pub fn from_config(cfg: &MeshConfig) -> Self {
         Self {
-            enabled: cfg.enabled,
-            listen: cfg.listen,
+            serving: AtomicBool::new(false),
+            listen: StdMutex::new(cfg.listen),
+            configured_listen: cfg.listen,
             public_url: cfg.public_url.clone(),
             region: cfg.region.clone(),
             active_clients: AtomicUsize::new(0),
@@ -126,11 +176,35 @@ impl MeshMetrics {
             rpc_ok: AtomicU64::new(0),
             rpc_errors: AtomicU64::new(0),
             registrations_ok: AtomicU64::new(0),
-            last_register_ok: AtomicBool::new(false),
+            last_reg: StdMutex::new(None),
+            rpc_latencies: StdMutex::new(LatencyRing::default()),
         }
     }
 
-    pub fn record_rpc(&self, method: &str, is_ok: bool) {
+    pub fn is_serving(&self) -> bool {
+        self.serving.load(Ordering::Acquire)
+    }
+
+    pub fn listen_addr(&self) -> SocketAddr {
+        *self
+            .listen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_bound_addr(&self, addr: SocketAddr) {
+        let mut guard = self
+            .listen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = addr;
+    }
+
+    pub fn reset_bound_addr(&self) {
+        self.set_bound_addr(self.configured_listen);
+    }
+
+    pub fn record_rpc(&self, method: &str, is_ok: bool, latency_ms: u64) {
         self.rpc_total.fetch_add(1, Ordering::Relaxed);
         if is_ok {
             self.rpc_ok.fetch_add(1, Ordering::Relaxed);
@@ -139,6 +213,65 @@ impl MeshMetrics {
             }
         } else {
             self.rpc_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut ring = self
+            .rpc_latencies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ring.push(latency_ms);
+    }
+
+    pub fn record_registration(&self, ok: bool) {
+        if ok {
+            self.registrations_ok.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut guard = self
+            .last_reg
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some((ok, Instant::now()));
+    }
+
+    pub fn clear_registration(&self) {
+        let mut guard = self
+            .last_reg
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    pub fn snapshot(&self) -> MeshRelaySnapshot {
+        let (p50_ms, p95_ms) = {
+            let ring = self
+                .rpc_latencies
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ring.percentiles()
+        };
+        let (last_reg_ok, last_reg_secs_ago) = {
+            let guard = self
+                .last_reg
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match *guard {
+                Some((ok, when)) => (Some(ok), Some(when.elapsed().as_secs())),
+                None => (None, None),
+            }
+        };
+        MeshRelaySnapshot {
+            serving: self.is_serving(),
+            listen_addr: self.listen_addr(),
+            public_url: self.public_url.clone(),
+            region: self.region.clone(),
+            clients: self.active_clients.load(Ordering::Relaxed),
+            max_clients: self.max_clients,
+            rpc_total: self.rpc_total.load(Ordering::Relaxed),
+            rpc_errors: self.rpc_errors.load(Ordering::Relaxed),
+            proofs_served: self.proofs_served.load(Ordering::Relaxed),
+            p50_ms,
+            p95_ms,
+            last_reg_ok,
+            last_reg_secs_ago,
         }
     }
 }
@@ -245,10 +378,15 @@ struct MeshRelayState {
     metrics: Arc<MeshMetrics>,
     limiter: Arc<ClientLimiter>,
     http_limit: Arc<Semaphore>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 /// Builds the axum `Router` for the public `--join-mesh` relay server.
-pub(crate) fn build_mesh_router(client: Arc<ClientState>, metrics: Arc<MeshMetrics>) -> Router {
+pub(crate) fn build_mesh_router(
+    client: Arc<ClientState>,
+    metrics: Arc<MeshMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Router {
     let limiter = Arc::new(ClientLimiter::new(
         Arc::clone(&metrics),
         MAX_MESH_CLIENTS_PER_IP,
@@ -258,6 +396,7 @@ pub(crate) fn build_mesh_router(client: Arc<ClientState>, metrics: Arc<MeshMetri
         metrics,
         limiter,
         http_limit: Arc::new(Semaphore::new(MAX_MESH_HTTP_INFLIGHT)),
+        shutdown_rx,
     };
 
     Router::new()
@@ -276,57 +415,164 @@ pub(crate) fn build_mesh_router(client: Arc<ClientState>, metrics: Arc<MeshMetri
         .with_state(relay_state)
 }
 
-/// Spawns the public `--join-mesh` HTTP/WS relay server and optional 60s registration loop.
-pub(crate) async fn spawn_mesh_relay(
-    client: Arc<ClientState>,
-    metrics: Arc<MeshMetrics>,
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+struct ActiveMeshRelay {
+    bound_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    server_task: tokio::task::JoinHandle<()>,
+    reg_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Thread-safe runtime controller for starting and stopping the built-in
+/// public Mesh Relay server (used by both `--join-mesh` CLI and TUI `r`).
+pub struct MeshRelayController {
+    config: MeshConfig,
     callsign: String,
-) -> Result<SocketAddr, String> {
-    let listen_addr = metrics.listen;
-    let listener = tokio::net::TcpListener::bind(listen_addr)
-        .await
-        .map_err(|e| format!("failed to bind --mesh-listen {listen_addr}: {e}"))?;
-    let bound_addr = listener.local_addr().unwrap_or(listen_addr);
+    metrics: Arc<MeshMetrics>,
+    active: tokio::sync::Mutex<Option<ActiveMeshRelay>>,
+}
 
-    let router = build_mesh_router(Arc::clone(&client), Arc::clone(&metrics));
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
-            warn!(error = %e, "mesh relay server exited with error");
-        }
-    });
-
-    if let Some(public_url) = metrics.public_url.clone() {
-        let trimmed = public_url.trim().to_owned();
-        if is_valid_mesh_https_url(&trimmed) {
-            let region = metrics.region.clone();
-            let reg_metrics = Arc::clone(&metrics);
-            tokio::spawn(run_mesh_registration_loop(
-                trimmed,
-                region,
-                callsign,
-                reg_metrics,
-            ));
-        } else {
-            warn!(
-                mesh_url = %trimmed,
-                "ignoring --mesh-url because it does not start with https://"
-            );
+impl MeshRelayController {
+    pub fn new(config: MeshConfig, callsign: String, metrics: Arc<MeshMetrics>) -> Self {
+        Self {
+            config,
+            callsign,
+            metrics,
+            active: tokio::sync::Mutex::new(None),
         }
     }
 
-    info!(
-        listen = %bound_addr,
-        mesh_url = metrics.public_url.as_deref().unwrap_or("(unregistered)"),
-        region = metrics.region.as_deref().unwrap_or("auto"),
-        "mesh relay server listening"
-    );
+    /// Starts the built-in Mesh Relay server (and optional 60s registration heartbeat).
+    /// Idempotent: if already running, returns the currently bound address.
+    pub async fn start(&self, client: Arc<ClientState>) -> Result<SocketAddr, String> {
+        let mut guard = self.active.lock().await;
+        if let Some(ref running) = *guard {
+            return Ok(running.bound_addr);
+        }
 
-    Ok(bound_addr)
+        let listen_addr = self.config.listen;
+        let listener = tokio::net::TcpListener::bind(listen_addr)
+            .await
+            .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
+        let bound_addr = listener.local_addr().unwrap_or(listen_addr);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let router = build_mesh_router(
+            Arc::clone(&client),
+            Arc::clone(&self.metrics),
+            shutdown_rx.clone(),
+        );
+
+        let mut server_shutdown = shutdown_rx.clone();
+        let server_metrics = Arc::clone(&self.metrics);
+        let server_task = tokio::spawn(async move {
+            let serve_res = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                wait_for_shutdown(&mut server_shutdown).await;
+            })
+            .await;
+            server_metrics.serving.store(false, Ordering::Release);
+            if let Err(e) = serve_res {
+                warn!(error = %e, "mesh relay server exited with error");
+            }
+        });
+
+        let reg_task = if let Some(public_url) = self.config.public_url.clone() {
+            let trimmed = public_url.trim().to_owned();
+            if is_valid_mesh_https_url(&trimmed) {
+                let region = self.config.region.clone();
+                let callsign = self.callsign.clone();
+                let reg_metrics = Arc::clone(&self.metrics);
+                let reg_shutdown = shutdown_rx.clone();
+                Some(tokio::spawn(run_mesh_registration_loop(
+                    trimmed,
+                    region,
+                    callsign,
+                    reg_metrics,
+                    reg_shutdown,
+                )))
+            } else {
+                warn!(
+                    mesh_url = %trimmed,
+                    "ignoring --mesh-url because it does not start with https://"
+                );
+                None
+            }
+        } else {
+            None
+        };
+
+        self.metrics.set_bound_addr(bound_addr);
+        self.metrics.serving.store(true, Ordering::Release);
+        *guard = Some(ActiveMeshRelay {
+            bound_addr,
+            shutdown_tx,
+            server_task,
+            reg_task,
+        });
+
+        info!(
+            listen = %bound_addr,
+            mesh_url = self.config.public_url.as_deref().unwrap_or("(unregistered)"),
+            region = self.config.region.as_deref().unwrap_or("auto"),
+            "mesh relay server listening"
+        );
+
+        Ok(bound_addr)
+    }
+
+    /// Gracefully stops the Mesh Relay server and registration heartbeat task,
+    /// waiting for the listener socket to close and release the port.
+    /// Returns `true` if a running server was stopped, `false` if already stopped.
+    pub async fn stop(&self) -> bool {
+        let mut guard = self.active.lock().await;
+        let Some(active) = guard.take() else {
+            return false;
+        };
+
+        let _ = active.shutdown_tx.send(true);
+
+        if let Some(mut reg_task) = active.reg_task {
+            if tokio::time::timeout(Duration::from_millis(200), &mut reg_task)
+                .await
+                .is_err()
+            {
+                reg_task.abort();
+                let _ = reg_task.await;
+            }
+        }
+
+        let mut server_task = active.server_task;
+        if tokio::time::timeout(Duration::from_secs(2), &mut server_task)
+            .await
+            .is_err()
+        {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+
+        self.metrics.serving.store(false, Ordering::Release);
+        self.metrics.reset_bound_addr();
+        self.metrics.clear_registration();
+
+        info!(listen = %active.bound_addr, "mesh relay server stopped");
+        true
+    }
+
+    /// Toggles the Mesh Relay server on or off.
+    /// Returns `Ok(true)` if started, `Ok(false)` if stopped, or `Err(msg)` on bind failure.
+    pub async fn toggle(&self, state: Arc<ClientState>) -> Result<bool, String> {
+        if self.stop().await {
+            return Ok(false);
+        }
+        self.start(state).await.map(|_| true)
+    }
 }
 
 /// Returns `true` when a `--mesh-url` value is a valid public HTTPS origin for registration.
@@ -394,6 +640,7 @@ async fn run_mesh_registration_loop(
     region: Option<String>,
     callsign: String,
     metrics: Arc<MeshMetrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let payload = build_register_payload(&public_url, region.as_deref(), &callsign).to_string();
     let headers: &[(&str, &str)] = &[
@@ -402,19 +649,25 @@ async fn run_mesh_registration_loop(
     ];
 
     loop {
-        match xrpl_overlay::http::http_request(
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let req_fut = xrpl_overlay::http::http_request(
             "POST",
             MESH_REGISTER_URL,
             Some(&payload),
             headers,
             MESH_REGISTER_TIMEOUT,
             MAX_MESH_REGISTER_RESP_BYTES,
-        )
-        .await
-        {
+        );
+        let res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            r = req_fut => r,
+        };
+        match res {
             Ok((status, _body)) if (200..300).contains(&status) => {
-                metrics.registrations_ok.fetch_add(1, Ordering::Relaxed);
-                metrics.last_register_ok.store(true, Ordering::Relaxed);
+                metrics.record_registration(true);
                 debug!(
                     url = %public_url,
                     status,
@@ -422,7 +675,7 @@ async fn run_mesh_registration_loop(
                 );
             }
             Ok((status, body)) => {
-                metrics.last_register_ok.store(false, Ordering::Relaxed);
+                metrics.record_registration(false);
                 warn!(
                     url = %public_url,
                     status,
@@ -431,7 +684,7 @@ async fn run_mesh_registration_loop(
                 );
             }
             Err(e) => {
-                metrics.last_register_ok.store(false, Ordering::Relaxed);
+                metrics.record_registration(false);
                 warn!(
                     url = %public_url,
                     error = %e,
@@ -440,7 +693,11 @@ async fn run_mesh_registration_loop(
             }
         }
 
-        tokio::time::sleep(MESH_REGISTER_INTERVAL).await;
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            _ = tokio::time::sleep(MESH_REGISTER_INTERVAL) => {}
+        }
     }
 }
 
@@ -550,10 +807,13 @@ async fn mesh_http_rpc_handler(
         );
     };
 
+    let req_started = Instant::now();
     let req_val: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
-            relay.metrics.record_rpc("", false);
+            relay
+                .metrics
+                .record_rpc("", false, req_started.elapsed().as_millis() as u64);
             return cors_json_response(
                 StatusCode::OK,
                 json!({
@@ -596,7 +856,9 @@ async fn mesh_http_rpc_handler(
 
     let is_ok = result.get("status").and_then(Value::as_str) != Some("error")
         && result.get("error").is_none();
-    relay.metrics.record_rpc(method, is_ok);
+    relay
+        .metrics
+        .record_rpc(method, is_ok, req_started.elapsed().as_millis() as u64);
 
     cors_json_response(StatusCode::OK, json!({ "result": result }))
 }
@@ -621,11 +883,12 @@ async fn mesh_ws_upgrade_handler(
 
     let client = Arc::clone(&relay.client);
     let metrics = Arc::clone(&relay.metrics);
+    let shutdown_rx = relay.shutdown_rx.clone();
     ws.max_message_size(MAX_MESH_MESSAGE_BYTES)
         .max_frame_size(MAX_MESH_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _guard = guard;
-            handle_mesh_ws_connection(socket, client, metrics).await;
+            handle_mesh_ws_connection(socket, client, metrics, shutdown_rx).await;
         })
 }
 
@@ -640,6 +903,7 @@ async fn handle_mesh_ws_connection(
     mut socket: WebSocket,
     state: Arc<ClientState>,
     metrics: Arc<MeshMetrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut ledger_rx: Option<broadcast::Receiver<LedgerClosedEvent>> = None;
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
@@ -652,6 +916,10 @@ async fn handle_mesh_ws_connection(
     loop {
         tokio::select! {
             biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = send_ws_timed(&mut socket, Message::Close(None)).await;
+                break;
+            }
             _ = ping_interval.tick() => {
                 if last_activity.elapsed() >= WS_IDLE_TIMEOUT {
                     debug!("closing idle mesh WebSocket client");
@@ -691,8 +959,9 @@ async fn handle_mesh_ws_connection(
                 last_activity = Instant::now();
                 match msg {
                     Message::Text(text) => {
+                        let cmd_started = Instant::now();
                         if text.len() > MAX_MESH_MESSAGE_BYTES {
-                            metrics.record_rpc("", false);
+                            metrics.record_rpc("", false, cmd_started.elapsed().as_millis() as u64);
                             let err = ws_error_frame(None, "invalidRequest", "message exceeds 256 KiB limit");
                             if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
                                 break;
@@ -702,7 +971,7 @@ async fn handle_mesh_ws_connection(
                         let req: Value = match serde_json::from_str(&text) {
                             Ok(v) => v,
                             Err(e) => {
-                                metrics.record_rpc("", false);
+                                metrics.record_rpc("", false, cmd_started.elapsed().as_millis() as u64);
                                 let err = ws_error_frame(None, "jsonInvalid", &format!("invalid JSON: {e}"));
                                 if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
                                     break;
@@ -744,7 +1013,7 @@ async fn handle_mesh_ws_connection(
 
                         let is_ok = inner_res.get("status").and_then(Value::as_str) != Some("error")
                             && inner_res.get("error").is_none();
-                        metrics.record_rpc(command, is_ok);
+                        metrics.record_rpc(command, is_ok, cmd_started.elapsed().as_millis() as u64);
 
                         let final_frame = wrap_ws_response(id, inner_res);
                         let payload = serde_json::to_string(&final_frame).unwrap_or_default();
@@ -760,7 +1029,7 @@ async fn handle_mesh_ws_connection(
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
                     Message::Binary(_) => {
-                        metrics.record_rpc("", false);
+                        metrics.record_rpc("", false, 0);
                         let err = ws_error_frame(None, "invalidRequest", "binary WebSocket frames not supported");
                         if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
                             break;
@@ -900,5 +1169,143 @@ mod tests {
         drop(g3);
         drop(g4);
         assert_eq!(metrics.active_clients.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn metrics_snapshot_tracks_latency_percentiles_and_registration() {
+        let mut cfg = MeshConfig::default();
+        cfg.public_url = Some("https://relay.example.com".to_owned());
+        cfg.region = Some("eu-central".to_owned());
+        let metrics = MeshMetrics::from_config(&cfg);
+
+        for ms in [1u64, 2, 3, 4, 10, 20, 50, 100] {
+            metrics.record_rpc("account_info", true, ms);
+        }
+        metrics.record_rpc("server_info", false, 5);
+        metrics.record_registration(true);
+
+        let snap = metrics.snapshot();
+        assert!(!snap.serving);
+        assert_eq!(snap.rpc_total, 9);
+        assert_eq!(snap.rpc_errors, 1);
+        assert_eq!(snap.proofs_served, 8);
+        assert!(snap.p50_ms >= 3 && snap.p50_ms <= 5, "p50={}", snap.p50_ms);
+        assert!(snap.p95_ms >= 50, "p95={}", snap.p95_ms);
+        assert_eq!(snap.last_reg_ok, Some(true));
+        assert!(snap.last_reg_secs_ago.is_some());
+    }
+
+    #[tokio::test]
+    async fn mesh_relay_controller_live_start_health_stop_and_port_release() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::AtomicU32;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::{Mutex, RwLock};
+        use xrpl_crypto::{KeyType, NodePrivateKey, SecretKey};
+        use xrpl_light_core::LightVerifier;
+        use xrpl_overlay::{OverlayConfig, OverlayManager};
+
+        let mut cfg = parse_args_from(std::iter::empty::<&str>()).expect("default args");
+        cfg.mesh.listen = "127.0.0.1:0".parse().unwrap();
+
+        let verifier = LightVerifier::new(&cfg.publisher_key).expect("verifier");
+        let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        let (overlay, _rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let proposer = crate::stateless::StatelessProposer::new(false, None, Some(0)).unwrap();
+
+        let mesh_metrics = Arc::new(MeshMetrics::from_config(&cfg.mesh));
+        let controller = Arc::new(MeshRelayController::new(
+            cfg.mesh.clone(),
+            "Relay-Test-01".to_owned(),
+            Arc::clone(&mesh_metrics),
+        ));
+
+        let state = Arc::new(ClientState {
+            config: cfg,
+            overlay,
+            verifier: RwLock::new(verifier),
+            proposer: Mutex::new(proposer),
+            verify_stats: crate::StatelessVerifyStats::new(false),
+            pending_proofs: Mutex::new(HashMap::new()),
+            cookie_to_proof: StdMutex::new(HashMap::new()),
+            pending_raw_ledger_data: Mutex::new(HashMap::new()),
+            next_cookie: AtomicU64::new(1),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            rpc_requests: AtomicU64::new(0),
+            started_at: Instant::now(),
+            ledger_tx: broadcast::channel(16).0,
+            last_broadcast_seq: AtomicU32::new(0),
+            fee_cache: RwLock::new(None),
+            fee_fetch_lock: Mutex::new(()),
+            account_objects_sem: Semaphore::new(4),
+            object_proof_sem: Semaphore::new(16),
+            recent_submits: Mutex::new(HashMap::new()),
+            mesh_metrics: Arc::clone(&mesh_metrics),
+            mesh_controller: Arc::clone(&controller),
+        });
+
+        assert!(!mesh_metrics.is_serving());
+
+        // 1. Live start via toggle()
+        let started = controller.toggle(Arc::clone(&state)).await.expect("start relay");
+        assert!(started);
+        assert!(mesh_metrics.is_serving());
+        let bound_addr = mesh_metrics.listen_addr();
+        assert_ne!(bound_addr.port(), 0, "ephemeral port should be assigned");
+
+        // 2. GET /health returns 200 OK with expected JSON payload
+        let mut stream = tokio::net::TcpStream::connect(bound_addr)
+            .await
+            .expect("connect to live relay");
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut resp_bytes = Vec::new();
+        stream.read_to_end(&mut resp_bytes).await.expect("read response");
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK"),
+            "unexpected health status: {resp_str}"
+        );
+        assert!(
+            resp_str.contains("\"status\":\"ok\""),
+            "unexpected health body: {resp_str}"
+        );
+
+        // 3. Live stop via toggle()
+        let stopped_state = controller.toggle(Arc::clone(&state)).await.expect("stop relay");
+        assert!(!stopped_state);
+        assert!(!mesh_metrics.is_serving());
+
+        // 4. Port is cleanly released and can be re-bound immediately
+        let rebind = tokio::net::TcpListener::bind(bound_addr).await;
+        assert!(
+            rebind.is_ok(),
+            "expected port {bound_addr} to be cleanly released after stop, got: {:?}",
+            rebind.err()
+        );
+        let occupied = rebind.unwrap();
+
+        // 5. Attempting to start on an occupied port returns Err cleanly without panicking
+        let conflict_cfg = MeshConfig {
+            enabled: false,
+            listen: bound_addr,
+            public_url: None,
+            region: None,
+        };
+        let conflict_metrics = Arc::new(MeshMetrics::from_config(&conflict_cfg));
+        let conflict_ctrl = MeshRelayController::new(
+            conflict_cfg,
+            "Conflict-Node".to_owned(),
+            Arc::clone(&conflict_metrics),
+        );
+        let err = conflict_ctrl.toggle(Arc::clone(&state)).await.unwrap_err();
+        assert!(err.contains("failed to bind"), "unexpected err: {err}");
+        assert!(!conflict_metrics.is_serving());
+        drop(occupied);
     }
 }
