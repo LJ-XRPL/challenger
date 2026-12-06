@@ -252,9 +252,21 @@ fn fetch_https_json_blocking(parsed: &ParsedHttpsUrl, timeout: Duration) -> Resu
     tcp.set_write_timeout(Some(timeout))
         .map_err(|e| format!("set_write_timeout failed: {e}"))?;
 
-    let connector = SslConnector::builder(SslMethod::tls())
-        .map_err(|e| format!("TLS connector init failed: {e}"))?
-        .build();
+    let mut builder = SslConnector::builder(SslMethod::tls())
+        .map_err(|e| format!("TLS connector init failed: {e}"))?;
+    let ca_candidates = [
+        std::env::var("SSL_CERT_FILE").ok(),
+        Some("/etc/ssl/certs/ca-certificates.crt".to_owned()),
+        Some("/etc/ssl/cert.pem".to_owned()),
+        Some("/etc/pki/tls/certs/ca-bundle.crt".to_owned()),
+        Some("/etc/ssl/ca-bundle.pem".to_owned()),
+    ];
+    for path in ca_candidates.into_iter().flatten() {
+        if std::path::Path::new(&path).is_file() && builder.set_ca_file(&path).is_ok() {
+            break;
+        }
+    }
+    let connector = builder.build();
     let mut tls = connector
         .connect(&parsed.host, tcp)
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
