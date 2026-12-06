@@ -1,0 +1,1137 @@
+//! Challenger Mesh telemetry, relay health, join guide, and key-free submit pre-flight tools.
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use openssl::ssl::{SslConnector, SslMethod};
+use serde_json::{json, Value};
+use xrpl_codec::field::sf;
+use xrpl_codec::sign::verify_transaction_signature;
+use xrpl_codec::{deserialize, STAmount, TransactionType};
+use xrpl_crypto::{sha512_half_prefixed, HashPrefix};
+
+use crate::rpc_client::RpcClient;
+
+/// Default Challenger network manifest URL.
+pub const DEFAULT_MANIFEST_URL: &str = "https://challenger.lukejudges.com/network.json";
+
+/// Default Mini-Jev edge router stats URL.
+pub const DEFAULT_ROUTER_STATS_URL: &str = "https://mesh.lukejudges.com/router/stats";
+
+/// Public global Anycast / Mini-Jev Mesh WebSocket endpoint.
+pub const MESH_WS_ENDPOINT: &str = "wss://mesh.lukejudges.com/";
+
+/// Default timeout for mesh HTTPS probes.
+pub const MESH_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum response body accepted from mesh HTTPS endpoints (512 KiB).
+const MAX_MESH_RESPONSE_BYTES: usize = 512 * 1024;
+
+/// Maximum accepted raw `tx_blob` size in bytes (matches relay limit: 7 KiB).
+pub const MAX_TX_BLOB_BYTES: usize = 7 * 1024;
+
+/// Default minimum transaction fee in drops when no higher open/base fee is known.
+const DEFAULT_MIN_FEE_DROPS: u64 = 10;
+
+/// Maximum forward sequence gap allowed ahead of validated `AccountRoot.Sequence`.
+const MAX_PRE_SEQ_GAP: u32 = 8;
+
+/// Core Challenger Mesh relays (`key`, `id`, `region`, `base_url`).
+pub const CORE_RELAYS: &[(&str, &str, &str, &str)] = &[
+    ("eu", "eu-relayer", "eu-central", "https://light.lukejudges.com"),
+    (
+        "us-east",
+        "us-east-relayer",
+        "us-east",
+        "https://us-east.light.lukejudges.com",
+    ),
+    (
+        "us-west",
+        "us-west-relayer",
+        "us-west",
+        "https://us-west.light.lukejudges.com",
+    ),
+    (
+        "apac",
+        "apac-relayer",
+        "ap-southeast",
+        "https://apac.light.lukejudges.com",
+    ),
+    ("gcc", "gcc-relayer", "me-central", "https://gcc.lukejudges.com"),
+];
+
+/// Parsed and SSRF-validated `https://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHttpsUrl {
+    /// Lowercased hostname (without brackets for IPv6).
+    pub host: String,
+    /// Target TCP port (defaults to 443).
+    pub port: u16,
+    /// Request path and optional query string, always starting with `/`.
+    pub path_and_query: String,
+}
+
+/// Returns `true` if `ip` is loopback, private, link-local, CGNAT, multicast, or otherwise
+/// disallowed for outbound SSRF-protected HTTPS requests.
+#[must_use]
+pub fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ssrf_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ssrf_ipv4(mapped);
+            }
+            is_disallowed_ssrf_ipv6(v6)
+        }
+    }
+}
+
+fn is_disallowed_ssrf_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || o[0] == 0 // 0.0.0.0/8
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT / Tailscale
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 TEST-NET-1
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
+        || o[0] >= 240 // 240.0.0.0/4 reserved
+}
+
+fn is_disallowed_ssrf_ipv6(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+        || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+}
+
+/// Validates that `url` is a public `https://` URL and does not target localhost,
+/// private networks, or link-local metadata endpoints (SSRF protection).
+pub fn parse_and_validate_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("URL must be non-empty and at most 256 bytes".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL must not contain whitespace or control characters".to_owned());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "URL must use https:// scheme (http:// is rejected)".to_owned())?;
+
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let (auth, tail) = rest.split_at(idx);
+            let clean_tail = tail.split('#').next().unwrap_or("");
+            let path = if clean_tail.is_empty() || clean_tail.starts_with('?') {
+                format!("/{clean_tail}")
+            } else {
+                clean_tail.to_owned()
+            };
+            (auth, path)
+        }
+        None => (rest, "/".to_owned()),
+    };
+
+    if authority.is_empty() {
+        return Err("URL is missing a host".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("URL must not contain userinfo".to_owned());
+    }
+
+    let (host_raw, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed
+            .find(']')
+            .ok_or_else(|| "unclosed IPv6 bracket in URL host".to_owned())?;
+        let ipv6_str = &bracketed[..close];
+        let after = &bracketed[close + 1..];
+        let port = if after.is_empty() {
+            443u16
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            let p: u16 = port_str
+                .parse()
+                .map_err(|_| "invalid port in URL".to_owned())?;
+            if p == 0 {
+                return Err("port 0 is not allowed".to_owned());
+            }
+            p
+        } else {
+            return Err("invalid authority syntax after IPv6 literal".to_owned());
+        };
+        (ipv6_str, port)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let p: u16 = port_str
+            .parse()
+            .map_err(|_| "invalid port in URL".to_owned())?;
+        if p == 0 {
+            return Err("port 0 is not allowed".to_owned());
+        }
+        (h, p)
+    } else {
+        (authority, 443u16)
+    };
+
+    if host_raw.is_empty() {
+        return Err("URL host must not be empty".to_owned());
+    }
+
+    let host_lower = host_raw.to_ascii_lowercase();
+    let host_trimmed = host_lower.trim_end_matches('.');
+
+    if host_trimmed.is_empty()
+        || host_trimmed == "localhost"
+        || host_trimmed.ends_with(".localhost")
+        || host_trimmed.ends_with(".local")
+        || host_trimmed.ends_with(".internal")
+        || host_trimmed == "metadata.google.internal"
+    {
+        return Err(format!(
+            "SSRF blocked: host `{host_trimmed}` is local or internal"
+        ));
+    }
+
+    if let Ok(ip) = host_trimmed.parse::<IpAddr>() {
+        if is_disallowed_ssrf_ip(ip) {
+            return Err(format!(
+                "SSRF blocked: IP `{ip}` is private, loopback, or link-local"
+            ));
+        }
+    }
+
+    Ok(ParsedHttpsUrl {
+        host: host_trimmed.to_owned(),
+        port,
+        path_and_query,
+    })
+}
+
+/// Performs an SSRF-validated HTTPS GET request and parses the JSON response body.
+pub async fn fetch_https_json(url: &str, timeout: Duration) -> Result<Value, String> {
+    let parsed = parse_and_validate_https_url(url)?;
+    let url_owned = url.to_owned();
+    tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
+        fetch_https_json_blocking(&parsed, timeout)
+    }))
+    .await
+    .map_err(|_| format!("HTTPS request to {url_owned} timed out after {}s", timeout.as_secs()))?
+    .map_err(|e| format!("HTTPS worker task failed: {e}"))?
+}
+
+fn fetch_https_json_blocking(parsed: &ParsedHttpsUrl, timeout: Duration) -> Result<Value, String> {
+    let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for `{}`: {e}", parsed.host))?
+        .filter(|sa| !is_disallowed_ssrf_ip(sa.ip()))
+        .collect();
+    let target_addr = *addrs.first().ok_or_else(|| {
+        format!(
+            "SSRF blocked: `{}` resolved only to private/loopback/link-local addresses",
+            parsed.host
+        )
+    })?;
+
+    let tcp = TcpStream::connect_timeout(&target_addr, timeout)
+        .map_err(|e| format!("TCP connect failed: {e}"))?;
+    tcp.set_read_timeout(Some(timeout))
+        .map_err(|e| format!("set_read_timeout failed: {e}"))?;
+    tcp.set_write_timeout(Some(timeout))
+        .map_err(|e| format!("set_write_timeout failed: {e}"))?;
+
+    let connector = SslConnector::builder(SslMethod::tls())
+        .map_err(|e| format!("TLS connector init failed: {e}"))?
+        .build();
+    let mut tls = connector
+        .connect(&parsed.host, tcp)
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
+
+    let host_header = if parsed.host.contains(':') {
+        if parsed.port == 443 {
+            format!("[{}]", parsed.host)
+        } else {
+            format!("[{}]:{}", parsed.host, parsed.port)
+        }
+    } else if parsed.port == 443 {
+        parsed.host.clone()
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: challenger-mcp/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        parsed.path_and_query, host_header
+    );
+    tls.write_all(req.as_bytes())
+        .map_err(|e| format!("HTTP write failed: {e}"))?;
+    let _ = tls.flush();
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tls.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_MESH_RESPONSE_BYTES.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n.min(remaining)]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(format!("HTTP read failed: {e}")),
+        }
+    }
+
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response (missing header terminator)".to_owned())?;
+    let head = std::str::from_utf8(&buf[..header_end])
+        .map_err(|_| "non-UTF8 HTTP response headers".to_owned())?;
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status_code != 200 {
+        return Err(format!("unexpected HTTP status {status_code}"));
+    }
+
+    let body_slice = &buf[header_end + 4..];
+    let is_chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let decoded;
+    let json_bytes = if is_chunked {
+        decoded = decode_chunked(body_slice)?;
+        decoded.as_slice()
+    } else {
+        body_slice
+    };
+
+    serde_json::from_slice(json_bytes).map_err(|e| format!("invalid JSON response: {e}"))
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let len_str = std::str::from_utf8(&data[..pos])
+            .map_err(|_| "invalid chunk size encoding".to_owned())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(len_str, 16)
+            .map_err(|_| "invalid hex chunk size".to_owned())?;
+        data = &data[pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if data.len() < chunk_len {
+            return Err("truncated chunked HTTP body".to_owned());
+        }
+        out.extend_from_slice(&data[..chunk_len]);
+        data = &data[chunk_len..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    Ok(out)
+}
+
+/// Implements `xrpl_mesh_status`: fetches the Challenger Mesh manifest and Mini-Jev router
+/// stats in parallel (non-fatal if one fails) and returns a structured fleet summary.
+pub async fn tool_mesh_status(args: &Value) -> Result<Value, String> {
+    let manifest_url = args
+        .get("manifest_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MANIFEST_URL);
+    let router_stats_url = args
+        .get("router_stats_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ROUTER_STATS_URL);
+
+    // Validate both URLs upfront so SSRF attempts are rejected immediately.
+    parse_and_validate_https_url(manifest_url)?;
+    parse_and_validate_https_url(router_stats_url)?;
+
+    let (manifest_res, router_res) = tokio::join!(
+        fetch_https_json(manifest_url, MESH_HTTP_TIMEOUT),
+        fetch_https_json(router_stats_url, MESH_HTTP_TIMEOUT),
+    );
+
+    if let (Err(m_err), Err(r_err)) = (&manifest_res, &router_res) {
+        return Err(format!(
+            "both mesh endpoints failed: manifest ({m_err}); router_stats ({r_err})"
+        ));
+    }
+
+    let mut relays_healthy: u64 = 0;
+    let mut relays_total: u64 = 0;
+    let mut total_clients: u64 = 0;
+    let mut total_proofs_served: u64 = 0;
+    let mut total_proof_cache_hits: u64 = 0;
+    let mut total_proof_hedged: u64 = 0;
+    let mut total_proof_peer_timeouts: u64 = 0;
+    let mut total_submit_preflight_rejected: u64 = 0;
+    let mut total_submit_hub_forwarded: u64 = 0;
+    let mut relays = Vec::new();
+    let mut manifest_error: Option<String> = None;
+
+    match manifest_res {
+        Ok(manifest) => {
+            if let Some(nodes) = manifest.get("nodes").and_then(Value::as_array) {
+                for n in nodes {
+                    relays_total += 1;
+                    let healthy = n.get("healthy").and_then(Value::as_bool).unwrap_or(false);
+                    if healthy {
+                        relays_healthy += 1;
+                    }
+                    let clients = n.get("clients").and_then(Value::as_u64).unwrap_or(0);
+                    let proofs_served = n.get("proofs_served").and_then(Value::as_u64).unwrap_or(0);
+                    let proof_cache_hits =
+                        n.get("proof_cache_hits").and_then(Value::as_u64).unwrap_or(0);
+                    let proof_coalesced =
+                        n.get("proof_coalesced").and_then(Value::as_u64).unwrap_or(0);
+                    let proof_hedged = n.get("proof_hedged").and_then(Value::as_u64).unwrap_or(0);
+                    let proof_peer_timeouts = n
+                        .get("proof_peer_timeouts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let submit_preflight_rejected = n
+                        .get("submit_preflight_rejected")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let submit_hub_forwarded = n
+                        .get("submit_hub_forwarded")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+
+                    total_clients = total_clients.saturating_add(clients);
+                    total_proofs_served = total_proofs_served.saturating_add(proofs_served);
+                    total_proof_cache_hits =
+                        total_proof_cache_hits.saturating_add(proof_cache_hits);
+                    total_proof_hedged = total_proof_hedged.saturating_add(proof_hedged);
+                    total_proof_peer_timeouts =
+                        total_proof_peer_timeouts.saturating_add(proof_peer_timeouts);
+                    total_submit_preflight_rejected = total_submit_preflight_rejected
+                        .saturating_add(submit_preflight_rejected);
+                    total_submit_hub_forwarded =
+                        total_submit_hub_forwarded.saturating_add(submit_hub_forwarded);
+
+                    relays.push(json!({
+                        "id": n.get("id"),
+                        "url": n.get("url"),
+                        "region": n.get("region"),
+                        "kind": n.get("kind"),
+                        "healthy": healthy,
+                        "peers": n.get("peers"),
+                        "clients": clients,
+                        "latest_ledger_seq": n.get("latest_ledger_seq"),
+                        "proofs_served": proofs_served,
+                        "proof_cache_hits": proof_cache_hits,
+                        "proof_coalesced": proof_coalesced,
+                        "proof_hedged": proof_hedged,
+                        "proof_peer_timeouts": proof_peer_timeouts,
+                        "submit_preflight_rejected": submit_preflight_rejected,
+                        "submit_hub_forwarded": submit_hub_forwarded,
+                        "rpc_telemetry": n.get("rpc_telemetry"),
+                    }));
+                }
+            }
+        }
+        Err(e) => {
+            manifest_error = Some(e);
+        }
+    }
+
+    let cache_hit_pct = if total_proofs_served > 0 {
+        ((total_proof_cache_hits as f64 / total_proofs_served as f64) * 10_000.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    let mut router_stats_error: Option<String> = None;
+    let router_bandit = match router_res {
+        Ok(stats) => json!({
+            "router": stats.get("router"),
+            "manifest_age_ms": stats.get("manifest_age_ms"),
+            "weights": stats.get("weights"),
+            "caller_region": stats.get("caller_region"),
+            "candidates": stats.get("candidates"),
+        }),
+        Err(e) => {
+            router_stats_error = Some(e);
+            Value::Null
+        }
+    };
+
+    Ok(json!({
+        "mesh_endpoint": MESH_WS_ENDPOINT,
+        "manifest_url": manifest_url,
+        "router_stats_url": router_stats_url,
+        "fleet_summary": {
+            "relays_healthy": relays_healthy,
+            "relays_total": relays_total,
+            "total_clients": total_clients,
+            "total_proofs_served": total_proofs_served,
+            "cache_hit_pct": cache_hit_pct,
+            "total_proof_hedged": total_proof_hedged,
+            "total_proof_peer_timeouts": total_proof_peer_timeouts,
+            "total_submit_preflight_rejected": total_submit_preflight_rejected,
+            "total_submit_hub_forwarded": total_submit_hub_forwarded,
+        },
+        "relays": relays,
+        "router_bandit": router_bandit,
+        "manifest_error": manifest_error,
+        "router_stats_error": router_stats_error,
+    }))
+}
+
+fn build_relay_health_url(base_or_url: &str) -> Result<String, String> {
+    let parsed = parse_and_validate_https_url(base_or_url)?;
+    let trimmed = base_or_url.trim().trim_end_matches('/');
+    if parsed.path_and_query == "/" || parsed.path_and_query.is_empty() {
+        Ok(format!("{trimmed}/health"))
+    } else if parsed.path_and_query.ends_with("/health") {
+        Ok(trimmed.to_owned())
+    } else {
+        Ok(format!("{trimmed}/health"))
+    }
+}
+
+fn summarize_relay_health(id: &str, region: Option<&str>, url: &str, res: Result<Value, String>) -> Value {
+    match res {
+        Ok(h) => json!({
+            "relay": id,
+            "region": region,
+            "url": url,
+            "ok": true,
+            "status": h.get("status"),
+            "peers": h.get("peers"),
+            "clients": h.get("clients"),
+            "max_clients": h.get("max_clients"),
+            "latest_ledger_seq": h.get("latest_ledger_seq"),
+            "proofs_served": h.get("proofs_served"),
+            "proof_cache_hits": h.get("proof_cache_hits"),
+            "proof_hedged": h.get("proof_hedged").unwrap_or(&json!(0)),
+            "submit_preflight_rejected": h.get("submit_preflight_rejected").unwrap_or(&json!(0)),
+            "rpc_telemetry": h.get("rpc_telemetry"),
+            "raw": h,
+        }),
+        Err(err) => json!({
+            "relay": id,
+            "region": region,
+            "url": url,
+            "ok": false,
+            "error": err,
+        }),
+    }
+}
+
+/// Implements `xrpl_mesh_relay_health`: fetches `/health` from one of the 5 core relays,
+/// all 5 in parallel (`"all"`), or an SSRF-validated custom `https://` relay URL.
+pub async fn tool_mesh_relay_health(args: &Value) -> Result<Value, String> {
+    let relay = args
+        .get("relay")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "missing required parameter `relay` (\"eu\", \"us-east\", \"us-west\", \"apac\", \"gcc\", \"all\", or https:// URL)".to_owned()
+        })?;
+
+    if relay.eq_ignore_ascii_case("all") {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, &(key, id, region, base_url)) in CORE_RELAYS.iter().enumerate() {
+            let health_url = format!("{base_url}/health");
+            set.spawn(async move {
+                let res = fetch_https_json(&health_url, MESH_HTTP_TIMEOUT).await;
+                (idx, key, id, region, health_url, res)
+            });
+        }
+        let mut collected = Vec::with_capacity(CORE_RELAYS.len());
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                collected.push(item);
+            }
+        }
+        collected.sort_by_key(|(idx, _, _, _, _, _)| *idx);
+        let relays: Vec<Value> = collected
+            .into_iter()
+            .map(|(_, _key, id, region, health_url, res)| {
+                summarize_relay_health(id, Some(region), &health_url, res)
+            })
+            .collect();
+        let healthy = relays
+            .iter()
+            .filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+            .count();
+        return Ok(json!({
+            "relay": "all",
+            "relays_healthy": healthy,
+            "relays_total": relays.len(),
+            "relays": relays,
+        }));
+    }
+
+    if let Some(&(_key, id, region, base_url)) = CORE_RELAYS
+        .iter()
+        .find(|&&(k, id, _, _)| relay.eq_ignore_ascii_case(k) || relay.eq_ignore_ascii_case(id))
+    {
+        let health_url = format!("{base_url}/health");
+        let res = fetch_https_json(&health_url, MESH_HTTP_TIMEOUT).await;
+        return Ok(summarize_relay_health(id, Some(region), &health_url, res));
+    }
+
+    // Custom URL path: strictly validate https:// and block SSRF targets.
+    let health_url = build_relay_health_url(relay)?;
+    let res = fetch_https_json(&health_url, MESH_HTTP_TIMEOUT).await;
+    Ok(summarize_relay_health(relay, None, &health_url, res))
+}
+
+/// Implements `xrpl_mesh_join_guide`: returns ready-to-run commands for installing
+/// `challenger-light`, joining the Challenger Mesh, running the 1-click Docker relay
+/// installer, self-registering via API, and using the unified TUI hotkeys.
+#[must_use]
+pub fn tool_mesh_join_guide(args: &Value) -> Value {
+    let platform = args
+        .get("platform")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "macos" | "linux" | "docker"))
+        .unwrap_or_else(|| "linux".to_owned());
+
+    let domain = args
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("relay.yourdomain.com");
+
+    let region = args
+        .get("region")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("eu-central");
+
+    let light_install =
+        "cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client --force && challenger-light";
+    let join_mesh_cmd = format!(
+        "challenger-light --join-mesh --mesh-listen 0.0.0.0:8080 --mesh-url https://{domain}"
+    );
+    let docker_installer =
+        format!("curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- {domain}");
+
+    let platform_notes = match platform.as_str() {
+        "macos" => "Install Rust via `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` if needed, then run `challenger-light`. Press `r` inside the TUI at any time to toggle live mesh relay sharing.",
+        "docker" => "Run the 1-click Docker relay installer on any VPS with ports 80/443 open (automatic Caddy TLS + systemd/Docker health checks + auto-registration into network.json).",
+        _ => "Install Rust (`rustup`) or use the 1-click Docker relay installer on Ubuntu/Debian. For local desktop/laptop usage, run `challenger-light` and press `r` to toggle mesh relay mode live.",
+    };
+
+    json!({
+        "platform": platform,
+        "domain": domain,
+        "region": region,
+        "mesh_endpoint": MESH_WS_ENDPOINT,
+        "platform_notes": platform_notes,
+        "challenger_light": {
+            "install_and_launch": light_install,
+            "join_mesh_command": join_mesh_cmd,
+            "live_tui_toggle": "Press `r` inside the `challenger-light` TUI to toggle built-in mesh relay mode on/off live without restarting."
+        },
+        "docker_relay_installer": {
+            "one_click_command": docker_installer,
+            "requirements": "Public HTTPS domain pointing to your server with ports 80 and 443 open (Caddy handles TLS automatically)."
+        },
+        "self_registration_api": {
+            "endpoint": "POST https://challenger.lukejudges.com/api/mesh/register",
+            "method": "POST",
+            "content_type": "application/json",
+            "description": "Ed25519-signed operator self-registration into the live `challenger-network-v1` directory. Probed automatically every 15s and routed by Mini-Jev once healthy.",
+            "example_payload": {
+                "id": format!("{region}-community-relay"),
+                "url": format!("https://{domain}"),
+                "region": region,
+                "kind": "relay",
+                "pub_key_hex": "<64-hex-char Ed25519 public key>",
+                "timestamp": "<unix_secs>",
+                "sig_hex": "<128-hex-char Ed25519 signature>"
+            }
+        },
+        "tui_hotkeys": {
+            "g": "Node Arcade — Chain Runner (Snake), Mempool Drop (Tetris), Quorum Breaker (Breakout), Sybil Invaders (Space Invaders)",
+            "r": "Live Relay toggle on `challenger-light` (enable/disable built-in --join-mesh relay)",
+            "m": "Mesh Relay Fleet panel on `challenger tui`",
+            "t": "Cycle TUI Themes",
+            "s": "Scope / Stats view",
+            "u": "UNL Validators panel",
+            "n": "Peers / Network overlay panel",
+            "l": "Logs / Board view",
+            "p": "Pause / Resume live stream",
+            "?": "Help overlay",
+            "q": "Quit"
+        }
+    })
+}
+
+/// Implements `xrpl_submit_preflight`: key-free local + optional live-RPC pre-flight
+/// validation of a hex-encoded signed canonical XRPL `tx_blob`. Never broadcasts!
+pub async fn tool_submit_preflight(
+    rpc: Option<&RpcClient>,
+    args: &Value,
+) -> Result<Value, String> {
+    let tx_blob = args
+        .get("tx_blob")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required parameter `tx_blob` (hex-encoded signed XRPL transaction)".to_owned())?;
+
+    let trimmed = tx_blob.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TX_BLOB_BYTES * 2 {
+        return Ok(preflight_result(
+            false,
+            "temMALFORMED",
+            -299,
+            "tx_blob is empty or exceeds the 7 KB size limit.",
+            None,
+            None,
+            None,
+            None,
+            None,
+            json!({
+                "hex_decoded": false,
+                "canonical_stobject": false,
+                "signature_valid": false,
+                "rpc_checked": false,
+            }),
+        ));
+    }
+
+    let Ok(raw_tx) = hex::decode(trimmed) else {
+        return Ok(preflight_result(
+            false,
+            "temMALFORMED",
+            -299,
+            "Malformed hex tx_blob.",
+            None,
+            None,
+            None,
+            None,
+            None,
+            json!({
+                "hex_decoded": false,
+                "canonical_stobject": false,
+                "signature_valid": false,
+                "rpc_checked": false,
+            }),
+        ));
+    };
+
+    let tx_obj = match deserialize(&raw_tx) {
+        Ok(obj) => obj,
+        Err(e) => {
+            return Ok(preflight_result(
+                false,
+                "temMALFORMED",
+                -299,
+                &format!("Invalid canonical XRPL transaction: {e}"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                json!({
+                    "hex_decoded": true,
+                    "canonical_stobject": false,
+                    "signature_valid": false,
+                    "rpc_checked": false,
+                }),
+            ));
+        }
+    };
+
+    let tx_hash = hex::encode_upper(sha512_half_prefixed(
+        HashPrefix::TransactionId,
+        &[&raw_tx],
+    ));
+    let tx_type = tx_obj
+        .get_u16(&sf::TRANSACTION_TYPE)
+        .and_then(TransactionType::from_u16)
+        .map(|t| t.name().to_owned());
+    let sequence = tx_obj.get_u32(&sf::SEQUENCE);
+    let ticket_sequence = tx_obj.get_u32(&sf::TICKET_SEQUENCE);
+    let last_ledger_seq = tx_obj.get_u32(&sf::LAST_LEDGER_SEQUENCE);
+
+    let Some(account_id) = tx_obj.get_account(&sf::ACCOUNT) else {
+        return Ok(preflight_result(
+            false,
+            "temMALFORMED",
+            -299,
+            "Transaction missing required Account field.",
+            Some(tx_hash),
+            tx_type,
+            None,
+            None,
+            sequence,
+            json!({
+                "hex_decoded": true,
+                "canonical_stobject": true,
+                "signature_valid": false,
+                "rpc_checked": false,
+            }),
+        ));
+    };
+    let account_str = account_id.to_base58();
+
+    let Some(fee_amt) = tx_obj.get_amount(&sf::FEE) else {
+        return Ok(preflight_result(
+            false,
+            "temMALFORMED",
+            -299,
+            "Transaction missing required Fee field.",
+            Some(tx_hash),
+            tx_type,
+            Some(account_str),
+            None,
+            sequence,
+            json!({
+                "hex_decoded": true,
+                "canonical_stobject": true,
+                "signature_valid": false,
+                "rpc_checked": false,
+            }),
+        ));
+    };
+
+    let fee_drops = match fee_amt {
+        STAmount::Xrp {
+            drops,
+            negative: false,
+        } => drops,
+        _ => {
+            return Ok(preflight_result(
+                false,
+                "temBAD_FEE",
+                -295,
+                "Invalid fee, negative or not XRP.",
+                Some(tx_hash),
+                tx_type,
+                Some(account_str),
+                None,
+                sequence,
+                json!({
+                    "hex_decoded": true,
+                    "canonical_stobject": true,
+                    "signature_valid": false,
+                    "rpc_checked": false,
+                }),
+            ));
+        }
+    };
+
+    // Signature verification (single-sig via xrpl_codec::sign::verify_transaction_signature,
+    // or non-empty Signers array for multi-sig).
+    let sig_mode: &str;
+    if let Some(sig) = tx_obj.get_vl(&sf::TXN_SIGNATURE) {
+        sig_mode = "single_sig";
+        let sig_invalid_msg = if sig.is_empty() || sig.len() > 72 {
+            Some("Malformed: Invalid TxnSignature length.")
+        } else if let Some(pk) = tx_obj.get_vl(&sf::SIGNING_PUB_KEY) {
+            if pk.len() != 33 {
+                Some("Malformed: Invalid SigningPubKey length (expected 33 bytes).")
+            } else {
+                match verify_transaction_signature(&tx_obj) {
+                    Ok(true) => None,
+                    Ok(false) | Err(_) => Some("Malformed: Bad signature."),
+                }
+            }
+        } else {
+            Some("Malformed: Missing SigningPubKey for single-signed transaction.")
+        };
+
+        if let Some(msg) = sig_invalid_msg {
+            return Ok(preflight_result(
+                false,
+                "temBAD_SIGNATURE",
+                -282,
+                msg,
+                Some(tx_hash),
+                tx_type,
+                Some(account_str),
+                Some(fee_drops),
+                sequence,
+                json!({
+                    "hex_decoded": true,
+                    "canonical_stobject": true,
+                    "signature_mode": sig_mode,
+                    "signature_valid": false,
+                    "rpc_checked": false,
+                }),
+            ));
+        }
+    } else if let Some(signers) = tx_obj.get_array(&sf::SIGNERS) {
+        sig_mode = "multi_sig";
+        if signers.is_empty() {
+            return Ok(preflight_result(
+                false,
+                "temBAD_SIGNATURE",
+                -282,
+                "Malformed: Multi-sign transaction has empty Signers array.",
+                Some(tx_hash),
+                tx_type,
+                Some(account_str),
+                Some(fee_drops),
+                sequence,
+                json!({
+                    "hex_decoded": true,
+                    "canonical_stobject": true,
+                    "signature_mode": sig_mode,
+                    "signature_valid": false,
+                    "rpc_checked": false,
+                }),
+            ));
+        }
+    } else {
+        return Ok(preflight_result(
+            false,
+            "temBAD_SIGNATURE",
+            -282,
+            "Unsigned transaction rejected (missing TxnSignature and Signers).",
+            Some(tx_hash),
+            tx_type,
+            Some(account_str),
+            Some(fee_drops),
+            sequence,
+            json!({
+                "hex_decoded": true,
+                "canonical_stobject": true,
+                "signature_mode": "unsigned",
+                "signature_valid": false,
+                "rpc_checked": false,
+            }),
+        ));
+    }
+
+    // Optional live RPC contextual checks (gracefully skipped if RPC is unavailable).
+    let mut rpc_checked = false;
+    let mut open_ledger_fee: u64 = DEFAULT_MIN_FEE_DROPS;
+    let mut validated_seq: Option<u64> = None;
+    let mut acct_seq: Option<u32> = None;
+    let mut acct_balance_drops: Option<u64> = None;
+
+    if let Some(client) = rpc {
+        let (fee_res, ledger_res, acct_res) = tokio::join!(
+            client.call("fee", json!({})),
+            client.call("ledger_closed", json!({})),
+            client.call(
+                "account_info",
+                json!({ "account": account_str, "ledger_index": "validated" })
+            ),
+        );
+
+        if let Ok(f) = fee_res {
+            rpc_checked = true;
+            if let Some(olf) = f
+                .pointer("/drops/open_ledger_fee")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                open_ledger_fee = olf.max(DEFAULT_MIN_FEE_DROPS);
+            }
+        }
+        if let Ok(l) = ledger_res {
+            rpc_checked = true;
+            validated_seq = l.get("ledger_index").and_then(Value::as_u64);
+        }
+        if let Ok(a) = acct_res {
+            rpc_checked = true;
+            if let Some(ad) = a.get("account_data") {
+                acct_seq = ad
+                    .get("Sequence")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                acct_balance_drops = ad
+                    .get("Balance")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok());
+            }
+        }
+    }
+
+    let checks = json!({
+        "hex_decoded": true,
+        "canonical_stobject": true,
+        "signature_mode": sig_mode,
+        "signature_valid": true,
+        "rpc_checked": rpc_checked,
+        "open_ledger_fee_drops": open_ledger_fee,
+        "validated_ledger_seq": validated_seq,
+        "account_sequence": acct_seq,
+        "account_balance_drops": acct_balance_drops,
+        "ticket_sequence": ticket_sequence,
+        "last_ledger_sequence": last_ledger_seq,
+    });
+
+    // 1. Fee >= open_ledger_fee (always enforce at least DEFAULT_MIN_FEE_DROPS = 10).
+    if fee_drops < open_ledger_fee {
+        return Ok(preflight_result(
+            false,
+            "telINSUF_FEE_P",
+            -394,
+            &format!("Fee of {fee_drops} drops is below minimum required {open_ledger_fee} drops."),
+            Some(tx_hash),
+            tx_type,
+            Some(account_str),
+            Some(fee_drops),
+            sequence,
+            checks,
+        ));
+    }
+
+    // 2. LastLedgerSequence >= validated_seq
+    if let (Some(lls), Some(vseq)) = (last_ledger_seq, validated_seq) {
+        if u64::from(lls) < vseq {
+            return Ok(preflight_result(
+                false,
+                "tefMAX_LEDGER",
+                -187,
+                &format!("LastLedgerSequence {lls} is less than latest validated ledger {vseq}."),
+                Some(tx_hash),
+                tx_type,
+                Some(account_str),
+                Some(fee_drops),
+                sequence,
+                checks,
+            ));
+        }
+    }
+
+    // 3. Sequence vs AccountRoot.Sequence (bypassed when TicketSequence is present or Sequence == 0).
+    if ticket_sequence.is_none() {
+        if let (Some(seq), Some(live_seq)) = (sequence, acct_seq) {
+            if seq > 0 {
+                if seq < live_seq {
+                    return Ok(preflight_result(
+                        false,
+                        "tefPAST_SEQ",
+                        -190,
+                        &format!("Sequence {seq} has already passed (account sequence is {live_seq})."),
+                        Some(tx_hash),
+                        tx_type,
+                        Some(account_str),
+                        Some(fee_drops),
+                        sequence,
+                        checks,
+                    ));
+                }
+                if seq > live_seq.saturating_add(MAX_PRE_SEQ_GAP) {
+                    return Ok(preflight_result(
+                        false,
+                        "terPRE_SEQ",
+                        -92,
+                        &format!("Sequence {seq} is too far ahead of account sequence {live_seq}."),
+                        Some(tx_hash),
+                        tx_type,
+                        Some(account_str),
+                        Some(fee_drops),
+                        sequence,
+                        checks,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 4. XRP Payment balance check.
+    if tx_obj.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Payment as u16) {
+        if let (
+            Some(STAmount::Xrp {
+                drops: amt_drops,
+                negative: false,
+            }),
+            Some(balance),
+        ) = (tx_obj.get_amount(&sf::AMOUNT), acct_balance_drops)
+        {
+            let needed = fee_drops.saturating_add(amt_drops);
+            if balance < needed {
+                return Ok(preflight_result(
+                    false,
+                    "tecUNFUNDED_PAYMENT",
+                    104,
+                    &format!(
+                        "Insufficient XRP balance ({balance} drops) for payment of {amt_drops} drops plus {fee_drops} drops fee."
+                    ),
+                    Some(tx_hash),
+                    tx_type,
+                    Some(account_str),
+                    Some(fee_drops),
+                    sequence,
+                    checks,
+                ));
+            }
+        }
+    }
+
+    Ok(preflight_result(
+        true,
+        "tesSUCCESS",
+        0,
+        if rpc_checked {
+            "Transaction passed local cryptographic and live-RPC pre-flight validation (not broadcast)."
+        } else {
+            "Transaction passed local cryptographic pre-flight validation (live RPC checks skipped; not broadcast)."
+        },
+        Some(tx_hash),
+        tx_type,
+        Some(account_str),
+        Some(fee_drops),
+        sequence,
+        checks,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_result(
+    valid: bool,
+    engine_result: &str,
+    engine_result_code: i32,
+    engine_result_message: &str,
+    tx_hash: Option<String>,
+    tx_type: Option<String>,
+    account: Option<String>,
+    fee_drops: Option<u64>,
+    sequence: Option<u32>,
+    checks: Value,
+) -> Value {
+    json!({
+        "valid": valid,
+        "broadcast": false,
+        "engine_result": engine_result,
+        "engine_result_code": engine_result_code,
+        "engine_result_message": engine_result_message,
+        "tx_hash": tx_hash,
+        "tx_type": tx_type,
+        "account": account,
+        "fee_drops": fee_drops,
+        "sequence": sequence,
+        "checks": checks,
+    })
+}

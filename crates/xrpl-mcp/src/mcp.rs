@@ -150,6 +150,12 @@ impl McpServer {
             "xrpl_pay_resolve" => self.tool_pay_resolve(args).await,
             "xrpl_pay_directory" => self.tool_pay_directory(args).await,
             "xrpl_pay_prepare" => self.tool_pay_prepare(args).await,
+            "xrpl_mesh_status" => crate::mesh::tool_mesh_status(args).await,
+            "xrpl_mesh_relay_health" => crate::mesh::tool_mesh_relay_health(args).await,
+            "xrpl_mesh_join_guide" => Ok(crate::mesh::tool_mesh_join_guide(args)),
+            "xrpl_submit_preflight" => {
+                crate::mesh::tool_submit_preflight(self.rpc.as_ref(), args).await
+            }
             _ => Err(format!("unknown tool `{name}`")),
         }
     }
@@ -835,7 +841,7 @@ impl McpServer {
     }
 }
 
-/// Returns the JSON Schema definitions for all 10 AI-native Challenger MCP tools.
+/// Returns the JSON Schema definitions for all 19 AI-native Challenger MCP tools.
 #[must_use]
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -1099,6 +1105,101 @@ pub fn tool_definitions() -> Vec<Value> {
                     "memo": { "type": "string", "description": "Optional UTF-8 note (max 256 bytes)." }
                 },
                 "required": ["from_account", "to_handle", "amount_xrp"]
+            }
+        }),
+        json!({
+            "name": "xrpl_mesh_status",
+            "description": "Fetch live Challenger Mesh fleet telemetry from network.json and Mini-Jev contextual-bandit router stats, returning aggregate health, client/proof/cache/hedge metrics, per-relay breakdown, and ranked routing candidates.",
+            "annotations": {
+                "title": "Check Challenger Mesh Fleet Status",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_url": {
+                        "type": "string",
+                        "description": "Optional override for network.json manifest URL (default: https://challenger.lukejudges.com/network.json)."
+                    },
+                    "router_stats_url": {
+                        "type": "string",
+                        "description": "Optional override for Mini-Jev router stats URL (default: https://mesh.lukejudges.com/router/stats)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "xrpl_mesh_relay_health",
+            "description": "Probe live /health telemetry from a Challenger Mesh core relay (eu, us-east, us-west, apac, gcc), all 5 core relays in parallel ('all'), or an SSRF-validated public https:// relay URL.",
+            "annotations": {
+                "title": "Probe Challenger Mesh Relay Health",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "relay": {
+                        "type": "string",
+                        "description": "Target relay key ('eu', 'us-east', 'us-west', 'apac', 'gcc', 'all') or a public https:// relay URL."
+                    }
+                },
+                "required": ["relay"]
+            }
+        }),
+        json!({
+            "name": "xrpl_mesh_join_guide",
+            "description": "Generate ready-to-run commands to install challenger-light, join the Challenger Mesh (--join-mesh or live 'r' TUI toggle), deploy a 1-click Docker relay, self-register via API, and use unified Challenger TUI hotkeys.",
+            "annotations": {
+                "title": "Get Challenger Mesh Join Guide",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "platform": {
+                        "type": "string",
+                        "enum": ["macos", "linux", "docker"],
+                        "description": "Target platform ('macos', 'linux', or 'docker')."
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "Optional public HTTPS domain for your relay (e.g. relay.example.com)."
+                    },
+                    "region": {
+                        "type": "string",
+                        "description": "Optional region label (e.g. eu-central, us-east, ap-southeast)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "xrpl_submit_preflight",
+            "description": "Key-free pre-flight validator for a hex-encoded signed canonical XRPL tx_blob. Verifies canonical encoding, Ed25519/secp256k1 TxnSignature (or non-empty Signers), and live fee/LastLedgerSequence/Sequence/XRP balance checks without ever broadcasting.",
+            "annotations": {
+                "title": "Pre-Flight Validate Signed XRPL Transaction",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tx_blob": {
+                        "type": "string",
+                        "description": "Hex-encoded signed canonical XRPL transaction (max 7 KB)."
+                    }
+                },
+                "required": ["tx_blob"]
             }
         }),
     ]

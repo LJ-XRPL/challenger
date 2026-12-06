@@ -18,6 +18,7 @@ pq = ["xrpl-crypto/pq", "xrpl-codec/pq", "xrpl-tx-engine/pq"]
 
 [dependencies]
 hex = { workspace = true }
+openssl = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

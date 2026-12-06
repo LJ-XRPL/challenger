@@ -9,6 +9,7 @@
 
 pub mod http;
 pub mod mcp;
+pub mod mesh;
 pub mod rpc_client;
 pub mod sandbox;
 
@@ -52,7 +53,7 @@ mod tests {
             .await
             .expect("tools/list returns response");
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 15);
+        assert_eq!(list.len(), 19);
         assert!(list.iter().any(|t| t["name"] == "xrpl_simulate_tx"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_sandbox_exec"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_prepare_tx"));
@@ -61,6 +62,10 @@ mod tests {
         assert!(list.iter().any(|t| t["name"] == "xrpl_pay_resolve"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_pay_directory"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_pay_prepare"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_mesh_status"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_mesh_relay_health"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_mesh_join_guide"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_submit_preflight"));
     }
 
     #[test]
@@ -155,14 +160,13 @@ mod tests {
     fn openapi_spec_lists_all_tools() {
         let spec = build_openapi_spec("https://challenger.lukejudges.com");
         assert_eq!(spec["openapi"], "3.1.0");
-        assert!(spec["paths"]
-            .as_object()
-            .unwrap()
-            .contains_key("/tools/xrpl_simulate_tx"));
-        assert!(spec["paths"]
-            .as_object()
-            .unwrap()
-            .contains_key("/tools/xrpl_sandbox_create"));
+        let paths = spec["paths"].as_object().unwrap();
+        assert!(paths.contains_key("/tools/xrpl_simulate_tx"));
+        assert!(paths.contains_key("/tools/xrpl_sandbox_create"));
+        assert!(paths.contains_key("/tools/xrpl_mesh_status"));
+        assert!(paths.contains_key("/tools/xrpl_mesh_relay_health"));
+        assert!(paths.contains_key("/tools/xrpl_mesh_join_guide"));
+        assert!(paths.contains_key("/tools/xrpl_submit_preflight"));
     }
 
     #[test]
@@ -699,5 +703,145 @@ mod tests {
         assert!(r_dup_ct.starts_with("HTTP/1.1 400"), "{r_dup_ct}");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mesh_join_guide_returns_commands_and_tui_hotkeys() {
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+        let res = srv
+            .call_tool(
+                "xrpl_mesh_join_guide",
+                &json!({
+                    "platform": "macos",
+                    "domain": "relay.example.com",
+                    "region": "us-west"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["platform"], "macos");
+        assert_eq!(res["domain"], "relay.example.com");
+        assert_eq!(res["region"], "us-west");
+        assert!(res["challenger_light"]["install_and_launch"]
+            .as_str()
+            .unwrap()
+            .contains("xrpl-light-client"));
+        assert!(res["challenger_light"]["join_mesh_command"]
+            .as_str()
+            .unwrap()
+            .contains("--mesh-url https://relay.example.com"));
+        assert!(res["docker_relay_installer"]["one_click_command"]
+            .as_str()
+            .unwrap()
+            .contains("install-relay.sh"));
+        assert_eq!(
+            res["self_registration_api"]["endpoint"],
+            "POST https://challenger.lukejudges.com/api/mesh/register"
+        );
+        let hotkeys = res["tui_hotkeys"].as_object().unwrap();
+        for key in ["g", "r", "m", "t", "s", "u", "n", "l", "p", "?", "q"] {
+            assert!(hotkeys.contains_key(key), "missing hotkey `{key}`");
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_relay_health_blocks_ssrf_targets() {
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+        let blocked = [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080/health",
+            "https://127.0.0.1/health",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/health",
+            "https://192.168.1.1/health",
+            "https://172.16.0.1/health",
+            "https://localhost/health",
+            "https://[::1]/health",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "http://light.lukejudges.com/health",
+        ];
+        for target in blocked {
+            let err = srv
+                .call_tool("xrpl_mesh_relay_health", &json!({ "relay": target }))
+                .await
+                .expect_err(&format!("expected SSRF rejection for `{target}`"));
+            assert!(
+                err.contains("SSRF") || err.contains("https://"),
+                "unexpected error for `{target}`: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_preflight_validates_signed_tx_and_rejects_bad_sig_and_malformed_hex() {
+        use xrpl_codec::field::sf;
+        use xrpl_codec::ser::serialize;
+        use xrpl_codec::sign::sign_transaction;
+        use xrpl_codec::{STAmount, STObject, TransactionType};
+        use xrpl_crypto::{KeyType, Seed};
+
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+
+        // 1. Malformed hex -> temMALFORMED
+        let malformed = srv
+            .call_tool("xrpl_submit_preflight", &json!({ "tx_blob": "not-hex!!" }))
+            .await
+            .unwrap();
+        assert_eq!(malformed["valid"], false);
+        assert_eq!(malformed["engine_result"], "temMALFORMED");
+        assert_eq!(malformed["engine_result_code"], -299);
+        assert_eq!(malformed["broadcast"], false);
+
+        // Build a valid Ed25519-signed Payment transaction
+        let seed = Seed::from_bytes([0x42u8; 16]);
+        let sk = seed.derive_secret_key(KeyType::Ed25519).unwrap();
+        let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let sender = pk.account_id();
+        let dest = AccountId::from_base58(BOB).unwrap();
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, sender).unwrap();
+        tx.set_account(sf::DESTINATION, dest).unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        sign_transaction(&mut tx, &pk, &sk).unwrap();
+
+        let valid_blob = hex::encode_upper(serialize(&tx).unwrap());
+
+        // 2. Valid signed tx (offline, rpc_checked == false) -> valid == true, tesSUCCESS
+        let ok = srv
+            .call_tool("xrpl_submit_preflight", &json!({ "tx_blob": valid_blob }))
+            .await
+            .unwrap();
+        assert_eq!(ok["valid"], true, "{ok}");
+        assert_eq!(ok["engine_result"], "tesSUCCESS");
+        assert_eq!(ok["engine_result_code"], 0);
+        assert_eq!(ok["tx_type"], "Payment");
+        assert_eq!(ok["account"], sender.to_base58());
+        assert_eq!(ok["fee_drops"], 12);
+        assert_eq!(ok["sequence"], 1);
+        assert_eq!(ok["checks"]["signature_valid"], true);
+        assert_eq!(ok["checks"]["rpc_checked"], false);
+        assert_eq!(ok["tx_hash"].as_str().unwrap().len(), 64);
+
+        // 3. Corrupted signature -> temBAD_SIGNATURE (-282)
+        let mut bad_tx = tx.clone();
+        let mut sig = bad_tx.get_vl(&sf::TXN_SIGNATURE).unwrap().to_vec();
+        sig[0] ^= 0xFF;
+        bad_tx.set_vl(sf::TXN_SIGNATURE, sig).unwrap();
+        let bad_blob = hex::encode_upper(serialize(&bad_tx).unwrap());
+
+        let bad = srv
+            .call_tool("xrpl_submit_preflight", &json!({ "tx_blob": bad_blob }))
+            .await
+            .unwrap();
+        assert_eq!(bad["valid"], false);
+        assert_eq!(bad["engine_result"], "temBAD_SIGNATURE");
+        assert_eq!(bad["engine_result_code"], -282);
+        assert_eq!(bad["checks"]["signature_valid"], false);
     }
 }

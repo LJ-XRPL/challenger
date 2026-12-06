@@ -61,7 +61,7 @@ Connect **Claude.ai**, **Claude Desktop**, **ChatGPT Connectors / Custom GPTs**,
   cargo install --git https://github.com/LJ-XRPL/challenger xrpl-mcp
   challenger-mcp --stdio --rpc http://127.0.0.1:5005
   ```
-* **10 AI-native tools:** verified reads (`xrpl_network_status`, `xrpl_account_summary`, `xrpl_orderbook`, `xrpl_explain_tx`), in-process Rust dry-run simulation (`xrpl_simulate_tx`), ephemeral live-Mainnet-fork sandboxes (`xrpl_sandbox_create` / `exec` / `inspect` / `drop`), and key-free signing handoff (`xrpl_prepare_tx`). See **[docs/AI_MCP.md](docs/AI_MCP.md)** and [`deploy/mcp/`](deploy/mcp).
+* **19 AI-native tools:** verified reads (`xrpl_network_status`, `xrpl_account_summary`, `xrpl_orderbook`, `xrpl_explain_tx`, `xrpl_ledger`, `xrpl_ledger_entry`), in-process Rust dry-run simulation (`xrpl_simulate_tx`), ephemeral live-Mainnet-fork sandboxes (`xrpl_sandbox_create` / `exec` / `inspect` / `drop`), key-free signing handoff & pre-flight validation (`xrpl_prepare_tx`, `xrpl_submit_preflight`), Challenger Pay (`xrpl_pay_resolve`, `xrpl_pay_directory`, `xrpl_pay_prepare`), and live Challenger Mesh fleet & relay tools (`xrpl_mesh_status`, `xrpl_mesh_relay_health`, `xrpl_mesh_join_guide`). See **[docs/AI_MCP.md](docs/AI_MCP.md)** and [`deploy/mcp/`](deploy/mcp).
 
 ## Matched 8-Core Benchmarks (Challenger vs `xrpld` vs `xahaud` vs `Clio`)
 
