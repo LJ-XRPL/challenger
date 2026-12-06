@@ -4,6 +4,7 @@
 //! verifies the signed UNL, live `VAL\0` validator signatures, 80% UNL quorum, `LWR\0`
 //! ledger headers, and 16-way SHAMap Merkle proofs locally in [`xrpl_light_core::LightVerifier`].
 
+mod mesh_relay;
 mod pay_cli;
 mod stateless;
 mod stateless_exec;
@@ -138,6 +139,7 @@ struct CliConfig {
     upgrade: bool,
     wallet_ws: Option<SocketAddr>,
     wallet_ws_allow_any_origin: bool,
+    mesh: mesh_relay::MeshConfig,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -167,6 +169,7 @@ where
     let mut upgrade = false;
     let mut wallet_ws: Option<SocketAddr> = None;
     let mut wallet_ws_allow_any_origin = false;
+    let mut mesh = mesh_relay::MeshConfig::default();
 
     let mut args = iter.into_iter().peekable();
     while let Some(raw_arg) = args.next() {
@@ -184,6 +187,10 @@ OPTIONS:
   --rpc <ADDR>             Local JSON-RPC bind address (default: 127.0.0.1:5005)
   --wallet-ws [ADDR]       Enable rippled-compatible WebSocket server for wallets (default: 127.0.0.1:6006)
   --wallet-ws-allow-any-origin  Allow non-loopback/web Origin & Host headers on --wallet-ws (e.g. behind Tailscale Serve)
+  --join-mesh              Serve public mesh relay endpoints (/health, /ready, /rpc HTTP+WS) from this node
+  --mesh-listen <ADDR>     Bind address for the public mesh relay server (default: 0.0.0.0:8080)
+  --mesh-url <HTTPS_URL>   Public HTTPS origin (e.g. https://my-node.example.com) to auto-register every 60s
+  --mesh-region <REGION>   Optional region tag (e.g. eu-central, us-east, apac, gcc; auto-detected if omitted)
   --network <NET>          mainnet | testnet | devnet (default: mainnet)
   --peer <HOST:PORT>       XRPL hub to dial directly over TLS (repeatable)
   --unl-url <URL>          Override signed UNL publisher URL
@@ -236,6 +243,32 @@ OPTIONS:
             }
             "--wallet-ws-allow-any-origin" => {
                 wallet_ws_allow_any_origin = true;
+            }
+            "--join-mesh" => {
+                mesh.enabled = true;
+            }
+            "--mesh-listen" => {
+                let v = args.next().ok_or("--mesh-listen requires host:port")?;
+                let v = v.as_ref();
+                mesh.listen = v
+                    .parse()
+                    .map_err(|e| format!("invalid --mesh-listen '{v}': {e}"))?;
+            }
+            "--mesh-url" => {
+                let v = args.next().ok_or("--mesh-url requires an https:// URL")?;
+                let trimmed = v.as_ref().trim();
+                if trimmed.is_empty() {
+                    return Err("--mesh-url cannot be empty".to_owned());
+                }
+                mesh.public_url = Some(trimmed.to_owned());
+            }
+            "--mesh-region" => {
+                let v = args.next().ok_or("--mesh-region requires a region tag")?;
+                let trimmed = v.as_ref().trim();
+                if trimmed.is_empty() {
+                    return Err("--mesh-region cannot be empty".to_owned());
+                }
+                mesh.region = Some(trimmed.to_owned());
             }
             "--network" => {
                 let v = args.next().ok_or("--network requires a value")?;
@@ -367,6 +400,7 @@ OPTIONS:
         upgrade,
         wallet_ws,
         wallet_ws_allow_any_origin,
+        mesh,
     })
 }
 
@@ -647,6 +681,7 @@ struct ClientState {
     account_objects_sem: tokio::sync::Semaphore,
     object_proof_sem: tokio::sync::Semaphore,
     recent_submits: Mutex<HashMap<[u8; 32], Instant>>,
+    mesh_metrics: Arc<mesh_relay::MeshMetrics>,
 }
 
 #[derive(Deserialize)]
@@ -749,6 +784,7 @@ async fn main() {
 
     let (ledger_tx, _) = tokio::sync::broadcast::channel(64);
     let (account_objects_sem, object_proof_sem) = wallet_ws::new_wallet_semaphores();
+    let mesh_metrics = Arc::new(mesh_relay::MeshMetrics::from_config(&config.mesh));
     let state = Arc::new(ClientState {
         config: config.clone(),
         overlay,
@@ -770,6 +806,7 @@ async fn main() {
         account_objects_sem,
         object_proof_sem,
         recent_submits: Mutex::new(HashMap::new()),
+        mesh_metrics,
     });
 
     // Fetch and cryptographically verify the signed UNL locally.
@@ -841,6 +878,19 @@ async fn main() {
         tui::spawn_leaderboard_loop(Arc::clone(&state), identity.clone(), Arc::clone(&lb_snap));
     }
 
+    if config.mesh.enabled {
+        if let Err(e) = mesh_relay::spawn_mesh_relay(
+            Arc::clone(&state),
+            Arc::clone(&state.mesh_metrics),
+            identity.callsign.clone(),
+        )
+        .await
+        {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+
     if use_tui {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -869,6 +919,14 @@ async fn main() {
     if let Some(ws_addr) = config.wallet_ws {
         println!(
             "  Wallet WS:  ws://{ws_addr}  (rippled-compatible WebSocket for Xaman / Crossmark / GemWallet / xrpl.js)\n"
+        );
+    }
+    if config.mesh.enabled {
+        println!(
+            "  Mesh Relay: http://{}  (GET /health, /ready, /rpc WS; POST / or /rpc; public_url={}, region={})\n",
+            config.mesh.listen,
+            config.mesh.public_url.as_deref().unwrap_or("none"),
+            config.mesh.region.as_deref().unwrap_or("auto"),
         );
     }
     if let Some(pk) = proposer_pubkey_banner {
@@ -3654,6 +3712,7 @@ mod tests {
             account_objects_sem: tokio::sync::Semaphore::new(4),
             object_proof_sem: tokio::sync::Semaphore::new(16),
             recent_submits: Mutex::new(HashMap::new()),
+            mesh_metrics: Arc::new(mesh_relay::MeshMetrics::from_config(&mesh_relay::MeshConfig::default())),
         });
 
         let body_json = |resp: Response| async move {

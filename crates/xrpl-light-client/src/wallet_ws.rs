@@ -557,7 +557,7 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<ClientState>) {
     debug!("wallet WebSocket client disconnected");
 }
 
-fn ws_error_frame(id: Option<Value>, code: &str, message: &str) -> Value {
+pub(crate) fn ws_error_frame(id: Option<Value>, code: &str, message: &str) -> Value {
     let mut obj = json!({
         "status": "error",
         "type": "response",
@@ -570,7 +570,7 @@ fn ws_error_frame(id: Option<Value>, code: &str, message: &str) -> Value {
     obj
 }
 
-fn wrap_ws_response(id: Option<Value>, mut result: Value) -> Value {
+pub(crate) fn wrap_ws_response(id: Option<Value>, mut result: Value) -> Value {
     let is_error = result.get("status").and_then(Value::as_str) == Some("error")
         || result.get("error").is_some();
     if is_error {
@@ -607,7 +607,7 @@ fn wrap_ws_response(id: Option<Value>, mut result: Value) -> Value {
     frame
 }
 
-async fn handle_ws_subscribe(
+pub(crate) async fn handle_ws_subscribe(
     state: &Arc<ClientState>,
     req: &Value,
     ledger_rx: &mut Option<broadcast::Receiver<LedgerClosedEvent>>,
@@ -666,7 +666,7 @@ async fn handle_ws_subscribe(
     json!({ "status": "success" })
 }
 
-fn handle_ws_unsubscribe(
+pub(crate) fn handle_ws_unsubscribe(
     req: &Value,
     ledger_rx: &mut Option<broadcast::Receiver<LedgerClosedEvent>>,
 ) -> Value {
