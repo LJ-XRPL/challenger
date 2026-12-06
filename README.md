@@ -98,6 +98,7 @@ Full timing details: [challenger.lukejudges.com/benchmarks](https://challenger.l
 | [`xrpl-light-wasm`](crates/xrpl-light-wasm) | 290 KB WebAssembly verifier + drop-in JS SDK (`light/challenger-light.js`) |
 | [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI Swift (iOS) and Kotlin (Android) bindings around `xrpl-light-core` |
 | [`xrpl-mcp`](crates/xrpl-mcp) | Native Rust MCP (`2025-03-26`) & OpenAPI 3.1 server with in-process simulation and Mainnet-fork sandboxes |
+| [`challenger-archive`](crates/challenger-archive) | **Challenger Lakehouse**: zero-trust full-history XRPL R2 packer (`CHALPACK v3`, `zstd` + dict, 20 KB HTTP Range reads, tx & account indexes) |
 
 ```text
                     xrpl-validator
@@ -146,6 +147,7 @@ The end-to-end suite drives the compiled binary only through its config file, HT
 | [Transactions](docs/TRANSACTIONS.md) | Every supported transaction type and ledger invariant |
 | [Testing](docs/TESTING.md) | Test layers, the end-to-end suite, how to add tests |
 | [Status](docs/STATUS.md) | What is implemented, verified, and missing |
+| [Challenger Lakehouse](crates/challenger-archive/README.md) | Random-access full-history R2 archive (`CHALPACK v3`) vs. `xrpla` ([blog deep dive](https://challenger.lukejudges.com/blog/challenger-lakehouse-vs-xrpla/)) |
 | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | How to change it and how to report a vulnerability |
 
 Each crate's README is also its rustdoc front page: `cargo doc --workspace --no-deps --open`.
