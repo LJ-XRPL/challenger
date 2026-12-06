@@ -156,6 +156,10 @@ impl McpServer {
             "xrpl_submit_preflight" => {
                 crate::mesh::tool_submit_preflight(self.rpc.as_ref(), args).await
             }
+            "xrpl_account_history" => self.tool_account_history(args).await,
+            "xrpl_amm_info" => self.tool_amm_info(args).await,
+            "xrpl_validator_perf" => crate::mesh::tool_validator_perf(args).await,
+            "xrpl_verify_proof" => crate::mesh::tool_verify_proof(args),
             _ => Err(format!("unknown tool `{name}`")),
         }
     }
@@ -820,6 +824,152 @@ impl McpServer {
         Ok(prepared)
     }
 
+    async fn tool_account_history(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let account = args
+            .get("account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `account`".to_owned())?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, 100);
+
+        let mut params = json!({
+            "account": account,
+            "limit": limit,
+        });
+        if let Some(obj) = params.as_object_mut() {
+            if let Some(min_l) = args.get("ledger_index_min").and_then(Value::as_i64) {
+                obj.insert("ledger_index_min".to_owned(), json!(min_l));
+            }
+            if let Some(max_l) = args.get("ledger_index_max").and_then(Value::as_i64) {
+                obj.insert("ledger_index_max".to_owned(), json!(max_l));
+            }
+            if let Some(fwd) = args.get("forward").and_then(Value::as_bool) {
+                obj.insert("forward".to_owned(), json!(fwd));
+            }
+            if let Some(marker) = args.get("marker").filter(|v| !v.is_null()) {
+                obj.insert("marker".to_owned(), marker.clone());
+            }
+        }
+
+        let res = rpc
+            .call("account_tx", params)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut txs = Vec::new();
+        if let Some(arr) = res.get("transactions").and_then(Value::as_array) {
+            for entry in arr {
+                let tx = entry
+                    .get("tx")
+                    .or_else(|| entry.get("tx_json"))
+                    .unwrap_or(&Value::Null);
+                let meta = entry
+                    .get("meta")
+                    .or_else(|| entry.get("metaData"))
+                    .unwrap_or(&Value::Null);
+                let fee_drops = tx
+                    .get("Fee")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok());
+                txs.push(json!({
+                    "tx_hash": tx.get("hash").or_else(|| entry.get("hash")),
+                    "tx_type": tx.get("TransactionType"),
+                    "ledger_index": tx.get("ledger_index").or_else(|| entry.get("ledger_index")),
+                    "date": tx.get("date").or_else(|| entry.get("close_time_iso")),
+                    "result": meta.get("TransactionResult"),
+                    "fee_drops": fee_drops,
+                    "account": tx.get("Account"),
+                    "destination": tx.get("Destination"),
+                    "amount": tx.get("Amount").or_else(|| tx.get("DeliverMax")),
+                    "validated": entry.get("validated").and_then(Value::as_bool).unwrap_or(false),
+                }));
+            }
+        }
+
+        Ok(json!({
+            "account": res.get("account").and_then(Value::as_str).unwrap_or(account),
+            "ledger_index_min": res.get("ledger_index_min"),
+            "ledger_index_max": res.get("ledger_index_max"),
+            "count": txs.len(),
+            "transactions": txs,
+            "marker": res.get("marker"),
+        }))
+    }
+
+    async fn tool_amm_info(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let normalize_asset = |v: &Value, name: &str| -> Result<Value, String> {
+            if let Some(s) = v.as_str() {
+                if s.trim().eq_ignore_ascii_case("xrp") {
+                    return Ok(json!({ "currency": "XRP" }));
+                }
+                return Err(format!(
+                    "`{name}` string must be \"XRP\" (or pass {{\"currency\",\"issuer\"}})"
+                ));
+            }
+            if v.is_object() {
+                return Ok(v.clone());
+            }
+            Err(format!(
+                "invalid `{name}`: expected \"XRP\" or {{\"currency\",\"issuer\"}}"
+            ))
+        };
+
+        let asset_val = args
+            .get("asset")
+            .ok_or_else(|| "missing required parameter `asset`".to_owned())?;
+        let asset2_val = args
+            .get("asset2")
+            .ok_or_else(|| "missing required parameter `asset2`".to_owned())?;
+        let asset = normalize_asset(asset_val, "asset")?;
+        let asset2 = normalize_asset(asset2_val, "asset2")?;
+
+        let mut params = json!({
+            "asset": asset,
+            "asset2": asset2,
+            "ledger_index": "validated",
+        });
+        if let Some(amm_acct) = args
+            .get("amm_account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("amm_account".to_owned(), json!(amm_acct));
+            }
+        }
+
+        let res = rpc
+            .call("amm_info", params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let amm = res.get("amm").unwrap_or(&Value::Null);
+        let trading_fee = amm.get("trading_fee").and_then(Value::as_u64);
+        let trading_fee_bps = trading_fee.map(|tf| tf as f64 / 10.0);
+
+        Ok(json!({
+            "account": amm.get("account"),
+            "amount": amm.get("amount"),
+            "amount2": amm.get("amount2"),
+            "lp_token": amm.get("lp_token"),
+            "trading_fee": trading_fee,
+            "trading_fee_bps": trading_fee_bps,
+            "auction_slot": amm.get("auction_slot"),
+            "vote_slots": amm.get("vote_slots"),
+            "asset_frozen": amm.get("asset_frozen"),
+            "asset2_frozen": amm.get("asset2_frozen"),
+            "ledger_index": res.get("ledger_index").or_else(|| res.get("ledger_current_index")),
+            "validated": res.get("validated"),
+        }))
+    }
+
     async fn handle_resource_read(&self, params: &Value) -> Result<Value, (i32, String)> {
         let uri = params
             .get("uri")
@@ -841,7 +991,7 @@ impl McpServer {
     }
 }
 
-/// Returns the JSON Schema definitions for all 19 AI-native Challenger MCP tools.
+/// Returns the JSON Schema definitions for all 23 AI-native Challenger MCP tools.
 #[must_use]
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -1200,6 +1350,106 @@ pub fn tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["tx_blob"]
+            }
+        }),
+        json!({
+            "name": "xrpl_account_history",
+            "description": "Fetch an account's recent XRPL transaction history via account_tx, returning a clean summary list (tx_hash, tx_type, ledger_index, date, result, fee_drops, account, destination, amount, validated) with pagination marker.",
+            "annotations": {
+                "title": "Fetch XRPL Account History",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Classic XRPL r-address." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+                    "ledger_index_min": { "type": "integer", "description": "Optional minimum ledger sequence (-1 for earliest)." },
+                    "ledger_index_max": { "type": "integer", "description": "Optional maximum ledger sequence (-1 for latest)." },
+                    "forward": { "type": "boolean", "description": "If true, return oldest transactions first." },
+                    "marker": { "description": "Optional pagination marker from a previous call." }
+                },
+                "required": ["account"]
+            }
+        }),
+        json!({
+            "name": "xrpl_amm_info",
+            "description": "Query live XRPL AMM pool reserves, LP token supply, trading fee (and bps), auction slot, and vote slots for an asset pair.",
+            "annotations": {
+                "title": "Inspect XRPL AMM Pool",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "asset": {
+                        "description": "First asset: \"XRP\" or {\"currency\":\"USD\",\"issuer\":\"r...\"}."
+                    },
+                    "asset2": {
+                        "description": "Second asset: \"XRP\" or {\"currency\":\"USD\",\"issuer\":\"r...\"}."
+                    },
+                    "amm_account": {
+                        "type": "string",
+                        "description": "Optional AMM account r-address."
+                    }
+                },
+                "required": ["asset", "asset2"]
+            }
+        }),
+        json!({
+            "name": "xrpl_validator_perf",
+            "description": "Fetch Challenger Mainnet's live validator and Bonneville performance telemetry from live.json (server state, ledger seq, lag, close_ms, Bonneville apply_ms, 1h/24h agreement, Pitwall divergences, uptime).",
+            "annotations": {
+                "title": "Check Challenger Validator Performance",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "live_url": {
+                        "type": "string",
+                        "description": "Optional override for live.json URL (default: https://challenger.lukejudges.com/live.json)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "xrpl_verify_proof",
+            "description": "Cryptographically verify a 16-way XRPL SHAMap Merkle proof in-process (zero trust) against a root_hash (account_hash or transaction_hash) and 64-hex key, returning the verified leaf payload.",
+            "annotations": {
+                "title": "Verify XRPL SHAMap Merkle Proof",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root_hash": {
+                        "type": "string",
+                        "description": "64-hex root hash (account_hash or transaction_hash)."
+                    },
+                    "key": {
+                        "type": "string",
+                        "description": "64-hex leaf keylet or tx_hash."
+                    },
+                    "proof_nodes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Array of hex-encoded serialized SHAMap wire proof nodes (leaf-to-root order)."
+                    }
+                },
+                "required": ["root_hash", "key", "proof_nodes"]
             }
         }),
     ]

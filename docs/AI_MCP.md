@@ -35,16 +35,19 @@ Pair with `challenger-light` (`127.0.0.1:5005`) for a **zero-database, cryptogra
 bash deploy/mcp/build-dxt.sh
 ```
 
-## Available Tools (19)
+## Available Tools (23)
 
 | Tool | Category | What it does |
 |---|---|---|
 | `xrpl_network_status` | Read | Live validated tip, base/median fees, reserves, UNL quorum, peers |
 | `xrpl_account_summary` | Read | Human-readable XRP balance, sequence, reserves, trustlines, objects + ledger provenance |
+| `xrpl_account_history` | Read | Account transaction history (`account_tx`) with clean per-tx summaries and pagination marker |
 | `xrpl_orderbook` | Read | Live DEX order book (`book_offers`) |
+| `xrpl_amm_info` | Read | Live XRPL AMM pool reserves, LP token supply, trading fee (and bps), auction slot, and vote slots |
 | `xrpl_explain_tx` | Read | Fetch & decode any validated transaction + fee + `TER` + delivered amount |
 | `xrpl_ledger` | Read | Fetch a validated ledger header by sequence, hash, or `validated` (preserving SHAMap proof metadata) |
 | `xrpl_ledger_entry` | Read | Fetch a verified ledger state entry by 64-char hex SHAMap keylet |
+| `xrpl_verify_proof` | Verify | Cryptographically verify a 16-way XRPL SHAMap Merkle proof in-process (zero trust) and extract the proven leaf payload |
 | `xrpl_simulate_tx` | Simulate | In-process Rust `xrpl-tx-engine` dry-run against live Mainnet state (exact `TER` + balance diffs) |
 | `xrpl_sandbox_create` | Sandbox | Create an ephemeral Mainnet-fork sandbox (optionally minting test XRP into test accounts) |
 | `xrpl_sandbox_exec` | Sandbox | Execute 1..N transactions sequentially inside the fork and inspect cumulative state diffs |
@@ -58,6 +61,7 @@ bash deploy/mcp/build-dxt.sh
 | `xrpl_mesh_status` | Mesh | Live Challenger Mesh fleet summary (`network.json`) + Mini-Jev contextual-bandit router weights & ranked candidates (`/router/stats`) |
 | `xrpl_mesh_relay_health` | Mesh | Probe live `/health` telemetry for a core relay (`eu`, `us-east`, `us-west`, `apac`, `gcc`), `all` 5 in parallel, or an SSRF-validated public `https://` relay URL |
 | `xrpl_mesh_join_guide` | Mesh | Ready-to-run commands for `challenger-light`, `--join-mesh` / live `r` TUI toggle, 1-click Docker relay installer, self-registration API, and unified TUI hotkeys |
+| `xrpl_validator_perf` | Telemetry | Live Challenger Mainnet validator & Bonneville performance telemetry from `live.json` (state, ledger seq, lag, close_ms, apply_ms, 1h/24h agreement, Pitwall divergences, uptime) |
 
 ## Security Model
 

@@ -53,7 +53,7 @@ mod tests {
             .await
             .expect("tools/list returns response");
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 19);
+        assert_eq!(list.len(), 23);
         assert!(list.iter().any(|t| t["name"] == "xrpl_simulate_tx"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_sandbox_exec"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_prepare_tx"));
@@ -66,6 +66,10 @@ mod tests {
         assert!(list.iter().any(|t| t["name"] == "xrpl_mesh_relay_health"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_mesh_join_guide"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_submit_preflight"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_account_history"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_amm_info"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_validator_perf"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_verify_proof"));
     }
 
     #[test]
@@ -167,6 +171,10 @@ mod tests {
         assert!(paths.contains_key("/tools/xrpl_mesh_relay_health"));
         assert!(paths.contains_key("/tools/xrpl_mesh_join_guide"));
         assert!(paths.contains_key("/tools/xrpl_submit_preflight"));
+        assert!(paths.contains_key("/tools/xrpl_account_history"));
+        assert!(paths.contains_key("/tools/xrpl_amm_info"));
+        assert!(paths.contains_key("/tools/xrpl_validator_perf"));
+        assert!(paths.contains_key("/tools/xrpl_verify_proof"));
     }
 
     #[test]
@@ -843,5 +851,73 @@ mod tests {
         assert_eq!(bad["engine_result"], "temBAD_SIGNATURE");
         assert_eq!(bad["engine_result_code"], -282);
         assert_eq!(bad["checks"]["signature_valid"], false);
+    }
+
+    #[tokio::test]
+    async fn verify_proof_accepts_valid_shamap_proof_and_rejects_tampered_proof() {
+        use xrpl_shamap::{SHAMap, SHAMapKind};
+
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+
+        let mut map = SHAMap::new(SHAMapKind::State);
+        let key1 = [0x11u8; 32];
+        let payload1 = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+        let key2 = [0x22u8; 32];
+        let payload2 = vec![0xCA, 0xFE, 0xBA, 0xBE, 0x05, 0x06, 0x07, 0x08];
+        map.put(key1, payload1.clone()).unwrap();
+        map.put(key2, payload2).unwrap();
+
+        let root = map.root_hash();
+        let proof = map.get_proof_path(&key1).expect("proof exists");
+        let proof_hex: Vec<String> = proof.iter().map(hex::encode_upper).collect();
+
+        // 1. Valid proof verifies and extracts exact leaf payload
+        let ok = srv
+            .call_tool(
+                "xrpl_verify_proof",
+                &json!({
+                    "root_hash": hex::encode_upper(root),
+                    "key": hex::encode_upper(key1),
+                    "proof_nodes": proof_hex,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok["verified"], true, "{ok}");
+        assert_eq!(ok["leaf_hex"], hex::encode_upper(&payload1));
+        assert!(ok["error"].is_null());
+
+        // 2. Wrong root hash -> verified: false
+        let mut wrong_root = root;
+        wrong_root[0] ^= 0xFF;
+        let bad_root = srv
+            .call_tool(
+                "xrpl_verify_proof",
+                &json!({
+                    "root_hash": hex::encode_upper(wrong_root),
+                    "key": hex::encode_upper(key1),
+                    "proof_nodes": proof_hex,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_root["verified"], false);
+        assert!(bad_root["leaf_hex"].is_null());
+        assert!(bad_root["error"].is_string());
+
+        // 3. Empty proof_nodes -> verified: false
+        let empty = srv
+            .call_tool(
+                "xrpl_verify_proof",
+                &json!({
+                    "root_hash": hex::encode_upper(root),
+                    "key": hex::encode_upper(key1),
+                    "proof_nodes": [],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty["verified"], false);
+        assert!(empty["error"].is_string());
     }
 }

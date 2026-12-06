@@ -1468,7 +1468,7 @@ impl Transactor for EscrowFinish {
             return Ok(TER::TecCryptoconditionError);
         }
 
-        let mut dest_sle = if let Some(sle) = dest_sle_opt.take() {
+        let dest_sle = if let Some(sle) = dest_sle_opt.take() {
             sle
         } else {
             let Some(dest_sle) = ctx.view.peek(&dest_k)? else {

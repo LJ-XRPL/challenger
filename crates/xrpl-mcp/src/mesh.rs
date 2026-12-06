@@ -19,6 +19,9 @@ pub const DEFAULT_MANIFEST_URL: &str = "https://challenger.lukejudges.com/networ
 /// Default Mini-Jev edge router stats URL.
 pub const DEFAULT_ROUTER_STATS_URL: &str = "https://mesh.lukejudges.com/router/stats";
 
+/// Default Challenger live validator performance JSON URL.
+pub const DEFAULT_LIVE_PERF_URL: &str = "https://challenger.lukejudges.com/live.json";
+
 /// Public global Anycast / Mini-Jev Mesh WebSocket endpoint.
 pub const MESH_WS_ENDPOINT: &str = "wss://mesh.lukejudges.com/";
 
@@ -1134,4 +1137,180 @@ fn preflight_result(
         "sequence": sequence,
         "checks": checks,
     })
+}
+
+/// Implements `xrpl_validator_perf`: fetches Challenger Mainnet's live validator and
+/// Bonneville performance telemetry from `live.json` via the SSRF-safe HTTPS client.
+pub async fn tool_validator_perf(args: &Value) -> Result<Value, String> {
+    let live_url = args
+        .get("live_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_LIVE_PERF_URL);
+
+    let live = fetch_https_json(live_url, MESH_HTTP_TIMEOUT).await?;
+    let node = live.get("node").unwrap_or(&Value::Null);
+    let pitwall = live.get("pitwall").unwrap_or(&Value::Null);
+    let xrpscan = live.get("xrpscan").unwrap_or(&Value::Null);
+
+    let close_ms = node
+        .get("close_ms")
+        .or_else(|| node.get("prev_round_ms"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let bonneville_last_apply_ms = node
+        .get("bonneville_last_apply_ms")
+        .or_else(|| pitwall.get("apply_ms"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    Ok(json!({
+        "live_url": live_url,
+        "ts": live.get("ts"),
+        "state": node.get("server_state"),
+        "proposing": node.get("proposing"),
+        "synched": node.get("synched"),
+        "ledger_seq": node.get("ledger_seq"),
+        "prev_ledger_hash": node.get("prev_ledger_hash"),
+        "complete_ledgers": node.get("complete_ledgers"),
+        "peers": node.get("peers"),
+        "quorum": node.get("quorum"),
+        "lag": pitwall.get("lag"),
+        "close_ms": close_ms,
+        "close_phases": node.get("close_phases"),
+        "bonneville_last_apply_ms": bonneville_last_apply_ms,
+        "agreement": {
+            "1h": xrpscan.get("agreement_1h"),
+            "24h": xrpscan.get("agreement_24h"),
+            "30d": xrpscan.get("agreement_30day"),
+        },
+        "pitwall": {
+            "ledgers": pitwall.get("ledgers"),
+            "total_matched": pitwall.get("total_matched"),
+            "total_txs": pitwall.get("total_txs"),
+            "total_diverged": pitwall.get("total_diverged"),
+            "apply_ms": pitwall.get("apply_ms"),
+            "lag": pitwall.get("lag"),
+            "uptime_s": pitwall.get("uptime_s"),
+        },
+        "uptime_summary": {
+            "node_uptime_s": node.get("uptime_s"),
+            "pitwall_uptime_s": pitwall.get("uptime_s"),
+            "unl": xrpscan.get("unl"),
+            "master_key": xrpscan.get("master_key"),
+            "leaderboard": live.get("uptime_leaderboard"),
+        }
+    }))
+}
+
+fn decode_hex_32(label: &str, raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return Err(format!("{label} must be a 64-character hex string"));
+    }
+    let bytes = hex::decode(trimmed).map_err(|_| format!("{label} contains invalid hex"))?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// Implements `xrpl_verify_proof`: cryptographically verifies a 16-way XRPL SHAMap Merkle
+/// proof in-process using `xrpl_shamap::verify_proof_extract` (zero trust).
+pub fn tool_verify_proof(args: &Value) -> Result<Value, String> {
+    let root_hex = args
+        .get("root_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required parameter `root_hash` (64-hex account_hash or transaction_hash)".to_owned())?;
+    let key_hex = args
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required parameter `key` (64-hex leaf keylet or tx_hash)".to_owned())?;
+    let proof_arr = args
+        .get("proof_nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required parameter `proof_nodes` (array of hex-encoded SHAMap wire nodes)".to_owned())?;
+
+    let root_norm = root_hex.trim().to_ascii_uppercase();
+    let key_norm = key_hex.trim().to_ascii_uppercase();
+
+    let root_bytes = match decode_hex_32("root_hash", &root_norm) {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(json!({
+                "verified": false,
+                "root_hash": root_norm,
+                "key": key_norm,
+                "leaf_hex": Value::Null,
+                "error": e,
+            }));
+        }
+    };
+    let key_bytes = match decode_hex_32("key", &key_norm) {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(json!({
+                "verified": false,
+                "root_hash": root_norm,
+                "key": key_norm,
+                "leaf_hex": Value::Null,
+                "error": e,
+            }));
+        }
+    };
+
+    if proof_arr.is_empty() {
+        return Ok(json!({
+            "verified": false,
+            "root_hash": root_norm,
+            "key": key_norm,
+            "leaf_hex": Value::Null,
+            "error": "proof_nodes must not be empty",
+        }));
+    }
+
+    let mut nodes = Vec::with_capacity(proof_arr.len());
+    for (idx, item) in proof_arr.iter().enumerate() {
+        let Some(h) = item.as_str() else {
+            return Ok(json!({
+                "verified": false,
+                "root_hash": root_norm,
+                "key": key_norm,
+                "leaf_hex": Value::Null,
+                "error": format!("proof_nodes[{idx}] must be a hex string"),
+            }));
+        };
+        let bytes = match hex::decode(h.trim()) {
+            Ok(b) => b,
+            Err(_) => {
+                return Ok(json!({
+                    "verified": false,
+                    "root_hash": root_norm,
+                    "key": key_norm,
+                    "leaf_hex": Value::Null,
+                    "error": format!("proof_nodes[{idx}] contains invalid hex"),
+                }));
+            }
+        };
+        nodes.push(bytes);
+    }
+
+    match xrpl_shamap::verify_proof_extract(&root_bytes, &key_bytes, &nodes) {
+        Ok(leaf) => Ok(json!({
+            "verified": true,
+            "root_hash": root_norm,
+            "key": key_norm,
+            "leaf_hex": hex::encode_upper(&leaf),
+            "leaf_bytes": leaf.len(),
+            "proof_depth": nodes.len(),
+            "error": Value::Null,
+        })),
+        Err(e) => Ok(json!({
+            "verified": false,
+            "root_hash": root_norm,
+            "key": key_norm,
+            "leaf_hex": Value::Null,
+            "error": e.to_string(),
+        })),
+    }
 }
