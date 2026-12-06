@@ -117,7 +117,8 @@ function isEfficient(node, tipSeq, st, now) {
   if (!node || !node.healthy || typeof node.url !== "string" || !node.url.startsWith("https://")) {
     return false;
   }
-  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 2) {
+  // Allow up to 4 ledgers of cross-continent / sequential-poll jitter before disqualifying.
+  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 4) {
     return false;
   }
   if (Number(node.peers || 0) < 2) {
@@ -125,12 +126,28 @@ function isEfficient(node, tipSeq, st, now) {
   }
   const tel = node.rpc_telemetry;
   if (tel && Number(tel.samples || 0) >= 10) {
-    const errRate = Number(tel.errors || 0) / Math.max(1, Number(tel.total || tel.samples));
-    if (errRate > 0.15 || Number(tel.p95_ms || 0) > 500) {
+    const total = Math.max(1, Number(tel.total || tel.samples));
+    // Prefer relay_errors (internal/upstream faults) over total errors (which include user XRPL errors like actNotFound).
+    if (typeof tel.relay_errors === "number") {
+      if (tel.relay_errors / total > 0.15) return false;
+    } else {
+      const errRate = Number(tel.errors || 0) / total;
+      if (errRate > 0.50) return false;
+    }
+    if (Number(tel.p95_ms || 0) > 500) {
       return false;
     }
   }
   return !isToxic(st, now);
+}
+
+function nodeSupports(node, cap) {
+  if (!cap) return true;
+  if (Array.isArray(node.capabilities) && node.capabilities.length > 0) {
+    return node.capabilities.includes(cap);
+  }
+  // Legacy core relays without explicit capabilities list support the full relay surface.
+  return node.kind !== "community-relay";
 }
 
 function buildFeatures(node, geoKm, tipSeq, st) {
@@ -378,7 +395,13 @@ export default {
     const url = new URL(request.url);
 
     // Native Cloudflare R2 Lakehouse edge endpoints (zero origin hops!)
-    if (url.pathname === "/archive/manifest" && env && env.ARCHIVE) {
+    if (url.pathname === "/archive/manifest") {
+      if (!env || !env.ARCHIVE) {
+        return new Response(JSON.stringify({ error: "r2_archive_not_bound" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+        });
+      }
       const m = await env.ARCHIVE.get("manifest.json");
       if (!m) return new Response(JSON.stringify({ error: "manifest_not_found" }), { status: 404 });
       return new Response(m.body, {
@@ -437,7 +460,12 @@ export default {
       : url.pathname;
 
     if (isWs) {
-      for (const cand of ranked) {
+      const requiredCap = targetPath === "/ws" ? "compact_ws" : null;
+      const wsCandidates = requiredCap
+        ? ranked.filter((c) => nodeSupports(c.node, requiredCap))
+        : ranked;
+      const pool = wsCandidates.length > 0 ? wsCandidates : ranked;
+      for (const cand of pool) {
         const base = cand.node.url.replace(/\/$/, "");
         const t0 = Date.now();
         try {
@@ -461,17 +489,40 @@ export default {
 
     // Standard HTTP (/health, /ready, /unl, /rpc POST, etc.) with bandit geo-failover
     const httpPath = url.pathname === "/" ? "/health" : url.pathname;
-    for (const cand of ranked) {
+    const isBodyMethod = request.method !== "GET" && request.method !== "HEAD";
+    let bodyBuf = undefined;
+    if (isBodyMethod) {
+      bodyBuf = await request.arrayBuffer();
+      if (bodyBuf.byteLength > 256 * 1024) {
+        return new Response(JSON.stringify({ error: "payload_too_large" }), {
+          status: 413,
+          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+        });
+      }
+    }
+    const requiredHttpCap = httpPath === "/unl"
+      ? "unl"
+      : (isBodyMethod && (httpPath === "/rpc" || httpPath === "/") ? "http_rpc" : null);
+    const httpCandidates = requiredHttpCap
+      ? ranked.filter((c) => nodeSupports(c.node, requiredHttpCap))
+      : ranked;
+    const httpPool = httpCandidates.length > 0 ? httpCandidates : ranked;
+
+    for (const cand of httpPool) {
       const base = cand.node.url.replace(/\/$/, "");
       const t0 = Date.now();
       try {
         const resp = await fetch(`${base}${httpPath}${url.search}`, {
           method: request.method,
           headers: buildForwardHeaders(request, env, base),
-          body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+          body: bodyBuf,
           signal: AbortSignal.timeout(3000),
         });
         const rtt = Date.now() - t0;
+        if (resp.status === 405 && isBodyMethod) {
+          // Relay doesn't support HTTP POST RPC yet; fail over without penalizing WS health.
+          continue;
+        }
         if (resp.ok || resp.status < 500) {
           const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
           updateBandit(cand.node.id, cand.x, reward, rtt, true);

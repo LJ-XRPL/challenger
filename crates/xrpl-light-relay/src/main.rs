@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -653,6 +653,7 @@ const RPC_LATENCY_WINDOW: usize = 512;
 struct RpcTelemetry {
     total: AtomicU64,
     errors: AtomicU64,
+    relay_errors: AtomicU64,
     methods: std::sync::Mutex<HashMap<&'static str, u64>>,
     latencies_ms: std::sync::Mutex<VecDeque<u32>>,
 }
@@ -662,9 +663,18 @@ impl RpcTelemetry {
         Self {
             total: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            relay_errors: AtomicU64::new(0),
             methods: std::sync::Mutex::new(HashMap::new()),
             latencies_ms: std::sync::Mutex::new(VecDeque::with_capacity(RPC_LATENCY_WINDOW)),
         }
+    }
+
+    fn is_relay_fault_error(code: &str) -> bool {
+        matches!(code, "internal" | "noNetwork" | "tooBusy" | "unavailable")
+            || code.contains("timed out")
+            || code.contains("proof request cancelled")
+            || code.contains("relay busy")
+            || code.contains("no connected XRPL peers")
     }
 
     fn normalize_cmd(cmd: &str) -> &'static str {
@@ -688,10 +698,13 @@ impl RpcTelemetry {
         }
     }
 
-    fn record(&self, cmd: &str, ok: bool, elapsed_ms: u32) {
+    fn record(&self, cmd: &str, ok: bool, relay_fault: bool, elapsed_ms: u32) {
         self.total.fetch_add(1, Ordering::Relaxed);
         if !ok {
             self.errors.fetch_add(1, Ordering::Relaxed);
+            if relay_fault {
+                self.relay_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let key = Self::normalize_cmd(cmd);
         if let Ok(mut map) = self.methods.lock() {
@@ -729,6 +742,7 @@ impl RpcTelemetry {
         serde_json::json!({
             "total": self.total.load(Ordering::Relaxed),
             "errors": self.errors.load(Ordering::Relaxed),
+            "relay_errors": self.relay_errors.load(Ordering::Relaxed),
             "samples": samples.len(),
             "p50_ms": p50,
             "p95_ms": p95,
@@ -1302,11 +1316,13 @@ async fn main() {
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
-        .route("/rpc", get(ws_rpc_handler))
+        .route("/rpc", get(ws_rpc_handler).post(http_rpc_handler))
+        .route("/", post(http_rpc_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(health_handler))
         .route("/unl", get(unl_handler))
         .fallback(get(static_handler))
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(Arc::clone(&state));
 
     let listener = tokio::net::TcpListener::bind(config.listen)
@@ -1985,6 +2001,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "rate_limited_requests": state.rate_limited_requests.load(Ordering::Relaxed),
         "banned_ips": active_bans,
         "rpc_telemetry": state.rpc_telemetry.snapshot(),
+        "capabilities": ["shamap_proofs", "unl", "compact_ws", "http_rpc", "submit"],
         "latest_ledger_seq": if latest > 0 { Some(latest) } else { None },
         "unl_cached": state.cached_unl.read().await.is_some(),
         "uptime_secs": state.started_at.elapsed().as_secs(),
@@ -1996,6 +2013,96 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         HeaderValue::from_static("application/json"),
     );
     (StatusCode::OK, headers, body.to_string()).into_response()
+}
+
+async fn http_rpc_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> Response {
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+
+    let (ip, _mesh_routed) = extract_client_ip_with_edge(
+        &headers,
+        addr.ip(),
+        state.config.trust_cf_headers,
+        state.config.edge_secret.as_deref(),
+    );
+
+    if state.is_ip_banned(ip).await {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            resp_headers,
+            serde_json::json!({ "status": "error", "error": "slowDown", "error_message": "temporarily rate limited" }).to_string(),
+        )
+            .into_response();
+    }
+
+    let raw_val: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                resp_headers,
+                serde_json::json!({ "status": "error", "error": "invalidParams", "error_message": "malformed JSON body" }).to_string(),
+            )
+                .into_response();
+        }
+    };
+
+    // Accept both WebSocket-style `{"command": "..."}` and standard XRPL HTTP JSON-RPC
+    // `{"method": "...", "params": [{ ... }]}`.
+    let val = if raw_val.get("command").and_then(|c| c.as_str()).is_some() {
+        raw_val
+    } else if let Some(method) = raw_val.get("method").and_then(|m| m.as_str()) {
+        let mut obj = raw_val
+            .get("params")
+            .and_then(|p| p.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|first| first.as_object())
+            .cloned()
+            .unwrap_or_default();
+        obj.insert("command".to_owned(), serde_json::Value::String(method.to_owned()));
+        if let Some(id) = raw_val.get("id") {
+            obj.insert("id".to_owned(), id.clone());
+        }
+        serde_json::Value::Object(obj)
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            resp_headers,
+            serde_json::json!({ "status": "error", "error": "invalidParams", "error_message": "missing 'command' or 'method'" }).to_string(),
+        )
+            .into_response();
+    };
+
+    let cmd = val
+        .get("command")
+        .and_then(|c| c.as_str())
+        .unwrap_or("other")
+        .to_owned();
+    let t0 = Instant::now();
+    let res = handle_rippled_rpc(&state, ip, val).await;
+    let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
+    let relay_fault = !ok
+        && res
+            .get("error")
+            .and_then(|e| e.as_str())
+            .is_some_and(RpcTelemetry::is_relay_fault_error);
+    state
+        .rpc_telemetry
+        .record(&cmd, ok, relay_fault, t0.elapsed().as_millis() as u32);
+
+    (StatusCode::OK, resp_headers, res.to_string()).into_response()
 }
 
 async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -2683,7 +2790,17 @@ async fn handle_ws_client(
                                             let t0 = Instant::now();
                                             let res = handle_rippled_rpc(&st, ip, val).await;
                                             let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
-                                            st.rpc_telemetry.record(&cmd_owned, ok, t0.elapsed().as_millis() as u32);
+                                            let relay_fault = !ok
+                                                && res
+                                                    .get("error")
+                                                    .and_then(|e| e.as_str())
+                                                    .is_some_and(RpcTelemetry::is_relay_fault_error);
+                                            st.rpc_telemetry.record(
+                                                &cmd_owned,
+                                                ok,
+                                                relay_fault,
+                                                t0.elapsed().as_millis() as u32,
+                                            );
                                             let _ = reply_tx.send(res.to_string()).await;
                                         });
                                         continue;
@@ -3829,17 +3946,24 @@ mod tests {
     fn rpc_telemetry_tracks_methods_and_percentiles() {
         let t = RpcTelemetry::new();
         for ms in [5u32, 10, 15, 20, 100] {
-            t.record("account_info", true, ms);
+            t.record("account_info", true, false, ms);
         }
-        t.record("fee", true, 2);
-        t.record("unknown_attacker_cmd", false, 50);
+        t.record("fee", true, false, 2);
+        t.record("unknown_attacker_cmd", false, false, 50);
+        t.record("account_info", false, true, 120);
         let snap = t.snapshot();
-        assert_eq!(snap["total"], 7);
-        assert_eq!(snap["errors"], 1);
-        assert_eq!(snap["methods"]["account_info"], 5);
+        assert_eq!(snap["total"], 8);
+        assert_eq!(snap["errors"], 2);
+        assert_eq!(snap["relay_errors"], 1);
+        assert_eq!(snap["methods"]["account_info"], 6);
         assert_eq!(snap["methods"]["fee"], 1);
         assert_eq!(snap["methods"]["other"], 1);
         assert!(snap["p50_ms"].as_u64().unwrap() >= 10);
         assert!(snap["p95_ms"].as_u64().unwrap() >= 50);
+        assert!(!RpcTelemetry::is_relay_fault_error("actNotFound"));
+        assert!(!RpcTelemetry::is_relay_fault_error("unknownCmd"));
+        assert!(RpcTelemetry::is_relay_fault_error("internal"));
+        assert!(RpcTelemetry::is_relay_fault_error("noNetwork"));
+        assert!(RpcTelemetry::is_relay_fault_error("timed out waiting for peer proof response"));
     }
 }

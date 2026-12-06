@@ -41,6 +41,7 @@ ${DOMAIN} {
     }
     reverse_proxy challenger-relay:8080 {
         flush_interval -1
+        header_up CF-Connecting-IP {remote_host}
     }
 }
 EOF
@@ -59,6 +60,9 @@ services:
       nofile:
         soft: 65536
         hard: 65536
+    env_file:
+      - path: /opt/challenger-relay/.challenger-edge.env
+        required: false
     command:
       - --listen
       - 0.0.0.0:8080
@@ -88,6 +92,9 @@ services:
       - https://light.lukejudges.com
       - --allowed-origin
       - https://challenger.lukejudges.com
+      - --allowed-origin
+      - https://mesh.lukejudges.com
+      - --trust-cf-headers
 
   caddy:
     image: caddy:2-alpine

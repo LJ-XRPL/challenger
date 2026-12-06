@@ -622,6 +622,7 @@ pub fn build_health_json(
         "peers_connected": peers,
         "clients": clients,
         "max_clients": max_clients,
+        "capabilities": ["shamap_proofs", "http_rpc", "json_rpc_ws", "submit"],
         "unl_cached": unl_cached,
         "unl_validators": unl_validators,
         "latest_ledger_seq": latest_ledger_seq,

@@ -68,7 +68,9 @@ docker run -d \
   --max-global-proofs-per-min 1200 \
   --max-inflight-proofs 32 \
   --allowed-origin https://light.lukejudges.com \
-  --allowed-origin https://challenger.lukejudges.com >/dev/null
+  --allowed-origin https://challenger.lukejudges.com \
+  --allowed-origin https://mesh.lukejudges.com \
+  --trust-cf-headers >/dev/null
 
 echo "[2/3] Opening outbound Cloudflare Quick Tunnel (hides your home IP)..."
 docker run -d \
