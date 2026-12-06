@@ -1342,7 +1342,7 @@ async fn main() {
     let app = Router::new()
         .route("/ws", get(ws_handler))
         .route("/rpc", get(ws_rpc_handler).post(http_rpc_handler))
-        .route("/", post(http_rpc_handler))
+        .route("/", get(static_handler).post(http_rpc_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(health_handler))
         .route("/unl", get(unl_handler))
