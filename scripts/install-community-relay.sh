@@ -12,7 +12,7 @@ REGISTER_URL="${CHALLENGER_REGISTER_URL:-https://challenger.lukejudges.com/api/m
 NET="challenger-mesh-net"
 RELAY_CTR="challenger-community-relay"
 TUNNEL_CTR="challenger-community-tunnel"
-IMAGE="${CHALLENGER_RELAY_IMAGE:-ghcr.io/lukejudges/challenger-light:latest}"
+IMAGE="${CHALLENGER_RELAY_IMAGE:-ghcr.io/lj-xrpl/challenger-light:latest}"
 
 echo "=== Challenger Mesh · Community Relay (Zero-Port-Forward Mode) ==="
 echo "  - Binds strictly to private Docker network (no open router ports)"

@@ -148,7 +148,8 @@ pub struct MeshMetrics {
     pub serving: AtomicBool,
     listen: StdMutex<SocketAddr>,
     configured_listen: SocketAddr,
-    pub public_url: Option<String>,
+    configured_public_url: Option<String>,
+    public_url: StdMutex<Option<String>>,
     pub region: Option<String>,
     pub active_clients: AtomicUsize,
     pub max_clients: usize,
@@ -167,7 +168,8 @@ impl MeshMetrics {
             serving: AtomicBool::new(false),
             listen: StdMutex::new(cfg.listen),
             configured_listen: cfg.listen,
-            public_url: cfg.public_url.clone(),
+            configured_public_url: cfg.public_url.clone(),
+            public_url: StdMutex::new(cfg.public_url.clone()),
             region: cfg.region.clone(),
             active_clients: AtomicUsize::new(0),
             max_clients: MAX_MESH_CLIENTS,
@@ -202,6 +204,25 @@ impl MeshMetrics {
 
     pub fn reset_bound_addr(&self) {
         self.set_bound_addr(self.configured_listen);
+    }
+
+    pub fn set_public_url(&self, url: Option<String>) {
+        let mut guard = self
+            .public_url
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = url;
+    }
+
+    pub fn reset_public_url(&self) {
+        self.set_public_url(self.configured_public_url.clone());
+    }
+
+    pub fn current_public_url(&self) -> Option<String> {
+        self.public_url
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn record_rpc(&self, method: &str, is_ok: bool, latency_ms: u64) {
@@ -261,7 +282,7 @@ impl MeshMetrics {
         MeshRelaySnapshot {
             serving: self.is_serving(),
             listen_addr: self.listen_addr(),
-            public_url: self.public_url.clone(),
+            public_url: self.current_public_url(),
             region: self.region.clone(),
             clients: self.active_clients.load(Ordering::Relaxed),
             max_clients: self.max_clients,
@@ -504,6 +525,18 @@ impl MeshRelayController {
                 );
                 None
             }
+        } else if cfg!(not(test)) && std::env::var_os("CHALLENGER_NO_AUTO_TUNNEL").is_none() {
+            let region = self.config.region.clone();
+            let callsign = self.callsign.clone();
+            let reg_metrics = Arc::clone(&self.metrics);
+            let reg_shutdown = shutdown_rx.clone();
+            Some(tokio::spawn(run_auto_quick_tunnel_and_register(
+                bound_addr.port(),
+                region,
+                callsign,
+                reg_metrics,
+                reg_shutdown,
+            )))
         } else {
             None
         };
@@ -559,6 +592,7 @@ impl MeshRelayController {
 
         self.metrics.serving.store(false, Ordering::Release);
         self.metrics.reset_bound_addr();
+        self.metrics.reset_public_url();
         self.metrics.clear_registration();
 
         info!(listen = %active.bound_addr, "mesh relay server stopped");
@@ -634,6 +668,105 @@ pub fn build_health_json(
             "errors": rpc_errors,
         },
     })
+}
+
+/// Extracts a `https://<slug>.trycloudflare.com` URL from a `cloudflared` log line.
+pub(crate) fn extract_trycloudflare_url(line: &str) -> Option<String> {
+    let idx = line.find("https://")?;
+    let rest = &line[idx..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '|' | '"' | '\'' | ')' | ']' | '>'))
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim_end_matches('/');
+    let host = candidate.strip_prefix("https://")?;
+    if host.ends_with(".trycloudflare.com")
+        && host.len() > ".trycloudflare.com".len()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        Some(candidate.to_owned())
+    } else {
+        None
+    }
+}
+
+/// If `cloudflared` is available on `PATH`, spawns a zero-config outbound Cloudflare Quick Tunnel
+/// pointing at `http://127.0.0.1:<port>`, extracts the public `https://*.trycloudflare.com` URL,
+/// updates [`MeshMetrics`], and runs the 60s mesh registration heartbeat until shutdown.
+async fn run_auto_quick_tunnel_and_register(
+    port: u16,
+    region: Option<String>,
+    callsign: String,
+    metrics: Arc<MeshMetrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let target = format!("http://127.0.0.1:{port}");
+    let mut child = match tokio::process::Command::new("cloudflared")
+        .args(["tunnel", "--no-autoupdate", "--url", &target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            debug!(
+                error = %e,
+                "cloudflared not found on PATH; mesh relay running locally without auto Quick Tunnel"
+            );
+            return;
+        }
+    };
+
+    let Some(stderr) = child.stderr.take() else {
+        return;
+    };
+    let mut lines = BufReader::new(stderr).lines();
+    let deadline = tokio::time::sleep(Duration::from_secs(30));
+    tokio::pin!(deadline);
+
+    let tunnel_url = loop {
+        tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = child.kill().await;
+                return;
+            }
+            _ = &mut deadline => {
+                warn!("timed out waiting for cloudflared Quick Tunnel URL; keeping local relay active");
+                let _ = child.kill().await;
+                return;
+            }
+            res = lines.next_line() => {
+                match res {
+                    Ok(Some(line)) => {
+                        if let Some(url) = extract_trycloudflare_url(&line) {
+                            break url;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        let _ = child.kill().await;
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    info!(url = %tunnel_url, "auto Cloudflare Quick Tunnel active for mesh relay");
+    metrics.set_public_url(Some(tunnel_url.clone()));
+
+    let drain_task = tokio::spawn(async move {
+        while let Ok(Some(_)) = lines.next_line().await {}
+    });
+
+    run_mesh_registration_loop(tunnel_url, region, callsign, metrics, shutdown_rx).await;
+
+    drain_task.abort();
+    let _ = child.kill().await;
 }
 
 async fn run_mesh_registration_loop(
