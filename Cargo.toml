@@ -16,6 +16,7 @@ members = [
     "crates/xrpl-light-client",
     "crates/challenger-archive",
     "crates/xrpl-mcp",
+    "crates/xrpl-tui-arcade",
     "tools/xrpl-pitwall",
     "tools/xrpl-decider-xrpld",
 ]

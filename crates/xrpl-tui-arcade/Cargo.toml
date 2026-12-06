@@ -1,0 +1,10 @@
+[package]
+name = "xrpl-tui-arcade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency pure-Rust 24-bit ANSI truecolor TUI mini-game library for Challenger XRPL nodes"
+
+[dependencies]
