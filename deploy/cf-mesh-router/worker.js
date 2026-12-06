@@ -214,15 +214,12 @@ async function refreshManifest() {
 
 async function getNodes(ctx) {
   const now = Date.now();
-  if (now - cachedAt > MANIFEST_TTL_MS) {
-    if (cachedAt === 0) {
-      await refreshManifest();
-    } else if (!manifestInFlight) {
-      manifestInFlight = refreshManifest().finally(() => {
-        manifestInFlight = null;
-      });
-      if (ctx?.waitUntil) ctx.waitUntil(manifestInFlight);
-    }
+  if (now - cachedAt > MANIFEST_TTL_MS && !manifestInFlight) {
+    // Route cold isolates immediately via FALLBACK_NODES (0ms) and refresh manifest asynchronously.
+    manifestInFlight = refreshManifest().finally(() => {
+      manifestInFlight = null;
+    });
+    if (ctx?.waitUntil) ctx.waitUntil(manifestInFlight);
   }
   return cachedNodes.length > 0 ? cachedNodes : FALLBACK_NODES;
 }

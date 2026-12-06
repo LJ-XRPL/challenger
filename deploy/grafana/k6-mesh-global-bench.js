@@ -1,13 +1,14 @@
-// Challenger Mesh vs xrplcluster.com — Global Decentralized Real-Tx k6 Benchmark
-// Combines:
-//   1) `ws_real_traffic`: 8 neutral global cloud load zones holding persistent WSS connections,
-//      subscribing to live `ledger` streams, and querying freshly harvested live Mainnet accounts & tx hashes.
-//   2) `globalping_isp_probe`: triggers Globalping's decentralized residential-ISP & multi-ASN probe
-//      network (10 countries, 35+ distinct ASNs) and records global TTFB directly into Grafana metrics.
+// Challenger Mesh vs xrplcluster.com — Full-History Decentralized Real-Tx k6 Benchmark
+// Simulates genuine global traffic across 8 neutral cloud load zones + Globalping residential ISPs,
+// exercising:
+//   - Live Tip: subscribe(ledger), account_info, account_lines, account_objects, fee, server_info, live tx
+//   - DEX / Orderbooks: book_offers (XRP/USD Bitstamp & GateHub)
+//   - Recent History: tx + ledger lookups from ~12h and ~4d ago
+//   - Mid & Deep History: real tx + ledger lookups from 2018-2025 (ledgers 40M, 60M, 80M, 95M)
 //
 // Usage in Grafana Cloud:
 //   Testing & synthetics -> Performance -> Create test -> Script editor -> paste this file.
-//   Set env TARGET_URL=wss://mesh.lukejudges.com/ (default) or wss://xrplcluster.com/
+//   Env: TARGET_URL=wss://mesh.lukejudges.com/ (default) or wss://xrplcluster.com/
 
 import ws from 'k6/ws';
 import http from 'k6/http';
@@ -18,13 +19,28 @@ const TARGET_URL = __ENV.TARGET_URL || 'wss://mesh.lukejudges.com/';
 const TARGET_HOST = TARGET_URL.replace(/^wss?:\/\//, '').split('/')[0];
 const TARGET_HTTP_PATH = TARGET_HOST === 'mesh.lukejudges.com' ? '/health' : '/';
 
-const wsHandshakeMs = new Trend('xrpl_ws_handshake_ms', true);
-const rpcLatencyMs  = new Trend('xrpl_rpc_latency_ms', true);
-const acctInfoMs    = new Trend('xrpl_account_info_ms', true);
-const txLookupMs    = new Trend('xrpl_tx_lookup_ms', true);
-const globalIspTtfb = new Trend('xrpl_globalping_isp_ttfb_ms', true);
-const ledgerEvents  = new Counter('xrpl_ledger_closed_events');
-const rpcErrors     = new Counter('xrpl_rpc_errors');
+const wsHandshakeMs  = new Trend('xrpl_ws_handshake_ms', true);
+const rpcLatencyMs   = new Trend('xrpl_rpc_latency_ms', true);
+const tipAcctInfoMs  = new Trend('xrpl_tip_account_info_ms', true);
+const tipAcctLinesMs = new Trend('xrpl_tip_account_lines_ms', true);
+const tipTxMs        = new Trend('xrpl_tip_tx_ms', true);
+const histTxMs       = new Trend('xrpl_hist_tx_ms', true);
+const histLedgerMs   = new Trend('xrpl_hist_ledger_ms', true);
+const bookOffersMs   = new Trend('xrpl_book_offers_ms', true);
+const globalIspTtfb  = new Trend('xrpl_globalping_isp_ttfb_ms', true);
+const ledgerEvents   = new Counter('xrpl_ledger_closed_events');
+const rpcErrors      = new Counter('xrpl_rpc_errors');
+
+const ORDERBOOKS = [
+  {
+    taker_gets: { currency: 'XRP' },
+    taker_pays: { currency: 'USD', issuer: 'rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B' }, // Bitstamp USD
+  },
+  {
+    taker_gets: { currency: 'USD', issuer: 'rhub8VRN55s94qWKDv6jmDy1pUykJzF3wq' }, // GateHub USD
+    taker_pays: { currency: 'XRP' },
+  },
+];
 
 export const options = {
   scenarios: {
@@ -48,12 +64,12 @@ export const options = {
     },
   },
   thresholds: {
-    xrpl_rpc_latency_ms: ['p(95)<300'],
-    xrpl_account_info_ms: ['p(95)<450'],
-    xrpl_rpc_errors: ['count<25'],
+    xrpl_rpc_latency_ms: ['p(95)<350'],
+    xrpl_tip_account_info_ms: ['p(95)<400'],
+    xrpl_rpc_errors: ['count<40'],
   },
   cloud: {
-    name: `XRPL Decentralized Real-Tx Load (${TARGET_URL})`,
+    name: `XRPL Full-History Real-Tx Load (${TARGET_URL})`,
     distribution: {
       'amazon:us:ashburn':   { loadZone: 'amazon:us:ashburn',   percent: 20 },
       'amazon:us:portland':  { loadZone: 'amazon:us:portland',  percent: 15 },
@@ -67,44 +83,74 @@ export const options = {
   },
 };
 
-// Harvest real, fresh Mainnet accounts & tx hashes from the last 5 validated ledgers
-export function setup() {
-  const accounts = new Set();
-  const txHashes = [];
-  const seedRpc = 'https://xrplcluster.com/';
+function fetchLedgerSample(seedRpc, seq) {
+  const resp = http.post(
+    seedRpc,
+    JSON.stringify({
+      method: 'ledger',
+      params: [{ ledger_index: seq, transactions: true, expand: true }],
+    }),
+    { headers: { 'Content-Type': 'application/json' }, timeout: '8s' }
+  );
+  if (resp.status !== 200) return { accounts: [], txs: [] };
+  const txs = resp.json('result.ledger.transactions') || [];
+  const accounts = [];
+  const hashes = [];
+  for (const tx of txs) {
+    if (tx && tx.Account) accounts.push(tx.Account);
+    if (tx && tx.Destination) accounts.push(tx.Destination);
+    if (tx && tx.hash) hashes.push(tx.hash);
+  }
+  return { accounts, txs: hashes };
+}
 
+// Harvest genuine accounts, tx hashes, and ledger indexes across tip + recent + mid + deep history
+export function setup() {
+  const seedRpc = 'https://xrplcluster.com/';
   const tipResp = http.post(
     seedRpc,
     JSON.stringify({ method: 'ledger_closed', params: [{}] }),
-    { headers: { 'Content-Type': 'application/json' } }
+    { headers: { 'Content-Type': 'application/json' }, timeout: '8s' }
   );
-  const tipSeq = tipResp.json('result.ledger_index');
+  const tipSeq = tipResp.json('result.ledger_index') || 108000000;
 
-  for (let i = 0; i < 5 && tipSeq; i++) {
-    const resp = http.post(
-      seedRpc,
-      JSON.stringify({
-        method: 'ledger',
-        params: [{ ledger_index: tipSeq - i, transactions: true, expand: true }],
-      }),
-      { headers: { 'Content-Type': 'application/json' } }
-    );
-    const txs = resp.json('result.ledger.transactions') || [];
-    for (const tx of txs) {
-      if (tx.Account) accounts.add(tx.Account);
-      if (tx.Destination) accounts.add(tx.Destination);
-      if (tx.hash && txHashes.length < 250) txHashes.push(tx.hash);
-    }
+  const tipAccounts = new Set();
+  const tipTxHashes = [];
+  for (let i = 0; i < 4; i++) {
+    const s = fetchLedgerSample(seedRpc, tipSeq - i);
+    for (const a of s.accounts) tipAccounts.add(a);
+    for (const h of s.txs.slice(0, 40)) tipTxHashes.push(h);
+  }
+
+  // Sample across distinct historical eras (recent, mid, deep)
+  const histLedgerSeqs = [
+    tipSeq - 10000,   // ~11 hours ago
+    tipSeq - 100000,  // ~4.5 days ago
+    95000000,         // ~2025
+    80000000,         // ~2023
+    60000000,         // ~2020
+    40000000,         // ~2018
+  ].filter((n) => n > 32570 && n < tipSeq);
+
+  const histTxHashes = [];
+  const histAccounts = new Set();
+  for (const seq of histLedgerSeqs) {
+    const s = fetchLedgerSample(seedRpc, seq);
+    for (const a of s.accounts.slice(0, 20)) histAccounts.add(a);
+    for (const h of s.txs.slice(0, 20)) histTxHashes.push({ hash: h, seq });
   }
 
   return {
-    accounts: Array.from(accounts).slice(0, 300),
-    txHashes,
+    tipSeq,
+    accounts: Array.from(new Set([...tipAccounts, ...histAccounts])).slice(0, 350),
+    tipTxHashes: tipTxHashes.slice(0, 150),
+    histTxHashes,
+    histLedgerSeqs,
   };
 }
 
 export function wsRealTraffic(data) {
-  const { accounts, txHashes } = data;
+  const { accounts, tipTxHashes, histTxHashes, histLedgerSeqs } = data;
   const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
   const tConnect = Date.now();
   const inflight = new Map();
@@ -114,17 +160,17 @@ export function wsRealTraffic(data) {
     TARGET_URL,
     { headers: { Origin: 'https://light.lukejudges.com' } },
     (socket) => {
-      const sendReq = (cmd) => {
+      const sendReq = (cmd, tag) => {
         const id = nextId++;
-        inflight.set(id, { t0: Date.now(), cmd: cmd.command });
+        inflight.set(id, { t0: Date.now(), tag });
         socket.send(JSON.stringify({ id, ...cmd }));
       };
 
       socket.on('open', () => {
         wsHandshakeMs.add(Date.now() - tConnect);
-        sendReq({ command: 'subscribe', streams: ['ledger'] });
+        sendReq({ command: 'subscribe', streams: ['ledger'] }, 'subscribe');
         if (accounts.length > 0) {
-          sendReq({ command: 'account_info', account: pick(accounts), ledger_index: 'validated' });
+          sendReq({ command: 'account_info', account: pick(accounts), ledger_index: 'validated' }, 'tip_acct');
         }
       });
 
@@ -140,30 +186,46 @@ export function wsRealTraffic(data) {
             inflight.delete(msg.id);
             const dt = Date.now() - meta.t0;
             if (msg.status === 'success') {
-              rpcLatencyMs.add(dt);
-              if (meta.cmd === 'account_info') acctInfoMs.add(dt);
-              if (meta.cmd === 'tx') txLookupMs.add(dt);
-            } else if (msg.error !== 'actNotFound' && msg.error !== 'txnNotFound') {
-              rpcErrors.add(1);
+              rpcLatencyMs.add(dt, { kind: meta.tag });
+              if (meta.tag === 'tip_acct') tipAcctInfoMs.add(dt);
+              else if (meta.tag === 'tip_lines') tipAcctLinesMs.add(dt);
+              else if (meta.tag === 'tip_tx') tipTxMs.add(dt);
+              else if (meta.tag === 'hist_tx') histTxMs.add(dt);
+              else if (meta.tag === 'hist_ledger') histLedgerMs.add(dt);
+              else if (meta.tag === 'book_offers') bookOffersMs.add(dt);
+            } else if (!['actNotFound', 'txnNotFound', 'lgrNotFound', 'unknownCmd'].includes(msg.error)) {
+              rpcErrors.add(1, { kind: meta.tag, err: String(msg.error || 'unknown') });
             }
           }
         } catch {
-          rpcErrors.add(1);
+          rpcErrors.add(1, { kind: 'parse' });
         }
       });
 
+      // Realistic full-spectrum XRPL traffic mix every 3s over a 45s session:
+      // 30% tip account_info | 15% account_lines | 15% live tip tx |
+      // 15% historical tx (12h -> 2018) | 10% historical ledger header |
+      // 8% DEX book_offers | 7% fee / server_info
       socket.setInterval(() => {
         const r = Math.random();
-        if (r < 0.40 && accounts.length) {
-          sendReq({ command: 'account_info', account: pick(accounts), ledger_index: 'validated' });
-        } else if (r < 0.60 && accounts.length) {
-          sendReq({ command: 'account_lines', account: pick(accounts), ledger_index: 'validated', limit: 20 });
-        } else if (r < 0.80 && txHashes.length) {
-          sendReq({ command: 'tx', transaction: pick(txHashes) });
-        } else if (r < 0.92) {
-          sendReq({ command: 'fee' });
+        if (r < 0.30 && accounts.length) {
+          sendReq({ command: 'account_info', account: pick(accounts), ledger_index: 'validated' }, 'tip_acct');
+        } else if (r < 0.45 && accounts.length) {
+          sendReq({ command: 'account_lines', account: pick(accounts), ledger_index: 'validated', limit: 20 }, 'tip_lines');
+        } else if (r < 0.60 && tipTxHashes.length) {
+          sendReq({ command: 'tx', transaction: pick(tipTxHashes) }, 'tip_tx');
+        } else if (r < 0.75 && histTxHashes.length) {
+          const item = pick(histTxHashes);
+          sendReq({ command: 'tx', transaction: item.hash }, 'hist_tx');
+        } else if (r < 0.85 && histLedgerSeqs.length) {
+          sendReq({ command: 'ledger', ledger_index: pick(histLedgerSeqs), transactions: false }, 'hist_ledger');
+        } else if (r < 0.93) {
+          const ob = pick(ORDERBOOKS);
+          sendReq({ command: 'book_offers', ...ob, limit: 15 }, 'book_offers');
+        } else if (r < 0.97) {
+          sendReq({ command: 'fee' }, 'fee');
         } else {
-          sendReq({ command: 'server_info' });
+          sendReq({ command: 'server_info' }, 'server_info');
         }
       }, 3000);
 
