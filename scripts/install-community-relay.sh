@@ -63,10 +63,51 @@ NATIVE_DIR="${HOME}/.challenger-relay"
 NATIVE_BIN_DIR="${HOME}/.local/bin"
 NATIVE_PID_FILE="${NATIVE_DIR}/relay.pid"
 NATIVE_LOG_FILE="${NATIVE_DIR}/relay.log"
+NATIVE_PORT_FILE="${NATIVE_DIR}/relay.port"
 NATIVE_PLIST="${HOME}/Library/LaunchAgents/com.challenger.relay.plist"
 NATIVE_UNIT="${HOME}/.config/systemd/user/challenger-relay.service"
 NATIVE_RELEASE_TAG="${CHALLENGER_LIGHT_VERSION:-light-v0.4.0}"
 export PATH="${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:${PATH}"
+
+port_is_in_use() {
+  local p="$1"
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+  elif command -v ss >/dev/null 2>&1; then
+    ss -tln 2>/dev/null | grep -qE "[:.]${p}[[:space:]]" && return 0
+  elif command -v nc >/dev/null 2>&1; then
+    nc -z 127.0.0.1 "$p" >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
+
+pick_free_port() {
+  if [ -n "${CHALLENGER_PORT:-}" ]; then
+    echo "$CHALLENGER_PORT"
+    return 0
+  fi
+  local p
+  for p in $(seq 18080 18099); do
+    if ! port_is_in_use "$p"; then
+      echo "$p"
+      return 0
+    fi
+  done
+  echo "18080"
+}
+
+prepare_native_bin() {
+  local bin="$1"
+  chmod +x "$bin" 2>/dev/null || true
+  if [ "$(uname -s)" = "Darwin" ]; then
+    xattr -d com.apple.quarantine "$bin" >/dev/null 2>&1 || true
+    if command -v codesign >/dev/null 2>&1; then
+      if ! codesign -v "$bin" >/dev/null 2>&1; then
+        codesign --force --sign - "$bin" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+}
 
 HAS_DOCKER=0
 if [ "$FORCE_NATIVE" != "1" ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -75,7 +116,7 @@ fi
 
 stop_native() {
   if [ "$(uname -s)" = "Darwin" ] && [ -f "$NATIVE_PLIST" ]; then
-    launchctl unload "$NATIVE_PLIST" >/dev/null 2>&1 || true
+    launchctl bootout "gui/$(id -u)/com.challenger.relay" >/dev/null 2>&1 || launchctl unload "$NATIVE_PLIST" >/dev/null 2>&1 || true
     rm -f "$NATIVE_PLIST"
   fi
   if command -v systemctl >/dev/null 2>&1 && [ -f "$NATIVE_UNIT" ]; then
@@ -141,7 +182,8 @@ if [ "$STATUS_ONLY" = "1" ]; then
         echo ""
       fi
     fi
-    curl -fsS --max-time 3 "http://127.0.0.1:8080/health" 2>/dev/null && echo "" || true
+    NATIVE_PORT=$(cat "$NATIVE_PORT_FILE" 2>/dev/null || echo "18080")
+    curl -fsS --max-time 3 "http://127.0.0.1:${NATIVE_PORT}/health" 2>/dev/null && echo "" || true
   fi
   if [ "$FOUND" = "0" ]; then
     echo "No Challenger Mesh community relay is currently running."
@@ -166,7 +208,7 @@ install_native_cloudflared() {
     TMP_CF=$(mktemp -d)
     if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz" | tar -xz -C "$TMP_CF" 2>/dev/null; then
       mv "${TMP_CF}/cloudflared" "${NATIVE_BIN_DIR}/cloudflared"
-      chmod +x "${NATIVE_BIN_DIR}/cloudflared"
+      prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
       rm -rf "$TMP_CF"
       return 0
     fi
@@ -179,7 +221,7 @@ install_native_cloudflared() {
       armv7*|armhf) CF_ARCH="arm" ;;
     esac
     if [ -n "$CF_ARCH" ] && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}" -o "${NATIVE_BIN_DIR}/cloudflared" 2>/dev/null; then
-      chmod +x "${NATIVE_BIN_DIR}/cloudflared"
+      prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
       return 0
     fi
   fi
@@ -208,9 +250,13 @@ install_native_challenger_light() {
       BIN_PATH=$(find "$TMP_DL" -type f -name "challenger-light" | head -n 1 || true)
       if [ -n "$BIN_PATH" ]; then
         mv "$BIN_PATH" "${NATIVE_BIN_DIR}/challenger-light"
-        chmod +x "${NATIVE_BIN_DIR}/challenger-light"
+        prepare_native_bin "${NATIVE_BIN_DIR}/challenger-light"
         rm -rf "$TMP_DL"
-        return 0
+        if "${NATIVE_BIN_DIR}/challenger-light" --help >/dev/null 2>&1; then
+          return 0
+        fi
+        echo "  Prebuilt binary failed smoke test on this host; falling back to source build..."
+        rm -f "${NATIVE_BIN_DIR}/challenger-light"
       fi
     fi
     rm -rf "$TMP_DL"
@@ -244,10 +290,13 @@ run_native_relay() {
   install_native_cloudflared || true
 
   echo "[3/3] Starting challenger-light --join-mesh (auto-spawns Cloudflare Quick Tunnel)..."
+  NATIVE_PORT=$(pick_free_port)
+  echo "$NATIVE_PORT" > "$NATIVE_PORT_FILE"
+  echo "  Local bind: 127.0.0.1:${NATIVE_PORT}"
   : > "$NATIVE_LOG_FILE"
 
   if [ "$DAEMON" != "1" ]; then
-    exec "$LIGHT_BIN" --no-tui --join-mesh --mesh-listen 127.0.0.1:8080 --mesh-region "$REGION"
+    exec "$LIGHT_BIN" --no-tui --join-mesh --mesh-listen "127.0.0.1:${NATIVE_PORT}" --mesh-region "$REGION"
   fi
 
   OS_NAME=$(uname -s)
@@ -264,7 +313,7 @@ run_native_relay() {
     <string>${LIGHT_BIN}</string>
     <string>--no-tui</string>
     <string>--join-mesh</string>
-    <string>--mesh-listen</string><string>127.0.0.1:8080</string>
+    <string>--mesh-listen</string><string>127.0.0.1:${NATIVE_PORT}</string>
     <string>--mesh-region</string><string>${REGION}</string>
   </array>
   <key>EnvironmentVariables</key>
@@ -279,7 +328,8 @@ run_native_relay() {
 </dict>
 </plist>
 EOF
-    launchctl load -w "$NATIVE_PLIST"
+    launchctl bootout "gui/$(id -u)/com.challenger.relay" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/$(id -u)" "$NATIVE_PLIST" >/dev/null 2>&1 || launchctl load -w "$NATIVE_PLIST"
     echo "  Installed macOS LaunchAgent: ${NATIVE_PLIST}"
   elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     mkdir -p "$(dirname "$NATIVE_UNIT")"
@@ -292,7 +342,7 @@ After=network-online.target
 Type=simple
 Environment="PATH=${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="LAKEHOUSE_PUBLIC_URL=${LAKEHOUSE_URL}"
-ExecStart=${LIGHT_BIN} --no-tui --join-mesh --mesh-listen 127.0.0.1:8080 --mesh-region ${REGION}
+ExecStart=${LIGHT_BIN} --no-tui --join-mesh --mesh-listen 127.0.0.1:${NATIVE_PORT} --mesh-region ${REGION}
 Restart=always
 RestartSec=5
 StandardOutput=append:${NATIVE_LOG_FILE}
@@ -303,10 +353,11 @@ WantedBy=default.target
 EOF
     systemctl --user daemon-reload
     systemctl --user enable --now challenger-relay.service
+    loginctl enable-linger "$USER" >/dev/null 2>&1 || true
     echo "  Installed systemd user service: ${NATIVE_UNIT}"
   else
     nohup env PATH="${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:${PATH}" LAKEHOUSE_PUBLIC_URL="${LAKEHOUSE_URL}" \
-      "$LIGHT_BIN" --no-tui --join-mesh --mesh-listen 127.0.0.1:8080 --mesh-region "$REGION" \
+      "$LIGHT_BIN" --no-tui --join-mesh --mesh-listen "127.0.0.1:${NATIVE_PORT}" --mesh-region "$REGION" \
       >> "$NATIVE_LOG_FILE" 2>&1 &
     echo $! > "$NATIVE_PID_FILE"
     echo "  Started background process (PID $(cat "$NATIVE_PID_FILE"))"
@@ -364,16 +415,17 @@ docker network create "$NET" >/dev/null 2>&1 || true
 
 if [ "${CHALLENGER_NO_PULL:-0}" != "1" ]; then
   echo "Pulling ${IMAGE}..."
-  docker pull "$IMAGE" >/dev/null || {
+  if ! docker pull "$IMAGE" >/dev/null 2>&1; then
     if docker image inspect "$IMAGE" >/dev/null 2>&1; then
       echo "Using cached local ${IMAGE}."
     elif docker image inspect challenger-light:latest >/dev/null 2>&1; then
       IMAGE="challenger-light:latest"
     else
-      echo "Error: Failed to pull ${IMAGE}." >&2
-      exit 1
+      echo "Docker pull failed — automatically falling back to Native (Non-Docker) mode..."
+      stop_docker
+      run_native_relay
     fi
-  }
+  fi
 fi
 
 RESTART_ARGS=()
@@ -408,12 +460,16 @@ docker run -d \
   --trust-cf-headers >/dev/null
 
 echo "[2/3] Opening outbound Cloudflare Quick Tunnel (hides your home IP)..."
-docker run -d \
+if ! docker run -d \
   "${RESTART_ARGS[@]}" \
   --name "$TUNNEL_CTR" \
   --network "$NET" \
   cloudflare/cloudflared:latest \
-  tunnel --no-autoupdate --metrics 0.0.0.0:2000 --url "http://${RELAY_CTR}:8080" >/dev/null
+  tunnel --no-autoupdate --metrics 0.0.0.0:2000 --url "http://${RELAY_CTR}:8080" >/dev/null 2>&1; then
+  echo "Docker tunnel container failed to start — automatically falling back to Native (Non-Docker) mode..."
+  stop_docker
+  run_native_relay
+fi
 
 TUNNEL_URL=""
 for _ in $(seq 1 30); do
