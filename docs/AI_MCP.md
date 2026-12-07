@@ -35,20 +35,39 @@ Pair with `challenger-light` (`127.0.0.1:5005`) for a **zero-database, cryptogra
 bash deploy/mcp/build-dxt.sh
 ```
 
-## Available Tools (23)
+## Ask Your Local AI Agent to Set Up a Relay (Zero Headache)
+
+Connect **Claude Code**, **Cursor**, **Codex**, or **Antigravity** to `https://challenger.lukejudges.com/mcp` (zero local MCP install needed) and just say:
+
+> *"Set up a Challenger Mesh relay on this machine for me."*
+
+Using the built-in `setup_relay` prompt and `xrpl_mesh_join_guide` tool, your local AI agent will:
+1. Detect your OS/arch and check whether Docker, `cloudflared`, or `challenger-light` is installed.
+2. Pick **zero-port-forward mode** by default (outbound Cloudflare Quick Tunnel—no domain, no router port forwarding, home IP hidden) for macOS/Linux/Windows, or Caddy TLS for a VPS.
+3. Ask for your confirmation, launch the relay, and **self-verify** it via `xrpl_mesh_relay_health` and `xrpl_mesh_status`.
+
+## Available Tools (31)
 
 | Tool | Category | What it does |
 |---|---|---|
 | `xrpl_network_status` | Read | Live validated tip, base/median fees, reserves, UNL quorum, peers |
 | `xrpl_account_summary` | Read | Human-readable XRP balance, sequence, reserves, trustlines, objects + ledger provenance |
 | `xrpl_account_history` | Read | Account transaction history (`account_tx`) with clean per-tx summaries and pagination marker |
+| `xrpl_account_query` | Read | Specialized Bonneville account/issuer RPCs: `offers`, `channels`, `currencies`, `gateway_balances`, `deposit_authorized`, `noripple_check` |
 | `xrpl_orderbook` | Read | Live DEX order book (`book_offers`) |
+| `xrpl_path_find` | Read | Lock-free DEX + AMM payment pathfinding (`ripple_path_find`) on Bonneville |
 | `xrpl_amm_info` | Read | Live XRPL AMM pool reserves, LP token supply, trading fee (and bps), auction slot, and vote slots |
+| `xrpl_account_nfts` | Read | List XLS-20 NFTs owned by an account (`account_nfts`) |
+| `xrpl_nft_offers` | Read | Fetch open XLS-20 NFT buy and/or sell offers (`nft_buy_offers` / `nft_sell_offers`) |
+| `xrpl_vault_info` | Read | Inspect an XLS-65 Single Asset Vault by `vault_id` or (`owner`, `seq`) |
+| `xrpl_oracle_get` | Read | Fetch an on-chain XLS-47 XRPL Price Oracle document (`oracle_get`) |
 | `xrpl_explain_tx` | Read | Fetch & decode any validated transaction + fee + `TER` + delivered amount |
 | `xrpl_ledger` | Read | Fetch a validated ledger header by sequence, hash, or `validated` (preserving SHAMap proof metadata) |
 | `xrpl_ledger_entry` | Read | Fetch a verified ledger state entry by 64-char hex SHAMap keylet |
+| `xrpl_lakehouse_status` | Lakehouse | Inspect Challenger Lakehouse (`challenger-archive` CHALPACK v3) full-history coverage & `--from-archive` mirror command |
+| `xrpl_lakehouse_ledger` | Lakehouse | Fetch an immutable historical XRPL ledger (back to genesis `32570`) directly from the Cloudflare R2 Lakehouse edge |
 | `xrpl_verify_proof` | Verify | Cryptographically verify a 16-way XRPL SHAMap Merkle proof in-process (zero trust) and extract the proven leaf payload |
-| `xrpl_simulate_tx` | Simulate | In-process Rust `xrpl-tx-engine` dry-run against live Mainnet state (exact `TER` + balance diffs) |
+| `xrpl_simulate_tx` | Simulate | Dry-run unsigned txs in-process with `xrpl-tx-engine` or via node-native lock-free XLS-69 `simulate` RPC (`mode: "local" \| "rpc" \| "auto"`) |
 | `xrpl_sandbox_create` | Sandbox | Create an ephemeral Mainnet-fork sandbox (optionally minting test XRP into test accounts) |
 | `xrpl_sandbox_exec` | Sandbox | Execute 1..N transactions sequentially inside the fork and inspect cumulative state diffs |
 | `xrpl_sandbox_inspect` | Sandbox | Compare forked sandbox account state side-by-side with live Mainnet baseline |
@@ -60,7 +79,7 @@ bash deploy/mcp/build-dxt.sh
 | `xrpl_pay_prepare` | Pay | Prepare a locked pure-XRP Payment to a verified `@handle` with signing payload + deep link |
 | `xrpl_mesh_status` | Mesh | Live Challenger Mesh fleet summary (`network.json`) + Mini-Jev contextual-bandit router weights & ranked candidates (`/router/stats`) |
 | `xrpl_mesh_relay_health` | Mesh | Probe live `/health` telemetry for a core relay (`eu`, `us-east`, `us-west`, `apac`, `gcc`), `all` 5 in parallel, or an SSRF-validated public `https://` relay URL |
-| `xrpl_mesh_join_guide` | Mesh | Ready-to-run commands for `challenger-light`, `--join-mesh` / live `r` TUI toggle, 1-click Docker relay installer, self-registration API, and unified TUI hotkeys |
+| `xrpl_mesh_join_guide` | Mesh | Up-to-date zero-port-forward (Docker + Cloudflare Quick Tunnel or native `challenger-light --join-mesh`) & VPS relay setup commands + 5-step `agent_runbook` |
 | `xrpl_validator_perf` | Telemetry | Live Challenger Mainnet validator & Bonneville performance telemetry from `live.json` (state, ledger seq, lag, close_ms, apply_ms, 1h/24h agreement, Pitwall divergences, uptime) |
 
 ## Security Model

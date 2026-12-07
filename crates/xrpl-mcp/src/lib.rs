@@ -53,7 +53,7 @@ mod tests {
             .await
             .expect("tools/list returns response");
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 23);
+        assert_eq!(list.len(), 31);
         assert!(list.iter().any(|t| t["name"] == "xrpl_simulate_tx"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_sandbox_exec"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_prepare_tx"));
@@ -70,6 +70,14 @@ mod tests {
         assert!(list.iter().any(|t| t["name"] == "xrpl_amm_info"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_validator_perf"));
         assert!(list.iter().any(|t| t["name"] == "xrpl_verify_proof"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_path_find"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_account_nfts"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_nft_offers"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_vault_info"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_oracle_get"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_account_query"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_lakehouse_status"));
+        assert!(list.iter().any(|t| t["name"] == "xrpl_lakehouse_ledger"));
     }
 
     #[test]
@@ -175,6 +183,14 @@ mod tests {
         assert!(paths.contains_key("/tools/xrpl_amm_info"));
         assert!(paths.contains_key("/tools/xrpl_validator_perf"));
         assert!(paths.contains_key("/tools/xrpl_verify_proof"));
+        assert!(paths.contains_key("/tools/xrpl_path_find"));
+        assert!(paths.contains_key("/tools/xrpl_account_nfts"));
+        assert!(paths.contains_key("/tools/xrpl_nft_offers"));
+        assert!(paths.contains_key("/tools/xrpl_vault_info"));
+        assert!(paths.contains_key("/tools/xrpl_oracle_get"));
+        assert!(paths.contains_key("/tools/xrpl_account_query"));
+        assert!(paths.contains_key("/tools/xrpl_lakehouse_status"));
+        assert!(paths.contains_key("/tools/xrpl_lakehouse_ledger"));
     }
 
     #[test]
@@ -730,15 +746,19 @@ mod tests {
         assert_eq!(res["platform"], "macos");
         assert_eq!(res["domain"], "relay.example.com");
         assert_eq!(res["region"], "us-west");
-        assert!(res["challenger_light"]["install_and_launch"]
+        assert!(res["challenger_light"]["install_command"]
             .as_str()
             .unwrap()
             .contains("xrpl-light-client"));
-        assert!(res["challenger_light"]["join_mesh_command"]
+        assert!(res["challenger_light"]["join_mesh_zero_port"]
+            .as_str()
+            .unwrap()
+            .contains("--join-mesh"));
+        assert!(res["challenger_light"]["join_mesh_custom_domain"]
             .as_str()
             .unwrap()
             .contains("--mesh-url https://relay.example.com"));
-        assert!(res["docker_relay_installer"]["one_click_command"]
+        assert!(res["zero_port_docker"]["macos_linux_command"]
             .as_str()
             .unwrap()
             .contains("install-relay.sh"));
@@ -919,5 +939,106 @@ mod tests {
             .unwrap();
         assert_eq!(empty["verified"], false);
         assert!(empty["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn mesh_join_guide_and_setup_relay_prompt_provide_zero_port_agent_runbook() {
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+
+        // 1. macOS zero-port guide includes install-relay.sh, auto-tunnel note, and 5-step agent_runbook
+        let mac = srv
+            .call_tool(
+                "xrpl_mesh_join_guide",
+                &json!({ "platform": "macos", "region": "us-east", "label": "Luke Mac" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mac["platform"], "macos");
+        assert!(mac["recommended_command"]
+            .as_str()
+            .unwrap()
+            .contains("install-relay.sh"));
+        assert_eq!(mac["mesh_http_rpc_endpoint"], "https://mesh.lukejudges.com/rpc");
+        let runbook = mac["agent_runbook"].as_array().unwrap();
+        assert_eq!(runbook.len(), 5);
+        assert_eq!(runbook[0]["action"], "detect_environment");
+        assert_eq!(runbook[3]["action"], "verify_relay_health");
+
+        // 2. Windows guide uses PowerShell install-relay.ps1
+        let win = srv
+            .call_tool("xrpl_mesh_join_guide", &json!({ "platform": "windows" }))
+            .await
+            .unwrap();
+        assert!(win["recommended_command"]
+            .as_str()
+            .unwrap()
+            .contains("install-relay.ps1"));
+
+        // 3. prompts/list includes setup_relay and prompts/get returns actionable runbook
+        let prompts = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "prompts/list",
+                "params": {}
+            }))
+            .await
+            .unwrap();
+        assert!(prompts["result"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "setup_relay"));
+
+        let prompt = srv
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "prompts/get",
+                "params": {
+                    "name": "setup_relay",
+                    "arguments": { "platform": "macos", "region": "eu-central" }
+                }
+            }))
+            .await
+            .unwrap();
+        let text = prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("xrpl_mesh_join_guide"));
+        assert!(text.contains("xrpl_mesh_relay_health"));
+        assert!(text.contains("xrpl_mesh_status"));
+    }
+
+    #[tokio::test]
+    async fn lakehouse_ledger_rejects_pre_genesis_and_ssrf_urls() {
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+
+        let err_seq = srv
+            .call_tool("xrpl_lakehouse_ledger", &json!({ "ledger_index": 100 }))
+            .await
+            .unwrap_err();
+        assert!(err_seq.contains("32570"));
+
+        let err_ssrf = srv
+            .call_tool(
+                "xrpl_lakehouse_ledger",
+                &json!({
+                    "ledger_index": 32570,
+                    "archive_base_url": "https://127.0.0.1/archive/ledger"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_ssrf.contains("SSRF blocked"));
+
+        let err_manifest_ssrf = srv
+            .call_tool(
+                "xrpl_lakehouse_status",
+                &json!({ "manifest_url": "https://169.254.169.254/latest/meta-data" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_manifest_ssrf.contains("SSRF blocked"));
     }
 }

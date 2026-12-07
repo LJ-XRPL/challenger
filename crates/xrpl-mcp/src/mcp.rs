@@ -83,7 +83,7 @@ impl McpServer {
                     "title": "Challenger XRPL Node",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Challenger AI-native XRPL Mainnet node (100% key-free: never asks for seeds or broadcasts live transactions). Always cite the validated ledger sequence/hash on reads, convert XRP to drops (1 XRP = 1,000,000 drops) when building transactions, dry-run via xrpl_simulate_tx or an ephemeral Mainnet fork (xrpl_sandbox_*) before calling xrpl_prepare_tx, and present balance diffs + exact TER codes clearly."
+                "instructions": "Challenger AI-native XRPL Mainnet node (100% key-free: never asks for seeds or broadcasts live transactions). Always cite the validated ledger sequence/hash on reads, convert XRP to drops (1 XRP = 1,000,000 drops) when building transactions, dry-run via xrpl_simulate_tx (local or native XLS-69 RPC) or an ephemeral Mainnet fork (xrpl_sandbox_*) before calling xrpl_prepare_tx, and present balance diffs + exact TER codes clearly. If the user asks you to set up a Challenger Mesh relay, use the `setup_relay` prompt and `xrpl_mesh_join_guide` (defaulting to zero-port-forward Cloudflare Tunnel mode), inspect their local environment, ask before installing/starting, and verify live registration with `xrpl_mesh_relay_health` and `xrpl_mesh_status`."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
@@ -160,6 +160,14 @@ impl McpServer {
             "xrpl_amm_info" => self.tool_amm_info(args).await,
             "xrpl_validator_perf" => crate::mesh::tool_validator_perf(args).await,
             "xrpl_verify_proof" => crate::mesh::tool_verify_proof(args),
+            "xrpl_path_find" => self.tool_path_find(args).await,
+            "xrpl_account_nfts" => self.tool_account_nfts(args).await,
+            "xrpl_nft_offers" => self.tool_nft_offers(args).await,
+            "xrpl_vault_info" => self.tool_vault_info(args).await,
+            "xrpl_oracle_get" => self.tool_oracle_get(args).await,
+            "xrpl_account_query" => self.tool_account_query(args).await,
+            "xrpl_lakehouse_status" => crate::mesh::tool_lakehouse_status(args).await,
+            "xrpl_lakehouse_ledger" => crate::mesh::tool_lakehouse_ledger(args).await,
             _ => Err(format!("unknown tool `{name}`")),
         }
     }
@@ -357,6 +365,34 @@ impl McpServer {
             .get("tx_json")
             .cloned()
             .ok_or_else(|| "missing required parameter `tx_json`".to_owned())?;
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "local".to_owned());
+
+        if mode == "rpc" || (mode == "auto" && self.rpc.is_some()) {
+            if let Some(rpc) = self.rpc.as_ref() {
+                match rpc
+                    .call("simulate", json!({ "tx_json": tx_json, "ledger_index": "validated" }))
+                    .await
+                {
+                    Ok(res) => {
+                        return Ok(json!({
+                            "simulation_mode": "rpc_xls69",
+                            "result": res,
+                        }));
+                    }
+                    Err(e) if mode == "rpc" => return Err(e.to_string()),
+                    Err(_) => {
+                        // In `auto` mode, gracefully fall back to in-process simulation.
+                    }
+                }
+            } else if mode == "rpc" {
+                return Err("mode `rpc` requires a backing XRPL RPC endpoint".to_owned());
+            }
+        }
+
         if args.get("allow_high_fee").and_then(Value::as_bool) == Some(true) {
             if let Some(m) = tx_json.as_object_mut() {
                 m.insert("allow_high_fee".to_owned(), Value::Bool(true));
@@ -970,6 +1006,342 @@ impl McpServer {
         }))
     }
 
+    async fn tool_path_find(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let source_account = args
+            .get("source_account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `source_account`".to_owned())?;
+        let destination_account = args
+            .get("destination_account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `destination_account`".to_owned())?;
+        let destination_amount = args
+            .get("destination_amount")
+            .ok_or_else(|| "missing required parameter `destination_amount`".to_owned())?;
+
+        let mut params = json!({
+            "source_account": source_account,
+            "destination_account": destination_account,
+            "destination_amount": destination_amount,
+            "ledger_index": "validated",
+        });
+        if let Some(obj) = params.as_object_mut() {
+            if let Some(sm) = args.get("send_max").filter(|v| !v.is_null()) {
+                obj.insert("send_max".to_owned(), sm.clone());
+            }
+            if let Some(sc) = args.get("source_currencies").filter(|v| v.is_array()) {
+                obj.insert("source_currencies".to_owned(), sc.clone());
+            }
+            if let Some(dom) = args.get("domain").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                obj.insert("domain".to_owned(), json!(dom));
+            }
+        }
+
+        let res = rpc
+            .call("ripple_path_find", params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "source_account": source_account,
+            "destination_account": destination_account,
+            "destination_amount": destination_amount,
+            "alternatives_count": res.get("alternatives").and_then(Value::as_array).map_or(0, Vec::len),
+            "alternatives": res.get("alternatives"),
+            "destination_currencies": res.get("destination_currencies"),
+            "full_reply": res.get("full_reply"),
+            "ledger_index": res.get("ledger_index").or_else(|| res.get("ledger_current_index")),
+            "validated": res.get("validated"),
+        }))
+    }
+
+    async fn tool_account_nfts(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let account = args
+            .get("account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `account`".to_owned())?;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 400);
+
+        let mut params = json!({
+            "account": account,
+            "ledger_index": "validated",
+            "limit": limit,
+        });
+        if let Some(marker) = args.get("marker").filter(|v| !v.is_null()) {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("marker".to_owned(), marker.clone());
+            }
+        }
+
+        let res = rpc
+            .call("account_nfts", params)
+            .await
+            .map_err(|e| e.to_string())?;
+        let nfts = res.get("account_nfts").cloned().unwrap_or_else(|| json!([]));
+        Ok(json!({
+            "account": account,
+            "count": nfts.as_array().map_or(0, Vec::len),
+            "account_nfts": nfts,
+            "marker": res.get("marker"),
+            "ledger_index": res.get("ledger_index"),
+            "validated": res.get("validated"),
+        }))
+    }
+
+    async fn tool_nft_offers(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let nft_id = args
+            .get("nft_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `nft_id` (64-hex NFTokenID)".to_owned())?;
+        let side = args
+            .get("side")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "both".to_owned());
+        if !matches!(side.as_str(), "both" | "buy" | "sell") {
+            return Err("`side` must be \"both\", \"buy\", or \"sell\"".to_owned());
+        }
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let params = json!({
+            "nft_id": nft_id,
+            "ledger_index": "validated",
+            "limit": limit,
+        });
+
+        let buy = if side == "both" || side == "buy" {
+            rpc.call("nft_buy_offers", params.clone())
+                .await
+                .ok()
+                .and_then(|r| r.get("offers").cloned())
+        } else {
+            None
+        };
+        let sell = if side == "both" || side == "sell" {
+            rpc.call("nft_sell_offers", params)
+                .await
+                .ok()
+                .and_then(|r| r.get("offers").cloned())
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "nft_id": nft_id,
+            "side": side,
+            "buy_offers": buy,
+            "sell_offers": sell,
+        }))
+    }
+
+    async fn tool_vault_info(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let mut params = json!({ "ledger_index": "validated" });
+        if let Some(obj) = params.as_object_mut() {
+            if let Some(vid) = args
+                .get("vault_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("vault_id".to_owned(), json!(vid));
+            } else {
+                let owner = args
+                    .get("owner")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "provide either `vault_id` (64-hex) or both `owner` and `seq`".to_owned()
+                    })?;
+                let seq = args
+                    .get("seq")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing `seq` (vault owner creation sequence)".to_owned())?;
+                obj.insert("owner".to_owned(), json!(owner));
+                obj.insert("seq".to_owned(), json!(seq));
+            }
+        }
+        rpc.call("vault_info", params)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn tool_oracle_get(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let account = args
+            .get("account")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `account`".to_owned())?;
+        let doc_id = args
+            .get("oracle_document_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing required integer parameter `oracle_document_id`".to_owned())?;
+
+        rpc.call(
+            "oracle_get",
+            json!({
+                "account": account,
+                "oracle_document_id": doc_id,
+                "ledger_index": "validated",
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    async fn tool_account_query(&self, args: &Value) -> Result<Value, String> {
+        let rpc = self.require_rpc()?;
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .ok_or_else(|| {
+                "missing required parameter `query` (`offers`, `channels`, `currencies`, `gateway_balances`, `deposit_authorized`, or `noripple_check`)".to_owned()
+            })?;
+
+        let (method, params) = match query.as_str() {
+            "offers" => {
+                let account = args
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required parameter `account`".to_owned())?;
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 400);
+                (
+                    "account_offers",
+                    json!({ "account": account, "ledger_index": "validated", "limit": limit }),
+                )
+            }
+            "channels" => {
+                let account = args
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required parameter `account`".to_owned())?;
+                let mut p = json!({ "account": account, "ledger_index": "validated" });
+                if let Some(dst) = args
+                    .get("destination_account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(o) = p.as_object_mut() {
+                        o.insert("destination_account".to_owned(), json!(dst));
+                    }
+                }
+                ("account_channels", p)
+            }
+            "currencies" => {
+                let account = args
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required parameter `account`".to_owned())?;
+                (
+                    "account_currencies",
+                    json!({ "account": account, "ledger_index": "validated" }),
+                )
+            }
+            "gateway_balances" => {
+                let account = args
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required parameter `account`".to_owned())?;
+                let mut p = json!({ "account": account, "ledger_index": "validated" });
+                if let Some(hw) = args.get("hotwallet").filter(|v| !v.is_null()) {
+                    if let Some(o) = p.as_object_mut() {
+                        o.insert("hotwallet".to_owned(), hw.clone());
+                    }
+                }
+                ("gateway_balances", p)
+            }
+            "deposit_authorized" => {
+                let src = args
+                    .get("source_account")
+                    .or_else(|| args.get("account"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing `source_account` (or `account`)".to_owned())?;
+                let dst = args
+                    .get("destination_account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing `destination_account`".to_owned())?;
+                (
+                    "deposit_authorized",
+                    json!({
+                        "source_account": src,
+                        "destination_account": dst,
+                        "ledger_index": "validated",
+                    }),
+                )
+            }
+            "noripple_check" => {
+                let account = args
+                    .get("account")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required parameter `account`".to_owned())?;
+                let role = args
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "user".to_owned());
+                if role != "user" && role != "gateway" {
+                    return Err("`role` must be \"user\" or \"gateway\"".to_owned());
+                }
+                (
+                    "noripple_check",
+                    json!({
+                        "account": account,
+                        "role": role,
+                        "ledger_index": "validated",
+                    }),
+                )
+            }
+            other => {
+                return Err(format!(
+                    "unsupported `query` `{other}`: expected offers, channels, currencies, gateway_balances, deposit_authorized, or noripple_check"
+                ));
+            }
+        };
+
+        let res = rpc.call(method, params).await.map_err(|e| e.to_string())?;
+        Ok(json!({
+            "query": query,
+            "rpc_method": method,
+            "result": res,
+        }))
+    }
+
     async fn handle_resource_read(&self, params: &Value) -> Result<Value, (i32, String)> {
         let uri = params
             .get("uri")
@@ -1067,7 +1439,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "xrpl_simulate_tx",
-            "description": "Dry-run any unsigned XRPL transaction in-process using Challenger's Rust xrpl-tx-engine against live Mainnet state. Returns exact TER result, fee, and before/after balance diffs without spending XRP or requiring private keys.",
+            "description": "Dry-run any unsigned XRPL transaction in-process using Challenger's Rust xrpl-tx-engine (or via the node's native lock-free XLS-69 `simulate` RPC when `mode: \"rpc\"` or `\"auto\"`). Returns exact TER result, fee, and before/after balance diffs without spending XRP or requiring private keys.",
             "annotations": {
                 "title": "Simulate XRPL Transaction",
                 "readOnlyHint": true,
@@ -1078,7 +1450,13 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tx_json": { "type": "object", "description": "XRPL transaction JSON (TransactionType, Account, Destination, Amount, etc.). Fee and Sequence are auto-filled if omitted." }
+                    "tx_json": { "type": "object", "description": "XRPL transaction JSON (TransactionType, Account, Destination, Amount, etc.). Fee and Sequence are auto-filled if omitted." },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["local", "rpc", "auto"],
+                        "default": "local",
+                        "description": "`local` runs in-process Rust xrpl-tx-engine, `rpc` calls node-native XLS-69 `simulate` directly on Bonneville, `auto` prefers node `simulate` and falls back to local."
+                    }
                 },
                 "required": ["tx_json"]
             }
@@ -1304,9 +1682,9 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "xrpl_mesh_join_guide",
-            "description": "Generate ready-to-run commands to install challenger-light, join the Challenger Mesh (--join-mesh or live 'r' TUI toggle), deploy a 1-click Docker relay, self-register via API, and use unified Challenger TUI hotkeys.",
+            "description": "Generate up-to-date zero-port-forward (Docker + Cloudflare Quick Tunnel or native `challenger-light --join-mesh`) and VPS relay setup commands, plus a step-by-step `agent_runbook` so a local AI agent can install, launch, and verify a Challenger Mesh relay for the user.",
             "annotations": {
-                "title": "Get Challenger Mesh Join Guide",
+                "title": "Get Challenger Mesh Relay Setup Guide",
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
@@ -1317,16 +1695,25 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "platform": {
                         "type": "string",
-                        "enum": ["macos", "linux", "docker"],
-                        "description": "Target platform ('macos', 'linux', or 'docker')."
+                        "enum": ["macos", "linux", "windows", "docker", "vps"],
+                        "description": "Target platform ('macos', 'linux', 'windows', 'docker', or 'vps')."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "zero_port_docker", "native_light", "vps_domain"],
+                        "description": "Relay deployment mode (default: zero-port-forward Cloudflare Tunnel for home machines, Caddy TLS for VPS)."
                     },
                     "domain": {
                         "type": "string",
-                        "description": "Optional public HTTPS domain for your relay (e.g. relay.example.com)."
+                        "description": "Optional public HTTPS domain for VPS/custom-domain relays (not needed in zero-port-forward mode)."
                     },
                     "region": {
                         "type": "string",
-                        "description": "Optional region label (e.g. eu-central, us-east, ap-southeast)."
+                        "description": "Optional region label (e.g. community, eu-central, us-east, ap-southeast)."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional human-friendly relay label (e.g. 'My Mac Relay')."
                     }
                 }
             }
@@ -1452,6 +1839,208 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["root_hash", "key", "proof_nodes"]
             }
         }),
+        json!({
+            "name": "xrpl_path_find",
+            "description": "Run lock-free DEX + AMM payment pathfinding (ripple_path_find) on Bonneville to find optimal cross-currency payment paths and source amounts.",
+            "annotations": {
+                "title": "Find XRPL Payment Paths",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_account": { "type": "string", "description": "Sender classic r-address." },
+                    "destination_account": { "type": "string", "description": "Recipient classic r-address." },
+                    "destination_amount": {
+                        "description": "Amount to deliver: XRP drops string (e.g. \"10000000\") or IOU object {\"currency\",\"issuer\",\"value\"}."
+                    },
+                    "send_max": {
+                        "description": "Optional maximum source amount (XRP drops string or IOU object)."
+                    },
+                    "source_currencies": {
+                        "type": "array",
+                        "description": "Optional list of source currency descriptors to constrain pathfinding."
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "Optional 64-hex Permissioned Domain ID."
+                    }
+                },
+                "required": ["source_account", "destination_account", "destination_amount"]
+            }
+        }),
+        json!({
+            "name": "xrpl_account_nfts",
+            "description": "List XLS-20 NFTs owned by an XRPL account via account_nfts.",
+            "annotations": {
+                "title": "List Account NFTs",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Classic XRPL r-address." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 400, "default": 50 },
+                    "marker": { "description": "Optional pagination marker." }
+                },
+                "required": ["account"]
+            }
+        }),
+        json!({
+            "name": "xrpl_nft_offers",
+            "description": "Fetch open XLS-20 NFT buy and/or sell offers for a 64-hex NFTokenID (nft_buy_offers / nft_sell_offers).",
+            "annotations": {
+                "title": "Inspect XRPL NFT Offers",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "nft_id": { "type": "string", "description": "64-char hex NFTokenID." },
+                    "side": {
+                        "type": "string",
+                        "enum": ["both", "buy", "sell"],
+                        "default": "both",
+                        "description": "Which offer book(s) to query."
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                },
+                "required": ["nft_id"]
+            }
+        }),
+        json!({
+            "name": "xrpl_vault_info",
+            "description": "Inspect an XLS-65 Single Asset Vault on XRPL Mainnet by 64-hex vault_id or (owner + seq).",
+            "annotations": {
+                "title": "Inspect XLS-65 Vault",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "vault_id": { "type": "string", "description": "64-char hex Vault ledger entry ID." },
+                    "owner": { "type": "string", "description": "Vault owner r-address (used with `seq` when `vault_id` is omitted)." },
+                    "seq": { "type": "integer", "description": "Vault creation sequence number (used with `owner`)." }
+                }
+            }
+        }),
+        json!({
+            "name": "xrpl_oracle_get",
+            "description": "Fetch an on-chain XLS-47 XRPL Price Oracle document by provider account and oracle_document_id.",
+            "annotations": {
+                "title": "Query XRPL Price Oracle",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "account": { "type": "string", "description": "Oracle provider classic r-address." },
+                    "oracle_document_id": { "type": "integer", "description": "Unsigned 32-bit OracleDocumentID." }
+                },
+                "required": ["account", "oracle_document_id"]
+            }
+        }),
+        json!({
+            "name": "xrpl_account_query",
+            "description": "Run specialized Bonneville account/issuer RPCs: open DEX offers (`offers`), payment channels (`channels`), send/receive currencies (`currencies`), issuer obligations (`gateway_balances`), deposit pre-auth check (`deposit_authorized`), or NoRipple audit (`noripple_check`).",
+            "annotations": {
+                "title": "Query XRPL Account Details",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "enum": ["offers", "channels", "currencies", "gateway_balances", "deposit_authorized", "noripple_check"],
+                        "description": "Which specialized RPC query to run."
+                    },
+                    "account": { "type": "string", "description": "Primary classic XRPL r-address (or source_account for deposit_authorized)." },
+                    "source_account": { "type": "string", "description": "Sender r-address for `deposit_authorized`." },
+                    "destination_account": { "type": "string", "description": "Destination r-address for `deposit_authorized` or optional filter for `channels`." },
+                    "hotwallet": { "description": "Optional hotwallet r-address string or array of r-addresses for `gateway_balances`." },
+                    "role": { "type": "string", "enum": ["user", "gateway"], "description": "Account role for `noripple_check` (default: 'user')." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 400, "default": 50 }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "xrpl_lakehouse_status",
+            "description": "Inspect Challenger Lakehouse (challenger-archive CHALPACK v3) full-history XRPL archive coverage, pack count, latest archived ledger, and zero-trust `--from-archive` mirror command.",
+            "annotations": {
+                "title": "Check Challenger Lakehouse Status",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_url": {
+                        "type": "string",
+                        "description": "Optional SSRF-validated HTTPS override for manifest.json (default: https://archive.lukejudges.com/manifest.json)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "xrpl_lakehouse_ledger",
+            "description": "Fetch an immutable historical XRPL Mainnet ledger (all the way back to genesis 32570) directly from the Challenger Lakehouse Cloudflare R2 edge (zero origin hops).",
+            "annotations": {
+                "title": "Fetch Historical Ledger from Lakehouse",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ledger_index": {
+                        "type": "integer",
+                        "minimum": 32570,
+                        "description": "Historical XRPL Mainnet ledger sequence (>= 32570)."
+                    },
+                    "include_transactions": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Whether to include transaction blobs/metadata in the response."
+                    },
+                    "max_transactions": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 50,
+                        "description": "Maximum number of transactions to return (caps LLM context size)."
+                    },
+                    "archive_base_url": {
+                        "type": "string",
+                        "description": "Optional SSRF-validated HTTPS base URL override (default: https://mesh.lukejudges.com/archive/ledger)."
+                    }
+                },
+                "required": ["ledger_index"]
+            }
+        }),
     ]
 }
 
@@ -1504,6 +2093,16 @@ fn prompt_definitions() -> Vec<Value> {
             "description": "Fork live Mainnet state into an ephemeral sandbox and run a multi-step transaction sequence.",
             "arguments": [{ "name": "goal", "description": "What strategy or tx flow to test", "required": true }]
         }),
+        json!({
+            "name": "setup_relay",
+            "description": "Guided runbook for a local AI agent (Claude Code, Cursor, Codex, Antigravity) to set up, launch, and verify a zero-port-forward Challenger Mesh relay on the user's machine.",
+            "arguments": [
+                { "name": "platform", "description": "Optional platform hint (macos, linux, windows, vps)", "required": false },
+                { "name": "mode", "description": "Optional mode (auto, zero_port_docker, native_light, vps_domain)", "required": false },
+                { "name": "region", "description": "Optional region label (e.g. us-east, eu-central, community)", "required": false },
+                { "name": "label", "description": "Optional relay display label", "required": false }
+            ]
+        }),
     ]
 }
 
@@ -1546,6 +2145,32 @@ fn handle_prompt_get(params: &Value) -> Result<Value, (i32, String)> {
                 .and_then(Value::as_str)
                 .unwrap_or("test a payment flow");
             format!("Create an ephemeral Mainnet fork with `xrpl_sandbox_create`, execute the transactions for `{goal}` using `xrpl_sandbox_exec`, inspect the before/after diffs with `xrpl_sandbox_inspect`, and clean up with `xrpl_sandbox_drop`.")
+        }
+        "setup_relay" => {
+            let platform = args
+                .get("platform")
+                .and_then(Value::as_str)
+                .unwrap_or("auto-detect");
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let region = args
+                .get("region")
+                .and_then(Value::as_str)
+                .unwrap_or("community");
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("Community Relay");
+            format!(
+                "Help the user set up a Challenger Mesh relay with zero headache (requested platform: `{platform}`, mode: `{mode}`, region: `{region}`, label: `{label}`). Follow these steps:\n\
+                 1. Run safe read-only checks on the user's machine to detect OS/arch, whether Docker is running (`docker info`), and whether `cloudflared`, `challenger-light`, or `cargo` are installed.\n\
+                 2. Call `xrpl_mesh_join_guide` with the detected platform, region `{region}`, and label `{label}`. Prefer zero-port-forward mode (Docker + outbound Cloudflare Quick Tunnel, or native `challenger-light --join-mesh` with `cloudflared`) so the user never needs a domain, router port forwarding, or to expose their home IP.\n\
+                 3. Present the exact 1-line plan (Docker vs. native, foreground vs. persistent background service) and ask the user to confirm before installing or starting anything.\n\
+                 4. Run the setup, capture the live `https://*.trycloudflare.com` (or custom domain) URL, then call `xrpl_mesh_relay_health` on that URL to verify `/health` is green.\n\
+                 5. Wait ~15 seconds and call `xrpl_mesh_status` to confirm the relay is registered in `network.json`, and summarize how to view logs or cleanly stop/remove it."
+            )
         }
         _ => return Err((-32602, format!("unknown prompt `{name}`"))),
     };

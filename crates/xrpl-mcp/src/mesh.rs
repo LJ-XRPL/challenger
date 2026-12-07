@@ -25,11 +25,26 @@ pub const DEFAULT_LIVE_PERF_URL: &str = "https://challenger.lukejudges.com/live.
 /// Public global Anycast / Mini-Jev Mesh WebSocket endpoint.
 pub const MESH_WS_ENDPOINT: &str = "wss://mesh.lukejudges.com/";
 
+/// Public global Anycast / Mini-Jev Mesh HTTP JSON-RPC endpoint (`POST /rpc`).
+pub const MESH_HTTP_RPC_ENDPOINT: &str = "https://mesh.lukejudges.com/rpc";
+
+/// Default Challenger Lakehouse archive manifest URL (Cloudflare R2 public custom domain).
+pub const DEFAULT_LAKEHOUSE_MANIFEST_URL: &str = "https://archive.lukejudges.com/manifest.json";
+
+/// Fallback Challenger Lakehouse manifest URL via the Cloudflare Worker edge router.
+pub const FALLBACK_LAKEHOUSE_MANIFEST_URL: &str = "https://mesh.lukejudges.com/archive/manifest";
+
+/// Default Challenger Lakehouse edge ledger base URL (`{base}/{seq}`).
+pub const DEFAULT_LAKEHOUSE_EDGE_URL: &str = "https://mesh.lukejudges.com/archive/ledger";
+
 /// Default timeout for mesh HTTPS probes.
 pub const MESH_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum response body accepted from mesh HTTPS endpoints (512 KiB).
 const MAX_MESH_RESPONSE_BYTES: usize = 512 * 1024;
+
+/// Maximum response body accepted from Lakehouse historical ledger reads (4 MiB).
+const MAX_LAKEHOUSE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum accepted raw `tx_blob` size in bytes (matches relay limit: 7 KiB).
 pub const MAX_TX_BLOB_BYTES: usize = 7 * 1024;
@@ -222,17 +237,30 @@ pub fn parse_and_validate_https_url(url: &str) -> Result<ParsedHttpsUrl, String>
 
 /// Performs an SSRF-validated HTTPS GET request and parses the JSON response body.
 pub async fn fetch_https_json(url: &str, timeout: Duration) -> Result<Value, String> {
+    fetch_https_json_with_limit(url, timeout, MAX_MESH_RESPONSE_BYTES).await
+}
+
+/// Performs an SSRF-validated HTTPS GET request with a custom response-size cap.
+pub async fn fetch_https_json_with_limit(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Value, String> {
     let parsed = parse_and_validate_https_url(url)?;
     let url_owned = url.to_owned();
     tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
-        fetch_https_json_blocking(&parsed, timeout)
+        fetch_https_json_blocking(&parsed, timeout, max_bytes)
     }))
     .await
     .map_err(|_| format!("HTTPS request to {url_owned} timed out after {}s", timeout.as_secs()))?
     .map_err(|e| format!("HTTPS worker task failed: {e}"))?
 }
 
-fn fetch_https_json_blocking(parsed: &ParsedHttpsUrl, timeout: Duration) -> Result<Value, String> {
+fn fetch_https_json_blocking(
+    parsed: &ParsedHttpsUrl,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Value, String> {
     let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolution failed for `{}`: {e}", parsed.host))?
@@ -297,7 +325,7 @@ fn fetch_https_json_blocking(parsed: &ParsedHttpsUrl, timeout: Duration) -> Resu
         match tls.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = MAX_MESH_RESPONSE_BYTES.saturating_sub(buf.len());
+                let remaining = max_bytes.saturating_sub(buf.len());
                 if remaining == 0 {
                     break;
                 }
@@ -622,61 +650,142 @@ pub async fn tool_mesh_relay_health(args: &Value) -> Result<Value, String> {
     Ok(summarize_relay_health(relay, None, &health_url, res))
 }
 
-/// Implements `xrpl_mesh_join_guide`: returns ready-to-run commands for installing
-/// `challenger-light`, joining the Challenger Mesh, running the 1-click Docker relay
-/// installer, self-registering via API, and using the unified TUI hotkeys.
+/// Implements `xrpl_mesh_join_guide`: returns up-to-date zero-port-forward and VPS relay
+/// setup commands plus an executable step-by-step `agent_runbook` so a local AI agent
+/// (Claude Code, Cursor, Codex, Antigravity) can set up and verify a Challenger Mesh relay.
 #[must_use]
 pub fn tool_mesh_join_guide(args: &Value) -> Value {
     let platform = args
         .get("platform")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "macos" | "linux" | "docker"))
-        .unwrap_or_else(|| "linux".to_owned());
+        .filter(|s| matches!(s.as_str(), "macos" | "linux" | "windows" | "docker" | "vps"))
+        .unwrap_or_else(|| "macos".to_owned());
+
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "auto" | "zero_port_docker" | "native_light" | "vps_domain"
+            )
+        })
+        .unwrap_or_else(|| {
+            if platform == "vps" {
+                "vps_domain".to_owned()
+            } else if platform == "docker" || platform == "windows" {
+                "zero_port_docker".to_owned()
+            } else {
+                "auto".to_owned()
+            }
+        });
 
     let domain = args
         .get("domain")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("relay.yourdomain.com");
+        .filter(|s| !s.is_empty());
 
     let region = args
         .get("region")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("eu-central");
+        .unwrap_or("community");
+
+    let label = args
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Community Relay");
+
+    let env_prefix = format!(
+        "CHALLENGER_REGION={} CHALLENGER_LABEL=\"{}\"",
+        region,
+        label.replace('"', "")
+    );
+
+    let docker_unix_cmd = format!(
+        "{env_prefix} curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash"
+    );
+    let docker_windows_cmd = format!(
+        "$env:CHALLENGER_REGION='{region}'; $env:CHALLENGER_LABEL='{}'; irm https://challenger.lukejudges.com/install-relay.ps1 | iex",
+        label.replace('\'', "")
+    );
 
     let light_install =
-        "cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client --force && challenger-light";
-    let join_mesh_cmd = format!(
-        "challenger-light --join-mesh --mesh-listen 0.0.0.0:8080 --mesh-url https://{domain}"
-    );
-    let docker_installer =
-        format!("curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- {domain}");
+        "cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client --force";
+    let native_zero_port_cmd = "challenger-light --join-mesh";
+    let native_custom_domain_cmd = domain.map(|d| {
+        format!("challenger-light --join-mesh --mesh-listen 0.0.0.0:8080 --mesh-url https://{d}")
+    });
+
+    let recommended_command = match (platform.as_str(), mode.as_str()) {
+        ("windows", _) => docker_windows_cmd.clone(),
+        ("vps", _) | (_, "vps_domain") => {
+            let d = domain.unwrap_or("relay.yourdomain.com");
+            format!("bash scripts/deploy-regional-relay.sh {d} {region}")
+        }
+        (_, "native_light") => format!("{light_install} && {native_zero_port_cmd}"),
+        _ => docker_unix_cmd.clone(),
+    };
 
     let platform_notes = match platform.as_str() {
-        "macos" => "Install Rust via `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` if needed, then run `challenger-light`. Press `r` inside the TUI at any time to toggle live mesh relay sharing.",
-        "docker" => "Run the 1-click Docker relay installer on any VPS with ports 80/443 open (automatic Caddy TLS + systemd/Docker health checks + auto-registration into network.json).",
-        _ => "Install Rust (`rustup`) or use the 1-click Docker relay installer on Ubuntu/Debian. For local desktop/laptop usage, run `challenger-light` and press `r` to toggle mesh relay mode live.",
+        "macos" => "Zero-port-forward recommended: run the 1-click Docker + Cloudflare Tunnel installer (no router port forwarding, home IP hidden), OR install `cloudflared` (`brew install cloudflared`) and run `challenger-light --join-mesh` which auto-spawns a Cloudflare Quick Tunnel. Press `r` in the TUI at any time to toggle relay mode live.",
+        "windows" => "Zero-port-forward recommended: with Docker Desktop running, execute the PowerShell 1-click community relay installer (`install-relay.ps1`). It binds privately inside Docker and routes via outbound Cloudflare Quick Tunnel with zero open ports.",
+        "vps" => "For a VPS with a public IP and domain, point an A/AAAA record at your server with ports 80/443 open and use `deploy/relay/docker-compose.yml` (Caddy handles TLS automatically) or `scripts/deploy-regional-relay.sh`.",
+        "docker" => "Runs `challenger-light` + `cloudflared` on an isolated private Docker bridge (`challenger-mesh-net`) with safe home caps (500 max clients, 60 proofs/min/IP, 1200 proofs/min total) and zero exposed router ports.",
+        _ => "Zero-port-forward recommended on Linux: run the 1-click Docker + Cloudflare Tunnel installer (`install-relay.sh`), OR install `cloudflared` and run `challenger-light --join-mesh` (auto-spawns Quick Tunnel). For a headless Linux VPS with a public domain, use `mode: \"vps_domain\"`.",
+    };
+
+    let background_service = match platform.as_str() {
+        "macos" => json!({
+            "type": "launchd",
+            "path": "~/Library/LaunchAgents/com.challenger.relay.plist",
+            "hint": "Use `docker run -d --restart unless-stopped` (Docker mode) or a LaunchAgent running `challenger-light --join-mesh --headless` so the relay survives closing the terminal."
+        }),
+        "windows" => json!({
+            "type": "docker_restart_policy",
+            "hint": "Enable 'Start Docker Desktop when you sign in' and run the relay + cloudflared containers with `--restart unless-stopped`."
+        }),
+        _ => json!({
+            "type": "systemd",
+            "path": "~/.config/systemd/user/challenger-relay.service",
+            "hint": "Run `challenger-light --join-mesh --headless` under `systemd --user` (with `loginctl enable-linger $USER`) or run Docker containers with `--restart unless-stopped`."
+        }),
     };
 
     json!({
         "platform": platform,
+        "mode": mode,
         "domain": domain,
         "region": region,
+        "label": label,
         "mesh_endpoint": MESH_WS_ENDPOINT,
+        "mesh_http_rpc_endpoint": MESH_HTTP_RPC_ENDPOINT,
+        "recommended_command": recommended_command,
         "platform_notes": platform_notes,
+        "zero_port_docker": {
+            "macos_linux_command": docker_unix_cmd,
+            "windows_powershell_command": docker_windows_cmd,
+            "requirements": "Docker Desktop (macOS/Windows) or Docker Engine (Linux). Zero open router ports, zero domain required, home IP hidden behind outbound Cloudflare Quick Tunnel.",
+            "safe_home_caps": {
+                "max_clients": 500,
+                "proofs_per_min_per_ip": 60,
+                "proofs_per_min_total": 1200
+            }
+        },
         "challenger_light": {
-            "install_and_launch": light_install,
-            "join_mesh_command": join_mesh_cmd,
+            "install_command": light_install,
+            "join_mesh_zero_port": native_zero_port_cmd,
+            "join_mesh_custom_domain": native_custom_domain_cmd,
+            "auto_tunnel_note": "When `cloudflared` is on PATH, `challenger-light --join-mesh` automatically spawns an outbound Cloudflare Quick Tunnel and self-registers its `https://*.trycloudflare.com` URL into the mesh.",
             "live_tui_toggle": "Press `r` inside the `challenger-light` TUI to toggle built-in mesh relay mode on/off live without restarting."
         },
-        "docker_relay_installer": {
-            "one_click_command": docker_installer,
-            "requirements": "Public HTTPS domain pointing to your server with ports 80 and 443 open (Caddy handles TLS automatically)."
-        },
+        "background_service": background_service,
         "self_registration_api": {
             "endpoint": "POST https://challenger.lukejudges.com/api/mesh/register",
             "method": "POST",
@@ -684,7 +793,7 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
             "description": "Ed25519-signed operator self-registration into the live `challenger-network-v1` directory. Probed automatically every 15s and routed by Mini-Jev once healthy.",
             "example_payload": {
                 "id": format!("{region}-community-relay"),
-                "url": format!("https://{domain}"),
+                "url": format!("https://{}", domain.unwrap_or("your-tunnel.trycloudflare.com")),
                 "region": region,
                 "kind": "relay",
                 "pub_key_hex": "<64-hex-char Ed25519 public key>",
@@ -692,6 +801,33 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
                 "sig_hex": "<128-hex-char Ed25519 signature>"
             }
         },
+        "agent_runbook": [
+            {
+                "step": 1,
+                "action": "detect_environment",
+                "description": "Run read-only checks on the user's machine: OS/arch (`uname -sm` or Windows PowerShell `$PSVersionTable`), Docker availability (`docker info`), `cloudflared --version`, and `challenger-light --version`."
+            },
+            {
+                "step": 2,
+                "action": "confirm_plan",
+                "description": "Default to zero-port-forward mode (no domain or router changes). Ask the user to confirm Docker vs. native `challenger-light --join-mesh`, foreground vs. background service, and optional region/label."
+            },
+            {
+                "step": 3,
+                "action": "install_and_launch",
+                "description": "Run the chosen installer or `challenger-light --join-mesh`, and capture the live public `https://*.trycloudflare.com` (or custom domain) URL from startup output."
+            },
+            {
+                "step": 4,
+                "action": "verify_relay_health",
+                "description": "Call MCP tool `xrpl_mesh_relay_health` with `relay: \"<live-https-url>\"` to confirm `/health` is reachable, peers > 0, and validated ledger seq is advancing."
+            },
+            {
+                "step": 5,
+                "action": "verify_mesh_registration",
+                "description": "Wait ~15s and call MCP tool `xrpl_mesh_status` to confirm the relay appears in `network.json` and is eligible for Mini-Jev routing. Provide the user exact stop/uninstall commands."
+            }
+        ],
         "tui_hotkeys": {
             "g": "Node Arcade — Chain Runner (Snake), Mempool Drop (Tetris), Quorum Breaker (Breakout), Sybil Invaders (Space Invaders)",
             "r": "Live Relay toggle on `challenger-light` (enable/disable built-in --join-mesh relay)",
@@ -1325,4 +1461,108 @@ pub fn tool_verify_proof(args: &Value) -> Result<Value, String> {
             "error": e.to_string(),
         })),
     }
+}
+
+/// Implements `xrpl_lakehouse_status`: fetches the Challenger Lakehouse (`challenger-archive` v3)
+/// manifest over SSRF-hardened HTTPS and summarizes full-history archive coverage and mirror commands.
+pub async fn tool_lakehouse_status(args: &Value) -> Result<Value, String> {
+    let custom_url = args
+        .get("manifest_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (source_url, manifest) = if let Some(u) = custom_url {
+        let m = fetch_https_json(u, MESH_HTTP_TIMEOUT).await?;
+        (u.to_owned(), m)
+    } else {
+        match fetch_https_json(DEFAULT_LAKEHOUSE_MANIFEST_URL, MESH_HTTP_TIMEOUT).await {
+            Ok(m) => (DEFAULT_LAKEHOUSE_MANIFEST_URL.to_owned(), m),
+            Err(primary_err) => {
+                match fetch_https_json(FALLBACK_LAKEHOUSE_MANIFEST_URL, MESH_HTTP_TIMEOUT).await {
+                    Ok(m) => (FALLBACK_LAKEHOUSE_MANIFEST_URL.to_owned(), m),
+                    Err(fallback_err) => {
+                        return Err(format!(
+                            "failed to fetch Lakehouse manifest from primary ({primary_err}) and edge fallback ({fallback_err})"
+                        ));
+                    }
+                }
+            }
+        }
+    };
+
+    Ok(json!({
+        "manifest_url": source_url,
+        "edge_ledger_endpoint": format!("{DEFAULT_LAKEHOUSE_EDGE_URL}/<ledger_index>"),
+        "format": manifest.get("format").cloned().unwrap_or_else(|| json!("CHALPACK v3")),
+        "pack_size": manifest.get("pack_size").cloned().unwrap_or_else(|| json!(1000)),
+        "earliest_ledger": manifest.get("earliest_ledger").or_else(|| manifest.get("min_ledger")),
+        "latest_ledger": manifest.get("latest_ledger").or_else(|| manifest.get("max_ledger")),
+        "total_packs": manifest.get("total_packs").or_else(|| manifest.get("packs_count")),
+        "total_ledgers": manifest.get("total_ledgers"),
+        "updated_at": manifest.get("updated_at").or_else(|| manifest.get("ts")),
+        "mirror_command": "challenger-archive --from-archive https://archive.lukejudges.com --from 32571 --to <latest>",
+        "manifest": manifest,
+    }))
+}
+
+/// Implements `xrpl_lakehouse_ledger`: fetches an immutable historical XRPL ledger directly from
+/// the Challenger Lakehouse edge (`https://mesh.lukejudges.com/archive/ledger/{seq}`).
+pub async fn tool_lakehouse_ledger(args: &Value) -> Result<Value, String> {
+    let ledger_index = args
+        .get("ledger_index")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing required integer parameter `ledger_index` (>= 32570)".to_owned())?;
+    if ledger_index < 32_570 {
+        return Err("`ledger_index` must be >= 32570 (XRPL Mainnet genesis)".to_owned());
+    }
+    let include_txs = args
+        .get("include_transactions")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_txs = args
+        .get("max_transactions")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .min(200) as usize;
+
+    let base = args
+        .get("archive_base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_LAKEHOUSE_EDGE_URL)
+        .trim_end_matches('/');
+
+    let url = format!("{base}/{ledger_index}");
+    let body = fetch_https_json_with_limit(&url, MESH_HTTP_TIMEOUT, MAX_LAKEHOUSE_RESPONSE_BYTES).await?;
+    let res = body.get("result").cloned().unwrap_or(body);
+
+    let all_txs = res
+        .get("transactions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let total_tx_count = res
+        .get("tx_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(all_txs.len() as u64);
+
+    let truncated = include_txs && all_txs.len() > max_txs;
+    let transactions = if include_txs {
+        Value::Array(all_txs.into_iter().take(max_txs).collect())
+    } else {
+        Value::Null
+    };
+
+    Ok(json!({
+        "source_url": url,
+        "ledger_index": res.get("ledger_index").cloned().unwrap_or_else(|| json!(ledger_index)),
+        "validated": true,
+        "header_hex": res.get("header_hex"),
+        "tx_count": total_tx_count,
+        "transactions_returned": if include_txs { transactions.as_array().map_or(0, Vec::len) } else { 0 },
+        "transactions_truncated": truncated,
+        "transactions": transactions,
+    }))
 }
