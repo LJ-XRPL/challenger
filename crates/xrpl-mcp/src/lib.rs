@@ -960,9 +960,14 @@ mod tests {
             .contains("install-relay.sh"));
         assert_eq!(mac["mesh_http_rpc_endpoint"], "https://mesh.lukejudges.com/rpc");
         let runbook = mac["agent_runbook"].as_array().unwrap();
-        assert_eq!(runbook.len(), 5);
-        assert_eq!(runbook[0]["action"], "detect_environment");
-        assert_eq!(runbook[3]["action"], "verify_relay_health");
+        assert_eq!(runbook.len(), 6);
+        assert_eq!(runbook[0]["action"], "check_if_local_or_cloud");
+        assert_eq!(runbook[1]["action"], "detect_environment");
+        assert_eq!(runbook[4]["action"], "verify_relay_health");
+        assert!(mac["cloud_chat_fallback"]["copy_paste_one_liners"]["macos_or_linux_docker"]
+            .as_str()
+            .unwrap()
+            .contains("install-relay.sh"));
 
         // 2. Windows guide uses PowerShell install-relay.ps1
         let win = srv

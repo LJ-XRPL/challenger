@@ -702,19 +702,24 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or("Community Relay");
 
-    let env_prefix = format!(
-        "CHALLENGER_REGION={} CHALLENGER_LABEL=\"{}\"",
-        region,
-        label.replace('"', "")
-    );
-
-    let docker_unix_cmd = format!(
-        "{env_prefix} curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash"
-    );
-    let docker_windows_cmd = format!(
-        "$env:CHALLENGER_REGION='{region}'; $env:CHALLENGER_LABEL='{}'; irm https://challenger.lukejudges.com/install-relay.ps1 | iex",
-        label.replace('\'', "")
-    );
+    let is_default_meta = region == "community" && label == "Community Relay";
+    let docker_unix_cmd = if is_default_meta {
+        "curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash".to_owned()
+    } else {
+        format!(
+            "CHALLENGER_REGION={} CHALLENGER_LABEL=\"{}\" curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash",
+            region,
+            label.replace('"', "")
+        )
+    };
+    let docker_windows_cmd = if is_default_meta {
+        "irm https://challenger.lukejudges.com/install-relay.ps1 | iex".to_owned()
+    } else {
+        format!(
+            "$env:CHALLENGER_REGION='{region}'; $env:CHALLENGER_LABEL='{}'; irm https://challenger.lukejudges.com/install-relay.ps1 | iex",
+            label.replace('\'', "")
+        )
+    };
 
     let light_install =
         "cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client --force";
@@ -801,21 +806,35 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
                 "sig_hex": "<128-hex-char Ed25519 signature>"
             }
         },
+        "cloud_chat_fallback": {
+            "when_to_use": "Use this whenever you are a cloud AI (Claude.ai web/mobile, ChatGPT, or an ephemeral cloud sandbox) without direct shell access to the user's own computer. NEVER try to run a relay inside a temporary cloud container—give the user the matching one-liner below for their real machine instead.",
+            "copy_paste_one_liners": {
+                "macos_or_linux_docker": docker_unix_cmd,
+                "windows_powershell_docker": docker_windows_cmd,
+                "macos_or_linux_native": format!("{light_install} && {native_zero_port_cmd}"),
+            },
+            "next_step_for_user": "Run the one-liner in your own Terminal (macOS/Linux) or PowerShell (Windows), then paste the printed `https://*.trycloudflare.com` URL back here and I will verify it live with `xrpl_mesh_relay_health` and `xrpl_mesh_status`."
+        },
         "agent_runbook": [
+            {
+                "step": 0,
+                "action": "check_if_local_or_cloud",
+                "description": "First determine whether your terminal runs on the user's actual persistent machine (Claude Code, Cursor, Codex, Antigravity) or inside a temporary cloud sandbox (Claude.ai, ChatGPT). If you are in a cloud/ephemeral container, SKIP local execution and immediately give the user `cloud_chat_fallback.copy_paste_one_liners` for their OS, then ask them to paste back the `https://*.trycloudflare.com` URL so you can run steps 4–5."
+            },
             {
                 "step": 1,
                 "action": "detect_environment",
-                "description": "Run read-only checks on the user's machine: OS/arch (`uname -sm` or Windows PowerShell `$PSVersionTable`), Docker availability (`docker info`), `cloudflared --version`, and `challenger-light --version`."
+                "description": "(Local agents only) Run read-only checks on the user's machine: OS/arch (`uname -sm` or Windows PowerShell `$PSVersionTable`), Docker availability (`docker info`), `cloudflared --version`, and `challenger-light --version`."
             },
             {
                 "step": 2,
                 "action": "confirm_plan",
-                "description": "Default to zero-port-forward mode (no domain or router changes). Ask the user to confirm Docker vs. native `challenger-light --join-mesh`, foreground vs. background service, and optional region/label."
+                "description": "(Local agents only) Default to zero-port-forward mode (no domain or router changes). Ask the user to confirm Docker vs. native `challenger-light --join-mesh`, foreground vs. background service, and optional region/label."
             },
             {
                 "step": 3,
                 "action": "install_and_launch",
-                "description": "Run the chosen installer or `challenger-light --join-mesh`, and capture the live public `https://*.trycloudflare.com` (or custom domain) URL from startup output."
+                "description": "(Local agents only) Run the chosen installer or `challenger-light --join-mesh`, and capture the live public `https://*.trycloudflare.com` (or custom domain) URL from startup output."
             },
             {
                 "step": 4,
