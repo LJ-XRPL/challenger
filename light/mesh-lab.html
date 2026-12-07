@@ -105,7 +105,7 @@
     .contrib-copy { flex: 1; min-width: 200px; }
     .contrib-title {
       font-family: var(--display);
-      font-size: 18px;
+      font-size: 15px;
       font-weight: 700;
       letter-spacing: .04em;
       text-transform: uppercase;
@@ -115,20 +115,20 @@
       gap: 8px;
     }
     .contrib-desc {
-      margin: 5px 0 0;
-      font-size: 13px;
+      margin: 4px 0 0;
+      font-size: 12px;
       line-height: 1.5;
       color: var(--muted);
     }
     .btn-primary-relay {
-      padding: 11px 18px;
+      padding: 9px 14px;
       border-radius: var(--r);
       background: var(--ink);
       color: var(--bg);
       font-family: var(--mono);
-      font-size: 11.5px;
-      font-weight: 700;
-      letter-spacing: .09em;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: .06em;
       text-transform: uppercase;
       white-space: nowrap;
       transition: opacity .15s;
@@ -202,8 +202,7 @@
     .contrib-adv summary {
       cursor: pointer;
       font-family: var(--mono);
-      font-size: 11px;
-      letter-spacing: .04em;
+      font-size: 12px;
       color: var(--muted);
       list-style: none;
     }
@@ -213,7 +212,7 @@
       margin-top: 10px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 10px;
     }
     .contrib-cmd {
       display: flex;
@@ -226,21 +225,21 @@
     .contrib-cmd code {
       flex: 1;
       min-width: 0;
-      padding: 8px 10px;
+      padding: 9px 11px;
       font-family: var(--mono);
-      font-size: 11px;
+      font-size: 12px;
       color: var(--ok);
       overflow-x: auto;
       white-space: nowrap;
     }
     .contrib-cmd button {
-      padding: 0 12px;
+      padding: 0 14px;
       border-left: 1px solid var(--rule2);
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 12px;
       font-weight: 600;
       text-transform: uppercase;
-      letter-spacing: .08em;
+      letter-spacing: .06em;
       color: var(--ink);
       background: var(--bg2);
       white-space: nowrap;
@@ -269,10 +268,8 @@
     .contrib-os-btn {
       padding: 6px 12px;
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 12px;
       font-weight: 600;
-      letter-spacing: .08em;
-      text-transform: uppercase;
       color: var(--muted);
       background: var(--bg);
       border-right: 1px solid var(--rule);
@@ -294,18 +291,17 @@
       border: 1px solid var(--rule2);
       border-radius: var(--r);
       font-family: var(--mono);
-      font-size: 11.5px;
+      font-size: 12px;
       color: var(--ink);
     }
     .contrib-field::placeholder { color: var(--muted); }
     .contrib-meta-row {
       display: flex;
       flex-wrap: wrap;
-      gap: 6px 14px;
+      gap: 6px 12px;
       align-items: center;
-      justify-content: space-between;
       font-family: var(--mono);
-      font-size: 10.5px;
+      font-size: 12px;
       color: var(--muted);
     }
     .contrib-meta-row code {
@@ -1048,25 +1044,13 @@
           <div class="contrib-single">
             <div class="contrib-hero">
               <div class="contrib-copy">
-                <span class="contrib-title"><i class="led ok"></i>Contribute Real Mesh Bandwidth (Any Hardware)</span>
-                <p class="contrib-desc">Paste one command on a Mac, Windows PC, Linux server, Raspberry Pi, or RISC-V board — works <strong>with or without Docker</strong> (auto-falls back to a native binary + Cloudflare Tunnel). Runs 24/7 in ~45 MB RAM with zero open router ports, hides your home IP, serves public Lakehouse proofs, and self-heals across reboots.</p>
+                <span class="contrib-title"><i class="led ok"></i>Contribute Mesh Bandwidth</span>
+                <p class="contrib-desc">One command, zero open ports, works with or without Docker. Hides your home IP via Cloudflare Tunnel and auto-registers.</p>
               </div>
               <div class="contrib-os-tabs" role="group" aria-label="Operating system">
-                <button type="button" class="contrib-os-btn" id="btn-os-unix" data-relay-os="unix" aria-pressed="true">Mac / Linux / Pi</button>
+                <button type="button" class="contrib-os-btn" id="btn-os-unix" data-relay-os="unix" aria-pressed="true">Mac / Linux</button>
                 <button type="button" class="contrib-os-btn" id="btn-os-win" data-relay-os="win" aria-pressed="false">Windows</button>
               </div>
-            </div>
-
-            <div class="contrib-fields">
-              <input type="text" class="contrib-field" id="inp-relay-label" maxlength="40" placeholder="Optional node name (e.g. luke-mac-mini)" autocomplete="off" spellcheck="false" />
-              <select class="contrib-field" id="sel-relay-region" aria-label="Region">
-                <option value="community">Region: Auto</option>
-                <option value="us-east">US East</option>
-                <option value="us-west">US West</option>
-                <option value="eu-central">Europe</option>
-                <option value="apac">Asia-Pacific</option>
-                <option value="gcc">Middle East</option>
-              </select>
             </div>
 
             <div class="contrib-cmd">
@@ -1074,19 +1058,30 @@
               <button type="button" id="btn-copy-relay-cmd">Copy</button>
             </div>
 
-            <div class="contrib-meta-row">
-              <span>Docker optional (auto-native fallback) · 500 max clients · 4-arch (amd64 / arm64 / armv7 / riscv64) · auto-registers into /network.json</span>
-              <span>Stop anytime: <code id="native-relay-stop">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop</code></span>
-            </div>
-
-            <!-- Secondary lightweight option: temporary in-browser tab relay -->
+            <!-- Collapsible options: node name/region, stop command, browser tab relay -->
             <details class="contrib-adv">
-              <summary>Want to test without installing anything? Share temporary bandwidth from this browser tab (pauses when closed) ▸</summary>
+              <summary>Customize node name, stop command, or browser tab relay ▸</summary>
               <div class="contrib-adv-body">
+                <div class="contrib-fields">
+                  <input type="text" class="contrib-field" id="inp-relay-label" maxlength="40" placeholder="Optional node name (e.g. luke-mac-mini)" autocomplete="off" spellcheck="false" />
+                  <select class="contrib-field" id="sel-relay-region" aria-label="Region">
+                    <option value="community">Region: Auto</option>
+                    <option value="us-east">US East</option>
+                    <option value="us-west">US West</option>
+                    <option value="eu-central">Europe</option>
+                    <option value="apac">Asia-Pacific</option>
+                    <option value="gcc">Middle East</option>
+                  </select>
+                </div>
+
+                <div class="contrib-meta-row">
+                  <span>Stop anytime: <code id="native-relay-stop">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop</code></span>
+                </div>
+
                 <div class="contrib-hero">
                   <div class="contrib-copy">
-                    <span class="contrib-title" style="font-size:15px;"><i class="led" id="edge-led"></i>Browser Tab Relay (WebRTC)</span>
-                    <p class="contrib-desc">Instant 1-click test relay right inside this tab. Automatically pauses when closed or backgrounded.</p>
+                    <span class="contrib-title"><i class="led" id="edge-led"></i>Browser Tab Relay</span>
+                    <p class="contrib-desc">Temporary 1-click WebRTC relay inside this tab (pauses when closed).</p>
                   </div>
                   <button type="button" class="btn-primary-relay" id="btn-edge-toggle">Join Tab Relay</button>
                 </div>
