@@ -1709,8 +1709,53 @@ const REGISTER_URL = "https://challenger.lukejudges.com/api/mesh/register";
 function initContributeMesh() {
   const btnCopyCmd = $("btn-copy-relay-cmd");
   const cmdEl = $("native-relay-cmd");
+  const stopEl = $("native-relay-stop");
+  const btnOsUnix = $("btn-os-unix");
+  const btnOsWin = $("btn-os-win");
+  const inpLabel = $("inp-relay-label");
+  const selRegion = $("sel-relay-region");
+
+  let relayOs = /Windows/i.test(navigator.userAgent || "") ? "win" : "unix";
+
+  function sanitizeShellVal(v) {
+    return String(v || "").replace(/[^A-Za-z0-9 ._:-]/g, "").trim().slice(0, 40);
+  }
+
+  function renderRelayCommand() {
+    const label = sanitizeShellVal(inpLabel ? inpLabel.value : "");
+    const region = selRegion ? selRegion.value : "community";
+    if (btnOsUnix) btnOsUnix.setAttribute("aria-pressed", String(relayOs === "unix"));
+    if (btnOsWin) btnOsWin.setAttribute("aria-pressed", String(relayOs === "win"));
+
+    if (relayOs === "win") {
+      const envParts = [];
+      if (label) envParts.push(`$env:CHALLENGER_LABEL="${label}"`);
+      if (region && region !== "community") envParts.push(`$env:CHALLENGER_REGION="${region}"`);
+      const prefix = envParts.length ? envParts.join("; ") + "; " : "";
+      if (cmdEl) cmdEl.textContent = `${prefix}irm https://challenger.lukejudges.com/install-relay.ps1 | iex`;
+      if (stopEl) stopEl.textContent = `$env:CHALLENGER_STOP="1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex`;
+    } else {
+      const envParts = [];
+      if (label) envParts.push(`CHALLENGER_LABEL="${label}"`);
+      if (region && region !== "community") envParts.push(`CHALLENGER_REGION=${region}`);
+      const envPrefix = envParts.length ? envParts.join(" ") + " " : "";
+      if (cmdEl) cmdEl.textContent = `curl -fsSL https://challenger.lukejudges.com/install-relay.sh | ${envPrefix}bash`;
+      if (stopEl) stopEl.textContent = `curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop`;
+    }
+  }
+
+  if (btnOsUnix) btnOsUnix.addEventListener("click", () => { relayOs = "unix"; renderRelayCommand(); });
+  if (btnOsWin) btnOsWin.addEventListener("click", () => { relayOs = "win"; renderRelayCommand(); });
+  if (inpLabel) inpLabel.addEventListener("input", renderRelayCommand);
+  if (selRegion) selRegion.addEventListener("change", renderRelayCommand);
+  renderRelayCommand();
+
   if (btnCopyCmd && cmdEl) {
     btnCopyCmd.addEventListener("click", () => copyText(cmdEl.textContent.trim(), btnCopyCmd));
+  }
+  const btnCopyStop = $("btn-copy-stop-cmd");
+  if (btnCopyStop && stopEl) {
+    btnCopyStop.addEventListener("click", () => copyText(stopEl.textContent.trim(), btnCopyStop));
   }
 
   const formReg = $("form-reg-relay");
@@ -2131,7 +2176,7 @@ export async function mountMeshInShadow(hostEl) {
   if (!hostEl || _booted) return;
   _booted = true;
   _hostEl = hostEl;
-  const resp = await fetch("./mesh-lab.html?v=18", { cache: "no-store" });
+  const resp = await fetch("./mesh-lab.html?v=19", { cache: "no-store" });
   const html = await resp.text();
   const doc = new DOMParser().parseFromString(html, "text/html");
   const rawCss = doc.querySelector("style")?.textContent || "";
