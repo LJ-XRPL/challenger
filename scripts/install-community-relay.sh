@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# Challenger Mesh — One-Click Persistent Community Relay
-# Zero Open Ports · Zero Home IP Exposure · Zero Disk · Self-Healing Across Reboots
+# Challenger Mesh — One-Click Persistent Community Relay (macOS / Linux / Raspberry Pi)
+# Works With or Without Docker · Zero Open Ports · Zero Home IP Exposure · Self-Healing
 #
-# Quick start (24/7 persistent background daemon — survives closing terminal & reboots):
+# Quick start (24/7 persistent background service — survives closing terminal & reboots):
 #   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash
+#
+# Optional custom label / region (note: env vars go on `bash`, not `curl`):
+#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | CHALLENGER_LABEL="My Mac Mini" CHALLENGER_REGION=us-east bash
+#
+# Force native (non-Docker) mode (also selected automatically if Docker is unavailable):
+#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --native
 #
 # Check live status & tunnel URL:
 #   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --status
@@ -13,13 +19,6 @@
 #
 # Foreground mode (Ctrl-C stops):
 #   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --foreground
-#
-# Force native (non-Docker) mode (also selected automatically if Docker is unavailable):
-#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --native
-#
-# Optional env vars:
-#   CHALLENGER_LABEL="My Mac Mini"   CHALLENGER_REGION=us-east
-#   CHALLENGER_NATIVE=1              LAKEHOUSE_PUBLIC_URL=https://archive.lukejudges.com
 set -euo pipefail
 
 DAEMON=1
@@ -44,12 +43,21 @@ for arg in "$@"; do
 done
 
 sanitize_json() {
-  printf '%s' "$1" | tr -d '\r\n"\\`' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-48
+  printf '%s' "$1" | tr -d '\000-\037"'"'"'\\`$' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-48
 }
 
-REGION=$(sanitize_json "${CHALLENGER_REGION:-community}")
+sanitize_region() {
+  printf '%s' "$1" | tr -cd 'a-zA-Z0-9._-' | cut -c1-32
+}
+
+xml_escape() {
+  printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
+REGION=$(sanitize_region "${CHALLENGER_REGION:-community}")
 [ -z "$REGION" ] && REGION="community"
-LABEL=$(sanitize_json "${CHALLENGER_LABEL:-Community Relay}")
+RAW_LABEL="${CHALLENGER_LABEL:-}"
+LABEL=$(sanitize_json "${RAW_LABEL:-Community Relay}")
 [ -z "$LABEL" ] && LABEL="Community Relay"
 
 REGISTER_URL="${CHALLENGER_REGISTER_URL:-https://challenger.lukejudges.com/api/mesh/register}"
@@ -59,24 +67,64 @@ RELAY_CTR="challenger-community-relay"
 TUNNEL_CTR="challenger-community-tunnel"
 HB_CTR="challenger-community-heartbeat"
 IMAGE="${CHALLENGER_RELAY_IMAGE:-ghcr.io/lj-xrpl/challenger-light:latest}"
+
 NATIVE_DIR="${HOME}/.challenger-relay"
 NATIVE_BIN_DIR="${HOME}/.local/bin"
 NATIVE_PID_FILE="${NATIVE_DIR}/relay.pid"
 NATIVE_LOG_FILE="${NATIVE_DIR}/relay.log"
 NATIVE_PORT_FILE="${NATIVE_DIR}/relay.port"
 NATIVE_PLIST="${HOME}/Library/LaunchAgents/com.challenger.relay.plist"
-NATIVE_UNIT="${HOME}/.config/systemd/user/challenger-relay.service"
+NATIVE_USER_UNIT="${HOME}/.config/systemd/user/challenger-relay.service"
+NATIVE_SYS_UNIT="/etc/systemd/system/challenger-relay.service"
 NATIVE_RELEASE_TAG="${CHALLENGER_LIGHT_VERSION:-light-v0.4.0}"
-export PATH="${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:${PATH}"
+
+# Ensure Homebrew, Cargo, and ~/.local/bin are on PATH even in non-login SSH shells.
+if [ "$(uname -s)" = "Darwin" ]; then
+  export PATH="${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+else
+  export PATH="${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:${PATH}"
+fi
+
+ensure_systemd_user_env() {
+  local uid
+  uid=$(id -u)
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/${uid}" ]; then
+    export XDG_RUNTIME_DIR="/run/user/${uid}"
+  fi
+  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+  fi
+}
+
+systemd_user_ready() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  ensure_systemd_user_env
+  systemctl --user show-environment >/dev/null 2>&1
+}
+
+systemd_system_ready() {
+  [ "$(id -u)" = "0" ] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  [ -d /run/systemd/system ] || return 1
+  return 0
+}
 
 port_is_in_use() {
   local p="$1"
   if command -v lsof >/dev/null 2>&1; then
     lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1 && return 0
-  elif command -v ss >/dev/null 2>&1; then
-    ss -tln 2>/dev/null | grep -qE "[:.]${p}[[:space:]]" && return 0
-  elif command -v nc >/dev/null 2>&1; then
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    if ss -tln 2>/dev/null | grep -E "[:.]${p}[[:space:]]" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  if command -v nc >/dev/null 2>&1; then
     nc -z 127.0.0.1 "$p" >/dev/null 2>&1 && return 0
+  fi
+  # Pure-bash TCP probe fallback (zero external deps)
+  if (exec 3<>"/dev/tcp/127.0.0.1/${p}") >/dev/null 2>&1; then
+    return 0
   fi
   return 1
 }
@@ -109,29 +157,75 @@ prepare_native_bin() {
   fi
 }
 
+detect_effective_arch() {
+  local arch
+  arch=$(uname -m)
+  # Handle 64-bit kernel + 32-bit userspace on Raspberry Pi OS 32-bit.
+  if [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ]; then
+    if [ "$(uname -s)" = "Linux" ] && [ "$(getconf LONG_BIT 2>/dev/null || echo 64)" = "32" ]; then
+      echo "armv7l"
+      return 0
+    fi
+  fi
+  echo "$arch"
+}
+
+DOCKER_PERM_DENIED=0
 HAS_DOCKER=0
-if [ "$FORCE_NATIVE" != "1" ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  HAS_DOCKER=1
+if [ "$FORCE_NATIVE" != "1" ] && command -v docker >/dev/null 2>&1; then
+  DOCKER_ERR=$(docker info 2>&1 >/dev/null || true)
+  if docker info >/dev/null 2>&1; then
+    HAS_DOCKER=1
+  elif printf '%s' "$DOCKER_ERR" | grep -i "permission denied" >/dev/null 2>&1; then
+    DOCKER_PERM_DENIED=1
+  fi
 fi
 
 stop_native() {
+  local old_port=""
+  [ -f "$NATIVE_PORT_FILE" ] && old_port=$(cat "$NATIVE_PORT_FILE" 2>/dev/null || true)
+
   if [ "$(uname -s)" = "Darwin" ] && [ -f "$NATIVE_PLIST" ]; then
-    launchctl bootout "gui/$(id -u)/com.challenger.relay" >/dev/null 2>&1 || launchctl unload "$NATIVE_PLIST" >/dev/null 2>&1 || true
+    local uid
+    uid=$(id -u)
+    launchctl bootout "gui/${uid}/com.challenger.relay" >/dev/null 2>&1 || launchctl unload "$NATIVE_PLIST" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      launchctl print "gui/${uid}/com.challenger.relay" >/dev/null 2>&1 || break
+      sleep 0.3
+    done
     rm -f "$NATIVE_PLIST"
   fi
-  if command -v systemctl >/dev/null 2>&1 && [ -f "$NATIVE_UNIT" ]; then
+  if systemd_system_ready && [ -f "$NATIVE_SYS_UNIT" ]; then
+    systemctl disable --now challenger-relay.service >/dev/null 2>&1 || true
+    rm -f "$NATIVE_SYS_UNIT"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  if systemd_user_ready && [ -f "$NATIVE_USER_UNIT" ]; then
     systemctl --user disable --now challenger-relay.service >/dev/null 2>&1 || true
-    rm -f "$NATIVE_UNIT"
+    rm -f "$NATIVE_USER_UNIT"
     systemctl --user daemon-reload >/dev/null 2>&1 || true
   fi
   if [ -f "$NATIVE_PID_FILE" ]; then
-    OLD_PID=$(cat "$NATIVE_PID_FILE" 2>/dev/null || true)
-    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" >/dev/null 2>&1; then
-      kill "$OLD_PID" >/dev/null 2>&1 || true
+    local old_pid
+    old_pid=$(cat "$NATIVE_PID_FILE" 2>/dev/null || true)
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" >/dev/null 2>&1; then
+      kill "$old_pid" >/dev/null 2>&1 || true
     fi
     rm -f "$NATIVE_PID_FILE"
   fi
-  pkill -f "challenger-light .*--join-mesh" >/dev/null 2>&1 || true
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -f "[c]hallenger-light .*--join-mesh" >/dev/null 2>&1 || true
+    if [ -n "$old_port" ]; then
+      pkill -f "[c]loudflared .*127\.0\.0\.1:${old_port}" >/dev/null 2>&1 || true
+    fi
+  fi
+  # Wait briefly for old relay process to release its port cleanly.
+  if command -v pgrep >/dev/null 2>&1; then
+    for _ in 1 2 3 4 5 6; do
+      pgrep -f "[c]hallenger-light .*--join-mesh" >/dev/null 2>&1 || break
+      sleep 0.3
+    done
+  fi
 }
 
 stop_docker() {
@@ -149,6 +243,9 @@ stop_all() {
 if [ "$STOP_ONLY" = "1" ]; then
   echo "Stopping Challenger Mesh community relay..."
   stop_all
+  if [ "$DOCKER_PERM_DENIED" = "1" ]; then
+    echo "Note: Docker requires elevated permissions; if you started via sudo, also run with sudo."
+  fi
   echo "Stopped. Your node will automatically drop from network.json within 2 minutes."
   exit 0
 fi
@@ -157,7 +254,8 @@ if [ "$STATUS_ONLY" = "1" ]; then
   echo "=== Challenger Mesh · Community Relay Status ==="
   FOUND=0
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    if docker ps --filter "name=challenger-community" --format "{{.Names}}" | grep -q "challenger-community"; then
+    DOCKER_NAMES=$(docker ps --filter "name=challenger-community" --format "{{.Names}}" 2>/dev/null || true)
+    if printf '%s' "$DOCKER_NAMES" | grep "challenger-community" >/dev/null 2>&1; then
       FOUND=1
       echo "[Docker mode]"
       docker ps --filter "name=challenger-community" --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
@@ -169,13 +267,29 @@ if [ "$STATUS_ONLY" = "1" ]; then
         echo ""
       fi
     fi
+  elif [ "$DOCKER_PERM_DENIED" = "1" ]; then
+    echo "Note: Docker daemon returned permission denied (re-run with sudo if started via Docker)."
   fi
-  if pgrep -f "challenger-light .*--join-mesh" >/dev/null 2>&1; then
+
+  NATIVE_RUNNING=0
+  if command -v pgrep >/dev/null 2>&1 && pgrep -f "[c]hallenger-light .*--join-mesh" >/dev/null 2>&1; then
+    NATIVE_RUNNING=1
+  elif [ -f "$NATIVE_PID_FILE" ] && kill -0 "$(cat "$NATIVE_PID_FILE" 2>/dev/null || echo 0)" >/dev/null 2>&1; then
+    NATIVE_RUNNING=1
+  elif systemd_user_ready && systemctl --user is-active --quiet challenger-relay.service 2>/dev/null; then
+    NATIVE_RUNNING=1
+  elif systemd_system_ready && systemctl is-active --quiet challenger-relay.service 2>/dev/null; then
+    NATIVE_RUNNING=1
+  fi
+
+  if [ "$NATIVE_RUNNING" = "1" ]; then
     FOUND=1
     echo "[Native mode (non-Docker)]"
-    pgrep -af "challenger-light .*--join-mesh" || true
+    if command -v pgrep >/dev/null 2>&1; then
+      pgrep -lf "[c]hallenger-light .*--join-mesh" 2>/dev/null || true
+    fi
     if [ -f "$NATIVE_LOG_FILE" ]; then
-      NATIVE_URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$NATIVE_LOG_FILE" | tail -n 1 || true)
+      NATIVE_URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$NATIVE_LOG_FILE" 2>/dev/null | tail -n 1 || true)
       if [ -n "$NATIVE_URL" ]; then
         echo "Live tunnel: ${NATIVE_URL}"
         curl -fsS --max-time 4 "${NATIVE_URL}/health" 2>/dev/null || echo "Health check pending..."
@@ -196,79 +310,111 @@ install_native_cloudflared() {
     return 0
   fi
   mkdir -p "$NATIVE_BIN_DIR"
-  OS_NAME=$(uname -s)
-  ARCH_NAME=$(uname -m)
+  local os_name arch_name cf_arch tmp_cf
+  os_name=$(uname -s)
+  arch_name=$(detect_effective_arch)
   echo "  Installing cloudflared (zero-port outbound tunnel)..."
-  if [ "$OS_NAME" = "Darwin" ]; then
+  if [ "$os_name" = "Darwin" ]; then
+    cf_arch="amd64"
+    [ "$arch_name" = "arm64" ] && cf_arch="arm64"
+    tmp_cf=$(mktemp -d)
+    if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${cf_arch}.tgz" -o "${tmp_cf}/cf.tgz" 2>/dev/null \
+       && tar -xzf "${tmp_cf}/cf.tgz" -C "$tmp_cf" 2>/dev/null \
+       && [ -f "${tmp_cf}/cloudflared" ]; then
+      mv "${tmp_cf}/cloudflared" "${NATIVE_BIN_DIR}/cloudflared"
+      prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
+      rm -rf "$tmp_cf"
+      return 0
+    fi
+    rm -rf "$tmp_cf"
     if command -v brew >/dev/null 2>&1; then
-      brew install cloudflared >/dev/null 2>&1 && return 0 || true
+      HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cloudflared </dev/null >/dev/null 2>&1 && return 0 || true
     fi
-    CF_ARCH="amd64"
-    [ "$ARCH_NAME" = "arm64" ] && CF_ARCH="arm64"
-    TMP_CF=$(mktemp -d)
-    if curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-${CF_ARCH}.tgz" | tar -xz -C "$TMP_CF" 2>/dev/null; then
-      mv "${TMP_CF}/cloudflared" "${NATIVE_BIN_DIR}/cloudflared"
-      prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
-      rm -rf "$TMP_CF"
-      return 0
-    fi
-    rm -rf "$TMP_CF"
-  elif [ "$OS_NAME" = "Linux" ]; then
-    CF_ARCH=""
-    case "$ARCH_NAME" in
-      x86_64|amd64) CF_ARCH="amd64" ;;
-      aarch64|arm64) CF_ARCH="arm64" ;;
-      armv7*|armhf) CF_ARCH="arm" ;;
+  elif [ "$os_name" = "Linux" ]; then
+    cf_arch=""
+    case "$arch_name" in
+      x86_64|amd64) cf_arch="amd64" ;;
+      aarch64|arm64) cf_arch="arm64" ;;
+      armv7*|armhf) cf_arch="armhf" ;;
+      armv6*) cf_arch="arm" ;;
     esac
-    if [ -n "$CF_ARCH" ] && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}" -o "${NATIVE_BIN_DIR}/cloudflared" 2>/dev/null; then
+    if [ -n "$cf_arch" ] && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}" -o "${NATIVE_BIN_DIR}/cloudflared" 2>/dev/null; then
       prepare_native_bin "${NATIVE_BIN_DIR}/cloudflared"
-      return 0
+      if "${NATIVE_BIN_DIR}/cloudflared" --version >/dev/null 2>&1; then
+        return 0
+      fi
+      rm -f "${NATIVE_BIN_DIR}/cloudflared"
     fi
   fi
-  echo "Warning: Could not auto-install cloudflared. Install it manually (https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for automatic Quick Tunnel." >&2
+  echo "Warning: Could not auto-install cloudflared for ${os_name}/${arch_name}." >&2
   return 1
 }
 
 install_native_challenger_light() {
   if command -v challenger-light >/dev/null 2>&1; then
-    return 0
+    if challenger-light --help 2>&1 | grep -- '--join-mesh' >/dev/null 2>&1; then
+      return 0
+    fi
+    echo "  Existing challenger-light is older than light-v0.4.0 (missing --join-mesh); upgrading..."
   fi
   mkdir -p "$NATIVE_BIN_DIR"
-  OS_NAME=$(uname -s)
-  ARCH_NAME=$(uname -m)
-  ASSET=""
-  case "${OS_NAME}:${ARCH_NAME}" in
-    Linux:x86_64|Linux:amd64) ASSET="challenger-light-linux-x86_64.tar.gz" ;;
-    Darwin:arm64) ASSET="challenger-light-macos-arm64.tar.gz" ;;
-    Darwin:x86_64) ASSET="challenger-light-macos-x86_64.tar.gz" ;;
+  local os_name arch_name asset tmp_dl bin_path
+  os_name=$(uname -s)
+  arch_name=$(detect_effective_arch)
+  asset=""
+  case "${os_name}:${arch_name}" in
+    Linux:x86_64|Linux:amd64) asset="challenger-light-linux-x86_64.tar.gz" ;;
+    Darwin:arm64) asset="challenger-light-macos-arm64.tar.gz" ;;
+    Darwin:x86_64) asset="challenger-light-macos-x86_64.tar.gz" ;;
   esac
-  if [ -n "$ASSET" ]; then
-    echo "  Downloading prebuilt ${ASSET} (${NATIVE_RELEASE_TAG})..."
-    TMP_DL=$(mktemp -d)
-    if curl -fsSL "https://github.com/LJ-XRPL/challenger/releases/download/${NATIVE_RELEASE_TAG}/${ASSET}" -o "${TMP_DL}/${ASSET}" 2>/dev/null; then
-      tar -xzf "${TMP_DL}/${ASSET}" -C "$TMP_DL"
-      BIN_PATH=$(find "$TMP_DL" -type f -name "challenger-light" | head -n 1 || true)
-      if [ -n "$BIN_PATH" ]; then
-        mv "$BIN_PATH" "${NATIVE_BIN_DIR}/challenger-light"
+  if [ -n "$asset" ]; then
+    echo "  Downloading prebuilt ${asset} (${NATIVE_RELEASE_TAG})..."
+    tmp_dl=$(mktemp -d)
+    if curl -fsSL "https://github.com/LJ-XRPL/challenger/releases/download/${NATIVE_RELEASE_TAG}/${asset}" -o "${tmp_dl}/${asset}" 2>/dev/null \
+       && command -v tar >/dev/null 2>&1 \
+       && tar -xzf "${tmp_dl}/${asset}" -C "$tmp_dl" 2>/dev/null; then
+      bin_path=$(find "$tmp_dl" -type f -name "challenger-light" | head -n 1 || true)
+      if [ -n "$bin_path" ]; then
+        mv "$bin_path" "${NATIVE_BIN_DIR}/challenger-light"
         prepare_native_bin "${NATIVE_BIN_DIR}/challenger-light"
-        rm -rf "$TMP_DL"
-        if "${NATIVE_BIN_DIR}/challenger-light" --help >/dev/null 2>&1; then
+        rm -rf "$tmp_dl"
+        if "${NATIVE_BIN_DIR}/challenger-light" --help 2>&1 | grep -- '--join-mesh' >/dev/null 2>&1; then
           return 0
         fi
         echo "  Prebuilt binary failed smoke test on this host; falling back to source build..."
         rm -f "${NATIVE_BIN_DIR}/challenger-light"
       fi
     fi
-    rm -rf "$TMP_DL"
+    rm -rf "$tmp_dl"
   fi
-  echo "  Prebuilt binary unavailable for ${OS_NAME}/${ARCH_NAME}; building from source via cargo..."
+  echo "  Prebuilt binary unavailable for ${os_name}/${arch_name}; checking source build requirements..."
   if ! command -v cargo >/dev/null 2>&1; then
-    echo "Error: Neither Docker, a prebuilt binary for ${OS_NAME}/${ARCH_NAME}, nor Rust/cargo was found." >&2
-    echo "  Install Rust (1 line): curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
-    echo "  Then re-run: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --native" >&2
+    echo "Error: No prebuilt native binary for ${os_name}/${arch_name} and neither Docker nor Rust/cargo was found." >&2
+    if [ "$os_name" = "Linux" ]; then
+      echo "  Fastest option on ${arch_name} (Docker): curl -fsSL https://get.docker.com | sh && sudo usermod -aG docker \$(id -un)" >&2
+    fi
+    echo "  Or install Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
   fi
-  cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client --force
+  # Guard against OOM on low-RAM SBCs (e.g. 512MB–1GB Raspberry Pi) when compiling vendored OpenSSL.
+  if [ -r /proc/meminfo ]; then
+    local mem_kb swap_kb total_mb
+    mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    swap_kb=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    total_mb=$(( (mem_kb + swap_kb) / 1024 ))
+    if [ "$total_mb" -gt 0 ] && [ "$total_mb" -lt 1800 ]; then
+      echo "Error: Only ${total_mb} MB RAM+swap detected — building from source needs >= 2 GB RAM." >&2
+      echo "  On Raspberry Pi / low-RAM boards, install Docker instead: curl -fsSL https://get.docker.com | sh" >&2
+      exit 1
+    fi
+  fi
+  for tool in cc perl make; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "Error: Source build requires '${tool}' (install build-essential + perl, or install Docker)." >&2
+      exit 1
+    fi
+  done
+  cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client --force </dev/null
 }
 
 run_native_relay() {
@@ -287,21 +433,41 @@ run_native_relay() {
   echo "  Using: ${LIGHT_BIN}"
 
   echo "[2/3] Ensuring cloudflared is installed..."
-  install_native_cloudflared || true
+  CF_OK=1
+  install_native_cloudflared || CF_OK=0
 
   echo "[3/3] Starting challenger-light --join-mesh (auto-spawns Cloudflare Quick Tunnel)..."
   NATIVE_PORT=$(pick_free_port)
   echo "$NATIVE_PORT" > "$NATIVE_PORT_FILE"
-  echo "  Local bind: 127.0.0.1:${NATIVE_PORT}"
+  echo "  Local bind: 127.0.0.1:${NATIVE_PORT} (RPC ephemeral 127.0.0.1:0)"
   : > "$NATIVE_LOG_FILE"
 
+  EXTRA_ARGS=()
+  if [ -n "$RAW_LABEL" ]; then
+    EXTRA_ARGS=(--callsign "$LABEL")
+  fi
+
   if [ "$DAEMON" != "1" ]; then
-    exec "$LIGHT_BIN" --no-tui --join-mesh --mesh-listen "127.0.0.1:${NATIVE_PORT}" --mesh-region "$REGION"
+    exec env LAKEHOUSE_PUBLIC_URL="${LAKEHOUSE_URL}" \
+      "$LIGHT_BIN" --no-tui --rpc 127.0.0.1:0 --join-mesh \
+      --mesh-listen "127.0.0.1:${NATIVE_PORT}" --mesh-region "$REGION" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   fi
 
   OS_NAME=$(uname -s)
+  STARTED_PERSISTENT=0
+
   if [ "$OS_NAME" = "Darwin" ]; then
     mkdir -p "$(dirname "$NATIVE_PLIST")"
+    local x_bin x_reg x_path x_lh x_log x_cs_xml=""
+    x_bin=$(xml_escape "$LIGHT_BIN")
+    x_reg=$(xml_escape "$REGION")
+    x_path=$(xml_escape "${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    x_lh=$(xml_escape "$LAKEHOUSE_URL")
+    x_log=$(xml_escape "$NATIVE_LOG_FILE")
+    if [ -n "$RAW_LABEL" ]; then
+      x_cs_xml="    <string>--callsign</string><string>$(xml_escape "$LABEL")</string>"
+    fi
     cat > "$NATIVE_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -310,30 +476,66 @@ run_native_relay() {
   <key>Label</key><string>com.challenger.relay</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${LIGHT_BIN}</string>
+    <string>${x_bin}</string>
     <string>--no-tui</string>
+    <string>--rpc</string><string>127.0.0.1:0</string>
     <string>--join-mesh</string>
     <string>--mesh-listen</string><string>127.0.0.1:${NATIVE_PORT}</string>
-    <string>--mesh-region</string><string>${REGION}</string>
+    <string>--mesh-region</string><string>${x_reg}</string>
+${x_cs_xml}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-    <key>LAKEHOUSE_PUBLIC_URL</key><string>${LAKEHOUSE_URL}</string>
+    <key>PATH</key><string>${x_path}</string>
+    <key>LAKEHOUSE_PUBLIC_URL</key><string>${x_lh}</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>${NATIVE_LOG_FILE}</string>
-  <key>StandardErrorPath</key><string>${NATIVE_LOG_FILE}</string>
+  <key>StandardOutPath</key><string>${x_log}</string>
+  <key>StandardErrorPath</key><string>${x_log}</string>
 </dict>
 </plist>
 EOF
-    launchctl bootout "gui/$(id -u)/com.challenger.relay" >/dev/null 2>&1 || true
-    launchctl bootstrap "gui/$(id -u)" "$NATIVE_PLIST" >/dev/null 2>&1 || launchctl load -w "$NATIVE_PLIST"
-    echo "  Installed macOS LaunchAgent: ${NATIVE_PLIST}"
-  elif command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
-    mkdir -p "$(dirname "$NATIVE_UNIT")"
-    cat > "$NATIVE_UNIT" <<EOF
+    local uid
+    uid=$(id -u)
+    if launchctl bootstrap "gui/${uid}" "$NATIVE_PLIST" >/dev/null 2>&1 || launchctl load -w "$NATIVE_PLIST" >/dev/null 2>&1; then
+      STARTED_PERSISTENT=1
+      echo "  Installed macOS LaunchAgent: ${NATIVE_PLIST}"
+    else
+      rm -f "$NATIVE_PLIST"
+      echo "  No macOS GUI launchd session (e.g. headless SSH); falling back to background process..."
+    fi
+  elif systemd_system_ready; then
+    local cs_flag=""
+    [ -n "$RAW_LABEL" ] && cs_flag=" --callsign \"${LABEL}\""
+    cat > "$NATIVE_SYS_UNIT" <<EOF
+[Unit]
+Description=Challenger Mesh Native Community Relay (Zero-Port Cloudflare Tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="PATH=${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="LAKEHOUSE_PUBLIC_URL=${LAKEHOUSE_URL}"
+ExecStart="${LIGHT_BIN}" --no-tui --rpc 127.0.0.1:0 --join-mesh --mesh-listen 127.0.0.1:${NATIVE_PORT} --mesh-region "${REGION}"${cs_flag}
+Restart=always
+RestartSec=5
+StandardOutput=append:${NATIVE_LOG_FILE}
+StandardError=append:${NATIVE_LOG_FILE}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now challenger-relay.service
+    STARTED_PERSISTENT=1
+    echo "  Installed systemd system service: ${NATIVE_SYS_UNIT}"
+  elif systemd_user_ready; then
+    local cs_flag=""
+    [ -n "$RAW_LABEL" ] && cs_flag=" --callsign \"${LABEL}\""
+    mkdir -p "$(dirname "$NATIVE_USER_UNIT")"
+    cat > "$NATIVE_USER_UNIT" <<EOF
 [Unit]
 Description=Challenger Mesh Native Community Relay (Zero-Port Cloudflare Tunnel)
 After=network-online.target
@@ -342,7 +544,7 @@ After=network-online.target
 Type=simple
 Environment="PATH=${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="LAKEHOUSE_PUBLIC_URL=${LAKEHOUSE_URL}"
-ExecStart=${LIGHT_BIN} --no-tui --join-mesh --mesh-listen 127.0.0.1:${NATIVE_PORT} --mesh-region ${REGION}
+ExecStart="${LIGHT_BIN}" --no-tui --rpc 127.0.0.1:0 --join-mesh --mesh-listen 127.0.0.1:${NATIVE_PORT} --mesh-region "${REGION}"${cs_flag}
 Restart=always
 RestartSec=5
 StandardOutput=append:${NATIVE_LOG_FILE}
@@ -353,30 +555,46 @@ WantedBy=default.target
 EOF
     systemctl --user daemon-reload
     systemctl --user enable --now challenger-relay.service
-    loginctl enable-linger "$USER" >/dev/null 2>&1 || true
-    echo "  Installed systemd user service: ${NATIVE_UNIT}"
-  else
+    STARTED_PERSISTENT=1
+    local cur_user
+    cur_user=$(id -un)
+    loginctl enable-linger "$cur_user" >/dev/null 2>&1 || true
+    echo "  Installed systemd user service: ${NATIVE_USER_UNIT}"
+    if [ "$(loginctl show-user "$cur_user" -p Linger --value 2>/dev/null || echo "")" != "yes" ]; then
+      echo "  Tip: To keep running after SSH logout, run once: sudo loginctl enable-linger ${cur_user}"
+    fi
+  fi
+
+  if [ "$STARTED_PERSISTENT" != "1" ]; then
     nohup env PATH="${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:${PATH}" LAKEHOUSE_PUBLIC_URL="${LAKEHOUSE_URL}" \
-      "$LIGHT_BIN" --no-tui --join-mesh --mesh-listen "127.0.0.1:${NATIVE_PORT}" --mesh-region "$REGION" \
-      >> "$NATIVE_LOG_FILE" 2>&1 &
+      "$LIGHT_BIN" --no-tui --rpc 127.0.0.1:0 --join-mesh \
+      --mesh-listen "127.0.0.1:${NATIVE_PORT}" --mesh-region "$REGION" \
+      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+      </dev/null >> "$NATIVE_LOG_FILE" 2>&1 &
     echo $! > "$NATIVE_PID_FILE"
-    echo "  Started background process (PID $(cat "$NATIVE_PID_FILE"))"
+    disown 2>/dev/null || true
+    echo "  Started background process (PID $(cat "$NATIVE_PID_FILE")) — note: nohup mode does not auto-start after reboot."
   fi
 
   TUNNEL_URL=""
-  for _ in $(seq 1 25); do
-    TUNNEL_URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$NATIVE_LOG_FILE" 2>/dev/null | tail -n 1 || true)
-    if [ -n "$TUNNEL_URL" ]; then break; fi
-    sleep 1
-  done
+  if [ "$CF_OK" = "1" ]; then
+    for _ in $(seq 1 30); do
+      TUNNEL_URL=$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$NATIVE_LOG_FILE" 2>/dev/null | tail -n 1 || true)
+      if [ -n "$TUNNEL_URL" ]; then break; fi
+      sleep 1
+    done
+  fi
 
   echo ""
   if [ -n "$TUNNEL_URL" ]; then
     echo "  Public tunnel URL: ${TUNNEL_URL}"
+    echo "  Live in 24/7 native mode (no Docker required)!"
+  elif [ "$CF_OK" != "1" ]; then
+    echo "  Relay running locally on 127.0.0.1:${NATIVE_PORT}, but cloudflared is unavailable on this arch."
+    echo "  To publish publicly, expose port ${NATIVE_PORT} via HTTPS and run with --mesh-url https://your-domain."
   else
     echo "  Relay starting in background (logs: ${NATIVE_LOG_FILE})."
   fi
-  echo "  Live in 24/7 native mode (no Docker required)!"
   echo "  Check status: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --status"
   echo "  Stop anytime: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop"
   exit 0
@@ -384,14 +602,19 @@ EOF
 
 if [ "$HAS_DOCKER" != "1" ]; then
   if [ "$FORCE_NATIVE" != "1" ]; then
-    echo "Docker not detected (or daemon not running) — automatically using Native (Non-Docker) mode!"
+    if [ "$DOCKER_PERM_DENIED" = "1" ]; then
+      echo "Docker requires elevated permissions (tip: re-run with sudo, or add user to docker group)."
+      echo "Falling back to Native (Non-Docker) mode..."
+    else
+      echo "Docker not detected (or daemon not running) — automatically using Native (Non-Docker) mode!"
+    fi
     echo ""
   fi
   run_native_relay
 fi
 
 echo "=== Challenger Mesh · Persistent Community Relay ==="
-echo "  - Multi-arch image: ${IMAGE} (amd64 / arm64 / armv7 / riscv64)"
+echo "  - Multi-arch image: ${IMAGE} (amd64 / arm64)"
 echo "  - Label: ${LABEL} · Region: ${REGION}"
 echo "  - Zero open router ports · home IP hidden via Cloudflare Tunnel"
 echo "  - Self-healing heartbeat: auto-updates tunnel URL after reboots"
@@ -434,8 +657,8 @@ if [ "$DAEMON" = "1" ]; then
 fi
 
 echo "[1/3] Starting hardened xrpl-light-relay container..."
-docker run -d \
-  "${RESTART_ARGS[@]}" \
+if ! docker run -d \
+  ${RESTART_ARGS[@]+"${RESTART_ARGS[@]}"} \
   --name "$RELAY_CTR" \
   --network "$NET" \
   --read-only \
@@ -457,11 +680,15 @@ docker run -d \
   --max-inflight-proofs 32 \
   --allowed-origin https://light.lukejudges.com \
   --allowed-origin https://challenger.lukejudges.com \
-  --trust-cf-headers >/dev/null
+  --trust-cf-headers >/dev/null 2>&1; then
+  echo "Docker relay container failed to start — automatically falling back to Native (Non-Docker) mode..."
+  stop_docker
+  run_native_relay
+fi
 
 echo "[2/3] Opening outbound Cloudflare Quick Tunnel (hides your home IP)..."
 if ! docker run -d \
-  "${RESTART_ARGS[@]}" \
+  ${RESTART_ARGS[@]+"${RESTART_ARGS[@]}"} \
   --name "$TUNNEL_CTR" \
   --network "$NET" \
   cloudflare/cloudflared:latest \
@@ -479,15 +706,17 @@ for _ in $(seq 1 30); do
 done
 
 if [ -z "$TUNNEL_URL" ]; then
-  echo "Error: Could not obtain Cloudflare Quick Tunnel URL. Check 'docker logs ${TUNNEL_CTR}'." >&2
-  exit 1
+  echo "Could not obtain Cloudflare Quick Tunnel URL in Docker — falling back to Native mode..."
+  stop_docker
+  run_native_relay
 fi
 
 echo "  Public tunnel URL: ${TUNNEL_URL}"
 echo "[3/3] Waiting for XRPL Mainnet UNL sync & registering with Challenger Mesh..."
 
 for _ in $(seq 1 30); do
-  if curl -fsS --max-time 4 "${TUNNEL_URL}/health" 2>/dev/null | grep -q '"latest_ledger_seq":[1-9]'; then
+  HEALTH_BODY=$(curl -fsS --max-time 4 "${TUNNEL_URL}/health" 2>/dev/null || true)
+  if printf '%s' "$HEALTH_BODY" | grep '"latest_ledger_seq":[1-9]' >/dev/null 2>&1; then
     break
   fi
   sleep 2
@@ -499,14 +728,13 @@ FIRST_RESP=$(curl -sS --max-time 8 -X POST "$REGISTER_URL" \
   -d "$PAYLOAD" 2>&1 || true)
 echo "  Initial register -> ${FIRST_RESP}"
 
-# Self-healing heartbeat loop: queries cloudflared's live /quicktunnel endpoint on every
-# tick so reboots or tunnel reconnects automatically re-register the new URL within 45s.
+# Static self-healing heartbeat script (all user values passed via -e env vars — zero injection).
 HB_SCRIPT='while true; do
-  HOST=$(curl -fsS --max-time 4 "http://'"${TUNNEL_CTR}"':2000/quicktunnel" 2>/dev/null | sed -n "s/.*\"hostname\":\"\([^\"]*\)\".*/\1/p")
+  HOST=$(curl -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n "s/.*\"hostname\":\"\([^\"]*\)\".*/\1/p")
   if [ -n "$HOST" ]; then
-    curl -sS --max-time 8 -X POST "'"${REGISTER_URL}"'" \
+    curl -sS --max-time 8 -X POST "$REGISTER_URL" \
       -H "Content-Type: application/json" \
-      -d "{\"url\":\"https://${HOST}\",\"region\":\"'"${REGION}"'\",\"label\":\"'"${LABEL}"'\"}" >/dev/null 2>&1 || true
+      -d "{\"url\":\"https://${HOST}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\"}" >/dev/null 2>&1 || true
   fi
   sleep 45
 done'
@@ -516,9 +744,13 @@ if [ "$DAEMON" = "1" ]; then
     --restart unless-stopped \
     --name "$HB_CTR" \
     --network "$NET" \
+    -e "TUNNEL_CTR=${TUNNEL_CTR}" \
+    -e "REGISTER_URL=${REGISTER_URL}" \
+    -e "REGION=${REGION}" \
+    -e "LABEL=${LABEL}" \
     --entrypoint /bin/sh \
     curlimages/curl:8.11.1 \
-    -c "$HB_SCRIPT" >/dev/null
+    -c "$HB_SCRIPT" >/dev/null 2>&1 || echo "  Warning: Heartbeat sidecar unavailable on this arch (initial registration succeeded)."
   echo ""
   echo "  Live in 24/7 persistent mode! Your relay now serves real XRPL Mesh traffic."
   echo "  Check status: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --status"
