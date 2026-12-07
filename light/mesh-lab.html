@@ -253,6 +253,71 @@
     }
     .contrib-status.ok { color: var(--ok); }
     .contrib-status.err { color: var(--err); }
+    .contrib-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .contrib-os-tabs {
+      display: inline-flex;
+      border: 1px solid var(--rule2);
+      border-radius: var(--r);
+      overflow: hidden;
+    }
+    .contrib-os-btn {
+      padding: 6px 12px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      background: var(--bg);
+      border-right: 1px solid var(--rule);
+    }
+    .contrib-os-btn:last-child { border-right: 0; }
+    .contrib-os-btn[aria-pressed="true"] {
+      background: var(--ink);
+      color: var(--bg);
+    }
+    .contrib-fields {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(130px, 180px);
+      gap: 8px;
+    }
+    .contrib-field {
+      width: 100%;
+      padding: 7px 10px;
+      background: var(--bg);
+      border: 1px solid var(--rule2);
+      border-radius: var(--r);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink);
+    }
+    .contrib-field::placeholder { color: var(--muted); }
+    .contrib-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .contrib-meta-row code {
+      color: var(--ink2);
+      background: var(--bg);
+      padding: 2px 6px;
+      border: 1px solid var(--rule);
+      border-radius: var(--r);
+    }
+    @media (max-width: 560px) {
+      .contrib-fields { grid-template-columns: 1fr; }
+    }
 
     /* Ookla-style Speedtest Gauge */
     .speedtest-stage {
@@ -974,57 +1039,84 @@
           </div>
         </section>
 
-        <!-- 03: One-Click Community Relay -->
+        <!-- 03: Persistent Community Relay -->
         <section class="blk blk-contrib" aria-labelledby="contrib-heading">
           <div class="blk-head">
-            <p class="kicker"><span class="kn">03</span><span id="contrib-heading">Run a community relay</span></p>
-            <span class="tag ok" id="mesh-edge-badge">1-click · Opt-in</span>
+            <p class="kicker"><span class="kn">03</span><span id="contrib-heading">Run a persistent community relay</span></p>
+            <span class="tag ok" id="mesh-edge-badge">24/7 · Zero open ports</span>
           </div>
           <div class="contrib-single">
             <div class="contrib-hero">
               <div class="contrib-copy">
-                <span class="contrib-title"><i class="led" id="edge-led"></i>Help Power the Network</span>
-                <p class="contrib-desc">Share spare bandwidth from this device to speed up XRPL verification for people nearby. Stop anytime with one tap.</p>
+                <span class="contrib-title"><i class="led ok"></i>Contribute Real Mesh Bandwidth (Any Hardware)</span>
+                <p class="contrib-desc">Paste one command on a Mac, Windows PC, Linux server, Raspberry Pi, or RISC-V board — works <strong>with or without Docker</strong> (auto-falls back to a native binary + Cloudflare Tunnel). Runs 24/7 in ~45 MB RAM with zero open router ports, hides your home IP, serves public Lakehouse proofs, and self-heals across reboots.</p>
               </div>
-              <button type="button" class="btn-primary-relay" id="btn-edge-toggle">Join Mesh Relay</button>
-            </div>
-
-            <!-- Inline Disclosures & ToS (shown on first click) -->
-            <div class="contrib-tos" id="edge-tos-box" hidden>
-              <ul>
-                <li><strong>IP disclosure:</strong> Direct peer connections share your IP address with up to 4 anonymous peers (never linked to your wallet or handle). Use a VPN or the private terminal tunnel below to keep your IP hidden.</li>
-                <li><strong>Bandwidth &amp; battery:</strong> Capped at 25 MB/hr and 30 requests/min. Automatically pauses when this tab is hidden or closed.</li>
-                <li><strong>Terms &amp; Risk:</strong> Experimental, open-source, provided &ldquo;as is&rdquo; with no warranty and not affiliated with Ripple or XRPLF. You are responsible for compliance with your local ISP terms.</li>
-              </ul>
-              <label class="contrib-tos-check">
-                <input type="checkbox" id="chk-edge-tos" />
-                <span>I understand these disclosures and agree to the Community Relay Terms.</span>
-              </label>
-              <div class="contrib-tos-actions">
-                <button type="button" class="btn-primary-relay" id="btn-edge-confirm" disabled>Agree &amp; Start Relay</button>
-                <button type="button" class="btn sm" id="btn-edge-cancel">Cancel</button>
+              <div class="contrib-os-tabs" role="group" aria-label="Operating system">
+                <button type="button" class="contrib-os-btn" id="btn-os-unix" data-relay-os="unix" aria-pressed="true">Mac / Linux / Pi</button>
+                <button type="button" class="contrib-os-btn" id="btn-os-win" data-relay-os="win" aria-pressed="false">Windows</button>
               </div>
             </div>
 
-            <!-- Live telemetry (only shown while active) -->
-            <div id="edge-live-wrap" hidden>
-              <dl class="contrib-stats">
-                <div><dt>Peers</dt><dd id="edge-peers">0 / 4</dd></div>
-                <div><dt>Swarm</dt><dd id="edge-swarm">0 online</dd></div>
-                <div><dt>Shared</dt><dd id="edge-served">0 · 0 KB</dd></div>
-              </dl>
-              <div class="contrib-status" id="edge-status" style="margin-top:8px;">Active · 25 MB/hr cap</div>
+            <div class="contrib-fields">
+              <input type="text" class="contrib-field" id="inp-relay-label" maxlength="40" placeholder="Optional node name (e.g. luke-mac-mini)" autocomplete="off" spellcheck="false" />
+              <select class="contrib-field" id="sel-relay-region" aria-label="Region">
+                <option value="community">Region: Auto</option>
+                <option value="us-east">US East</option>
+                <option value="us-west">US West</option>
+                <option value="eu-central">Europe</option>
+                <option value="apac">Asia-Pacific</option>
+                <option value="gcc">Middle East</option>
+              </select>
             </div>
 
-            <!-- Collapsed advanced option for Mac / Pi / Server (Home IP hidden via tunnel) -->
+            <div class="contrib-cmd">
+              <code id="native-relay-cmd">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash</code>
+              <button type="button" id="btn-copy-relay-cmd">Copy</button>
+            </div>
+
+            <div class="contrib-meta-row">
+              <span>Docker optional (auto-native fallback) · 500 max clients · 4-arch (amd64 / arm64 / armv7 / riscv64) · auto-registers into /network.json</span>
+              <span>Stop anytime: <code id="native-relay-stop">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop</code></span>
+            </div>
+
+            <!-- Secondary lightweight option: temporary in-browser tab relay -->
             <details class="contrib-adv">
-              <summary>Running a Mac, Raspberry Pi, or server? Private tunnel relay (hides home IP) ▸</summary>
+              <summary>Want to test without installing anything? Share temporary bandwidth from this browser tab (pauses when closed) ▸</summary>
               <div class="contrib-adv-body">
-                <div class="contrib-cmd">
-                  <code id="native-relay-cmd">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash</code>
-                  <button type="button" id="btn-copy-relay-cmd">Copy</button>
+                <div class="contrib-hero">
+                  <div class="contrib-copy">
+                    <span class="contrib-title" style="font-size:15px;"><i class="led" id="edge-led"></i>Browser Tab Relay (WebRTC)</span>
+                    <p class="contrib-desc">Instant 1-click test relay right inside this tab. Automatically pauses when closed or backgrounded.</p>
+                  </div>
+                  <button type="button" class="btn-primary-relay" id="btn-edge-toggle">Join Tab Relay</button>
                 </div>
-                <span class="contrib-status">Zero open router ports · hides home IP via Cloudflare Tunnel · auto-registers &amp; auto-prunes on exit.</span>
+
+                <!-- Inline Disclosures & ToS (shown on first click) -->
+                <div class="contrib-tos" id="edge-tos-box" hidden>
+                  <ul>
+                    <li><strong>IP disclosure:</strong> Direct peer connections share your IP address with up to 4 anonymous peers (never linked to your wallet or handle). Use the persistent tunnel relay above to keep your home IP hidden.</li>
+                    <li><strong>Bandwidth &amp; battery:</strong> Capped at 25 MB/hr and 30 requests/min. Automatically pauses when this tab is hidden or closed.</li>
+                    <li><strong>Terms &amp; Risk:</strong> Experimental, open-source, provided &ldquo;as is&rdquo; with no warranty and not affiliated with Ripple or XRPLF. You are responsible for compliance with your local ISP terms.</li>
+                  </ul>
+                  <label class="contrib-tos-check">
+                    <input type="checkbox" id="chk-edge-tos" />
+                    <span>I understand these disclosures and agree to the Community Relay Terms.</span>
+                  </label>
+                  <div class="contrib-tos-actions">
+                    <button type="button" class="btn-primary-relay" id="btn-edge-confirm" disabled>Agree &amp; Start Relay</button>
+                    <button type="button" class="btn sm" id="btn-edge-cancel">Cancel</button>
+                  </div>
+                </div>
+
+                <!-- Live telemetry (only shown while active) -->
+                <div id="edge-live-wrap" hidden>
+                  <dl class="contrib-stats">
+                    <div><dt>Peers</dt><dd id="edge-peers">0 / 4</dd></div>
+                    <div><dt>Swarm</dt><dd id="edge-swarm">0 online</dd></div>
+                    <div><dt>Shared</dt><dd id="edge-served">0 · 0 KB</dd></div>
+                  </dl>
+                  <div class="contrib-status" id="edge-status" style="margin-top:8px;">Active · 25 MB/hr cap</div>
+                </div>
               </div>
             </details>
           </div>
