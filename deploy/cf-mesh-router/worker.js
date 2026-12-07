@@ -72,7 +72,38 @@ function nodeCoords(node) {
   return [50.11, 8.68]; // default EU centroid
 }
 
+// Major Cloudflare PoP (IATA colo) coordinates. Because the Worker opens the upstream
+// connection FROM the executing PoP, routing by PoP location avoids cross-continent hairpins
+// (e.g. a UAE user landing in CDG/FRA on Cloudflare Free hairpinning 5,200km back to Dubai).
+const COLO_COORDS = {
+  // Europe
+  CDG: [49.01, 2.55], FRA: [50.03, 8.57], LHR: [51.47, -0.45], AMS: [52.31, 4.76],
+  MRS: [43.44, 5.22], MAD: [40.47, -3.56], MXP: [45.63, 8.72], ZRH: [47.46, 8.55],
+  VIE: [48.11, 16.57], WAW: [52.17, 20.97], ARN: [59.65, 17.92], HEL: [60.32, 24.96],
+  DUB: [53.42, -6.27], BRU: [50.90, 4.48], PRG: [50.10, 14.26], CPH: [55.62, 12.66],
+  OSL: [60.19, 11.10], LIS: [38.77, -9.13], ATH: [37.94, 23.94], IST: [41.26, 28.74],
+  MAN: [53.35, -2.27], SOF: [42.69, 23.41], OTP: [44.57, 26.08], BCN: [41.30, 2.08],
+  // Middle East / GCC
+  DXB: [25.25, 55.36], AUH: [24.43, 54.65], DOH: [25.27, 51.61], BAH: [26.27, 50.63],
+  KWI: [29.23, 47.97], RUH: [24.96, 46.70], JED: [21.68, 39.16], MCT: [23.59, 58.28],
+  AMM: [31.72, 35.99], CAI: [30.12, 31.41],
+  // North America
+  IAD: [38.95, -77.45], EWR: [40.69, -74.17], ORD: [41.97, -87.91], ATL: [33.64, -84.43],
+  MIA: [25.79, -80.29], DFW: [32.90, -97.04], YYZ: [43.68, -79.63], BOS: [42.36, -71.01],
+  SJC: [37.36, -121.93], LAX: [33.94, -118.41], SEA: [47.45, -122.31], SFO: [37.62, -122.38],
+  DEN: [39.86, -104.67], PHX: [33.43, -112.01], YVR: [49.19, -123.18], IAH: [29.98, -95.34],
+  // APAC
+  SIN: [1.36, 103.99], HKG: [22.31, 113.92], NRT: [35.76, 140.39], KIX: [34.43, 135.24],
+  ICN: [37.46, 126.44], SYD: [-33.95, 151.18], MEL: [-37.67, 144.84], BOM: [19.09, 72.87],
+  DEL: [28.56, 77.10], MAA: [12.99, 80.17], BKK: [13.69, 100.75], KUL: [2.75, 101.71],
+  TPE: [25.08, 121.23], CGK: [-6.13, 106.66], MNL: [14.51, 121.02], AKL: [-37.01, 174.79],
+};
+
 function clientCoords(cf) {
+  const colo = String(cf?.colo || "").toUpperCase();
+  if (colo && COLO_COORDS[colo]) {
+    return COLO_COORDS[colo];
+  }
   const lat = Number(cf?.latitude);
   const lon = Number(cf?.longitude);
   if (Number.isFinite(lat) && Number.isFinite(lon) && (lat !== 0 || lon !== 0)) {
@@ -117,8 +148,7 @@ function isEfficient(node, tipSeq, st, now) {
   if (!node || !node.healthy || typeof node.url !== "string" || !node.url.startsWith("https://")) {
     return false;
   }
-  // Allow up to 4 ledgers of cross-continent / sequential-poll jitter before disqualifying.
-  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 4) {
+  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 6) {
     return false;
   }
   if (Number(node.peers || 0) < 2) {
@@ -126,28 +156,12 @@ function isEfficient(node, tipSeq, st, now) {
   }
   const tel = node.rpc_telemetry;
   if (tel && Number(tel.samples || 0) >= 10) {
-    const total = Math.max(1, Number(tel.total || tel.samples));
-    // Prefer relay_errors (internal/upstream faults) over total errors (which include user XRPL errors like actNotFound).
-    if (typeof tel.relay_errors === "number") {
-      if (tel.relay_errors / total > 0.15) return false;
-    } else {
-      const errRate = Number(tel.errors || 0) / total;
-      if (errRate > 0.50) return false;
-    }
-    if (Number(tel.p95_ms || 0) > 500) {
+    const errRate = Number(tel.errors || 0) / Math.max(1, Number(tel.total || tel.samples));
+    if (errRate > 0.15 || Number(tel.p95_ms || 0) > 3000) {
       return false;
     }
   }
   return !isToxic(st, now);
-}
-
-function nodeSupports(node, cap) {
-  if (!cap) return true;
-  if (Array.isArray(node.capabilities) && node.capabilities.length > 0) {
-    return node.capabilities.includes(cap);
-  }
-  // Legacy core relays without explicit capabilities list support the full relay surface.
-  return node.kind !== "community-relay";
 }
 
 function buildFeatures(node, geoKm, tipSeq, st) {
@@ -215,7 +229,8 @@ async function refreshManifest() {
 async function getNodes(ctx) {
   const now = Date.now();
   if (now - cachedAt > MANIFEST_TTL_MS && !manifestInFlight) {
-    // Route cold isolates immediately via FALLBACK_NODES (0ms) and refresh manifest asynchronously.
+    // Route immediately on baked-in 5-region FALLBACK_NODES (or last manifest) with 0 ms wait,
+    // and refresh /network.json asynchronously in the background.
     manifestInFlight = refreshManifest().finally(() => {
       manifestInFlight = null;
     });
@@ -269,14 +284,58 @@ function isTrustedCoreOrigin(baseUrl) {
   }
 }
 
-function buildForwardHeaders(request, env, baseUrl) {
+// Isolate-local cache for daily-salted client IP hashes sent to community relays.
+// Rotates automatically at UTC midnight; zero KV/DO calls and ~0ms on cache hit.
+const CLIENT_HASH_CACHE_MAX = 4096;
+let clientHashDay = "";
+const clientHashCache = new Map();
+const textEncoder = new TextEncoder();
+
+async function dailyClientHash(clientIp, env) {
+  const day = new Date().toISOString().slice(0, 10);
+  if (day !== clientHashDay) {
+    clientHashDay = day;
+    clientHashCache.clear();
+  }
+  const cached = clientHashCache.get(clientIp);
+  if (cached) return cached;
+
+  const salt = (env && env.EDGE_SECRET) ? env.EDGE_SECRET : "challenger-mesh-anon";
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    textEncoder.encode(`${salt}:${day}:${clientIp}`)
+  );
+  const bytes = new Uint8Array(digest, 0, 8);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  if (clientHashCache.size >= CLIENT_HASH_CACHE_MAX) {
+    clientHashCache.delete(clientHashCache.keys().next().value);
+  }
+  clientHashCache.set(clientIp, hex);
+  return hex;
+}
+
+async function buildForwardHeaders(request, env, baseUrl) {
   const h = new Headers(request.headers);
+  const clientIp = request.headers.get("CF-Connecting-IP");
   // Only forward edge auth + real client IP to our own trusted *.lukejudges.com relays
-  // so EDGE_SECRET is never exposed to third-party community relays.
+  // so EDGE_SECRET and raw user IPs are never exposed to third-party community relays.
   if (isTrustedCoreOrigin(baseUrl)) {
-    const clientIp = request.headers.get("CF-Connecting-IP");
     if (clientIp) h.set("X-Challenger-Client-IP", clientIp);
     if (env && env.EDGE_SECRET) h.set("X-Challenger-Edge-Key", env.EDGE_SECRET);
+  } else {
+    h.delete("X-Challenger-Edge-Key");
+    h.delete("X-Challenger-Client-IP");
+    h.delete("CF-Connecting-IP");
+    h.delete("X-Forwarded-For");
+    h.delete("True-Client-IP");
+    h.delete("X-Real-IP");
+    h.delete("Forwarded");
+    if (clientIp) {
+      h.set("X-Challenger-Client-Hash", await dailyClientHash(clientIp, env));
+    }
   }
   return h;
 }
@@ -328,14 +387,33 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
   const key = `ledgers_v2/${String(base).padStart(9, "0")}.cpack`;
   const footerBytes = packSize * 12 + 20;
 
-  const footObj = await env.ARCHIVE.get(key, { range: { suffix: footerBytes } });
-  if (!footObj) {
-    return new Response(JSON.stringify({ error: "ledger_not_archived", seq, pack: key }), {
-      status: 404,
-      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-    });
+  // Cache the immutable 12 KB pack footer at Cloudflare Edge so cold ledger reads
+  // only cost 1 R2 Class B GET instead of 2!
+  const footCacheKey = new Request(`https://mesh.lukejudges.com/__internal/footer/${key}`, { method: "GET" });
+  let footBuf;
+  const cachedFoot = await cache.match(footCacheKey);
+  if (cachedFoot) {
+    footBuf = new Uint8Array(await cachedFoot.arrayBuffer());
+  } else {
+    const footObj = await env.ARCHIVE.get(key, { range: { suffix: footerBytes } });
+    if (!footObj) {
+      return new Response(JSON.stringify({ error: "ledger_not_archived", seq, pack: key }), {
+        status: 404,
+        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+      });
+    }
+    footBuf = new Uint8Array(await footObj.arrayBuffer());
+    if (footBuf.length >= footerBytes) {
+      ctx.waitUntil(
+        cache.put(
+          footCacheKey,
+          new Response(footBuf, {
+            headers: { "Content-Type": "application/octet-stream", "Cache-Control": "public, max-age=31536000, immutable" },
+          })
+        )
+      );
+    }
   }
-  const footBuf = new Uint8Array(await footObj.arrayBuffer());
   if (footBuf.length < footerBytes) {
     return new Response(JSON.stringify({ error: "corrupt_pack_footer" }), { status: 500 });
   }
@@ -392,14 +470,8 @@ export default {
     const url = new URL(request.url);
 
     // Native Cloudflare R2 Lakehouse edge endpoints (zero origin hops!)
-    if (url.pathname === "/archive/manifest") {
-      if (!env || !env.ARCHIVE) {
-        return new Response(JSON.stringify({ error: "r2_archive_not_bound" }), {
-          status: 503,
-          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-        });
-      }
-      const m = await env.ARCHIVE.get("manifest.json");
+    if (url.pathname === "/archive/manifest" && env && env.ARCHIVE) {
+      const m = (await env.ARCHIVE.get("manifest_v3.json")) || (await env.ARCHIVE.get("manifest.json"));
       if (!m) return new Response(JSON.stringify({ error: "manifest_not_found" }), { status: 404 });
       return new Response(m.body, {
         headers: {
@@ -408,6 +480,97 @@ export default {
           "Access-Control-Allow-Origin": "*",
         },
       });
+    }
+    // Public read-only CHALPACK v3 pack & dictionary mirror routes (for `challenger-archive --from-archive`)
+    if (url.pathname === "/archive/dicts/xrpl-v1.zdict" && env && env.ARCHIVE) {
+      const obj = await env.ARCHIVE.get("dicts/xrpl-v1.zdict");
+      if (!obj) return new Response(JSON.stringify({ error: "dict_not_found" }), { status: 404 });
+      return new Response(obj.body, {
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "Access-Control-Allow-Origin": "*",
+        },
+      });
+    }
+    if (url.pathname.startsWith("/archive/ledgers_v3/") && env && env.ARCHIVE) {
+      const name = url.pathname.slice("/archive/ledgers_v3/".length);
+      if (!/^[0-9]{9}\.cpack$/.test(name)) {
+        return new Response(JSON.stringify({ error: "invalid_pack_name" }), { status: 400 });
+      }
+      const key = `ledgers_v3/${name}`;
+      const rangeHeader = request.headers.get("Range");
+      const obj = rangeHeader
+        ? await env.ARCHIVE.get(key, { range: request.headers })
+        : await env.ARCHIVE.get(key);
+      if (!obj) return new Response(JSON.stringify({ error: "pack_not_found" }), { status: 404 });
+      const headers = new Headers({
+        "Content-Type": "application/octet-stream",
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "Access-Control-Allow-Origin": "*",
+      });
+      if (obj.range && typeof obj.range.offset === "number" && typeof obj.range.length === "number") {
+        const end = obj.range.offset + obj.range.length - 1;
+        headers.set("Content-Range", `bytes ${obj.range.offset}-${end}/${obj.size}`);
+        headers.set("Content-Length", String(obj.range.length));
+        return new Response(obj.body, { status: 206, headers });
+      }
+      headers.set("Content-Length", String(obj.size));
+      return new Response(obj.body, { status: 200, headers });
+    }
+    // Direct Edge-Native CHALSTATE v1 & CHALBLOOM v1 R2 routes (zero origin hops!)
+    if (url.pathname === "/archive/state_v3/manifest.json" && env && env.ARCHIVE) {
+      const m = await env.ARCHIVE.get("state_v3/manifest.json");
+      if (!m) return new Response(JSON.stringify({ error: "state_manifest_not_found" }), { status: 404 });
+      return new Response(m.body, {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=60",
+          "Access-Control-Allow-Origin": "*",
+        },
+      });
+    }
+    if (url.pathname.startsWith("/archive/state_v3/") && env && env.ARCHIVE) {
+      const name = url.pathname.slice("/archive/state_v3/".length);
+      if (!/^[0-9]{9}\.(cstate|bloom\.zst)$/.test(name)) {
+        return new Response(JSON.stringify({ error: "invalid_state_name" }), { status: 400 });
+      }
+      const key = `state_v3/${name}`;
+      const rangeHeader = request.headers.get("Range");
+      const cache = caches.default;
+      const isWholeBloom = !rangeHeader && name.endsWith(".bloom.zst");
+      if (isWholeBloom) {
+        const hit = await cache.match(request);
+        if (hit) {
+          const out = new Response(hit.body, hit);
+          out.headers.set("X-Challenger-Edge-Cache", "HIT");
+          return out;
+        }
+      }
+      const obj = rangeHeader
+        ? await env.ARCHIVE.get(key, { range: request.headers })
+        : await env.ARCHIVE.get(key);
+      if (!obj) return new Response(JSON.stringify({ error: "state_object_not_found" }), { status: 404 });
+      const headers = new Headers({
+        "Content-Type": "application/octet-stream",
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "Access-Control-Allow-Origin": "*",
+        "X-Challenger-Edge-Cache": "MISS",
+      });
+      if (obj.range && typeof obj.range.offset === "number" && typeof obj.range.length === "number") {
+        const end = obj.range.offset + obj.range.length - 1;
+        headers.set("Content-Range", `bytes ${obj.range.offset}-${end}/${obj.size}`);
+        headers.set("Content-Length", String(obj.range.length));
+        return new Response(obj.body, { status: 206, headers });
+      }
+      headers.set("Content-Length", String(obj.size));
+      const resp = new Response(obj.body, { status: 200, headers });
+      if (isWholeBloom && ctx?.waitUntil) {
+        ctx.waitUntil(cache.put(request, resp.clone()));
+      }
+      return resp;
     }
     if (url.pathname.startsWith("/archive/ledger/")) {
       const seq = Number(url.pathname.slice("/archive/ledger/".length));
@@ -457,18 +620,13 @@ export default {
       : url.pathname;
 
     if (isWs) {
-      const requiredCap = targetPath === "/ws" ? "compact_ws" : null;
-      const wsCandidates = requiredCap
-        ? ranked.filter((c) => nodeSupports(c.node, requiredCap))
-        : ranked;
-      const pool = wsCandidates.length > 0 ? wsCandidates : ranked;
-      for (const cand of pool) {
+      for (const cand of ranked) {
         const base = cand.node.url.replace(/\/$/, "");
         const t0 = Date.now();
         try {
           const resp = await fetch(`${base}${targetPath}${url.search}`, {
             method: request.method,
-            headers: buildForwardHeaders(request, env, base),
+            headers: await buildForwardHeaders(request, env, base),
           });
           const rtt = Date.now() - t0;
           if (resp.status === 101 || resp.webSocket) {
@@ -484,46 +642,107 @@ export default {
       return new Response("All Challenger Mesh relays unreachable", { status: 503 });
     }
 
-    // Standard HTTP (/health, /ready, /unl, /rpc POST, etc.) with bandit geo-failover
+    // Standard HTTP (/health, /ready, /unl, /rpc POST, etc.) with PoP immutable cache + bandit geo-failover
     const httpPath = url.pathname === "/" ? "/health" : url.pathname;
-    const isBodyMethod = request.method !== "GET" && request.method !== "HEAD";
-    let bodyBuf = undefined;
-    if (isBodyMethod) {
-      bodyBuf = await request.arrayBuffer();
-      if (bodyBuf.byteLength > 256 * 1024) {
-        return new Response(JSON.stringify({ error: "payload_too_large" }), {
-          status: 413,
-          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-        });
+    let bodyText = null;
+    let rpcCacheKey = null;
+    if (request.method === "POST" && httpPath === "/rpc") {
+      try {
+        bodyText = await request.text();
+        if (bodyText.length > 0 && bodyText.length <= 16_384) {
+          const parsed = JSON.parse(bodyText);
+          const method = String(parsed?.method || parsed?.command || "").toLowerCase();
+          const p = Array.isArray(parsed?.params) ? (parsed.params[0] || {}) : parsed;
+          const li = p?.ledger_index;
+          const isNumericHistorical =
+            typeof li === "number" && Number.isInteger(li) && li >= 32570 && li < 1_000_000_000;
+          const isImmutableRpc =
+            (method === "tx" && typeof p?.transaction === "string" && /^[0-9a-fA-F]{64}$/.test(p.transaction)) ||
+            (isNumericHistorical &&
+              (method === "account_info" ||
+                method === "account_lines" ||
+                method === "account_objects" ||
+                method === "account_offers" ||
+                method === "ledger_entry" ||
+                method === "amm_info" ||
+                method === "ledger"));
+          if (isImmutableRpc) {
+            const canonical = JSON.stringify({
+              m: method,
+              p: Object.keys(p || {})
+                .sort()
+                .reduce((acc, k) => {
+                  if (k !== "id" && k !== "api_version") acc[k] = p[k];
+                  return acc;
+                }, {}),
+            });
+            const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(canonical));
+            const hashHex = toHex(new Uint8Array(digest));
+            rpcCacheKey = new Request(`https://mesh.lukejudges.com/__edge_rpc_cache/v1/${hashHex}`, {
+              method: "GET",
+            });
+            const cachedRpc = await caches.default.match(rpcCacheKey);
+            if (cachedRpc) {
+              const hit = new Response(cachedRpc.body, cachedRpc);
+              hit.headers.set("X-Challenger-Edge-Cache", "HIT");
+              hit.headers.set("X-Challenger-Region", "cf-edge");
+              hit.headers.set("X-Challenger-Colo", String(request.cf?.colo || "unknown"));
+              hit.headers.set("Access-Control-Allow-Origin", "*");
+              return hit;
+            }
+          }
+        }
+      } catch {
+        // Non-JSON or oversized body: pass straight through to relay.
       }
     }
-    const requiredHttpCap = httpPath === "/unl"
-      ? "unl"
-      : (isBodyMethod && (httpPath === "/rpc" || httpPath === "/") ? "http_rpc" : null);
-    const httpCandidates = requiredHttpCap
-      ? ranked.filter((c) => nodeSupports(c.node, requiredHttpCap))
-      : ranked;
-    const httpPool = httpCandidates.length > 0 ? httpCandidates : ranked;
 
-    for (const cand of httpPool) {
+    for (const cand of ranked) {
       const base = cand.node.url.replace(/\/$/, "");
       const t0 = Date.now();
       try {
         const resp = await fetch(`${base}${httpPath}${url.search}`, {
           method: request.method,
-          headers: buildForwardHeaders(request, env, base),
-          body: bodyBuf,
-          signal: AbortSignal.timeout(3000),
+          headers: await buildForwardHeaders(request, env, base),
+          body:
+            request.method === "GET" || request.method === "HEAD"
+              ? undefined
+              : bodyText !== null
+                ? bodyText
+                : request.body,
+          signal: AbortSignal.timeout(8000),
         });
         const rtt = Date.now() - t0;
-        if (resp.status === 405 && isBodyMethod) {
-          // Relay doesn't support HTTP POST RPC yet; fail over without penalizing WS health.
-          continue;
-        }
         if (resp.ok || resp.status < 500) {
           const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
           updateBandit(cand.node.id, cand.x, reward, rtt, true);
-          const out = new Response(resp.body, resp);
+          let out;
+          if (rpcCacheKey && resp.ok) {
+            const respText = await resp.text();
+            out = new Response(respText, {
+              status: resp.status,
+              headers: resp.headers,
+            });
+            out.headers.set("X-Challenger-Edge-Cache", "MISS");
+            try {
+              const j = JSON.parse(respText);
+              if (j?.result?.status === "success" && j?.result?.validated === true) {
+                const toCache = new Response(respText, {
+                  status: 200,
+                  headers: {
+                    "Content-Type": "application/json",
+                    "Cache-Control": "public, max-age=31536000, immutable",
+                    "Access-Control-Allow-Origin": "*",
+                  },
+                });
+                if (ctx?.waitUntil) ctx.waitUntil(caches.default.put(rpcCacheKey, toCache));
+              }
+            } catch {
+              // Ignore non-JSON response for edge cache.
+            }
+          } else {
+            out = new Response(resp.body, resp);
+          }
           out.headers.set("X-Challenger-Region", String(cand.node.region || "community"));
           out.headers.set("X-Challenger-Relay", base);
           out.headers.set("X-Challenger-Node-Id", String(cand.node.id || "unknown"));

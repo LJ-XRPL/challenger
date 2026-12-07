@@ -22,4 +22,5 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 xrpl-codec.workspace = true
+xrpl-crypto.workspace = true
 zstd = "0.13"

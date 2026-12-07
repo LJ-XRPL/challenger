@@ -5,6 +5,9 @@
 //! (or a local staging directory) for stateless byte-range reads by Cloudflare Workers & relays.
 
 mod binary;
+mod blooms;
+mod checkpoints;
+mod tx_global;
 mod pack;
 mod r2;
 mod xrpla;
@@ -51,6 +54,14 @@ struct Config {
     use_gzip: bool,
     dict_path: Option<PathBuf>,
     train_dict: Option<PathBuf>,
+    tail: bool,
+    state_dir: Option<PathBuf>,
+    build_checkpoints: bool,
+    build_blooms: bool,
+    repair_dir_indexes: bool,
+    build_tx_global: bool,
+    checkpoint_interval: u32,
+    archive_url: String,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -74,6 +85,14 @@ fn parse_args() -> Result<Config, String> {
     let mut use_gzip = false;
     let mut dict_path: Option<PathBuf> = None;
     let mut train_dict: Option<PathBuf> = None;
+    let mut tail = false;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut build_checkpoints = false;
+    let mut build_blooms = false;
+    let mut repair_dir_indexes = false;
+    let mut build_tx_global = false;
+    let mut checkpoint_interval: u32 = 1_000_000;
+    let mut archive_url = "https://archive.lukejudges.com".to_owned();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -163,6 +182,39 @@ fn parse_args() -> Result<Config, String> {
             "--train-dict" => {
                 train_dict = Some(PathBuf::from(args.next().ok_or("--train-dict requires path")?));
             }
+            "--tail" => {
+                tail = true;
+                binary_mode = true;
+            }
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(args.next().ok_or("--state-dir requires path")?));
+            }
+            "--build-checkpoints" => {
+                build_checkpoints = true;
+                binary_mode = true;
+            }
+            "--build-blooms" => {
+                build_blooms = true;
+                binary_mode = true;
+            }
+            "--repair-dir-indexes" => {
+                repair_dir_indexes = true;
+                binary_mode = true;
+            }
+            "--build-tx-global" => {
+                build_tx_global = true;
+                binary_mode = true;
+            }
+            "--checkpoint-interval" => {
+                checkpoint_interval = args
+                    .next()
+                    .ok_or("--checkpoint-interval requires N")?
+                    .parse()
+                    .map_err(|_| "invalid --checkpoint-interval")?;
+            }
+            "--from-archive" => {
+                archive_url = args.next().ok_or("--from-archive requires URL")?;
+            }
             "-h" | "--help" => {
                 println!(
                     "challenger-archive — Immutable R2 Lakehouse XRPL archiver\n\
@@ -200,6 +252,14 @@ fn parse_args() -> Result<Config, String> {
         use_gzip,
         dict_path,
         train_dict,
+        tail,
+        state_dir,
+        build_checkpoints,
+        build_blooms,
+        repair_dir_indexes,
+        build_tx_global,
+        checkpoint_interval: checkpoint_interval.max(1000),
+        archive_url,
     })
 }
 
@@ -234,7 +294,7 @@ async fn fetch_ledger_rpc(
     });
     let mut last_err = String::new();
     for attempt in 0..12usize {
-        let url = &rpcs[(seq as usize + attempt) % rpcs.len()];
+        let url = &rpcs[attempt % rpcs.len()];
         match http.post(url).json(&body).send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(v) = resp.json::<Value>().await {
@@ -449,7 +509,74 @@ async fn main() -> Result<(), String> {
         return Ok(());
     }
 
-    if cfg.from_seq == 0 || cfg.to_seq < cfg.from_seq {
+    if cfg.build_blooms {
+        let from = if cfg.from_seq == 0 { 0 } else { cfg.from_seq };
+        let to = if cfg.to_seq == 0 { 108_000_000 } else { cfg.to_seq };
+        return blooms::run_build_blooms(
+            Arc::new(store),
+            from,
+            to,
+            cfg.checkpoint_interval,
+            cfg.zstd_level,
+            cfg.overwrite,
+        )
+        .await;
+    }
+
+    if cfg.repair_dir_indexes {
+        let from = if cfg.from_seq == 0 { 32_570 } else { cfg.from_seq };
+        let to = if cfg.to_seq == 0 { 108_000_000 } else { cfg.to_seq };
+        return checkpoints::run_repair_dir_indexes(
+            Arc::new(store),
+            from,
+            to,
+            cfg.zstd_level,
+        )
+        .await;
+    }
+
+    if cfg.build_tx_global {
+        let from = if cfg.from_seq == 0 { 32_000 } else { cfg.from_seq };
+        let to = if cfg.to_seq == 0 { 108_820_000 } else { cfg.to_seq };
+        let work_dir = cfg
+            .state_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/tmp/challenger-tx-global"));
+        return tx_global::run_build_tx_global(
+            Arc::new(store),
+            from,
+            to,
+            work_dir,
+            cfg.overwrite,
+        )
+        .await;
+    }
+
+    if cfg.build_checkpoints {
+        let dict = dict_bytes
+            .ok_or("--build-checkpoints requires --dict <path to xrpl-v1.zdict>")?;
+        let from = if cfg.from_seq == 0 { 32_570 } else { cfg.from_seq };
+        let to = if cfg.to_seq == 0 { 108_000_000 } else { cfg.to_seq };
+        let genesis_rpc = cfg
+            .rpcs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "https://s2.ripple.com:51234".to_owned());
+        return checkpoints::run_build_checkpoints(
+            Arc::new(store),
+            cfg.archive_url,
+            dict,
+            from,
+            to,
+            cfg.checkpoint_interval,
+            cfg.zstd_level,
+            genesis_rpc,
+            cfg.overwrite,
+        )
+        .await;
+    }
+
+    if !cfg.tail && (cfg.from_seq == 0 || cfg.to_seq < cfg.from_seq) {
         return Err("provide --from <SEQ> --to <SEQ> (with from <= to)".into());
     }
 
@@ -468,6 +595,10 @@ async fn main() -> Result<(), String> {
     } else {
         PackCodec::Zstd(cfg.zstd_level)
     };
+
+    if cfg.tail {
+        return run_live_tail(&cfg, &store, &http, codec).await;
+    }
 
     if cfg.from_xrpla {
         return run_xrpla_bootstrap(&cfg, &store, &http, Arc::new(codec)).await;
@@ -692,6 +823,8 @@ async fn run_xrpla_bootstrap(
 
     let concurrency = cfg.workers.clamp(1, 16);
     let sem = Arc::new(Semaphore::new(concurrency));
+    let pending_shared: Arc<tokio::sync::Mutex<BTreeMap<u32, Vec<BinaryLedger>>>> =
+        Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
     let mut handles = Vec::new();
 
     for range in ranges {
@@ -707,6 +840,7 @@ async fn run_xrpla_bootstrap(
         let total_raw_c = Arc::clone(&total_raw);
         let total_comp_c = Arc::clone(&total_comp);
         let codec_c = Arc::clone(&codec);
+        let pending_c = Arc::clone(&pending_shared);
 
         handles.push(tokio::spawn(async move {
             let _permit = permit;
@@ -719,7 +853,6 @@ async fn run_xrpla_bootstrap(
             };
             let mut segs = dir.segments;
             segs.reverse();
-            let mut pending: BTreeMap<u32, Vec<BinaryLedger>> = BTreeMap::new();
 
             for seg in &segs {
                 let seg_last = seg.first + seg.count - 1;
@@ -751,27 +884,33 @@ async fn run_xrpla_bootstrap(
                 .await
                 .map_err(|e| e.to_string())??;
 
-                for bl in ledgers {
-                    if bl.seq < min_target || bl.seq > max_target {
-                        continue;
+                let ready_buckets: Vec<(u32, Vec<BinaryLedger>)> = {
+                    let mut pguard = pending_c.lock().await;
+                    for bl in ledgers {
+                        if bl.seq < min_target || bl.seq > max_target {
+                            continue;
+                        }
+                        let base = (bl.seq / cfg_c.pack_size) * cfg_c.pack_size;
+                        pguard.entry(base).or_default().push(bl);
                     }
-                    let base = (bl.seq / cfg_c.pack_size) * cfg_c.pack_size;
-                    pending.entry(base).or_default().push(bl);
-                }
+                    let ready_bases: Vec<u32> = pguard
+                        .iter()
+                        .filter(|(&base, v)| {
+                            let expected_start = base.max(min_target);
+                            let expected_end = (base + cfg_c.pack_size - 1).min(max_target);
+                            let expected_len = (expected_end.saturating_sub(expected_start) + 1) as usize;
+                            v.len() >= expected_len
+                        })
+                        .map(|(&b, _)| b)
+                        .collect();
+                    ready_bases
+                        .into_iter()
+                        .filter_map(|b| pguard.remove(&b).map(|v| (b, v)))
+                        .collect()
+                };
 
-                let ready_bases: Vec<u32> = pending
-                    .iter()
-                    .filter(|(&base, v)| {
-                        let expected_start = base.max(min_target).max(range.first);
-                        let expected_end = (base + cfg_c.pack_size - 1).min(max_target).min(range.last);
-                        let expected_len = (expected_end.saturating_sub(expected_start) + 1) as usize;
-                        v.len() >= expected_len
-                    })
-                    .map(|(&b, _)| b)
-                    .collect();
-
-                for base in ready_bases {
-                    if let Some(mut bucket) = pending.remove(&base) {
+                for (base, mut bucket) in ready_buckets {
+                    {
                         bucket.sort_by_key(|l| l.seq);
                         bucket.dedup_by_key(|l| l.seq);
                         let pack_key = format!("{pack_prefix}/{base:09}.cpack");
@@ -916,4 +1055,333 @@ async fn run_xrpla_bootstrap(
         "xrpla bootstrap complete!"
     );
     Ok(())
+}
+
+
+async fn fetch_ledger_closed_seq(http: &reqwest::Client, rpcs: &[String]) -> Option<u32> {
+    let body = json!({ "method": "ledger_closed", "params": [{}] });
+    for url in rpcs {
+        if let Ok(resp) = http.post(url).json(&body).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(seq) = v.pointer("/result/ledger_index").and_then(|n| n.as_u64()) {
+                        return Some(seq as u32);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ledger_json_to_struct(val: &Value, seq: u32) -> Result<BinaryLedger, String> {
+    let header_hex = val
+        .get("ledger_data")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let header = if !header_hex.is_empty() {
+        let h = hex::decode(header_hex).map_err(|e| format!("bad ledger_data hex at {seq}: {e}"))?;
+        if h.len() != 118 {
+            return Err(format!("ledger {seq} header len {} != 118", h.len()));
+        }
+        h
+    } else {
+        // Native Challenger / Bonneville hub returns canonical header fields alongside binary `tx_blob`/`meta`.
+        // Reconstruct the exact 118-byte XRPL binary header and verify SHA512Half("LWR\0" || hdr) == ledger_hash.
+        let parse_u64 = |k: &str| -> Result<u64, String> {
+            val.get(k)
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .ok_or_else(|| format!("ledger {seq} missing {k}"))
+        };
+        let parse_h32 = |k: &str| -> Result<[u8; 32], String> {
+            let s = val
+                .get(k)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("ledger {seq} missing {k}"))?;
+            let b = hex::decode(s).map_err(|e| format!("ledger {seq} bad {k}: {e}"))?;
+            b.try_into()
+                .map_err(|_| format!("ledger {seq} {k} len != 32"))
+        };
+        let coins = parse_u64("total_coins")?;
+        let parent_hash = parse_h32("parent_hash")?;
+        let tx_hash = parse_h32("transaction_hash")?;
+        let account_hash = parse_h32("account_hash")?;
+        let parent_close_time = parse_u64("parent_close_time")? as u32;
+        let close_time = parse_u64("close_time")? as u32;
+        let close_time_res = parse_u64("close_time_resolution")? as u8;
+        let close_flags = parse_u64("close_flags")? as u8;
+
+        let mut h = Vec::with_capacity(118);
+        h.extend_from_slice(&seq.to_be_bytes());
+        h.extend_from_slice(&coins.to_be_bytes());
+        h.extend_from_slice(&parent_hash);
+        h.extend_from_slice(&tx_hash);
+        h.extend_from_slice(&account_hash);
+        h.extend_from_slice(&parent_close_time.to_be_bytes());
+        h.extend_from_slice(&close_time.to_be_bytes());
+        h.push(close_time_res);
+        h.push(close_flags);
+
+        if let Ok(expected) = parse_h32("ledger_hash") {
+            let got = sha512_half_prefixed(b"LWR\0", &h);
+            if got != expected {
+                return Err(format!(
+                    "ledger {seq} reconstructed header hash mismatch: got {} expected {}",
+                    hex::encode_upper(got),
+                    hex::encode_upper(expected)
+                ));
+            }
+        }
+        h
+    };
+    let mut txs = Vec::new();
+    if let Some(arr) = val.get("transactions").and_then(|t| t.as_array()) {
+        for tx in arr {
+            let tx_hex = tx.get("tx_blob").and_then(|s| s.as_str()).unwrap_or("");
+            let meta_hex = tx.get("meta").and_then(|s| s.as_str()).unwrap_or("");
+            let tx_bytes = hex::decode(tx_hex).unwrap_or_default();
+            let meta_bytes = hex::decode(meta_hex).unwrap_or_default();
+            txs.push((tx_bytes, meta_bytes));
+        }
+    }
+    Ok(BinaryLedger { seq, header, txs })
+}
+
+/// Continuous live tip tailer: polls `--rpc` for newly closed ledgers, stages each
+/// verified binary ledger durably on disk, and flushes complete 1,000-ledger `CHALPACK v3`
+/// + `RoaringBitmap` + `txfp` shards to R2 as each 1,000-ledger boundary closes.
+async fn run_live_tail(
+    cfg: &Config,
+    store: &ObjectStore,
+    http: &reqwest::Client,
+    codec: PackCodec,
+) -> Result<(), String> {
+    let state_dir = cfg
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/home/luke/.local/state/challenger-archive/tail"));
+    let staging_dir = state_dir.join("staging");
+    tokio::fs::create_dir_all(&staging_dir)
+        .await
+        .map_err(|e| format!("create staging dir: {e}"))?;
+    let cursor_path = state_dir.join("cursor.txt");
+
+    let codec = Arc::new(codec);
+    let (pack_prefix, acct_prefix, tx_prefix) = match codec.as_ref() {
+        PackCodec::ZstdDict(_, _) => ("ledgers_v3", "acct_idx_v3", "tx_idx_v3"),
+        _ => ("ledgers_v2", "acct_idx_v2", "tx_idx_v2"),
+    };
+
+    let mut next_seq: u32 = if let Ok(txt) = tokio::fs::read_to_string(&cursor_path).await {
+        txt.trim().parse::<u32>().unwrap_or(0)
+    } else {
+        0
+    };
+    if next_seq == 0 {
+        if cfg.from_seq > 0 {
+            next_seq = cfg.from_seq;
+        } else {
+            let tip = loop {
+                if let Some(s) = fetch_ledger_closed_seq(http, &cfg.rpcs).await {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
+            next_seq = (tip / cfg.pack_size) * cfg.pack_size;
+        }
+    }
+
+    info!(
+        next_seq,
+        pack_size = cfg.pack_size,
+        rpcs = ?cfg.rpcs,
+        state_dir = %state_dir.display(),
+        "starting live tip tailer -> R2 Lakehouse v3"
+    );
+
+    loop {
+        let Some(tip_seq) = fetch_ledger_closed_seq(http, &cfg.rpcs).await else {
+            warn!("all RPCs unreachable for ledger_closed; retrying in 3s");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        };
+
+        if next_seq > tip_seq {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+
+        // Catch up closed ledgers one by one (or up to 16 per loop iteration).
+        while next_seq <= tip_seq {
+            let bin_path = staging_dir.join(format!("{next_seq:09}.bin"));
+            if !bin_path.exists() {
+                match fetch_ledger_rpc(http, &cfg.rpcs, next_seq, true).await {
+                    Ok(ledger_val) => match ledger_json_to_struct(&ledger_val, next_seq) {
+                        Ok(bl) => {
+                            let encoded = encode_binary_ledger(&bl);
+                            let tmp = bin_path.with_extension("tmp");
+                            tokio::fs::write(&tmp, &encoded)
+                                .await
+                                .map_err(|e| format!("write staging {next_seq}: {e}"))?;
+                            tokio::fs::rename(&tmp, &bin_path)
+                                .await
+                                .map_err(|e| format!("rename staging {next_seq}: {e}"))?;
+                        }
+                        Err(e) => {
+                            warn!(seq = next_seq, err = %e, "bad binary ledger from RPC; retrying in 3s");
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        warn!(seq = next_seq, err = %e, "RPC fetch failed; retrying in 3s");
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        break;
+                    }
+                }
+            }
+
+            let cur_seq = next_seq;
+            next_seq += 1;
+            let _ = tokio::fs::write(&cursor_path, format!("{next_seq}\n")).await;
+
+            // If we just completed a pack boundary [base .. base + pack_size - 1], flush to R2!
+            if (cur_seq + 1) % cfg.pack_size == 0 {
+                let base = (cur_seq / cfg.pack_size) * cfg.pack_size;
+                let mut bucket = Vec::with_capacity(cfg.pack_size as usize);
+                let mut complete = true;
+                for s in base..=(base + cfg.pack_size - 1) {
+                    let p = staging_dir.join(format!("{s:09}.bin"));
+                    match tokio::fs::read(&p).await {
+                        Ok(raw) => match decode_binary_ledger(&raw) {
+                            Ok(bl) => bucket.push(bl),
+                            Err(e) => {
+                                warn!(seq = s, err = %e, "corrupt staged ledger");
+                                complete = false;
+                                break;
+                            }
+                        },
+                        Err(_) => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+
+                if complete {
+                    let pack_key = format!("{pack_prefix}/{base:09}.cpack");
+                    let idx_key = format!("{acct_prefix}/{base:09}.roar.zst");
+                    let tx_key = format!("{tx_prefix}/{base:09}.txfp.zst");
+                    // Active-active idempotency: if peer archiver already uploaded this full pack
+                    // (> 100 KB so a partial 1-ledger bootstrap boundary is still replaced), skip.
+                    let already_full = !cfg.overwrite
+                        && store
+                            .get(&pack_key)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|b| b.len() > 100_000);
+                    if already_full {
+                        for s in base..=(base + cfg.pack_size - 1) {
+                            let _ = tokio::fs::remove_file(staging_dir.join(format!("{s:09}.bin"))).await;
+                        }
+                        info!(pack = %pack_key, "pack already uploaded by peer tailer; cleaned staging");
+                        continue;
+                    }
+                    let pack_size = cfg.pack_size;
+                    let zstd_level = cfg.zstd_level;
+                    let codec_c = Arc::clone(&codec);
+
+                    let (pack_blob, roar_zst, txfp_zst, accounts_cnt, raw_sum) =
+                        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, usize, u64), String> {
+                            verify_binary_header_chain(&bucket)?;
+                            let mut entries = Vec::with_capacity(bucket.len());
+                            let mut roar_idx: BTreeMap<[u8; 20], RoaringBitmap> = BTreeMap::new();
+                            let mut all_fps: Vec<([u8; 8], u32)> = Vec::new();
+                            let mut raw_sum = 0u64;
+                            for bl in &bucket {
+                                let mut seen: BTreeSet<[u8; 20]> = BTreeSet::new();
+                                for (tx_b, meta_b) in &bl.txs {
+                                    let txh = sha512_half_prefixed(b"TXN\0", tx_b);
+                                    let mut p8 = [0u8; 8];
+                                    p8.copy_from_slice(&txh[..8]);
+                                    all_fps.push((p8, bl.seq));
+                                    if let Ok(obj) = decode_stobject(tx_b) {
+                                        collect_accounts_stobject(&obj, &mut seen);
+                                    }
+                                    if let Ok(obj) = decode_stobject(meta_b) {
+                                        collect_accounts_stobject(&obj, &mut seen);
+                                    }
+                                }
+                                for acct in seen {
+                                    roar_idx.entry(acct).or_default().insert(bl.seq);
+                                }
+                                let encoded = encode_binary_ledger(bl);
+                                raw_sum += encoded.len() as u64;
+                                entries.push(PackEntry { seq: bl.seq, json_bytes: encoded });
+                            }
+                            all_fps.sort_unstable_by_key(|(p8, _)| *p8);
+                            let mut txfp_raw = Vec::with_capacity(12 + all_fps.len() * 12);
+                            txfp_raw.extend_from_slice(b"CHALTXFP");
+                            txfp_raw.extend_from_slice(&(all_fps.len() as u32).to_le_bytes());
+                            for (p8, seq) in &all_fps {
+                                txfp_raw.extend_from_slice(p8);
+                                txfp_raw.extend_from_slice(&seq.to_le_bytes());
+                            }
+                            let pack_blob = encode_pack_with_codec(base, pack_size, &entries, &codec_c)?;
+                            let roar_raw = encode_roaring_account_index(&roar_idx)?;
+                            let roar_zst = zstd::encode_all(roar_raw.as_slice(), zstd_level).map_err(|e| e.to_string())?;
+                            let txfp_zst = zstd::encode_all(txfp_raw.as_slice(), zstd_level).map_err(|e| e.to_string())?;
+                            Ok((pack_blob, roar_zst, txfp_zst, roar_idx.len(), raw_sum))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
+
+                    let comp_kb = pack_blob.len() / 1024;
+                    let ratio = raw_sum as f64 / (pack_blob.len().max(1) as f64);
+                    let (r1, r2, r3) = tokio::join!(
+                        store.put(&pack_key, pack_blob, "application/octet-stream"),
+                        store.put(&idx_key, roar_zst, "application/zstd"),
+                        store.put(&tx_key, txfp_zst, "application/zstd")
+                    );
+                    r1?;
+                    r2?;
+                    r3?;
+
+                    let now_ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let manifest = serde_json::to_vec_pretty(&json!({
+                        "schema": "challenger-archive-v3",
+                        "codec": "zstd-dict",
+                        "dict": "dicts/xrpl-v1.zdict",
+                        "pack_size": cfg.pack_size,
+                        "latest_pack_seq": base,
+                        "latest_ledger_seq": cur_seq,
+                        "updated_at": now_ts,
+                    }))
+                    .unwrap_or_default();
+                    let _ = store.put("manifest_v3.json", manifest.clone(), "application/json").await;
+                    if let Some(pf) = &cfg.progress_file {
+                        let _ = tokio::fs::write(pf, &manifest).await;
+                    }
+
+                    // Clean up the 1,000 staged .bin files now that R2 has the immutable pack.
+                    for s in base..=(base + cfg.pack_size - 1) {
+                        let _ = tokio::fs::remove_file(staging_dir.join(format!("{s:09}.bin"))).await;
+                    }
+
+                    info!(
+                        pack = %pack_key,
+                        accounts = accounts_cnt,
+                        comp_kb,
+                        ratio = format!("{ratio:.2}x"),
+                        latest_seq = cur_seq,
+                        "flushed live 1,000-ledger pack to R2 Lakehouse v3"
+                    );
+                }
+            }
+        }
+    }
 }

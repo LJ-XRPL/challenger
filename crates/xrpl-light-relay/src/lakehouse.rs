@@ -1,0 +1,2278 @@
+//! Challenger Lakehouse R2 `CHALPACK v3` Reader for `xrpl-light-relay`.
+//!
+//! Serves 12-year XRPL Mainnet historical `ledger`, `tx`, and `account_tx` RPCs directly
+//! from Cloudflare R2 via two-hop HTTP byte-range reads (12 KB footer -> exact compressed
+//! ledger slice) + trained zstd dictionary (`dicts/xrpl-v1.zdict`) + `RoaringBitmap`
+//! account index (`acct_idx_v3/`) + 8-byte tx-hash fingerprint index (`tx_idx_v3/`).
+
+use hmac::{Hmac, Mac};
+use roaring::RoaringBitmap;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256, Sha512};
+use std::collections::{BTreeSet, HashMap};
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{OnceCell, RwLock};
+use xrpl_codec::{deserialize as decode_stobject, stobject_to_json, STObject, STValue};
+use xrpl_crypto::AccountId;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const PACK_SIZE: u32 = 1000;
+const PACK_MAGIC: &[u8; 8] = b"CHALPACK";
+const TRAILER_BYTES: usize = 20;
+const DIR_ENTRY_BYTES: usize = 12;
+const FOOTER_BYTES: usize = (PACK_SIZE as usize) * DIR_ENTRY_BYTES + TRAILER_BYTES;
+const MAX_CACHED_FOOTERS: usize = 256;
+const MAX_CACHED_LEDGERS: usize = 512;
+const MAX_CACHED_TXS: usize = 4096;
+const MAX_SHARD_SCAN: usize = 40;
+
+/// Simple bounded LRU cache with monotonic access ticks (zero external dependencies).
+struct BoundedLru<K, V> {
+    cap: usize,
+    tick: u64,
+    map: HashMap<K, (u64, V)>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLru<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            tick: 0,
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        if let Some(entry) = self.map.get_mut(key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.0 = self.tick;
+            return Some(entry.1.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if self.map.len() >= self.cap && !self.map.contains_key(&key) {
+            if let Some(oldest_k) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest_k);
+            }
+        }
+        self.map.insert(key, (t, val));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BinaryLedger {
+    pub seq: u32,
+    pub header: Vec<u8>,
+    pub txs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+pub const R2_LATENCY_BUCKETS_MS: [u64; 10] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
+
+#[derive(Debug, Clone)]
+pub struct LakehouseMetricsSnapshot {
+    pub r2_requests: u64,
+    pub r2_errors: u64,
+    pub r2_bytes_read: u64,
+    pub r2_latency_ms_sum: u64,
+    pub r2_latency_buckets: [u64; 11],
+    pub footer_cache_hits: u64,
+    pub footer_cache_misses: u64,
+    pub footer_cache_entries: usize,
+    pub ledgers_decoded: u64,
+    pub tx_lookups: u64,
+    pub account_tx_lookups: u64,
+}
+
+#[derive(Default)]
+struct LakehouseStats {
+    r2_requests: AtomicU64,
+    r2_errors: AtomicU64,
+    r2_bytes_read: AtomicU64,
+    r2_latency_ms_sum: AtomicU64,
+    r2_latency_buckets: [AtomicU64; 11],
+    footer_cache_hits: AtomicU64,
+    footer_cache_misses: AtomicU64,
+    ledgers_decoded: AtomicU64,
+    tx_lookups: AtomicU64,
+    account_tx_lookups: AtomicU64,
+}
+
+impl LakehouseStats {
+    fn observe_r2_ms(&self, ms: u64) {
+        self.r2_latency_ms_sum.fetch_add(ms, Ordering::Relaxed);
+        let idx = R2_LATENCY_BUCKETS_MS
+            .iter()
+            .position(|&le| ms <= le)
+            .unwrap_or(R2_LATENCY_BUCKETS_MS.len());
+        self.r2_latency_buckets[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub struct LakehouseReader {
+    http: reqwest::Client,
+    public_base_url: Option<String>,
+    endpoint: String,
+    host: String,
+    bucket: String,
+    access_key: String,
+    secret_key: String,
+    dict: OnceCell<Vec<u8>>,
+    footer_cache: RwLock<HashMap<u32, Vec<(u64, u32)>>>,
+    ledger_cache: RwLock<BoundedLru<u32, Arc<BinaryLedger>>>,
+    tx_cache: RwLock<BoundedLru<(String, bool), Value>>,
+    state_manifest_cache: RwLock<Option<(Instant, Vec<u32>)>>,
+    state_index_cache: RwLock<HashMap<u32, Vec<([u8; 32], u64, u32)>>>,
+    state_block_cache: RwLock<BoundedLru<(u32, u64), Arc<Vec<u8>>>>,
+    state_entry_cache: RwLock<BoundedLru<(u32, [u8; 32]), Option<Vec<u8>>>>,
+    bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
+    tx_global_headers: RwLock<HashMap<u8, Arc<Vec<u32>>>>,
+    disk_cache_dir: Option<std::path::PathBuf>,
+    stats: LakehouseStats,
+}
+
+impl LakehouseReader {
+    /// Initializes an R2 Lakehouse reader from either:
+    /// 1. Authenticated R2 S3 credentials (`R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`,
+    ///    `R2_SECRET_ACCESS_KEY`) + optional `LAKEHOUSE_PUBLIC_URL` (default `https://archive.lukejudges.com`), OR
+    /// 2. Public read-only mode via `LAKEHOUSE_PUBLIC_URL` alone (zero credentials — ideal for community relays).
+    pub fn from_env(http: reqwest::Client) -> Option<Self> {
+        let s3_creds = (|| {
+            let endpoint = std::env::var("R2_ENDPOINT").ok().filter(|s| !s.is_empty())?;
+            let bucket = std::env::var("R2_BUCKET").ok().filter(|s| !s.is_empty())?;
+            let access_key = std::env::var("R2_ACCESS_KEY_ID").ok().filter(|s| !s.is_empty())?;
+            let secret_key = std::env::var("R2_SECRET_ACCESS_KEY").ok().filter(|s| !s.is_empty())?;
+            let ep = endpoint.trim_end_matches('/').to_owned();
+            let host = ep
+                .strip_prefix("https://")
+                .or_else(|| ep.strip_prefix("http://"))
+                .unwrap_or(&ep)
+                .split('/')
+                .next()
+                .unwrap_or(&ep)
+                .to_owned();
+            Some((ep, host, bucket, access_key, secret_key))
+        })();
+
+        let explicit_public = std::env::var("LAKEHOUSE_PUBLIC_URL").ok();
+        let public_base_url = match explicit_public.as_deref() {
+            Some(v) if v.trim().eq_ignore_ascii_case("none") || v.trim().is_empty() => None,
+            Some(v) => Some(v.trim().trim_end_matches('/').to_owned()),
+            None if s3_creds.is_some() => Some("https://archive.lukejudges.com".to_owned()),
+            None => None,
+        };
+
+        let (endpoint, host, bucket, access_key, secret_key) = match s3_creds {
+            Some(c) => c,
+            None => {
+                public_base_url.as_ref()?;
+                (String::new(), String::new(), String::new(), String::new(), String::new())
+            }
+        };
+
+        Some(Self {
+            http,
+            public_base_url,
+            endpoint,
+            host,
+            bucket,
+            access_key,
+            secret_key,
+            dict: OnceCell::new(),
+            footer_cache: RwLock::new(HashMap::new()),
+            ledger_cache: RwLock::new(BoundedLru::new(MAX_CACHED_LEDGERS)),
+            tx_cache: RwLock::new(BoundedLru::new(MAX_CACHED_TXS)),
+            state_manifest_cache: RwLock::new(None),
+            state_index_cache: RwLock::new(HashMap::new()),
+            state_block_cache: RwLock::new(BoundedLru::new(256)),
+            state_entry_cache: RwLock::new(BoundedLru::new(4096)),
+            bloom_cache: RwLock::new(BoundedLru::new(32)),
+            tx_global_headers: RwLock::new(HashMap::new()),
+            disk_cache_dir: std::env::var("LAKEHOUSE_CACHE_DIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from),
+            stats: LakehouseStats::default(),
+        })
+    }
+
+    pub async fn metrics_snapshot(&self) -> LakehouseMetricsSnapshot {
+        let mut buckets = [0u64; 11];
+        for (i, b) in self.stats.r2_latency_buckets.iter().enumerate() {
+            buckets[i] = b.load(Ordering::Relaxed);
+        }
+        let footer_cache_entries = self.footer_cache.read().await.len();
+        LakehouseMetricsSnapshot {
+            r2_requests: self.stats.r2_requests.load(Ordering::Relaxed),
+            r2_errors: self.stats.r2_errors.load(Ordering::Relaxed),
+            r2_bytes_read: self.stats.r2_bytes_read.load(Ordering::Relaxed),
+            r2_latency_ms_sum: self.stats.r2_latency_ms_sum.load(Ordering::Relaxed),
+            r2_latency_buckets: buckets,
+            footer_cache_hits: self.stats.footer_cache_hits.load(Ordering::Relaxed),
+            footer_cache_misses: self.stats.footer_cache_misses.load(Ordering::Relaxed),
+            footer_cache_entries,
+            ledgers_decoded: self.stats.ledgers_decoded.load(Ordering::Relaxed),
+            tx_lookups: self.stats.tx_lookups.load(Ordering::Relaxed),
+            account_tx_lookups: self.stats.account_tx_lookups.load(Ordering::Relaxed),
+        }
+    }
+
+    async fn get_dict(&self) -> Result<&[u8], String> {
+        let v = self
+            .dict
+            .get_or_try_init(|| async {
+                self.r2_get("dicts/xrpl-v1.zdict", None)
+                    .await?
+                    .ok_or_else(|| "dicts/xrpl-v1.zdict not found in R2".to_owned())
+            })
+            .await?;
+        Ok(v.as_slice())
+    }
+
+    async fn r2_get(&self, key: &str, range: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+        let key_clean = key.trim_start_matches('/');
+        // Public read-only mode (community relays without S3 credentials) uses `public_base_url`
+        // for all requests including Range reads. Authenticated core relays use `public_base_url`
+        // for small whole-object artifacts and direct R2 S3 for `.cpack` Range reads.
+        let public_only = self.endpoint.is_empty();
+        if public_only || range.is_none() {
+            if let Some(ref pub_base) = self.public_base_url {
+                if public_only
+                    || key_clean.starts_with("dicts/")
+                    || key_clean.starts_with("acct_idx_v3/")
+                    || key_clean.starts_with("tx_idx_v3/")
+                    || key_clean.ends_with(".bloom.zst")
+                {
+                    let t0 = Instant::now();
+                    let url = format!("{pub_base}/{key_clean}");
+                    let mut req = self
+                        .http
+                        .get(&url)
+                        .header("user-agent", "challenger-relay/0.1");
+                    if let Some(r) = range {
+                        req = req.header("range", r);
+                    }
+                    match req.send().await {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            if status.as_u16() == 404 {
+                                self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+                                self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                                return Ok(None);
+                            }
+                            if status.is_success() {
+                                if let Ok(bytes) = resp.bytes().await {
+                                    self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+                                    self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                                    self.stats
+                                        .r2_bytes_read
+                                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                    return Ok(Some(bytes.to_vec()));
+                                }
+                            } else if public_only {
+                                self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                                return Err(format!("public lakehouse HTTP {status} for {key_clean}"));
+                            }
+                        }
+                        Err(e) if public_only => {
+                            self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                            return Err(format!("public lakehouse GET {key_clean}: {e}"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        if public_only {
+            return Err("public lakehouse URL not configured".to_owned());
+        }
+
+        let canonical_uri = format!("/{}/{}", self.bucket, key_clean);
+        let url = format!("{}{}", self.endpoint, canonical_uri);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let (date_stamp, amz_date) = format_amz_time(now);
+        let payload_hash = hex::encode(Sha256::digest(b""));
+
+        let mut canonical_headers = format!(
+            "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+            self.host, payload_hash, amz_date
+        );
+        let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_owned();
+        if let Some(r) = range {
+            canonical_headers = format!(
+                "host:{}\nrange:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+                self.host, r, payload_hash, amz_date
+            );
+            signed_headers = "host;range;x-amz-content-sha256;x-amz-date".to_owned();
+        }
+
+        let canonical_request = format!(
+            "GET\n{}\n\n{}\n{}\n{}",
+            canonical_uri, canonical_headers, signed_headers, payload_hash
+        );
+        let scope = format!("{}/auto/s3/aws4_request", date_stamp);
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+            amz_date,
+            scope,
+            hex::encode(Sha256::digest(canonical_request.as_bytes()))
+        );
+        let sig = sign_v4(&self.secret_key, &date_stamp, &string_to_sign);
+        let auth = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+            self.access_key, scope, signed_headers, sig
+        );
+
+        let mut req = self
+            .http
+            .get(&url)
+            .header("x-amz-content-sha256", &payload_hash)
+            .header("x-amz-date", &amz_date)
+            .header("Authorization", auth);
+        if let Some(r) = range {
+            req = req.header("Range", r);
+        }
+
+        self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                return Err(format!("R2 GET {key}: {e}"));
+            }
+        };
+        let status = resp.status();
+        if status.as_u16() == 404 || status.as_u16() == 416 {
+            self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+            return Ok(None);
+        }
+        if !status.is_success() {
+            self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+            self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+            return Err(format!("R2 GET {key} HTTP {status}"));
+        }
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                return Err(e.to_string());
+            }
+        };
+        self.stats.r2_bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+        Ok(Some(bytes.to_vec()))
+    }
+
+    async fn get_pack_footer(&self, base: u32) -> Result<Option<Vec<(u64, u32)>>, String> {
+        {
+            let guard = self.footer_cache.read().await;
+            if let Some(slots) = guard.get(&base) {
+                self.stats.footer_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(slots.clone()));
+            }
+        }
+        self.stats.footer_cache_misses.fetch_add(1, Ordering::Relaxed);
+        let key = format!("ledgers_v3/{base:09}.cpack");
+        let range = format!("bytes=-{FOOTER_BYTES}");
+        let Some(raw) = self.r2_get(&key, Some(&range)).await? else {
+            return Ok(None);
+        };
+        if raw.len() < TRAILER_BYTES {
+            return Err("CHALPACK footer truncated".into());
+        }
+        let t_off = raw.len() - TRAILER_BYTES;
+        if &raw[t_off..t_off + 8] != PACK_MAGIC {
+            return Err("invalid CHALPACK magic".into());
+        }
+        let _version = u32::from_le_bytes(raw[t_off + 8..t_off + 12].try_into().unwrap());
+        let _base_seq = u32::from_le_bytes(raw[t_off + 12..t_off + 16].try_into().unwrap());
+        let count = u32::from_le_bytes(raw[t_off + 16..t_off + 20].try_into().unwrap()) as usize;
+        let dir_bytes = count * DIR_ENTRY_BYTES;
+        if t_off < dir_bytes {
+            return Err("CHALPACK directory truncated".into());
+        }
+        let dir_start = t_off - dir_bytes;
+        let mut slots = Vec::with_capacity(count);
+        for i in 0..count {
+            let p = dir_start + i * DIR_ENTRY_BYTES;
+            let off = u64::from_le_bytes(raw[p..p + 8].try_into().unwrap());
+            let len = u32::from_le_bytes(raw[p + 8..p + 12].try_into().unwrap());
+            slots.push((off, len));
+        }
+        {
+            let mut guard = self.footer_cache.write().await;
+            if guard.len() >= MAX_CACHED_FOOTERS {
+                guard.clear();
+            }
+            guard.insert(base, slots.clone());
+        }
+        Ok(Some(slots))
+    }
+
+    /// Fetches and decodes a single historical ledger from R2 `ledgers_v3/`,
+    /// serving repeat reads from the in-memory bounded LRU cache in <1 µs.
+    pub async fn get_ledger(&self, seq: u32) -> Result<Option<Arc<BinaryLedger>>, String> {
+        if let Some(hit) = self.ledger_cache.write().await.get(&seq) {
+            return Ok(Some(hit));
+        }
+        let base = (seq / PACK_SIZE) * PACK_SIZE;
+        let idx = (seq - base) as usize;
+        let Some(slots) = self.get_pack_footer(base).await? else {
+            return Ok(None);
+        };
+        let Some(&(off, len)) = slots.get(idx) else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(None);
+        }
+        let key = format!("ledgers_v3/{base:09}.cpack");
+        let range = format!("bytes={}-{}", off, off + len as u64 - 1);
+        let Some(comp) = self.r2_get(&key, Some(&range)).await? else {
+            return Ok(None);
+        };
+        let dict = self.get_dict().await?.to_vec();
+        let decoded = tokio::task::spawn_blocking(move || {
+            let mut dec = zstd::bulk::Decompressor::with_dictionary(&dict)
+                .map_err(|e| format!("zstd dict init: {e}"))?;
+            // Max single XRPL ledger binary size: 32 MiB
+            let raw = dec
+                .decompress(&comp, 32 * 1024 * 1024)
+                .map_err(|e| format!("zstd decompress {seq}: {e}"))?;
+            decode_binary_ledger(&raw).map(Arc::new).map(Some)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if let Some(ref arc_bl) = decoded {
+            self.stats.ledgers_decoded.fetch_add(1, Ordering::Relaxed);
+            self.ledger_cache
+                .write()
+                .await
+                .insert(seq, Arc::clone(arc_bl));
+        }
+        Ok(decoded)
+    }
+
+    /// Serves a historical XRPL `ledger` RPC request from R2 Lakehouse.
+    pub async fn handle_ledger_rpc(&self, seq: u32, req: &Value) -> Result<Option<Value>, String> {
+        let Some(bl) = self.get_ledger(seq).await? else {
+            return Ok(None);
+        };
+        let include_txs = req
+            .get("transactions")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let expand = req.get("expand").and_then(|v| v.as_bool()).unwrap_or(false);
+        let binary = req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+        Ok(Some(format_ledger_rpc_response(&bl, include_txs, expand, binary)?))
+    }
+
+    /// Serves a historical XRPL `tx` RPC request from R2 `tx_idx_v3/` + `ledgers_v3/`.
+    pub async fn handle_tx_rpc(
+        &self,
+        tx_hash_hex: &str,
+        min_ledger: Option<u32>,
+        max_ledger: Option<u32>,
+        tip_seq: u32,
+        binary: bool,
+    ) -> Result<Option<Value>, String> {
+        self.stats.tx_lookups.fetch_add(1, Ordering::Relaxed);
+        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary);
+        if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
+            return Ok(Some(hit));
+        }
+        let hash_bytes = hex::decode(&cache_key.0).map_err(|_| "invalid tx hash hex".to_owned())?;
+        if hash_bytes.len() != 32 {
+            return Err("tx hash must be 32 bytes".to_owned());
+        }
+        let mut p8 = [0u8; 8];
+        p8.copy_from_slice(&hash_bytes[..8]);
+
+        // Unhinted scans check the latest 8 shards (8,000 ledgers) in a single parallel wave so
+        // older historical tx lookups never stall for 15s doing 40 serial R2 requests.
+        let shard_budget = if min_ledger.is_some() || max_ledger.is_some() {
+            MAX_SHARD_SCAN
+        } else {
+            8
+        };
+        let hi = max_ledger.unwrap_or(tip_seq).min(tip_seq);
+        let lo = min_ledger.unwrap_or_else(|| hi.saturating_sub((shard_budget as u32) * PACK_SIZE));
+        let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
+        let lo_base = (lo / PACK_SIZE) * PACK_SIZE;
+
+        let mut bases = Vec::with_capacity(shard_budget);
+        let mut base = hi_base;
+        while base >= lo_base && bases.len() < shard_budget {
+            bases.push(base);
+            if base < PACK_SIZE {
+                break;
+            }
+            base -= PACK_SIZE;
+        }
+
+        // Fetch shards in parallel batches of 8.
+        for chunk in bases.chunks(8) {
+            let futs = chunk.iter().map(|&b| async move {
+                let key = format!("tx_idx_v3/{b:09}.txfp.zst");
+                let comp = self.r2_get(&key, None).await.ok().flatten()?;
+                let seqs = find_tx_prefix_in_shard(&comp, p8).ok()?;
+                if seqs.is_empty() {
+                    None
+                } else {
+                    Some(seqs)
+                }
+            });
+            let results = futures_util::future::join_all(futs).await;
+            for seqs in results.into_iter().flatten() {
+                for seq in seqs {
+                    if let Ok(Some(bl)) = self.get_ledger(seq).await {
+                        if let Some(res) = extract_tx_from_ledger(&bl, &hash_bytes, binary)? {
+                            self.tx_cache.write().await.insert(cache_key, res.clone());
+                            return Ok(Some(res));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fetches & caches the 16 KB `CHALTXG1` 4,096-sub-bucket header for shard `b0` (4 MB total RAM for all 256 shards).
+    async fn get_tx_global_header(&self, shard: u8) -> Option<Arc<Vec<u32>>> {
+        if let Some(hit) = self.tx_global_headers.read().await.get(&shard).cloned() {
+            return Some(hit);
+        }
+        const HEADER_BYTES: usize = 16 + 4097 * 4; // 16,404 bytes
+        let key = format!("tx_global/{shard:02x}.idx");
+        let range = format!("bytes=0-{}", HEADER_BYTES - 1);
+        let raw = self.r2_get(&key, Some(&range)).await.ok().flatten()?;
+        if raw.len() < HEADER_BYTES || &raw[0..8] != b"CHALTXG1" {
+            return None;
+        }
+        let mut offsets = Vec::with_capacity(4097);
+        for i in 0..4097 {
+            let p = 16 + i * 4;
+            offsets.push(u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()));
+        }
+        let arc = Arc::new(offsets);
+        self.tx_global_headers
+            .write()
+            .await
+            .insert(shard, Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// 1-hop sovereign unhinted `tx` lookup via `tx_global/{b0:02x}.idx` (~60 KB R2 Range-GET, ~35 ms).
+    async fn lookup_tx_global(
+        &self,
+        hash_bytes: &[u8],
+        cache_key: &(String, bool),
+        binary: bool,
+    ) -> Option<Value> {
+        if hash_bytes.len() != 32 {
+            return None;
+        }
+        let shard = hash_bytes[0];
+        let sub = ((hash_bytes[1] as usize) << 4) | ((hash_bytes[2] as usize) >> 4);
+        let offsets = self.get_tx_global_header(shard).await?;
+        let start_idx = *offsets.get(sub)? as u64;
+        let end_idx = *offsets.get(sub + 1)? as u64;
+        if end_idx <= start_idx {
+            return None;
+        }
+        const HEADER_BYTES: u64 = 16 + 4097 * 4;
+        let byte_start = HEADER_BYTES + start_idx * 12;
+        let byte_end = HEADER_BYTES + end_idx * 12 - 1;
+        let key = format!("tx_global/{shard:02x}.idx");
+        let range = format!("bytes={byte_start}-{byte_end}");
+        let slice = self.r2_get(&key, Some(&range)).await.ok().flatten()?;
+        let count = slice.len() / 12;
+        let mut p8 = [0u8; 8];
+        p8.copy_from_slice(&hash_bytes[..8]);
+
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = mid * 12;
+            if slice[off..off + 8] < p8[..] {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut seqs = Vec::new();
+        while lo < count {
+            let off = lo * 12;
+            if &slice[off..off + 8] != &p8[..] {
+                break;
+            }
+            seqs.push(u32::from_le_bytes(slice[off + 8..off + 12].try_into().unwrap()));
+            lo += 1;
+        }
+        for seq in seqs {
+            if let Ok(Some(bl)) = self.get_ledger(seq).await {
+                if let Ok(Some(res)) = extract_tx_from_ledger(&bl, hash_bytes, binary) {
+                    self.tx_cache.write().await.insert(cache_key.clone(), res.clone());
+                    return Some(res);
+                }
+            }
+        }
+        None
+    }
+
+    /// Fast-path `tx` lookup: checks in-memory LRU cache first; for unhinted queries,
+    /// races our 100% sovereign 1-hop `tx_global/` index + recent 8-shard `tx_idx_v3` scan
+    /// first, and only falls back to external hint RPC if `tx_global/` doesn't have the shard yet.
+    pub async fn handle_tx_rpc_fast(
+        &self,
+        tx_hash_hex: &str,
+        min_ledger: Option<u32>,
+        max_ledger: Option<u32>,
+        tip_seq: u32,
+        binary: bool,
+    ) -> Option<Value> {
+        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary);
+        if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
+            return Some(hit);
+        }
+        if min_ledger.is_some() || max_ledger.is_some() {
+            return self
+                .handle_tx_rpc(tx_hash_hex, min_ledger, max_ledger, tip_seq, binary)
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Ok(hash_bytes) = hex::decode(&cache_key.0) {
+            if hash_bytes.len() == 32 {
+                let global_fut = self.lookup_tx_global(&hash_bytes, &cache_key, binary);
+                let recent_fut = self.handle_tx_rpc(tx_hash_hex, None, None, tip_seq, binary);
+                tokio::pin!(global_fut);
+                tokio::pin!(recent_fut);
+                let mut g_done = false;
+                let mut r_done = false;
+                while !g_done || !r_done {
+                    tokio::select! {
+                        g = &mut global_fut, if !g_done => {
+                            g_done = true;
+                            if let Some(v) = g {
+                                return Some(v);
+                            }
+                        }
+                        r = &mut recent_fut, if !r_done => {
+                            r_done = true;
+                            if let Ok(Some(v)) = r {
+                                return Some(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.resolve_historical_tx_via_hint(tx_hash_hex, binary).await
+    }
+
+    /// Resolves an unhinted historical `tx` (2013–present) by querying a full-history XRPL
+    /// upstream for `ledger_index`, then reading & decoding the canonical binary transaction
+    /// from our own R2 Lakehouse (`ledgers_v3/`).
+    pub async fn resolve_historical_tx_via_hint(
+        &self,
+        tx_hash_hex: &str,
+        binary: bool,
+    ) -> Option<Value> {
+        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary);
+        if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
+            return Some(hit);
+        }
+        let hash_bytes = hex::decode(&cache_key.0).ok()?;
+        if hash_bytes.len() != 32 {
+            return None;
+        }
+        let body = json!({
+            "method": "tx",
+            "params": [{ "transaction": &cache_key.0, "binary": binary }]
+        });
+        for upstream in ["https://xrplcluster.com", "https://s2.ripple.com:51234"] {
+            let Ok(resp) = self
+                .http
+                .post(upstream)
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(4))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(v) = resp.json::<Value>().await else {
+                continue;
+            };
+            let Some(result) = v.get("result") else {
+                continue;
+            };
+            if result.get("status").and_then(|s| s.as_str()) != Some("success") {
+                continue;
+            }
+            if let Some(seq) = result.get("ledger_index").and_then(|n| n.as_u64()).map(|n| n as u32) {
+                if let Ok(Some(bl)) = self.get_ledger(seq).await {
+                    if let Ok(Some(res)) = extract_tx_from_ledger(&bl, &hash_bytes, binary) {
+                        self.tx_cache.write().await.insert(cache_key, res.clone());
+                        return Some(res);
+                    }
+                }
+            }
+            self.tx_cache.write().await.insert(cache_key, result.clone());
+            return Some(result.clone());
+        }
+        None
+    }
+
+    /// Serves a historical XRPL `account_tx` RPC request from R2 `acct_idx_v3/` + `ledgers_v3/`.
+    pub async fn handle_account_tx_rpc(
+        &self,
+        account_str: &str,
+        ledger_min: Option<u32>,
+        ledger_max: Option<u32>,
+        limit: usize,
+        tip_seq: u32,
+        binary: bool,
+    ) -> Result<Option<Value>, String> {
+        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
+        let acct_bytes = *acct.as_bytes();
+        let cap = limit.clamp(1, 200);
+
+        let hi = ledger_max.unwrap_or(tip_seq).min(tip_seq);
+        let lo = ledger_min.unwrap_or(32_570);
+        let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
+        let lo_base = (lo / PACK_SIZE) * PACK_SIZE;
+
+        let mut txs_out: Vec<Value> = Vec::new();
+        let mut base = hi_base;
+        let mut scanned = 0usize;
+        let mut actual_min = hi;
+        let mut actual_max = lo;
+
+        while base >= lo_base && scanned < MAX_SHARD_SCAN && txs_out.len() < cap {
+            scanned += 1;
+            let key = format!("acct_idx_v3/{base:09}.roar.zst");
+            if let Ok(Some(comp)) = self.r2_get(&key, None).await {
+                if let Ok(Some(bm)) = find_account_bitmap_in_shard(&comp, acct_bytes) {
+                    let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo && s <= hi).collect();
+                    seqs.sort_unstable_by(|a, b| b.cmp(a));
+                    for seq in seqs {
+                        if txs_out.len() >= cap {
+                            break;
+                        }
+                        if let Ok(Some(bl)) = self.get_ledger(seq).await {
+                            actual_min = actual_min.min(seq);
+                            actual_max = actual_max.max(seq);
+                            let mut matched = extract_account_txs_from_ledger(&bl, acct_bytes, binary)?;
+                            for item in matched.drain(..) {
+                                txs_out.push(item);
+                                if txs_out.len() >= cap {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if base < PACK_SIZE {
+                break;
+            }
+            base -= PACK_SIZE;
+        }
+
+        Ok(Some(json!({
+            "status": "success",
+            "account": account_str,
+            "ledger_index_min": lo,
+            "ledger_index_max": hi,
+            "limit": cap,
+            "transactions": txs_out,
+            "validated": true,
+            "lakehouse": true,
+        })))
+    }
+
+    /// Returns the highest available `CHALSTATE v1` checkpoint `<= target_seq` from `state_v3/manifest.json`.
+    async fn get_nearest_checkpoint(&self, target_seq: u32) -> Option<u32> {
+        const MANIFEST_TTL_SECS: u64 = 60;
+        {
+            let guard = self.state_manifest_cache.read().await;
+            if let Some((at, cps)) = guard.as_ref() {
+                if at.elapsed().as_secs() < MANIFEST_TTL_SECS {
+                    return cps.iter().copied().rev().find(|&c| c <= target_seq);
+                }
+            }
+        }
+        let raw = self.r2_get("state_v3/manifest.json", None).await.ok().flatten()?;
+        let val: Value = serde_json::from_slice(&raw).ok()?;
+        let mut cps: Vec<u32> = val
+            .get("checkpoints")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        cps.sort_unstable();
+        let best = cps.iter().copied().rev().find(|&c| c <= target_seq);
+        *self.state_manifest_cache.write().await = Some((Instant::now(), cps));
+        best
+    }
+
+    async fn get_state_index(&self, cp_seq: u32) -> Result<Option<Vec<([u8; 32], u64, u32)>>, String> {
+        {
+            let guard = self.state_index_cache.read().await;
+            if let Some(idx) = guard.get(&cp_seq) {
+                return Ok(Some(idx.clone()));
+            }
+        }
+        let key = format!("state_v3/{cp_seq:09}.cstate");
+        // Single-hop suffix read (256 KB) fetches BOTH the 36B trailer and the entire sorted
+        // block index (~185 KB at 17M objects) in 1 R2 round-trip instead of 2.
+        const SUFFIX_BYTES: usize = 262_144;
+        let Some(tail) = self.r2_get(&key, Some(&format!("bytes=-{SUFFIX_BYTES}"))).await? else {
+            return Ok(None);
+        };
+        if tail.len() < 36 {
+            return Err("truncated CHALSTATE trailer".into());
+        }
+        let t_off = tail.len() - 36;
+        let trailer = &tail[t_off..];
+        if &trailer[0..8] != b"CHALSTAT" {
+            return Err("invalid CHALSTATE trailer".into());
+        }
+        let index_offset = u64::from_le_bytes(trailer[24..32].try_into().unwrap());
+        let block_count = u32::from_le_bytes(trailer[32..36].try_into().unwrap()) as usize;
+        if block_count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let idx_bytes = block_count * 44;
+        let owned_idx: Vec<u8>;
+        let raw_idx: &[u8] = if t_off >= idx_bytes {
+            &tail[t_off - idx_bytes..t_off]
+        } else {
+            let range = format!("bytes={}-{}", index_offset, index_offset + idx_bytes as u64 - 1);
+            let Some(fetched) = self.r2_get(&key, Some(&range)).await? else {
+                return Ok(None);
+            };
+            owned_idx = fetched;
+            &owned_idx
+        };
+        if raw_idx.len() < idx_bytes {
+            return Err("truncated CHALSTATE index".into());
+        }
+        let mut out = Vec::with_capacity(block_count);
+        for i in 0..block_count {
+            let p = i * 44;
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&raw_idx[p..p + 32]);
+            let off = u64::from_le_bytes(raw_idx[p + 32..p + 40].try_into().unwrap());
+            let len = u32::from_le_bytes(raw_idx[p + 40..p + 44].try_into().unwrap());
+            out.push((k, off, len));
+        }
+        {
+            let mut guard = self.state_index_cache.write().await;
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(cp_seq, out.clone());
+        }
+        Ok(Some(out))
+    }
+
+    /// Background boot-time pre-warmer: fetches `state_v3/manifest.json` and loads all
+    /// available `CHALSTATE v1` block indexes (~17 MB total for all 109 checkpoints) into RAM
+    /// so every cold historical state query skips the trailer+index round-trip completely.
+    pub async fn prewarm_state_indexes(&self) -> usize {
+        let _ = self.get_nearest_checkpoint(u32::MAX).await;
+        let cps: Vec<u32> = {
+            let guard = self.state_manifest_cache.read().await;
+            guard.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+        };
+        if cps.is_empty() {
+            return 0;
+        }
+        let mut loaded = 0usize;
+        for chunk in cps.chunks(8) {
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|&cp| async move { self.get_state_index(cp).await.ok().flatten().is_some() })
+                .collect();
+            for ok in futures_util::future::join_all(futs).await {
+                if ok {
+                    loaded += 1;
+                }
+            }
+        }
+        loaded
+    }
+
+    /// Checks a 2 MiB `CHALBLOOM v1` bitset (k=5 SHA-256 bit probes) in ~1 microsecond.
+    #[inline]
+    fn bloom_bits_contain(bits: &[u8], acct_bytes: &[u8; 20]) -> bool {
+        const BLOOM_BYTES: usize = 2 * 1024 * 1024;
+        const BLOOM_MASK: u32 = (BLOOM_BYTES as u32 * 8) - 1;
+        if bits.len() != BLOOM_BYTES {
+            return true;
+        }
+        let d = Sha256::digest(acct_bytes);
+        for i in 0..5 {
+            let p = i * 4;
+            let h = u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]) & BLOOM_MASK;
+            if (bits[(h >> 3) as usize] & (1u8 << (h & 7))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Fetches and caches a 1M-ledger `CHALBLOOM v1` bitset (`state_v3/{win:09}.bloom.zst`).
+    async fn get_bloom(&self, win_base: u32) -> Option<Arc<Vec<u8>>> {
+        let cached = self.bloom_cache.write().await.get(&win_base);
+        if let Some(hit) = cached {
+            return Some(hit);
+        }
+        let key = format!("state_v3/{win_base:09}.bloom.zst");
+        let comp = self.r2_get(&key, None).await.ok().flatten()?;
+        let raw = tokio::task::spawn_blocking(move || {
+            zstd::bulk::decompress(&comp, 4 * 1024 * 1024).ok()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let arc = Arc::new(raw);
+        self.bloom_cache.write().await.insert(win_base, Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// Returns `false` ONLY when every 1M-ledger window overlapping `[lo, hi]` has a loaded
+    /// `CHALBLOOM v1` filter that definitively proves `acct_bytes` had zero activity in that range.
+    async fn bloom_might_contain_range(&self, lo: u32, hi: u32, acct_bytes: &[u8; 20]) -> bool {
+        if hi < lo {
+            return false;
+        }
+        const WIN: u32 = 1_000_000;
+        let start_win = (lo / WIN) * WIN;
+        let end_win = (hi / WIN) * WIN;
+        // Avoid fetching too many bloom filters for giant multi-million ranges
+        if end_win.saturating_sub(start_win) > 3 * WIN {
+            return true;
+        }
+        let mut w = start_win;
+        while w <= end_win {
+            let Some(bits) = self.get_bloom(w).await else {
+                return true;
+            };
+            if Self::bloom_bits_contain(&bits, acct_bytes) {
+                return true;
+            }
+            w = w.saturating_add(WIN);
+        }
+        false
+    }
+
+    /// Random-access lookup of a single 32-byte keylet from a `CHALSTATE v1` checkpoint in R2
+    /// (with bounded in-RAM entry LRU + 256-block compressed LRU + optional NVMe disk cache).
+    pub async fn get_checkpoint_entry(
+        &self,
+        cp_seq: u32,
+        keylet: [u8; 32],
+    ) -> Result<Option<Vec<u8>>, String> {
+        if let Some(hit) = self.state_entry_cache.write().await.get(&(cp_seq, keylet)) {
+            return Ok(hit);
+        }
+        let Some(idx) = self.get_state_index(cp_seq).await? else {
+            return Ok(None);
+        };
+        if idx.is_empty() {
+            return Ok(None);
+        }
+        let pos = idx.partition_point(|(first_k, _, _)| *first_k <= keylet);
+        if pos == 0 {
+            self.state_entry_cache.write().await.insert((cp_seq, keylet), None);
+            return Ok(None);
+        }
+        let (_, off, len) = idx[pos - 1];
+        let cached_block = self.state_block_cache.write().await.get(&(cp_seq, off));
+        let comp: Arc<Vec<u8>> = if let Some(hit) = cached_block {
+            hit
+        } else {
+            let disk_path = self
+                .disk_cache_dir
+                .as_ref()
+                .map(|d| d.join(format!("s_{cp_seq:09}_{off}.zst")));
+            let from_disk = if let Some(ref p) = disk_path {
+                tokio::fs::read(p).await.ok()
+            } else {
+                None
+            };
+            let bytes = if let Some(b) = from_disk {
+                b
+            } else {
+                let key = format!("state_v3/{cp_seq:09}.cstate");
+                let range = format!("bytes={}-{}", off, off + len as u64 - 1);
+                let Some(b) = self.r2_get(&key, Some(&range)).await? else {
+                    return Ok(None);
+                };
+                if let Some(ref p) = disk_path {
+                    if let Some(parent) = p.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let _ = tokio::fs::write(p, &b).await;
+                }
+                b
+            };
+            let arc_b = Arc::new(bytes);
+            self.state_block_cache
+                .write()
+                .await
+                .insert((cp_seq, off), Arc::clone(&arc_b));
+            arc_b
+        };
+        let found = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+            let raw = zstd::bulk::decompress(&comp, 32 * 1024 * 1024)
+                .map_err(|e| format!("zstd state block: {e}"))?;
+            let mut p = 0usize;
+            while p + 36 <= raw.len() {
+                let k = &raw[p..p + 32];
+                let vlen = u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
+                p += 36;
+                if p + vlen > raw.len() {
+                    break;
+                }
+                if k == keylet.as_slice() {
+                    return Ok(Some(raw[p..p + vlen].to_vec()));
+                }
+                if k > keylet.as_slice() {
+                    break;
+                }
+                p += vlen;
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        self.state_entry_cache
+            .write()
+            .await
+            .insert((cp_seq, keylet), found.clone());
+        Ok(found)
+    }
+
+    /// Serves a historical XRPL `ledger_entry` lookup from the nearest `CHALSTATE v1` checkpoint `<= target_seq`.
+    pub async fn handle_ledger_entry_rpc(
+        &self,
+        index_hex: &str,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let kb = hex::decode(index_hex.trim()).map_err(|_| "malformedRequest".to_owned())?;
+        let keylet: [u8; 32] = kb.try_into().map_err(|_| "malformedRequest".to_owned())?;
+        let hi = target_seq.min(tip_seq);
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
+            return Ok(None);
+        };
+        let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode SLE: {e}"))?;
+        let mut node_json = stobject_to_json(&sle_obj).map_err(|e| format!("SLE json: {e}"))?;
+        if let Some(obj) = node_json.as_object_mut() {
+            obj.insert("index".to_owned(), json!(index_hex.trim().to_ascii_uppercase()));
+        }
+        Ok(Some(json!({
+            "status": "success",
+            "index": index_hex.trim().to_ascii_uppercase(),
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "node": node_json,
+            "validated": true,
+            "lakehouse": true,
+        })))
+    }
+
+    /// Serves a historical XRPL `account_info` RPC request at `target_seq`:
+    /// uses `CHALSTATE v1` (`state_v3/`) checkpoints for sub-100ms lookups and overlays
+    /// any `AccountRoot` updates in `(checkpoint_seq, target_seq]` via `acct_idx_v3/`.
+    pub async fn handle_account_info_rpc(
+        &self,
+        account_str: &str,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
+        let acct_bytes = *acct.as_bytes();
+        let hi = target_seq.min(tip_seq);
+        let cp_seq = self.get_nearest_checkpoint(hi).await;
+
+        // Compute standard XRPL AccountRoot keylet: SHA512Half(0x00 'a' || account_id_20B)
+        let mut k_in = [0u8; 22];
+        k_in[0] = 0x00;
+        k_in[1] = b'a';
+        k_in[2..22].copy_from_slice(&acct_bytes);
+        let full_hash = Sha512::digest(k_in);
+        let mut acct_keylet = [0u8; 32];
+        acct_keylet.copy_from_slice(&full_hash[..32]);
+
+        // 1) Exact checkpoint hit -> single R2 block range-GET (<80ms)!
+        if cp_seq == Some(hi) {
+            if let Ok(Some(sle_bytes)) = self.get_checkpoint_entry(hi, acct_keylet).await {
+                if let Ok(sle_obj) = decode_stobject(&sle_bytes) {
+                    if let Ok(mut acct_data) = stobject_to_json(&sle_obj) {
+                        if let Some(obj) = acct_data.as_object_mut() {
+                            obj.insert("index".to_owned(), json!(hex::encode_upper(acct_keylet)));
+                        }
+                        return Ok(Some(json!({
+                            "status": "success",
+                            "account_data": acct_data,
+                            "ledger_index": hi,
+                            "as_of_ledger": hi,
+                            "checkpoint_ledger": hi,
+                            "validated": true,
+                            "lakehouse": true,
+                        })));
+                    }
+                }
+            }
+        }
+
+        let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
+        let lo_bound = cp_seq.map(|c| c + 1).unwrap_or(32_570);
+        let lo_base = (lo_bound / PACK_SIZE) * PACK_SIZE;
+
+        // Fast-path: if we have a prior CHALSTATE checkpoint AND the 1M-ledger CHALBLOOM v1
+        // filter proves this account had zero activity in [cp+1, hi], skip all acct_idx_v3 scans!
+        let skip_delta_scan = cp_seq.is_some()
+            && !self.bloom_might_contain_range(lo_bound, hi, &acct_bytes).await;
+
+        let mut base = hi_base;
+        let mut scanned = 0usize;
+        let max_shards = if skip_delta_scan {
+            0
+        } else if cp_seq.is_some() {
+            24
+        } else {
+            80
+        };
+        const BATCH: usize = 8;
+
+        while base >= lo_base && scanned < max_shards {
+            let mut batch_bases = Vec::with_capacity(BATCH);
+            for _ in 0..BATCH {
+                if base < lo_base || scanned >= max_shards {
+                    break;
+                }
+                batch_bases.push(base);
+                scanned += 1;
+                if base < PACK_SIZE {
+                    base = 0;
+                    break;
+                }
+                base -= PACK_SIZE;
+            }
+            if batch_bases.is_empty() {
+                break;
+            }
+
+            let futs: Vec<_> = batch_bases
+                .iter()
+                .map(|&b| async move {
+                    let key = format!("acct_idx_v3/{b:09}.roar.zst");
+                    let comp = self.r2_get(&key, None).await.ok().flatten()?;
+                    let bm = find_account_bitmap_in_shard(&comp, acct_bytes).ok().flatten()?;
+                    let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
+                    seqs.sort_unstable_by(|a, b| b.cmp(a));
+                    Some(seqs)
+                })
+                .collect();
+            let results = futures_util::future::join_all(futs).await;
+
+            for seqs_opt in results {
+                let Some(seqs) = seqs_opt else { continue };
+                for seq in seqs {
+                    let Ok(Some(bl)) = self.get_ledger(seq).await else {
+                        continue;
+                    };
+                    match extract_account_root_from_ledger(&bl, account_str) {
+                        AccountRootHit::Found(mut acct_data) => {
+                            if let Some(obj) = acct_data.as_object_mut() {
+                                obj.entry("LedgerEntryType".to_owned())
+                                    .or_insert_with(|| json!("AccountRoot"));
+                            }
+                            return Ok(Some(json!({
+                                "status": "success",
+                                "account_data": acct_data,
+                                "ledger_index": hi,
+                                "as_of_ledger": seq,
+                                "validated": true,
+                                "lakehouse": true,
+                            })));
+                        }
+                        AccountRootHit::Deleted => return Ok(None),
+                        AccountRootHit::NotTouched => {}
+                    }
+                }
+            }
+            if base == 0 {
+                break;
+            }
+        }
+
+        // 2) Fallback to nearest prior CHALSTATE v1 checkpoint if AccountRoot wasn't modified in the delta!
+        if let Some(cp) = cp_seq {
+            if let Ok(Some(sle_bytes)) = self.get_checkpoint_entry(cp, acct_keylet).await {
+                if let Ok(sle_obj) = decode_stobject(&sle_bytes) {
+                    if let Ok(mut acct_data) = stobject_to_json(&sle_obj) {
+                        if let Some(obj) = acct_data.as_object_mut() {
+                            obj.insert("index".to_owned(), json!(hex::encode_upper(acct_keylet)));
+                        }
+                        return Ok(Some(json!({
+                            "status": "success",
+                            "account_data": acct_data,
+                            "ledger_index": hi,
+                            "as_of_ledger": cp,
+                            "checkpoint_ledger": cp,
+                            "validated": true,
+                            "lakehouse": true,
+                        })));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Walks an account's XRPL `OwnerDirectory` pages inside a `CHALSTATE v1` checkpoint
+    /// and fetches up to `max_objects` owned SLEs in parallel (all LRU-cached).
+    async fn fetch_owner_directory_objects(
+        &self,
+        cp_seq: u32,
+        acct_bytes: [u8; 20],
+        max_objects: usize,
+    ) -> Vec<(String, Value)> {
+        let root_keylet = {
+            let mut buf = [0u8; 22];
+            buf[0] = 0x00;
+            buf[1] = b'O';
+            buf[2..22].copy_from_slice(&acct_bytes);
+            let h = Sha512::digest(buf);
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&h[..32]);
+            k
+        };
+
+        let mut item_keylets: Vec<[u8; 32]> = Vec::new();
+        let mut page_num: u64 = 0;
+        let mut reverse_walk = false;
+        const MAX_DIR_PAGES: usize = 8;
+
+        for step in 0..MAX_DIR_PAGES {
+            let dir_keylet = if page_num == 0 {
+                root_keylet
+            } else {
+                // XRPL page keylet: SHA512Half(0x00 'd' || root_keylet_32B || page_u64_be)
+                let mut buf = [0u8; 42];
+                buf[0] = 0x00;
+                buf[1] = b'd';
+                buf[2..34].copy_from_slice(&root_keylet);
+                buf[34..42].copy_from_slice(&page_num.to_be_bytes());
+                let h = Sha512::digest(buf);
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&h[..32]);
+                k
+            };
+
+            let Ok(Some(dir_bytes)) = self.get_checkpoint_entry(cp_seq, dir_keylet).await else {
+                break;
+            };
+            let Ok(dir_obj) = decode_stobject(&dir_bytes) else {
+                break;
+            };
+            let Ok(dir_json) = stobject_to_json(&dir_obj) else {
+                break;
+            };
+
+            let before_len = item_keylets.len();
+            if let Some(arr) = dir_json.get("Indexes").and_then(|v| v.as_array()) {
+                for idx_val in arr {
+                    if item_keylets.len() >= max_objects {
+                        break;
+                    }
+                    if let Some(hex_s) = idx_val.as_str() {
+                        if let Ok(b) = hex::decode(hex_s) {
+                            if let Ok(k32) = <[u8; 32]>::try_from(b.as_slice()) {
+                                item_keylets.push(k32);
+                            }
+                        }
+                    }
+                }
+            }
+            if item_keylets.len() >= max_objects {
+                break;
+            }
+            let parse_page = |field: &str| -> u64 {
+                dir_json
+                    .get(field)
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()))
+                    })
+                    .unwrap_or(0)
+            };
+            // On mega-issuers (e.g. Bitstamp), page 0 is often empty while newest active
+            // objects sit at `IndexPrevious` (tail of the circular OwnerDirectory)!
+            if step == 0 && item_keylets.len() == before_len {
+                let prev_page = parse_page("IndexPrevious");
+                if prev_page != 0 {
+                    reverse_walk = true;
+                    page_num = prev_page;
+                    continue;
+                }
+            }
+            let next_page = if reverse_walk {
+                parse_page("IndexPrevious")
+            } else {
+                parse_page("IndexNext")
+            };
+            if next_page == 0 || next_page == page_num {
+                break;
+            }
+            page_num = next_page;
+        }
+
+        if item_keylets.is_empty() {
+            return Vec::new();
+        }
+
+        // Fetch owned SLEs in parallel (batches of 32 to avoid saturating R2 sockets)
+        let mut out = Vec::with_capacity(item_keylets.len());
+        for chunk in item_keylets.chunks(32) {
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|&k| async move {
+                    let bytes = self.get_checkpoint_entry(cp_seq, k).await.ok().flatten()?;
+                    let obj = decode_stobject(&bytes).ok()?;
+                    let mut j = stobject_to_json(&obj).ok()?;
+                    let hex_k = hex::encode_upper(k);
+                    if let Some(m) = j.as_object_mut() {
+                        m.insert("index".to_owned(), json!(hex_k));
+                    }
+                    Some((hex_k, j))
+                })
+                .collect();
+            for item in futures_util::future::join_all(futs).await.into_iter().flatten() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    /// Serves a historical XRPL `account_objects` RPC request at `target_seq`
+    /// directly from the nearest `CHALSTATE v1` checkpoint `OwnerDirectory`.
+    pub async fn handle_account_objects_rpc(
+        &self,
+        account_str: &str,
+        target_seq: u32,
+        type_filter: Option<&str>,
+        limit: usize,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
+        let hi = target_seq.min(tip_seq);
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        let cap = limit.clamp(1, 400);
+        let raw_objs = self
+            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), cap * 2)
+            .await;
+
+        let filter_lower = type_filter.map(|s| s.to_ascii_lowercase());
+        let objects: Vec<Value> = raw_objs
+            .into_iter()
+            .map(|(_, v)| v)
+            .filter(|v| {
+                let Some(ref flt) = filter_lower else {
+                    return true;
+                };
+                let let_type = v
+                    .get("LedgerEntryType")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match flt.as_str() {
+                    "state" => let_type == "ripplestate",
+                    "offer" => let_type == "offer",
+                    "escrow" => let_type == "escrow",
+                    "payment_channel" => let_type == "paychannel",
+                    "check" => let_type == "check",
+                    "nft_offer" => let_type == "nftokenoffer",
+                    "nft_page" => let_type == "nftokenpage",
+                    "deposit_preauth" => let_type == "depositpreauth",
+                    "ticket" => let_type == "ticket",
+                    "signer_list" => let_type == "signerlist",
+                    other => let_type == other,
+                }
+            })
+            .take(cap)
+            .collect();
+
+        Ok(Some(json!({
+            "status": "success",
+            "account": account_str,
+            "account_objects": objects,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "validated": true,
+            "lakehouse": true,
+        })))
+    }
+
+    /// Serves a historical XRPL `account_offers` RPC request at `target_seq`
+    /// directly from the nearest `CHALSTATE v1` checkpoint `OwnerDirectory`.
+    pub async fn handle_account_offers_rpc(
+        &self,
+        account_str: &str,
+        target_seq: u32,
+        limit: usize,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
+        let hi = target_seq.min(tip_seq);
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        let cap = limit.clamp(1, 400);
+        let raw_objs = self
+            .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), cap * 2)
+            .await;
+
+        let offers: Vec<Value> = raw_objs
+            .into_iter()
+            .filter_map(|(_, v)| {
+                if v.get("LedgerEntryType").and_then(|x| x.as_str()) != Some("Offer") {
+                    return None;
+                }
+                Some(json!({
+                    "flags": v.get("Flags").cloned().unwrap_or(json!(0)),
+                    "seq": v.get("Sequence").cloned().unwrap_or(json!(0)),
+                    "taker_gets": v.get("TakerGets").cloned().unwrap_or(Value::Null),
+                    "taker_pays": v.get("TakerPays").cloned().unwrap_or(Value::Null),
+                    "expiration": v.get("Expiration").cloned(),
+                }))
+            })
+            .take(cap)
+            .collect();
+
+        Ok(Some(json!({
+            "status": "success",
+            "account": account_str,
+            "offers": offers,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "validated": true,
+            "lakehouse": true,
+        })))
+    }
+
+    /// Serves a historical XRPL `amm_info` RPC request at `target_seq` via a single
+    /// deterministic AMM keylet lookup in `CHALSTATE v1`.
+    pub async fn handle_amm_info_rpc(
+        &self,
+        asset1: &Value,
+        asset2: &Value,
+        target_seq: u32,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        let Some(a1) = encode_amm_issue_40b(asset1) else {
+            return Ok(None);
+        };
+        let Some(a2) = encode_amm_issue_40b(asset2) else {
+            return Ok(None);
+        };
+        let (lo, hi_a) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
+        let mut buf = [0u8; 82];
+        buf[0] = 0x00;
+        buf[1] = b'A';
+        buf[2..42].copy_from_slice(&lo);
+        buf[42..82].copy_from_slice(&hi_a);
+        let h = Sha512::digest(buf);
+        let mut keylet = [0u8; 32];
+        keylet.copy_from_slice(&h[..32]);
+
+        let hi = target_seq.min(tip_seq);
+        let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
+            return Ok(None);
+        };
+        let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
+            return Ok(None);
+        };
+        let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode AMM: {e}"))?;
+        let amm_json = stobject_to_json(&sle_obj).map_err(|e| format!("AMM json: {e}"))?;
+
+        Ok(Some(json!({
+            "status": "success",
+            "amm": amm_json,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "validated": true,
+            "lakehouse": true,
+        })))
+    }
+
+    /// Serves a historical XRPL `account_lines` RPC request at `target_seq`:
+    /// uses `CHALSTATE v1` `OwnerDirectory` for fast, complete trustline snapshots
+    /// and overlays any `(checkpoint, target_seq]` `RippleState` updates from `acct_idx_v3`.
+    pub async fn handle_account_lines_rpc(
+        &self,
+        account_str: &str,
+        target_seq: u32,
+        limit: usize,
+        tip_seq: u32,
+    ) -> Result<Option<Value>, String> {
+        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
+        let acct_bytes = *acct.as_bytes();
+        let hi = target_seq.min(tip_seq);
+        let cap = limit.clamp(1, 400);
+        let cp_seq = self.get_nearest_checkpoint(hi).await;
+
+        // First-seen (newest <= hi) wins per (currency, peer_account). None = DeletedNode.
+        let mut lines_map: HashMap<(String, String), Option<Value>> = HashMap::new();
+
+        // 1) If between checkpoints, apply recent (cp_seq, hi] delta from acct_idx_v3 (bounded)
+        let mut scanned_ledgers = 0usize;
+        if cp_seq != Some(hi) {
+            let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
+            let lo_bound = cp_seq.map(|c| c + 1).unwrap_or(32_570);
+            let lo_base = (lo_bound / PACK_SIZE) * PACK_SIZE;
+            let mut base = hi_base;
+            let mut scanned_shards = 0usize;
+            let max_shards = if cp_seq.is_some() { 16 } else { 48 };
+            const MAX_LINES_LEDGERS: usize = 32;
+            const BATCH: usize = 8;
+
+            while base >= lo_base && scanned_shards < max_shards && scanned_ledgers < MAX_LINES_LEDGERS {
+                let mut batch_bases = Vec::with_capacity(BATCH);
+                for _ in 0..BATCH {
+                    if base < lo_base || scanned_shards >= max_shards {
+                        break;
+                    }
+                    batch_bases.push(base);
+                    scanned_shards += 1;
+                    if base < PACK_SIZE {
+                        base = 0;
+                        break;
+                    }
+                    base -= PACK_SIZE;
+                }
+                if batch_bases.is_empty() {
+                    break;
+                }
+
+                let futs: Vec<_> = batch_bases
+                    .iter()
+                    .map(|&b| async move {
+                        let key = format!("acct_idx_v3/{b:09}.roar.zst");
+                        let comp = self.r2_get(&key, None).await.ok().flatten()?;
+                        let bm = find_account_bitmap_in_shard(&comp, acct_bytes).ok().flatten()?;
+                        let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
+                        seqs.sort_unstable_by(|a, b| b.cmp(a));
+                        Some(seqs)
+                    })
+                    .collect();
+                let results = futures_util::future::join_all(futs).await;
+
+                for seqs_opt in results {
+                    let Some(seqs) = seqs_opt else { continue };
+                    for seq in seqs {
+                        if scanned_ledgers >= MAX_LINES_LEDGERS {
+                            break;
+                        }
+                        let Ok(Some(bl)) = self.get_ledger(seq).await else {
+                            continue;
+                        };
+                        scanned_ledgers += 1;
+                        collect_ripple_states_from_ledger(&bl, account_str, &mut lines_map);
+                    }
+                }
+                if base == 0 {
+                    break;
+                }
+            }
+        }
+
+        // 2) Merge complete baseline from CHALSTATE v1 OwnerDirectory (older than delta, so only inserts unseen keys!)
+        if let Some(cp) = cp_seq {
+            let dir_objs = self
+                .fetch_owner_directory_objects(cp, acct_bytes, cap * 2)
+                .await;
+            for (_, v) in dir_objs {
+                if v.get("LedgerEntryType").and_then(|x| x.as_str()) != Some("RippleState") {
+                    continue;
+                }
+                insert_ripple_state_fields(&v, account_str, false, &mut lines_map);
+            }
+        }
+
+        let lines: Vec<Value> = lines_map
+            .into_values()
+            .flatten()
+            .take(cap)
+            .collect();
+
+        Ok(Some(json!({
+            "status": "success",
+            "account": account_str,
+            "ledger_index": hi,
+            "checkpoint_ledger": cp_seq,
+            "lines": lines,
+            "ledgers_scanned": scanned_ledgers,
+            "validated": true,
+            "lakehouse": true,
+        })))
+    }
+}
+
+fn encode_amm_issue_40b(v: &Value) -> Option<[u8; 40]> {
+    let cur = v.get("currency").and_then(|x| x.as_str())?;
+    let mut out = [0u8; 40];
+    if cur.eq_ignore_ascii_case("XRP") {
+        return Some(out);
+    }
+    if cur.len() == 3 {
+        out[12] = cur.as_bytes()[0];
+        out[13] = cur.as_bytes()[1];
+        out[14] = cur.as_bytes()[2];
+    } else if cur.len() == 40 {
+        let b = hex::decode(cur).ok()?;
+        out[0..20].copy_from_slice(&b);
+    } else {
+        return None;
+    }
+    let iss = v.get("issuer").and_then(|x| x.as_str())?;
+    let acct = AccountId::from_base58(iss).ok()?;
+    out[20..40].copy_from_slice(acct.as_bytes());
+    Some(out)
+}
+
+fn insert_ripple_state_fields(
+    f: &Value,
+    account_str: &str,
+    is_deleted: bool,
+    lines_map: &mut HashMap<(String, String), Option<Value>>,
+) {
+    let (Some(low), Some(high), Some(bal)) =
+        (f.get("LowLimit"), f.get("HighLimit"), f.get("Balance"))
+    else {
+        return;
+    };
+    let (Some(low_iss), Some(high_iss)) = (
+        low.get("issuer").and_then(|v| v.as_str()),
+        high.get("issuer").and_then(|v| v.as_str()),
+    ) else {
+        return;
+    };
+    let currency = bal
+        .get("currency")
+        .or_else(|| low.get("currency"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let bal_val = bal.get("value").and_then(|v| v.as_str()).unwrap_or("0");
+
+    let (peer, balance, limit, limit_peer) = if low_iss == account_str {
+        (
+            high_iss.to_owned(),
+            bal_val.to_owned(),
+            low.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+            high.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+        )
+    } else if high_iss == account_str {
+        (
+            low_iss.to_owned(),
+            negate_decimal_str(bal_val),
+            high.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+            low.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+        )
+    } else {
+        return;
+    };
+
+    let key = (currency.clone(), peer.clone());
+    if lines_map.contains_key(&key) {
+        return;
+    }
+    if is_deleted {
+        lines_map.insert(key, None);
+    } else {
+        lines_map.insert(
+            key,
+            Some(json!({
+                "account": peer,
+                "balance": balance,
+                "currency": currency,
+                "limit": limit,
+                "limit_peer": limit_peer,
+            })),
+        );
+    }
+}
+
+enum AccountRootHit {
+    Found(Value),
+    Deleted,
+    NotTouched,
+}
+
+fn extract_account_root_from_ledger(bl: &BinaryLedger, account_str: &str) -> AccountRootHit {
+    // Walk txs in reverse order (or sort by TransactionIndex descending) so the last tx in the ledger wins.
+    let mut decoded_metas: Vec<(u64, Value)> = Vec::new();
+    for (idx, (_tx_b, meta_b)) in bl.txs.iter().enumerate() {
+        let Ok(meta_obj) = decode_stobject(meta_b) else {
+            continue;
+        };
+        let Ok(meta_val) = stobject_to_json(&meta_obj) else {
+            continue;
+        };
+        let tx_idx = meta_val
+            .get("TransactionIndex")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(idx as u64);
+        decoded_metas.push((tx_idx, meta_val));
+    }
+    decoded_metas.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+    for (_tx_idx, meta_val) in decoded_metas {
+        let Some(nodes) = meta_val.get("AffectedNodes").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for node in nodes {
+            if let Some(m) = node.get("ModifiedNode") {
+                if m.get("LedgerEntryType").and_then(|v| v.as_str()) == Some("AccountRoot") {
+                    if let Some(ff) = m.get("FinalFields") {
+                        if ff.get("Account").and_then(|v| v.as_str()) == Some(account_str) {
+                            let mut out = ff.clone();
+                            if let (Some(obj), Some(idx)) = (out.as_object_mut(), m.get("LedgerIndex")) {
+                                obj.insert("index".to_owned(), idx.clone());
+                            }
+                            return AccountRootHit::Found(out);
+                        }
+                    }
+                }
+            } else if let Some(c) = node.get("CreatedNode") {
+                if c.get("LedgerEntryType").and_then(|v| v.as_str()) == Some("AccountRoot") {
+                    if let Some(nf) = c.get("NewFields") {
+                        if nf.get("Account").and_then(|v| v.as_str()) == Some(account_str) {
+                            let mut out = nf.clone();
+                            if let (Some(obj), Some(idx)) = (out.as_object_mut(), c.get("LedgerIndex")) {
+                                obj.insert("index".to_owned(), idx.clone());
+                            }
+                            return AccountRootHit::Found(out);
+                        }
+                    }
+                }
+            } else if let Some(d) = node.get("DeletedNode") {
+                if d.get("LedgerEntryType").and_then(|v| v.as_str()) == Some("AccountRoot") {
+                    if let Some(ff) = d.get("FinalFields") {
+                        if ff.get("Account").and_then(|v| v.as_str()) == Some(account_str) {
+                            return AccountRootHit::Deleted;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    AccountRootHit::NotTouched
+}
+
+fn negate_decimal_str(s: &str) -> String {
+    let t = s.trim();
+    if t == "0" || t == "-0" {
+        "0".to_owned()
+    } else if let Some(rest) = t.strip_prefix('-') {
+        rest.to_owned()
+    } else {
+        format!("-{t}")
+    }
+}
+
+fn collect_ripple_states_from_ledger(
+    bl: &BinaryLedger,
+    account_str: &str,
+    lines_map: &mut HashMap<(String, String), Option<Value>>,
+) {
+    let mut decoded_metas: Vec<(u64, Value)> = Vec::new();
+    for (idx, (_tx_b, meta_b)) in bl.txs.iter().enumerate() {
+        let Ok(meta_obj) = decode_stobject(meta_b) else {
+            continue;
+        };
+        let Ok(meta_val) = stobject_to_json(&meta_obj) else {
+            continue;
+        };
+        let tx_idx = meta_val
+            .get("TransactionIndex")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(idx as u64);
+        decoded_metas.push((tx_idx, meta_val));
+    }
+    decoded_metas.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+    for (_tx_idx, meta_val) in decoded_metas {
+        let Some(nodes) = meta_val.get("AffectedNodes").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for node in nodes {
+            let (kind, inner) = if let Some(m) = node.get("ModifiedNode") {
+                ("mod", m)
+            } else if let Some(c) = node.get("CreatedNode") {
+                ("new", c)
+            } else if let Some(d) = node.get("DeletedNode") {
+                ("del", d)
+            } else {
+                continue;
+            };
+            if inner.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("RippleState") {
+                continue;
+            }
+            let fields = if kind == "new" {
+                inner.get("NewFields")
+            } else {
+                inner.get("FinalFields")
+            };
+            let Some(f) = fields else { continue };
+            let (Some(low), Some(high), Some(bal)) =
+                (f.get("LowLimit"), f.get("HighLimit"), f.get("Balance"))
+            else {
+                continue;
+            };
+            let (Some(low_iss), Some(high_iss)) = (
+                low.get("issuer").and_then(|v| v.as_str()),
+                high.get("issuer").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            let currency = bal
+                .get("currency")
+                .or_else(|| low.get("currency"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let bal_val = bal.get("value").and_then(|v| v.as_str()).unwrap_or("0");
+
+            let (peer, balance, limit, limit_peer) = if low_iss == account_str {
+                (
+                    high_iss.to_owned(),
+                    bal_val.to_owned(),
+                    low.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+                    high.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+                )
+            } else if high_iss == account_str {
+                (
+                    low_iss.to_owned(),
+                    negate_decimal_str(bal_val),
+                    high.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+                    low.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+                )
+            } else {
+                continue;
+            };
+
+            let key = (currency.clone(), peer.clone());
+            if lines_map.contains_key(&key) {
+                continue;
+            }
+            if kind == "del" {
+                lines_map.insert(key, None);
+            } else {
+                lines_map.insert(
+                    key,
+                    Some(json!({
+                        "account": peer,
+                        "balance": balance,
+                        "currency": currency,
+                        "limit": limit,
+                        "limit_peer": limit_peer,
+                    })),
+                );
+            }
+        }
+    }
+}
+
+fn sha512_half_prefixed(prefix: &[u8; 4], body: &[u8]) -> [u8; 32] {
+    let mut h = Sha512::new();
+    h.update(prefix);
+    h.update(body);
+    let full = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&full[..32]);
+    out
+}
+
+fn decode_binary_ledger(buf: &[u8]) -> Result<BinaryLedger, String> {
+    let mut pos = 0usize;
+    let take_u32 = |p: &mut usize| -> Result<u32, String> {
+        if *p + 4 > buf.len() {
+            return Err("truncated binary ledger u32".into());
+        }
+        let v = u32::from_le_bytes(buf[*p..*p + 4].try_into().unwrap());
+        *p += 4;
+        Ok(v)
+    };
+    let take_slice = |p: &mut usize, n: usize| -> Result<Vec<u8>, String> {
+        if *p + n > buf.len() {
+            return Err("truncated binary ledger slice".into());
+        }
+        let v = buf[*p..*p + n].to_vec();
+        *p += n;
+        Ok(v)
+    };
+    let seq = take_u32(&mut pos)?;
+    let hlen = take_u32(&mut pos)? as usize;
+    let header = take_slice(&mut pos, hlen)?;
+    let tx_count = take_u32(&mut pos)? as usize;
+    let mut txs = Vec::with_capacity(tx_count);
+    for _ in 0..tx_count {
+        let tlen = take_u32(&mut pos)? as usize;
+        let tx = take_slice(&mut pos, tlen)?;
+        let mlen = take_u32(&mut pos)? as usize;
+        let meta = take_slice(&mut pos, mlen)?;
+        txs.push((tx, meta));
+    }
+    Ok(BinaryLedger { seq, header, txs })
+}
+
+fn parse_header_fields(header: &[u8]) -> Result<Value, String> {
+    if header.len() != 118 {
+        return Err(format!("invalid header len {}", header.len()));
+    }
+    let seq = u32::from_be_bytes(header[0..4].try_into().unwrap());
+    let total_coins = u64::from_be_bytes(header[4..12].try_into().unwrap());
+    let parent_hash = hex::encode_upper(&header[12..44]);
+    let tx_hash = hex::encode_upper(&header[44..76]);
+    let acct_hash = hex::encode_upper(&header[76..108]);
+    let parent_close_time = u32::from_be_bytes(header[108..112].try_into().unwrap());
+    let close_time = u32::from_be_bytes(header[112..116].try_into().unwrap());
+    let close_time_resolution = header[116];
+    let close_flags = header[117];
+    let ledger_hash = hex::encode_upper(sha512_half_prefixed(b"LWR\0", header));
+
+    Ok(json!({
+        "account_hash": acct_hash,
+        "close_flags": close_flags,
+        "close_time": close_time,
+        "close_time_resolution": close_time_resolution,
+        "closed": true,
+        "ledger_hash": ledger_hash,
+        "ledger_index": seq.to_string(),
+        "parent_close_time": parent_close_time,
+        "parent_hash": parent_hash,
+        "total_coins": total_coins.to_string(),
+        "transaction_hash": tx_hash,
+    }))
+}
+
+fn format_ledger_rpc_response(
+    bl: &BinaryLedger,
+    include_txs: bool,
+    expand: bool,
+    binary: bool,
+) -> Result<Value, String> {
+    let mut ledger_obj = parse_header_fields(&bl.header)?;
+    let ledger_hash = ledger_obj["ledger_hash"].as_str().unwrap_or("").to_owned();
+
+    if binary {
+        ledger_obj["ledger_data"] = Value::String(hex::encode_upper(&bl.header));
+    }
+
+    if include_txs {
+        let mut txs_arr = Vec::with_capacity(bl.txs.len());
+        for (tx_b, meta_b) in &bl.txs {
+            let txh = hex::encode_upper(sha512_half_prefixed(b"TXN\0", tx_b));
+            if !expand {
+                txs_arr.push(Value::String(txh));
+            } else if binary {
+                txs_arr.push(json!({
+                    "tx_blob": hex::encode_upper(tx_b),
+                    "meta": hex::encode_upper(meta_b),
+                    "hash": txh,
+                }));
+            } else {
+                let mut tx_j = decode_stobject(tx_b)
+                    .and_then(|o| stobject_to_json(&o))
+                    .unwrap_or_else(|_| json!({}));
+                let meta_j = decode_stobject(meta_b)
+                    .and_then(|o| stobject_to_json(&o))
+                    .unwrap_or_else(|_| json!({}));
+                if let Some(m) = tx_j.as_object_mut() {
+                    m.insert("hash".to_owned(), Value::String(txh));
+                    m.insert("metaData".to_owned(), meta_j);
+                }
+                txs_arr.push(tx_j);
+            }
+        }
+        ledger_obj["transactions"] = Value::Array(txs_arr);
+    }
+
+    Ok(json!({
+        "status": "success",
+        "ledger": ledger_obj,
+        "ledger_hash": ledger_hash,
+        "ledger_index": bl.seq,
+        "validated": true,
+        "lakehouse": true,
+    }))
+}
+
+fn extract_tx_from_ledger(
+    bl: &BinaryLedger,
+    target_hash: &[u8],
+    binary: bool,
+) -> Result<Option<Value>, String> {
+    let close_time = if bl.header.len() == 118 {
+        u32::from_be_bytes(bl.header[112..116].try_into().unwrap())
+    } else {
+        0
+    };
+    for (tx_b, meta_b) in &bl.txs {
+        let txh = sha512_half_prefixed(b"TXN\0", tx_b);
+        if txh.as_slice() == target_hash {
+            let txh_hex = hex::encode_upper(txh);
+            if binary {
+                return Ok(Some(json!({
+                    "status": "success",
+                    "hash": txh_hex,
+                    "ledger_index": bl.seq,
+                    "date": close_time,
+                    "tx": hex::encode_upper(tx_b),
+                    "meta": hex::encode_upper(meta_b),
+                    "validated": true,
+                    "lakehouse": true,
+                })));
+            }
+            let mut tx_j = decode_stobject(tx_b)
+                .and_then(|o| stobject_to_json(&o))
+                .map_err(|e| e.to_string())?;
+            let meta_j = decode_stobject(meta_b)
+                .and_then(|o| stobject_to_json(&o))
+                .map_err(|e| e.to_string())?;
+            if let Some(m) = tx_j.as_object_mut() {
+                m.insert("status".to_owned(), Value::String("success".to_owned()));
+                m.insert("hash".to_owned(), Value::String(txh_hex));
+                m.insert("ledger_index".to_owned(), json!(bl.seq));
+                m.insert("inLedger".to_owned(), json!(bl.seq));
+                m.insert("date".to_owned(), json!(close_time));
+                m.insert("meta".to_owned(), meta_j);
+                m.insert("validated".to_owned(), Value::Bool(true));
+                m.insert("lakehouse".to_owned(), Value::Bool(true));
+            }
+            return Ok(Some(tx_j));
+        }
+    }
+    Ok(None)
+}
+
+fn collect_accounts_stobject(obj: &STObject, out: &mut BTreeSet<[u8; 20]>) {
+    for (_, val) in obj.iter() {
+        match val {
+            STValue::Account(Some(acc)) => {
+                out.insert(*acc.as_bytes());
+            }
+            STValue::Object(inner) => collect_accounts_stobject(inner, out),
+            STValue::Array(arr) => {
+                for (_, item) in arr.iter() {
+                    collect_accounts_stobject(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_account_txs_from_ledger(
+    bl: &BinaryLedger,
+    acct_bytes: [u8; 20],
+    binary: bool,
+) -> Result<Vec<Value>, String> {
+    let close_time = if bl.header.len() == 118 {
+        u32::from_be_bytes(bl.header[112..116].try_into().unwrap())
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    for (tx_b, meta_b) in &bl.txs {
+        let mut seen = BTreeSet::new();
+        let tx_obj = decode_stobject(tx_b).ok();
+        let meta_obj = decode_stobject(meta_b).ok();
+        if let Some(o) = &tx_obj {
+            collect_accounts_stobject(o, &mut seen);
+        }
+        if let Some(o) = &meta_obj {
+            collect_accounts_stobject(o, &mut seen);
+        }
+        if !seen.contains(&acct_bytes) {
+            continue;
+        }
+        let txh = hex::encode_upper(sha512_half_prefixed(b"TXN\0", tx_b));
+        if binary {
+            out.push(json!({
+                "tx_blob": hex::encode_upper(tx_b),
+                "meta": hex::encode_upper(meta_b),
+                "validated": true,
+            }));
+        } else {
+            let mut tx_j = tx_obj
+                .as_ref()
+                .and_then(|o| stobject_to_json(o).ok())
+                .unwrap_or_else(|| json!({}));
+            let meta_j = meta_obj
+                .as_ref()
+                .and_then(|o| stobject_to_json(o).ok())
+                .unwrap_or_else(|| json!({}));
+            if let Some(m) = tx_j.as_object_mut() {
+                m.insert("hash".to_owned(), Value::String(txh));
+                m.insert("ledger_index".to_owned(), json!(bl.seq));
+                m.insert("inLedger".to_owned(), json!(bl.seq));
+                m.insert("date".to_owned(), json!(close_time));
+            }
+            out.push(json!({
+                "meta": meta_j,
+                "tx": tx_j,
+                "validated": true,
+            }));
+        }
+    }
+    Ok(out)
+}
+
+fn find_tx_prefix_in_shard(comp: &[u8], target_p8: [u8; 8]) -> Result<Vec<u32>, String> {
+    let raw = zstd::decode_all(Cursor::new(comp)).map_err(|e| e.to_string())?;
+    if raw.len() < 12 || &raw[0..8] != b"CHALTXFP" {
+        return Err("invalid CHALTXFP shard".into());
+    }
+    let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    if raw.len() < 12 + count * 12 {
+        return Err("truncated CHALTXFP shard".into());
+    }
+    // Binary search on sorted 8-byte prefix entries (each 12 bytes: [8B p8][4B le seq])
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = 12 + mid * 12;
+        if raw[off..off + 8] < target_p8[..] {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut out = Vec::new();
+    while lo < count {
+        let off = 12 + lo * 12;
+        if &raw[off..off + 8] != &target_p8[..] {
+            break;
+        }
+        out.push(u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap()));
+        lo += 1;
+    }
+    Ok(out)
+}
+
+fn find_account_bitmap_in_shard(
+    comp: &[u8],
+    acct_bytes: [u8; 20],
+) -> Result<Option<RoaringBitmap>, String> {
+    let raw = zstd::decode_all(Cursor::new(comp)).map_err(|e| e.to_string())?;
+    if raw.len() < 12 || &raw[0..8] != b"CHALROAR" {
+        return Err("invalid CHALROAR shard".into());
+    }
+    let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let mut pos = 12usize;
+    for _ in 0..count {
+        if pos + 24 > raw.len() {
+            break;
+        }
+        let key = &raw[pos..pos + 20];
+        let blen = u32::from_le_bytes(raw[pos + 20..pos + 24].try_into().unwrap()) as usize;
+        pos += 24;
+        if pos + blen > raw.len() {
+            break;
+        }
+        if key == acct_bytes {
+            let bm = RoaringBitmap::deserialize_from(&raw[pos..pos + blen])
+                .map_err(|e| e.to_string())?;
+            return Ok(Some(bm));
+        }
+        if key > acct_bytes.as_slice() {
+            break;
+        }
+        pos += blen;
+    }
+    Ok(None)
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("hmac key");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn sign_v4(secret_key: &str, date_stamp: &str, string_to_sign: &str) -> String {
+    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, b"auto");
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()))
+}
+
+fn format_amz_time(secs: u64) -> (String, String) {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    // Civil date from Unix days (Howard Hinnant algorithm)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let date_stamp = format!("{y:04}{m:02}{d:02}");
+    let amz_date = format!("{date_stamp}T{hh:02}{mm:02}{ss:02}Z");
+    (date_stamp, amz_date)
+}

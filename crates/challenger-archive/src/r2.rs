@@ -27,7 +27,7 @@ impl R2Client {
     pub fn new(endpoint: String, bucket: String, access_key: String, secret_key: String) -> Self {
         Self {
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
+                .timeout(std::time::Duration::from_secs(300))
                 .build()
                 .expect("reqwest client"),
             endpoint: endpoint.trim_end_matches('/').to_owned(),
