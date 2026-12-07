@@ -422,8 +422,46 @@ fn amm_create_disabled_and_unfunded_and_reserve() {
         TER::TecUnfundedAmm
     );
 
-    // Alice has 20 XRP, 1 trustline (reserve = 10 + 2 = 12 XRP, after 2 XRP fee = 18 XRP,
-    // after 1 more LP trustline = 14 XRP reserve, only 4 XRP liquid): depositing 5 XRP -> tecINSUF_RESERVE_LINE
+    // Alice has ~18 XRP, 1 trustline (reserve with +1 LP trustline = 14 XRP, so xrpLiquid(1) = ~4 XRP > 0).
+    // Depositing 5 XRP (> xrpLiquid(1), even though < xrpLiquid(0)) -> tecUNFUNDED_AMM (matches rippled).
+    let mut low_xrp = base_tx(
+        TransactionType::AMMCreate,
+        alice,
+        next_seq(&view, &alice),
+        inc,
+    );
+    low_xrp
+        .set_amount(sf::AMOUNT, STAmount::xrp(5 * XRP).unwrap())
+        .unwrap();
+    low_xrp
+        .set_amount(sf::AMOUNT2, STAmount::iou(500, 0, usd, gw).unwrap())
+        .unwrap();
+    low_xrp.set_u16(sf::TRADING_FEE, 100).unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(low_xrp, &alice_pk, &alice_sk)).ter,
+        TER::TecUnfundedAmm
+    );
+
+    // Spend 2 XRP more so Alice has ~14 XRP - 20 drops <= 14 XRP reserve (+1 LP trustline):
+    // xrpLiquid(1) == 0 -> tecINSUF_RESERVE_LINE.
+    let mut drain = base_tx(
+        TransactionType::AMMCreate,
+        alice,
+        next_seq(&view, &alice),
+        inc,
+    );
+    drain
+        .set_amount(sf::AMOUNT, STAmount::xrp(5 * XRP).unwrap())
+        .unwrap();
+    drain
+        .set_amount(sf::AMOUNT2, STAmount::iou(500, 0, usd, gw).unwrap())
+        .unwrap();
+    drain.set_u16(sf::TRADING_FEE, 100).unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(drain, &alice_pk, &alice_sk)).ter,
+        TER::TecUnfundedAmm
+    );
+
     let mut low_res = base_tx(
         TransactionType::AMMCreate,
         alice,
@@ -431,7 +469,7 @@ fn amm_create_disabled_and_unfunded_and_reserve() {
         inc,
     );
     low_res
-        .set_amount(sf::AMOUNT, STAmount::xrp(5 * XRP).unwrap())
+        .set_amount(sf::AMOUNT, STAmount::xrp(XRP).unwrap())
         .unwrap();
     low_res
         .set_amount(sf::AMOUNT2, STAmount::iou(500, 0, usd, gw).unwrap())

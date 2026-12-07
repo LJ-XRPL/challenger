@@ -69,8 +69,11 @@ impl Transactor for AMMCreate {
             Err(_) => return TER::TefInternal,
         }
 
-        // Verify reserve for new LP trustline (+1 OwnerCount)
-        let Ok(Some(acct_sle)) = read_account(ctx.view, &account) else {
+        // Verify reserve for new LP trustline (+1 OwnerCount), matching
+        // `rippled` `AMMCreate::preclaim`:
+        //   if (xrpBalance <= beast::kZero) return tecINSUF_RESERVE_LINE;
+        //   if (isXRP(amount) && xrpBalance < amount) return tecUNFUNDED_AMM;
+        let Ok(Some(_)) = read_account(ctx.view, &account) else {
             return TER::TerNoAccount;
         };
         let mut xrp_needed = 0u64;
@@ -83,22 +86,11 @@ impl Transactor for AMMCreate {
         let Ok(liq_after_line) = xrp_liquid(ctx.view, &account, 1) else {
             return TER::TefInternal;
         };
-        if liq_after_line == 0 && xrp_needed == 0 {
-            let bal_drops = acct_sle
-                .get_amount(&sf::BALANCE)
-                .map_or(0u64, |a| a.mantissa());
-            if bal_drops < account_reserve_read(ctx.view, &acct_sle, 1) {
-                return TER::TecInsufReserveLine;
-            }
+        if liq_after_line == 0 {
+            return TER::TecInsufReserveLine;
         }
         if liq_after_line < xrp_needed {
-            let Ok(liq_0) = xrp_liquid(ctx.view, &account, 0) else {
-                return TER::TefInternal;
-            };
-            if liq_0 < xrp_needed {
-                return TER::TecUnfundedAmm;
-            }
-            return TER::TecInsufReserveLine;
+            return TER::TecUnfundedAmm;
         }
 
         for (issue, amt) in [(&a1, &amt1), (&a2, &amt2)] {
