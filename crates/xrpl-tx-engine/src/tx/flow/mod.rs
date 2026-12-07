@@ -1239,15 +1239,10 @@ pub fn flow(
         }
     }
 
-    if saved_outs.is_empty() || saved_ins.is_empty() {
-        return Ok(FlowOutput {
-            ter: TER::TecPathDry,
-            actual_in: zero_in,
-            actual_out: zero_out,
-            removable_offers: ofrs_to_rm_on_fail,
-        });
-    }
-
+    // Match `rippled` (`StrandFlow.h`): empty `saved_outs` / `saved_ins` sum to zero
+    // rather than short-circuiting to `tecPATH_DRY`. A non-partial payment (or
+    // FillOrKill offer) that delivers zero returns `tecPATH_PARTIAL`, while a
+    // `tfPartialPayment` that delivers zero returns `tecPATH_DRY`.
     let Ok(raw_actual_out) = sum_amounts(&saved_outs, zero_out) else {
         return Ok(FlowOutput {
             ter: TER::TecPathDry,
@@ -1532,5 +1527,81 @@ mod tests {
         let view_post = build_view(true);
         assert!(check_require_auth_iou(&view_post, &issue, &pseudo).unwrap());
         assert!(!check_require_auth_iou(&view_post, &issue, &normal).unwrap());
+    }
+
+    #[test]
+    fn dry_book_returns_tec_path_partial_unless_partial_payment() {
+        use crate::amendments::Rules;
+        use crate::fees::FeeSettings;
+        use crate::flags::ApplyFlags;
+        use crate::helpers::create_account_root;
+        use crate::view::{OpenView, Sandbox};
+
+        let src = AccountId([0x01; 20]);
+        let dst = AccountId([0x02; 20]);
+        let issuer = AccountId([0x03; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+        for acct in [src, dst, issuer] {
+            let sle = create_account_root(acct, 10_000_000, 1).unwrap();
+            view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+        }
+        // Trustline between dst (low) and issuer (high) with limit 1000 USD, empty XRP/USD book.
+        let mut rs = STObject::new();
+        rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs.set_u32(sf::FLAGS, 0).unwrap();
+        rs.set_amount(sf::BALANCE, STAmount::iou(0, 0, usd, AccountId::NO_ACCOUNT).unwrap())
+            .unwrap();
+        rs.set_amount(sf::LOW_LIMIT, STAmount::iou(1000, 0, usd, dst).unwrap())
+            .unwrap();
+        rs.set_amount(sf::HIGH_LIMIT, STAmount::iou(0, 0, usd, issuer).unwrap())
+            .unwrap();
+        view.raw_insert(Keylet::ripple_state(&dst, &issuer, &usd).key, &rs)
+            .unwrap();
+
+        let deliver = STAmount::iou(100, 0, usd, issuer).unwrap();
+        let send_max = STAmount::xrp(1_310_000).unwrap();
+
+        // Non-partial payment against an empty book -> tecPATH_PARTIAL (mainnet#108815962/tx032).
+        let base_full = Sandbox::new(&view, ApplyFlags::NONE);
+        let mut sb_full = PaymentSandbox::new(&base_full);
+        let out_full = flow(
+            &mut sb_full,
+            deliver,
+            src,
+            dst,
+            None,
+            true,
+            false,
+            false,
+            OfferCrossing::No,
+            None,
+            Some(send_max),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out_full.ter, TER::TecPathPartial);
+
+        // Partial payment against an empty book -> tecPATH_DRY.
+        let base_partial = Sandbox::new(&view, ApplyFlags::NONE);
+        let mut sb_partial = PaymentSandbox::new(&base_partial);
+        let out_partial = flow(
+            &mut sb_partial,
+            deliver,
+            src,
+            dst,
+            None,
+            true,
+            true,
+            false,
+            OfferCrossing::No,
+            None,
+            Some(send_max),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out_partial.ter, TER::TecPathDry);
     }
 }

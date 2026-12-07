@@ -3303,10 +3303,11 @@ fn insert_credential(
 }
 
 #[test]
-fn empty_orderbook_cross_currency_payment_returns_tec_path_dry() {
-    // Regression test for Challenger Bug #1 (P03h):
-    // Payment(src -> dst, Amount = 10 EUR/gw, SendMax = 50 XRP) on an empty XRP -> EUR/gw
-    // orderbook MUST return `TER::TecPathDry` (not `TER::TecPathPartial`).
+fn empty_orderbook_cross_currency_payment_returns_tec_path_partial_and_dry_for_partial() {
+    // Match `rippled` (`StrandFlow.h`):
+    // - Non-partial Payment(src -> dst, Amount = 10 EUR/gw, SendMax = 50 XRP) on an empty
+    //   XRP -> EUR/gw orderbook returns `TER::TecPathPartial` (mainnet#108815962/tx032).
+    // - With `TF_PARTIAL_PAYMENT` on an empty book, returns `TER::TecPathDry`.
     let (apk, ask, alice) = keypair(80, KeyType::Ed25519);
     let (bpk, bsk, bob) = keypair(81, KeyType::Secp256k1);
     let (gpk, gsk, gw) = keypair(82, KeyType::Ed25519);
@@ -3343,11 +3344,11 @@ fn empty_orderbook_cross_currency_payment_returns_tec_path_dry() {
     pay.set_amount(sf::SEND_MAX, STAmount::xrp(50 * XRP).unwrap())
         .unwrap();
     let res = apply_signed(&mut view, pay, &apk, &ask, ApplyFlags::NONE);
-    assert_eq!(res.ter, TER::TecPathDry);
+    assert_eq!(res.ter, TER::TecPathPartial);
     assert!(res.applied);
     a_seq += 1;
 
-    // Also with TF_PARTIAL_PAYMENT on an empty book -> TecPathDry.
+    // With TF_PARTIAL_PAYMENT on an empty book -> TecPathDry.
     let mut pay_partial = payment_tx(alice, a_seq, bob, iou(10, 0, eur(), gw), TF_PARTIAL_PAYMENT);
     pay_partial
         .set_amount(sf::SEND_MAX, STAmount::xrp(50 * XRP).unwrap())
