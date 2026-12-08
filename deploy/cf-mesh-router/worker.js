@@ -10,7 +10,7 @@ const MANIFEST_TTL_MS = 15_000;
 const EWMA_ALPHA = 0.25;
 const SGD_LR = 0.05;
 const L2_DECAY = 0.002;
-const UCB_ALPHA = 0.35;
+const UCB_ALPHA = 0.04;
 
 // Approximate geographic centroids for named regions when lat/lon aren't explicitly provided.
 const REGION_COORDS = {
@@ -30,7 +30,7 @@ const REGION_COORDS = {
 
 // Safety-net core relays used if /network.json is temporarily unreachable.
 const FALLBACK_NODES = [
-  { id: "eu-relayer", url: "https://light.lukejudges.com", region: "eu-central", tier: "free", kind: "relay", healthy: true, peers: 10, clients: 0, latest_ledger_seq: 0, lat: 50.11, lon: 8.68 },
+  { id: "eu-relayer", url: "https://eu-origin.light.lukejudges.com", region: "eu-central", tier: "free", kind: "relay", healthy: true, peers: 10, clients: 0, latest_ledger_seq: 0, lat: 50.11, lon: 8.68 },
   { id: "us-east-relayer", url: "https://us-east.light.lukejudges.com", region: "us-east", tier: "free", kind: "relay", healthy: true, peers: 10, clients: 0, latest_ledger_seq: 0, lat: 39.04, lon: -77.49 },
   { id: "us-west-relayer", url: "https://us-west.light.lukejudges.com", region: "us-west", tier: "free", kind: "relay", healthy: true, peers: 10, clients: 0, latest_ledger_seq: 0, lat: 45.52, lon: -122.68 },
   { id: "apac-relayer", url: "https://apac.light.lukejudges.com", region: "apac", tier: "free", kind: "relay", healthy: true, peers: 10, clients: 0, latest_ledger_seq: 0, lat: 1.35, lon: 103.82 },
@@ -43,7 +43,7 @@ let cachedAt = 0;
 let manifestInFlight = null;
 
 // [bias, normGeoDist, normRttEwma, normLag, errEwma, loadRatio]
-const banditWeights = [0.25, -0.70, -0.55, -0.80, -1.20, -0.20];
+const banditWeights = [0.25, -1.40, -0.55, -0.80, -1.20, -0.20];
 const relayStats = new Map();
 
 function clamp(v, lo, hi) {
@@ -656,8 +656,16 @@ export default {
           const li = p?.ledger_index;
           const isNumericHistorical =
             typeof li === "number" && Number.isInteger(li) && li >= 32570 && li < 1_000_000_000;
+          const isBoundedAccountTx =
+            method === "account_tx" &&
+            typeof p?.ledger_index_min === "number" &&
+            typeof p?.ledger_index_max === "number" &&
+            p.ledger_index_min >= 32570 &&
+            p.ledger_index_max >= p.ledger_index_min &&
+            p.ledger_index_max < 1_000_000_000;
           const isImmutableRpc =
             (method === "tx" && typeof p?.transaction === "string" && /^[0-9a-fA-F]{64}$/.test(p.transaction)) ||
+            isBoundedAccountTx ||
             (isNumericHistorical &&
               (method === "account_info" ||
                 method === "account_lines" ||

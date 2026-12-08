@@ -224,6 +224,11 @@ fn is_local_or_bound_host(raw_host: &str, bound_ip: IpAddr) -> bool {
     {
         return true;
     }
+    if let Ok(extra) = std::env::var("CHALLENGER_RPC_ALLOWED_HOSTS") {
+        if extra.split(',').any(|h| h.trim().eq_ignore_ascii_case(host)) {
+            return true;
+        }
+    }
     if !bound_ip.is_unspecified() {
         let unbracketed = host
             .strip_prefix('[')

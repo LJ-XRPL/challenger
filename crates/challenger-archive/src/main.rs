@@ -631,7 +631,9 @@ async fn main() -> Result<(), String> {
     );
 
     for base in bases {
-        let pack_key = if cfg.binary_mode {
+        let pack_key = if cfg.dict_path.is_some() {
+            format!("ledgers_v3/{base:09}.cpack")
+        } else if cfg.binary_mode {
             format!("ledgers_v2/{base:09}.cpack")
         } else {
             format!("ledgers/{base:09}.pack")
@@ -701,7 +703,11 @@ async fn main() -> Result<(), String> {
         let accounts_count = if cfg.binary_mode {
             let roar_raw = encode_roaring_account_index(&roar_idx)?;
             let roar_zst = zstd::encode_all(roar_raw.as_slice(), cfg.zstd_level).map_err(|e| e.to_string())?;
-            let idx_key = format!("acct_idx_v2/{base:09}.roar.zst");
+            let idx_key = if cfg.dict_path.is_some() {
+                format!("acct_idx_v3/{base:09}.roar.zst")
+            } else {
+                format!("acct_idx_v2/{base:09}.roar.zst")
+            };
             store.put(&idx_key, roar_zst, "application/zstd").await?;
             roar_idx.len()
         } else {

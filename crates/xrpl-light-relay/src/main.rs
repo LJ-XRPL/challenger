@@ -174,6 +174,7 @@ struct CliConfig {
     trust_cf_headers: bool,
     edge_secret: Option<String>,
     rpc_fallbacks: Vec<String>,
+    has_own_rpc_hub: bool,
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -379,6 +380,7 @@ where
             .collect();
     }
 
+    let has_own_rpc_hub = !rpc_fallbacks.is_empty();
     if rpc_fallbacks.is_empty() {
         rpc_fallbacks = match network {
             Network::Mainnet => vec![
@@ -408,6 +410,7 @@ where
         trust_cf_headers,
         edge_secret,
         rpc_fallbacks,
+        has_own_rpc_hub,
     })
 }
 
@@ -1028,7 +1031,7 @@ impl AppState {
     }
 
     async fn check_submit_rate_limit(&self, ip: IpAddr) -> bool {
-        let ok = check_rate_limit(&self.submit_rate_limits, ip, 10, Duration::from_secs(60)).await;
+        let ok = check_rate_limit(&self.submit_rate_limits, ip, 60, Duration::from_secs(60)).await;
         if !ok {
             self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         }
@@ -1397,11 +1400,35 @@ async fn main() {
     if state.lakehouse.is_some() {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
+            let mut footers_warmed = false;
             loop {
                 if let Some(ref lh) = st.lakehouse {
                     let n = lh.prewarm_state_indexes().await;
                     if n > 0 {
                         info!(checkpoints = n, "pre-warmed CHALSTATE v1 block indexes in RAM");
+                    }
+                    if !footers_warmed {
+                        if lh.prewarm_dict().await {
+                            info!("pre-warmed CHALPACK v3 zstd dictionary in RAM");
+                        }
+                        let txh = lh.prewarm_tx_global_headers().await;
+                        if txh > 0 {
+                            info!(shards = txh, "pre-warmed CHALTXG1 global tx headers in RAM");
+                        }
+                        // Wait briefly for first tip sequence, then pre-warm 200 recent 12 KB
+                        // pack footers (~2.4 MB RAM, covers last 200,000 ledgers in 1 R2 hop).
+                        for _ in 0..15 {
+                            let tip = st.latest_ledger_seq.load(Ordering::Relaxed) as u32;
+                            if tip > 32_000 {
+                                let fw = lh.prewarm_recent_footers(tip, 200).await;
+                                if fw > 0 {
+                                    info!(packs = fw, "pre-warmed recent CHALPACK v3 footers in RAM");
+                                    footers_warmed = true;
+                                }
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -1884,7 +1911,7 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                     }
                 }
                 PeerMessage::Manifests(manifests) => {
-                    for m in manifests.list {
+                    for m in manifests.list.into_iter().take(32) {
                         let accepted = {
                             let mut ev = state.edge_verifier.write().await;
                             ev.unl_count() > 0 && ev.ingest_manifest_bytes(&m.stobject)
@@ -3427,6 +3454,13 @@ async fn handle_rippled_rpc(
             let Some(tx_blob) = req.get("tx_blob").and_then(|t| t.as_str()) else {
                 return err("invalidParams", "missing 'tx_blob'");
             };
+            // When an operator explicitly configured their own local Challenger/rippled hub
+            // (`--rpc-fallback`), submit to it so the caller gets the genuine XRPL `engine_result`
+            // (e.g. tefPAST_SEQ, tesSUCCESS, tecUNFUNDED_PAYMENT). Standalone relays without their
+            // own hub broadcast directly over XRPL P2P instead of proxying to third-party RPCs.
+            if state.config.has_own_rpc_hub {
+                return proxy_rippled_rpc(state, "submit", &req, &id).await;
+            }
             match handle_submit_tx(state, "rpc-submit".to_owned(), tx_blob.to_owned()).await {
                 ServerMsg::SubmitRes {
                     tx_hash,
@@ -3616,15 +3650,13 @@ async fn proxy_rippled_rpc(
                 }
             }
         } else if cmd == "ledger_entry" {
-            if let (Some(idx_hex), Some(seq)) = (
-                ws_req.get("index").and_then(|v| v.as_str()),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
-            ) {
+            if let Some(seq) = ws_req
+                .get("ledger_index")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .map(|n| n as u32)
+            {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    if let Ok(Some(res)) = lh.handle_ledger_entry_rpc(idx_hex, seq, tip_seq).await {
+                    if let Ok(Some(res)) = lh.handle_ledger_entry_rpc_req(ws_req, seq, tip_seq).await {
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -3710,6 +3742,166 @@ async fn proxy_rippled_rpc(
                     }
                 }
             }
+        } else if cmd == "ledger_data" {
+            if let Some(seq) = ws_req
+                .get("ledger_index")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .map(|n| n as u32)
+            {
+                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
+                    let marker = ws_req.get("marker").and_then(|v| v.as_str());
+                    let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if let Ok(Some(res)) = lh
+                        .handle_ledger_data_rpc(seq, limit, marker, binary, tip_seq)
+                        .await
+                    {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": res,
+                            }),
+                            RpcBackend::Lakehouse,
+                        );
+                    }
+                }
+            }
+        } else if cmd == "account_channels" {
+            if let (Some(acct), Some(seq)) = (
+                ws_req.get("account").and_then(|v| v.as_str()),
+                ws_req
+                    .get("ledger_index")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .map(|n| n as u32),
+            ) {
+                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                    let dest = ws_req.get("destination_account").and_then(|v| v.as_str());
+                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    if let Ok(Some(res)) = lh
+                        .handle_account_channels_rpc(acct, dest, seq, limit, tip_seq)
+                        .await
+                    {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": res,
+                            }),
+                            RpcBackend::Lakehouse,
+                        );
+                    }
+                }
+            }
+        } else if cmd == "account_currencies" {
+            if let (Some(acct), Some(seq)) = (
+                ws_req.get("account").and_then(|v| v.as_str()),
+                ws_req
+                    .get("ledger_index")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .map(|n| n as u32),
+            ) {
+                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                    if let Ok(Some(res)) = lh.handle_account_currencies_rpc(acct, seq, tip_seq).await {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": res,
+                            }),
+                            RpcBackend::Lakehouse,
+                        );
+                    }
+                }
+            }
+        } else if cmd == "account_nfts" {
+            if let (Some(acct), Some(seq)) = (
+                ws_req.get("account").and_then(|v| v.as_str()),
+                ws_req
+                    .get("ledger_index")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .map(|n| n as u32),
+            ) {
+                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    if let Ok(Some(res)) = lh.handle_account_nfts_rpc(acct, seq, limit, tip_seq).await {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": res,
+                            }),
+                            RpcBackend::Lakehouse,
+                        );
+                    }
+                }
+            }
+        } else if cmd == "gateway_balances" {
+            if let (Some(acct), Some(seq)) = (
+                ws_req.get("account").and_then(|v| v.as_str()),
+                ws_req
+                    .get("ledger_index")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .map(|n| n as u32),
+            ) {
+                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                    let mut hws: Vec<String> = Vec::new();
+                    if let Some(s) = ws_req.get("hotwallet").and_then(|v| v.as_str()) {
+                        hws.push(s.to_owned());
+                    } else if let Some(arr) = ws_req.get("hotwallet").and_then(|v| v.as_array()) {
+                        for x in arr {
+                            if let Some(s) = x.as_str() {
+                                hws.push(s.to_owned());
+                            }
+                        }
+                    }
+                    if let Ok(Some(res)) = lh
+                        .handle_gateway_balances_rpc(acct, &hws, seq, tip_seq)
+                        .await
+                    {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": res,
+                            }),
+                            RpcBackend::Lakehouse,
+                        );
+                    }
+                }
+            }
+        } else if cmd == "book_offers" {
+            if let (Some(tg), Some(tp), Some(seq)) = (
+                ws_req.get("taker_gets"),
+                ws_req.get("taker_pays"),
+                ws_req
+                    .get("ledger_index")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .map(|n| n as u32),
+            ) {
+                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
+                    if let Ok(Some(res)) = lh
+                        .handle_book_offers_rpc(tg, tp, seq, limit, tip_seq)
+                        .await
+                    {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": res,
+                            }),
+                            RpcBackend::Lakehouse,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -3725,6 +3917,122 @@ async fn proxy_rippled_rpc(
         "method": cmd,
         "params": [serde_json::Value::Object(param_obj)],
     });
+
+    // 0) Fast-path Lakehouse RAM cache & clearly-historical ledgers BEFORE touching the live hub.
+    // Avoids a wasted ~90ms hub `txnNotFound` / `lgrNotFound` round-trip on cached or old history.
+    if let Some(lh) = &state.lakehouse {
+        if matches!(cmd, "tx" | "transaction_entry") {
+            if let Some(txh) = ws_req
+                .get("transaction")
+                .or_else(|| ws_req.get("tx_hash"))
+                .and_then(|v| v.as_str())
+            {
+                let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(res) = lh.get_cached_tx(txh, binary).await {
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "status": "success",
+                            "type": "response",
+                            "result": res,
+                        }),
+                        RpcBackend::Lakehouse,
+                    );
+                }
+                // Race live hub vs sovereign Lakehouse `tx_global` in parallel so historical
+                // `tx` lookups never wait ~90ms for the hub to return `txnNotFound` first.
+                let min_l = ws_req.get("min_ledger").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let max_l = ws_req
+                    .get("max_ledger")
+                    .or_else(|| ws_req.get("ledger_index"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32);
+                let hub_fut = async {
+                    for url in &state.config.rpc_fallbacks {
+                        if let Ok(resp) = state.rpc_http.post(url).json(&http_body).send().await {
+                            if resp.status().is_success() {
+                                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                                    if let Some(result) = v.get("result") {
+                                        let status = result.get("status").and_then(|s| s.as_str()).unwrap_or("success");
+                                        if status != "error" {
+                                            return Some(result.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
+                };
+                let lh_fut = lh.handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary);
+                tokio::pin!(hub_fut);
+                tokio::pin!(lh_fut);
+                let mut hub_done = false;
+                let mut lh_done = false;
+                while !hub_done || !lh_done {
+                    tokio::select! {
+                        h = &mut hub_fut, if !hub_done => {
+                            hub_done = true;
+                            if let Some(res) = h {
+                                return (
+                                    serde_json::json!({
+                                        "id": id,
+                                        "status": "success",
+                                        "type": "response",
+                                        "result": res,
+                                    }),
+                                    RpcBackend::Hub,
+                                );
+                            }
+                        }
+                        l = &mut lh_fut, if !lh_done => {
+                            lh_done = true;
+                            if let Some(res) = l {
+                                return (
+                                    serde_json::json!({
+                                        "id": id,
+                                        "status": "success",
+                                        "type": "response",
+                                        "result": res,
+                                    }),
+                                    RpcBackend::Lakehouse,
+                                );
+                            }
+                        }
+                    }
+                }
+                return (
+                    serde_json::json!({
+                        "id": id,
+                        "status": "error",
+                        "error": "txnNotFound",
+                        "error_message": "Transaction not found.",
+                    }),
+                    RpcBackend::Lakehouse,
+                );
+            }
+        } else if cmd == "ledger" {
+            if let Some(seq) = ws_req
+                .get("ledger_index")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .map(|n| n as u32)
+            {
+                if tip_seq > 2000 && seq < tip_seq - 2000 {
+                    if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": res,
+                            }),
+                            RpcBackend::Lakehouse,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     let mut last_err = "all upstream RPC fallbacks failed".to_owned();
     let mut hub_error_resp: Option<serde_json::Value> = None;
