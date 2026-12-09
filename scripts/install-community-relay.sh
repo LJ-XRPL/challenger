@@ -74,6 +74,7 @@ NATIVE_BIN_DIR="${HOME}/.local/bin"
 NATIVE_PID_FILE="${NATIVE_DIR}/relay.pid"
 NATIVE_LOG_FILE="${NATIVE_DIR}/relay.log"
 NATIVE_PORT_FILE="${NATIVE_DIR}/relay.port"
+IDENTITY_KEY_FILE="${NATIVE_DIR}/node_identity.pem"
 NATIVE_PLIST="${HOME}/Library/LaunchAgents/com.challenger.relay.plist"
 NATIVE_USER_UNIT="${HOME}/.config/systemd/user/challenger-relay.service"
 NATIVE_SYS_UNIT="/etc/systemd/system/challenger-relay.service"
@@ -728,13 +729,70 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 
-PAYLOAD="{\"url\":\"${TUNNEL_URL}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\"}"
+ensure_node_identity() {
+  mkdir -p "$NATIVE_DIR"
+  chmod 700 "$NATIVE_DIR" 2>/dev/null || true
+  if [ ! -f "$IDENTITY_KEY_FILE" ]; then
+    if command -v openssl >/dev/null 2>&1 && openssl genpkey -algorithm ED25519 -out "$IDENTITY_KEY_FILE" >/dev/null 2>&1; then
+      chmod 600 "$IDENTITY_KEY_FILE" 2>/dev/null || true
+    elif [ "$HAS_DOCKER" = "1" ]; then
+      docker run --rm -v "${NATIVE_DIR}:/keys" alpine:3.20 sh -c \
+        'apk add --no-cache openssl >/dev/null 2>&1 && openssl genpkey -algorithm ED25519 -out /keys/node_identity.pem >/dev/null 2>&1' >/dev/null 2>&1 || true
+      [ -f "$IDENTITY_KEY_FILE" ] && chmod 600 "$IDENTITY_KEY_FILE" 2>/dev/null || true
+    fi
+  fi
+}
+
+build_register_payload() {
+  local url="$1"
+  local ts pk="" sig="" tmp_msg=""
+  ts=$(date -u +%s)
+  if [ -f "$IDENTITY_KEY_FILE" ] && command -v openssl >/dev/null 2>&1; then
+    pk=$(openssl pkey -in "$IDENTITY_KEY_FILE" -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -v -tx1 | tr -d ' \n' || true)
+    tmp_msg=$(mktemp 2>/dev/null || echo "/tmp/challenger_hb_$$")
+    printf 'challenger-mesh-v1:%s:%s' "$url" "$ts" > "$tmp_msg"
+    sig=$(openssl pkeyutl -sign -inkey "$IDENTITY_KEY_FILE" -rawin -in "$tmp_msg" 2>/dev/null | od -An -v -tx1 | tr -d ' \n' || true)
+    rm -f "$tmp_msg"
+  fi
+  if [ "${#pk}" = "64" ] && [ "${#sig}" = "128" ]; then
+    printf '{"url":"%s","region":"%s","label":"%s","node_pubkey":"%s","timestamp":%s,"signature":"%s"}' \
+      "$url" "$REGION" "$LABEL" "$pk" "$ts" "$sig"
+  else
+    printf '{"url":"%s","region":"%s","label":"%s"}' "$url" "$REGION" "$LABEL"
+  fi
+}
+
+ensure_node_identity
+if [ -f "$IDENTITY_KEY_FILE" ]; then
+  echo "  Persistent Ed25519 node identity: ${IDENTITY_KEY_FILE}"
+fi
+
+PAYLOAD=$(build_register_payload "$TUNNEL_URL")
 FIRST_RESP=$(curl -sS --max-time 8 -X POST "$REGISTER_URL" \
   -H "Content-Type: application/json" \
   -d "$PAYLOAD" 2>&1 || true)
 echo "  Initial register -> ${FIRST_RESP}"
 
-# Static self-healing heartbeat script (all user values passed via -e env vars — zero injection).
+# Static self-healing signed heartbeat script (all user values passed via -e env vars — zero injection).
+HB_SIGNED_SCRIPT='apk add --no-cache curl openssl >/dev/null 2>&1 || true
+PK=$(openssl pkey -in /run/node_identity.pem -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -v -tx1 | tr -d " \n")
+while true; do
+  HOST=$(curl -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n "s/.*\"hostname\":\"\([^\"]*\)\".*/\1/p")
+  if [ -n "$HOST" ]; then
+    URL="https://${HOST}"
+    TS=$(date -u +%s)
+    printf "challenger-mesh-v1:%s:%s" "$URL" "$TS" > /tmp/hb_msg
+    SIG=$(openssl pkeyutl -sign -inkey /run/node_identity.pem -rawin -in /tmp/hb_msg 2>/dev/null | od -An -v -tx1 | tr -d " \n")
+    if [ "${#PK}" = "64" ] && [ "${#SIG}" = "128" ]; then
+      BODY="{\"url\":\"${URL}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\",\"node_pubkey\":\"${PK}\",\"timestamp\":${TS},\"signature\":\"${SIG}\"}"
+    else
+      BODY="{\"url\":\"${URL}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\"}"
+    fi
+    curl -sS --max-time 8 -X POST "$REGISTER_URL" -H "Content-Type: application/json" -d "$BODY" >/dev/null 2>&1 || true
+  fi
+  sleep 45
+done'
+
 HB_SCRIPT='while true; do
   HOST=$(curl -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n "s/.*\"hostname\":\"\([^\"]*\)\".*/\1/p")
   if [ -n "$HOST" ]; then
@@ -746,17 +804,32 @@ HB_SCRIPT='while true; do
 done'
 
 if [ "$DAEMON" = "1" ]; then
-  docker run -d \
-    --restart unless-stopped \
-    --name "$HB_CTR" \
-    --network "$NET" \
-    -e "TUNNEL_CTR=${TUNNEL_CTR}" \
-    -e "REGISTER_URL=${REGISTER_URL}" \
-    -e "REGION=${REGION}" \
-    -e "LABEL=${LABEL}" \
-    --entrypoint /bin/sh \
-    curlimages/curl:8.11.1 \
-    -c "$HB_SCRIPT" >/dev/null 2>&1 || echo "  Warning: Heartbeat sidecar unavailable on this arch (initial registration succeeded)."
+  if [ -f "$IDENTITY_KEY_FILE" ]; then
+    docker run -d \
+      --restart unless-stopped \
+      --name "$HB_CTR" \
+      --network "$NET" \
+      -v "${IDENTITY_KEY_FILE}:/run/node_identity.pem:ro" \
+      -e "TUNNEL_CTR=${TUNNEL_CTR}" \
+      -e "REGISTER_URL=${REGISTER_URL}" \
+      -e "REGION=${REGION}" \
+      -e "LABEL=${LABEL}" \
+      --entrypoint /bin/sh \
+      alpine:3.20 \
+      -c "$HB_SIGNED_SCRIPT" >/dev/null 2>&1 || echo "  Warning: Signed heartbeat sidecar unavailable on this arch (initial registration succeeded)."
+  else
+    docker run -d \
+      --restart unless-stopped \
+      --name "$HB_CTR" \
+      --network "$NET" \
+      -e "TUNNEL_CTR=${TUNNEL_CTR}" \
+      -e "REGISTER_URL=${REGISTER_URL}" \
+      -e "REGION=${REGION}" \
+      -e "LABEL=${LABEL}" \
+      --entrypoint /bin/sh \
+      curlimages/curl:8.11.1 \
+      -c "$HB_SCRIPT" >/dev/null 2>&1 || echo "  Warning: Heartbeat sidecar unavailable on this arch (initial registration succeeded)."
+  fi
   echo ""
   echo "  Live in 24/7 persistent mode! Your relay now serves real XRPL Mesh traffic."
   echo "  Check status: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --status"
@@ -770,8 +843,9 @@ while true; do
   LIVE_HOST=$(docker run --rm --network "$NET" curlimages/curl:8.11.1 -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n 's/.*"hostname":"\([^"]*\)".*/\1/p' || true)
   CUR_URL="${TUNNEL_URL}"
   [ -n "$LIVE_HOST" ] && CUR_URL="https://${LIVE_HOST}"
+  CUR_PAYLOAD=$(build_register_payload "$CUR_URL")
   RESP=$(curl -sS --max-time 8 -X POST "$REGISTER_URL" \
     -H "Content-Type: application/json" \
-    -d "{\"url\":\"${CUR_URL}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\"}" 2>&1 || true)
+    -d "$CUR_PAYLOAD" 2>&1 || true)
   echo "  [$(date -u +%H:%M:%S)] register (${CUR_URL}) -> ${RESP}"
 done

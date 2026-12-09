@@ -355,6 +355,19 @@ goto loop
         Start-Sleep -Seconds 2
     }
 
+    # Persistent Ed25519 node identity (survives Quick-Tunnel URL rotations & reboots).
+    if (-not (Test-Path $NativeDir)) { New-Item -ItemType Directory -Force -Path $NativeDir | Out-Null }
+    $IdentityKey = Join-Path $NativeDir "node_identity.pem"
+    if (-not (Test-Path $IdentityKey)) {
+        $null = Invoke-Native "docker" @(
+            "run", "--rm", "-v", "${NativeDir}:/keys", "alpine:3.20", "sh", "-c",
+            "apk add --no-cache openssl >/dev/null 2>&1 && openssl genpkey -algorithm ED25519 -out /keys/node_identity.pem >/dev/null 2>&1"
+        )
+    }
+    if (Test-Path $IdentityKey) {
+        Write-Host "  Persistent Ed25519 node identity: $IdentityKey"
+    }
+
     $Payload = @{ url = $TunnelUrl; region = $Region; label = $Label } | ConvertTo-Json -Compress
     try {
         $Resp = Invoke-RestMethod -Method Post -Uri $RegisterUrl -ContentType "application/json" -Body $Payload -TimeoutSec 8
@@ -363,24 +376,46 @@ goto loop
         Write-Host "  Initial register warning: $($_.Exception.Message)"
     }
 
-    # Base64-encode heartbeat script so PS 5.1-7.2 never strips embedded double quotes.
+    # Base64-encode signed heartbeat script so PS 5.1-7.2 never strips embedded double quotes.
     $HbScript = @'
+apk add --no-cache curl openssl >/dev/null 2>&1 || true
+PK=$(openssl pkey -in /run/node_identity.pem -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
 while true; do
   HOST=$(curl -fsS --max-time 4 "http://${TUNNEL_CTR}:2000/quicktunnel" 2>/dev/null | sed -n 's/.*"hostname":"\([^"]*\)".*/\1/p')
   if [ -n "$HOST" ]; then
-    curl -sS --max-time 8 -X POST "$REGISTER_URL" -H "Content-Type: application/json" -d "{\"url\":\"https://${HOST}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\"}" >/dev/null 2>&1 || true
+    URL="https://${HOST}"
+    TS=$(date -u +%s)
+    printf 'challenger-mesh-v1:%s:%s' "$URL" "$TS" > /tmp/hb_msg
+    SIG=$(openssl pkeyutl -sign -inkey /run/node_identity.pem -rawin -in /tmp/hb_msg 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+    if [ "${#PK}" = "64" ] && [ "${#SIG}" = "128" ]; then
+      BODY="{\"url\":\"${URL}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\",\"node_pubkey\":\"${PK}\",\"timestamp\":${TS},\"signature\":\"${SIG}\"}"
+    else
+      BODY="{\"url\":\"${URL}\",\"region\":\"${REGION}\",\"label\":\"${LABEL}\"}"
+    fi
+    curl -sS --max-time 8 -X POST "$REGISTER_URL" -H "Content-Type: application/json" -d "$BODY" >/dev/null 2>&1 || true
   fi
   sleep 45
 done
 '@
     $HbB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($HbScript))
-    $null = Invoke-Native "docker" @(
-        "run", "-d", "--restart", "unless-stopped", "--name", $HbCtr, "--network", $Net,
-        "-e", "TUNNEL_CTR=$TunnelCtr", "-e", "REGISTER_URL=$RegisterUrl",
-        "-e", "REGION=$Region", "-e", "LABEL=$Label",
-        "--entrypoint", "/bin/sh", "curlimages/curl:8.11.1",
-        "-c", "echo $HbB64 | base64 -d | sh"
-    )
+    if (Test-Path $IdentityKey) {
+        $null = Invoke-Native "docker" @(
+            "run", "-d", "--restart", "unless-stopped", "--name", $HbCtr, "--network", $Net,
+            "-v", "${IdentityKey}:/run/node_identity.pem:ro",
+            "-e", "TUNNEL_CTR=$TunnelCtr", "-e", "REGISTER_URL=$RegisterUrl",
+            "-e", "REGION=$Region", "-e", "LABEL=$Label",
+            "--entrypoint", "/bin/sh", "alpine:3.20",
+            "-c", "echo $HbB64 | base64 -d | sh"
+        )
+    } else {
+        $null = Invoke-Native "docker" @(
+            "run", "-d", "--restart", "unless-stopped", "--name", $HbCtr, "--network", $Net,
+            "-e", "TUNNEL_CTR=$TunnelCtr", "-e", "REGISTER_URL=$RegisterUrl",
+            "-e", "REGION=$Region", "-e", "LABEL=$Label",
+            "--entrypoint", "/bin/sh", "curlimages/curl:8.11.1",
+            "-c", "echo $HbB64 | base64 -d | sh"
+        )
+    }
 
     Write-Host ""
     Write-Host "  Live in 24/7 persistent mode! Your relay now serves real XRPL Mesh traffic."
