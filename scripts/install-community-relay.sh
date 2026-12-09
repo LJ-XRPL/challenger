@@ -62,6 +62,7 @@ LABEL=$(sanitize_json "${RAW_LABEL:-Community Relay}")
 
 REGISTER_URL="${CHALLENGER_REGISTER_URL:-https://challenger.lukejudges.com/api/mesh/register}"
 LAKEHOUSE_URL="${LAKEHOUSE_PUBLIC_URL:-https://archive.lukejudges.com}"
+MAX_BANDWIDTH_MBPS="${CHALLENGER_MAX_BANDWIDTH_MBPS:-10}"
 NET="challenger-mesh-net"
 RELAY_CTR="challenger-community-relay"
 TUNNEL_CTR="challenger-community-tunnel"
@@ -448,7 +449,7 @@ run_native_relay() {
   fi
 
   if [ "$DAEMON" != "1" ]; then
-    exec env LAKEHOUSE_PUBLIC_URL="${LAKEHOUSE_URL}" \
+    exec env LAKEHOUSE_PUBLIC_URL="${LAKEHOUSE_URL}" CHALLENGER_MAX_BANDWIDTH_MBPS="${MAX_BANDWIDTH_MBPS}" \
       "$LIGHT_BIN" --no-tui --rpc 127.0.0.1:0 --join-mesh \
       --mesh-listen "127.0.0.1:${NATIVE_PORT}" --mesh-region "$REGION" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
@@ -488,6 +489,7 @@ ${x_cs_xml}
   <dict>
     <key>PATH</key><string>${x_path}</string>
     <key>LAKEHOUSE_PUBLIC_URL</key><string>${x_lh}</string>
+    <key>CHALLENGER_MAX_BANDWIDTH_MBPS</key><string>${MAX_BANDWIDTH_MBPS}</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -518,6 +520,7 @@ Wants=network-online.target
 Type=simple
 Environment="PATH=${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="LAKEHOUSE_PUBLIC_URL=${LAKEHOUSE_URL}"
+Environment="CHALLENGER_MAX_BANDWIDTH_MBPS=${MAX_BANDWIDTH_MBPS}"
 ExecStart="${LIGHT_BIN}" --no-tui --rpc 127.0.0.1:0 --join-mesh --mesh-listen 127.0.0.1:${NATIVE_PORT} --mesh-region "${REGION}"${cs_flag}
 Restart=always
 RestartSec=5
@@ -544,6 +547,7 @@ After=network-online.target
 Type=simple
 Environment="PATH=${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="LAKEHOUSE_PUBLIC_URL=${LAKEHOUSE_URL}"
+Environment="CHALLENGER_MAX_BANDWIDTH_MBPS=${MAX_BANDWIDTH_MBPS}"
 ExecStart="${LIGHT_BIN}" --no-tui --rpc 127.0.0.1:0 --join-mesh --mesh-listen 127.0.0.1:${NATIVE_PORT} --mesh-region "${REGION}"${cs_flag}
 Restart=always
 RestartSec=5
@@ -566,7 +570,7 @@ EOF
   fi
 
   if [ "$STARTED_PERSISTENT" != "1" ]; then
-    nohup env PATH="${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:${PATH}" LAKEHOUSE_PUBLIC_URL="${LAKEHOUSE_URL}" \
+    nohup env PATH="${NATIVE_BIN_DIR}:${HOME}/.cargo/bin:${PATH}" LAKEHOUSE_PUBLIC_URL="${LAKEHOUSE_URL}" CHALLENGER_MAX_BANDWIDTH_MBPS="${MAX_BANDWIDTH_MBPS}" \
       "$LIGHT_BIN" --no-tui --rpc 127.0.0.1:0 --join-mesh \
       --mesh-listen "127.0.0.1:${NATIVE_PORT}" --mesh-region "$REGION" \
       ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
@@ -619,6 +623,7 @@ echo "  - Label: ${LABEL} · Region: ${REGION}"
 echo "  - Zero open router ports · home IP hidden via Cloudflare Tunnel"
 echo "  - Self-healing heartbeat: auto-updates tunnel URL after reboots"
 echo "  - Public R2 Lakehouse: ${LAKEHOUSE_URL} (zero credentials, zero disk)"
+echo "  - Bandwidth Cap:       ${MAX_BANDWIDTH_MBPS} Mbps (override via CHALLENGER_MAX_BANDWIDTH_MBPS)"
 echo "  - Safe home caps: 500 max clients, 60 proofs/min/IP, 1200 proofs/min total"
 echo "  - Mode: $([ "$DAEMON" = "1" ] && echo "24/7 Persistent Background Daemon" || echo "Foreground (Ctrl-C to stop)")"
 echo ""
@@ -665,6 +670,7 @@ if ! docker run -d \
   --cap-drop ALL \
   --security-opt no-new-privileges:true \
   -e "LAKEHOUSE_PUBLIC_URL=${LAKEHOUSE_URL}" \
+  -e "CHALLENGER_MAX_BANDWIDTH_MBPS=${MAX_BANDWIDTH_MBPS}" \
   "$IMAGE" \
   --listen 0.0.0.0:8080 \
   --network mainnet \

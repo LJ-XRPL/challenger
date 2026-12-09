@@ -170,6 +170,7 @@ struct CliConfig {
     max_global_proofs_per_min: usize,
     max_inflight_proofs: usize,
     max_peers: usize,
+    max_bandwidth_mbps: f64,
     allowed_origins: Vec<String>,
     trust_cf_headers: bool,
     edge_secret: Option<String>,
@@ -199,6 +200,11 @@ where
     let mut max_global_proofs_per_min: usize = 1200;
     let mut max_inflight_proofs: usize = 64;
     let mut max_peers: usize = 6;
+    let mut max_bandwidth_mbps: f64 = std::env::var("CHALLENGER_MAX_BANDWIDTH_MBPS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
     let mut allowed_origins: Vec<String> = Vec::new();
     let mut trust_cf_headers = false;
     let mut edge_secret: Option<String> = std::env::var("CHALLENGER_EDGE_SECRET")
@@ -335,6 +341,20 @@ where
                     .parse()
                     .map_err(|e| format!("invalid --max-peers '{v}': {e}"))?;
             }
+            "--max-bandwidth-mbps" => {
+                let v = args
+                    .next()
+                    .ok_or("--max-bandwidth-mbps requires a number")?
+                    .as_ref()
+                    .to_owned();
+                let parsed: f64 = v
+                    .parse()
+                    .map_err(|e| format!("invalid --max-bandwidth-mbps '{v}': {e}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!("--max-bandwidth-mbps must be >= 0 (got '{v}')"));
+                }
+                max_bandwidth_mbps = parsed;
+            }
             "--allowed-origin" => {
                 let v = args
                     .next()
@@ -406,6 +426,7 @@ where
         max_global_proofs_per_min,
         max_inflight_proofs,
         max_peers,
+        max_bandwidth_mbps,
         allowed_origins,
         trust_cf_headers,
         edge_secret,
@@ -926,6 +947,8 @@ struct AppState {
     proposals_relayed: AtomicU64,
     non_unl_filtered: AtomicU64,
     proofs_served: AtomicU64,
+    bytes_served_total: AtomicU64,
+    bandwidth_bucket: std::sync::Mutex<(f64, Instant)>,
     proof_cache_hits: AtomicU64,
     proof_coalesced: AtomicU64,
     rejected_connections: AtomicU64,
@@ -1004,6 +1027,35 @@ impl AppState {
             return false;
         }
         true
+    }
+
+    async fn consume_bandwidth(&self, bytes: usize) {
+        self.bytes_served_total
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        let mbps = self.config.max_bandwidth_mbps;
+        if mbps <= 0.0 || bytes == 0 {
+            return;
+        }
+        let rate_bps = mbps * 125_000.0; // Mbps -> bytes/sec
+        let wait_secs = {
+            let Ok(mut guard) = self.bandwidth_bucket.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            let dt = now.duration_since(guard.1).as_secs_f64();
+            guard.1 = now;
+            // Refill token bucket up to 1 second of burst capacity
+            guard.0 = (guard.0 + dt * rate_bps).min(rate_bps);
+            guard.0 -= bytes as f64;
+            if guard.0 < 0.0 {
+                (-guard.0 / rate_bps).min(2.0)
+            } else {
+                0.0
+            }
+        };
+        if wait_secs > 0.001 {
+            tokio::time::sleep(Duration::from_secs_f64(wait_secs)).await;
+        }
     }
 
     async fn try_charge_global_proof_budget(&self) -> bool {
@@ -1367,6 +1419,11 @@ async fn main() {
         proposals_relayed: AtomicU64::new(0),
         non_unl_filtered: AtomicU64::new(0),
         proofs_served: AtomicU64::new(0),
+        bytes_served_total: AtomicU64::new(0),
+        bandwidth_bucket: std::sync::Mutex::new((
+            config.max_bandwidth_mbps * 125_000.0,
+            Instant::now(),
+        )),
         proof_cache_hits: AtomicU64::new(0),
         proof_coalesced: AtomicU64::new(0),
         rejected_connections: AtomicU64::new(0),
@@ -2219,7 +2276,10 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "validations_relayed": state.validations_relayed.load(Ordering::Relaxed),
         "proposals_relayed": state.proposals_relayed.load(Ordering::Relaxed),
         "non_unl_filtered": state.non_unl_filtered.load(Ordering::Relaxed),
+        "relay_version": env!("CARGO_PKG_VERSION"),
         "proofs_served": state.proofs_served.load(Ordering::Relaxed),
+        "bytes_served_total": state.bytes_served_total.load(Ordering::Relaxed),
+        "max_bandwidth_mbps": state.config.max_bandwidth_mbps,
         "proof_cache_hits": state.proof_cache_hits.load(Ordering::Relaxed),
         "proof_coalesced": state.proof_coalesced.load(Ordering::Relaxed),
         "rejected_connections": state.rejected_connections.load(Ordering::Relaxed),
@@ -2377,6 +2437,9 @@ async fn metrics_handler(
     let _ = writeln!(out, "# HELP challenger_relay_proofs_served_total Total Merkle proofs served");
     let _ = writeln!(out, "# TYPE challenger_relay_proofs_served_total counter");
     let _ = writeln!(out, "challenger_relay_proofs_served_total {}", state.proofs_served.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP challenger_relay_bytes_served_total Total HTTP RPC response bytes served");
+    let _ = writeln!(out, "# TYPE challenger_relay_bytes_served_total counter");
+    let _ = writeln!(out, "challenger_relay_bytes_served_total {}", state.bytes_served_total.load(Ordering::Relaxed));
 
     let _ = writeln!(out, "# HELP challenger_relay_proof_cache_hits_total Total Merkle proof cache hits");
     let _ = writeln!(out, "# TYPE challenger_relay_proof_cache_hits_total counter");
@@ -4282,7 +4345,9 @@ async fn http_rpc_handler(
     } else {
         serde_json::json!({ "result": res })
     };
-    (StatusCode::OK, resp_headers, out.to_string()).into_response()
+    let payload = out.to_string();
+    state.consume_bandwidth(payload.len()).await;
+    (StatusCode::OK, resp_headers, payload).into_response()
 }
 
 async fn handle_submit_tx(state: &Arc<AppState>, id: String, tx_blob_hex: String) -> ServerMsg {
@@ -5102,6 +5167,8 @@ mod tests {
             proposals_relayed: AtomicU64::new(0),
             non_unl_filtered: AtomicU64::new(0),
             proofs_served: AtomicU64::new(0),
+            bytes_served_total: AtomicU64::new(0),
+            bandwidth_bucket: std::sync::Mutex::new((0.0, Instant::now())),
             proof_cache_hits: AtomicU64::new(0),
             proof_coalesced: AtomicU64::new(0),
             rejected_connections: AtomicU64::new(0),

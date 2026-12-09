@@ -61,6 +61,7 @@
     $Label        = Sanitize-Json $RawLabel "Community Relay"
     $RegisterUrl  = if ($env:CHALLENGER_REGISTER_URL) { $env:CHALLENGER_REGISTER_URL } else { "https://challenger.lukejudges.com/api/mesh/register" }
     $LakehouseUrl = if ($env:LAKEHOUSE_PUBLIC_URL) { $env:LAKEHOUSE_PUBLIC_URL } else { "https://archive.lukejudges.com" }
+    $MaxBwMbps    = if ($env:CHALLENGER_MAX_BANDWIDTH_MBPS) { $env:CHALLENGER_MAX_BANDWIDTH_MBPS } else { "10" }
     $Image        = if ($env:CHALLENGER_RELAY_IMAGE) { $env:CHALLENGER_RELAY_IMAGE } else { "ghcr.io/lj-xrpl/challenger-light:latest" }
     $ReleaseTag   = if ($env:CHALLENGER_LIGHT_VERSION) { $env:CHALLENGER_LIGHT_VERSION } else { "light-v0.4.0" }
     $ForceNative  = ($env:CHALLENGER_NATIVE -eq "1")
@@ -223,6 +224,7 @@
 chcp 65001 >nul
 set "PATH=$NativeDir;%PATH%"
 set "LAKEHOUSE_PUBLIC_URL=$LakehouseUrl"
+set "CHALLENGER_MAX_BANDWIDTH_MBPS=$MaxBwMbps"
 :loop
 "$LightExe" --no-tui --rpc 127.0.0.1:0 --join-mesh --mesh-listen 127.0.0.1:$Port --mesh-region "$Region"$callsignArg >> "$LogFile" 2>&1
 timeout /t 5 /nobreak >nul
@@ -295,7 +297,7 @@ goto loop
     $runRelay = Invoke-Native "docker" @(
         "run", "-d", "--restart", "unless-stopped", "--name", $RelayCtr, "--network", $Net,
         "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-        "-e", "LAKEHOUSE_PUBLIC_URL=$LakehouseUrl", $Image,
+        "-e", "LAKEHOUSE_PUBLIC_URL=$LakehouseUrl", "-e", "CHALLENGER_MAX_BANDWIDTH_MBPS=$MaxBwMbps", $Image,
         "--listen", "0.0.0.0:8080", "--network", "mainnet",
         "--peer", "r.ripple.com:51235", "--peer", "s1.ripple.com:51235", "--peer", "s2.ripple.com:51235",
         "--max-clients", "500", "--max-clients-per-ip", "16", "--max-connects-per-min", "60",
