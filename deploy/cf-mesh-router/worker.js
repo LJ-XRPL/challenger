@@ -642,8 +642,17 @@ export default {
       return new Response("All Challenger Mesh relays unreachable", { status: 503 });
     }
 
-    // Standard HTTP (/health, /ready, /unl, /rpc POST, etc.) with PoP immutable cache + bandit geo-failover
+    // Standard HTTP (/health, /ready, /unl, /rpc POST, etc.) with PoP immutable cache + bandit geo-failover.
+    // For plain unproofed HTTP POST /rpc (third-party xrpl.js / xrpl-py callers that do not check SHAMap proofs),
+    // prefer trusted core relays first and only fail over to truth-verified community relays if all core relays fail.
     const httpPath = url.pathname === "/" ? "/health" : url.pathname;
+    const httpCandidates =
+      request.method === "POST" && httpPath === "/rpc"
+        ? [
+            ...ranked.filter((c) => c.node.kind !== "community-relay"),
+            ...ranked.filter((c) => c.node.kind === "community-relay" && c.node.truth_verified !== false),
+          ]
+        : ranked;
     let bodyText = null;
     let rpcCacheKey = null;
     if (request.method === "POST" && httpPath === "/rpc") {
@@ -705,7 +714,7 @@ export default {
       }
     }
 
-    for (const cand of ranked) {
+    for (const cand of httpCandidates) {
       const base = cand.node.url.replace(/\/$/, "");
       const t0 = Date.now();
       try {

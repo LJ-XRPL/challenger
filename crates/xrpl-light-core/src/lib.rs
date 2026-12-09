@@ -239,6 +239,26 @@ pub struct HeaderResult {
 }
 
 /// Result of verifying an `AccountRoot` SHAMap Merkle proof.
+/// JSON-serializable summary of a verified multi-leaf `DirectoryNode` + child SLE proof
+/// (cryptographically proves `account_lines`, `account_objects`, `account_offers`,
+/// `account_channels`, `account_currencies`, `gateway_balances`, and `book_offers`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryProofResult {
+    pub verified: bool,
+    pub quorum_validated: bool,
+    /// `true` iff every keylet listed in the proven `DirectoryNode.Indexes` was proven.
+    pub complete: bool,
+    pub directory_keylet: String,
+    pub ledger_seq: u32,
+    pub ledger_hash: String,
+    pub account_hash: String,
+    pub expected_count: usize,
+    pub proven_count: usize,
+    pub index_next: Option<u64>,
+    pub index_previous: Option<u64>,
+    pub items: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountProofResult {
     /// Always `true` when returned (`Err` on tampered/invalid proof).
@@ -1320,7 +1340,7 @@ impl LightVerifier {
         })
     }
 
-    /// Verifies a 16-way SHAMap Merkle proof for a classic `r...` XRPL address.
+        /// Verifies a 16-way SHAMap Merkle proof for a classic `r...` XRPL address.
     pub fn verify_account_proof_bytes(
         &self,
         ledger_hash: &[u8; 32],
@@ -1369,6 +1389,106 @@ impl LightVerifier {
             sequence,
             owner_count,
             flags,
+        })
+    }
+
+    /// Verifies a 16-way SHAMap Merkle proof for an XRPL `AMM` pool against `header.account_hash`.
+    pub fn verify_amm_proof_bytes(
+        &self,
+        ledger_hash: &[u8; 32],
+        ledger_header_bytes: Option<&[u8]>,
+        asset1_currency: &str,
+        asset1_issuer: Option<&str>,
+        asset2_currency: &str,
+        asset2_issuer: Option<&str>,
+        path: &[Vec<u8>],
+    ) -> Result<StateProofSummary, LightError> {
+        let key = amm_keylet_bytes(asset1_currency, asset1_issuer, asset2_currency, asset2_issuer)?;
+        self.verify_state_proof_summary(ledger_hash, ledger_header_bytes, &key, path)
+    }
+
+    /// Cryptographically verifies a `DirectoryNode` page (`OwnerDirectory` or `BookDirectory`)
+    /// AND a batch of child SLE Merkle proofs against `header.account_hash`.
+    /// Rejects any forged child not listed in `DirectoryNode.Indexes`, and sets `complete = true`
+    /// only when every entry in `DirectoryNode.Indexes` is proven (preventing silent omission).
+    pub fn verify_directory_objects_proof_bytes(
+        &self,
+        ledger_hash: &[u8; 32],
+        ledger_header_bytes: Option<&[u8]>,
+        dir_keylet: &[u8; 32],
+        dir_path: &[Vec<u8>],
+        item_proofs: &[([u8; 32], Vec<Vec<u8>>)],
+    ) -> Result<DirectoryProofResult, LightError> {
+        let dir_proof =
+            self.verify_state_proof_bytes(ledger_hash, ledger_header_bytes, dir_keylet, dir_path)?;
+        let header = dir_proof.header;
+        let Some(dir_sle) = dir_proof.entry else {
+            return Ok(DirectoryProofResult {
+                verified: true,
+                quorum_validated: dir_proof.quorum_validated,
+                complete: true,
+                directory_keylet: hex::encode(dir_keylet),
+                ledger_seq: header.ledger_seq,
+                ledger_hash: hex::encode(header.hash),
+                account_hash: hex::encode(header.account_hash),
+                expected_count: 0,
+                proven_count: 0,
+                index_next: None,
+                index_previous: None,
+                items: Vec::new(),
+            });
+        };
+
+        let expected_keys: std::collections::HashSet<[u8; 32]> = dir_sle
+            .get_vector256(&sf::INDEXES)
+            .map(|slice| slice.iter().map(|h| *h.as_bytes()).collect())
+            .unwrap_or_default();
+        let index_next = dir_sle.get_u64(&sf::INDEX_NEXT);
+        let index_previous = dir_sle.get_u64(&sf::INDEX_PREVIOUS);
+
+        let mut proven_keys: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+        let mut items = Vec::with_capacity(item_proofs.len());
+        for (item_key, item_path) in item_proofs {
+            if !expected_keys.contains(item_key) {
+                return Err(LightError::Verification(format!(
+                    "forged directory child {} not in proven DirectoryNode.Indexes",
+                    hex::encode(item_key)
+                )));
+            }
+            let leaf = verify_shamap_path(&header.account_hash, SHAMapKind::State, item_key, item_path)?;
+            let raw_sle = leaf.ok_or_else(|| {
+                LightError::Verification(format!(
+                    "missing proven directory child {}",
+                    hex::encode(item_key)
+                ))
+            })?;
+            let decoded = deserialize_with_options(&raw_sle, false).map_err(|e| {
+                LightError::Verification(format!("failed to decode verified child SLE: {e}"))
+            })?;
+            let mut j = stobject_to_json(&decoded).map_err(|e| {
+                LightError::Verification(format!("failed to serialize verified child SLE: {e}"))
+            })?;
+            if let Some(m) = j.as_object_mut() {
+                m.insert("index".to_owned(), serde_json::json!(hex::encode_upper(item_key)));
+            }
+            proven_keys.insert(*item_key);
+            items.push(j);
+        }
+
+        let complete = proven_keys.len() == expected_keys.len();
+        Ok(DirectoryProofResult {
+            verified: true,
+            quorum_validated: dir_proof.quorum_validated,
+            complete,
+            directory_keylet: hex::encode(dir_keylet),
+            ledger_seq: header.ledger_seq,
+            ledger_hash: hex::encode(header.hash),
+            account_hash: hex::encode(header.account_hash),
+            expected_count: expected_keys.len(),
+            proven_count: proven_keys.len(),
+            index_next,
+            index_previous,
+            items,
         })
     }
 
@@ -1643,6 +1763,51 @@ pub fn account_keylet_bytes(address: &str) -> Result<[u8; 32], LightError> {
     let account = AccountId::from_base58(address.trim())
         .map_err(|e| LightError::Encoding(format!("invalid XRPL address: {e}")))?;
     Ok(sha512_half_chunks(&[&[0x00, b'a'], account.as_bytes()]))
+}
+
+/// Computes the canonical 32-byte XRPL `OwnerDirectory` keylet for `address` and `page` (`0` = root).
+pub fn owner_dir_keylet_bytes(address: &str, page: u64) -> Result<[u8; 32], LightError> {
+    let acct = AccountId::from_base58(address.trim())
+        .map_err(|e| LightError::Encoding(format!("invalid XRPL address '{address}': {e}")))?;
+    let root = sha512_half_chunks(&[&[0x00, b'O'], acct.as_bytes()]);
+    if page == 0 {
+        return Ok(root);
+    }
+    Ok(sha512_half_chunks(&[&[0x00, b'd'], &root, &page.to_be_bytes()]))
+}
+
+fn encode_issue_40b_amm(currency: &str, issuer: Option<&str>) -> Result<[u8; 40], LightError> {
+    let mut out = [0u8; 40];
+    if currency.eq_ignore_ascii_case("XRP") {
+        return Ok(out);
+    }
+    let iss = issuer.ok_or_else(|| LightError::Encoding("IOU issue requires issuer".to_owned()))?;
+    let acct = AccountId::from_base58(iss.trim())
+        .map_err(|e| LightError::Encoding(format!("invalid issuer '{iss}': {e}")))?;
+    out[0..20].copy_from_slice(acct.as_bytes());
+    if currency.len() == 3 {
+        out[32..35].copy_from_slice(currency.as_bytes());
+    } else if currency.len() == 40 {
+        let b = hex::decode(currency)
+            .map_err(|e| LightError::Encoding(format!("invalid 40-hex currency: {e}")))?;
+        out[20..40].copy_from_slice(&b);
+    } else {
+        return Err(LightError::Encoding(format!("invalid currency '{currency}'")));
+    }
+    Ok(out)
+}
+
+/// Computes the canonical 32-byte XRPL `AMM` keylet (`SHA512Half(0x00 'A' || lo_40B || hi_40B)`).
+pub fn amm_keylet_bytes(
+    asset1_currency: &str,
+    asset1_issuer: Option<&str>,
+    asset2_currency: &str,
+    asset2_issuer: Option<&str>,
+) -> Result<[u8; 32], LightError> {
+    let a1 = encode_issue_40b_amm(asset1_currency, asset1_issuer)?;
+    let a2 = encode_issue_40b_amm(asset2_currency, asset2_issuer)?;
+    let (lo, hi) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
+    Ok(sha512_half_chunks(&[&[0x00, b'A'], &lo, &hi]))
 }
 
 /// Converts a classic `r...` XRPL address into its 32-byte `AccountRoot` SHAMap keylet hex.
