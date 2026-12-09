@@ -642,17 +642,31 @@ export default {
       return new Response("All Challenger Mesh relays unreachable", { status: 503 });
     }
 
-    // Standard HTTP (/health, /ready, /unl, /rpc POST, etc.) with PoP immutable cache + bandit geo-failover.
-    // For plain unproofed HTTP POST /rpc (third-party xrpl.js / xrpl-py callers that do not check SHAMap proofs),
-    // prefer trusted core relays first and only fail over to truth-verified community relays if all core relays fail.
+    // Standard HTTP (/health, /ready, /unl, etc.) with bandit geo-failover.
+    // Enforce WebSocket-only RPC on mesh.lukejudges.com so Worker invocations stay at 1 per WS connection (0 per RPC message).
     const httpPath = url.pathname === "/" ? "/health" : url.pathname;
-    const httpCandidates =
-      request.method === "POST" && httpPath === "/rpc"
-        ? [
-            ...ranked.filter((c) => c.node.kind !== "community-relay"),
-            ...ranked.filter((c) => c.node.kind === "community-relay" && c.node.truth_verified !== false),
-          ]
-        : ranked;
+    if (request.method === "POST" && httpPath === "/rpc") {
+      return new Response(
+        JSON.stringify({
+          result: {
+            status: "error",
+            error: "websocketRequired",
+            error_message:
+              "mesh.lukejudges.com is WebSocket-only. Connect via wss://mesh.lukejudges.com (or use a regional HTTPS origin such as https://eu-origin.light.lukejudges.com/rpc).",
+          },
+        }),
+        {
+          status: 426,
+          headers: {
+            "Content-Type": "application/json",
+            "Upgrade": "websocket",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+          },
+        },
+      );
+    }
+    const httpCandidates = ranked;
     let bodyText = null;
     let rpcCacheKey = null;
     let rpcCacheMode = null;
