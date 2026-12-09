@@ -4340,7 +4340,14 @@ async fn http_rpc_handler(
     let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
     state.rpc_telemetry.record_with_backend(method, backend, ok, t0.elapsed().as_millis() as u32);
 
-    let out = if let Some(result) = res.get("result") {
+    let out = if let Some(mut result) = res.get("result").cloned() {
+        if let Some(obj) = result.as_object_mut() {
+            if !obj.contains_key("status") {
+                if let Some(st) = res.get("status").cloned() {
+                    obj.insert("status".to_owned(), st);
+                }
+            }
+        }
         serde_json::json!({ "result": result })
     } else {
         serde_json::json!({ "result": res })
