@@ -2766,6 +2766,8 @@ fn is_local_peer_ip(ip: IpAddr) -> bool {
 }
 
 /// Normalizes IPv6 client addresses to their `/48` network prefix (unwrapping IPv4-mapped first).
+/// Preserves synthetic `2001:db8:c4a1:0::/64` client-hash buckets at full 128-bit fidelity so
+/// hashed users never collapse into a single shared `/48` rate-limit/ban bucket.
 fn normalize_client_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
@@ -2774,7 +2776,11 @@ fn normalize_client_ip(ip: IpAddr) -> IpAddr {
                 IpAddr::V4(v4)
             } else {
                 let s = v6.segments();
-                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+                if s[0] == 0x2001 && s[1] == 0x0db8 && s[2] == 0xc4a1 && s[3] == 0x0000 {
+                    IpAddr::V6(v6)
+                } else {
+                    IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+                }
             }
         }
     }
@@ -2810,9 +2816,10 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Extracts the normalized client IP, trusting `X-Challenger-Client-IP` (or `CF-Connecting-IP`)
-/// when the request carries a valid shared `X-Challenger-Edge-Key` from our Cloudflare Worker,
-/// otherwise falling back to `extract_client_ip`.
+/// Extracts the normalized client IP, trusting `X-Challenger-Client-IP` / `X-Challenger-Client-Hash`
+/// (or `CF-Connecting-IP`) when the request carries a valid shared `X-Challenger-Edge-Key` from our
+/// Cloudflare Worker. When `edge_secret` is configured on a core relay and the request does NOT carry
+/// a valid `X-Challenger-Edge-Key`, spoofable `X-Challenger-Client-Hash` is strictly ignored.
 fn extract_client_ip_with_edge(
     headers: &HeaderMap,
     peer_ip: IpAddr,
@@ -2831,9 +2838,24 @@ fn extract_client_ip_with_edge(
                         return (normalize_client_ip(ip), true);
                     }
                 }
+                if let Some(bucket) = parse_client_hash_bucket(headers) {
+                    return (bucket, true);
+                }
                 return (normalize_client_ip(peer_ip), true);
             }
         }
+        // Core relay with edge_secret configured, but request did not authenticate via Edge Worker:
+        // never trust unauthenticated X-Challenger-Client-Hash (prevents direct-to-origin spoofing).
+        if trust_cf_headers && is_trusted_proxy_ip(peer_ip) {
+            if let Some(ip) = headers
+                .get("cf-connecting-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            {
+                return (normalize_client_ip(ip), false);
+            }
+        }
+        return (normalize_client_ip(peer_ip), false);
     }
     (extract_client_ip(headers, peer_ip, trust_cf_headers), false)
 }
@@ -5047,6 +5069,16 @@ mod tests {
         let b2 = extract_client_ip(&h2, proxy, true);
         assert_eq!(b1, "2001:db8:c4a1:0:123:4567:89ab:cdef".parse::<IpAddr>().unwrap());
         assert_ne!(b1, b2);
+        // Synthetic client-hash buckets MUST survive normalize_client_ip without collapsing to /48.
+        assert_eq!(normalize_client_ip(b1), b1);
+        assert_eq!(normalize_client_ip(b2), b2);
+        assert_ne!(normalize_client_ip(b1), normalize_client_ip(b2));
+
+        // On core relays with edge_secret configured, unauthenticated X-Challenger-Client-Hash
+        // MUST be ignored (falls back to CF-Connecting-IP, not the spoofed hash).
+        let (unauth_ip, edge_ok) = extract_client_ip_with_edge(&h1, proxy, true, Some("s3cr3t"));
+        assert!(!edge_ok);
+        assert_eq!(unauth_ip, "203.0.113.9".parse::<IpAddr>().unwrap());
 
         // Ignored when trust_cf_headers=false or peer is untrusted public IP.
         assert_eq!(extract_client_ip(&h1, proxy, false), proxy);
