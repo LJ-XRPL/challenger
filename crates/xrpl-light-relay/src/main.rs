@@ -3586,6 +3586,12 @@ async fn handle_rippled_rpc(
                 _ => err("internal", "submit failed"),
             }
         }
+        "submit_multisigned" => {
+            if !state.check_submit_rate_limit(client_ip).await {
+                return err("slowDown", "submit rate limit exceeded");
+            }
+            proxy_rippled_rpc(state, cmd, &req, &id).await
+        }
         _ => {
             if is_allowed_public_rpc_method(cmd) {
                 proxy_rippled_rpc(state, cmd, &req, &id).await
@@ -3641,6 +3647,60 @@ fn is_allowed_public_rpc_method(cmd: &str) -> bool {
             | "vault_info"
             | "version"
     )
+}
+
+const MAX_UPSTREAM_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Sanitizes client-supplied JSON-RPC parameters before forwarding to `--rpc-fallback`,
+/// stripping admin/OOM/secret fields and clamping `limit` to `<= 400`.
+fn sanitize_forwarded_rpc_params(ws_req: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    let mut param_obj = serde_json::Map::new();
+    if let Some(obj) = ws_req.as_object() {
+        for (k, v) in obj {
+            if matches!(
+                k.as_str(),
+                "id" | "command"
+                    | "api_version"
+                    | "accounts"
+                    | "full"
+                    | "vetoed"
+                    | "secret"
+                    | "seed"
+                    | "passphrase"
+                    | "seed_hex"
+                    | "key_type"
+            ) {
+                continue;
+            }
+            if k == "limit" {
+                if let Some(n) = v.as_u64() {
+                    param_obj.insert(k.clone(), serde_json::json!(n.min(400)));
+                    continue;
+                }
+            }
+            param_obj.insert(k.clone(), v.clone());
+        }
+    }
+    param_obj
+}
+
+/// Reads an upstream JSON-RPC HTTP response with a hard byte ceiling to prevent OOM amplification.
+async fn read_bounded_rpc_json(mut resp: reqwest::Response, max_bytes: usize) -> Option<serde_json::Value> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(64 * 1024))
+            .unwrap_or(4096),
+    );
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
 }
 
 async fn proxy_rippled_rpc(
@@ -4009,14 +4069,7 @@ async fn proxy_rippled_rpc(
         }
     }
 
-    let mut param_obj = serde_json::Map::new();
-    if let Some(obj) = ws_req.as_object() {
-        for (k, v) in obj {
-            if k != "id" && k != "command" && k != "api_version" {
-                param_obj.insert(k.clone(), v.clone());
-            }
-        }
-    }
+    let param_obj = sanitize_forwarded_rpc_params(ws_req);
     let http_body = serde_json::json!({
         "method": cmd,
         "params": [serde_json::Value::Object(param_obj)],
@@ -4055,7 +4108,7 @@ async fn proxy_rippled_rpc(
                     for url in &state.config.rpc_fallbacks {
                         if let Ok(resp) = state.rpc_http.post(url).json(&http_body).send().await {
                             if resp.status().is_success() {
-                                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                                if let Some(v) = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await {
                                     if let Some(result) = v.get("result") {
                                         let status = result.get("status").and_then(|s| s.as_str()).unwrap_or("success");
                                         if status != "error" {
@@ -4143,7 +4196,7 @@ async fn proxy_rippled_rpc(
     for url in &state.config.rpc_fallbacks {
         match state.rpc_http.post(url).json(&http_body).send().await {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                if let Some(v) = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await {
                     if let Some(result) = v.get("result") {
                         let status = result.get("status").and_then(|s| s.as_str()).unwrap_or("success");
                         if status == "error" {
@@ -4360,21 +4413,24 @@ async fn http_rpc_handler(
         return (StatusCode::BAD_REQUEST, resp_headers, r#"{"result":{"status":"error","error":"invalidParams","error_message":"missing method"}}"#.to_owned()).into_response();
     }
 
-    // Normalize HTTP JSON-RPC `{method, params: [{...}]}` into WS shape `{command, ...}`
+    // Normalize HTTP JSON-RPC `{method, params: [{...}]}` into WS shape `{command, ...}`.
+    // Insert `command` and `id` AFTER copying params so `params[0].command` can never overwrite routing/telemetry.
     let mut ws_obj = serde_json::Map::new();
-    ws_obj.insert("id".to_owned(), val.get("id").cloned().unwrap_or(serde_json::Value::Null));
-    ws_obj.insert("command".to_owned(), serde_json::json!(method));
     if let Some(p0) = val.get("params").and_then(|p| p.as_array()).and_then(|a| a.first()).and_then(|o| o.as_object()) {
         for (k, v) in p0 {
-            ws_obj.insert(k.clone(), v.clone());
+            if k != "command" && k != "method" && k != "id" {
+                ws_obj.insert(k.clone(), v.clone());
+            }
         }
     } else if let Some(obj) = val.as_object() {
         for (k, v) in obj {
-            if k != "method" && k != "params" {
+            if k != "method" && k != "params" && k != "command" && k != "id" {
                 ws_obj.insert(k.clone(), v.clone());
             }
         }
     }
+    ws_obj.insert("id".to_owned(), val.get("id").cloned().unwrap_or(serde_json::Value::Null));
+    ws_obj.insert("command".to_owned(), serde_json::json!(method));
 
     let t0 = Instant::now();
     let (res, backend) = handle_rippled_rpc(&state, client_ip, serde_json::Value::Object(ws_obj)).await;
@@ -5092,6 +5148,27 @@ mod tests {
             extract_client_ip(&bad, proxy, true),
             "203.0.113.9".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn sanitize_forwarded_rpc_params_strips_admin_and_clamps_limit() {
+        let req = serde_json::json!({
+            "id": 1,
+            "command": "ledger",
+            "ledger_index": "validated",
+            "accounts": true,
+            "full": true,
+            "vetoed": true,
+            "secret": "sEd...",
+            "seed": "s...",
+            "limit": 999999
+        });
+        let out = sanitize_forwarded_rpc_params(&req);
+        assert_eq!(out.get("ledger_index"), Some(&serde_json::json!("validated")));
+        assert_eq!(out.get("limit"), Some(&serde_json::json!(400)));
+        for forbidden in ["id", "command", "accounts", "full", "vetoed", "secret", "seed"] {
+            assert!(!out.contains_key(forbidden), "should strip {forbidden}");
+        }
     }
 
     #[test]
