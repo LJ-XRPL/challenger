@@ -1319,6 +1319,10 @@ fn should_request_header(requested: &mut HashMap<Hash256, Instant>, hash: Hash25
 fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64; // 100.64.0.0/10 (Tailscale/CGNAT)
+            let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19); // 198.18.0.0/15
+            let is_reserved = o[0] >= 240; // 240.0.0.0/4
             !v4.is_private()
                 && !v4.is_loopback()
                 && !v4.is_link_local()
@@ -1326,12 +1330,23 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 && !v4.is_documentation()
                 && !v4.is_unspecified()
                 && !v4.is_multicast()
+                && !is_cgnat
+                && !is_benchmark
+                && !is_reserved
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public_ip(IpAddr::V4(v4));
             }
-            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !v6.is_unique_local()
+            let s = v6.segments();
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80; // fe80::/10
+            let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8; // 2001:db8::/32
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !is_link_local
+                && !is_documentation
         }
     }
 }

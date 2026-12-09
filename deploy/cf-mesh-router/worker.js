@@ -319,15 +319,19 @@ async function dailyClientHash(clientIp, env) {
 
 async function buildForwardHeaders(request, env, baseUrl) {
   const h = new Headers(request.headers);
+  // Always strip spoofable internal headers before conditionally setting them.
+  h.delete("X-Challenger-Edge-Key");
+  h.delete("X-Challenger-Client-IP");
+  h.delete("X-Challenger-Client-Hash");
   const clientIp = request.headers.get("CF-Connecting-IP");
   // Only forward edge auth + real client IP to our own trusted *.lukejudges.com relays
-  // so EDGE_SECRET and raw user IPs are never exposed to third-party community relays.
+  // so EDGE_SECRET, raw user IPs, Cookies, and Authorization are never exposed to third-party community relays.
   if (isTrustedCoreOrigin(baseUrl)) {
     if (clientIp) h.set("X-Challenger-Client-IP", clientIp);
     if (env && env.EDGE_SECRET) h.set("X-Challenger-Edge-Key", env.EDGE_SECRET);
   } else {
-    h.delete("X-Challenger-Edge-Key");
-    h.delete("X-Challenger-Client-IP");
+    h.delete("Cookie");
+    h.delete("Authorization");
     h.delete("CF-Connecting-IP");
     h.delete("X-Forwarded-For");
     h.delete("True-Client-IP");
@@ -540,8 +544,11 @@ export default {
       const rangeHeader = request.headers.get("Range");
       const cache = caches.default;
       const isWholeBloom = !rangeHeader && name.endsWith(".bloom.zst");
-      if (isWholeBloom) {
-        const hit = await cache.match(request);
+      const bloomCacheKey = isWholeBloom
+        ? new Request(`https://mesh.lukejudges.com/archive/state_v3/${name}`, { method: "GET" })
+        : null;
+      if (bloomCacheKey) {
+        const hit = await cache.match(bloomCacheKey);
         if (hit) {
           const out = new Response(hit.body, hit);
           out.headers.set("X-Challenger-Edge-Cache", "HIT");
@@ -567,8 +574,8 @@ export default {
       }
       headers.set("Content-Length", String(obj.size));
       const resp = new Response(obj.body, { status: 200, headers });
-      if (isWholeBloom && ctx?.waitUntil) {
-        ctx.waitUntil(cache.put(request, resp.clone()));
+      if (bloomCacheKey && ctx?.waitUntil) {
+        ctx.waitUntil(cache.put(bloomCacheKey, resp.clone()));
       }
       return resp;
     }
@@ -614,18 +621,23 @@ export default {
       );
     }
 
-    const isWs = (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
+    const isWs =
+      request.method === "GET" &&
+      (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
     const targetPath = isWs && (url.pathname === "/" || url.pathname === "")
       ? "/rpc"
       : url.pathname;
 
     if (isWs) {
+      if (targetPath !== "/rpc" && targetPath !== "/ws") {
+        return new Response("Not Found", { status: 404 });
+      }
       for (const cand of ranked) {
         const base = cand.node.url.replace(/\/$/, "");
         const t0 = Date.now();
         try {
           const resp = await fetch(`${base}${targetPath}${url.search}`, {
-            method: request.method,
+            method: "GET",
             headers: await buildForwardHeaders(request, env, base),
           });
           const rtt = Date.now() - t0;
@@ -634,6 +646,11 @@ export default {
             updateBandit(cand.node.id, cand.x, reward, rtt, true);
             return resp;
           }
+          // Never penalize the bandit or fail over on client-induced 4xx (prevents WS 4xx toxicity DoS).
+          if (resp.status >= 400 && resp.status < 500) {
+            return resp;
+          }
+          try { await resp.body?.cancel(); } catch {}
           updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
         } catch {
           updateBandit(cand.node.id, cand.x, -1.0, Date.now() - t0, false);
@@ -645,7 +662,7 @@ export default {
     // Standard HTTP (/health, /ready, /unl, etc.) with bandit geo-failover.
     // Enforce WebSocket-only RPC on mesh.lukejudges.com so Worker invocations stay at 1 per WS connection (0 per RPC message).
     const httpPath = url.pathname === "/" ? "/health" : url.pathname;
-    if (request.method === "POST" && httpPath === "/rpc") {
+    if (request.method === "POST" && (httpPath === "/rpc" || httpPath === "/rpc/")) {
       return new Response(
         JSON.stringify({
           result: {
