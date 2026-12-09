@@ -934,6 +934,7 @@ struct AppState {
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     cached_unl: RwLock<Option<String>>,
     edge_verifier: RwLock<LightVerifier>,
+    verified_fee_cache: std::sync::Mutex<Option<(u32, u64)>>,
     recent_headers: RwLock<VecDeque<CachedHeader>>,
     recent_validations: RwLock<VecDeque<CachedValidation>>,
     latest_ledger_seq: AtomicU64,
@@ -1406,6 +1407,7 @@ async fn main() {
         discovered_peers: Mutex::new(VecDeque::with_capacity(DISCOVERED_PEERS_CAPACITY)),
         cached_unl: RwLock::new(None),
         edge_verifier: RwLock::new(edge_verifier),
+        verified_fee_cache: std::sync::Mutex::new(None),
         recent_headers: RwLock::new(VecDeque::with_capacity(RECENT_HEADERS_CAPACITY)),
         recent_validations: RwLock::new(VecDeque::with_capacity(RECENT_VALIDATIONS_CAPACITY)),
         latest_ledger_seq: AtomicU64::new(0),
@@ -3382,38 +3384,55 @@ async fn handle_rippled_rpc(
                 return err("noNetwork", "relay is syncing validated ledgers");
             };
             let mut base_drops: u64 = 10;
-            // Read from pre-warmed FeeSettings proof cache (<1 ms)
-            let pr = handle_proof_request(
-                state,
-                client_ip,
-                "rpc-fee".to_owned(),
-                hex::encode(h.as_bytes()),
-                FEE_SETTINGS_KEYLET_HEX.to_owned(),
-                "state".to_owned(),
-            )
-            .await;
-            if let ServerMsg::ProofRes { path_hex, error: None, .. } = pr {
-                let path: Vec<Vec<u8>> = path_hex
-                    .iter()
-                    .filter_map(|p| hex::decode(p).ok())
-                    .collect();
-                if let Ok(key_bytes) = hex::decode(FEE_SETTINGS_KEYLET_HEX) {
-                    if let Ok(key_arr) = <[u8; 32]>::try_from(key_bytes.as_slice()) {
-                        let ev = state.edge_verifier.read().await;
-                        if let Ok(verified) = ev.verify_state_proof_bytes(
-                            h.as_bytes(),
-                            (!raw_hdr.is_empty()).then_some(raw_hdr.as_slice()),
-                            &key_arr,
-                            &path,
-                        ) {
-                            if let Some(sle) = verified.entry {
-                                if let Some(v) = sle.get_u64(&xrpl_codec::sf::BASE_FEE) {
-                                    if v > 0 {
-                                        base_drops = v;
+            // Fast path: reuse quorum-verified FeeSettings for this ledger_seq (<1 ms)
+            let cached_drops = state
+                .verified_fee_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.filter(|(s, _)| *s == seq).map(|(_, d)| d));
+            if let Some(d) = cached_drops {
+                base_drops = d;
+            } else {
+                // Read from pre-warmed FeeSettings proof cache and verify SHAMap Merkle proof
+                let pr = handle_proof_request(
+                    state,
+                    client_ip,
+                    "rpc-fee".to_owned(),
+                    hex::encode(h.as_bytes()),
+                    FEE_SETTINGS_KEYLET_HEX.to_owned(),
+                    "state".to_owned(),
+                )
+                .await;
+                let mut verified_ok = false;
+                if let ServerMsg::ProofRes { path_hex, error: None, .. } = pr {
+                    let path: Vec<Vec<u8>> = path_hex
+                        .iter()
+                        .filter_map(|p| hex::decode(p).ok())
+                        .collect();
+                    if let Ok(key_bytes) = hex::decode(FEE_SETTINGS_KEYLET_HEX) {
+                        if let Ok(key_arr) = <[u8; 32]>::try_from(key_bytes.as_slice()) {
+                            let ev = state.edge_verifier.read().await;
+                            if let Ok(verified) = ev.verify_state_proof_bytes(
+                                h.as_bytes(),
+                                (!raw_hdr.is_empty()).then_some(raw_hdr.as_slice()),
+                                &key_arr,
+                                &path,
+                            ) {
+                                verified_ok = true;
+                                if let Some(sle) = verified.entry {
+                                    if let Some(v) = sle.get_u64(&xrpl_codec::sf::BASE_FEE) {
+                                        if v > 0 {
+                                            base_drops = v;
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+                if verified_ok {
+                    if let Ok(mut g) = state.verified_fee_cache.lock() {
+                        *g = Some((seq, base_drops));
                     }
                 }
             }
@@ -5161,6 +5180,7 @@ mod tests {
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
+        verified_fee_cache: std::sync::Mutex::new(None),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),

@@ -655,6 +655,7 @@ export default {
         : ranked;
     let bodyText = null;
     let rpcCacheKey = null;
+    let rpcCacheMode = null;
     if (request.method === "POST" && httpPath === "/rpc") {
       try {
         bodyText = await request.text();
@@ -683,25 +684,40 @@ export default {
                 method === "ledger_entry" ||
                 method === "amm_info" ||
                 method === "ledger"));
-          if (isImmutableRpc) {
-            const canonical = JSON.stringify({
-              m: method,
-              p: Object.keys(p || {})
-                .sort()
-                .reduce((acc, k) => {
-                  if (k !== "id" && k !== "api_version") acc[k] = p[k];
-                  return acc;
-                }, {}),
-            });
-            const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(canonical));
-            const hashHex = toHex(new Uint8Array(digest));
-            rpcCacheKey = new Request(`https://mesh.lukejudges.com/__edge_rpc_cache/v1/${hashHex}`, {
-              method: "GET",
-            });
+          const isLiveTipMicroCache =
+            method === "fee" ||
+            method === "server_info" ||
+            method === "server_state" ||
+            method === "ledger_closed" ||
+            method === "ledger_current" ||
+            method === "ping";
+          if (isImmutableRpc || isLiveTipMicroCache) {
+            if (isImmutableRpc) {
+              const canonical = JSON.stringify({
+                m: method,
+                p: Object.keys(p || {})
+                  .sort()
+                  .reduce((acc, k) => {
+                    if (k !== "id" && k !== "api_version") acc[k] = p[k];
+                    return acc;
+                  }, {}),
+              });
+              const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(canonical));
+              const hashHex = toHex(new Uint8Array(digest));
+              rpcCacheKey = new Request(`https://mesh.lukejudges.com/__edge_rpc_cache/v1/${hashHex}`, {
+                method: "GET",
+              });
+              rpcCacheMode = "immutable";
+            } else {
+              rpcCacheKey = new Request(`https://mesh.lukejudges.com/__edge_rpc_cache/v1-tip/${method}`, {
+                method: "GET",
+              });
+              rpcCacheMode = "micro";
+            }
             const cachedRpc = await caches.default.match(rpcCacheKey);
             if (cachedRpc) {
               const hit = new Response(cachedRpc.body, cachedRpc);
-              hit.headers.set("X-Challenger-Edge-Cache", "HIT");
+              hit.headers.set("X-Challenger-Edge-Cache", rpcCacheMode === "micro" ? "HIT-TIP" : "HIT");
               hit.headers.set("X-Challenger-Region", "cf-edge");
               hit.headers.set("X-Challenger-Colo", String(request.cf?.colo || "unknown"));
               hit.headers.set("Access-Control-Allow-Origin", "*");
@@ -743,12 +759,15 @@ export default {
             out.headers.set("X-Challenger-Edge-Cache", "MISS");
             try {
               const j = JSON.parse(respText);
-              if (j?.result?.status === "success" && j?.result?.validated === true) {
+              const canCacheImmutable =
+                rpcCacheMode === "immutable" && j?.result?.status === "success" && j?.result?.validated === true;
+              const canCacheMicro = rpcCacheMode === "micro" && j?.result?.status === "success";
+              if (canCacheImmutable || canCacheMicro) {
                 const toCache = new Response(respText, {
                   status: 200,
                   headers: {
                     "Content-Type": "application/json",
-                    "Cache-Control": "public, max-age=31536000, immutable",
+                    "Cache-Control": canCacheMicro ? "public, max-age=2" : "public, max-age=31536000, immutable",
                     "Access-Control-Allow-Origin": "*",
                   },
                 });
