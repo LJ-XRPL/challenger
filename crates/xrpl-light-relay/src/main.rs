@@ -2454,7 +2454,7 @@ async fn metrics_handler(
     let _ = writeln!(out, "# HELP challenger_relay_proofs_served_total Total Merkle proofs served");
     let _ = writeln!(out, "# TYPE challenger_relay_proofs_served_total counter");
     let _ = writeln!(out, "challenger_relay_proofs_served_total {}", state.proofs_served.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP challenger_relay_bytes_served_total Total HTTP RPC response bytes served");
+    let _ = writeln!(out, "# HELP challenger_relay_bytes_served_total Total HTTP and WebSocket response bytes served");
     let _ = writeln!(out, "# TYPE challenger_relay_bytes_served_total counter");
     let _ = writeln!(out, "challenger_relay_bytes_served_total {}", state.bytes_served_total.load(Ordering::Relaxed));
 
@@ -2917,9 +2917,18 @@ fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr, trust_cf_headers: boo
 }
 
 async fn ws_send_timeout(
+    state: &AppState,
     ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     msg: Message,
 ) -> bool {
+    let msg_bytes = match &msg {
+        Message::Text(s) => s.len(),
+        Message::Binary(b) => b.len(),
+        _ => 0,
+    };
+    if msg_bytes > 0 {
+        state.consume_bandwidth(msg_bytes).await;
+    }
     matches!(
         tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(msg)).await,
         Ok(Ok(()))
@@ -2957,7 +2966,7 @@ async fn handle_ws_client(
             },
         };
         if let Ok(json) = serde_json::to_string(&hello) {
-            if !ws_send_timeout(&mut ws_tx, Message::Text(json)).await {
+            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(json)).await {
                 return;
             }
         }
@@ -2972,7 +2981,7 @@ async fn handle_ws_client(
             .map(|(_, _, frame)| Arc::clone(frame))
             .collect();
         for frame in recent.into_iter().rev() {
-            if !ws_send_timeout(&mut ws_tx, Message::Binary(frame.as_ref().clone())).await {
+            if !ws_send_timeout(&state, &mut ws_tx, Message::Binary(frame.as_ref().clone())).await {
                 return;
             }
         }
@@ -2985,7 +2994,7 @@ async fn handle_ws_client(
             .map(|(_, frame)| Arc::clone(frame))
             .collect();
         for frame in recent_vals {
-            if !ws_send_timeout(&mut ws_tx, Message::Binary(frame.as_ref().clone())).await {
+            if !ws_send_timeout(&state, &mut ws_tx, Message::Binary(frame.as_ref().clone())).await {
                 return;
             }
         }
@@ -3019,7 +3028,7 @@ async fn handle_ws_client(
                 if last_client_activity.elapsed() >= WS_CLIENT_IDLE_TIMEOUT {
                     break;
                 }
-                if !ws_send_timeout(&mut ws_tx, Message::Ping(Vec::new())).await {
+                if !ws_send_timeout(&state, &mut ws_tx, Message::Ping(Vec::new())).await {
                     break;
                 }
             }
@@ -3029,7 +3038,7 @@ async fn handle_ws_client(
                         if rpc_mode || (compact_mode && skip_in_compact) {
                             continue;
                         }
-                        if !ws_send_timeout(&mut ws_tx, Message::Text(text.as_ref().clone())).await {
+                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(text.as_ref().clone())).await {
                             break;
                         }
                     }
@@ -3052,7 +3061,7 @@ async fn handle_ws_client(
                                             "reserve_inc": 200_000,
                                             "validated_ledgers": format!("{}", hdr.ledger_seq),
                                         });
-                                        if !ws_send_timeout(&mut ws_tx, Message::Text(ev.to_string())).await {
+                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
                                             break;
                                         }
                                     }
@@ -3060,7 +3069,7 @@ async fn handle_ws_client(
                             }
                             continue;
                         }
-                        if !ws_send_timeout(&mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
+                        if !ws_send_timeout(&state, &mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
                             break;
                         }
                     }
@@ -3068,7 +3077,7 @@ async fn handle_ws_client(
                         if rpc_mode || (compact_mode && surplus) {
                             continue;
                         }
-                        if !ws_send_timeout(&mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
+                        if !ws_send_timeout(&state, &mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
                             break;
                         }
                     }
@@ -3076,7 +3085,7 @@ async fn handle_ws_client(
                         if rpc_mode || compact_mode {
                             continue;
                         }
-                        if !ws_send_timeout(&mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
+                        if !ws_send_timeout(&state, &mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
                             break;
                         }
                     }
@@ -3085,7 +3094,7 @@ async fn handle_ws_client(
                 }
             }
             Some(text) = direct_rx.recv() => {
-                if !ws_send_timeout(&mut ws_tx, Message::Text(text)).await {
+                if !ws_send_timeout(&state, &mut ws_tx, Message::Text(text)).await {
                     break;
                 }
             }
@@ -3120,7 +3129,7 @@ async fn handle_ws_client(
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<ClientMsg>(&text) {
                             Ok(ClientMsg::Ping) => {
-                                if !ws_send_timeout(&mut ws_tx, Message::Pong(Vec::new())).await {
+                                if !ws_send_timeout(&state, &mut ws_tx, Message::Pong(Vec::new())).await {
                                     break;
                                 }
                             }
@@ -3140,7 +3149,7 @@ async fn handle_ws_client(
                                         error: Some("rate limit exceeded".to_owned()),
                                     };
                                     if let Ok(j) = serde_json::to_string(&err) {
-                                        if !ws_send_timeout(&mut ws_tx, Message::Text(j)).await {
+                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(j)).await {
                                             break;
                                         }
                                     }
@@ -3158,7 +3167,7 @@ async fn handle_ws_client(
                                         error: Some("too many concurrent requests on this connection".to_owned()),
                                     };
                                     if let Ok(j) = serde_json::to_string(&err) {
-                                        if !ws_send_timeout(&mut ws_tx, Message::Text(j)).await {
+                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(j)).await {
                                             break;
                                         }
                                     }
@@ -3183,7 +3192,7 @@ async fn handle_ws_client(
                                         error: Some("submit rate limit exceeded (max 10/min per IP)".to_owned()),
                                     };
                                     if let Ok(j) = serde_json::to_string(&err) {
-                                        if !ws_send_timeout(&mut ws_tx, Message::Text(j)).await {
+                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(j)).await {
                                             break;
                                         }
                                     }
@@ -3198,7 +3207,7 @@ async fn handle_ws_client(
                                         error: Some("too many concurrent requests on this connection".to_owned()),
                                     };
                                     if let Ok(j) = serde_json::to_string(&err) {
-                                        if !ws_send_timeout(&mut ws_tx, Message::Text(j)).await {
+                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(j)).await {
                                             break;
                                         }
                                     }
@@ -3213,7 +3222,7 @@ async fn handle_ws_client(
                                         error: Some("relay busy; try again shortly".to_owned()),
                                     };
                                     if let Ok(j) = serde_json::to_string(&err) {
-                                        if !ws_send_timeout(&mut ws_tx, Message::Text(j)).await {
+                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(j)).await {
                                             break;
                                         }
                                     }
@@ -3250,7 +3259,7 @@ async fn handle_ws_client(
                                                 "error": "slowDown",
                                                 "error_message": "RPC rate limit exceeded"
                                             }).to_string();
-                                            if !ws_send_timeout(&mut ws_tx, Message::Text(err_j)).await {
+                                            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
                                                 break;
                                             }
                                             continue;
@@ -3263,7 +3272,7 @@ async fn handle_ws_client(
                                                 "error": "slowDown",
                                                 "error_message": "too many concurrent requests on this connection"
                                             }).to_string();
-                                            if !ws_send_timeout(&mut ws_tx, Message::Text(err_j)).await {
+                                            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
                                                 break;
                                             }
                                             continue;
@@ -3291,7 +3300,7 @@ async fn handle_ws_client(
                                 }
                                 let err = ServerMsg::Error { message: format!("invalid request: {e}") };
                                 if let Ok(j) = serde_json::to_string(&err) {
-                                    if !ws_send_timeout(&mut ws_tx, Message::Text(j)).await {
+                                    if !ws_send_timeout(&state, &mut ws_tx, Message::Text(j)).await {
                                         break;
                                     }
                                 }
@@ -3299,7 +3308,7 @@ async fn handle_ws_client(
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
-                        if !ws_send_timeout(&mut ws_tx, Message::Pong(p)).await {
+                        if !ws_send_timeout(&state, &mut ws_tx, Message::Pong(p)).await {
                             break;
                         }
                     }

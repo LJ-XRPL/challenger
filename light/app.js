@@ -791,7 +791,7 @@ function defaultRelayList() {
     location.hostname.endsWith(".pages.dev");
   if (isOfficialHost) {
     try {
-      const cached = sessionStorage.getItem("challenger_fastest_relays_v1");
+      const cached = sessionStorage.getItem("challenger_fastest_relays_v2");
       if (cached) {
         const parsed = parseRelayList(cached);
         if (parsed.length > 0) return parsed;
@@ -818,11 +818,18 @@ function defaultRelayList() {
       location.origin !== "https://light.lukejudges.com" &&
       !location.hostname.endsWith(".pages.dev")
     ) return;
-    if (sessionStorage.getItem("challenger_fastest_relays_v1")) return;
+    if (sessionStorage.getItem("challenger_fastest_relays_v2")) return;
     const r = await fetch("https://challenger.lukejudges.com/network.json", { cache: "no-store" });
     if (!r.ok) return;
     const data = await r.json();
-    const nodes = (data?.nodes || []).filter((n) => n && n.healthy !== false && typeof n.url === "string" && n.url.startsWith("https://"));
+    const nodes = (data?.nodes || []).filter(
+      (n) =>
+        n &&
+        n.healthy !== false &&
+        typeof n.url === "string" &&
+        n.url.startsWith("https://") &&
+        (!Array.isArray(n.capabilities) || n.capabilities.includes("compact_ws"))
+    );
     if (nodes.length < 2) return;
     const probed = await Promise.all(
       nodes.map(async (n) => {
@@ -843,7 +850,7 @@ function defaultRelayList() {
     const live = probed.filter((p) => Number.isFinite(p.rtt)).sort((a, b) => a.rtt - b.rtt);
     if (!live.length) return;
     const ordered = live.map((p) => p.url);
-    sessionStorage.setItem("challenger_fastest_relays_v1", ordered.join(","));
+    sessionStorage.setItem("challenger_fastest_relays_v2", ordered.join(","));
     const curOrigin = state.activeRelays?.[0]?.origin;
     const bestRtt = live[0].rtt;
     const curEntry = live.find((p) => p.url === curOrigin);

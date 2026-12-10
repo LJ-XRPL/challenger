@@ -23,6 +23,7 @@ const PROOF_TIMEOUT_MS = 3500;
 const WORKER_TIMEOUT_MS = 8000;
 const SUBMIT_TIMEOUT_MS = 6000;
 const UNL_TIMEOUT_MS = 5000;
+const HELLO_TIMEOUT_MS = 5000;
 const UNL_MAX_BYTES = 256 * 1024;
 const UNL_REFRESH_MS = 30 * 60 * 1000;
 const MAX_HEADERS = 256;
@@ -208,6 +209,7 @@ export class ChallengerLightClient {
       rejected: false,
       peers: 0,
       reconnectTimer: 0,
+      helloTimer: 0,
       lastError: null,
     }));
 
@@ -231,6 +233,10 @@ export class ChallengerLightClient {
       clearTimeout(conn.reconnectTimer);
       conn.reconnectTimer = 0;
     }
+    if (conn.helloTimer) {
+      clearTimeout(conn.helloTimer);
+      conn.helloTimer = 0;
+    }
     conn.helloVerified = false;
 
     let ws;
@@ -250,6 +256,28 @@ export class ChallengerLightClient {
           ws.send(JSON.stringify({ type: "set_mode", compact: true }));
         } catch {}
       }
+      if (conn.helloTimer) clearTimeout(conn.helloTimer);
+      conn.helloTimer = setTimeout(() => {
+        conn.helloTimer = 0;
+        if (this._closed || conn.helloVerified || conn.rejected || conn.ws !== ws) return;
+        conn.rejected = true;
+        conn.lastError = "Relay did not send compact_ws hello handshake";
+        console.warn(`[challenger-light] ${conn.lastError} (${conn.relay.httpBase})`);
+        try {
+          ws.close(1008, "missing hello handshake");
+        } catch {
+          try { ws.close(); } catch {}
+        }
+        this._emit("relay_status", {
+          relay: conn.relay,
+          state: "rejected",
+          error: conn.lastError,
+          openCount: this._openConns().length,
+        });
+        if (this.connections.every((c) => c.rejected) && !this.unl) {
+          this._failReady(new Error(conn.lastError));
+        }
+      }, HELLO_TIMEOUT_MS);
       this._emit("relay_status", {
         relay: conn.relay,
         state: "open",
@@ -274,6 +302,10 @@ export class ChallengerLightClient {
       if (!msg || typeof msg !== "object") return;
 
       if (msg.type === "hello") {
+        if (conn.helloTimer) {
+          clearTimeout(conn.helloTimer);
+          conn.helloTimer = 0;
+        }
         const relayNet = typeof msg.network === "string" ? msg.network.trim().toLowerCase() : "";
         if (relayNet !== this.configuredNetwork) {
           conn.rejected = true;
@@ -381,6 +413,10 @@ export class ChallengerLightClient {
     };
 
     ws.onclose = () => {
+      if (conn.helloTimer) {
+        clearTimeout(conn.helloTimer);
+        conn.helloTimer = 0;
+      }
       conn.helloVerified = false;
       this._emit("relay_status", {
         relay: conn.relay,
@@ -403,6 +439,7 @@ export class ChallengerLightClient {
     }
     for (const conn of this.connections) {
       if (conn.reconnectTimer) clearTimeout(conn.reconnectTimer);
+      if (conn.helloTimer) clearTimeout(conn.helloTimer);
       if (conn.ws) conn.ws.close();
     }
     this.connections = [];
