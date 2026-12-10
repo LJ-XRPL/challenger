@@ -926,6 +926,7 @@ impl LakehouseReader {
     }
 
     /// Serves a historical XRPL `account_tx` RPC request from R2 `acct_idx_v3/` + `ledgers_v3/`.
+    /// Supports standard XRPL `{ "ledger": u32, "seq": u32 }` descending pagination markers.
     pub async fn handle_account_tx_rpc(
         &self,
         account_str: &str,
@@ -934,23 +935,42 @@ impl LakehouseReader {
         limit: usize,
         tip_seq: u32,
         binary: bool,
+        marker: Option<(u32, u32)>,
     ) -> Result<Option<Value>, String> {
         self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let acct_bytes = *acct.as_bytes();
         let cap = limit.clamp(1, 200);
 
-        let hi = ledger_max.unwrap_or(tip_seq).min(tip_seq);
+        let hi_raw = ledger_max.unwrap_or(tip_seq).min(tip_seq);
+        let hi = match marker {
+            Some((m_ledger, _)) => hi_raw.min(m_ledger),
+            None => hi_raw,
+        };
         let lo = ledger_min.unwrap_or(32_570);
+        if hi < lo {
+            return Ok(Some(json!({
+                "status": "success",
+                "account": account_str,
+                "ledger_index_min": lo,
+                "ledger_index_max": hi_raw,
+                "limit": cap,
+                "transactions": [],
+                "validated": true,
+                "lakehouse": true,
+            })));
+        }
         let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
         let lo_base = (lo / PACK_SIZE) * PACK_SIZE;
 
         let mut txs_out: Vec<Value> = Vec::new();
+        let mut next_marker: Option<(u32, u32)> = None;
         let mut base = hi_base;
         let mut scanned = 0usize;
+        let mut exhausted_range = false;
         const BATCH: usize = 8;
 
-        while base >= lo_base && scanned < MAX_SHARD_SCAN && txs_out.len() < cap {
+        'outer: while base >= lo_base && scanned < MAX_SHARD_SCAN {
             let mut batch_bases = Vec::with_capacity(BATCH);
             for _ in 0..BATCH {
                 if base < lo_base || scanned >= MAX_SHARD_SCAN {
@@ -960,6 +980,7 @@ impl LakehouseReader {
                 scanned += 1;
                 if base < PACK_SIZE {
                     base = 0;
+                    exhausted_range = true;
                     break;
                 }
                 base -= PACK_SIZE;
@@ -987,41 +1008,58 @@ impl LakehouseReader {
                 }
             }
             for seq_chunk in cand_seqs.chunks(8) {
-                if txs_out.len() >= cap {
-                    break;
-                }
                 let l_futs = seq_chunk.iter().map(|&s| self.get_ledger(s));
                 let ledgers = futures_util::future::join_all(l_futs).await;
                 for l_res in ledgers {
-                    if txs_out.len() >= cap {
-                        break;
-                    }
                     if let Ok(Some(bl)) = l_res {
                         let mut matched = extract_account_txs_from_ledger(&bl, acct_bytes, binary)?;
-                        for item in matched.drain(..) {
-                            txs_out.push(item);
-                            if txs_out.len() >= cap {
-                                break;
+                        for (tx_seq, item) in matched.drain(..) {
+                            if let Some((m_ledger, m_seq)) = marker {
+                                if bl.seq == m_ledger && tx_seq > m_seq {
+                                    continue;
+                                }
+                            }
+                            if txs_out.len() < cap {
+                                txs_out.push(item);
+                            } else {
+                                next_marker = Some((bl.seq, tx_seq));
+                                break 'outer;
                             }
                         }
                     }
                 }
             }
-            if base == 0 {
+            if exhausted_range || base < lo_base {
                 break;
             }
         }
 
-        Ok(Some(json!({
+        if next_marker.is_none() && !exhausted_range && scanned >= MAX_SHARD_SCAN && base >= lo_base {
+            let resume_ledger = base.saturating_add(PACK_SIZE.saturating_sub(1)).min(hi);
+            if resume_ledger >= lo {
+                next_marker = Some((resume_ledger, u32::MAX));
+            }
+        }
+
+        let mut resp = json!({
             "status": "success",
             "account": account_str,
             "ledger_index_min": lo,
-            "ledger_index_max": hi,
+            "ledger_index_max": hi_raw,
             "limit": cap,
             "transactions": txs_out,
             "validated": true,
             "lakehouse": true,
-        })))
+        });
+        if let Some((m_ledger, m_seq)) = next_marker {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "marker".to_owned(),
+                    json!({ "ledger": m_ledger, "seq": m_seq }),
+                );
+            }
+        }
+        Ok(Some(resp))
     }
 
     /// Returns the highest available `CHALSTATE v1` checkpoint `<= target_seq` from `state_v3/manifest.json`.
@@ -2965,14 +3003,14 @@ fn extract_account_txs_from_ledger(
     bl: &BinaryLedger,
     acct_bytes: [u8; 20],
     binary: bool,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<(u32, Value)>, String> {
     let close_time = if bl.header.len() == 118 {
         u32::from_be_bytes(bl.header[112..116].try_into().unwrap())
     } else {
         0
     };
-    let mut out = Vec::new();
-    for (tx_b, meta_b) in &bl.txs {
+    let mut out: Vec<(u32, Value)> = Vec::new();
+    for (tx_pos, (tx_b, meta_b)) in bl.txs.iter().enumerate() {
         let mut seen = BTreeSet::new();
         let tx_obj = decode_stobject(tx_b).ok();
         let meta_obj = decode_stobject(meta_b).ok();
@@ -2985,35 +3023,47 @@ fn extract_account_txs_from_ledger(
         if !seen.contains(&acct_bytes) {
             continue;
         }
+        let meta_j_opt = meta_obj.as_ref().and_then(|o| stobject_to_json(o).ok());
+        let tx_seq = meta_j_opt
+            .as_ref()
+            .and_then(|m| m.get("TransactionIndex"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(tx_pos as u32);
         let txh = hex::encode_upper(sha512_half_prefixed(b"TXN\0", tx_b));
         if binary {
-            out.push(json!({
-                "tx_blob": hex::encode_upper(tx_b),
-                "meta": hex::encode_upper(meta_b),
-                "validated": true,
-            }));
+            out.push((
+                tx_seq,
+                json!({
+                    "tx_blob": hex::encode_upper(tx_b),
+                    "meta": hex::encode_upper(meta_b),
+                    "validated": true,
+                }),
+            ));
         } else {
             let mut tx_j = tx_obj
                 .as_ref()
                 .and_then(|o| stobject_to_json(o).ok())
                 .unwrap_or_else(|| json!({}));
-            let meta_j = meta_obj
-                .as_ref()
-                .and_then(|o| stobject_to_json(o).ok())
-                .unwrap_or_else(|| json!({}));
+            let meta_j = meta_j_opt.unwrap_or_else(|| json!({}));
             if let Some(m) = tx_j.as_object_mut() {
                 m.insert("hash".to_owned(), Value::String(txh));
                 m.insert("ledger_index".to_owned(), json!(bl.seq));
                 m.insert("inLedger".to_owned(), json!(bl.seq));
                 m.insert("date".to_owned(), json!(close_time));
             }
-            out.push(json!({
-                "meta": meta_j,
-                "tx": tx_j,
-                "validated": true,
-            }));
+            out.push((
+                tx_seq,
+                json!({
+                    "meta": meta_j,
+                    "tx": tx_j,
+                    "validated": true,
+                }),
+            ));
         }
     }
+    // Standard XRPL descending order within a ledger (highest TransactionIndex first)
+    out.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     Ok(out)
 }
 

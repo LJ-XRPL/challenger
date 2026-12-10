@@ -86,7 +86,7 @@ const WS_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const WS_MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const WS_MAX_FRAME_BYTES: usize = 16 * 1024;
 const WS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
-const WS_MAX_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+const WS_MAX_WRITE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
@@ -3776,8 +3776,13 @@ async fn proxy_rippled_rpc(
                         .map(|n| n as u32);
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                     let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let marker = ws_req.get("marker").and_then(|m| {
+                        let l = m.get("ledger").and_then(|v| v.as_u64())? as u32;
+                        let s = m.get("seq").and_then(|v| v.as_u64()).unwrap_or(u32::MAX as u64) as u32;
+                        Some((l, s))
+                    });
                     if let Ok(Some(res)) = lh
-                        .handle_account_tx_rpc(acct, min_l, max_l, limit, tip_seq, binary)
+                        .handle_account_tx_rpc(acct, min_l, max_l, limit, tip_seq, binary, marker)
                         .await
                     {
                         return (
@@ -4321,8 +4326,13 @@ async fn proxy_rippled_rpc(
                         .map(|n| n as u32);
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                     let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let marker = ws_req.get("marker").and_then(|m| {
+                        let l = m.get("ledger").and_then(|v| v.as_u64())? as u32;
+                        let s = m.get("seq").and_then(|v| v.as_u64()).unwrap_or(u32::MAX as u64) as u32;
+                        Some((l, s))
+                    });
                     if let Ok(Some(res)) = lh
-                        .handle_account_tx_rpc(acct, min_l, max_l, limit, tip_seq, binary)
+                        .handle_account_tx_rpc(acct, min_l, max_l, limit, tip_seq, binary, marker)
                         .await
                     {
                         return (
