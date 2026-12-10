@@ -139,18 +139,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build & push 3-arch GHCR OCI index (amd64, arm64, riscv64)
+      - name: Build & push multi-arch GHCR OCI index (amd64, arm64)
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          mkdir -p docker-ctx/bin/amd64 docker-ctx/bin/arm64 docker-ctx/bin/riscv64
+          mkdir -p docker-ctx/bin/amd64 docker-ctx/bin/arm64
           tar -xzf artifacts/xrpl-light-relay-linux-amd64.tar.gz -C docker-ctx/bin/amd64
           tar -xzf artifacts/xrpl-light-relay-linux-arm64.tar.gz -C docker-ctx/bin/arm64
-          tar -xzf artifacts/xrpl-light-relay-linux-riscv64.tar.gz -C docker-ctx/bin/riscv64
           cp /etc/ssl/certs/ca-certificates.crt docker-ctx/ca-certificates.crt
           cp -r light docker-ctx/light
           cat > docker-ctx/Dockerfile <<'EOF'
-          FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          FROM ubuntu:24.04
           ARG BIN_DIR
           COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
           COPY --chmod=755 bin/${BIN_DIR}/xrpl-light-relay /usr/local/bin/xrpl-light-relay
@@ -162,11 +161,10 @@ jobs:
           ENTRYPOINT ["xrpl-light-relay"]
           CMD ["--listen", "0.0.0.0:8080", "--network", "mainnet", "--max-clients", "500", "--static-dir", "/srv/light"]
           EOF
-          for spec in "linux/amd64:amd64" "linux/arm64:arm64" "linux/riscv64:riscv64"; do
+          for spec in "linux/amd64:amd64" "linux/arm64:arm64"; do
             plat="${spec%%:*}"
             tag="${spec##*:}"
-            docker build --platform "$plat" --build-arg BIN_DIR="$tag" -t "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-${tag}" docker-ctx
-            docker push "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-${tag}"
+            docker buildx build --platform "$plat" --build-arg BIN_DIR="$tag" -t "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-${tag}" --push docker-ctx
           done
           TAGS=(-t "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}")
           if [[ "$RELEASE_TAG" =~ ^relay-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -174,5 +172,4 @@ jobs:
           fi
           docker buildx imagetools create "${TAGS[@]}" \
             "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-amd64" \
-            "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-arm64" \
-            "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-riscv64"
+            "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-arm64"
