@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. relay-v0.1.0)"
+        description: "Release tag (e.g. relay-v0.1.1)"
         required: true
-        default: "relay-v0.1.0"
+        default: "relay-v0.1.1"
 
 permissions:
   contents: write
@@ -39,15 +39,6 @@ jobs:
             ar: aarch64-linux-gnu-ar
             docker_arch: arm64
           - os: ubuntu-24.04
-            target: armv7-unknown-linux-gnueabihf
-            asset: xrpl-light-relay-linux-armv7
-            ext: tar.gz
-            bin: xrpl-light-relay
-            cross_pkg: gcc-arm-linux-gnueabihf
-            linker: arm-linux-gnueabihf-gcc
-            ar: arm-linux-gnueabihf-ar
-            docker_arch: arm-v7
-          - os: ubuntu-24.04
             target: riscv64gc-unknown-linux-gnu
             asset: xrpl-light-relay-linux-riscv64
             ext: tar.gz
@@ -66,16 +57,6 @@ jobs:
             asset: xrpl-light-relay-macos-x86_64
             ext: tar.gz
             bin: xrpl-light-relay
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: xrpl-light-relay-windows-x86_64
-            ext: zip
-            bin: xrpl-light-relay.exe
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            asset: xrpl-light-relay-windows-arm64
-            ext: zip
-            bin: xrpl-light-relay.exe
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -107,19 +88,10 @@ jobs:
           cargo build --release --locked -p xrpl-light-relay --target ${{ matrix.target }}
 
       - name: Package (Unix)
-        if: runner.os != 'Windows'
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
           tar -czf "dist/${{ matrix.asset }}.tar.gz" -C dist "${{ matrix.bin }}"
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\${{ matrix.bin }}"
-          Compress-Archive -Path "dist\${{ matrix.bin }}" -DestinationPath "dist\${{ matrix.asset }}.zip"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -167,14 +139,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build & push 4-arch GHCR OCI index (amd64, arm64, arm/v7, riscv64)
+      - name: Build & push 3-arch GHCR OCI index (amd64, arm64, riscv64)
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          mkdir -p docker-ctx/bin/amd64 docker-ctx/bin/arm64 docker-ctx/bin/arm-v7 docker-ctx/bin/riscv64
+          mkdir -p docker-ctx/bin/amd64 docker-ctx/bin/arm64 docker-ctx/bin/riscv64
           tar -xzf artifacts/xrpl-light-relay-linux-amd64.tar.gz -C docker-ctx/bin/amd64
           tar -xzf artifacts/xrpl-light-relay-linux-arm64.tar.gz -C docker-ctx/bin/arm64
-          tar -xzf artifacts/xrpl-light-relay-linux-armv7.tar.gz -C docker-ctx/bin/arm-v7
           tar -xzf artifacts/xrpl-light-relay-linux-riscv64.tar.gz -C docker-ctx/bin/riscv64
           cp /etc/ssl/certs/ca-certificates.crt docker-ctx/ca-certificates.crt
           cp -r light docker-ctx/light
@@ -191,7 +162,7 @@ jobs:
           ENTRYPOINT ["xrpl-light-relay"]
           CMD ["--listen", "0.0.0.0:8080", "--network", "mainnet", "--max-clients", "500", "--static-dir", "/srv/light"]
           EOF
-          for spec in "linux/amd64:amd64" "linux/arm64:arm64" "linux/arm/v7:arm-v7" "linux/riscv64:riscv64"; do
+          for spec in "linux/amd64:amd64" "linux/arm64:arm64" "linux/riscv64:riscv64"; do
             plat="${spec%%:*}"
             tag="${spec##*:}"
             docker build --platform "$plat" --build-arg BIN_DIR="$tag" -t "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-${tag}" docker-ctx
@@ -204,5 +175,4 @@ jobs:
           docker buildx imagetools create "${TAGS[@]}" \
             "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-amd64" \
             "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-arm64" \
-            "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-arm-v7" \
             "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-riscv64"
