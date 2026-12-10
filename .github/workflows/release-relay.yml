@@ -1,0 +1,208 @@
+name: Release Challenger Relay (Multi-Arch + Native)
+
+on:
+  push:
+    tags:
+      - "relay-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. relay-v0.1.0)"
+        required: true
+        default: "relay-v0.1.0"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-native:
+    name: Build (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: xrpl-light-relay-linux-amd64
+            ext: tar.gz
+            bin: xrpl-light-relay
+            docker_arch: amd64
+          - os: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            asset: xrpl-light-relay-linux-arm64
+            ext: tar.gz
+            bin: xrpl-light-relay
+            cross_pkg: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+            ar: aarch64-linux-gnu-ar
+            docker_arch: arm64
+          - os: ubuntu-24.04
+            target: armv7-unknown-linux-gnueabihf
+            asset: xrpl-light-relay-linux-armv7
+            ext: tar.gz
+            bin: xrpl-light-relay
+            cross_pkg: gcc-arm-linux-gnueabihf
+            linker: arm-linux-gnueabihf-gcc
+            ar: arm-linux-gnueabihf-ar
+            docker_arch: arm-v7
+          - os: ubuntu-24.04
+            target: riscv64gc-unknown-linux-gnu
+            asset: xrpl-light-relay-linux-riscv64
+            ext: tar.gz
+            bin: xrpl-light-relay
+            cross_pkg: gcc-riscv64-linux-gnu
+            linker: riscv64-linux-gnu-gcc
+            ar: riscv64-linux-gnu-ar
+            docker_arch: riscv64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: xrpl-light-relay-macos-arm64
+            ext: tar.gz
+            bin: xrpl-light-relay
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: xrpl-light-relay-macos-x86_64
+            ext: tar.gz
+            bin: xrpl-light-relay
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: xrpl-light-relay-windows-x86_64
+            ext: zip
+            bin: xrpl-light-relay.exe
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: xrpl-light-relay-windows-arm64
+            ext: zip
+            bin: xrpl-light-relay.exe
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux build & cross tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y perl make pkg-config ${{ matrix.cross_pkg }}
+
+      - name: Build xrpl-light-relay
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.linker }}" ]; then
+            TARGET_UPPER=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+            TARGET_UNDER=$(echo "${{ matrix.target }}" | tr '-' '_')
+            export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.linker }}"
+            export "CC_${TARGET_UNDER}=${{ matrix.linker }}"
+            export "AR_${TARGET_UNDER}=${{ matrix.ar }}"
+          fi
+          cargo build --release --locked -p xrpl-light-relay --target ${{ matrix.target }}
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          tar -czf "dist/${{ matrix.asset }}.tar.gz" -C dist "${{ matrix.bin }}"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\${{ matrix.bin }}"
+          Compress-Archive -Path "dist\${{ matrix.bin }}" -DestinationPath "dist\${{ matrix.asset }}.zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}.${{ matrix.ext }}
+
+  publish:
+    needs: build-native
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ! [[ "$RELEASE_TAG" =~ ^relay-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum xrpl-light-relay-* > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "Challenger Relay ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: artifacts/*
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push 4-arch GHCR OCI index (amd64, arm64, arm/v7, riscv64)
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p docker-ctx/bin/amd64 docker-ctx/bin/arm64 docker-ctx/bin/arm-v7 docker-ctx/bin/riscv64
+          tar -xzf artifacts/xrpl-light-relay-linux-amd64.tar.gz -C docker-ctx/bin/amd64
+          tar -xzf artifacts/xrpl-light-relay-linux-arm64.tar.gz -C docker-ctx/bin/arm64
+          tar -xzf artifacts/xrpl-light-relay-linux-armv7.tar.gz -C docker-ctx/bin/arm-v7
+          tar -xzf artifacts/xrpl-light-relay-linux-riscv64.tar.gz -C docker-ctx/bin/riscv64
+          cp /etc/ssl/certs/ca-certificates.crt docker-ctx/ca-certificates.crt
+          cp -r light docker-ctx/light
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          ARG BIN_DIR
+          COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+          COPY --chmod=755 bin/${BIN_DIR}/xrpl-light-relay /usr/local/bin/xrpl-light-relay
+          COPY light /srv/light
+          ENV LAKEHOUSE_PUBLIC_URL=https://archive.lukejudges.com
+          ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+          USER 65534:65534
+          EXPOSE 8080
+          ENTRYPOINT ["xrpl-light-relay"]
+          CMD ["--listen", "0.0.0.0:8080", "--network", "mainnet", "--max-clients", "500", "--static-dir", "/srv/light"]
+          EOF
+          for spec in "linux/amd64:amd64" "linux/arm64:arm64" "linux/arm/v7:arm-v7" "linux/riscv64:riscv64"; do
+            plat="${spec%%:*}"
+            tag="${spec##*:}"
+            docker build --platform "$plat" --build-arg BIN_DIR="$tag" -t "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-${tag}" docker-ctx
+            docker push "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-${tag}"
+          done
+          TAGS=(-t "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}")
+          if [[ "$RELEASE_TAG" =~ ^relay-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            TAGS+=(-t "ghcr.io/lj-xrpl/challenger-light:latest")
+          fi
+          docker buildx imagetools create "${TAGS[@]}" \
+            "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-amd64" \
+            "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-arm64" \
+            "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-arm-v7" \
+            "ghcr.io/lj-xrpl/challenger-light:${RELEASE_TAG}-riscv64"
