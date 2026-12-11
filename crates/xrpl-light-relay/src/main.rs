@@ -175,6 +175,7 @@ struct CliConfig {
     trust_cf_headers: bool,
     edge_secret: Option<String>,
     allowlist_ips: HashSet<IpAddr>,
+    loadtest_key: Option<String>,
     rpc_fallbacks: Vec<String>,
     has_own_rpc_hub: bool,
 }
@@ -221,6 +222,10 @@ where
                 .collect()
         })
         .unwrap_or_default();
+    let loadtest_key = std::env::var("CHALLENGER_LOADTEST_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let mut rpc_fallbacks: Vec<String> = Vec::new();
 
     let mut args = iter.into_iter();
@@ -441,6 +446,7 @@ where
         trust_cf_headers,
         edge_secret,
         allowlist_ips,
+        loadtest_key,
         rpc_fallbacks,
         has_own_rpc_hub,
     })
@@ -1073,10 +1079,27 @@ impl Drop for PerIpInflightGuard {
     }
 }
 
+/// RFC 2544 benchmark-only synthetic IP assigned to requests authenticated via
+/// `X-Challenger-Loadtest` matching `CHALLENGER_LOADTEST_KEY`.
+const LOADTEST_SYNTHETIC_IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 254));
+
 impl AppState {
+    fn has_valid_loadtest_header(&self, headers: &HeaderMap) -> bool {
+        let Some(ref secret) = self.config.loadtest_key else {
+            return false;
+        };
+        headers
+            .get("x-challenger-loadtest")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|provided| ct_eq(provided.trim().as_bytes(), secret.as_bytes()))
+    }
+
     fn is_ip_allowlisted(&self, raw_ip: IpAddr) -> bool {
-        !self.config.allowlist_ips.is_empty()
-            && self.config.allowlist_ips.contains(&normalize_client_ip(raw_ip))
+        let norm = normalize_client_ip(raw_ip);
+        if self.config.loadtest_key.is_some() && norm == LOADTEST_SYNTHETIC_IP {
+            return true;
+        }
+        !self.config.allowlist_ips.is_empty() && self.config.allowlist_ips.contains(&norm)
     }
 
     fn next_unpredictable_cookie(&self) -> u32 {
@@ -2915,12 +2938,17 @@ async fn ws_upgrade_common(
     state: Arc<AppState>,
     start_in_rpc_mode: bool,
 ) -> Response {
-    let (client_ip, mesh_routed) = extract_client_ip_with_edge(
+    let (extracted_ip, mesh_routed) = extract_client_ip_with_edge(
         &headers,
         addr.ip(),
         state.config.trust_cf_headers,
         state.config.edge_secret.as_deref(),
     );
+    let client_ip = if state.has_valid_loadtest_header(&headers) {
+        LOADTEST_SYNTHETIC_IP
+    } else {
+        extracted_ip
+    };
     if !mesh_routed && !is_origin_allowed(&headers, &state.config.allowed_origins) {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
         state.reject_counters.origin_denied.fetch_add(1, Ordering::Relaxed);
@@ -5255,12 +5283,17 @@ async fn http_rpc_handler(
         return (StatusCode::PAYLOAD_TOO_LARGE, resp_headers, r#"{"result":{"status":"error","error":"invalidParams","error_message":"request too large"}}"#.to_owned()).into_response();
     }
 
-    let (client_ip, _) = extract_client_ip_with_edge(
+    let (extracted_ip, _) = extract_client_ip_with_edge(
         &headers,
         addr.ip(),
         state.config.trust_cf_headers,
         state.config.edge_secret.as_deref(),
     );
+    let client_ip = if state.has_valid_loadtest_header(&headers) {
+        LOADTEST_SYNTHETIC_IP
+    } else {
+        extracted_ip
+    };
     if state.is_ip_banned(client_ip).await || !state.check_rpc_rate_limit(client_ip).await {
         return (StatusCode::TOO_MANY_REQUESTS, resp_headers, r#"{"result":{"status":"error","error":"slowDown","error_message":"RPC rate limit exceeded"}}"#.to_owned()).into_response();
     }
