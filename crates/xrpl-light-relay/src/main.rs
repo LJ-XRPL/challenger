@@ -174,6 +174,7 @@ struct CliConfig {
     allowed_origins: Vec<String>,
     trust_cf_headers: bool,
     edge_secret: Option<String>,
+    allowlist_ips: HashSet<IpAddr>,
     rpc_fallbacks: Vec<String>,
     has_own_rpc_hub: bool,
 }
@@ -211,6 +212,15 @@ where
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let allowlist_ips: HashSet<IpAddr> = std::env::var("CHALLENGER_ALLOWLIST_IPS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .map(normalize_client_ip)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut rpc_fallbacks: Vec<String> = Vec::new();
 
     let mut args = iter.into_iter();
@@ -430,6 +440,7 @@ where
         allowed_origins,
         trust_cf_headers,
         edge_secret,
+        allowlist_ips,
         rpc_fallbacks,
         has_own_rpc_hub,
     })
@@ -1051,6 +1062,11 @@ impl Drop for PerIpInflightGuard {
 }
 
 impl AppState {
+    fn is_ip_allowlisted(&self, raw_ip: IpAddr) -> bool {
+        !self.config.allowlist_ips.is_empty()
+            && self.config.allowlist_ips.contains(&normalize_client_ip(raw_ip))
+    }
+
     fn next_unpredictable_cookie(&self) -> u32 {
         let mut rnd_bytes = [0u8; 4];
         let _ = openssl::rand::rand_bytes(&mut rnd_bytes);
@@ -1066,7 +1082,11 @@ impl AppState {
 
     fn try_acquire_per_ip_inflight(self: &Arc<Self>, raw_ip: IpAddr) -> Option<PerIpInflightGuard> {
         let ip = normalize_client_ip(raw_ip);
-        let cap = MAX_PER_IP_INFLIGHT_PROOFS.min(self.config.max_inflight_proofs.max(1));
+        let cap = if self.is_ip_allowlisted(ip) {
+            self.config.max_inflight_proofs.max(1)
+        } else {
+            MAX_PER_IP_INFLIGHT_PROOFS.min(self.config.max_inflight_proofs.max(1))
+        };
         let mut map = self.inflight_per_ip.lock().ok()?;
         let count = map.entry(ip).or_insert(0);
         if *count >= cap {
@@ -1080,6 +1100,9 @@ impl AppState {
     }
 
     async fn check_per_ip_proof_rate_limit(&self, ip: IpAddr) -> bool {
+        if self.is_ip_allowlisted(ip) {
+            return true;
+        }
         if !check_rate_limit(
             &self.rate_limits,
             ip,
@@ -1139,7 +1162,10 @@ impl AppState {
     }
 
     async fn check_rpc_rate_limit(&self, ip: IpAddr) -> bool {
-        let cap = self.config.max_proofs_per_min.saturating_mul(2).max(120);
+        if self.is_ip_allowlisted(ip) {
+            return true;
+        }
+        let cap = self.config.max_proofs_per_min.saturating_mul(5).max(3000);
         let ok = check_rate_limit(&self.rpc_rate_limits, ip, cap, Duration::from_secs(60)).await;
         if !ok {
             self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
@@ -1156,6 +1182,9 @@ impl AppState {
     }
 
     async fn check_connect_rate_limit(&self, ip: IpAddr) -> bool {
+        if self.is_ip_allowlisted(ip) {
+            return true;
+        }
         check_rate_limit(
             &self.connect_rate_limits,
             ip,
@@ -1166,6 +1195,9 @@ impl AppState {
     }
 
     async fn is_ip_banned(&self, raw_ip: IpAddr) -> bool {
+        if self.is_ip_allowlisted(raw_ip) {
+            return false;
+        }
         let ip = normalize_client_ip(raw_ip);
         let mut guard = self.banned_ips.lock().await;
         let now = Instant::now();
@@ -2650,7 +2682,7 @@ impl ClientSlotGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let entry = per_ip.entry(ip).or_insert(0);
-            if *entry >= state.config.max_clients_per_ip {
+            if !state.is_ip_allowlisted(ip) && *entry >= state.config.max_clients_per_ip {
                 return Err(SlotError::PerIpCap);
             }
             *entry += 1;
@@ -3066,8 +3098,9 @@ async fn handle_ws_client(
         }
     }
 
-    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(32);
-    let conn_inflight = Arc::new(Semaphore::new(64));
+    let is_allowlisted = state.is_ip_allowlisted(ip);
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(if is_allowlisted { 512 } else { 128 });
+    let conn_inflight = Arc::new(Semaphore::new(if is_allowlisted { 256 } else { 64 }));
     let mut frame_window: VecDeque<Instant> = VecDeque::with_capacity(64);
     let mut bad_frames: u32 = 0;
     let mut compact_mode = true;
