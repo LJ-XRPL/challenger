@@ -700,6 +700,31 @@ type CachedValidation = ((Hash256, String), Arc<Vec<u8>>);
 
 const RPC_LATENCY_WINDOW: usize = 512;
 const RPC_LATENCY_BUCKETS_MS: [u64; 10] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
+const MAX_SCHEMA_MISSES: usize = 200;
+const MAX_WS_SUB_ACCOUNTS: usize = 64;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct SchemaMiss {
+    command: String,
+    param_keys: Vec<String>,
+    error: String,
+    count: u64,
+}
+
+fn extract_param_keys(req: &serde_json::Value) -> Vec<String> {
+    let Some(obj) = req.as_object() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = obj
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "id" | "command" | "method"))
+        .take(32)
+        .map(|k| k.chars().take(64).collect())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum RpcBackend {
@@ -741,6 +766,7 @@ struct RpcTelemetry {
     methods: std::sync::Mutex<HashMap<&'static str, u64>>,
     by_method_backend: std::sync::Mutex<HashMap<(&'static str, RpcBackend), MethodBackendStats>>,
     latencies_ms: std::sync::Mutex<VecDeque<u32>>,
+    schema_misses: std::sync::Mutex<VecDeque<SchemaMiss>>,
 }
 
 impl RpcTelemetry {
@@ -751,6 +777,7 @@ impl RpcTelemetry {
             methods: std::sync::Mutex::new(HashMap::new()),
             by_method_backend: std::sync::Mutex::new(HashMap::new()),
             latencies_ms: std::sync::Mutex::new(VecDeque::with_capacity(RPC_LATENCY_WINDOW)),
+            schema_misses: std::sync::Mutex::new(VecDeque::with_capacity(MAX_SCHEMA_MISSES)),
         }
     }
 
@@ -834,6 +861,30 @@ impl RpcTelemetry {
         }
     }
 
+    fn record_schema_miss(&self, cmd: &str, param_keys: Vec<String>, error: &str) {
+        let command: String = cmd.chars().take(64).collect();
+        let error: String = error.chars().take(64).collect();
+        let Ok(mut ring) = self.schema_misses.lock() else {
+            return;
+        };
+        if let Some(existing) = ring
+            .iter_mut()
+            .find(|m| m.command == command && m.param_keys == param_keys && m.error == error)
+        {
+            existing.count = existing.count.saturating_add(1);
+            return;
+        }
+        if ring.len() >= MAX_SCHEMA_MISSES {
+            ring.pop_front();
+        }
+        ring.push_back(SchemaMiss {
+            command,
+            param_keys,
+            error,
+            count: 1,
+        });
+    }
+
     fn snapshot(&self) -> serde_json::Value {
         let methods: HashMap<&'static str, u64> = self
             .methods
@@ -867,6 +918,18 @@ impl RpcTelemetry {
             };
             (Some(pct(50)), Some(pct(95)), Some(pct(99)))
         };
+        let mut schema_misses: Vec<SchemaMiss> = self
+            .schema_misses
+            .lock()
+            .map(|r| r.iter().cloned().collect())
+            .unwrap_or_default();
+        schema_misses.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.command.cmp(&b.command))
+                .then_with(|| a.error.cmp(&b.error))
+        });
+        schema_misses.truncate(50);
         serde_json::json!({
             "total": self.total.load(Ordering::Relaxed),
             "errors": self.errors.load(Ordering::Relaxed),
@@ -876,6 +939,7 @@ impl RpcTelemetry {
             "p99_ms": p99,
             "methods": methods,
             "backends": backends_json,
+            "schema_misses": schema_misses,
         })
     }
 
@@ -2947,6 +3011,8 @@ async fn handle_ws_client(
     let mut rx = state.broadcast_tx.subscribe();
     let mut rpc_mode = start_in_rpc_mode;
     let mut rpc_sub_ledger = false;
+    let mut rpc_sub_transactions = false;
+    let mut rpc_sub_accounts: HashSet<String> = HashSet::new();
     let mut last_rpc_seq: u32 = 0;
 
     // Send hello + recent quorum-validated headers + deduplicated validations (skipped in pure /rpc mode).
@@ -3244,13 +3310,56 @@ async fn handle_ws_client(
                                         rpc_mode = true;
                                         let cmd = val.get("command").and_then(|c| c.as_str()).unwrap_or("");
                                         if cmd == "subscribe" {
-                                            if val.get("streams").and_then(|s| s.as_array()).is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("ledger"))) {
-                                                rpc_sub_ledger = true;
+                                            if let Some(arr) = val.get("streams").and_then(|s| s.as_array()) {
+                                                for stream in arr.iter().filter_map(|x| x.as_str()) {
+                                                    match stream {
+                                                        "ledger" => rpc_sub_ledger = true,
+                                                        "transactions" | "transactions_proposed" => {
+                                                            rpc_sub_transactions = true;
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
                                             }
+                                            if let Some(arr) = val.get("accounts").and_then(|a| a.as_array()) {
+                                                for acct in arr.iter().filter_map(|x| x.as_str()) {
+                                                    if rpc_sub_accounts.len() >= MAX_WS_SUB_ACCOUNTS {
+                                                        break;
+                                                    }
+                                                    rpc_sub_accounts.insert(acct.to_owned());
+                                                }
+                                            }
+                                            debug!(
+                                                %ip,
+                                                ledger = rpc_sub_ledger,
+                                                transactions = rpc_sub_transactions,
+                                                accounts = rpc_sub_accounts.len(),
+                                                "updated WS RPC subscribe state"
+                                            );
                                         } else if cmd == "unsubscribe" {
-                                            if val.get("streams").and_then(|s| s.as_array()).is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("ledger"))) {
-                                                rpc_sub_ledger = false;
+                                            if let Some(arr) = val.get("streams").and_then(|s| s.as_array()) {
+                                                for stream in arr.iter().filter_map(|x| x.as_str()) {
+                                                    match stream {
+                                                        "ledger" => rpc_sub_ledger = false,
+                                                        "transactions" | "transactions_proposed" => {
+                                                            rpc_sub_transactions = false;
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
                                             }
+                                            if let Some(arr) = val.get("accounts").and_then(|a| a.as_array()) {
+                                                for acct in arr.iter().filter_map(|x| x.as_str()) {
+                                                    rpc_sub_accounts.remove(acct);
+                                                }
+                                            }
+                                            debug!(
+                                                %ip,
+                                                ledger = rpc_sub_ledger,
+                                                transactions = rpc_sub_transactions,
+                                                accounts = rpc_sub_accounts.len(),
+                                                "updated WS RPC unsubscribe state"
+                                            );
                                         }
                                         if !state.check_rpc_rate_limit(ip).await {
                                             let err_j = serde_json::json!({
@@ -3280,11 +3389,21 @@ async fn handle_ws_client(
                                         let st = Arc::clone(&state);
                                         let reply_tx = direct_tx.clone();
                                         let cmd_owned = cmd.to_owned();
+                                        let param_keys = extract_param_keys(&val);
                                         tokio::spawn(async move {
                                             let _conn_permit = conn_permit;
                                             let t0 = Instant::now();
                                             let (res, backend) = handle_rippled_rpc(&st, ip, val).await;
                                             let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
+                                            if !ok {
+                                                if let Some(err_code) = res
+                                                    .get("error")
+                                                    .or_else(|| res.get("result").and_then(|r| r.get("error")))
+                                                    .and_then(|e| e.as_str())
+                                                {
+                                                    st.rpc_telemetry.record_schema_miss(&cmd_owned, param_keys, err_code);
+                                                }
+                                            }
                                             st.rpc_telemetry.record_with_backend(&cmd_owned, backend, ok, t0.elapsed().as_millis() as u32);
                                             let _ = reply_tx.send(res.to_string()).await;
                                         });
@@ -3368,21 +3487,27 @@ async fn handle_rippled_rpc(
 
     match cmd {
         "ping" => ok(serde_json::json!({})),
-        "subscribe" | "unsubscribe" => {
-            if let Some((h, seq, _)) = latest_quorum_ledger_info(state).await {
-                ok(serde_json::json!({
-                    "ledger_index": seq,
-                    "ledger_hash": hex::encode_upper(h.as_bytes()),
-                    "fee_base": 10,
-                    "fee_ref": 10,
-                    "reserve_base": 1_000_000,
-                    "reserve_inc": 200_000,
-                    "validated_ledgers": format!("{seq}"),
-                }))
-            } else {
-                ok(serde_json::json!({}))
+        "subscribe" => {
+            let sub_ledger = req
+                .get("streams")
+                .and_then(|s| s.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("ledger")));
+            if sub_ledger {
+                if let Some((h, seq, _)) = latest_quorum_ledger_info(state).await {
+                    return ok(serde_json::json!({
+                        "ledger_index": seq,
+                        "ledger_hash": hex::encode_upper(h.as_bytes()),
+                        "fee_base": 10,
+                        "fee_ref": 10,
+                        "reserve_base": 1_000_000,
+                        "reserve_inc": 200_000,
+                        "validated_ledgers": format!("{seq}"),
+                    }));
+                }
             }
+            ok(serde_json::json!({}))
         }
+        "unsubscribe" => ok(serde_json::json!({})),
         "ledger_closed" | "ledger_current" => {
             let Some((h, seq, _)) = latest_quorum_ledger_info(state).await else {
                 return err("noNetwork", "relay is syncing validated ledgers");
@@ -3727,6 +3852,80 @@ async fn read_bounded_rpc_json(mut resp: reqwest::Response, max_bytes: usize) ->
     serde_json::from_slice(&buf).ok()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAccountTxParams {
+    ledger_min: Option<u32>,
+    ledger_max: Option<u32>,
+    limit: usize,
+    binary: bool,
+    forward: bool,
+    api_version: u32,
+    marker: Option<(u32, u32)>,
+}
+
+fn parse_account_tx_params(ws_req: &serde_json::Value) -> ParsedAccountTxParams {
+    let parse_ledger_bound = |key: &str| -> Option<u32> {
+        ws_req
+            .get(key)
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            })
+            .filter(|&n| n > 0)
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    let ledger_min = parse_ledger_bound("ledger_index_min");
+    let ledger_max = parse_ledger_bound("ledger_index_max");
+    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let binary = ws_req
+        .get("binary")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let forward = ws_req
+        .get("forward")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let api_version = ws_req
+        .get("api_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as u32;
+    let marker = ws_req.get("marker").and_then(|m| {
+        let l = m.get("ledger").and_then(|v| v.as_u64())? as u32;
+        let s = m
+            .get("seq")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(if forward { 0 } else { u32::MAX as u64 }) as u32;
+        Some((l, s))
+    });
+    ParsedAccountTxParams {
+        ledger_min,
+        ledger_max,
+        limit,
+        binary,
+        forward,
+        api_version,
+        marker,
+    }
+}
+
+fn extract_account_tx_hash(entry: &serde_json::Value) -> Option<&str> {
+    entry
+        .get("hash")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            entry
+                .get("tx")
+                .and_then(|t| t.get("hash"))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            entry
+                .get("tx_json")
+                .and_then(|t| t.get("hash"))
+                .and_then(|v| v.as_str())
+        })
+}
+
 async fn proxy_rippled_rpc(
     state: &Arc<AppState>,
     cmd: &str,
@@ -3762,27 +3961,24 @@ async fn proxy_rippled_rpc(
                 }
             }
         } else if cmd == "account_tx" {
-            let max_l = ws_req
-                .get("ledger_index_max")
-                .and_then(|v| v.as_i64())
-                .filter(|&n| n > 0)
-                .map(|n| n as u32);
-            if max_l.is_some_and(|m| m < tip_seq.saturating_sub(1000)) {
+            let p = parse_account_tx_params(ws_req);
+            let route_to_lakehouse = p.forward
+                || p.ledger_max.is_some_and(|m| m < tip_seq.saturating_sub(1000))
+                || p.marker.is_some_and(|(l, _)| l < tip_seq.saturating_sub(200));
+            if route_to_lakehouse {
                 if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
-                    let min_l = ws_req
-                        .get("ledger_index_min")
-                        .and_then(|v| v.as_i64())
-                        .filter(|&n| n > 0)
-                        .map(|n| n as u32);
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                    let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let marker = ws_req.get("marker").and_then(|m| {
-                        let l = m.get("ledger").and_then(|v| v.as_u64())? as u32;
-                        let s = m.get("seq").and_then(|v| v.as_u64()).unwrap_or(u32::MAX as u64) as u32;
-                        Some((l, s))
-                    });
                     if let Ok(Some(res)) = lh
-                        .handle_account_tx_rpc(acct, min_l, max_l, limit, tip_seq, binary, marker)
+                        .handle_account_tx_rpc(lakehouse::AccountTxQuery {
+                            account: acct,
+                            ledger_min: p.ledger_min,
+                            ledger_max: p.ledger_max,
+                            limit: p.limit,
+                            tip_seq,
+                            binary: p.binary,
+                            forward: p.forward,
+                            api_version: p.api_version,
+                            marker: p.marker,
+                        })
                         .await
                     {
                         return (
@@ -4238,6 +4434,111 @@ async fn proxy_rippled_rpc(
                             }));
                             break;
                         }
+                        // Seamless Hub + Lakehouse stitching when hub's retention window didn't
+                        // cover the full requested `account_tx` range.
+                        if cmd == "account_tx" {
+                            if let Some(lh) = &state.lakehouse {
+                                let p = parse_account_tx_params(ws_req);
+                                let hub_txs = result.get("transactions").and_then(|t| t.as_array());
+                                let hub_len = hub_txs.map_or(0, Vec::len);
+                                let hub_marker_none = result.get("marker").is_none();
+                                let hub_min = result
+                                    .get("ledger_index_min")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|v| v as u32);
+                                if hub_txs.is_some()
+                                    && hub_len < p.limit
+                                    && hub_marker_none
+                                    && !p.forward
+                                {
+                                    if let (Some(hm), Some(acct)) = (
+                                        hub_min,
+                                        ws_req.get("account").and_then(|v| v.as_str()),
+                                    ) {
+                                        if hm > p.ledger_min.unwrap_or(32_570) {
+                                            if let Ok(Some(lh_res)) = lh
+                                                .handle_account_tx_rpc(lakehouse::AccountTxQuery {
+                                                    account: acct,
+                                                    ledger_min: p.ledger_min,
+                                                    ledger_max: Some(hm.saturating_sub(1)),
+                                                    limit: p.limit.saturating_sub(hub_len),
+                                                    tip_seq,
+                                                    binary: p.binary,
+                                                    forward: false,
+                                                    api_version: p.api_version,
+                                                    marker: None,
+                                                })
+                                                .await
+                                            {
+                                                let mut stitched = result.clone();
+                                                if let Some(obj) = stitched.as_object_mut() {
+                                                    let mut seen: HashSet<String> = HashSet::new();
+                                                    if let Some(arr) = obj
+                                                        .get("transactions")
+                                                        .and_then(|t| t.as_array())
+                                                    {
+                                                        for entry in arr {
+                                                            if let Some(h) =
+                                                                extract_account_tx_hash(entry)
+                                                            {
+                                                                seen.insert(h.to_ascii_uppercase());
+                                                            }
+                                                        }
+                                                    }
+                                                    if let (Some(dst), Some(src)) = (
+                                                        obj.get_mut("transactions")
+                                                            .and_then(|t| t.as_array_mut()),
+                                                        lh_res
+                                                            .get("transactions")
+                                                            .and_then(|t| t.as_array()),
+                                                    ) {
+                                                        for entry in src {
+                                                            let is_dup =
+                                                                extract_account_tx_hash(entry)
+                                                                    .is_some_and(|h| {
+                                                                        !seen.insert(
+                                                                            h.to_ascii_uppercase(),
+                                                                        )
+                                                                    });
+                                                            if !is_dup {
+                                                                dst.push(entry.clone());
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some(lh_min) =
+                                                        lh_res.get("ledger_index_min")
+                                                    {
+                                                        obj.insert(
+                                                            "ledger_index_min".to_owned(),
+                                                            lh_min.clone(),
+                                                        );
+                                                    }
+                                                    if let Some(lh_marker) = lh_res.get("marker") {
+                                                        obj.insert(
+                                                            "marker".to_owned(),
+                                                            lh_marker.clone(),
+                                                        );
+                                                    }
+                                                    obj.insert(
+                                                        "stitched_lakehouse".to_owned(),
+                                                        serde_json::json!(true),
+                                                    );
+                                                }
+                                                return (
+                                                    serde_json::json!({
+                                                        "id": id,
+                                                        "status": "success",
+                                                        "type": "response",
+                                                        "result": stitched,
+                                                    }),
+                                                    RpcBackend::Hub,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // If hub returned empty `account_tx`, fall through to Lakehouse R2 below.
                         let empty_acct_tx = cmd == "account_tx"
                             && result
@@ -4314,25 +4615,19 @@ async fn proxy_rippled_rpc(
             }
             "account_tx" => {
                 if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
-                    let min_l = ws_req
-                        .get("ledger_index_min")
-                        .and_then(|v| v.as_i64())
-                        .filter(|&n| n > 0)
-                        .map(|n| n as u32);
-                    let max_l = ws_req
-                        .get("ledger_index_max")
-                        .and_then(|v| v.as_i64())
-                        .filter(|&n| n > 0)
-                        .map(|n| n as u32);
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                    let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let marker = ws_req.get("marker").and_then(|m| {
-                        let l = m.get("ledger").and_then(|v| v.as_u64())? as u32;
-                        let s = m.get("seq").and_then(|v| v.as_u64()).unwrap_or(u32::MAX as u64) as u32;
-                        Some((l, s))
-                    });
+                    let p = parse_account_tx_params(ws_req);
                     if let Ok(Some(res)) = lh
-                        .handle_account_tx_rpc(acct, min_l, max_l, limit, tip_seq, binary, marker)
+                        .handle_account_tx_rpc(lakehouse::AccountTxQuery {
+                            account: acct,
+                            ledger_min: p.ledger_min,
+                            ledger_max: p.ledger_max,
+                            limit: p.limit,
+                            tip_seq,
+                            binary: p.binary,
+                            forward: p.forward,
+                            api_version: p.api_version,
+                            marker: p.marker,
+                        })
                         .await
                     {
                         return (
@@ -4466,9 +4761,22 @@ async fn http_rpc_handler(
     ws_obj.insert("id".to_owned(), val.get("id").cloned().unwrap_or(serde_json::Value::Null));
     ws_obj.insert("command".to_owned(), serde_json::json!(method));
 
+    let ws_req = serde_json::Value::Object(ws_obj);
+    let param_keys = extract_param_keys(&ws_req);
     let t0 = Instant::now();
-    let (res, backend) = handle_rippled_rpc(&state, client_ip, serde_json::Value::Object(ws_obj)).await;
+    let (res, backend) = handle_rippled_rpc(&state, client_ip, ws_req).await;
     let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
+    if !ok {
+        if let Some(err_code) = res
+            .get("error")
+            .or_else(|| res.get("result").and_then(|r| r.get("error")))
+            .and_then(|e| e.as_str())
+        {
+            state
+                .rpc_telemetry
+                .record_schema_miss(method, param_keys, err_code);
+        }
+    }
     state.rpc_telemetry.record_with_backend(method, backend, ok, t0.elapsed().as_millis() as u32);
 
     let out = if let Some(mut result) = res.get("result").cloned() {
@@ -5433,5 +5741,101 @@ mod tests {
         assert!(prom.contains("challenger_rpc_requests_total{method=\"simulate\",backend=\"hub\",status=\"ok\"} 1"));
         assert!(prom.contains("challenger_rpc_requests_total{method=\"ledger\",backend=\"lakehouse\",status=\"ok\"} 1"));
         assert!(prom.contains("challenger_rpc_duration_ms_bucket{method=\"ledger\",backend=\"lakehouse\",le=\"250\"} 1"));
+    }
+
+    #[test]
+    fn parse_account_tx_params_handles_sentinels_flags_and_marker() {
+        // Defaults when fields are omitted
+        let p_default = parse_account_tx_params(&serde_json::json!({
+            "command": "account_tx",
+            "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+        }));
+        assert_eq!(p_default.ledger_min, None);
+        assert_eq!(p_default.ledger_max, None);
+        assert_eq!(p_default.limit, 20);
+        assert!(!p_default.binary);
+        assert!(!p_default.forward);
+        assert_eq!(p_default.api_version, 1);
+        assert_eq!(p_default.marker, None);
+
+        // -1 and 0 sentinels normalize to None
+        let p_sentinels = parse_account_tx_params(&serde_json::json!({
+            "ledger_index_min": -1,
+            "ledger_index_max": -1,
+            "limit": 50,
+            "binary": true,
+            "forward": true,
+            "api_version": 2,
+            "marker": { "ledger": 42_000_000 }
+        }));
+        assert_eq!(p_sentinels.ledger_min, None);
+        assert_eq!(p_sentinels.ledger_max, None);
+        assert_eq!(p_sentinels.limit, 50);
+        assert!(p_sentinels.binary);
+        assert!(p_sentinels.forward);
+        assert_eq!(p_sentinels.api_version, 2);
+        // Omitted marker.seq defaults to 0 when forward == true
+        assert_eq!(p_sentinels.marker, Some((42_000_000, 0)));
+
+        // Explicit bounds + marker.seq and reverse default seq
+        let p_rev = parse_account_tx_params(&serde_json::json!({
+            "ledger_index_min": 32_570,
+            "ledger_index_max": 90_000_000,
+            "forward": false,
+            "marker": { "ledger": 88_000_000 }
+        }));
+        assert_eq!(p_rev.ledger_min, Some(32_570));
+        assert_eq!(p_rev.ledger_max, Some(90_000_000));
+        assert_eq!(p_rev.marker, Some((88_000_000, u32::MAX)));
+
+        let p_exact = parse_account_tx_params(&serde_json::json!({
+            "ledger_index_min": 0,
+            "ledger_index_max": 50_000_000,
+            "marker": { "ledger": 49_999_999, "seq": 7 }
+        }));
+        assert_eq!(p_exact.ledger_min, None);
+        assert_eq!(p_exact.ledger_max, Some(50_000_000));
+        assert_eq!(p_exact.marker, Some((49_999_999, 7)));
+    }
+
+    #[test]
+    fn rpc_telemetry_schema_misses_deduplicates_and_caps() {
+        let t = RpcTelemetry::new();
+
+        // extract_param_keys sorts keys, strips envelope fields, and never stores values
+        let keys = extract_param_keys(&serde_json::json!({
+            "id": 99,
+            "command": "account_tx",
+            "forward": true,
+            "account": "rSECRETADDRESS123456789"
+        }));
+        assert_eq!(keys, vec!["account".to_owned(), "forward".to_owned()]);
+
+        // Duplicate misses increment count instead of adding new entries
+        for _ in 0..5 {
+            t.record_schema_miss("account_tx", keys.clone(), "invalidParams");
+        }
+        assert_eq!(t.schema_misses.lock().unwrap().len(), 1);
+        assert_eq!(t.schema_misses.lock().unwrap()[0].count, 5);
+
+        // Fill beyond MAX_SCHEMA_MISSES (200) to verify bounded ring buffer
+        for i in 0..250 {
+            t.record_schema_miss(
+                &format!("cmd_{i}"),
+                vec!["param_a".to_owned()],
+                "unknownCmd",
+            );
+        }
+        assert_eq!(t.schema_misses.lock().unwrap().len(), MAX_SCHEMA_MISSES);
+
+        // Add a high-count miss and verify snapshot returns top 50 sorted descending by count
+        for _ in 0..12 {
+            t.record_schema_miss("hot_missing_cmd", vec!["x".to_owned()], "unknownCmd");
+        }
+        let snap = t.snapshot();
+        let misses = snap["schema_misses"].as_array().unwrap();
+        assert_eq!(misses.len(), 50);
+        assert_eq!(misses[0]["command"], "hot_missing_cmd");
+        assert_eq!(misses[0]["count"], 12);
     }
 }

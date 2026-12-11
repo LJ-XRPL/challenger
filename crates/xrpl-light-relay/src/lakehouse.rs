@@ -72,6 +72,19 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLru<K, V> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AccountTxQuery<'a> {
+    pub account: &'a str,
+    pub ledger_min: Option<u32>,
+    pub ledger_max: Option<u32>,
+    pub limit: usize,
+    pub tip_seq: u32,
+    pub binary: bool,
+    pub forward: bool,
+    pub api_version: u32,
+    pub marker: Option<(u32, u32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BinaryLedger {
     pub seq: u32,
@@ -926,33 +939,34 @@ impl LakehouseReader {
     }
 
     /// Serves a historical XRPL `account_tx` RPC request from R2 `acct_idx_v3/` + `ledgers_v3/`.
-    /// Supports standard XRPL `{ "ledger": u32, "seq": u32 }` descending pagination markers.
-    pub async fn handle_account_tx_rpc(
-        &self,
-        account_str: &str,
-        ledger_min: Option<u32>,
-        ledger_max: Option<u32>,
-        limit: usize,
-        tip_seq: u32,
-        binary: bool,
-        marker: Option<(u32, u32)>,
-    ) -> Result<Option<Value>, String> {
+    /// Supports standard XRPL `{ "ledger": u32, "seq": u32 }` pagination markers, both descending
+    /// (`forward = false`) and ascending (`forward = true`) traversal, and API v1 / v2 formatting.
+    pub async fn handle_account_tx_rpc(&self, q: AccountTxQuery<'_>) -> Result<Option<Value>, String> {
         self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
-        let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
+        let acct = AccountId::from_base58(q.account).map_err(|_| "actMalformed".to_owned())?;
         let acct_bytes = *acct.as_bytes();
-        let cap = limit.clamp(1, 200);
+        let cap = q.limit.clamp(1, 200);
 
-        let hi_raw = ledger_max.unwrap_or(tip_seq).min(tip_seq);
-        let hi = match marker {
-            Some((m_ledger, _)) => hi_raw.min(m_ledger),
-            None => hi_raw,
+        let hi_raw = q.ledger_max.unwrap_or(q.tip_seq).min(q.tip_seq);
+        let lo_raw = q.ledger_min.unwrap_or(32_570);
+        let (lo, hi) = if q.forward {
+            let lo_clamped = match q.marker {
+                Some((m_ledger, _)) => lo_raw.max(m_ledger),
+                None => lo_raw,
+            };
+            (lo_clamped, hi_raw)
+        } else {
+            let hi_clamped = match q.marker {
+                Some((m_ledger, _)) => hi_raw.min(m_ledger),
+                None => hi_raw,
+            };
+            (lo_raw, hi_clamped)
         };
-        let lo = ledger_min.unwrap_or(32_570);
         if hi < lo {
             return Ok(Some(json!({
                 "status": "success",
-                "account": account_str,
-                "ledger_index_min": lo,
+                "account": q.account,
+                "ledger_index_min": lo_raw,
                 "ledger_index_max": hi_raw,
                 "limit": cap,
                 "transactions": [],
@@ -965,42 +979,68 @@ impl LakehouseReader {
 
         let mut txs_out: Vec<Value> = Vec::new();
         let mut next_marker: Option<(u32, u32)> = None;
-        let mut base = hi_base;
+        let mut base = if q.forward { lo_base } else { hi_base };
         let mut scanned = 0usize;
         let mut exhausted_range = false;
         const BATCH: usize = 8;
 
-        'outer: while base >= lo_base && scanned < MAX_SHARD_SCAN {
+        'outer: while scanned < MAX_SHARD_SCAN
+            && if q.forward {
+                base <= hi_base
+            } else {
+                base >= lo_base
+            }
+        {
             let mut batch_bases = Vec::with_capacity(BATCH);
             for _ in 0..BATCH {
-                if base < lo_base || scanned >= MAX_SHARD_SCAN {
+                if scanned >= MAX_SHARD_SCAN
+                    || if q.forward {
+                        base > hi_base
+                    } else {
+                        base < lo_base
+                    }
+                {
                     break;
                 }
                 batch_bases.push(base);
                 scanned += 1;
-                if base < PACK_SIZE {
+                if q.forward {
+                    match base.checked_add(PACK_SIZE) {
+                        Some(next_b) => base = next_b,
+                        None => {
+                            exhausted_range = true;
+                            break;
+                        }
+                    }
+                } else if base < PACK_SIZE {
                     base = 0;
                     exhausted_range = true;
                     break;
+                } else {
+                    base -= PACK_SIZE;
                 }
-                base -= PACK_SIZE;
             }
             if batch_bases.is_empty() {
                 break;
             }
 
             // Fetch 8 acct_idx_v3 shards in parallel
+            let forward = q.forward;
             let shard_futs = batch_bases.iter().map(|&b| async move {
                 let key = format!("acct_idx_v3/{b:09}.roar.zst");
                 let comp = self.r2_get(&key, None).await.ok().flatten()?;
                 let bm = find_account_bitmap_in_shard(&comp, acct_bytes).ok().flatten()?;
                 let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo && s <= hi).collect();
-                seqs.sort_unstable_by(|a, b| b.cmp(a));
+                if forward {
+                    seqs.sort_unstable();
+                } else {
+                    seqs.sort_unstable_by(|a, b| b.cmp(a));
+                }
                 Some(seqs)
             });
             let shard_results = futures_util::future::join_all(shard_futs).await;
 
-            // Collect candidate ledger seqs in descending order & fetch ledgers in parallel batches
+            // Collect candidate ledger seqs in requested order & fetch ledgers in parallel batches
             let mut cand_seqs: Vec<u32> = Vec::new();
             for seqs_opt in shard_results {
                 if let Some(seqs) = seqs_opt {
@@ -1012,11 +1052,22 @@ impl LakehouseReader {
                 let ledgers = futures_util::future::join_all(l_futs).await;
                 for l_res in ledgers {
                     if let Ok(Some(bl)) = l_res {
-                        let mut matched = extract_account_txs_from_ledger(&bl, acct_bytes, binary)?;
+                        let mut matched = extract_account_txs_from_ledger(
+                            &bl,
+                            acct_bytes,
+                            q.binary,
+                            q.forward,
+                            q.api_version,
+                        )?;
                         for (tx_seq, item) in matched.drain(..) {
-                            if let Some((m_ledger, m_seq)) = marker {
-                                if bl.seq == m_ledger && tx_seq > m_seq {
-                                    continue;
+                            if let Some((m_ledger, m_seq)) = q.marker {
+                                if bl.seq == m_ledger {
+                                    if q.forward && tx_seq < m_seq {
+                                        continue;
+                                    }
+                                    if !q.forward && tx_seq > m_seq {
+                                        continue;
+                                    }
                                 }
                             }
                             if txs_out.len() < cap {
@@ -1029,22 +1080,34 @@ impl LakehouseReader {
                     }
                 }
             }
-            if exhausted_range || base < lo_base {
+            if exhausted_range
+                || if q.forward {
+                    base > hi_base
+                } else {
+                    base < lo_base
+                }
+            {
                 break;
             }
         }
 
-        if next_marker.is_none() && !exhausted_range && scanned >= MAX_SHARD_SCAN && base >= lo_base {
-            let resume_ledger = base.saturating_add(PACK_SIZE.saturating_sub(1)).min(hi);
-            if resume_ledger >= lo {
-                next_marker = Some((resume_ledger, u32::MAX));
+        if next_marker.is_none() && !exhausted_range && scanned >= MAX_SHARD_SCAN {
+            if q.forward {
+                if base <= hi_base && base <= hi {
+                    next_marker = Some((base, 0));
+                }
+            } else if base >= lo_base {
+                let resume_ledger = base.saturating_add(PACK_SIZE.saturating_sub(1)).min(hi);
+                if resume_ledger >= lo {
+                    next_marker = Some((resume_ledger, u32::MAX));
+                }
             }
         }
 
         let mut resp = json!({
             "status": "success",
-            "account": account_str,
-            "ledger_index_min": lo,
+            "account": q.account,
+            "ledger_index_min": lo_raw,
             "ledger_index_max": hi_raw,
             "limit": cap,
             "transactions": txs_out,
@@ -3003,11 +3066,24 @@ fn extract_account_txs_from_ledger(
     bl: &BinaryLedger,
     acct_bytes: [u8; 20],
     binary: bool,
+    forward: bool,
+    api_version: u32,
 ) -> Result<Vec<(u32, Value)>, String> {
     let close_time = if bl.header.len() == 118 {
         u32::from_be_bytes(bl.header[112..116].try_into().unwrap())
     } else {
         0
+    };
+    let is_v2 = api_version >= 2;
+    let ledger_hash = if is_v2 && bl.header.len() == 118 {
+        hex::encode_upper(sha512_half_prefixed(b"LWR\0", &bl.header))
+    } else {
+        String::new()
+    };
+    let close_time_iso = if is_v2 {
+        ripple_epoch_to_iso(close_time)
+    } else {
+        String::new()
     };
     let mut out: Vec<(u32, Value)> = Vec::new();
     for (tx_pos, (tx_b, meta_b)) in bl.txs.iter().enumerate() {
@@ -3032,38 +3108,74 @@ fn extract_account_txs_from_ledger(
             .unwrap_or(tx_pos as u32);
         let txh = hex::encode_upper(sha512_half_prefixed(b"TXN\0", tx_b));
         if binary {
-            out.push((
-                tx_seq,
-                json!({
-                    "tx_blob": hex::encode_upper(tx_b),
-                    "meta": hex::encode_upper(meta_b),
-                    "validated": true,
-                }),
-            ));
+            if is_v2 {
+                out.push((
+                    tx_seq,
+                    json!({
+                        "tx_blob": hex::encode_upper(tx_b),
+                        "meta_blob": hex::encode_upper(meta_b),
+                        "hash": txh,
+                        "ledger_index": bl.seq,
+                        "close_time_iso": close_time_iso,
+                        "validated": true,
+                    }),
+                ));
+            } else {
+                out.push((
+                    tx_seq,
+                    json!({
+                        "tx_blob": hex::encode_upper(tx_b),
+                        "meta": hex::encode_upper(meta_b),
+                        "validated": true,
+                    }),
+                ));
+            }
         } else {
             let mut tx_j = tx_obj
                 .as_ref()
                 .and_then(|o| stobject_to_json(o).ok())
                 .unwrap_or_else(|| json!({}));
             let meta_j = meta_j_opt.unwrap_or_else(|| json!({}));
-            if let Some(m) = tx_j.as_object_mut() {
-                m.insert("hash".to_owned(), Value::String(txh));
-                m.insert("ledger_index".to_owned(), json!(bl.seq));
-                m.insert("inLedger".to_owned(), json!(bl.seq));
-                m.insert("date".to_owned(), json!(close_time));
+            if is_v2 {
+                if let Some(m) = tx_j.as_object_mut() {
+                    m.insert("date".to_owned(), json!(close_time));
+                }
+                out.push((
+                    tx_seq,
+                    json!({
+                        "tx_json": tx_j,
+                        "meta": meta_j,
+                        "hash": txh,
+                        "ledger_index": bl.seq,
+                        "ledger_hash": ledger_hash,
+                        "close_time_iso": close_time_iso,
+                        "validated": true,
+                    }),
+                ));
+            } else {
+                if let Some(m) = tx_j.as_object_mut() {
+                    m.insert("hash".to_owned(), Value::String(txh));
+                    m.insert("ledger_index".to_owned(), json!(bl.seq));
+                    m.insert("inLedger".to_owned(), json!(bl.seq));
+                    m.insert("date".to_owned(), json!(close_time));
+                }
+                out.push((
+                    tx_seq,
+                    json!({
+                        "meta": meta_j,
+                        "tx": tx_j,
+                        "validated": true,
+                    }),
+                ));
             }
-            out.push((
-                tx_seq,
-                json!({
-                    "meta": meta_j,
-                    "tx": tx_j,
-                    "validated": true,
-                }),
-            ));
         }
     }
-    // Standard XRPL descending order within a ledger (highest TransactionIndex first)
-    out.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    if forward {
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        // Standard XRPL descending order within a ledger (highest TransactionIndex first)
+        out.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    }
     Ok(out)
 }
 
@@ -3147,7 +3259,7 @@ fn sign_v4(secret_key: &str, date_stamp: &str, string_to_sign: &str) -> String {
     hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()))
 }
 
-fn format_amz_time(secs: u64) -> (String, String) {
+fn unix_secs_to_ymd_hms(secs: u64) -> (i64, u64, u64, u64, u64, u64) {
     let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     let hh = rem / 3600;
@@ -3164,6 +3276,17 @@ fn format_amz_time(secs: u64) -> (String, String) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d, hh, mm, ss)
+}
+
+fn ripple_epoch_to_iso(ripple_secs: u32) -> String {
+    const RIPPLE_EPOCH_OFFSET: u64 = 946_684_800;
+    let (y, m, d, hh, mm, ss) = unix_secs_to_ymd_hms(ripple_secs as u64 + RIPPLE_EPOCH_OFFSET);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn format_amz_time(secs: u64) -> (String, String) {
+    let (y, m, d, hh, mm, ss) = unix_secs_to_ymd_hms(secs);
     let date_stamp = format!("{y:04}{m:02}{d:02}");
     let amz_date = format!("{date_stamp}T{hh:02}{mm:02}{ss:02}Z");
     (date_stamp, amz_date)
@@ -3216,7 +3339,13 @@ fn read_local_range(path: &std::path::Path, range: Option<&str>) -> std::io::Res
 
 #[cfg(test)]
 mod local_tests {
-    use super::read_local_range;
+    use super::{
+        extract_account_txs_from_ledger, read_local_range, ripple_epoch_to_iso,
+        sha512_half_prefixed, BinaryLedger,
+    };
+    use serde_json::json;
+    use xrpl_codec::{serialize as encode_stobject, stobject_from_json};
+    use xrpl_crypto::AccountId;
 
     #[test]
     fn read_local_range_handles_full_slice_and_suffix() {
@@ -3231,5 +3360,115 @@ mod local_tests {
         assert_eq!(read_local_range(&dir.join("missing.bin"), None).unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ripple_epoch_to_iso_formats_epoch_and_2026_timestamps() {
+        assert_eq!(ripple_epoch_to_iso(0), "2000-01-01T00:00:00Z");
+        // 2026-12-10T01:23:45Z -> Unix 1796865825 -> Ripple 1796865825 - 946684800 = 850181025
+        assert_eq!(ripple_epoch_to_iso(850_181_025), "2026-12-10T01:23:45Z");
+        // Leap day 2024-02-29T23:59:59Z -> Unix 1709251199 -> Ripple 762566399
+        assert_eq!(ripple_epoch_to_iso(762_566_399), "2024-02-29T23:59:59Z");
+    }
+
+    fn make_synthetic_ledger() -> (BinaryLedger, [u8; 20], String) {
+        let acct_str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let acct = AccountId::from_base58(acct_str).unwrap();
+        let acct_bytes = *acct.as_bytes();
+
+        let close_time: u32 = 850_181_025; // 2026-12-10T01:23:45Z
+        let mut header = vec![0u8; 118];
+        header[0..4].copy_from_slice(&90_000_000u32.to_be_bytes());
+        header[112..116].copy_from_slice(&close_time.to_be_bytes());
+        let expected_ledger_hash = hex::encode_upper(sha512_half_prefixed(b"LWR\0", &header));
+
+        let mk_tx = |seq: u32, tx_idx: u32| -> (Vec<u8>, Vec<u8>) {
+            let tx_obj = stobject_from_json(&json!({
+                "TransactionType": "AccountSet",
+                "Account": acct_str,
+                "Fee": "12",
+                "Sequence": seq,
+            }))
+            .unwrap();
+            let meta_obj = stobject_from_json(&json!({
+                "TransactionIndex": tx_idx,
+                "TransactionResult": "tesSUCCESS",
+                "AffectedNodes": [],
+            }))
+            .unwrap();
+            (
+                encode_stobject(&tx_obj).unwrap(),
+                encode_stobject(&meta_obj).unwrap(),
+            )
+        };
+
+        // Insert out of order (tx_idx 5 then tx_idx 2) to verify sorting in both directions.
+        let txs = vec![mk_tx(102, 5), mk_tx(101, 2)];
+        let bl = BinaryLedger {
+            seq: 90_000_000,
+            header,
+            txs,
+        };
+        (bl, acct_bytes, expected_ledger_hash)
+    }
+
+    #[test]
+    fn extract_account_txs_forward_and_api_versions() {
+        let (bl, acct_bytes, expected_ledger_hash) = make_synthetic_ledger();
+
+        // v1 descending (default)
+        let v1_desc = extract_account_txs_from_ledger(&bl, acct_bytes, false, false, 1).unwrap();
+        assert_eq!(v1_desc.len(), 2);
+        assert_eq!(v1_desc[0].0, 5);
+        assert_eq!(v1_desc[1].0, 2);
+        assert_eq!(v1_desc[0].1["validated"], true);
+        assert!(v1_desc[0].1.get("tx").is_some());
+        assert!(v1_desc[0].1.get("tx_json").is_none());
+        assert_eq!(v1_desc[0].1["tx"]["ledger_index"], 90_000_000);
+        assert_eq!(v1_desc[0].1["tx"]["inLedger"], 90_000_000);
+        assert_eq!(v1_desc[0].1["tx"]["date"], 850_181_025);
+        assert!(v1_desc[0].1["tx"]["hash"].as_str().unwrap().len() == 64);
+
+        // v1 ascending (forward = true)
+        let v1_asc = extract_account_txs_from_ledger(&bl, acct_bytes, false, true, 1).unwrap();
+        assert_eq!(v1_asc[0].0, 2);
+        assert_eq!(v1_asc[1].0, 5);
+
+        // v2 ascending (non-binary)
+        let v2_asc = extract_account_txs_from_ledger(&bl, acct_bytes, false, true, 2).unwrap();
+        assert_eq!(v2_asc.len(), 2);
+        assert_eq!(v2_asc[0].0, 2);
+        assert_eq!(v2_asc[1].0, 5);
+        let e0 = &v2_asc[0].1;
+        assert_eq!(e0["validated"], true);
+        assert!(e0.get("tx_json").is_some());
+        assert!(e0.get("tx").is_none());
+        assert!(e0.get("meta").is_some());
+        assert_eq!(e0["ledger_index"], 90_000_000);
+        assert_eq!(e0["ledger_hash"], expected_ledger_hash);
+        assert_eq!(e0["close_time_iso"], "2026-12-10T01:23:45Z");
+        assert!(e0["hash"].as_str().unwrap().len() == 64);
+        assert_eq!(e0["tx_json"]["date"], 850_181_025);
+        assert!(e0["tx_json"].get("hash").is_none());
+        assert!(e0["tx_json"].get("ledger_index").is_none());
+
+        // v1 binary
+        let v1_bin = extract_account_txs_from_ledger(&bl, acct_bytes, true, false, 1).unwrap();
+        assert_eq!(v1_bin[0].0, 5);
+        assert!(v1_bin[0].1["tx_blob"].as_str().is_some());
+        assert!(v1_bin[0].1["meta"].as_str().is_some());
+        assert!(v1_bin[0].1.get("meta_blob").is_none());
+        assert_eq!(v1_bin[0].1["validated"], true);
+
+        // v2 binary
+        let v2_bin = extract_account_txs_from_ledger(&bl, acct_bytes, true, true, 2).unwrap();
+        assert_eq!(v2_bin[0].0, 2);
+        assert!(v2_bin[0].1["tx_blob"].as_str().is_some());
+        assert!(v2_bin[0].1["meta_blob"].as_str().is_some());
+        assert!(v2_bin[0].1.get("meta").is_none());
+        assert!(v2_bin[0].1["hash"].as_str().unwrap().len() == 64);
+        assert_eq!(v2_bin[0].1["ledger_index"], 90_000_000);
+        assert_eq!(v2_bin[0].1["close_time_iso"], "2026-12-10T01:23:45Z");
+        assert_eq!(v2_bin[0].1["validated"], true);
     }
 }
