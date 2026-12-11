@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use xrpl_pitwall::{
-    eval_builtin, run_matrix, verify_dir_with_client, ClientTarget, PitwallError, PitwallOptions,
-    PitwallReplayer, RippledRpcClient, TxReproducer,
+    eval_builtin, run_matrix, run_parity, verify_dir_with_client, ClientTarget, ParityOptions,
+    PitwallError, PitwallOptions, PitwallReplayer, RippledRpcClient, TxReproducer,
 };
 
 #[tokio::main]
@@ -32,8 +32,9 @@ async fn main() -> ExitCode {
         "verify" => cmd_verify(&args[1..]),
         "eval" => cmd_eval(),
         "matrix" => cmd_matrix(&args[1..]),
+        "parity" => cmd_parity(&args[1..]).await,
         other => Err(PitwallError::InvalidArg(format!(
-            "unknown subcommand `{other}` (expected replay | follow | verify | eval | matrix)"
+            "unknown subcommand `{other}` (expected replay | follow | verify | eval | matrix | parity)"
         ))),
     };
 
@@ -58,7 +59,8 @@ USAGE:
                       [--out <DIVERGENCE_DIR>] [--harvest-golden <DIR>] [--check-post-state]
   xrpl-pitwall verify <FILE_OR_DIR> [--exec <CMD>]
   xrpl-pitwall eval                           (reads fixture-v1 JSON from stdin, writes exec-response-v1 JSON to stdout)
-  xrpl-pitwall matrix <FILE_OR_DIR> [--client builtin] [--client name=<CMD>]... [--markdown]"
+  xrpl-pitwall matrix <FILE_OR_DIR> [--client builtin] [--client name=<CMD>]... [--markdown]
+  xrpl-pitwall parity [--target <WSS_URL>] [--ref <WSS_URL>] [--timeout <SECS>] [--filter <SUBSTR>] [--json]"
     );
 }
 
@@ -390,5 +392,62 @@ fn cmd_matrix(args: &[String]) -> Result<ExitCode, PitwallError> {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(2))
+    }
+}
+
+async fn cmd_parity(args: &[String]) -> Result<ExitCode, PitwallError> {
+    let mut opts = ParityOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                i += 1;
+                opts.target = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--target requires a WSS URL".into()))?
+                    .clone();
+            }
+            "--ref" => {
+                i += 1;
+                opts.reference = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--ref requires a WSS URL".into()))?
+                    .clone();
+            }
+            "--timeout" => {
+                i += 1;
+                let s = args.get(i).ok_or_else(|| {
+                    PitwallError::InvalidArg("--timeout requires seconds".into())
+                })?;
+                opts.timeout_secs = s
+                    .parse::<u64>()
+                    .map_err(|_| PitwallError::InvalidArg(format!("bad --timeout: {s}")))?;
+            }
+            "--filter" => {
+                i += 1;
+                opts.filter = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            PitwallError::InvalidArg("--filter requires a substring".into())
+                        })?
+                        .clone(),
+                );
+            }
+            "--json" => {
+                opts.json_out = true;
+            }
+            other => {
+                return Err(PitwallError::InvalidArg(format!("unknown flag: {other}")));
+            }
+        }
+        i += 1;
+    }
+
+    let summary = run_parity(&opts).await?;
+    if summary.fail == 0 {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
     }
 }

@@ -7,6 +7,7 @@
 
 pub mod driver;
 pub mod error;
+pub mod parity;
 pub mod repro;
 pub mod rpc;
 pub mod slice;
@@ -16,6 +17,7 @@ pub use driver::{
     MatrixRow,
 };
 pub use error::PitwallError;
+pub use parity::{run_parity, ParityOptions, ParityRow, ParityStatus, ParitySummary};
 pub use repro::{
     compare_exec_response, eval_builtin, load_reproducer, replay_reproducer, save_reproducer,
     verify_dir, ExecResponse, FixtureProvenance, ReplayOutcome, TxReproducer, PITWALL_SCHEMA_ID,
