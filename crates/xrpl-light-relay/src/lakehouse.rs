@@ -14,7 +14,7 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{oneshot, Mutex, OnceCell, RwLock};
+use tokio::sync::{oneshot, OnceCell, RwLock, Semaphore};
 use xrpl_codec::{deserialize as decode_stobject, stobject_to_json, STObject, STValue};
 use xrpl_crypto::AccountId;
 
@@ -29,6 +29,7 @@ const MAX_CACHED_FOOTERS: usize = 2048;
 const MAX_CACHED_LEDGERS: usize = 2048;
 const MAX_CACHED_TXS: usize = 16384;
 const MAX_CACHED_ACCT_IDX_SHARDS: usize = 128;
+const DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS: usize = 24;
 const MAX_SHARD_SCAN: usize = 40;
 
 /// Simple bounded LRU cache with monotonic access ticks (zero external dependencies).
@@ -153,7 +154,8 @@ pub struct LakehouseReader {
     state_entry_cache: RwLock<BoundedLru<(u32, [u8; 32]), Option<Vec<u8>>>>,
     bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     acct_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
-    acct_idx_inflight: Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+    acct_idx_inflight: std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+    op_sem: Arc<Semaphore>,
     tx_global_headers: RwLock<HashMap<u8, Arc<Vec<u32>>>>,
     disk_cache_dir: Option<std::path::PathBuf>,
     local_dir: Option<std::path::PathBuf>,
@@ -220,6 +222,11 @@ impl LakehouseReader {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n >= 16 && n <= 1024)
             .unwrap_or(MAX_CACHED_ACCT_IDX_SHARDS);
+        let max_ops = std::env::var("LAKEHOUSE_MAX_CONCURRENT_OPS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 4 && n <= 256)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS);
 
         Some(Self {
             http,
@@ -239,7 +246,8 @@ impl LakehouseReader {
             state_entry_cache: RwLock::new(BoundedLru::new(4096)),
             bloom_cache: RwLock::new(BoundedLru::new(32)),
             acct_idx_cache: RwLock::new(BoundedLru::new(acct_idx_cap)),
-            acct_idx_inflight: Mutex::new(HashMap::new()),
+            acct_idx_inflight: std::sync::Mutex::new(HashMap::new()),
+            op_sem: Arc::new(Semaphore::new(max_ops)),
             tx_global_headers: RwLock::new(HashMap::new()),
             disk_cache_dir: std::env::var("LAKEHOUSE_CACHE_DIR")
                 .ok()
@@ -961,7 +969,10 @@ impl LakehouseReader {
             }
         }
         let waiter_rx = {
-            let mut inflight = self.acct_idx_inflight.lock().await;
+            let mut inflight = self
+                .acct_idx_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(waiters) = inflight.get_mut(&base) {
                 let (tx, rx) = oneshot::channel();
                 waiters.push(tx);
@@ -974,10 +985,24 @@ impl LakehouseReader {
         if let Some(rx) = waiter_rx {
             return rx.await.ok().flatten();
         }
+        struct ShardGuard<'a>(&'a std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>, u32);
+        impl Drop for ShardGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut m) = self.0.lock() {
+                    m.remove(&self.1);
+                }
+            }
+        }
+        let _guard = ShardGuard(&self.acct_idx_inflight, base);
 
         let key = format!("acct_idx_v3/{base:09}.roar.zst");
         let decoded = match self.r2_get(&key, None).await {
-            Ok(Some(comp)) => zstd::decode_all(Cursor::new(&comp)).ok().map(Arc::new),
+            Ok(Some(comp)) => tokio::task::spawn_blocking(move || {
+                zstd::decode_all(Cursor::new(&comp)).ok().map(Arc::new)
+            })
+            .await
+            .ok()
+            .flatten(),
             _ => None,
         };
         if let Some(ref raw) = decoded {
@@ -986,7 +1011,12 @@ impl LakehouseReader {
                 .await
                 .insert(base, Arc::clone(raw));
         }
-        if let Some(waiters) = self.acct_idx_inflight.lock().await.remove(&base) {
+        if let Some(waiters) = self
+            .acct_idx_inflight
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&base))
+        {
             for tx in waiters {
                 let _ = tx.send(decoded.clone());
             }
@@ -995,6 +1025,11 @@ impl LakehouseReader {
     }
 
     pub async fn handle_account_tx_rpc(&self, q: AccountTxQuery<'_>) -> Result<Option<Value>, String> {
+        let _op_permit = self
+            .op_sem
+            .acquire()
+            .await
+            .map_err(|_| "lakehouse closed".to_owned())?;
         self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(q.account).map_err(|_| "actMalformed".to_owned())?;
         let acct_bytes = *acct.as_bytes();

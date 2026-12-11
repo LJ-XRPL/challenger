@@ -1052,7 +1052,7 @@ struct AppState {
     hub_rpc_sem: Arc<Semaphore>,
     heavy_hub_sem: Arc<Semaphore>,
     hub_read_cache: RwLock<HashMap<String, (u32, Instant, RpcBackend, Arc<String>)>>,
-    hub_read_inflight: Mutex<HashMap<String, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>>>,
+    hub_read_inflight: std::sync::Mutex<HashMap<String, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>>>,
     cheap_rpc_cache: std::sync::RwLock<Option<(u32, Instant, CheapRpcSnapshot)>>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     rpc_http: reqwest::Client,
@@ -1588,7 +1588,7 @@ async fn main() {
         hub_rpc_sem: Arc::new(Semaphore::new(192)),
         heavy_hub_sem: Arc::new(Semaphore::new(8)),
         hub_read_cache: RwLock::new(HashMap::new()),
-        hub_read_inflight: Mutex::new(HashMap::new()),
+        hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
         cheap_rpc_cache: std::sync::RwLock::new(None),
         inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
         rpc_http: reqwest::Client::builder()
@@ -3260,6 +3260,7 @@ async fn handle_ws_client(
     let is_allowlisted = state.is_ip_allowlisted(ip);
     let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(if is_allowlisted { 512 } else { 128 });
     let conn_inflight = Arc::new(Semaphore::new(if is_allowlisted { 256 } else { 64 }));
+    let (_ws_closed_tx, ws_closed_rx) = tokio::sync::watch::channel(false);
     let mut frame_window: VecDeque<Instant> = VecDeque::with_capacity(64);
     let mut bad_frames: u32 = 0;
     let mut compact_mode = true;
@@ -3598,10 +3599,14 @@ async fn handle_ws_client(
                                         };
                                         let st = Arc::clone(&state);
                                         let reply_tx = direct_tx.clone();
+                                        let mut closed_rx = ws_closed_rx.clone();
                                         let cmd_owned = cmd.to_owned();
                                         let param_keys = extract_param_keys(&val);
                                         tokio::spawn(async move {
                                             let _conn_permit = conn_permit;
+                                            if reply_tx.is_closed() {
+                                                return;
+                                            }
                                             let t0 = Instant::now();
                                             if let Some((raw_reply, backend)) =
                                                 try_fast_ws_rpc_cache(&st, &cmd_owned, &val).await
@@ -3615,7 +3620,16 @@ async fn handle_ws_client(
                                                 let _ = reply_tx.send(raw_reply).await;
                                                 return;
                                             }
-                                            let (res, backend) = handle_rippled_rpc(&st, ip, val).await;
+                                            // Cancel in-flight RPC (including heavy hub/R2 Lakehouse work)
+                                            // immediately if the WebSocket client disconnects.
+                                            let (res, backend) = tokio::select! {
+                                                biased;
+                                                _ = closed_rx.changed() => return,
+                                                out = handle_rippled_rpc(&st, ip, val) => out,
+                                            };
+                                            if reply_tx.is_closed() {
+                                                return;
+                                            }
                                             let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
                                             if !ok {
                                                 if let Some(err_code) = res
@@ -4351,9 +4365,27 @@ async fn store_hub_read_cache(
             (tip_seq, Instant::now(), backend, Arc::clone(&raw)),
         );
     }
-    if let Some(waiters) = state.hub_read_inflight.lock().await.remove(key) {
+    if let Some(waiters) = state
+        .hub_read_inflight
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(key))
+    {
         for tx in waiters {
             let _ = tx.send((backend, Arc::clone(&raw)));
+        }
+    }
+}
+
+struct HubInflightGuard<'a> {
+    state: &'a AppState,
+    key: String,
+}
+
+impl Drop for HubInflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.state.hub_read_inflight.lock() {
+            m.remove(&self.key);
         }
     }
 }
@@ -4740,6 +4772,7 @@ async fn proxy_rippled_rpc(
     let param_obj = sanitize_forwarded_rpc_params(ws_req);
     let hub_cache_key = hub_read_cache_key(cmd, &param_obj, tip_seq);
     let mut is_singleflight_leader = false;
+    let mut _hub_inflight_guard: Option<HubInflightGuard<'_>> = None;
     if let Some(ref key) = hub_cache_key {
         // Fast path: per-ledger RAM cache for immutable validated-tip state reads.
         {
@@ -4763,7 +4796,10 @@ async fn proxy_rippled_rpc(
         // Singleflight coalescing: if another request for this exact (tip_seq, cmd, params)
         // is already in flight to the hub/lakehouse, await its result instead of duplicating.
         let waiter_rx = {
-            let mut inflight = state.hub_read_inflight.lock().await;
+            let mut inflight = state
+                .hub_read_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(waiters) = inflight.get_mut(key) {
                 let (tx, rx) = oneshot::channel();
                 waiters.push(tx);
@@ -4771,6 +4807,10 @@ async fn proxy_rippled_rpc(
             } else {
                 inflight.insert(key.clone(), Vec::new());
                 is_singleflight_leader = true;
+                _hub_inflight_guard = Some(HubInflightGuard {
+                    state,
+                    key: key.clone(),
+                });
                 None
             }
         };
@@ -5248,7 +5288,9 @@ async fn proxy_rippled_rpc(
 
     if is_singleflight_leader {
         if let Some(ref key) = hub_cache_key {
-            state.hub_read_inflight.lock().await.remove(key);
+            if let Ok(mut m) = state.hub_read_inflight.lock() {
+                m.remove(key);
+            }
         }
     }
 
@@ -6257,7 +6299,7 @@ mod tests {
             hub_rpc_sem: Arc::new(Semaphore::new(192)),
             heavy_hub_sem: Arc::new(Semaphore::new(8)),
             hub_read_cache: RwLock::new(HashMap::new()),
-            hub_read_inflight: Mutex::new(HashMap::new()),
+            hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
             cheap_rpc_cache: std::sync::RwLock::new(None),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
