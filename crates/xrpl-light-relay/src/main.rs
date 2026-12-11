@@ -1036,6 +1036,9 @@ struct AppState {
     connect_rate_limits: Mutex<RateLimitMap>,
     global_proof_window: Mutex<VecDeque<Instant>>,
     inflight_upstream: Arc<Semaphore>,
+    hub_rpc_sem: Arc<Semaphore>,
+    hub_read_cache: RwLock<HashMap<String, (u32, Instant, Arc<serde_json::Value>)>>,
+    hub_read_inflight: Mutex<HashMap<String, Vec<oneshot::Sender<Arc<serde_json::Value>>>>>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     rpc_http: reqwest::Client,
     lakehouse: Option<lakehouse::LakehouseReader>,
@@ -1550,10 +1553,13 @@ async fn main() {
         connect_rate_limits: Mutex::new(RateLimitMap::new()),
         global_proof_window: Mutex::new(VecDeque::new()),
         inflight_upstream: Arc::new(Semaphore::new(config.max_inflight_proofs.max(1))),
+        hub_rpc_sem: Arc::new(Semaphore::new(192)),
+        hub_read_cache: RwLock::new(HashMap::new()),
+        hub_read_inflight: Mutex::new(HashMap::new()),
         inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
         rpc_http: reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
-            .pool_max_idle_per_host(32)
+            .pool_max_idle_per_host(192)
             .build()
             .expect("reqwest rpc client"),
         lakehouse: lakehouse::LakehouseReader::from_env(
@@ -4055,6 +4061,44 @@ fn extract_account_tx_hash(entry: &serde_json::Value) -> Option<&str> {
         })
 }
 
+/// Builds a deterministic per-ledger cache key for immutable validated-tip read-only hub RPCs.
+fn hub_read_cache_key(
+    cmd: &str,
+    param_obj: &serde_json::Map<String, serde_json::Value>,
+    tip_seq: u32,
+) -> Option<String> {
+    if tip_seq == 0 {
+        return None;
+    }
+    if !matches!(
+        cmd,
+        "account_lines"
+            | "book_offers"
+            | "amm_info"
+            | "account_objects"
+            | "account_currencies"
+            | "gateway_balances"
+            | "noripple_check"
+            | "account_channels"
+            | "account_nfts"
+    ) {
+        return None;
+    }
+    if param_obj.contains_key("ledger_hash") {
+        return None;
+    }
+    if let Some(li) = param_obj.get("ledger_index") {
+        let is_tip = li
+            .as_str()
+            .is_some_and(|s| matches!(s, "validated" | "closed" | "current"));
+        if !is_tip {
+            return None;
+        }
+    }
+    let canonical = serde_json::to_string(param_obj).ok()?;
+    Some(format!("{tip_seq}:{cmd}:{canonical}"))
+}
+
 async fn proxy_rippled_rpc(
     state: &Arc<AppState>,
     cmd: &str,
@@ -4424,6 +4468,55 @@ async fn proxy_rippled_rpc(
     }
 
     let param_obj = sanitize_forwarded_rpc_params(ws_req);
+    let hub_cache_key = hub_read_cache_key(cmd, &param_obj, tip_seq);
+    let mut is_singleflight_leader = false;
+    if let Some(ref key) = hub_cache_key {
+        // Fast path: per-ledger RAM cache for immutable validated-tip state reads.
+        {
+            let cache = state.hub_read_cache.read().await;
+            if let Some((cached_seq, ts, val)) = cache.get(key) {
+                if *cached_seq == tip_seq && ts.elapsed() < Duration::from_secs(4) {
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "status": "success",
+                            "type": "response",
+                            "result": val.as_ref(),
+                        }),
+                        RpcBackend::Hub,
+                    );
+                }
+            }
+        }
+        // Singleflight coalescing: if another request for this exact (tip_seq, cmd, params)
+        // is already in flight to the hub, await its result instead of duplicating the HTTP call.
+        let waiter_rx = {
+            let mut inflight = state.hub_read_inflight.lock().await;
+            if let Some(waiters) = inflight.get_mut(key) {
+                let (tx, rx) = oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            } else {
+                inflight.insert(key.clone(), Vec::new());
+                is_singleflight_leader = true;
+                None
+            }
+        };
+        if let Some(rx) = waiter_rx {
+            if let Ok(Ok(val)) = tokio::time::timeout(Duration::from_secs(15), rx).await {
+                return (
+                    serde_json::json!({
+                        "id": id,
+                        "status": "success",
+                        "type": "response",
+                        "result": val.as_ref(),
+                    }),
+                    RpcBackend::Hub,
+                );
+            }
+            // Leader failed or dropped; fall through to query hub directly.
+        }
+    }
     let http_body = serde_json::json!({
         "method": cmd,
         "params": [serde_json::Value::Object(param_obj)],
@@ -4548,7 +4641,22 @@ async fn proxy_rippled_rpc(
     let mut last_err = "all upstream RPC fallbacks failed".to_owned();
     let mut hub_error_resp: Option<serde_json::Value> = None;
     for url in &state.config.rpc_fallbacks {
-        match state.rpc_http.post(url).json(&http_body).send().await {
+        let send_res = {
+            let _hub_permit = state.hub_rpc_sem.acquire().await.ok();
+            let first = state.rpc_http.post(url).json(&http_body).send().await;
+            match first {
+                Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    state.rpc_http.post(url).json(&http_body).send().await
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    state.rpc_http.post(url).json(&http_body).send().await
+                }
+                other => other,
+            }
+        };
+        match send_res {
             Ok(resp) if resp.status().is_success() => {
                 if let Some(v) = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await {
                     if let Some(result) = v.get("result") {
@@ -4675,6 +4783,36 @@ async fn proxy_rippled_rpc(
                                 .and_then(|t| t.as_array())
                                 .is_some_and(|a| a.is_empty());
                         if !empty_acct_tx || state.lakehouse.is_none() {
+                            if is_singleflight_leader {
+                                if let Some(ref key) = hub_cache_key {
+                                    let shared = Arc::new(result.clone());
+                                    {
+                                        let mut cache = state.hub_read_cache.write().await;
+                                        if cache.len() >= 2048 {
+                                            let now = Instant::now();
+                                            cache.retain(|_, (s, t, _)| {
+                                                *s == tip_seq
+                                                    && now.duration_since(*t)
+                                                        < Duration::from_secs(4)
+                                            });
+                                            if cache.len() >= 2048 {
+                                                cache.clear();
+                                            }
+                                        }
+                                        cache.insert(
+                                            key.clone(),
+                                            (tip_seq, Instant::now(), Arc::clone(&shared)),
+                                        );
+                                    }
+                                    if let Some(waiters) =
+                                        state.hub_read_inflight.lock().await.remove(key)
+                                    {
+                                        for tx in waiters {
+                                            let _ = tx.send(Arc::clone(&shared));
+                                        }
+                                    }
+                                }
+                            }
                             return (
                                 serde_json::json!({
                                     "id": id,
@@ -4815,6 +4953,12 @@ async fn proxy_rippled_rpc(
                 }
             }
             _ => {}
+        }
+    }
+
+    if is_singleflight_leader {
+        if let Some(ref key) = hub_cache_key {
+            state.hub_read_inflight.lock().await.remove(key);
         }
     }
 
@@ -5815,6 +5959,9 @@ mod tests {
             connect_rate_limits: Mutex::new(RateLimitMap::new()),
             global_proof_window: Mutex::new(VecDeque::new()),
             inflight_upstream: Arc::new(Semaphore::new(cfg.max_inflight_proofs.max(1))),
+            hub_rpc_sem: Arc::new(Semaphore::new(192)),
+            hub_read_cache: RwLock::new(HashMap::new()),
+            hub_read_inflight: Mutex::new(HashMap::new()),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(8))

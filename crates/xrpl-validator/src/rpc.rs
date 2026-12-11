@@ -20,11 +20,11 @@ use crate::telemetry::render_prometheus_metrics;
 
 const MAX_RPC_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_RPC_CONNECTIONS: usize = 128;
+const MAX_RPC_CONNECTIONS: usize = 512;
 const MAX_RPC_CONNECTIONS_PER_IP: usize = 32;
 const MAX_STREAM_CONNECTIONS: usize = 32;
 const RPC_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
-const RPC_MAX_REQUESTS_PER_CONN: usize = 1000;
+const RPC_MAX_REQUESTS_PER_CONN: usize = 10_000;
 const RPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);

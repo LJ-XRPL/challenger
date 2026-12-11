@@ -18,7 +18,7 @@ use crate::rpc::RpcRuntimeMetrics;
 use crate::telemetry::TelemetrySnapshot;
 
 /// Maximum concurrent in-flight read-only JSON-RPC requests admitted by the RPC runtime.
-const MAX_INFLIGHT_RPC_READS: usize = 64;
+const MAX_INFLIGHT_RPC_READS: usize = 256;
 /// Maximum concurrent in-flight write/admin JSON-RPC requests admitted by the RPC runtime.
 const MAX_INFLIGHT_RPC_WRITES: usize = 32;
 
