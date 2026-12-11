@@ -200,7 +200,7 @@ where
     let mut max_connects_per_min: usize = 30;
     let mut max_proofs_per_min: usize = 60;
     let mut max_global_proofs_per_min: usize = 1200;
-    let mut max_inflight_proofs: usize = 64;
+    let mut max_inflight_proofs: usize = 256;
     let mut max_peers: usize = 6;
     let mut max_bandwidth_mbps: f64 = std::env::var("CHALLENGER_MAX_BANDWIDTH_MBPS")
         .ok()
@@ -3901,8 +3901,18 @@ async fn handle_rippled_rpc(
                     error: None,
                     ..
                 } => (path_hex, ledger_header_hex),
-                ServerMsg::ProofRes { error: Some(e), .. } => return err("internal", &e),
-                _ => return err("internal", "unexpected proof response"),
+                ServerMsg::ProofRes { error: Some(e), .. } => {
+                    if !state.config.rpc_fallbacks.is_empty() {
+                        return proxy_rippled_rpc(state, "account_info", &req, &id).await;
+                    }
+                    return err("internal", &e);
+                }
+                _ => {
+                    if !state.config.rpc_fallbacks.is_empty() {
+                        return proxy_rippled_rpc(state, "account_info", &req, &id).await;
+                    }
+                    return err("internal", "unexpected proof response");
+                }
             };
             let path: Vec<Vec<u8>> = path_hex.iter().filter_map(|p| hex::decode(p).ok()).collect();
             let hdr_bytes = header_opt
@@ -3921,7 +3931,7 @@ async fn handle_rippled_rpc(
             if !verified.included {
                 return err("actNotFound", "Account not found.");
             }
-            ok(serde_json::json!({
+            let result = serde_json::json!({
                 "account_data": {
                     "Account": verified.address,
                     "Balance": verified.balance_drops.unwrap_or_else(|| "0".to_owned()),
@@ -3934,7 +3944,12 @@ async fn handle_rippled_rpc(
                 "ledger_index": seq,
                 "validated": verified.quorum_validated,
                 "verified_by_proof": true,
-            }))
+            });
+            let param_obj = sanitize_forwarded_rpc_params(&req);
+            if let Some(key) = hub_read_cache_key("account_info", &param_obj, seq) {
+                store_hub_read_cache(state, &key, seq, RpcBackend::Relay, &result).await;
+            }
+            ok(result)
         }
         "submit" => {
             if !state.check_submit_rate_limit(client_ip).await {
@@ -4173,7 +4188,8 @@ fn hub_read_cache_key(
     }
     if !matches!(
         cmd,
-        "account_lines"
+        "account_info"
+            | "account_lines"
             | "book_offers"
             | "amm_info"
             | "account_objects"

@@ -522,7 +522,7 @@ const BONNEVILLE_COMPACTION_CHECK_INTERVAL_S: u64 = 300;
 const BONNEVILLE_COMPACTION_MIN_RECLAIM_BYTES: u64 = 64 * 1024 * 1024;
 /// Max concurrent off-loop `TMGetLedger` historical disk reads so peer floods cannot
 /// exhaust blocking threads or stall consensus.
-const MAX_CONCURRENT_GET_LEDGER_READS: usize = 4;
+const MAX_CONCURRENT_GET_LEDGER_READS: usize = 64;
 /// Max inbound overlay events drained and classified per event-loop turn.
 const OVERLAY_CLASSIFY_DRAIN_CAP: usize = 256;
 /// Max transactions processed from a single `TMTransactions` batch before yielding back
