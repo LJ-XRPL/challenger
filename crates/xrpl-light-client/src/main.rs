@@ -8,6 +8,7 @@ mod mesh_relay;
 mod pay_cli;
 mod stateless;
 mod stateless_exec;
+mod stateless_follow;
 mod tui;
 mod tx_set;
 mod wallet_ws;
@@ -625,6 +626,7 @@ struct StatelessVerifyStats {
     last_elapsed_ms: AtomicU64,
     last_witness_fetches: AtomicU64,
     last_error: Mutex<Option<String>>,
+    follow: std::sync::Mutex<stateless_follow::FollowState>,
 }
 
 impl StatelessVerifyStats {
@@ -640,11 +642,19 @@ impl StatelessVerifyStats {
             last_elapsed_ms: AtomicU64::new(0),
             last_witness_fetches: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            follow: std::sync::Mutex::new(stateless_follow::FollowState::new()),
         }
     }
 
     async fn status_json(&self) -> Value {
         let last_err = self.last_error.lock().await.clone();
+        let (skipped_missing, skipped_lag) = {
+            let follow = self
+                .follow
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (follow.skipped_missing(), follow.skipped_lag())
+        };
         json!({
             "enabled": self.enabled,
             "mode": "shadow-stateless-0db",
@@ -652,6 +662,8 @@ impl StatelessVerifyStats {
             "ledgers_matched": self.ledgers_matched.load(Ordering::Relaxed),
             "ledgers_mismatched": self.ledgers_mismatched.load(Ordering::Relaxed),
             "ledgers_failed": self.ledgers_failed.load(Ordering::Relaxed),
+            "ledgers_skipped_no_header": skipped_missing,
+            "ledgers_skipped_lag": skipped_lag,
             "last_verified_seq": self.last_verified_seq.load(Ordering::Relaxed),
             "last_elapsed_ms": self.last_elapsed_ms.load(Ordering::Relaxed),
             "last_witness_fetches": self.last_witness_fetches.load(Ordering::Relaxed),
@@ -1309,32 +1321,80 @@ async fn maybe_broadcast_quorum_ledger(state: &Arc<ClientState>) {
 }
 
 async fn maybe_spawn_stateless_verify(state: &Arc<ClientState>) {
-    let pair = {
-        let v = state.verifier.read().await;
-        let Some(target) = v.latest_quorum_header().cloned() else {
-            return;
-        };
-        if target.ledger_seq <= state.verify_stats.last_verified_seq.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(parent) = v.header_by_hash(&target.parent_hash).cloned() else {
-            return;
-        };
-        (parent, target)
+    let tip = current_tip_seq(state).await;
+    let seq = {
+        let mut follow = state
+            .verify_stats
+            .follow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        follow.begin_turn(tip)
     };
-    if state
-        .verify_stats
-        .in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let Some(seq) = seq else {
+        return;
+    };
+    let ready = ledger_ready(state, seq).await;
+    let tip_now = current_tip_seq(state).await;
+    if matches!(
+        stateless_follow::FollowState::classify(seq, ready, tip_now),
+        stateless_follow::FollowStep::Idle
+    ) {
+        return;
+    }
+    if !stateless_follow::try_claim(&state.verify_stats.in_flight) {
         return;
     }
     let st = Arc::clone(state);
     tokio::spawn(async move {
-        verify_closed_ledger_stateless(Arc::clone(&st), pair.0, pair.1).await;
-        st.verify_stats.in_flight.store(false, Ordering::Release);
+        stateless_follow::drive(
+            &st.verify_stats.follow,
+            &st.verify_stats.in_flight,
+            || current_tip_seq(&st),
+            |seq| ledger_ready(&st, seq),
+            |seq| verify_follow_seq(Arc::clone(&st), seq),
+        )
+        .await;
     });
+}
+
+async fn current_tip_seq(state: &ClientState) -> u32 {
+    state
+        .verifier
+        .read()
+        .await
+        .latest_quorum_header()
+        .map(|header| header.ledger_seq)
+        .unwrap_or(0)
+}
+
+async fn ledger_ready(state: &ClientState, seq: u32) -> bool {
+    let verifier = state.verifier.read().await;
+    let Some(target) = verifier.header_by_seq(seq) else {
+        return false;
+    };
+    verifier.is_quorum_validated(&target.hash)
+        && verifier.header_by_hash(&target.parent_hash).is_some()
+}
+
+/// True when the header was present and verification was attempted. Fetch and
+/// execution failures are recorded by the verifier and still advance the cursor.
+/// False means the header disappeared before the attempt.
+async fn verify_follow_seq(state: Arc<ClientState>, seq: u32) -> bool {
+    let pair = {
+        let verifier = state.verifier.read().await;
+        let Some(target) = verifier.header_by_seq(seq).cloned() else {
+            return false;
+        };
+        if !verifier.is_quorum_validated(&target.hash) {
+            return false;
+        }
+        let Some(parent) = verifier.header_by_hash(&target.parent_hash).cloned() else {
+            return false;
+        };
+        (parent, target)
+    };
+    verify_closed_ledger_stateless(state, pair.0, pair.1).await;
+    true
 }
 
 type PendingRawLedgerData = Mutex<HashMap<u32, (PeerId, oneshot::Sender<TMLedgerData>)>>;
