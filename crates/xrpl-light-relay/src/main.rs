@@ -1044,6 +1044,7 @@ struct AppState {
     global_proof_window: Mutex<VecDeque<Instant>>,
     inflight_upstream: Arc<Semaphore>,
     hub_rpc_sem: Arc<Semaphore>,
+    heavy_hub_sem: Arc<Semaphore>,
     hub_read_cache: RwLock<HashMap<String, (u32, Instant, RpcBackend, Arc<String>)>>,
     hub_read_inflight: Mutex<HashMap<String, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>>>,
     cheap_rpc_cache: std::sync::RwLock<Option<(u32, Instant, CheapRpcSnapshot)>>,
@@ -1562,6 +1563,7 @@ async fn main() {
         global_proof_window: Mutex::new(VecDeque::new()),
         inflight_upstream: Arc::new(Semaphore::new(config.max_inflight_proofs.max(1))),
         hub_rpc_sem: Arc::new(Semaphore::new(192)),
+        heavy_hub_sem: Arc::new(Semaphore::new(8)),
         hub_read_cache: RwLock::new(HashMap::new()),
         hub_read_inflight: Mutex::new(HashMap::new()),
         cheap_rpc_cache: std::sync::RwLock::new(None),
@@ -4133,12 +4135,16 @@ fn hub_read_cache_key(
             | "book_offers"
             | "amm_info"
             | "account_objects"
+            | "account_offers"
             | "account_currencies"
             | "gateway_balances"
             | "noripple_check"
             | "account_channels"
             | "account_nfts"
             | "account_tx"
+            | "ledger"
+            | "ledger_data"
+            | "ledger_entry"
     ) {
         return None;
     }
@@ -4147,10 +4153,11 @@ fn hub_read_cache_key(
     }
     if cmd != "account_tx" {
         if let Some(li) = param_obj.get("ledger_index") {
-            let is_tip = li
+            let is_cacheable_seq = li
                 .as_str()
-                .is_some_and(|s| matches!(s, "validated" | "closed" | "current"));
-            if !is_tip {
+                .is_some_and(|s| matches!(s, "validated" | "closed" | "current"))
+                || li.as_u64().is_some_and(|n| n > 0 && n <= u64::from(tip_seq));
+            if !is_cacheable_seq {
                 return None;
             }
         }
@@ -4298,14 +4305,16 @@ async fn store_hub_read_cache(
         Ok(s) => Arc::new(s),
         Err(_) => return,
     };
-    {
+    // Cap individual cached entries at 512 KiB so giant `ledger_data` pages cannot bloat RAM,
+    // while still waking any in-flight singleflight waiters with the serialized result.
+    if raw.len() <= 512 * 1024 {
         let mut cache = state.hub_read_cache.write().await;
-        if cache.len() >= 2048 {
+        if cache.len() >= 1024 {
             let now = Instant::now();
             cache.retain(|_, (s, t, _, _)| {
                 *s == tip_seq && now.duration_since(*t) < Duration::from_secs(4)
             });
-            if cache.len() >= 2048 {
+            if cache.len() >= 1024 {
                 cache.clear();
             }
         }
@@ -4876,10 +4885,19 @@ async fn proxy_rippled_rpc(
         }
     }
 
+    let is_heavy_state_dump = cmd == "ledger_data"
+        || (cmd == "ledger"
+            && (ws_req.get("transactions").and_then(|v| v.as_bool()) == Some(true)
+                || ws_req.get("expand").and_then(|v| v.as_bool()) == Some(true)));
     let mut last_err = "all upstream RPC fallbacks failed".to_owned();
     let mut hub_error_resp: Option<serde_json::Value> = None;
     for url in &state.config.rpc_fallbacks {
         let send_res = {
+            let _heavy_permit = if is_heavy_state_dump {
+                state.heavy_hub_sem.acquire().await.ok()
+            } else {
+                None
+            };
             let _hub_permit = state.hub_rpc_sem.acquire().await.ok();
             let first = state.rpc_http.post(url).json(&http_body).send().await;
             match first {
@@ -6204,6 +6222,7 @@ mod tests {
             global_proof_window: Mutex::new(VecDeque::new()),
             inflight_upstream: Arc::new(Semaphore::new(cfg.max_inflight_proofs.max(1))),
             hub_rpc_sem: Arc::new(Semaphore::new(192)),
+            heavy_hub_sem: Arc::new(Semaphore::new(8)),
             hub_read_cache: RwLock::new(HashMap::new()),
             hub_read_inflight: Mutex::new(HashMap::new()),
             cheap_rpc_cache: std::sync::RwLock::new(None),
