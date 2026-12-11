@@ -25,6 +25,9 @@ use crate::error::RpcError;
 use crate::ledger_store::open_view_from_bonneville;
 
 const MAX_SCAN_ENTRIES: usize = 400;
+/// Full-account aggregate RPCs (`gateway_balances`, `account_currencies`) must scan
+/// large issuer owner directories (e.g. Bitstamp has >100k trustlines) to match rippled.
+const MAX_AGGREGATE_SCAN_ENTRIES: usize = 500_000;
 
 /// Returns true if `method` is served by this module's lock-free state-snapshot dispatcher.
 pub(crate) fn is_niche_state_method(method: &str) -> bool {
@@ -439,7 +442,7 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
     let mut scanned = 0usize;
     let _ = dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
         scanned += 1;
-        if scanned > MAX_SCAN_ENTRIES {
+        if scanned > MAX_AGGREGATE_SCAN_ENTRIES {
             return Ok(false);
         }
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
@@ -627,7 +630,7 @@ fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
 
     let _ = dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
         scanned += 1;
-        if scanned > MAX_SCAN_ENTRIES {
+        if scanned > MAX_AGGREGATE_SCAN_ENTRIES {
             return Ok(false);
         }
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {

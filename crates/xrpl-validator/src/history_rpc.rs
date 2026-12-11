@@ -751,7 +751,8 @@ fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value
         return Err(RpcError::act_not_found("Account not found.").into());
     }
     let filter = parse_type_filter(params)?;
-    let lim = limit(params, 400)?;
+    // rippled clamps account_objects limit to [10, 400].
+    let lim = limit(params, 400)?.clamp(10, 400);
     let owned = walk_owner_directory_read(state, account, lim.saturating_mul(2).max(400))?;
     let mut objects = Vec::new();
     for (key, sle) in owned {
