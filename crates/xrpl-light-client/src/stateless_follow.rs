@@ -29,6 +29,41 @@ use tracing::warn;
 /// the counters name the real cause, and results are at most a few minutes stale.
 pub(crate) const DEFAULT_MAX_LAG: u32 = 64;
 
+/// Highest lag still reported as [`FollowHealth::Live`]: the ledger being verified plus
+/// the one that closed during it.
+pub(crate) const LIVE_MAX_LAG: u32 = 2;
+
+/// Highest lag reported as [`FollowHealth::CatchingUp`], about one minute of ledgers.
+/// Beyond it the verifier is not keeping up and the state is [`FollowHealth::Lagging`].
+pub(crate) const CATCHING_UP_MAX_LAG: u32 = 16;
+
+/// How far the cursor trails the tip, as shown in status JSON and the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowHealth {
+    /// Stateless verification is disabled.
+    Off,
+    /// Enabled, but no quorum tip has been seen yet.
+    Starting,
+    /// At most [`LIVE_MAX_LAG`] ledgers behind the tip.
+    Live,
+    /// At most [`CATCHING_UP_MAX_LAG`] ledgers behind the tip.
+    CatchingUp,
+    /// More than [`CATCHING_UP_MAX_LAG`] ledgers behind the tip.
+    Lagging,
+}
+
+impl FollowHealth {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Starting => "starting",
+            Self::Live => "live",
+            Self::CatchingUp => "catching_up",
+            Self::Lagging => "lagging",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FollowStep {
     Verify(u32),
@@ -67,6 +102,27 @@ impl FollowState {
 
     pub(crate) fn skipped_lag(&self) -> u64 {
         self.skipped_lag
+    }
+
+    /// Ledgers from the last one the cursor finished with (verified, failed or skipped)
+    /// up to `tip`. `0` means caught up. `None` before the first tip is latched.
+    pub(crate) fn lag(&self, tip: u32) -> Option<u32> {
+        if self.next_seq == 0 || tip == 0 {
+            return None;
+        }
+        Some(tip.saturating_add(1).saturating_sub(self.next_seq))
+    }
+
+    pub(crate) fn health(&self, enabled: bool, tip: u32) -> FollowHealth {
+        if !enabled {
+            return FollowHealth::Off;
+        }
+        match self.lag(tip) {
+            None => FollowHealth::Starting,
+            Some(lag) if lag <= LIVE_MAX_LAG => FollowHealth::Live,
+            Some(lag) if lag <= CATCHING_UP_MAX_LAG => FollowHealth::CatchingUp,
+            Some(_) => FollowHealth::Lagging,
+        }
     }
 
     /// Latches `tip` on the first observation, and jumps to `tip` when the cursor
@@ -313,6 +369,36 @@ mod tests {
         assert_eq!(follow.skipped_lag(), 5);
         assert_eq!(follow.skipped_missing(), 0);
         assert_eq!(FollowState::new().max_lag, DEFAULT_MAX_LAG);
+    }
+
+    #[test]
+    fn lag_and_health_follow_the_cursor() {
+        let mut follow = FollowState::new();
+        assert_eq!(follow.health(false, 100), FollowHealth::Off);
+        assert_eq!(follow.lag(100), None);
+        assert_eq!(follow.health(true, 100), FollowHealth::Starting);
+
+        // Latched on tip 100, not yet done: one ledger outstanding.
+        assert_eq!(follow.begin_turn(100), Some(100));
+        assert_eq!(follow.lag(100), Some(1));
+        follow.advance(100);
+        assert_eq!(follow.lag(100), Some(0));
+        assert_eq!(follow.health(true, 100), FollowHealth::Live);
+
+        assert_eq!(follow.health(true, 100 + LIVE_MAX_LAG), FollowHealth::Live);
+        assert_eq!(
+            follow.health(true, 100 + LIVE_MAX_LAG + 1),
+            FollowHealth::CatchingUp
+        );
+        assert_eq!(
+            follow.health(true, 100 + CATCHING_UP_MAX_LAG),
+            FollowHealth::CatchingUp
+        );
+        assert_eq!(
+            follow.health(true, 100 + CATCHING_UP_MAX_LAG + 1),
+            FollowHealth::Lagging
+        );
+        assert_eq!(FollowHealth::CatchingUp.as_str(), "catching_up");
     }
 
     #[test]

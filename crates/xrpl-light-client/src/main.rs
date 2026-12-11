@@ -646,18 +646,26 @@ impl StatelessVerifyStats {
         }
     }
 
-    async fn status_json(&self) -> Value {
+    /// `tip_seq` is the latest quorum ledger, used to report how far the cursor trails it.
+    async fn status_json(&self, tip_seq: u32) -> Value {
         let last_err = self.last_error.lock().await.clone();
-        let (skipped_missing, skipped_lag) = {
+        let (skipped_missing, skipped_lag, lag, health) = {
             let follow = self
                 .follow
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (follow.skipped_missing(), follow.skipped_lag())
+            (
+                follow.skipped_missing(),
+                follow.skipped_lag(),
+                follow.lag(tip_seq),
+                follow.health(self.enabled, tip_seq),
+            )
         };
         json!({
             "enabled": self.enabled,
             "mode": "shadow-stateless-0db",
+            "state": health.as_str(),
+            "lag_ledgers": lag,
             "ledgers_verified": self.ledgers_verified.load(Ordering::Relaxed),
             "ledgers_matched": self.ledgers_matched.load(Ordering::Relaxed),
             "ledgers_mismatched": self.ledgers_mismatched.load(Ordering::Relaxed),
@@ -2145,7 +2153,10 @@ async fn health_handler(State(state): State<Arc<ClientState>>, headers: HeaderMa
     }
     let peers = state.overlay.peers().await.len();
     let proposer_status = state.proposer.lock().await.status_json();
-    let verifier_status = state.verify_stats.status_json().await;
+    let verifier_status = state
+        .verify_stats
+        .status_json(current_tip_seq(&state).await)
+        .await;
     let v = state.verifier.read().await;
     let tip = v.latest_quorum_header().map(|h| {
         json!({
@@ -2416,7 +2427,10 @@ async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Respo
 async fn handle_server_info(state: &Arc<ClientState>) -> Response {
     let peers = state.overlay.peers().await.len();
     let proposer_status = state.proposer.lock().await.status_json();
-    let verifier_status = state.verify_stats.status_json().await;
+    let verifier_status = state
+        .verify_stats
+        .status_json(current_tip_seq(state).await)
+        .await;
     let (base_fee, reserve_base, reserve_inc) = wallet_ws::peek_cached_fee_settings(state).await;
     let v = state.verifier.read().await;
     let complete_ledgers = wallet_ws::validated_ledgers_range(&v);
