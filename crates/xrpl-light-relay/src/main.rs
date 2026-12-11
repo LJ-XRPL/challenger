@@ -991,6 +991,13 @@ impl RpcTelemetry {
     }
 }
 
+struct CheapRpcSnapshot {
+    ledger_current: Arc<String>,
+    ledger_closed: Arc<String>,
+    server_info: Arc<String>,
+    server_state: Arc<String>,
+}
+
 struct AppState {
     config: CliConfig,
     overlay: OverlayHandle,
@@ -1039,6 +1046,7 @@ struct AppState {
     hub_rpc_sem: Arc<Semaphore>,
     hub_read_cache: RwLock<HashMap<String, (u32, Instant, RpcBackend, Arc<String>)>>,
     hub_read_inflight: Mutex<HashMap<String, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>>>,
+    cheap_rpc_cache: std::sync::RwLock<Option<(u32, Instant, CheapRpcSnapshot)>>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     rpc_http: reqwest::Client,
     lakehouse: Option<lakehouse::LakehouseReader>,
@@ -1556,6 +1564,7 @@ async fn main() {
         hub_rpc_sem: Arc::new(Semaphore::new(192)),
         hub_read_cache: RwLock::new(HashMap::new()),
         hub_read_inflight: Mutex::new(HashMap::new()),
+        cheap_rpc_cache: std::sync::RwLock::new(None),
         inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
         rpc_http: reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -3534,6 +3543,16 @@ async fn handle_ws_client(
                                             }
                                             continue;
                                         }
+                                        if let Some((raw_reply, backend)) =
+                                            try_sync_ws_cheap_cache(&state, cmd, &val)
+                                        {
+                                            if direct_tx.try_send(raw_reply).is_ok() {
+                                                state
+                                                    .rpc_telemetry
+                                                    .record_with_backend(cmd, backend, true, 0);
+                                                continue;
+                                            }
+                                        }
                                         let Ok(conn_permit) = Arc::clone(&conn_inflight).try_acquire_owned() else {
                                             state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
                                             let err_j = serde_json::json!({
@@ -3555,7 +3574,7 @@ async fn handle_ws_client(
                                             let _conn_permit = conn_permit;
                                             let t0 = Instant::now();
                                             if let Some((raw_reply, backend)) =
-                                                try_fast_ws_hub_cache(&st, &cmd_owned, &val).await
+                                                try_fast_ws_rpc_cache(&st, &cmd_owned, &val).await
                                             {
                                                 st.rpc_telemetry.record_with_backend(
                                                     &cmd_owned,
@@ -4151,12 +4170,105 @@ fn splice_ws_cached_reply(id: &serde_json::Value, raw_result: &str) -> String {
     out
 }
 
-/// Zero-copy fast path for WS RPCs hitting the per-ledger pre-serialized hub/lakehouse cache.
-async fn try_fast_ws_hub_cache(
+/// Synchronous lock-free/RwLock-read zero-copy fast path for cheap WS RPCs
+/// (`ping`, `ledger_current`, `ledger_closed`, `server_info`, `server_state`).
+/// Avoids even spawning a Tokio task when the snapshot is warm and `direct_tx` has capacity.
+fn try_sync_ws_cheap_cache(
     state: &AppState,
     cmd: &str,
     ws_req: &serde_json::Value,
 ) -> Option<(String, RpcBackend)> {
+    let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
+    if cmd == "ping" {
+        return Some((splice_ws_cached_reply(id, "{}"), RpcBackend::Relay));
+    }
+    if !matches!(
+        cmd,
+        "ledger_current" | "ledger_closed" | "server_info" | "server_state"
+    ) {
+        return None;
+    }
+    let tip_seq = state.latest_ledger_seq.load(Ordering::Relaxed) as u32;
+    if tip_seq == 0 {
+        return None;
+    }
+    let guard = state.cheap_rpc_cache.read().ok()?;
+    let (cached_seq, ts, snap) = guard.as_ref()?;
+    if *cached_seq != tip_seq || ts.elapsed() >= Duration::from_secs(1) {
+        return None;
+    }
+    let raw = match cmd {
+        "ledger_current" => &snap.ledger_current,
+        "ledger_closed" => &snap.ledger_closed,
+        "server_info" => &snap.server_info,
+        "server_state" => &snap.server_state,
+        _ => return None,
+    };
+    Some((splice_ws_cached_reply(id, raw), RpcBackend::Relay))
+}
+
+async fn refresh_cheap_rpc_snapshot(state: &Arc<AppState>) -> Option<CheapRpcSnapshot> {
+    let (h, seq, _) = latest_quorum_ledger_info(state).await?;
+    let peers = state.overlay.peer_count().await;
+    let uptime = state.started_at.elapsed().as_secs();
+    let hash_hex = hex::encode_upper(h.as_bytes());
+    let ledger_current = Arc::new(format!("{{\"ledger_current_index\":{}}}", seq + 1));
+    let ledger_closed = Arc::new(format!(
+        "{{\"ledger_hash\":\"{hash_hex}\",\"ledger_index\":{seq}}}"
+    ));
+    let info_json = format!(
+        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":0.00001,\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":1.0,\"reserve_inc_xrp\":0.2,\"seq\":{seq}}}}}"
+    );
+    let server_info = Arc::new(format!("{{\"info\":{info_json}}}"));
+    let server_state = Arc::new(format!("{{\"state\":{info_json}}}"));
+    let snap = CheapRpcSnapshot {
+        ledger_current: Arc::clone(&ledger_current),
+        ledger_closed: Arc::clone(&ledger_closed),
+        server_info: Arc::clone(&server_info),
+        server_state: Arc::clone(&server_state),
+    };
+    if let Ok(mut guard) = state.cheap_rpc_cache.write() {
+        *guard = Some((
+            seq,
+            Instant::now(),
+            CheapRpcSnapshot {
+                ledger_current,
+                ledger_closed,
+                server_info,
+                server_state,
+            },
+        ));
+    }
+    Some(snap)
+}
+
+/// Zero-copy fast path for WS RPCs hitting either the cheap-RPC snapshot cache or the
+/// per-ledger pre-serialized hub/lakehouse cache.
+async fn try_fast_ws_rpc_cache(
+    state: &Arc<AppState>,
+    cmd: &str,
+    ws_req: &serde_json::Value,
+) -> Option<(String, RpcBackend)> {
+    if let Some(hit) = try_sync_ws_cheap_cache(state, cmd, ws_req) {
+        return Some(hit);
+    }
+    if matches!(
+        cmd,
+        "ledger_current" | "ledger_closed" | "server_info" | "server_state"
+    ) {
+        if let Some(snap) = refresh_cheap_rpc_snapshot(state).await {
+            let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
+            let raw = match cmd {
+                "ledger_current" => &snap.ledger_current,
+                "ledger_closed" => &snap.ledger_closed,
+                "server_info" => &snap.server_info,
+                "server_state" => &snap.server_state,
+                _ => return None,
+            };
+            return Some((splice_ws_cached_reply(id, raw), RpcBackend::Relay));
+        }
+        return None;
+    }
     let tip_seq = state.latest_ledger_seq.load(Ordering::Relaxed) as u32;
     if tip_seq == 0 {
         return None;
@@ -6094,6 +6206,7 @@ mod tests {
             hub_rpc_sem: Arc::new(Semaphore::new(192)),
             hub_read_cache: RwLock::new(HashMap::new()),
             hub_read_inflight: Mutex::new(HashMap::new()),
+            cheap_rpc_cache: std::sync::RwLock::new(None),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(8))
