@@ -14,7 +14,7 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::{oneshot, Mutex, OnceCell, RwLock};
 use xrpl_codec::{deserialize as decode_stobject, stobject_to_json, STObject, STValue};
 use xrpl_crypto::AccountId;
 
@@ -28,6 +28,7 @@ const FOOTER_BYTES: usize = (PACK_SIZE as usize) * DIR_ENTRY_BYTES + TRAILER_BYT
 const MAX_CACHED_FOOTERS: usize = 2048;
 const MAX_CACHED_LEDGERS: usize = 2048;
 const MAX_CACHED_TXS: usize = 16384;
+const MAX_CACHED_ACCT_IDX_SHARDS: usize = 128;
 const MAX_SHARD_SCAN: usize = 40;
 
 /// Simple bounded LRU cache with monotonic access ticks (zero external dependencies).
@@ -151,6 +152,8 @@ pub struct LakehouseReader {
     state_block_cache: RwLock<BoundedLru<(u32, u64), Arc<Vec<u8>>>>,
     state_entry_cache: RwLock<BoundedLru<(u32, [u8; 32]), Option<Vec<u8>>>>,
     bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
+    acct_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
+    acct_idx_inflight: Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
     tx_global_headers: RwLock<HashMap<u8, Arc<Vec<u32>>>>,
     disk_cache_dir: Option<std::path::PathBuf>,
     local_dir: Option<std::path::PathBuf>,
@@ -212,6 +215,11 @@ impl LakehouseReader {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n >= 256 && n <= 131072)
             .unwrap_or(MAX_CACHED_TXS);
+        let acct_idx_cap = std::env::var("LAKEHOUSE_ACCT_IDX_CACHE_CAP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 16 && n <= 1024)
+            .unwrap_or(MAX_CACHED_ACCT_IDX_SHARDS);
 
         Some(Self {
             http,
@@ -230,6 +238,8 @@ impl LakehouseReader {
             state_block_cache: RwLock::new(BoundedLru::new(256)),
             state_entry_cache: RwLock::new(BoundedLru::new(4096)),
             bloom_cache: RwLock::new(BoundedLru::new(32)),
+            acct_idx_cache: RwLock::new(BoundedLru::new(acct_idx_cap)),
+            acct_idx_inflight: Mutex::new(HashMap::new()),
             tx_global_headers: RwLock::new(HashMap::new()),
             disk_cache_dir: std::env::var("LAKEHOUSE_CACHE_DIR")
                 .ok()
@@ -941,6 +951,49 @@ impl LakehouseReader {
     /// Serves a historical XRPL `account_tx` RPC request from R2 `acct_idx_v3/` + `ledgers_v3/`.
     /// Supports standard XRPL `{ "ledger": u32, "seq": u32 }` pagination markers, both descending
     /// (`forward = false`) and ascending (`forward = true`) traversal, and API v1 / v2 formatting.
+    /// Fetches, decompresses, and caches an immutable `acct_idx_v3/{base:09}.roar.zst` shard
+    /// with singleflight coalescing so concurrent `account_tx` scans never duplicate R2 GETs.
+    async fn get_acct_idx_shard(&self, base: u32) -> Option<Arc<Vec<u8>>> {
+        {
+            let mut cache = self.acct_idx_cache.write().await;
+            if let Some(hit) = cache.get(&base) {
+                return Some(hit);
+            }
+        }
+        let waiter_rx = {
+            let mut inflight = self.acct_idx_inflight.lock().await;
+            if let Some(waiters) = inflight.get_mut(&base) {
+                let (tx, rx) = oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            } else {
+                inflight.insert(base, Vec::new());
+                None
+            }
+        };
+        if let Some(rx) = waiter_rx {
+            return rx.await.ok().flatten();
+        }
+
+        let key = format!("acct_idx_v3/{base:09}.roar.zst");
+        let decoded = match self.r2_get(&key, None).await {
+            Ok(Some(comp)) => zstd::decode_all(Cursor::new(&comp)).ok().map(Arc::new),
+            _ => None,
+        };
+        if let Some(ref raw) = decoded {
+            self.acct_idx_cache
+                .write()
+                .await
+                .insert(base, Arc::clone(raw));
+        }
+        if let Some(waiters) = self.acct_idx_inflight.lock().await.remove(&base) {
+            for tx in waiters {
+                let _ = tx.send(decoded.clone());
+            }
+        }
+        decoded
+    }
+
     pub async fn handle_account_tx_rpc(&self, q: AccountTxQuery<'_>) -> Result<Option<Value>, String> {
         self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(q.account).map_err(|_| "actMalformed".to_owned())?;
@@ -1024,12 +1077,11 @@ impl LakehouseReader {
                 break;
             }
 
-            // Fetch 8 acct_idx_v3 shards in parallel
+            // Fetch 8 acct_idx_v3 shards in parallel (RAM-cached + singleflight coalesced)
             let forward = q.forward;
             let shard_futs = batch_bases.iter().map(|&b| async move {
-                let key = format!("acct_idx_v3/{b:09}.roar.zst");
-                let comp = self.r2_get(&key, None).await.ok().flatten()?;
-                let bm = find_account_bitmap_in_shard(&comp, acct_bytes).ok().flatten()?;
+                let raw = self.get_acct_idx_shard(b).await?;
+                let bm = find_account_bitmap_in_raw(&raw, acct_bytes).ok().flatten()?;
                 let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo && s <= hi).collect();
                 if forward {
                     seqs.sort_unstable();
@@ -3212,11 +3264,19 @@ fn find_tx_prefix_in_shard(comp: &[u8], target_p8: [u8; 8]) -> Result<Vec<u32>, 
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn find_account_bitmap_in_shard(
     comp: &[u8],
     acct_bytes: [u8; 20],
 ) -> Result<Option<RoaringBitmap>, String> {
     let raw = zstd::decode_all(Cursor::new(comp)).map_err(|e| e.to_string())?;
+    find_account_bitmap_in_raw(&raw, acct_bytes)
+}
+
+fn find_account_bitmap_in_raw(
+    raw: &[u8],
+    acct_bytes: [u8; 20],
+) -> Result<Option<RoaringBitmap>, String> {
     if raw.len() < 12 || &raw[0..8] != b"CHALROAR" {
         return Err("invalid CHALROAR shard".into());
     }

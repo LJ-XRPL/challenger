@@ -1037,8 +1037,8 @@ struct AppState {
     global_proof_window: Mutex<VecDeque<Instant>>,
     inflight_upstream: Arc<Semaphore>,
     hub_rpc_sem: Arc<Semaphore>,
-    hub_read_cache: RwLock<HashMap<String, (u32, Instant, Arc<serde_json::Value>)>>,
-    hub_read_inflight: Mutex<HashMap<String, Vec<oneshot::Sender<Arc<serde_json::Value>>>>>,
+    hub_read_cache: RwLock<HashMap<String, (u32, Instant, RpcBackend, Arc<String>)>>,
+    hub_read_inflight: Mutex<HashMap<String, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>>>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     rpc_http: reqwest::Client,
     lakehouse: Option<lakehouse::LakehouseReader>,
@@ -3133,6 +3133,24 @@ async fn ws_send_timeout(
     )
 }
 
+async fn ws_send_batch_timeout(
+    state: &AppState,
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    batch: Vec<String>,
+) -> bool {
+    let total_bytes: usize = batch.iter().map(String::len).sum();
+    if total_bytes > 0 {
+        state.consume_bandwidth(total_bytes).await;
+    }
+    let fut = async {
+        for text in batch {
+            ws_tx.feed(Message::Text(text)).await?;
+        }
+        ws_tx.flush().await
+    };
+    matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, fut).await, Ok(Ok(())))
+}
+
 async fn handle_ws_client(
     socket: WebSocket,
     ip: IpAddr,
@@ -3294,8 +3312,16 @@ async fn handle_ws_client(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            Some(text) = direct_rx.recv() => {
-                if !ws_send_timeout(&state, &mut ws_tx, Message::Text(text)).await {
+            Some(first) = direct_rx.recv() => {
+                let mut batch = Vec::with_capacity(16);
+                batch.push(first);
+                while batch.len() < 32 {
+                    match direct_rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
+                if !ws_send_batch_timeout(&state, &mut ws_tx, batch).await {
                     break;
                 }
             }
@@ -3528,6 +3554,18 @@ async fn handle_ws_client(
                                         tokio::spawn(async move {
                                             let _conn_permit = conn_permit;
                                             let t0 = Instant::now();
+                                            if let Some((raw_reply, backend)) =
+                                                try_fast_ws_hub_cache(&st, &cmd_owned, &val).await
+                                            {
+                                                st.rpc_telemetry.record_with_backend(
+                                                    &cmd_owned,
+                                                    backend,
+                                                    true,
+                                                    t0.elapsed().as_millis() as u32,
+                                                );
+                                                let _ = reply_tx.send(raw_reply).await;
+                                                return;
+                                            }
                                             let (res, backend) = handle_rippled_rpc(&st, ip, val).await;
                                             let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
                                             if !ok {
@@ -4061,7 +4099,7 @@ fn extract_account_tx_hash(entry: &serde_json::Value) -> Option<&str> {
         })
 }
 
-/// Builds a deterministic per-ledger cache key for immutable validated-tip read-only hub RPCs.
+/// Builds a deterministic per-ledger cache key for immutable validated-tip read-only hub/lakehouse RPCs.
 fn hub_read_cache_key(
     cmd: &str,
     param_obj: &serde_json::Map<String, serde_json::Value>,
@@ -4081,22 +4119,94 @@ fn hub_read_cache_key(
             | "noripple_check"
             | "account_channels"
             | "account_nfts"
+            | "account_tx"
     ) {
         return None;
     }
     if param_obj.contains_key("ledger_hash") {
         return None;
     }
-    if let Some(li) = param_obj.get("ledger_index") {
-        let is_tip = li
-            .as_str()
-            .is_some_and(|s| matches!(s, "validated" | "closed" | "current"));
-        if !is_tip {
-            return None;
+    if cmd != "account_tx" {
+        if let Some(li) = param_obj.get("ledger_index") {
+            let is_tip = li
+                .as_str()
+                .is_some_and(|s| matches!(s, "validated" | "closed" | "current"));
+            if !is_tip {
+                return None;
+            }
         }
     }
     let canonical = serde_json::to_string(param_obj).ok()?;
     Some(format!("{tip_seq}:{cmd}:{canonical}"))
+}
+
+fn splice_ws_cached_reply(id: &serde_json::Value, raw_result: &str) -> String {
+    let id_json = serde_json::to_string(id).unwrap_or_else(|_| "null".to_owned());
+    let mut out = String::with_capacity(56 + id_json.len() + raw_result.len());
+    out.push_str("{\"id\":");
+    out.push_str(&id_json);
+    out.push_str(",\"status\":\"success\",\"type\":\"response\",\"result\":");
+    out.push_str(raw_result);
+    out.push('}');
+    out
+}
+
+/// Zero-copy fast path for WS RPCs hitting the per-ledger pre-serialized hub/lakehouse cache.
+async fn try_fast_ws_hub_cache(
+    state: &AppState,
+    cmd: &str,
+    ws_req: &serde_json::Value,
+) -> Option<(String, RpcBackend)> {
+    let tip_seq = state.latest_ledger_seq.load(Ordering::Relaxed) as u32;
+    if tip_seq == 0 {
+        return None;
+    }
+    let param_obj = sanitize_forwarded_rpc_params(ws_req);
+    let key = hub_read_cache_key(cmd, &param_obj, tip_seq)?;
+    let (backend, raw_result) = {
+        let cache = state.hub_read_cache.read().await;
+        let (cached_seq, ts, backend, raw) = cache.get(&key)?;
+        if *cached_seq != tip_seq || ts.elapsed() >= Duration::from_secs(4) {
+            return None;
+        }
+        (*backend, Arc::clone(raw))
+    };
+    let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
+    Some((splice_ws_cached_reply(id, &raw_result), backend))
+}
+
+async fn store_hub_read_cache(
+    state: &AppState,
+    key: &str,
+    tip_seq: u32,
+    backend: RpcBackend,
+    result: &serde_json::Value,
+) {
+    let raw = match serde_json::to_string(result) {
+        Ok(s) => Arc::new(s),
+        Err(_) => return,
+    };
+    {
+        let mut cache = state.hub_read_cache.write().await;
+        if cache.len() >= 2048 {
+            let now = Instant::now();
+            cache.retain(|_, (s, t, _, _)| {
+                *s == tip_seq && now.duration_since(*t) < Duration::from_secs(4)
+            });
+            if cache.len() >= 2048 {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            key.to_owned(),
+            (tip_seq, Instant::now(), backend, Arc::clone(&raw)),
+        );
+    }
+    if let Some(waiters) = state.hub_read_inflight.lock().await.remove(key) {
+        for tx in waiters {
+            let _ = tx.send((backend, Arc::clone(&raw)));
+        }
+    }
 }
 
 async fn proxy_rippled_rpc(
@@ -4154,6 +4264,17 @@ async fn proxy_rippled_rpc(
                         })
                         .await
                     {
+                        let param_obj = sanitize_forwarded_rpc_params(ws_req);
+                        if let Some(key) = hub_read_cache_key(cmd, &param_obj, tip_seq) {
+                            store_hub_read_cache(
+                                state,
+                                &key,
+                                tip_seq,
+                                RpcBackend::Lakehouse,
+                                &res,
+                            )
+                            .await;
+                        }
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -4474,22 +4595,24 @@ async fn proxy_rippled_rpc(
         // Fast path: per-ledger RAM cache for immutable validated-tip state reads.
         {
             let cache = state.hub_read_cache.read().await;
-            if let Some((cached_seq, ts, val)) = cache.get(key) {
+            if let Some((cached_seq, ts, backend, raw)) = cache.get(key) {
                 if *cached_seq == tip_seq && ts.elapsed() < Duration::from_secs(4) {
-                    return (
-                        serde_json::json!({
-                            "id": id,
-                            "status": "success",
-                            "type": "response",
-                            "result": val.as_ref(),
-                        }),
-                        RpcBackend::Hub,
-                    );
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+                        return (
+                            serde_json::json!({
+                                "id": id,
+                                "status": "success",
+                                "type": "response",
+                                "result": val,
+                            }),
+                            *backend,
+                        );
+                    }
                 }
             }
         }
         // Singleflight coalescing: if another request for this exact (tip_seq, cmd, params)
-        // is already in flight to the hub, await its result instead of duplicating the HTTP call.
+        // is already in flight to the hub/lakehouse, await its result instead of duplicating.
         let waiter_rx = {
             let mut inflight = state.hub_read_inflight.lock().await;
             if let Some(waiters) = inflight.get_mut(key) {
@@ -4503,16 +4626,19 @@ async fn proxy_rippled_rpc(
             }
         };
         if let Some(rx) = waiter_rx {
-            if let Ok(Ok(val)) = tokio::time::timeout(Duration::from_secs(15), rx).await {
-                return (
-                    serde_json::json!({
-                        "id": id,
-                        "status": "success",
-                        "type": "response",
-                        "result": val.as_ref(),
-                    }),
-                    RpcBackend::Hub,
-                );
+            if let Ok(Ok((backend, raw))) = tokio::time::timeout(Duration::from_secs(15), rx).await
+            {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "status": "success",
+                            "type": "response",
+                            "result": val,
+                        }),
+                        backend,
+                    );
+                }
             }
             // Leader failed or dropped; fall through to query hub directly.
         }
@@ -4761,6 +4887,18 @@ async fn proxy_rippled_rpc(
                                                         serde_json::json!(true),
                                                     );
                                                 }
+                                                if is_singleflight_leader {
+                                                    if let Some(ref key) = hub_cache_key {
+                                                        store_hub_read_cache(
+                                                            state,
+                                                            key,
+                                                            tip_seq,
+                                                            RpcBackend::Hub,
+                                                            &stitched,
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
                                                 return (
                                                     serde_json::json!({
                                                         "id": id,
@@ -4785,32 +4923,14 @@ async fn proxy_rippled_rpc(
                         if !empty_acct_tx || state.lakehouse.is_none() {
                             if is_singleflight_leader {
                                 if let Some(ref key) = hub_cache_key {
-                                    let shared = Arc::new(result.clone());
-                                    {
-                                        let mut cache = state.hub_read_cache.write().await;
-                                        if cache.len() >= 2048 {
-                                            let now = Instant::now();
-                                            cache.retain(|_, (s, t, _)| {
-                                                *s == tip_seq
-                                                    && now.duration_since(*t)
-                                                        < Duration::from_secs(4)
-                                            });
-                                            if cache.len() >= 2048 {
-                                                cache.clear();
-                                            }
-                                        }
-                                        cache.insert(
-                                            key.clone(),
-                                            (tip_seq, Instant::now(), Arc::clone(&shared)),
-                                        );
-                                    }
-                                    if let Some(waiters) =
-                                        state.hub_read_inflight.lock().await.remove(key)
-                                    {
-                                        for tx in waiters {
-                                            let _ = tx.send(Arc::clone(&shared));
-                                        }
-                                    }
+                                    store_hub_read_cache(
+                                        state,
+                                        key,
+                                        tip_seq,
+                                        RpcBackend::Hub,
+                                        result,
+                                    )
+                                    .await;
                                 }
                             }
                             return (
@@ -4897,6 +5017,18 @@ async fn proxy_rippled_rpc(
                         })
                         .await
                     {
+                        if is_singleflight_leader {
+                            if let Some(ref key) = hub_cache_key {
+                                store_hub_read_cache(
+                                    state,
+                                    key,
+                                    tip_seq,
+                                    RpcBackend::Lakehouse,
+                                    &res,
+                                )
+                                .await;
+                            }
+                        }
                         return (
                             serde_json::json!({
                                 "id": id,
