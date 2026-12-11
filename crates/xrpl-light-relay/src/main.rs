@@ -86,7 +86,7 @@ const WS_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const WS_MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const WS_MAX_FRAME_BYTES: usize = 16 * 1024;
 const WS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
-const WS_MAX_WRITE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const WS_MAX_WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
