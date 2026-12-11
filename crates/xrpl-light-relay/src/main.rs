@@ -1281,7 +1281,9 @@ impl AppState {
         };
         // Proactively pre-warm FeeSettings + top-16 hot recently-queried accounts once per new
         // validated ledger close so active wallets get <1 ms cache hits even on relay-only regions.
-        if is_new && u64::from(seq) > prev {
+        // Use `>=` because `latest_ledger_seq` may already have been advanced by UNL quorum
+        // validations moments before the `LiBase` header arrives (`is_new` deduplicates per hash).
+        if is_new && u64::from(seq) >= prev {
             let st = Arc::clone(self);
             let lh_hex = hex::encode(hash.as_bytes());
             let mut keys_to_warm = vec![FEE_SETTINGS_KEYLET_HEX.to_owned()];
@@ -1393,7 +1395,7 @@ async fn check_rate_limit(
 }
 
 fn should_request_header(requested: &mut HashMap<Hash256, Instant>, hash: Hash256) -> bool {
-    const COOLDOWN: Duration = Duration::from_secs(2);
+    const COOLDOWN: Duration = Duration::from_millis(500);
     const CAP: usize = 512;
     let now = Instant::now();
     if requested
@@ -1914,6 +1916,8 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
     let mut requested_headers: HashMap<Hash256, Instant> = HashMap::new();
     let mut received_headers: VecDeque<Hash256> = VecDeque::with_capacity(256);
     let mut received_header_set: HashSet<Hash256> = HashSet::with_capacity(256);
+    let mut quorum_retried_headers: VecDeque<Hash256> = VecDeque::with_capacity(256);
+    let mut quorum_retried_set: HashSet<Hash256> = HashSet::with_capacity(256);
     let mut unvalidated_header_frames: HashMap<Hash256, (u32, Arc<Vec<u8>>)> = HashMap::new();
     let mut unvalidated_header_order: VecDeque<Hash256> = VecDeque::new();
     let mut header_peer_cursor: usize = 0;
@@ -2014,7 +2018,13 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                             if hex::decode_to_slice(&r.ledger_hash, &mut lh_arr)
                                                 .is_ok()
                                             {
-                                                ev.header_by_hash(&lh_arr).map(|h| h.ledger_seq)
+                                                ev.header_by_hash(&lh_arr)
+                                                    .map(|h| h.ledger_seq)
+                                                    .or_else(|| {
+                                                        ev.latest_quorum_tip()
+                                                            .filter(|(h, seq)| *h == lh_arr && *seq > 0)
+                                                            .map(|(_, seq)| seq)
+                                                    })
                                             } else {
                                                 None
                                             }
@@ -2057,16 +2067,53 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                             }
                         }
 
-                        if !received_header_set.contains(&lh)
-                            && should_request_header(&mut requested_headers, lh)
-                        {
-                            request_ledger_header_fanout(
-                                &state.overlay,
-                                peer_id,
-                                lh,
-                                &mut header_peer_cursor,
-                            )
-                            .await;
+                        if !received_header_set.contains(&lh) {
+                            if quorum_met && quorum_retried_set.insert(lh) {
+                                if quorum_retried_headers.len() >= 256 {
+                                    if let Some(old) = quorum_retried_headers.pop_front() {
+                                        quorum_retried_set.remove(&old);
+                                    }
+                                }
+                                quorum_retried_headers.push_back(lh);
+                                requested_headers.insert(lh, Instant::now());
+                                request_ledger_header_fanout(
+                                    &state,
+                                    peer_id,
+                                    lh,
+                                    &mut header_peer_cursor,
+                                    6,
+                                )
+                                .await;
+                                // If the header is still missing 500ms after quorum, fan out to
+                                // all connected peers so no single slow/silent peer slice can
+                                // drop a validated ledger header.
+                                let retry_state = Arc::clone(&state);
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    let missing = retry_state
+                                        .edge_verifier
+                                        .read()
+                                        .await
+                                        .header_by_hash(lh.as_bytes())
+                                        .is_none();
+                                    if missing {
+                                        let peers = retry_state.overlay.peers().await;
+                                        for p in peers {
+                                            request_ledger_header(&retry_state.overlay, p.id, lh)
+                                                .await;
+                                        }
+                                    }
+                                });
+                            } else if should_request_header(&mut requested_headers, lh) {
+                                request_ledger_header_fanout(
+                                    &state,
+                                    peer_id,
+                                    lh,
+                                    &mut header_peer_cursor,
+                                    4,
+                                )
+                                .await;
+                            }
                         }
 
                         state.validations_relayed.fetch_add(1, Ordering::Relaxed);
@@ -2231,10 +2278,11 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                             && should_request_header(&mut requested_headers, lh)
                         {
                             request_ledger_header_fanout(
-                                &state.overlay,
+                                &state,
                                 peer_id,
                                 lh,
                                 &mut header_peer_cursor,
+                                4,
                             )
                             .await;
                         }
@@ -2258,36 +2306,84 @@ fn extract_header(raw: &[u8]) -> Option<(LedgerHeader, &[u8])> {
     }
 }
 
+fn select_header_fanout_targets(
+    peers: &[(PeerId, IpAddr)],
+    preferred: PeerId,
+    peer_rtts: &HashMap<PeerId, f64>,
+    cursor: &mut usize,
+    fanout: usize,
+) -> Vec<PeerId> {
+    if peers.is_empty() {
+        return vec![preferred];
+    }
+    let cap = fanout.max(1).min(peers.len());
+    let mut targets: Vec<PeerId> = Vec::with_capacity(cap);
+
+    // 1. Always prioritize co-located local hub peers first.
+    for &(id, ip) in peers {
+        if is_local_peer_ip(ip) && !targets.contains(&id) {
+            targets.push(id);
+            if targets.len() >= cap {
+                return targets;
+            }
+        }
+    }
+
+    // 2. Always include the peer that actually announced this ledger (if still connected).
+    if peers.iter().any(|&(id, _)| id == preferred) && !targets.contains(&preferred) {
+        targets.push(preferred);
+        if targets.len() >= cap {
+            return targets;
+        }
+    }
+
+    // 3. Fill remaining slots from the remaining peers ordered by lowest observed RTT,
+    // advancing the cursor by `cap` so retries probe distinct peers rather than overlapping
+    // the same slow/unresponsive slice.
+    let mut remaining: Vec<(PeerId, f64)> = peers
+        .iter()
+        .filter(|&&(id, _)| !targets.contains(&id))
+        .map(|&(id, _)| (id, peer_rtts.get(&id).copied().unwrap_or(200.0)))
+        .collect();
+    remaining.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    if !remaining.is_empty() {
+        let len = remaining.len();
+        let start = *cursor % len;
+        *cursor = cursor.wrapping_add(cap);
+        for i in 0..len {
+            let id = remaining[(start + i) % len].0;
+            targets.push(id);
+            if targets.len() >= cap {
+                break;
+            }
+        }
+    }
+    targets
+}
+
 async fn request_ledger_header_fanout(
-    overlay: &OverlayHandle,
+    state: &Arc<AppState>,
     preferred: PeerId,
     ledger_hash: Hash256,
     cursor: &mut usize,
+    fanout: usize,
 ) {
-    const FANOUT: usize = 3;
-    let peers = overlay.peers().await;
-    if peers.is_empty() {
-        request_ledger_header(overlay, preferred, ledger_hash).await;
-        return;
-    }
-    let mut targets: Vec<PeerId> = Vec::with_capacity(FANOUT);
-    let len = peers.len();
-    let start = *cursor % len;
-    *cursor = cursor.wrapping_add(1);
-    for i in 0..len {
-        let id = peers[(start + i) % len].id;
-        if targets.len() < FANOUT && !targets.contains(&id) {
-            targets.push(id);
-        }
-        if targets.len() >= FANOUT {
-            break;
-        }
-    }
-    if targets.len() < FANOUT && !targets.contains(&preferred) {
-        targets.push(preferred);
-    }
+    let peers = state.overlay.peers().await;
+    let peer_addrs: Vec<(PeerId, IpAddr)> = peers.iter().map(|p| (p.id, p.addr.ip())).collect();
+    let peer_rtts: HashMap<PeerId, f64> = state
+        .peer_model
+        .lock()
+        .map(|pm| {
+            peers
+                .iter()
+                .filter_map(|p| pm.peer_rtt_ms(p.id).map(|rtt| (p.id, rtt)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let targets = select_header_fanout_targets(&peer_addrs, preferred, &peer_rtts, cursor, fanout);
     for peer_id in targets {
-        request_ledger_header(overlay, peer_id, ledger_hash).await;
+        request_ledger_header(&state.overlay, peer_id, ledger_hash).await;
     }
 }
 
@@ -5466,6 +5562,34 @@ mod tests {
         assert!(is_local_peer_ip("fd00::1".parse().unwrap()));
         assert!(!is_local_peer_ip("34.218.224.88".parse().unwrap()));
         assert!(!is_local_peer_ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn select_header_fanout_prioritizes_local_preferred_and_low_rtt() {
+        let peers = vec![
+            (PeerId(1), "34.218.224.88".parse().unwrap()),
+            (PeerId(2), "172.18.0.4".parse().unwrap()), // local hub
+            (PeerId(3), "52.43.120.104".parse().unwrap()),
+            (PeerId(4), "15.204.104.198".parse().unwrap()),
+            (PeerId(5), "46.4.100.69".parse().unwrap()),
+            (PeerId(6), "81.56.168.155".parse().unwrap()),
+        ];
+        let mut rtts = HashMap::new();
+        rtts.insert(PeerId(1), 150.0);
+        rtts.insert(PeerId(3), 12.0);
+        rtts.insert(PeerId(4), 25.0);
+        rtts.insert(PeerId(5), 80.0);
+        rtts.insert(PeerId(6), 300.0);
+
+        let mut cursor = 0;
+        let first = select_header_fanout_targets(&peers, PeerId(6), &rtts, &mut cursor, 4);
+        // Local hub first, then preferred announcing peer, then lowest-RTT remaining peers.
+        assert_eq!(first, vec![PeerId(2), PeerId(6), PeerId(3), PeerId(4)]);
+        // Next call with a different preferred peer rotates past the previously probed slice.
+        let second = select_header_fanout_targets(&peers, PeerId(6), &rtts, &mut cursor, 4);
+        assert_eq!(second[0], PeerId(2));
+        assert_eq!(second[1], PeerId(6));
+        assert_eq!(second.len(), 4);
     }
 
     #[test]
