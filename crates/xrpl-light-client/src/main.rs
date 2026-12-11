@@ -8,7 +8,9 @@ mod mesh_relay;
 mod pay_cli;
 mod stateless;
 mod stateless_exec;
+mod stateless_follow;
 mod tui;
+mod tx_set;
 mod wallet_ws;
 
 use std::io::IsTerminal;
@@ -624,6 +626,7 @@ struct StatelessVerifyStats {
     last_elapsed_ms: AtomicU64,
     last_witness_fetches: AtomicU64,
     last_error: Mutex<Option<String>>,
+    follow: std::sync::Mutex<stateless_follow::FollowState>,
 }
 
 impl StatelessVerifyStats {
@@ -639,18 +642,36 @@ impl StatelessVerifyStats {
             last_elapsed_ms: AtomicU64::new(0),
             last_witness_fetches: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            follow: std::sync::Mutex::new(stateless_follow::FollowState::new()),
         }
     }
 
-    async fn status_json(&self) -> Value {
+    /// `tip_seq` is the latest quorum ledger, used to report how far the cursor trails it.
+    async fn status_json(&self, tip_seq: u32) -> Value {
         let last_err = self.last_error.lock().await.clone();
+        let (skipped_missing, skipped_lag, lag, health) = {
+            let follow = self
+                .follow
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                follow.skipped_missing(),
+                follow.skipped_lag(),
+                follow.lag(tip_seq),
+                follow.health(self.enabled, tip_seq),
+            )
+        };
         json!({
             "enabled": self.enabled,
             "mode": "shadow-stateless-0db",
+            "state": health.as_str(),
+            "lag_ledgers": lag,
             "ledgers_verified": self.ledgers_verified.load(Ordering::Relaxed),
             "ledgers_matched": self.ledgers_matched.load(Ordering::Relaxed),
             "ledgers_mismatched": self.ledgers_mismatched.load(Ordering::Relaxed),
             "ledgers_failed": self.ledgers_failed.load(Ordering::Relaxed),
+            "ledgers_skipped_no_header": skipped_missing,
+            "ledgers_skipped_lag": skipped_lag,
             "last_verified_seq": self.last_verified_seq.load(Ordering::Relaxed),
             "last_elapsed_ms": self.last_elapsed_ms.load(Ordering::Relaxed),
             "last_witness_fetches": self.last_witness_fetches.load(Ordering::Relaxed),
@@ -668,7 +689,7 @@ struct ClientState {
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
     cookie_to_proof:
         std::sync::Mutex<HashMap<u32, (PeerId, ProofKey, oneshot::Sender<TMProofPathResponse>)>>,
-    pending_raw_ledger_data: Mutex<HashMap<u32, (PeerId, oneshot::Sender<TMLedgerData>)>>,
+    pending_raw_ledger_data: Arc<PendingRawLedgerData>,
     next_cookie: AtomicU64,
     proof_rr: AtomicUsize,
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
@@ -800,7 +821,7 @@ async fn main() {
         verify_stats: StatelessVerifyStats::new(config.stateless_verify),
         pending_proofs: Mutex::new(HashMap::new()),
         cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
-        pending_raw_ledger_data: Mutex::new(HashMap::new()),
+        pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
         next_cookie: AtomicU64::new(1),
         proof_rr: AtomicUsize::new(0),
         discovered_peers: Mutex::new(VecDeque::with_capacity(64)),
@@ -1308,32 +1329,102 @@ async fn maybe_broadcast_quorum_ledger(state: &Arc<ClientState>) {
 }
 
 async fn maybe_spawn_stateless_verify(state: &Arc<ClientState>) {
-    let pair = {
-        let v = state.verifier.read().await;
-        let Some(target) = v.latest_quorum_header().cloned() else {
-            return;
-        };
-        if target.ledger_seq <= state.verify_stats.last_verified_seq.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(parent) = v.header_by_hash(&target.parent_hash).cloned() else {
-            return;
-        };
-        (parent, target)
+    let tip = current_tip_seq(state).await;
+    let seq = {
+        let mut follow = state
+            .verify_stats
+            .follow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        follow.begin_turn(tip)
     };
-    if state
-        .verify_stats
-        .in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let Some(seq) = seq else {
+        return;
+    };
+    let ready = ledger_ready(state, seq).await;
+    let tip_now = current_tip_seq(state).await;
+    if matches!(
+        stateless_follow::FollowState::classify(seq, ready, tip_now),
+        stateless_follow::FollowStep::Idle
+    ) {
+        return;
+    }
+    if !stateless_follow::try_claim(&state.verify_stats.in_flight) {
         return;
     }
     let st = Arc::clone(state);
     tokio::spawn(async move {
-        verify_closed_ledger_stateless(Arc::clone(&st), pair.0, pair.1).await;
-        st.verify_stats.in_flight.store(false, Ordering::Release);
+        stateless_follow::drive(
+            &st.verify_stats.follow,
+            &st.verify_stats.in_flight,
+            || current_tip_seq(&st),
+            |seq| ledger_ready(&st, seq),
+            |seq| verify_follow_seq(Arc::clone(&st), seq),
+        )
+        .await;
     });
+}
+
+async fn current_tip_seq(state: &ClientState) -> u32 {
+    state
+        .verifier
+        .read()
+        .await
+        .latest_quorum_header()
+        .map(|header| header.ledger_seq)
+        .unwrap_or(0)
+}
+
+async fn ledger_ready(state: &ClientState, seq: u32) -> bool {
+    let verifier = state.verifier.read().await;
+    let Some(target) = verifier.header_by_seq(seq) else {
+        return false;
+    };
+    verifier.is_quorum_validated(&target.hash)
+        && verifier.header_by_hash(&target.parent_hash).is_some()
+}
+
+/// True when the header was present and verification was attempted. Fetch and
+/// execution failures are recorded by the verifier and still advance the cursor.
+/// False means the header disappeared before the attempt.
+async fn verify_follow_seq(state: Arc<ClientState>, seq: u32) -> bool {
+    let pair = {
+        let verifier = state.verifier.read().await;
+        let Some(target) = verifier.header_by_seq(seq).cloned() else {
+            return false;
+        };
+        if !verifier.is_quorum_validated(&target.hash) {
+            return false;
+        }
+        let Some(parent) = verifier.header_by_hash(&target.parent_hash).cloned() else {
+            return false;
+        };
+        (parent, target)
+    };
+    verify_closed_ledger_stateless(state, pair.0, pair.1).await;
+    true
+}
+
+type PendingRawLedgerData = Mutex<HashMap<u32, (PeerId, oneshot::Sender<TMLedgerData>)>>;
+
+/// Removes a `pending_raw_ledger_data` entry when dropped, so a request that is cancelled
+/// (for example by a deadline around the whole fetch) does not leave its cookie behind.
+struct PendingRawCookie {
+    map: Arc<PendingRawLedgerData>,
+    cookie: u32,
+}
+
+impl Drop for PendingRawCookie {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.map.try_lock() {
+            pending.remove(&self.cookie);
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (map, cookie) = (Arc::clone(&self.map), self.cookie);
+            runtime.spawn(async move {
+                map.lock().await.remove(&cookie);
+            });
+        }
+    }
 }
 
 async fn fetch_raw_ledger_data(
@@ -1366,6 +1457,10 @@ async fn fetch_raw_ledger_data(
             .lock()
             .await
             .insert(cookie, (peer_id, tx));
+        let _pending = PendingRawCookie {
+            map: Arc::clone(&state.pending_raw_ledger_data),
+            cookie,
+        };
 
         let req = PeerMessage::GetLedger(TMGetLedger {
             itype,
@@ -1378,7 +1473,6 @@ async fn fetch_raw_ledger_data(
             query_depth: Some(1),
         });
         if state.overlay.send_to(peer_id, &req).await.is_err() {
-            state.pending_raw_ledger_data.lock().await.remove(&cookie);
             last_err = "failed to send ledger data request to peer".to_owned();
             continue;
         }
@@ -1398,7 +1492,6 @@ async fn fetch_raw_ledger_data(
                 last_err = "ledger data request cancelled".to_owned();
             }
             Err(_) => {
-                state.pending_raw_ledger_data.lock().await.remove(&cookie);
                 last_err = "timed out waiting for peer ledger data".to_owned();
             }
         }
@@ -1409,98 +1502,32 @@ async fn fetch_raw_ledger_data(
 async fn fetch_ledger_txs_from_peers(
     state: &Arc<ClientState>,
     target: &LedgerHeader,
-) -> Result<Vec<Vec<u8>>, String> {
-    if target.tx_hash == [0u8; 32] {
-        return Ok(Vec::new());
-    }
-    let mut queue: VecDeque<SHAMapNodeID> = VecDeque::new();
-    queue.push_back(SHAMapNodeID::root());
-    let mut expected: HashMap<SHAMapNodeID, [u8; 32]> = HashMap::new();
-    expected.insert(SHAMapNodeID::root(), target.tx_hash);
-    let mut resolved: HashSet<SHAMapNodeID> = HashSet::new();
-    let mut seen_leaves: HashSet<[u8; 32]> = HashSet::new();
-    let mut indexed_txs: Vec<(u32, Vec<u8>)> = Vec::new();
-
-    for _ in 0..32 {
-        if queue.is_empty() {
-            break;
-        }
-        let mut batch_ids = Vec::with_capacity(queue.len().min(64));
-        let mut batch = Vec::with_capacity(queue.len().min(64));
-        while batch.len() < 64 {
-            let Some(nid) = queue.pop_front() else {
-                break;
-            };
-            batch.push(nid.to_bytes());
-            batch_ids.push(nid);
-        }
-        let data =
-            fetch_raw_ledger_data(state, target.hash, TMLedgerInfoType::LiTxNode, batch).await?;
-        if let Some(err) = data.error {
-            return Err(format!("peer LiTxNode error: {err:?}"));
-        }
-        for node in data.nodes {
-            let Ok(decoded) = DecodedNode::from_wire_bytes(&node.nodedata) else {
-                continue;
-            };
-            let Some(nid) = node
-                .id
-                .as_deref()
-                .or(node.nodeid.as_deref())
-                .and_then(|b| SHAMapNodeID::from_bytes(b).ok())
-            else {
-                continue;
-            };
-            let Some(&exp_hash) = expected.get(&nid) else {
-                continue;
-            };
-            if decoded.hash() != exp_hash || !resolved.insert(nid) {
-                continue;
-            }
-            match decoded {
-                DecodedNode::Inner { child_hashes, .. } => {
-                    for (branch, h) in child_hashes.iter().enumerate() {
-                        if *h != [0u8; 32] {
-                            if let Ok(child_id) = nid.child(branch as u8) {
-                                if let std::collections::hash_map::Entry::Vacant(e) =
-                                    expected.entry(child_id)
-                                {
-                                    e.insert(*h);
-                                    queue.push_back(child_id);
-                                }
-                            }
-                        }
-                    }
+) -> Result<Vec<Vec<u8>>, tx_set::TxSetFail> {
+    let mut stats = tx_set::Stats::default();
+    let ledger_hash = target.hash;
+    let seq = target.ledger_seq;
+    let res = tx_set::fetch_tx_set(
+        target.tx_hash,
+        &tx_set::Limits::default(),
+        &mut stats,
+        |ids| {
+            let st = Arc::clone(state);
+            async move {
+                let data = fetch_raw_ledger_data(&st, ledger_hash, TMLedgerInfoType::LiTxNode, ids)
+                    .await?;
+                if let Some(err) = data.error {
+                    return Err(format!("peer LiTxNode error: {err:?}"));
                 }
-                DecodedNode::Leaf {
-                    key, data: payload, ..
-                } => {
-                    if seen_leaves.insert(key) {
-                        if let Some(pair) =
-                            stateless_exec::extract_tx_and_index_from_tx_meta_leaf(&payload)
-                        {
-                            indexed_txs.push(pair);
-                        }
-                    }
-                }
+                Ok(data.nodes)
             }
-        }
-        for nid in batch_ids {
-            if !resolved.contains(&nid) {
-                queue.push_back(nid);
-            }
-        }
+        },
+    )
+    .await;
+    match &res {
+        Ok(entries) => debug!(seq, txs = entries.len(), %stats, "tx_set proven"),
+        Err(e) => warn!(seq, error = %e, %stats, "stateless-verify: failed to fetch tx_set"),
     }
-
-    if !queue.is_empty() {
-        return Err(format!(
-            "incomplete LiTxNode traversal: {} unverified node(s) remaining",
-            queue.len()
-        ));
-    }
-
-    indexed_txs.sort_by_key(|(idx, _)| *idx);
-    Ok(indexed_txs.into_iter().map(|(_, raw)| raw).collect())
+    res.map(|entries| entries.into_iter().map(|e| e.tx).collect())
 }
 
 #[derive(Clone)]
@@ -1575,7 +1602,6 @@ async fn verify_closed_ledger_stateless(
                 .ledgers_failed
                 .fetch_add(1, Ordering::Relaxed);
             *state.verify_stats.last_error.lock().await = Some(format!("seq {seq} tx fetch: {e}"));
-            warn!(seq, error = %e, "stateless-verify: failed to fetch tx_set");
             return;
         }
     };
@@ -2127,7 +2153,10 @@ async fn health_handler(State(state): State<Arc<ClientState>>, headers: HeaderMa
     }
     let peers = state.overlay.peers().await.len();
     let proposer_status = state.proposer.lock().await.status_json();
-    let verifier_status = state.verify_stats.status_json().await;
+    let verifier_status = state
+        .verify_stats
+        .status_json(current_tip_seq(&state).await)
+        .await;
     let v = state.verifier.read().await;
     let tip = v.latest_quorum_header().map(|h| {
         json!({
@@ -2398,7 +2427,10 @@ async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Respo
 async fn handle_server_info(state: &Arc<ClientState>) -> Response {
     let peers = state.overlay.peers().await.len();
     let proposer_status = state.proposer.lock().await.status_json();
-    let verifier_status = state.verify_stats.status_json().await;
+    let verifier_status = state
+        .verify_stats
+        .status_json(current_tip_seq(state).await)
+        .await;
     let (base_fee, reserve_base, reserve_inc) = wallet_ws::peek_cached_fee_settings(state).await;
     let v = state.verifier.read().await;
     let complete_ledgers = wallet_ws::validated_ledgers_range(&v);
@@ -3224,6 +3256,48 @@ fn is_public_ip(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancelled_raw_ledger_request_leaves_no_pending_cookie() {
+        let map: Arc<PendingRawLedgerData> = Arc::new(Mutex::new(HashMap::new()));
+        let request = {
+            let map = Arc::clone(&map);
+            async move {
+                let (tx, rx) = oneshot::channel();
+                map.lock().await.insert(7, (PeerId(0), tx));
+                let _pending = PendingRawCookie { map, cookie: 7 };
+                let _ = rx.await;
+            }
+        };
+        // The deadline in `tx_set::fetch_tx_set` drops the request like this.
+        let res = tokio::time::timeout(Duration::from_millis(50), request).await;
+        assert!(res.is_err(), "the request should still be waiting");
+        assert!(
+            map.lock().await.is_empty(),
+            "cookie left behind after a timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_cookie_is_removed_even_when_the_map_is_locked_at_drop() {
+        let map: Arc<PendingRawLedgerData> = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = oneshot::channel();
+        map.lock().await.insert(9, (PeerId(0), tx));
+        let guard = PendingRawCookie {
+            map: Arc::clone(&map),
+            cookie: 9,
+        };
+        let held = map.lock().await;
+        drop(guard);
+        drop(held);
+        for _ in 0..50 {
+            if map.lock().await.is_empty() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("cookie not removed after a contended drop");
+    }
+
     #[test]
     fn default_max_peers_is_capped_at_two() {
         let cfg = parse_args_from(std::iter::empty::<&str>()).expect("default args valid");
@@ -3700,7 +3774,7 @@ mod tests {
             verify_stats: StatelessVerifyStats::new(false),
             pending_proofs: Mutex::new(HashMap::new()),
             cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
-            pending_raw_ledger_data: Mutex::new(HashMap::new()),
+            pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
             next_cookie: AtomicU64::new(1),
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
