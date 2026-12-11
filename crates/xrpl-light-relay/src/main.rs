@@ -199,8 +199,8 @@ where
     let mut max_clients_per_ip: usize = 16;
     let mut max_connects_per_min: usize = 30;
     let mut max_proofs_per_min: usize = 60;
-    let mut max_global_proofs_per_min: usize = 1200;
-    let mut max_inflight_proofs: usize = 256;
+    let mut max_global_proofs_per_min: usize = 12_000;
+    let mut max_inflight_proofs: usize = 512;
     let mut max_peers: usize = 6;
     let mut max_bandwidth_mbps: f64 = std::env::var("CHALLENGER_MAX_BANDWIDTH_MBPS")
         .ok()
@@ -1585,15 +1585,15 @@ async fn main() {
         connect_rate_limits: Mutex::new(RateLimitMap::new()),
         global_proof_window: Mutex::new(VecDeque::new()),
         inflight_upstream: Arc::new(Semaphore::new(config.max_inflight_proofs.max(1))),
-        hub_rpc_sem: Arc::new(Semaphore::new(192)),
-        heavy_hub_sem: Arc::new(Semaphore::new(8)),
+        hub_rpc_sem: Arc::new(Semaphore::new(384)),
+        heavy_hub_sem: Arc::new(Semaphore::new(24)),
         hub_read_cache: RwLock::new(HashMap::new()),
         hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
         cheap_rpc_cache: std::sync::RwLock::new(None),
         inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
         rpc_http: reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
-            .pool_max_idle_per_host(192)
+            .pool_max_idle_per_host(384)
             .build()
             .expect("reqwest rpc client"),
         lakehouse: lakehouse::LakehouseReader::from_env(
@@ -3258,8 +3258,8 @@ async fn handle_ws_client(
     }
 
     let is_allowlisted = state.is_ip_allowlisted(ip);
-    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(if is_allowlisted { 512 } else { 128 });
-    let conn_inflight = Arc::new(Semaphore::new(if is_allowlisted { 256 } else { 64 }));
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(if is_allowlisted { 2048 } else { 128 });
+    let conn_inflight = Arc::new(Semaphore::new(if is_allowlisted { 1024 } else { 64 }));
     let (_ws_closed_tx, ws_closed_rx) = tokio::sync::watch::channel(false);
     let mut frame_window: VecDeque<Instant> = VecDeque::with_capacity(64);
     let mut bad_frames: u32 = 0;
@@ -5595,7 +5595,7 @@ async fn handle_proof_request(
         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         return make_err("relay busy; try again shortly".to_owned());
     };
-    if !state.try_charge_global_proof_budget().await {
+    if !state.is_ip_allowlisted(client_ip) && !state.try_charge_global_proof_budget().await {
         state.pending_proofs.lock().await.remove(&proof_key);
         return make_err("rate limit exceeded".to_owned());
     }
