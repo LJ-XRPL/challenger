@@ -3112,7 +3112,7 @@ async fn handle_ws_client(
     );
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    const MAX_FRAMES_PER_10S: usize = 60;
+    const MAX_FRAMES_PER_10S: usize = 600;
     const MAX_BAD_FRAMES: u32 = 10;
 
     loop {
@@ -3216,7 +3216,7 @@ async fn handle_ws_client(
                     while frame_window.front().is_some_and(|&t| t < cutoff) {
                         frame_window.pop_front();
                     }
-                    if frame_window.len() >= MAX_FRAMES_PER_10S {
+                    if !is_allowlisted && frame_window.len() >= MAX_FRAMES_PER_10S {
                         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
                         state.ban_ip(ip, Duration::from_secs(300)).await;
                         warn!(%ip, "banned client for 5m due to WS frame flood");
