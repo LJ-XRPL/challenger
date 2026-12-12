@@ -1585,7 +1585,9 @@ async fn main() {
         connect_rate_limits: Mutex::new(RateLimitMap::new()),
         global_proof_window: Mutex::new(VecDeque::new()),
         inflight_upstream: Arc::new(Semaphore::new(config.max_inflight_proofs.max(1))),
-        hub_rpc_sem: Arc::new(Semaphore::new(384)),
+        // Strictly below challenger-hub's MAX_INFLIGHT_RPC_READS (256) so bursts queue smoothly
+        // inside Tokio instead of tripping hub HTTP 503 overload sheds.
+        hub_rpc_sem: Arc::new(Semaphore::new(224)),
         heavy_hub_sem: Arc::new(Semaphore::new(24)),
         hub_read_cache: RwLock::new(HashMap::new()),
         hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
@@ -1593,7 +1595,7 @@ async fn main() {
         inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
         rpc_http: reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
-            .pool_max_idle_per_host(384)
+            .pool_max_idle_per_host(224)
             .build()
             .expect("reqwest rpc client"),
         lakehouse: lakehouse::LakehouseReader::from_env(
@@ -4974,6 +4976,7 @@ async fn proxy_rippled_rpc(
             && (ws_req.get("transactions").and_then(|v| v.as_bool()) == Some(true)
                 || ws_req.get("expand").and_then(|v| v.as_bool()) == Some(true)));
     let mut last_err = "all upstream RPC fallbacks failed".to_owned();
+    let mut saw_503 = false;
     let mut hub_error_resp: Option<serde_json::Value> = None;
     for url in &state.config.rpc_fallbacks {
         let send_res = {
@@ -4983,19 +4986,25 @@ async fn proxy_rippled_rpc(
                 None
             };
             let _hub_permit = state.hub_rpc_sem.acquire().await.ok();
-            let first = state.rpc_http.post(url).json(&http_body).send().await;
-            match first {
-                Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                    state.rpc_http.post(url).json(&http_body).send().await
+            let mut attempt = state.rpc_http.post(url).json(&http_body).send().await;
+            for backoff_ms in [50u64, 150u64] {
+                let retryable = match &attempt {
+                    Ok(resp) => resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    Err(_) => true,
+                };
+                if !retryable {
+                    break;
                 }
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                    state.rpc_http.post(url).json(&http_body).send().await
-                }
-                other => other,
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                attempt = state.rpc_http.post(url).json(&http_body).send().await;
             }
+            attempt
         };
+        if let Ok(ref resp) = send_res {
+            if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                saw_503 = true;
+            }
+        }
         match send_res {
             Ok(resp) if resp.status().is_success() => {
                 if let Some(v) = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await {
@@ -5313,11 +5322,12 @@ async fn proxy_rippled_rpc(
     if let Some(err_resp) = hub_error_resp {
         return (err_resp, RpcBackend::Hub);
     }
+    let err_code = if saw_503 { "tooBusy" } else { "internal" };
     (
         serde_json::json!({
             "id": id,
             "status": "error",
-            "error": "internal",
+            "error": err_code,
             "error_message": last_err,
         }),
         RpcBackend::Hub,
