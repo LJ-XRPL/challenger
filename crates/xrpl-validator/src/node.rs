@@ -308,7 +308,7 @@ impl ValidatorNode {
         };
 
         let validator_list = ValidatorList::new(cfg.validator_list.as_ref().map(|(_, key)| *key));
-        let mut tx_queue = TxQueue::new(cfg.standalone);
+        let mut tx_queue = TxQueue::with_config(cfg.standalone, &cfg.transaction_queue);
         if let Some(tx_map) = ledger_mgr.get_resident_tx_map(&lcl_hash) {
             let (count, levels) = closed_ledger_fee_levels(&tx_map, &open_view);
             tx_queue.update_from_closed_ledger(count, levels);

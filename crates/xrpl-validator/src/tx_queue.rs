@@ -7,10 +7,10 @@ use xrpl_consensus::SeqProxy;
 use xrpl_crypto::{AccountId, Hash256};
 use xrpl_tx_engine::{calculate_base_fee_tx, feature_ids, ApplyFlags, OpenView, ReadView, TER};
 
+use crate::config::TransactionQueueConfig;
+
 const BASE_LEVEL: u128 = 256;
-const MIN_ESCALATION: u128 = BASE_LEVEL * 500;
-const CAPACITY: usize = 1024;
-const MAX_PER_ACCOUNT: usize = 10;
+const MIN_CAPACITY: usize = 1024;
 const RETRIES: u8 = 6;
 
 #[derive(Debug)]
@@ -41,27 +41,54 @@ pub(crate) struct TxQueue {
     txs: BTreeMap<Hash256, QueuedTx>,
     target: usize,
     floor: usize,
+    target_cap: usize,
+    min_escalation: u128,
+    max_per_account: usize,
+    ledgers_in_queue: usize,
     median_level: u128,
 }
 
 impl TxQueue {
     pub(crate) fn new(standalone: bool) -> Self {
-        let floor = if standalone { 1000 } else { 32 };
+        Self::with_config(standalone, &TransactionQueueConfig::default())
+    }
+
+    pub(crate) fn with_config(standalone: bool, cfg: &TransactionQueueConfig) -> Self {
+        let floor = if standalone {
+            cfg.minimum_txn_in_ledger_standalone.max(1)
+        } else {
+            cfg.minimum_txn_in_ledger.max(1)
+        };
+        let min_escalation = BASE_LEVEL.saturating_mul(cfg.minimum_escalation_multiplier.max(1));
         Self {
             txs: BTreeMap::new(),
             target: floor,
             floor,
-            median_level: MIN_ESCALATION,
+            target_cap: cfg.target_txn_in_ledger,
+            min_escalation,
+            max_per_account: cfg.maximum_txn_per_account.max(1),
+            ledgers_in_queue: cfg.ledgers_in_queue.max(1),
+            median_level: min_escalation,
         }
     }
 
+    fn capacity(&self) -> usize {
+        self.target
+            .saturating_mul(self.ledgers_in_queue)
+            .max(MIN_CAPACITY)
+    }
+
     pub(crate) fn update_from_closed_ledger(&mut self, count: usize, mut fee_levels: Vec<u128>) {
-        self.target = count.max(self.floor);
+        let mut next = count.max(self.floor);
+        if self.target_cap > 0 {
+            next = next.min(self.target_cap.max(self.floor));
+        }
+        self.target = next;
         if fee_levels.is_empty() {
-            self.median_level = MIN_ESCALATION;
+            self.median_level = self.min_escalation;
         } else {
             fee_levels.sort_unstable();
-            self.median_level = fee_levels[fee_levels.len() / 2].max(MIN_ESCALATION);
+            self.median_level = fee_levels[fee_levels.len() / 2].max(self.min_escalation);
         }
     }
 
@@ -81,7 +108,7 @@ impl TxQueue {
             current_ledger_size: current,
             current_queue_size: self.txs.len(),
             expected_ledger_size: self.target,
-            max_queue_size: CAPACITY,
+            max_queue_size: self.capacity(),
             base_fee,
             minimum_fee: base_fee,
             median_fee: level_to_drops(self.median_level),
@@ -173,11 +200,11 @@ impl TxQueue {
                 .values()
                 .filter(|old| old.identity.0 == identity.0)
                 .count();
-            if acct_count >= MAX_PER_ACCOUNT {
+            if acct_count >= self.max_per_account {
                 return TER::TelCanNotQueueFull;
             }
         }
-        if self.txs.len() == CAPACITY {
+        if self.txs.len() >= self.capacity() {
             let Some((min_id, min_level)) = self
                 .txs
                 .iter()
@@ -236,7 +263,7 @@ impl TxQueue {
     }
 
     pub(crate) fn requeue_unattempted(&mut self, id: Hash256, tx: QueuedTx) {
-        if self.txs.len() < CAPACITY {
+        if self.txs.len() < self.capacity() {
             self.txs.insert(id, tx);
         }
     }
@@ -269,15 +296,17 @@ mod tests {
         let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
         let mut q = TxQueue::new(false);
 
-        // Fill queue to CAPACITY across distinct accounts (respecting MAX_PER_ACCOUNT)
-        for i in 0..CAPACITY {
-            let acct = (i / MAX_PER_ACCOUNT) as u8;
-            let seq = (i % MAX_PER_ACCOUNT) as u32 + 1;
+        let cap = q.capacity();
+        let max_per_acct = q.max_per_account;
+        // Fill queue to capacity across distinct accounts (respecting max_per_account)
+        for i in 0..cap {
+            let acct = (i / max_per_acct) as u8;
+            let seq = (i % max_per_acct) as u32 + 1;
             let fee = if i == 0 { 100 } else { 200 };
             let (id, obj, raw) = make_tx(acct, seq, fee);
             assert_eq!(q.enqueue(&view, id, &obj, raw), TER::TerQueued);
         }
-        assert_eq!(q.txs.len(), CAPACITY);
+        assert_eq!(q.txs.len(), cap);
 
         // Fee <= 125% of min (100 * 125 / 100 = 125) is rejected when full
         let (low_id, low_obj, low_raw) = make_tx(0xFE, 1, 125);
@@ -289,7 +318,7 @@ mod tests {
         // Fee > 125% of min (126 > 125) evicts the lowest-fee entry
         let (hi_id, hi_obj, hi_raw) = make_tx(0xFF, 1, 126);
         assert_eq!(q.enqueue(&view, hi_id, &hi_obj, hi_raw), TER::TerQueued);
-        assert_eq!(q.txs.len(), CAPACITY);
+        assert_eq!(q.txs.len(), cap);
         assert!(q.txs.contains_key(&hi_id));
 
         // requeue_unattempted preserves ttl while retry decrements it

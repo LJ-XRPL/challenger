@@ -575,6 +575,39 @@ pub struct ValidatorKeysConfig {
     pub manifest: Option<Vec<u8>>,
 }
 
+/// `[transaction_queue]` fee-escalation and queue-sizing configuration.
+///
+/// Matches `rippled.cfg`'s `[transaction_queue]` stanza keys so operators can use
+/// the same config file across C++ `rippled` and Challenger Rust nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionQueueConfig {
+    /// Minimum open-ledger transaction floor before fee escalation activates in networked mode (`32`).
+    pub minimum_txn_in_ledger: usize,
+    /// Minimum open-ledger transaction floor in `--standalone` mode (`1000`).
+    pub minimum_txn_in_ledger_standalone: usize,
+    /// Optional upper cap on the adaptive open-ledger target (`0` = uncapped).
+    pub target_txn_in_ledger: usize,
+    /// Minimum escalation multiplier in fee-level multiples of `BASE_LEVEL=256` (`500` => `128,000`).
+    pub minimum_escalation_multiplier: u128,
+    /// Maximum queued transactions per account (`10`).
+    pub maximum_txn_per_account: usize,
+    /// Number of expected ledgers worth of transactions retained in the queue (`20`).
+    pub ledgers_in_queue: usize,
+}
+
+impl Default for TransactionQueueConfig {
+    fn default() -> Self {
+        Self {
+            minimum_txn_in_ledger: 32,
+            minimum_txn_in_ledger_standalone: 1000,
+            target_txn_in_ledger: 0,
+            minimum_escalation_multiplier: 500,
+            maximum_txn_per_account: 10,
+            ledgers_in_queue: 20,
+        }
+    }
+}
+
 /// Complete validated configuration for `ValidatorNode`.
 #[derive(Debug, Clone)]
 pub struct ValidatorConfig {
@@ -626,6 +659,8 @@ pub struct ValidatorConfig {
     pub network_id: Option<u32>,
     /// Fee settings from `[voting]` (defaults to XRPL standard).
     pub fees: FeeSettings,
+    /// Fee-escalation and local tx queue settings from `[transaction_queue]`.
+    pub transaction_queue: TransactionQueueConfig,
     /// Optional `[rpc_startup]` JSON commands.
     pub rpc_startup: Vec<Value>,
     /// Standalone single-node flag (`--standalone`).
@@ -717,6 +752,7 @@ impl ValidatorConfig {
             ledger_history: LedgerHistorySetting::default(),
             network_id: None,
             fees: FeeSettings::default(),
+            transaction_queue: TransactionQueueConfig::default(),
             rpc_startup: Vec::new(),
             standalone: true,
             start_fresh: true,
@@ -937,6 +973,12 @@ impl ValidatorConfig {
             FeeSettings::default()
         };
 
+        let transaction_queue = if let Some(lines) = sections.get("transaction_queue") {
+            parse_transaction_queue(lines)?
+        } else {
+            TransactionQueueConfig::default()
+        };
+
         let rpc_startup = if let Some(lines) = sections.get("rpc_startup") {
             let mut cmds = Vec::with_capacity(lines.len());
             for line in lines {
@@ -975,6 +1017,7 @@ impl ValidatorConfig {
             ledger_history,
             network_id,
             fees,
+            transaction_queue,
             rpc_startup,
             standalone: false,
             start_fresh: false,
@@ -1410,6 +1453,54 @@ fn parse_voting(lines: &[String]) -> Result<FeeSettings, ValidatorError> {
     Ok(fees)
 }
 
+fn parse_transaction_queue(lines: &[String]) -> Result<TransactionQueueConfig, ValidatorError> {
+    let mut cfg = TransactionQueueConfig::default();
+    for line in lines {
+        let (key, val) = parse_kv_line("transaction_queue", line)?;
+        let n: u64 = val.parse().map_err(|_| {
+            ValidatorError::Config(format!(
+                "[transaction_queue] invalid integer `{val}` for `{key}`"
+            ))
+        })?;
+        let nz = |name: &str| -> Result<usize, ValidatorError> {
+            let v = usize::try_from(n).map_err(|_| {
+                ValidatorError::Config(format!(
+                    "[transaction_queue] `{name}` out of range: {n}"
+                ))
+            })?;
+            if v == 0 {
+                return Err(ValidatorError::Config(format!(
+                    "[transaction_queue] `{name}` must be >= 1"
+                )));
+            }
+            Ok(v)
+        };
+        match key {
+            "minimum_txn_in_ledger" => cfg.minimum_txn_in_ledger = nz(key)?,
+            "minimum_txn_in_ledger_standalone" => cfg.minimum_txn_in_ledger_standalone = nz(key)?,
+            "target_txn_in_ledger" => {
+                cfg.target_txn_in_ledger = usize::try_from(n).map_err(|_| {
+                    ValidatorError::Config(format!(
+                        "[transaction_queue] `target_txn_in_ledger` out of range: {n}"
+                    ))
+                })?;
+            }
+            "minimum_escalation_multiplier" => {
+                if n == 0 {
+                    return Err(ValidatorError::Config(
+                        "[transaction_queue] `minimum_escalation_multiplier` must be >= 1".into(),
+                    ));
+                }
+                cfg.minimum_escalation_multiplier = u128::from(n);
+            }
+            "maximum_txn_per_account" => cfg.maximum_txn_per_account = nz(key)?,
+            "ledgers_in_queue" => cfg.ledgers_in_queue = nz(key)?,
+            _ => {}
+        }
+    }
+    Ok(cfg)
+}
+
 fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -1651,5 +1742,32 @@ protocol = peer
         .unwrap();
         let _ = fs::remove_file(&tmp_path);
         assert_eq!(merged.node_db.online_delete, Some(256));
+    }
+
+    #[test]
+    fn parses_transaction_queue_and_example_cfg() {
+        let cfg = ValidatorConfig::from_ini_str(
+            "[transaction_queue]\n\
+             minimum_txn_in_ledger = 500\n\
+             minimum_txn_in_ledger_standalone = 2000\n\
+             target_txn_in_ledger = 1000\n\
+             minimum_escalation_multiplier = 250\n\
+             maximum_txn_per_account = 25\n\
+             ledgers_in_queue = 10\n",
+            Path::new("."),
+        )
+        .expect("parse transaction_queue");
+        assert_eq!(cfg.transaction_queue.minimum_txn_in_ledger, 500);
+        assert_eq!(cfg.transaction_queue.minimum_txn_in_ledger_standalone, 2000);
+        assert_eq!(cfg.transaction_queue.target_txn_in_ledger, 1000);
+        assert_eq!(cfg.transaction_queue.minimum_escalation_multiplier, 250);
+        assert_eq!(cfg.transaction_queue.maximum_txn_per_account, 25);
+        assert_eq!(cfg.transaction_queue.ledgers_in_queue, 10);
+
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../challenger-example.cfg");
+        let example_text = fs::read_to_string(&example_path).expect("read challenger-example.cfg");
+        let example_cfg = ValidatorConfig::from_ini_str(&example_text, Path::new("."))
+            .expect("challenger-example.cfg must parse cleanly");
+        assert_eq!(example_cfg.transaction_queue, TransactionQueueConfig::default());
     }
 }

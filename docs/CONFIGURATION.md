@@ -2,7 +2,20 @@
 
 What `xrpl-validator` actually reads. Unknown flags are a hard error. Unknown config sections are stored by the INI parser and then ignored. Unknown keys inside a recognized section are ignored where the tables below say so.
 
-Operator steps are in [OPERATING.md](OPERATING.md). HTTP and JSON-RPC are in [API.md](API.md).
+Operator steps are in [OPERATING.md](OPERATING.md). HTTP and JSON-RPC are in [API.md](API.md). A ready-to-edit annotated config template (modeled on `rippled-example.cfg`) is at [`challenger-example.cfg`](../challenger-example.cfg).
+
+### `[transaction_queue]`
+
+Matches `rippled.cfg`'s `[transaction_queue]` stanza for local open-ledger fee escalation and queue sizing. Fee escalation is a local admission policy and does not alter consensus rules or validated ledger hashes.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `minimum_txn_in_ledger` | `32` | Minimum open-ledger transactions before fee escalation activates in networked mode. |
+| `minimum_txn_in_ledger_standalone` | `1000` | Minimum open-ledger transactions in `--standalone` mode. |
+| `target_txn_in_ledger` | `0` | Optional upper cap on the adaptive open-ledger target (`0` = uncapped). |
+| `minimum_escalation_multiplier` | `500` | Minimum escalation multiplier in multiples of `reference_level=256` (`500` => `128,000`). |
+| `maximum_txn_per_account` | `10` | Maximum queued transactions held per account. |
+| `ledgers_in_queue` | `20` | Number of expected ledgers worth of transactions retained in the queue (floor `1024`). |
 
 Configuration reference for Challenger (`xrpld.cfg` INI format, Devnet, Testnet, Mainnet, and local clusters). See [STATUS.md](STATUS.md) for verification scope.
 
