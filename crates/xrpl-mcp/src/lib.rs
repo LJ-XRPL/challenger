@@ -958,7 +958,8 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("install-relay.sh"));
-        assert_eq!(mac["mesh_http_rpc_endpoint"], "https://mesh.lukejudges.com/rpc");
+        assert_eq!(mac["mesh_endpoint"], "wss://mesh.lukejudges.com/");
+        assert_eq!(mac["mesh_transport"], "websocket-only");
         let runbook = mac["agent_runbook"].as_array().unwrap();
         assert_eq!(runbook.len(), 6);
         assert_eq!(runbook[0]["action"], "check_if_local_or_cloud");

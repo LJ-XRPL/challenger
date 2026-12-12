@@ -22,11 +22,8 @@ pub const DEFAULT_ROUTER_STATS_URL: &str = "https://mesh.lukejudges.com/router/s
 /// Default Challenger live validator performance JSON URL.
 pub const DEFAULT_LIVE_PERF_URL: &str = "https://challenger.lukejudges.com/live.json";
 
-/// Public global Anycast / Mini-Jev Mesh WebSocket endpoint.
+/// Public global Anycast / Mini-Jev Mesh WebSocket endpoint (WebSocket-only).
 pub const MESH_WS_ENDPOINT: &str = "wss://mesh.lukejudges.com/";
-
-/// Public global Anycast / Mini-Jev Mesh HTTP JSON-RPC endpoint (`POST /rpc`).
-pub const MESH_HTTP_RPC_ENDPOINT: &str = "https://mesh.lukejudges.com/rpc";
 
 /// Default Challenger Lakehouse archive manifest URL (Cloudflare R2 public custom domain).
 pub const DEFAULT_LAKEHOUSE_MANIFEST_URL: &str = "https://archive.lukejudges.com/manifest.json";
@@ -770,7 +767,7 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
         "region": region,
         "label": label,
         "mesh_endpoint": MESH_WS_ENDPOINT,
-        "mesh_http_rpc_endpoint": MESH_HTTP_RPC_ENDPOINT,
+        "mesh_transport": "websocket-only",
         "recommended_command": recommended_command,
         "platform_notes": platform_notes,
         "zero_port_docker": {
