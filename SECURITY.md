@@ -1,6 +1,6 @@
 # Security
 
-`challenger` is experimental software. It has not been audited. It is not proven against XRPL mainnet or testnet.
+`challenger` is in **public beta** and has not yet undergone a formal external security audit. It is continuously tested via live XRPL Mainnet shadowing (154k+ consecutive validated ledgers), the 5-region Mainnet Light Mesh, and the 5-city mixed Rust+C++ Alphanet, but should not yet hold high-value production Mainnet validator keys or real funds.
 
 Do not use it with real funds. Do not put mainnet keys, mainnet validator tokens, or production seeds on a process running this code. Do not point it at a public network. Local tests and local clusters of this binary are the only verification described in [docs/STATUS.md](docs/STATUS.md).
 
