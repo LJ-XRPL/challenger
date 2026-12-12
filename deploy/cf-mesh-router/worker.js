@@ -154,18 +154,9 @@ function isEfficient(node, tipSeq, st, now) {
   if (Number(node.peers || 0) < 2) {
     return false;
   }
-  // Exclude lightweight wallet-only community relays (challenger-light --join-mesh)
-  // that do not implement full XRPL RPC methods like book_offers, amm_info, or account_tx.
-  if (
-    node.kind === "community-relay" &&
-    (!Array.isArray(node.capabilities) || !node.capabilities.includes("compact_ws"))
-  ) {
-    return false;
-  }
   const tel = node.rpc_telemetry;
-  const telCount = tel ? Number(tel.samples || tel.total || 0) : 0;
-  if (tel && telCount >= 10) {
-    const errRate = Number(tel.errors || 0) / Math.max(1, Number(tel.total || telCount));
+  if (tel && Number(tel.samples || 0) >= 10) {
+    const errRate = Number(tel.errors || 0) / Math.max(1, Number(tel.total || tel.samples));
     if (errRate > 0.15 || Number(tel.p95_ms || 0) > 3000) {
       return false;
     }
@@ -339,6 +330,7 @@ async function buildForwardHeaders(request, env, baseUrl) {
     if (clientIp) h.set("X-Challenger-Client-IP", clientIp);
     if (env && env.EDGE_SECRET) h.set("X-Challenger-Edge-Key", env.EDGE_SECRET);
   } else {
+    h.delete("X-Challenger-Loadtest");
     h.delete("Cookie");
     h.delete("Authorization");
     h.delete("CF-Connecting-IP");
@@ -609,7 +601,6 @@ export default {
           caller_region: request.cf?.country || "unknown",
           candidates: ranked.map((c) => ({
             id: c.node.id,
-            url: c.node.url,
             region: c.node.region,
             kind: c.node.kind,
             tier: c.node.tier,
@@ -641,7 +632,17 @@ export default {
       if (targetPath !== "/rpc" && targetPath !== "/ws") {
         return new Response("Not Found", { status: 404 });
       }
-      for (const cand of ranked) {
+      // Route /rpc WebSockets only to full-parity relays (core relays + upgraded community relays
+      // advertising rpc_parity: true) so older standalone community relays never return unknownCmd.
+      const wsCandidates = targetPath === "/rpc"
+        ? (() => {
+            const parity = ranked.filter(
+              (c) => c.node.kind !== "community-relay" || c.node.rpc_parity === true
+            );
+            return parity.length > 0 ? parity : ranked;
+          })()
+        : ranked;
+      for (const cand of wsCandidates) {
         const base = cand.node.url.replace(/\/$/, "");
         const t0 = Date.now();
         try {
@@ -678,7 +679,7 @@ export default {
             status: "error",
             error: "websocketRequired",
             error_message:
-              "mesh.lukejudges.com is WebSocket-only. Connect via wss://mesh.lukejudges.com (or use a regional HTTPS origin such as https://eu-origin.light.lukejudges.com/rpc).",
+              "mesh.lukejudges.com is WebSocket-only. Connect via wss://mesh.lukejudges.com/.",
           },
         }),
         {
@@ -820,7 +821,6 @@ export default {
             out = new Response(resp.body, resp);
           }
           out.headers.set("X-Challenger-Region", String(cand.node.region || "community"));
-          out.headers.set("X-Challenger-Relay", base);
           out.headers.set("X-Challenger-Node-Id", String(cand.node.id || "unknown"));
           out.headers.set("X-Challenger-Node-Tier", String(cand.node.tier || "free"));
           out.headers.set("X-Challenger-Bandit-Score", cand.score.toFixed(3));

@@ -1,0 +1,193 @@
+// Run with Node 22+ using node --test mesh.test.mjs. No packages or network required.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import { gzipSync } from 'node:zlib'
+import { createHash } from 'node:crypto'
+
+const source = readFileSync(new URL('./worker.js', import.meta.url), 'utf8')
+assert.ok(source.includes('export default {'))
+const community = {
+  id: 'fixture', kind: 'community-relay', url: 'https://relay.example',
+  healthy: true, rpc_parity: true, peers: 8, region: 'eu', latest_ledger_seq: 42000
+}
+const upgrade = { status: 101, webSocket: {} }
+
+// A fresh Worker isolate per test. The only fetch implementation records calls.
+// Warm the asynchronous manifest cache before exercising the public handler.
+async function fixture(nodes = [community], reply = () => upgrade, archive) {
+  const calls = [], writes = new Map(), pending = []
+  const worker = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
+    URL, Headers, Request, Response, TextEncoder, crypto, AbortSignal, DecompressionStream,
+    caches: { default: {
+      match: async key => writes.get(key.url)?.clone(),
+      put: async (key, response) => writes.set(key.url, response)
+    }},
+    fetch: async (url, options) => {
+      if (new URL(url).pathname === '/network.json') return Response.json({ nodes })
+      calls.push({ url: new URL(url), headers: new Headers(options.headers) })
+      return reply(calls.length)
+    }
+  }, { filename: 'worker.js' })
+  async function send(path, options) {
+    const request = new Request('https://mesh.example' + path, options)
+    const result = await worker.fetch(request, { EDGE_SECRET: 'fixture-only', ARCHIVE: archive },
+      { waitUntil: p => pending.push(p) })
+    await Promise.all(pending.splice(0))
+    return result
+  }
+  await send('/router/stats')
+  const connect = (headers = {}) => send('/', { headers: { Upgrade: 'websocket', ...headers } })
+  return { calls, writes, send, connect }
+}
+
+test('community handshake keeps the upgrade and removes credentials and raw IP', async () => {
+  const { connect, calls } = await fixture()
+  const client = {
+    'CF-Connecting-IP': '192.0.2.1', Cookie: 'session=fixture',
+    Authorization: 'Bearer fixture', 'X-Forwarded-For': '192.0.2.1'
+  }
+  assert.equal(await connect(client), upgrade)
+  const { url, headers } = calls[0]
+  assert.equal(url.href, 'https://relay.example/rpc')
+  assert.equal(headers.get('Upgrade'), 'websocket')
+  for (const key of [...Object.keys(client), 'X-Challenger-Edge-Key', 'X-Challenger-Client-IP'])
+    assert.equal(headers.has(key), false, key)
+  const hash = headers.get('X-Challenger-Client-Hash')
+  assert.match(hash, /^[a-f0-9]{16}$/)
+  await connect({ 'CF-Connecting-IP': '192.0.2.2' })
+  assert.notEqual(calls[1].headers.get('X-Challenger-Client-Hash'), hash)
+})
+
+for (const [label, change] of [
+  ['unhealthy', { healthy: false }], ['insufficient peers', { peers: 1 }],
+  ['no RPC parity', { rpc_parity: false }], ['unencrypted', { url: 'http://relay.example' }],
+  ['high error rate', { rpc_telemetry: { samples: 100, errors: 20 } }]
+]) {
+  test('RPC skips community relay with ' + label, async () => {
+    const { connect, calls } = await fixture([{ ...community, ...change }])
+    assert.equal(await connect(), upgrade)
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].url.hostname, /\.lukejudges\.com$/)
+    assert.equal(calls[0].headers.get('X-Challenger-Edge-Key'), 'fixture-only')
+  })
+}
+
+test('a stale relay is skipped in favor of a current one', async () => {
+  const stale = { ...community, id: 'behind', url: 'https://behind.example', latest_ledger_seq: 41990 }
+  const { connect, calls } = await fixture([stale, community])
+  assert.equal(await connect(), upgrade)
+  assert.equal(calls[0].url.origin, community.url)
+})
+
+test('temporary failure retries a distinct relay', async () => {
+  const { connect, calls } = await fixture(undefined, n => n === 1 ? new Response(null, { status: 503 }) : upgrade)
+  assert.equal(await connect(), upgrade)
+  assert.equal(calls.length, 2)
+  assert.notEqual(calls[0].url.origin, calls[1].url.origin)
+})
+
+test('client rejection is returned without retries', async () => {
+  const { connect, calls } = await fixture(undefined, () => new Response(null, { status: 403 }))
+  assert.equal((await connect()).status, 403)
+  assert.equal(calls.length, 1)
+})
+
+test('full outage returns 503 after one attempt per configured relay', async () => {
+  const { connect, calls } = await fixture(undefined, () => new Response(null, { status: 503 }))
+  assert.equal((await connect()).status, 503)
+  assert.equal(calls.length, 6)
+  assert.equal(new Set(calls.map(c => c.url.origin)).size, calls.length)
+})
+
+test('HTTP RPC stays disabled without contacting relays', async () => {
+  const { send, calls } = await fixture()
+  const response = await send('/rpc', { method: 'POST' })
+  assert.equal(response.status, 426)
+  assert.equal(response.headers.get('Cache-Control'), 'no-store')
+  assert.equal(calls.length, 0)
+})
+
+// Synthetic header from xrpl-shamap/src/ledger_header.rs, test_ledger_header_non_consensus_close_flag.
+// The pinned hash is independent of the archive response. No transaction bodies are authenticated here.
+const seq = 32570
+const path = '/archive/ledger/' + seq
+const pinned = '450A9DD0838D89B2B5A94EA96700E48BC24E6CDAF21AAED91DB0AFBE73E9A2D5'
+function rawHeader() {
+  const b = Buffer.alloc(118)
+  b.writeUInt32BE(seq)
+  b.writeBigUInt64BE(99_999_999_999_999_990n, 4)
+  b.fill(0x11, 12, 44).fill(0x22, 44, 76).fill(0x33, 76, 108)
+  b.writeUInt32BE(400_000_000, 108)
+  b.writeUInt32BE(400_000_010, 112)
+  b[116] = 10
+  b[117] = 1
+  return b
+}
+
+// Test-side consumer check, independent of the Worker's validated flag.
+function matchesPin(result) {
+  if (result.ledger_index !== seq || !/^[a-f0-9]{236}$/i.test(result.header_hex)) return false
+  const header = Buffer.from(result.header_hex, 'hex')
+  const digest = createHash('sha512').update('LWR\0').update(header).digest('hex')
+  return header.readUInt32BE() === seq && digest.slice(0, 64).toUpperCase() === pinned
+}
+
+function fakePack(version = 2) {
+  const footer = Buffer.alloc(12020)
+  footer.write('CHALPACK', 12000)
+  footer.writeUInt32LE(version, 12008)
+  footer.writeUInt32LE(32000, 12012)
+  footer.writeUInt32LE(1000, 12016)
+  const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b }
+  const data = gzipSync(Buffer.concat([u32(seq), u32(118), rawHeader(), u32(0)]))
+  footer.writeUInt32LE(data.length, (seq % 1000) * 12 + 8)
+  const reads = []
+  return { reads, async get(key, { range }) {
+    reads.push(key)
+    return new Response(range.suffix ? footer : data.subarray(range.offset, range.offset + range.length))
+  }}
+}
+
+test('synthetic ledger sequence and header survive decompression and cache reuse', async () => {
+  const pack = fakePack()
+  const { send } = await fixture([], undefined, pack)
+  for (const layer of ['r2-range', 'edge-cache']) {
+    const response = await send(path)
+    assert.equal(response.headers.get('X-Challenger-Archive'), layer)
+    const { result } = await response.json()
+    assert.deepEqual(result,
+      { ledger_index: seq, header_hex: rawHeader().toString('hex').toUpperCase(), tx_count: 0, transactions: [] })
+    assert.ok(matchesPin(result))
+  }
+  assert.deepEqual(pack.reads, Array(2).fill('ledgers_v2/000032000.cpack'))
+})
+
+test('consumer pin check rejects every single-bit header change', () => {
+  const bytes = rawHeader()
+  for (let bit = 0; bit < bytes.length * 8; bit++) {
+    const changed = Buffer.from(bytes)
+    changed[bit >> 3] ^= 1 << (bit % 8)
+    assert.equal(matchesPin({ ledger_index: seq, header_hex: changed.toString('hex') }), false, 'bit ' + bit)
+  }
+})
+
+test('consumer pin check binds the response index and exact header length', () => {
+  const header_hex = rawHeader().toString('hex')
+  assert.ok(matchesPin({ ledger_index: seq, header_hex }))
+  assert.ok(!matchesPin({ ledger_index: seq + 1, header_hex }))
+  for (const value of [header_hex.slice(2), header_hex + '00', 'ZZ' + header_hex.slice(2)])
+    assert.ok(!matchesPin({ ledger_index: seq, header_hex: value }))
+})
+
+test('unsupported archive version returns an error and no cached ledger', async () => {
+  const pack = fakePack(99)
+  const { send, writes } = await fixture([], undefined, pack)
+  const response = await send(path)
+  assert.equal(response.status, 500)
+  assert.equal((await response.json()).error, 'unsupported_pack_or_oob')
+  assert.equal(pack.reads.length, 1)
+  assert.equal([...writes.keys()].some(url => url.endsWith(path)), false)
+})
+
