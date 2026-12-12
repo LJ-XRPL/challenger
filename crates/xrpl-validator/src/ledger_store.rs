@@ -198,6 +198,7 @@ pub(crate) struct PreparedLedgerStore {
     flat_parent: Option<SHAMap>,
     needs_write: bool,
     already_validated: bool,
+    allow_replace_latest: bool,
 }
 
 /// Output of off-loop ledger persistence, ready for fast in-memory finalization.
@@ -226,6 +227,7 @@ impl PreparedLedgerStore {
             flat_parent,
             needs_write,
             already_validated,
+            allow_replace_latest,
         } = self;
         let hash = header.hash256();
         let mut flat_retained = state_map.is_none();
@@ -239,6 +241,7 @@ impl PreparedLedgerStore {
                         flat_parent.as_ref(),
                         smap,
                         &metrics,
+                        allow_replace_latest,
                     )?;
                     save_ledger_header_and_tx_map(store.as_ref(), &header, &tx_map)?
                 } else {
@@ -376,6 +379,7 @@ fn commit_flat_locked(
     parent: Option<&SHAMap>,
     state: &SHAMap,
     metrics: &StorageMetrics,
+    allow_replace_latest: bool,
 ) -> Result<bool, ValidatorError> {
     let mut flat = flat_lock
         .lock()
@@ -388,6 +392,13 @@ fn commit_flat_locked(
     if current_seq != 0 && seq == current_seq {
         if flat.root_at(seq) == Some(header.account_hash) {
             return Ok(true);
+        }
+        if !allow_replace_latest {
+            tracing::warn!(
+                seq,
+                "skipping Bonneville same-seq replace for already-validated ledger"
+            );
+            return Ok(false);
         }
         let started = Instant::now();
         let header_raw = header.encode_raw(false);
@@ -722,7 +733,7 @@ impl LedgerManager {
 
         let store_metrics = Arc::new(StorageMetrics::default());
         let flat_retained = if let Some(flat_lock) = &flat {
-            commit_flat_locked(flat_lock, &header, None, &state_map, &store_metrics)?
+            commit_flat_locked(flat_lock, &header, None, &state_map, &store_metrics, true)?
         } else {
             false
         };
@@ -2167,6 +2178,7 @@ impl LedgerManager {
             flat_parent,
             needs_write,
             already_validated,
+            allow_replace_latest: !self.validated_seqs.contains(&seq),
         })
     }
 
@@ -3576,6 +3588,7 @@ impl LedgerManager {
                         flat_parent: None,
                         needs_write: true,
                         already_validated: false,
+                        allow_replace_latest: !self.validated_seqs.contains(&closed_seq),
                     })
                 } else {
                     None
@@ -3606,6 +3619,7 @@ impl LedgerManager {
                         flat_parent: Some(parent_state_map),
                         needs_write: true,
                         already_validated: false,
+                        allow_replace_latest: !self.validated_seqs.contains(&closed_seq),
                     })
                 } else {
                     None
