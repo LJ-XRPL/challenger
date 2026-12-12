@@ -1364,7 +1364,7 @@ mod tests {
             verify_stats: crate::StatelessVerifyStats::new(false),
             pending_proofs: Mutex::new(HashMap::new()),
             cookie_to_proof: StdMutex::new(HashMap::new()),
-            pending_raw_ledger_data: Mutex::new(HashMap::new()),
+            pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
             next_cookie: AtomicU64::new(1),
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),

@@ -348,48 +348,6 @@ pub fn execute_stateless_ledger<F: WitnessFetcher + 'static>(
     })
 }
 
-/// Extracts `(transaction_index, raw_tx_bytes)` from a `TransactionWithMeta` SHAMap leaf
-/// payload (`VL(tx) || VL(meta)`), reading `sf::TRANSACTION_INDEX` from the metadata suffix.
-pub fn extract_tx_and_index_from_tx_meta_leaf(payload: &[u8]) -> Option<(u32, Vec<u8>)> {
-    let (tx_len, prefix_len) = decode_vl_len(payload)?;
-    let tx_end = prefix_len.checked_add(tx_len)?;
-    if tx_end > payload.len() {
-        return None;
-    }
-    let raw_tx = payload[prefix_len..tx_end].to_vec();
-    let rest = &payload[tx_end..];
-    let tx_index = if let Some((meta_len, meta_prefix)) = decode_vl_len(rest) {
-        let meta_end = meta_prefix.checked_add(meta_len).unwrap_or(rest.len());
-        if meta_end <= rest.len() {
-            STObject::from_bytes(&rest[meta_prefix..meta_end])
-                .ok()
-                .and_then(|m| m.get_u32(&sf::TRANSACTION_INDEX))
-                .unwrap_or(u32::MAX)
-        } else {
-            u32::MAX
-        }
-    } else {
-        u32::MAX
-    };
-    Some((tx_index, raw_tx))
-}
-
-fn decode_vl_len(bytes: &[u8]) -> Option<(usize, usize)> {
-    let b0 = *bytes.first()? as usize;
-    if b0 <= 192 {
-        Some((b0, 1))
-    } else if b0 <= 240 {
-        let b1 = *bytes.get(1)? as usize;
-        Some((193 + ((b0 - 193) * 256) + b1, 2))
-    } else if b0 <= 254 {
-        let b1 = *bytes.get(1)? as usize;
-        let b2 = *bytes.get(2)? as usize;
-        Some((12481 + ((b0 - 241) * 65536) + (b1 * 256) + b2, 3))
-    } else {
-        None
-    }
-}
-
 fn update_skip_list(view: &mut OpenView, parent_header: &LedgerHeader) -> Result<(), String> {
     if view.seq() <= 1 || parent_header.hash == [0u8; 32] {
         return Ok(());
