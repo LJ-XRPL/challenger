@@ -797,6 +797,26 @@ struct RpcTelemetry {
     schema_misses: std::sync::Mutex<VecDeque<SchemaMiss>>,
 }
 
+/// Returns true for normal XRPL 4xx-style data/client responses that indicate a valid
+/// relay lookup (e.g. querying an unfunded account or nonexistent tx), not a server failure
+/// or schema compatibility bug.
+fn is_expected_xrpl_client_error(err_code: &str) -> bool {
+    matches!(
+        err_code,
+        "actNotFound"
+            | "txnNotFound"
+            | "lgrNotFound"
+            | "entryNotFound"
+            | "objectNotFound"
+            | "noPath"
+            | "actMalformed"
+            | "dstActMalformed"
+            | "srcActMalformed"
+            | "lgrIdxMalformed"
+            | "invalidTransaction"
+    )
+}
+
 impl RpcTelemetry {
     fn new() -> Self {
         Self {
@@ -3725,16 +3745,18 @@ async fn handle_ws_client(
                                                 return;
                                             }
                                             let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
-                                            if !ok {
-                                                if let Some(err_code) = res
-                                                    .get("error")
+                                            let err_code = (!ok).then(|| {
+                                                res.get("error")
                                                     .or_else(|| res.get("result").and_then(|r| r.get("error")))
                                                     .and_then(|e| e.as_str())
-                                                {
-                                                    st.rpc_telemetry.record_schema_miss(&cmd_owned, param_keys, err_code);
+                                            }).flatten();
+                                            let expected_client_err = err_code.is_some_and(is_expected_xrpl_client_error);
+                                            if let Some(code) = err_code {
+                                                if !expected_client_err {
+                                                    st.rpc_telemetry.record_schema_miss(&cmd_owned, param_keys, code);
                                                 }
                                             }
-                                            st.rpc_telemetry.record_with_backend(&cmd_owned, backend, ok, t0.elapsed().as_millis() as u32);
+                                            st.rpc_telemetry.record_with_backend(&cmd_owned, backend, ok || expected_client_err, t0.elapsed().as_millis() as u32);
                                             let _ = reply_tx.send(res.to_string()).await;
                                         });
                                         continue;
@@ -5496,18 +5518,20 @@ async fn http_rpc_handler(
     let t0 = Instant::now();
     let (res, backend) = handle_rippled_rpc(&state, client_ip, ws_req).await;
     let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
-    if !ok {
-        if let Some(err_code) = res
-            .get("error")
+    let err_code = (!ok).then(|| {
+        res.get("error")
             .or_else(|| res.get("result").and_then(|r| r.get("error")))
             .and_then(|e| e.as_str())
-        {
+    }).flatten();
+    let expected_client_err = err_code.is_some_and(is_expected_xrpl_client_error);
+    if let Some(code) = err_code {
+        if !expected_client_err {
             state
                 .rpc_telemetry
-                .record_schema_miss(method, param_keys, err_code);
+                .record_schema_miss(method, param_keys, code);
         }
     }
-    state.rpc_telemetry.record_with_backend(method, backend, ok, t0.elapsed().as_millis() as u32);
+    state.rpc_telemetry.record_with_backend(method, backend, ok || expected_client_err, t0.elapsed().as_millis() as u32);
 
     let out = if let Some(mut result) = res.get("result").cloned() {
         if let Some(obj) = result.as_object_mut() {
