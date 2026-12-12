@@ -83,8 +83,8 @@ const HTTP_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 const WS_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-const WS_MAX_MESSAGE_BYTES: usize = 16 * 1024;
-const WS_MAX_FRAME_BYTES: usize = 16 * 1024;
+const WS_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 1024 * 1024;
 const WS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
 const WS_MAX_WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -5527,7 +5527,7 @@ async fn http_rpc_handler(
 }
 
 async fn handle_submit_tx(state: &Arc<AppState>, id: String, tx_blob_hex: String) -> ServerMsg {
-    const MAX_TX_BLOB_BYTES: usize = 7 * 1024;
+    const MAX_TX_BLOB_BYTES: usize = 64 * 1024;
     let make_err = |msg: String| ServerMsg::SubmitRes {
         id: id.clone(),
         tx_hash: None,
