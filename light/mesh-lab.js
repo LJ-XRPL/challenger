@@ -5,7 +5,7 @@
 
 const NETWORK_URL = "https://challenger.lukejudges.com/network.json";
 const LEADERBOARD_URL = "https://challenger.lukejudges.com/api/light/leaderboard?window=all";
-const WS_URL = "wss://light.lukejudges.com/ws";
+const WS_URL = "wss://mesh.lukejudges.com/";
 
 // Used only if network.json cannot be fetched; it is the documented public relay.
 const DEFAULT_RELAY = {
