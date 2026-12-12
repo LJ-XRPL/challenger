@@ -326,9 +326,7 @@
     position: fixed;
     inset: 0;
     z-index: 110;
-    background: rgba(0, 0, 0, 0.68);
-    -webkit-backdrop-filter: blur(4px);
-    backdrop-filter: blur(4px);
+    background: rgba(0, 0, 0, 0.74);
   }
   .sidebar-backdrop.open { display: block; }
   @media (max-width: 899px) {
@@ -341,6 +339,7 @@
       left: 0;
       width: min(276px, 84vw);
       z-index: 120;
+      isolation: isolate;
       background: var(--sidebar-bg);
       border-right: 1px solid var(--hair-2);
       padding: calc(1rem + env(safe-area-inset-top)) 0.9rem calc(1rem + env(safe-area-inset-bottom)) 0.9rem;
@@ -605,7 +604,6 @@
   .views {
     flex: 1 1 auto;
     overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
     padding: clamp(0.85rem, 2.2vw, 1.75rem);
     background: var(--scene-bg, transparent);
   }
@@ -1643,16 +1641,13 @@
     height: 1.08em;
     overflow: hidden;
     vertical-align: bottom;
-    -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 13%, #000 87%, transparent 100%);
-    mask-image: linear-gradient(180deg, transparent 0%, #000 13%, #000 87%, transparent 100%);
   }
   .odo-track {
     display: flex;
     flex-direction: column;
-    transform: translate3d(0, calc(var(--d, 0) * -10%), 0);
+    transform: translateY(calc(var(--d, 0) * -10%));
     transition: transform 0.64s cubic-bezier(0.16, 1, 0.3, 1);
     transition-delay: var(--stagger, 0ms);
-    will-change: transform;
   }
   .odo-track > i {
     display: block;
