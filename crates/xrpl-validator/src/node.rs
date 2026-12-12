@@ -1476,6 +1476,45 @@ impl NodeRuntime {
                             self.inc_tx("mtLEDGER_DATA", 1);
                         }
                     }
+                    GetLedgerReply::OffloadSnapshot { snap, use_v2_3 } => {
+                        let permit = Arc::clone(&self.get_ledger_semaphore)
+                            .try_acquire_owned()
+                            .ok();
+                        match permit {
+                            Some(permit) => {
+                                let overlay = self.overlay.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let reply = tokio::task::spawn_blocking(move || {
+                                        crate::sync::reply_from_snapshot(&snap, &req, use_v2_3)
+                                    })
+                                    .await;
+                                    if let Ok(reply) = reply {
+                                        let _ = overlay.send_ledger_data(peer_id, reply).await;
+                                    }
+                                });
+                                self.inc_tx("mtLEDGER_DATA", 1);
+                            }
+                            None => {
+                                let busy_reply = xrpl_overlay::messages::TMLedgerData {
+                                    ledger_hash: snap.header.hash256(),
+                                    ledger_seq: snap.header.ledger_seq,
+                                    info_type: req.itype,
+                                    nodes: Vec::new(),
+                                    request_cookie: req.request_cookie.map(|c| c as u32),
+                                    error: Some(xrpl_overlay::messages::TMReplyError::ReNoLedger),
+                                };
+                                if self
+                                    .overlay
+                                    .send_ledger_data(peer_id, busy_reply)
+                                    .await
+                                    .is_ok()
+                                {
+                                    self.inc_tx("mtLEDGER_DATA", 1);
+                                }
+                            }
+                        }
+                    }
                     GetLedgerReply::Offload {
                         hash,
                         seq,

@@ -106,6 +106,12 @@ pub enum GetLedgerReply {
         seq: u32,
         use_v2_3: bool,
     },
+    /// Serve a resident RAM `LedgerSnapshot` on a blocking worker thread so large
+    /// `TMGetLedger` SHAMap walks and wire serialization never stall `overlay_bulk`.
+    OffloadSnapshot {
+        snap: Box<xrpl_nodestore::LedgerSnapshot>,
+        use_v2_3: bool,
+    },
     /// Serve `LiAsNode` lookups directly from Bonneville `FlatState` on a blocking worker
     /// thread so `Mutex<FlatState>` contention and log `pread`s never stall `overlay_bulk`.
     OffloadFlat {
@@ -194,7 +200,7 @@ pub fn serve_get_ledger_from_store(
     reply_from_snapshot(&snap, req, use_v2_3)
 }
 
-fn reply_from_snapshot(
+pub fn reply_from_snapshot(
     snap: &xrpl_nodestore::LedgerSnapshot,
     req: &TMGetLedger,
     use_v2_3: bool,
@@ -733,6 +739,9 @@ impl SyncEngine {
     ) -> TMLedgerData {
         match self.prepare_get_ledger_reply(peer_id, req, ledger_mgr) {
             GetLedgerReply::Ready(data) => data,
+            GetLedgerReply::OffloadSnapshot { snap, use_v2_3 } => {
+                reply_from_snapshot(&snap, req, use_v2_3)
+            }
             GetLedgerReply::Offload { hash, use_v2_3, .. } => {
                 let store = ledger_mgr.node_store();
                 serve_get_ledger_from_store(store.as_ref(), hash, req, use_v2_3)
@@ -873,7 +882,10 @@ impl SyncEngine {
         };
 
         if let Some(snap) = ledger_mgr.get_resident_snapshot(&hash) {
-            return GetLedgerReply::Ready(reply_from_snapshot(&snap, req, use_v2_3));
+            return GetLedgerReply::OffloadSnapshot {
+                snap: Box::new(snap),
+                use_v2_3,
+            };
         }
 
         let Some(header) = ledger_mgr.get_header(&hash) else {
