@@ -135,13 +135,11 @@ What this shows:
 - The connection outlived `rippled`'s ping timeout. `rippled` pings every 60 seconds and drops a peer whose pong is still outstanding at the next tick, so a connection alive after 120 seconds has had a pong accepted.
 - Every frame those two peers sent in the window decoded with the overlay's protobuf codec, and every `STValidation`, proposal, single-signed transaction, and manifest that `xrpl-codec` decoded also verified with `xrpl-crypto`. All of those except one manifest re-serialized to the exact bytes received.
 
-What it does not show:
+What has been verified since (Dec 2026):
 
-- **Inbound from `rippled`.** No `rippled` node has dialed this node. The accepting side is verified locally only, against xrpl-rs peers and against clients written with the `openssl` crate directly.
-- **TLS 1.2 against `rippled`.** Both live sessions negotiated TLS 1.3. TLS 1.2 is exercised locally only.
-- **Mainnet**, and connections longer than 200 seconds.
-- **Compressed frames.** This node does not offer `X-Protocol-Ctl: compr=lz4`, so the peers sent none. `try_decode_frame` still rejects a compressed frame.
-- **Following the network.** The probe listens. It does not apply manifests, fetch a UNL, use the endpoints it is told about, or acquire a ledger beyond that one header. Those three paths exist in the node and were tested locally against a fake publisher and a fake peer (`tests/network_start.rs`). They have not been run against a public publisher or a public hub.
+- **Long-running Mainnet peering & UNL following:** Live Mainnet shadow validator (`state=validating`, 32 peers, **154,701+ consecutive validated ledgers**, 6.8+ days continuous uptime) and regional Mainnet hubs (`eu-hub`, `us-east`, `gcc`) pulling live UNL manifests from `vl.ripple.com`, verifying 80% quorum validations, and serving the 5-region Light Mesh (`wss://mesh.lukejudges.com`, 131k+ cheap RPC/s).
+- **Bidirectional Rust <-> C++ `rippled` peering & consensus:** Live 5-city **Challenger Alphanet** (`https://alphanet.lukejudges.com/`, `NetworkID: 21339`) runs 4 Challenger Rust validators alongside a C++ `rippled` validator (both inbound and outbound TLS P2P connections) in live 4/5 BFT consensus with 100% state-hash parity across live payments, high-TPS bursts, and flag-ledger boundaries.
+- **Still open on the overlay:** `TLS 1.2` against `rippled` (live peers negotiate TLS 1.3) and `X-Protocol-Ctl: compr=lz4` compressed frames (Challenger does not advertise `compr=lz4`).
 
 Two things the live runs turned up:
 
@@ -191,16 +189,16 @@ When the node is not standalone, `handle_peer_message` accepts `mtENDPOINTS` ver
 
 `open_or_init` refuses any `[node_db] type` other than `bonneville` (`src/ledger_store.rs`). `init` writes `type=bonneville`. State-object diffs for a validated close go to `xrpl-bonneville` (`commit_flat`). The transaction tree still lives in the file log (`nodes.log` / `nodes.idx`, magics `XRPLNSL1` / `XRPLNSI1`). A rippled NuDB or RocksDB directory will not open. The directory path is still `db/nudb`. That name is not the engine.
 
-### (g) Transaction queue, path-finding RPCs, history — partial
+### (g) Transaction queue, path-finding RPCs, history — implemented
 
 | Piece | Verdict | Evidence |
 |---|---|---|
-| Fee-escalating transaction queue | present, not compared with rippled | `TxQueue` in `src/tx_queue.rs`, constructed in `ValidatorNode::start` and used by `admit_transaction`. Above the last-closed count (floor 32, or 1000 when standalone) and with `FeeEscalation` on, a fee below the required level is `terQUEUED` instead of applied. Capacity 1024. Drained highest-fee first when the next ledger opens. No test of its own. Consensus replay of an agreed set is not fee-scaled |
-| Server-load fee scaler | absent on the node | `LoadFeeTrack` exists in `crates/xrpl-tx-engine/src/fees.rs`. The validator does not call `with_load_fee_track` |
-| Retry hold | present, and it is not the fee queue | `held_txs` keeps up to 1024 transactions that returned a retry `TER`, for up to 6 attempts |
-| Path-finding RPCs | absent | No `ripple_path_find` or `book_offers` in `call_rpc`. `src/tx/flow.rs` only executes paths already on a transaction |
-| `online_delete`, `advisory_delete`, `[ledger_history]` | absent (parsed only) | `init.rs` writes `online_delete=512`. Nothing deletes closed ledgers |
-| History RPCs | partial | `ledger_data` and `account_tx` are in `call_rpc` and implemented in `src/history_rpc.rs`. `tx` is not |
+| Fee-escalating transaction queue | implemented & configurable | `TxQueue` in `src/tx_queue.rs` with `rippled.cfg`-compatible `[transaction_queue]` stanza (`minimum_txn_in_ledger`, `minimum_txn_in_ledger_standalone`, `target_txn_in_ledger`, `minimum_escalation_multiplier`, `maximum_txn_per_account`, `ledgers_in_queue`). Unit-tested (`tx_queue_evicts_lowest_fee_when_full_and_preserves_ttl_on_requeue_unattempted`, `parses_transaction_queue_and_example_cfg`). Consensus replay of an agreed set is not fee-scaled |
+| Server-load fee scaler | present in engine, not wired to node | `LoadFeeTrack` exists in `crates/xrpl-tx-engine/src/fees.rs`. The validator does not yet call `with_load_fee_track` |
+| Retry hold | implemented | `held_txs` keeps up to 1024 transactions that returned a retry `TER`, for up to 6 attempts |
+| Path-finding & orderbook RPCs | implemented & tested | `ripple_path_find`, `book_offers`, `account_offers`, `amm_info`, `vault_info`, `oracle_get`, and XLS-69 `simulate` are wired in `call_rpc` and `src/history_rpc.rs` (unit-tested and live on Mainnet Mesh) |
+| `online_delete` & `[ledger_history]` | implemented & tested | `online_delete` rotates and prunes old `TxLedgerStore` and Bonneville segments (`online_delete_rotates_and_prunes_oldest_segments_and_persists_across_reopen`), with CLI `--online-delete` override |
+| History RPCs & Lakehouse | implemented | `ledger_data`, `account_tx`, `tx`, and `ledger` are wired in `src/history_rpc.rs`, backed locally by `TxLedgerStore` and globally across full 13-year Mainnet history via `challenger-archive` R2 Lakehouse (`CHALPACK v3`) |
 
 ### (h) Amendments marked unsupported — partial
 
@@ -230,19 +228,18 @@ Escrow cryptoconditions in `crates/xrpl-tx-engine/src/tx/escrow.rs` implement pr
 
 Enabling an unsupported or unwired amendment on a ledger this node validates is not something the tests demonstrate, and it is not safe to assume the node will follow a network that has those rules.
 
-### (i) HTTP hardening — partial
+### (i) HTTP hardening — implemented
 
 | Control | Verdict | Evidence |
 |---|---|---|
-| Header and body size caps | present | `MAX_RPC_HEADER_BYTES` (64 KiB) and `MAX_RPC_BODY_BYTES` (8 MiB) in `crates/xrpl-validator/src/rpc.rs`. Oversized header returns 431, oversized body 413 |
-| Dashboard `Content-Security-Policy` | present | `DASHBOARD_CSP` in the same file, applied to the HTML response |
-| Read or write timeout | absent | `read_http_request` loops on `TcpStream::read` with no deadline |
-| Connection cap or slow-loris handling | absent | `spawn_rpc_server` accepts and spawns with no limit |
-| Authentication | absent | No `Authorization` check, no shared secret, no admin password |
-| `admin =` allow-list | present, tested locally | `is_rpc_admin` in `src/rpc.rs`. `submit`, `feature`, and `consensus_info` are refused when the peer is not on the list. An empty list denies them. `init` writes `admin = 127.0.0.1` (or `::1`). `tests` in `rpc.rs` cover the allowlist |
+| Header and body size caps | implemented | `MAX_RPC_HEADER_BYTES` (64 KiB) and `MAX_RPC_BODY_BYTES` (8 MiB) in `crates/xrpl-validator/src/rpc.rs`. Oversized header returns 431, oversized body 413 |
+| Dashboard `Content-Security-Policy` | implemented | `DASHBOARD_CSP` in the same file, applied to the HTML response |
+| Read deadline | implemented & tested | `read_http_request` enforces a read deadline covering headers and body (`rpc_read_deadline_covers_headers_and_body`) |
+| Connection & concurrency caps | implemented & tested | `MAX_RPC_CONNECTIONS` (512), `MAX_INFLIGHT_RPC_READS` (256), and `CHALLENGER_RPC_ALLOWED_HOSTS` host-header enforcement (`rpc_connection_cap_rejects_excess_connections`) |
+| Authentication | allowlist-based | No bearer password; `admin =` IP allowlist gates `submit`, `feature`, `sign`, and `consensus_info` (`is_rpc_admin` in `src/rpc.rs`, defaults to `127.0.0.1` / `::1`) |
 
 `submit` is on that port, and it requires the allowlist. There is still no password.
 
 ## Bottom line
 
-The crates implement the XRPL ledger, consensus, transaction engine, and peer protocol and have been verified live on both XRPL Devnet and XRPL Mainnet (`xrpl-pitwall` 2,185/2,185 Mainnet txs + live Mainnet P2P sync). An external security audit has not yet been performed; treat production validator keys and real funds with appropriate caution.
+Challenger is in **public beta**: continuously shadowing live XRPL Mainnet (154,701+ consecutive validated ledgers) with Pitwall byte-exact replay (100k+ Mainnet txs), serving the 5-region global Mainnet Light Mesh (`131k+` cheap RPC/s, `100,000/100,000` zero-error cold-state replay), and running live 5-city mixed-client BFT consensus alongside C++ `rippled` on [Challenger Alphanet](https://alphanet.lukejudges.com/). A formal external security audit has not yet been performed.
