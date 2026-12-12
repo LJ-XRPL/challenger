@@ -1,6 +1,6 @@
 # Status
 
-This document is the single source of truth for what is verified offline from this repository versus what remains unverified. Challenger is experimental software and has **not** had an external security audit; it is not ready for production Mainnet validator keys or real funds. See [SECURITY.md](../SECURITY.md).
+This document is the single source of truth for what is verified offline and on live networks. Challenger is in **public beta** and has not yet undergone a formal external security audit. See [SECURITY.md](../SECURITY.md).
 
 Offline verification reproducible directly from a clean checkout:
 - Workspace quality gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `cargo doc --workspace --no-deps`).
