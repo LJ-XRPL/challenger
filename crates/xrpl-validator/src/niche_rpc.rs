@@ -318,14 +318,129 @@ fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     amm_obj.insert("trading_fee".to_owned(), json!(trading_fee));
     if let Ok(full_json) = stobject_to_json(&amm_sle) {
         if let Some(slot) = full_json.get("AuctionSlot") {
-            amm_obj.insert("auction_slot".to_owned(), slot.clone());
+            let ref_time = view.parent_close_time();
+            amm_obj.insert(
+                "auction_slot".to_owned(),
+                format_amm_auction_slot(slot, ref_time),
+            );
         }
         if let Some(votes) = full_json.get("VoteSlots") {
-            amm_obj.insert("vote_slots".to_owned(), votes.clone());
+            amm_obj.insert("vote_slots".to_owned(), format_amm_vote_slots(votes));
         }
     }
 
     Ok(json!({ "amm": Value::Object(amm_obj) }))
+}
+
+/// Converts a Ripple-epoch timestamp (seconds since 2000-01-01T00:00:00Z) to
+/// rippled's `amm_info` ISO-8601 UTC format: `YYYY-MM-DDTHH:MM:SS+0000`.
+fn format_ripple_time_iso(ripple_secs: u64) -> String {
+    const RIPPLE_EPOCH_OFFSET: i64 = 946_684_800;
+    let unix = ripple_secs as i64 + RIPPLE_EPOCH_OFFSET;
+    let days = unix.div_euclid(86_400);
+    let secs_of_day = unix.rem_euclid(86_400);
+    let hh = secs_of_day / 3600;
+    let mm = (secs_of_day % 3600) / 60;
+    let ss = secs_of_day % 60;
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}+0000")
+}
+
+/// Normalizes a raw XRPL `AuctionSlot` ledger object into rippled's `amm_info`
+/// snake_case schema (`account`, `auth_accounts`, `discounted_fee`, `expiration`,
+/// `price`, `time_interval`).
+fn format_amm_auction_slot(slot: &Value, ledger_close_time: u32) -> Value {
+    const TOTAL_SLOT_SECS: u64 = 86_400;
+    const INTERVAL_SECS: u64 = 4_320; // 86400 / 20 = 72 min
+
+    let mut out = serde_json::Map::new();
+    if let Some(acct) = slot.get("Account").or_else(|| slot.get("account")) {
+        out.insert("account".to_owned(), acct.clone());
+    }
+    if let Some(auth_arr) = slot.get("AuthAccounts").and_then(Value::as_array) {
+        let mut normalized = Vec::with_capacity(auth_arr.len());
+        for entry in auth_arr {
+            if let Some(acct) = entry
+                .get("AuthAccount")
+                .and_then(|a| a.get("Account"))
+                .or_else(|| entry.get("account"))
+            {
+                normalized.push(json!({ "account": acct }));
+            }
+        }
+        if !normalized.is_empty() {
+            out.insert("auth_accounts".to_owned(), Value::Array(normalized));
+        }
+    }
+    let discounted_fee = slot
+        .get("DiscountedFee")
+        .or_else(|| slot.get("discounted_fee"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    out.insert("discounted_fee".to_owned(), json!(discounted_fee));
+    if let Some(price) = slot.get("Price").or_else(|| slot.get("price")) {
+        out.insert("price".to_owned(), price.clone());
+    }
+    if let Some(exp) = slot
+        .get("Expiration")
+        .or_else(|| slot.get("expiration"))
+        .and_then(Value::as_u64)
+    {
+        out.insert(
+            "expiration".to_owned(),
+            Value::String(format_ripple_time_iso(exp)),
+        );
+        let now_ripple = u64::from(ledger_close_time);
+        let time_interval = if now_ripple >= exp {
+            20u64
+        } else {
+            let remaining = exp - now_ripple;
+            let elapsed = TOTAL_SLOT_SECS.saturating_sub(remaining);
+            (elapsed / INTERVAL_SECS).min(19)
+        };
+        out.insert("time_interval".to_owned(), json!(time_interval));
+    }
+    Value::Object(out)
+}
+
+/// Normalizes a raw XRPL `VoteSlots` array (`[{"VoteEntry": {...}}]`) into
+/// rippled's `amm_info` snake_case schema (`[{"account", "trading_fee", "vote_weight"}]`).
+fn format_amm_vote_slots(votes: &Value) -> Value {
+    let Some(arr) = votes.as_array() else {
+        return votes.clone();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let inner = entry.get("VoteEntry").unwrap_or(entry);
+        let mut obj = serde_json::Map::new();
+        if let Some(acct) = inner.get("Account").or_else(|| inner.get("account")) {
+            obj.insert("account".to_owned(), acct.clone());
+        }
+        let fee = inner
+            .get("TradingFee")
+            .or_else(|| inner.get("trading_fee"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        obj.insert("trading_fee".to_owned(), json!(fee));
+        let weight = inner
+            .get("VoteWeight")
+            .or_else(|| inner.get("vote_weight"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        obj.insert("vote_weight".to_owned(), json!(weight));
+        out.push(Value::Object(obj));
+    }
+    Value::Array(out)
 }
 
 fn amm_pool_balance(view: &OpenView, amm_acct: AccountId, issue: Issue) -> Value {
@@ -987,5 +1102,47 @@ mod tests {
         )
         .unwrap();
         assert!(!nr["problems"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn amm_info_auction_slot_and_vote_slots_match_rippled() {
+        assert_eq!(
+            format_ripple_time_iso(825_786_300),
+            "2026-03-02T17:05:00+0000"
+        );
+        assert_eq!(
+            format_ripple_time_iso(850_469_862),
+            "2026-12-13T09:37:42+0000"
+        );
+
+        let raw_active = json!({
+            "Account": "rwr8aKSd942vZJv8csg1sKdYs33Zco42CD",
+            "DiscountedFee": 9,
+            "Expiration": 850_469_862u64,
+            "Price": {"currency": "03B20F", "issuer": "rM7cHV", "value": "4669.08"},
+            "AuthAccounts": [{"AuthAccount": {"Account": "rNy92d5CrBQ1eC5HUokq1LDfcuLPvTfh4X"}}]
+        });
+        // 13,938s elapsed -> interval 3
+        let active = format_amm_auction_slot(&raw_active, 850_469_862 - 72_462);
+        assert_eq!(active["account"], "rwr8aKSd942vZJv8csg1sKdYs33Zco42CD");
+        assert_eq!(active["discounted_fee"], 9);
+        assert_eq!(active["time_interval"], 3);
+        assert_eq!(active["expiration"], "2026-12-13T09:37:42+0000");
+        assert_eq!(
+            active["auth_accounts"][0]["account"],
+            "rNy92d5CrBQ1eC5HUokq1LDfcuLPvTfh4X"
+        );
+
+        // Expired -> time_interval 20
+        let expired = format_amm_auction_slot(&raw_active, 850_469_862 + 10);
+        assert_eq!(expired["time_interval"], 20);
+
+        let raw_votes = json!([
+            {"VoteEntry": {"Account": "rTest", "TradingFee": 100, "VoteWeight": 16162}}
+        ]);
+        let votes = format_amm_vote_slots(&raw_votes);
+        assert_eq!(votes[0]["account"], "rTest");
+        assert_eq!(votes[0]["trading_fee"], 100);
+        assert_eq!(votes[0]["vote_weight"], 16162);
     }
 }
