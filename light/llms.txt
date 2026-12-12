@@ -1,0 +1,24 @@
+# Challenger Light & Challenger Mesh — AI Agent Reference
+
+> Free public XRPL Mainnet WebSocket (`wss://mesh.lukejudges.com/`) paired with Challenger Light (`https://light.lukejudges.com`), a 295 KB Rust/WASM zero-trust XRPL light client that verifies UNL manifests (`MNF\0`), 80% validator quorum (`VAL\0`), and 16-way SHAMap Merkle proofs locally with zero database.
+
+## Public XRPL Endpoint (WebSocket-Only)
+- WebSocket URL: `wss://mesh.lukejudges.com/` (HTTP `POST /rpc` intentionally returns `426 WebSocket-only`)
+- Topology & live relay health (5 core regions: EU, US-East, US-West, APAC, GCC): `https://challenger.lukejudges.com/network.json`
+- Free fair-use limits per IP (no signup or API key):
+  - 32 concurrent WebSocket connections
+  - 3,000 RPC requests/min (50 req/s)
+  - 600 Merkle proof requests/min (32 in-flight)
+  - 60 transaction submits/min
+  - 1 MB max WebSocket message size (64 KB max `tx_blob`)
+
+## AI / MCP Integration (31 Tools)
+- Remote MCP (Streamable HTTP, MCP 2025-03-26): `https://challenger.lukejudges.com/mcp`
+- MCP Discovery Card: `https://challenger.lukejudges.com/.well-known/mcp/server-card.json`
+- OpenAPI 3.1 Schema: `https://challenger.lukejudges.com/openapi.json`
+- Full Challenger Reference: `https://challenger.lukejudges.com/llms.txt` · `https://challenger.lukejudges.com/llms-full.txt`
+- Local zero-trust AI node (0 DB): `cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client xrpl-mcp && challenger-light` then `challenger-mcp --stdio --rpc http://127.0.0.1:5005`
+
+## Benchmarks & Source
+- Matched 8-Core Benchmarks (Challenger vs xrpld, xahaud, Clio): `https://challenger.lukejudges.com/benchmarks`
+- GitHub (MIT): `https://github.com/LJ-XRPL/challenger`
