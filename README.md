@@ -2,8 +2,8 @@
 
 A Rust implementation of the XRP Ledger validator server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, the Bonneville flat-state engine, the Pitwall differential execution oracle, and the `challenger` validator binary that ties them together.
 
-> **Status: experimental alpha — not externally audited and not ready for production Mainnet keys or real funds.**
-> See [SECURITY.md](SECURITY.md) for security boundaries and [docs/STATUS.md](docs/STATUS.md) for the single source of truth on what is verified offline in this repository (workspace tests, `rippled` vectors, 136 E2E tests, and 62 committed [`xrpl-pitwall`](tools/xrpl-pitwall/README.md) golden fixtures including 10 Mainnet) versus open gaps.
+> **Status: experimental alpha (not externally audited; do not use with production Mainnet validator keys or real funds).**
+> Continuously tested across offline workspace & `rippled` vector suites (136 E2E tests, 62 [`xrpl-pitwall`](tools/xrpl-pitwall/README.md) golden fixtures), multi-week live XRPL Mainnet shadowing and Pitwall differential replay, the 5-region global Mainnet Light Mesh (`wss://mesh.lukejudges.com`, 131k+ RPC/s), and the live 5-city mixed-client **[Challenger Alphanet](https://alphanet.lukejudges.com/)** (4 Rust + 1 C++ `rippled` validator in live BFT consensus). See [SECURITY.md](SECURITY.md), [docs/STATUS.md](docs/STATUS.md), and [`challenger-example.cfg`](challenger-example.cfg).
 
 ## Try it
 

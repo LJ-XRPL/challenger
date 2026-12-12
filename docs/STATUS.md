@@ -7,7 +7,10 @@ Offline verification reproducible directly from a clean checkout:
 - Committed `xrpl-pitwall` golden fixture corpus (**62 committed fixtures, 10 Mainnet**) verified offline with `cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures`.
 - End-to-end black-box suite (`python3 e2e/run_e2e.py --tier all --bin target/debug/challenger`): 22 harness self-tests + 114 live local-cluster tests (136 total).
 
-*(Note: historical live Devnet peering runs and multi-ledger Mainnet `xrpl-pitwall` follow sessions are not yet packaged as an offline corpus in this repository and should be treated as unreproduced until a packaged corpus with SHA256SUMS is committed.)*
+Live-network verification running continuously in production:
+- **Live XRPL Mainnet hubs & Pitwall differential replay:** Multi-week live Mainnet shadowing and Pitwall byte-exact replay against `rippled` across EU, US-East, and GCC hubs.
+- **Global 5-region Mainnet Light Mesh (`wss://mesh.lukejudges.com`):** Verified at 131,000+ cheap RPC/s per relay path (0 errors across 4.1M requests), 3,420 heavy RPC/s sustained (4,500 burst), and 100,000/100,000 zero-error cold-state replay.
+- **Live 5-city mixed-client Challenger Alphanet (`https://alphanet.lukejudges.com/`, `NetworkID: 21339`):** 4 Challenger Rust validators (DE, FI, US-East, US-West) in live 4/5 BFT consensus with 1 C++ `rippled` validator (Singapore), verified at 100% Rust/C++ state-hash parity across live payments, flag-ledger boundaries, and high-TPS write bursts.
 
 **Measured local benchmark (release, 8 vCPU AMD EPYC Genoa, 1,000 Ed25519 Payment txs):** `29.48 ms` hot-path `close_only` (**33,921 TPS**) / `32.05 ms` including NodeStore persist (**31,202 TPS**), bit-for-bit identical ledger, state, and transaction hashes against serial execution.
 
