@@ -27,6 +27,15 @@ curl -s http://127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}'
 
 The HTTP port has no password. `submit`, `feature`, and `consensus_info` require the caller to be on the admin allowlist. Generated configs allow loopback only and bind the listener to loopback. Read the [security section](docs/OPERATING.md#security) before running this on a machine other people can reach.
 
+## Challenger Alphanet (Live Global Mixed-Client Consensus)
+
+A public, geo-distributed 5-city XRPL test network (`NetworkID: 21339`, 4/5 BFT quorum) running **4 Challenger Rust validators** (Falkenstein, Helsinki, Ashburn, Hillsboro) in live consensus alongside **1 C++ `rippled 3.3.0` parity validator** (Singapore) with bit-identical validated ledger hashes:
+
+* **Live Dashboard & Telemetry:** [https://alphanet.lukejudges.com/](https://alphanet.lukejudges.com/)
+* **Public HTTP / WebSocket RPC:** `https://alphanet.lukejudges.com/rpc` / `wss://alphanet.lukejudges.com/rpc`
+* **Public Faucet (1,000 test XRP):** `POST https://faucet.alphanet.lukejudges.com/` (send `{"destination":"r..."}` or `{}` to generate and fund a fresh wallet)
+* **Live UNL & Prometheus Metrics:** [https://vl.alphanet.lukejudges.com/](https://vl.alphanet.lukejudges.com/) · [https://alphanet.lukejudges.com/metrics](https://alphanet.lukejudges.com/metrics)
+
 ## Challenger Light — Zero-Trust XRPL on Your Phone or Laptop
 
 ![Challenger Light](docs/assets/challenger-light-hero.jpg)
