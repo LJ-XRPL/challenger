@@ -702,8 +702,14 @@ impl LedgerManager {
             .filter(|e| e.enabled)
             .map(|e| e.id)
             .collect();
-        let amend_sle = build_amendments_sle(&enabled_ids, &[])?;
-        view.raw_insert(Keylet::amendments().key, &amend_sle)?;
+        // Match rippled's Ledger::Ledger(create_genesis_t): only insert the
+        // ltAMENDMENTS SLE when at least one amendment is enabled. An empty
+        // Amendments SLE (sfLedgerEntryType + sfFlags) serializes to only 8
+        // bytes, which rippled rejects on wire sync (kMinShaMapItemBytes = 12).
+        if !enabled_ids.is_empty() {
+            let amend_sle = build_amendments_sle(&enabled_ids, &[])?;
+            view.raw_insert(Keylet::amendments().key, &amend_sle)?;
+        }
 
         let mut header = view.close(0, 10, 0);
         header.accepted = true;
@@ -1724,7 +1730,9 @@ impl LedgerManager {
             .state_map
             .try_get(Keylet::amendments().key.as_bytes())?
         else {
-            return Ok(self.amendment_table.rules());
+            return Ok(Rules::from_ids(
+                xrpl_tx_engine::amendments::retired_amendment_ids(),
+            ));
         };
         let sle = xrpl_codec::deserialize(bytes)?;
         let mut ids = read_enabled_amendments(&sle);
@@ -1824,7 +1832,9 @@ impl LedgerManager {
     /// reading directly from Bonneville or resident RAM without loading a full `SHAMap`.
     pub fn rules_for_header(&self, header: &LedgerHeader) -> Result<Rules, ValidatorError> {
         let Some(bytes) = self.read_state_leaf(header, &Keylet::amendments().key)? else {
-            return Ok(self.amendment_table.rules());
+            return Ok(Rules::from_ids(
+                xrpl_tx_engine::amendments::retired_amendment_ids(),
+            ));
         };
         let sle = xrpl_codec::deserialize(&bytes)?;
         let mut ids = read_enabled_amendments(&sle);
@@ -5934,5 +5944,34 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir_seq);
         let _ = std::fs::remove_dir_all(dir_par);
+    }
+
+    #[test]
+    fn genesis_state_nodes_satisfy_rippled_strict_wire_minimum() {
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let snap = mgr.lcl_snapshot().expect("lcl");
+        let nodes = snap
+            .state_map
+            .get_node_fat(&xrpl_shamap::SHAMapNodeID::root(), 64, true)
+            .expect("get_node_fat");
+        assert!(!nodes.is_empty(), "genesis state map must not be empty");
+        for (nid, wire) in &nodes {
+            xrpl_shamap::DecodedNode::from_wire_bytes_strict(wire).unwrap_or_else(|e| {
+                panic!(
+                    "genesis AS node {:?} ({} wire bytes) failed rippled strict wire validation: {e}",
+                    nid,
+                    wire.len()
+                )
+            });
+        }
+        // Empty Amendments SLE must be omitted at genesis (matches rippled create_genesis_t).
+        assert!(
+            snap.state_map
+                .try_get(Keylet::amendments().key.as_bytes())
+                .unwrap()
+                .is_none(),
+            "empty ltAMENDMENTS SLE must not be inserted at genesis"
+        );
     }
 }
