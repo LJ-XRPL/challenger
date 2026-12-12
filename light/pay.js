@@ -16,18 +16,26 @@
  *    above `LastLedgerSequence` proves non-consumption.
  */
 
-import { renderQrSvg } from "./qr.js?v=59";
+import { renderQrSvg } from "./qr.js?v=60";
 
 const VAULT_KEY = "challenger_pay_vault_v1";
 const HANDLE_KEY = "challenger_pay_handle_v1";
 const RECEIPTS_KEY = "challenger_pay_receipts_v1";
 const TOFU_PINS_KEY = "challenger_pay_tofu_pins_v1";
+const PAY_TOS_KEY = "challenger_pay_tos_v1";
 const FEE_SETTINGS_KEYLET = "4BC50C9B0D8515D3EAAE1E74B29A95804346C491EE1A95BF25E4AAB854A6A651";
 const MAX_FEE_DROPS = 2_000_000n;
 const DEFAULT_FALLBACK_FEE_DROPS = 15n;
 
 let _client = null;
+let _getClient = null;
 let _apiBase = "";
+
+function activeClient() {
+  const c = (typeof _getClient === "function" ? _getClient() : null) || _client;
+  if (!c) throw new Error("Challenger Light client is not initialized");
+  return c;
+}
 let _pushFeed = () => {};
 let _unlockedSeedHex = null;
 let _wallet = null; // { address, pub_key_hex }
@@ -69,6 +77,16 @@ function checkAndPinTofuHandle(handle, address) {
     }
   }
   return { ok: true };
+}
+
+function updateTofuPin(handle, address) {
+  const pins = loadTofuPins();
+  pins[handle] = address;
+  try {
+    localStorage.setItem(TOFU_PINS_KEY, JSON.stringify(pins));
+  } catch {
+    // ignore storage quota
+  }
 }
 
 function formatDropsPlain(dropsVal) {
@@ -214,7 +232,7 @@ function b64Decode(str) {
   return out;
 }
 
-async function deriveAesKey(pin, saltBytes) {
+async function deriveAesKey(pin, saltBytes, iterations = 150000) {
   const enc = new TextEncoder();
   const baseKey = await crypto.subtle.importKey(
     "raw",
@@ -224,7 +242,7 @@ async function deriveAesKey(pin, saltBytes) {
     ["deriveKey"]
   );
   return crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt: saltBytes, iterations: 150000, hash: "SHA-256" },
+    { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
     baseKey,
     { name: "AES-GCM", length: 256 },
     false,
@@ -232,17 +250,20 @@ async function deriveAesKey(pin, saltBytes) {
   );
 }
 
-async function saveEncryptedVault(seedHex, address, pubKeyHex, pin) {
-  if (!pin || String(pin).length < 4) {
-    throw new Error("PIN must be at least 4 characters");
+async function saveEncryptedVault(seedHex, address, pubKeyHex, pin, { backedUp = true } = {}) {
+  if (!pin || String(pin).length < 6) {
+    throw new Error("Passphrase/PIN must be at least 6 characters");
   }
+  const iterations = 300000;
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(pin, salt);
+  const key = await deriveAesKey(pin, salt, iterations);
   const pt = new TextEncoder().encode(seedHex);
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, pt));
   const record = {
     v: 1,
+    iters: iterations,
+    backedUp: Boolean(backedUp),
     address,
     pub_key_hex: pubKeyHex,
     salt: b64Encode(salt),
@@ -250,6 +271,17 @@ async function saveEncryptedVault(seedHex, address, pubKeyHex, pin) {
     ct: b64Encode(ct),
   };
   localStorage.setItem(VAULT_KEY, JSON.stringify(record));
+}
+
+function markVaultBackedUp() {
+  const rec = loadVaultRecord();
+  if (!rec) return;
+  rec.backedUp = true;
+  try {
+    localStorage.setItem(VAULT_KEY, JSON.stringify(rec));
+  } catch {
+    // ignore storage quota
+  }
 }
 
 function loadVaultRecord() {
@@ -267,24 +299,25 @@ function loadVaultRecord() {
 async function unlockVault(pin) {
   const rec = loadVaultRecord();
   if (!rec) throw new Error("No local wallet found");
-  const key = await deriveAesKey(pin, b64Decode(rec.salt));
+  const key = await deriveAesKey(pin, b64Decode(rec.salt), Number(rec.iters) || 150000);
+  let pt;
   try {
-    const pt = await crypto.subtle.decrypt(
+    pt = await crypto.subtle.decrypt(
       { name: "AES-GCM", iv: b64Decode(rec.iv) },
       key,
       b64Decode(rec.ct)
     );
-    const seedHex = new TextDecoder().decode(pt);
-    const derived = await _client.payWalletFromSeed(seedHex);
-    if (derived.address !== rec.address) {
-      throw new Error("Derived address mismatch");
-    }
-    _unlockedSeedHex = seedHex;
-    _wallet = derived;
-    return derived;
   } catch {
     throw new Error("Incorrect PIN");
   }
+  const seedHex = new TextDecoder().decode(pt);
+  const derived = await activeClient().payWalletFromSeed(seedHex);
+  if (derived.address !== rec.address) {
+    throw new Error("Derived address mismatch");
+  }
+  _unlockedSeedHex = seedHex;
+  _wallet = derived;
+  return derived;
 }
 
 function loadReceipts() {
@@ -329,7 +362,7 @@ async function resolveVerifiedFeeDrops() {
     return _cachedFeeDrops;
   }
   try {
-    const res = await _client.request({
+    const res = await activeClient().request({
       command: "ledger_entry",
       index: FEE_SETTINGS_KEYLET,
     });
@@ -359,7 +392,7 @@ async function refreshMyAccountState() {
   const spendEl = $("pay-spendable-line");
   if (!_wallet || !balEl) return null;
   try {
-    const res = await _client.request({
+    const res = await activeClient().request({
       command: "account_info",
       account: _wallet.address,
     });
@@ -409,7 +442,7 @@ async function syncMyHandleFromServer() {
     if (!resp.ok) return;
     const data = await resp.json();
     if (data?.ok && data.found && data.account && data.account.address === _wallet.address) {
-      const valid = await _client.payVerifyHandleClaim(data.account);
+      const valid = await activeClient().payVerifyHandleClaim(data.account);
       if (valid) {
         _myHandle = data.account.handle;
         localStorage.setItem(HANDLE_KEY, _myHandle);
@@ -646,20 +679,29 @@ async function verifyRecipientHandle(rawHandle) {
     if (_wallet && acct.address === _wallet.address) {
       throw new Error("Self-payments are disabled");
     }
-    const sigOk = await _client.payVerifyHandleClaim(acct);
+    const sigOk = await activeClient().payVerifyHandleClaim(acct);
     if (mySeq !== _lookupSeq || _sendInFlight) return null;
     if (!sigOk) {
       throw new Error(`SECURITY ALERT: Invalid Ed25519 signature for @${clean} — payment blocked`);
     }
     const tofu = checkAndPinTofuHandle(returnedHandle, acct.address);
     if (!tofu.ok) {
-      throw new Error(
-        `SECURITY ALERT: @${returnedHandle} previously resolved to ${tofu.expected} but directory now returned ${acct.address} — payment blocked`
-      );
+      if (badge) {
+        badge.innerHTML =
+          `<div class="mono" style="font-size:0.72rem;color:var(--err);margin-top:0.4rem;line-height:1.45;">` +
+          `✗ SECURITY ALERT: @${esc(returnedHandle)} previously resolved to ${esc(tofu.expected)} but directory now returned ${esc(acct.address)} — payment blocked.` +
+          `<div style="margin-top:0.4rem;"><button type="button" class="btn-secondary" id="pay-tofu-repin-btn" style="min-height:28px;padding:0 0.6rem;font-size:0.68rem;">Trust New Address &amp; Re-pin</button></div>` +
+          `</div>`;
+        $("pay-tofu-repin-btn")?.addEventListener("click", () => {
+          updateTofuPin(returnedHandle, acct.address);
+          verifyRecipientHandle(returnedHandle);
+        });
+      }
+      return null;
     }
     let funded = false;
     try {
-      const info = await _client.request({ command: "account_info", account: acct.address });
+      const info = await activeClient().request({ command: "account_info", account: acct.address });
       funded = Boolean(info?.result?.account_data);
     } catch {
       funded = false;
@@ -728,7 +770,7 @@ async function handleSendPayment() {
         `Insufficient spendable XRP (balance ${formatDrops(acctState.balanceDrops)} XRP; ${formatDrops(reserveDrops)} XRP reserve required)`
       );
     }
-    const ledgerRes = await _client.request({ command: "ledger", ledger_index: "validated" });
+    const ledgerRes = await activeClient().request({ command: "ledger", ledger_index: "validated" });
     const currentSeq = Number(ledgerRes?.result?.ledger_index || acctState.ledgerIndex || 0);
     if (!Number.isInteger(currentSeq) || currentSeq <= 0) {
       throw new Error("Waiting for fresh quorum-validated ledger header");
@@ -740,7 +782,7 @@ async function handleSendPayment() {
       "pay-send-status",
       `2/4 Signing locked pure-XRP Payment in WASM (fee ${feeDrops.toString()} drops)…`
     );
-    const signed = await _client.payBuildAndSignXrpPayment({
+    const signed = await activeClient().payBuildAndSignXrpPayment({
       seedHex: _unlockedSeedHex,
       destination: recAddress,
       amountDrops: amountDrops.toString(),
@@ -752,7 +794,7 @@ async function handleSendPayment() {
 
     setProgressStep(3);
     setStatus("pay-send-status", "3/4 Broadcasting across all connected Challenger relays…");
-    await _client.request({ command: "submit", tx_blob: signed.tx_blob });
+    await activeClient().request({ command: "submit", tx_blob: signed.tx_blob });
 
     setProgressStep(4);
     setStatus(
@@ -765,7 +807,7 @@ async function handleSendPayment() {
     while (true) {
       await new Promise((r) => setTimeout(r, 2000));
       try {
-        const txRes = await _client.request({ command: "tx", transaction: signed.tx_hash });
+        const txRes = await activeClient().request({ command: "tx", transaction: signed.tx_hash });
         if (txRes?.result?.validated === true && txRes?.result?.verified === true) {
           confirmed = txRes.result;
           break;
@@ -773,7 +815,7 @@ async function handleSendPayment() {
       } catch {
         // Not yet included or transient proof miss
       }
-      const tip = await _client.request({ command: "ledger", ledger_index: "validated" }).catch(() => null);
+      const tip = await activeClient().request({ command: "ledger", ledger_index: "validated" }).catch(() => null);
       const tipSeq = Number(tip?.result?.ledger_index || 0);
       const timedOut = Date.now() >= pollDeadline;
       if (tipSeq > lastLedgerSeq || timedOut) {
@@ -782,7 +824,7 @@ async function handleSendPayment() {
           const batch = [];
           for (let s = seq; s < seq + 5 && s <= scanEnd; s++) {
             batch.push(
-              _client.request({
+              activeClient().request({
                 command: "tx",
                 transaction: signed.tx_hash,
                 ledger_index: s,
@@ -803,7 +845,7 @@ async function handleSendPayment() {
         }
         if (confirmed) break;
 
-        const checkAcct = await _client
+        const checkAcct = await activeClient()
           .request({ command: "account_info", account: _wallet.address })
           .catch(() => null);
         const acctProofVerified =
@@ -885,8 +927,9 @@ async function handleSendPayment() {
   }
 }
 
-export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) {
-  _client = client;
+export function initChallengerPay({ client, getClient, apiBase, pushFeed, onSwitchToPay }) {
+  _client = client || null;
+  _getClient = typeof getClient === "function" ? getClient : null;
   _apiBase = apiBase || "";
   _pushFeed = pushFeed || (() => {});
   _myHandle = localStorage.getItem(HANDLE_KEY) || null;
@@ -964,16 +1007,32 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
 
   // Create new non-custodial wallet
   const doCreate = async () => {
+    const tosBox = $("pay-tos-accept");
+    if (tosBox && !tosBox.checked) {
+      setStatus("pay-setup-status", "Please accept the Challenger Pay Terms of Use & key-backup responsibility first.", "err");
+      return;
+    }
     const pin = $("pay-setup-pin")?.value || "";
     try {
       setStatus("pay-setup-status", "Generating Ed25519 keypair locally in WASM…");
-      const generated = await _client.payGenerateWallet();
-      await saveEncryptedVault(generated.seed_hex, generated.address, generated.pub_key_hex, pin);
+      const generated = await activeClient().payGenerateWallet();
+      await saveEncryptedVault(generated.seed_hex, generated.address, generated.pub_key_hex, pin, { backedUp: false });
+      try { localStorage.setItem(PAY_TOS_KEY, JSON.stringify({ v: 1, acceptedAt: Date.now() })); } catch {}
       _unlockedSeedHex = generated.seed_hex;
       _wallet = { address: generated.address, pub_key_hex: generated.pub_key_hex };
       if ($("pay-setup-pin")) $("pay-setup-pin").value = "";
       setStatus("pay-setup-status", "");
       renderPayHeader();
+      // Open mandatory seed backup confirmation immediately for brand-new wallets
+      const drawer = $("pay-backup-drawer");
+      const box = $("pay-backup-box");
+      const confirmBtn = $("pay-backup-confirm-btn");
+      if (drawer && box) {
+        box.textContent = _unlockedSeedHex;
+        drawer.classList.remove("hidden");
+        confirmBtn?.classList.remove("hidden");
+        if (_seedHideTimer) clearTimeout(_seedHideTimer);
+      }
       refreshMyAccountState();
       fetchDirectory();
     } catch (err) {
@@ -985,12 +1044,18 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
 
   // Import existing 64-hex Ed25519 seed
   $("pay-import-btn")?.addEventListener("click", async () => {
+    const tosBox = $("pay-tos-accept");
+    if (tosBox && !tosBox.checked) {
+      setStatus("pay-setup-status", "Please accept the Challenger Pay Terms of Use & key-backup responsibility first.", "err");
+      return;
+    }
     const seedHex = ($("pay-import-seed")?.value || "").trim();
     const pin = $("pay-import-pin")?.value || $("pay-setup-pin")?.value || "";
     try {
       setStatus("pay-setup-status", "Deriving Ed25519 keypair locally in WASM…");
-      const derived = await _client.payWalletFromSeed(seedHex);
+      const derived = await activeClient().payWalletFromSeed(seedHex);
       await saveEncryptedVault(seedHex, derived.address, derived.pub_key_hex, pin);
+      try { localStorage.setItem(PAY_TOS_KEY, JSON.stringify({ v: 1, acceptedAt: Date.now() })); } catch {}
       _unlockedSeedHex = seedHex;
       _wallet = derived;
       if ($("pay-import-seed")) $("pay-import-seed").value = "";
@@ -1067,6 +1132,14 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
     }
   });
 
+  $("pay-backup-confirm-btn")?.addEventListener("click", () => {
+    markVaultBackedUp();
+    $("pay-backup-confirm-btn")?.classList.add("hidden");
+    $("pay-backup-drawer")?.classList.add("hidden");
+    if ($("pay-backup-box")) $("pay-backup-box").textContent = "";
+    if (_seedHideTimer) clearTimeout(_seedHideTimer);
+  });
+
   $("pay-copy-seed-btn")?.addEventListener("click", async () => {
     if (!_unlockedSeedHex) return;
     const btn = $("pay-copy-seed-btn");
@@ -1083,7 +1156,7 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
     const raw = ($("pay-handle-input")?.value || "").trim();
     try {
       setStatus("pay-claim-status", "Signing @handle claim with your Ed25519 key in WASM…");
-      const claim = await _client.paySignHandleClaim(_unlockedSeedHex, raw);
+      const claim = await activeClient().paySignHandleClaim(_unlockedSeedHex, raw);
       const resp = await fetch(`${_apiBase}/api/light/pay/register`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1231,6 +1304,12 @@ export function initChallengerPay({ client, apiBase, pushFeed, onSwitchToPay }) 
   }
 
   return {
+    setClient(nextClient) {
+      _client = nextClient || null;
+    },
+    isSendInFlight() {
+      return _sendInFlight;
+    },
     onTabOpened() {
       renderPayHeader();
       if (_unlockedSeedHex) {

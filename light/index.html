@@ -4033,7 +4033,7 @@
                 Generates an Ed25519 keypair locally in Rust/WASM and encrypts it on this device with your PIN (PBKDF2-SHA256 + AES-256-GCM). Private keys never leave your browser.
               </p>
               <div style="display:flex;flex-direction:column;gap:0.55rem;">
-                <input id="pay-setup-pin" type="password" class="input mono" placeholder="Set device PIN (min 4 chars)" autocomplete="new-password">
+                <input id="pay-setup-pin" type="password" class="input mono" placeholder="Set device passphrase / PIN (min 6 chars)" autocomplete="new-password">
                 <button type="button" class="btn-primary" id="pay-create-btn" style="width:100%;min-height:42px;">Create Non-Custodial Wallet</button>
               </div>
             </div>
@@ -4044,10 +4044,17 @@
               </p>
               <div style="display:flex;flex-direction:column;gap:0.55rem;">
                 <input id="pay-import-seed" type="password" class="input mono" placeholder="64-character hex Ed25519 seed" autocomplete="off">
-                <input id="pay-import-pin" type="password" class="input mono" placeholder="Set device PIN (min 4 chars)" autocomplete="new-password">
+                <input id="pay-import-pin" type="password" class="input mono" placeholder="Set device passphrase / PIN (min 6 chars)" autocomplete="new-password">
                 <button type="button" class="btn-primary" id="pay-import-btn" style="width:100%;min-height:42px;">Import &amp; Encrypt Wallet</button>
               </div>
             </div>
+
+            <label style="display:flex;align-items:flex-start;gap:0.5rem;margin-top:0.75rem;cursor:pointer;font-size:0.74rem;line-height:1.45;color:var(--text-2);">
+              <input id="pay-tos-accept" type="checkbox" style="margin-top:0.18rem;accent-color:var(--ok);flex-shrink:0;">
+              <span>
+                I agree to the <a href="./terms.html#challenger-pay" target="_blank" rel="noopener" style="color:var(--ok);text-decoration:underline;">Challenger Pay Terms of Use</a> and accept sole responsibility for <strong>saving my private key offline</strong> before funding. I understand lost keys, forgotten PINs, or cleared browser storage (including iOS Safari eviction) cannot be recovered.
+              </span>
+            </label>
 
             <div id="pay-setup-status"></div>
 
@@ -4075,7 +4082,7 @@
             </form>
             <div id="pay-unlock-status"></div>
             <div style="margin-top:0.8rem;padding-top:0.65rem;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
-              <span class="mono muted" style="font-size:0.66rem;">PBKDF2 150k · AES-256-GCM</span>
+              <span class="mono muted" style="font-size:0.66rem;">PBKDF2-SHA256 · AES-256-GCM</span>
               <button type="button" class="btn-secondary" id="pay-reset-vault-btn" style="min-height:28px;padding:0 0.55rem;font-size:0.68rem;color:var(--mute);">Reset Vault</button>
             </div>
           </div>
@@ -4102,13 +4109,17 @@
                 <span id="pay-spendable-line"></span>
               </div>
 
-              <!-- Seed Backup Drawer (30s auto-hide) -->
+              <!-- Seed Backup Drawer -->
               <div id="pay-backup-drawer" class="hidden" style="margin-top:0.75rem;padding:0.7rem;border:1px solid rgba(255,178,62,0.35);background:rgba(255,178,62,0.06);border-radius:4px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.4rem;">
                   <span class="mono" style="font-size:0.68rem;color:var(--warn);font-weight:600;">PRIVATE ED25519 SEED · NEVER SHARE</span>
                   <button type="button" class="btn-secondary" id="pay-copy-seed-btn" style="min-height:26px;padding:0 0.5rem;font-size:0.66rem;">Copy Seed</button>
                 </div>
                 <pre class="code-box" id="pay-backup-box" style="margin:0;font-size:0.7rem;word-break:break-all;white-space:pre-wrap;"></pre>
+                <div class="mono muted" style="font-size:0.64rem;margin-top:0.45rem;line-height:1.4;">
+                  Raw 32-byte Ed25519 hex seed (Challenger Pay format). Save it offline before funding — iOS Safari can clear browser storage after 7 days unless installed to your Home Screen.
+                </div>
+                <button type="button" class="btn-primary hidden" id="pay-backup-confirm-btn" style="width:100%;min-height:34px;margin-top:0.5rem;font-size:0.74rem;">I've Backed Up My Seed ✓</button>
               </div>
 
               <!-- Claim @handle strip (hidden once claimed) -->
@@ -4404,11 +4415,11 @@ const client = new xrpl.Client("http://127.0.0.1:5005"); // zero-trust local XRP
               <span class="pill ok">1-Command Docker</span>
             </div>
             <p style="margin:0 0 0.7rem;font-size:0.82rem;color:var(--mute);line-height:1.48;">
-              Spin up a stateless, non-root <code>xrpl-light-relay</code> container on any VPS or alongside your XRPL validator for private, censorship-resistant mobile access:
+              Spin up a 24/7 persistent, non-root <code>xrpl-light-relay</code> container on any Mac, Linux box, Raspberry Pi, or Windows PC (zero open router ports, hides home IP via Cloudflare Tunnel):
             </p>
-            <pre class="code-box" id="relay-install-cmd">curl -fsSL https://raw.githubusercontent.com/LJ-XRPL/challenger/main/deploy/relay/install-relay.sh | sh</pre>
+            <pre class="code-box" id="relay-install-cmd">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash</pre>
             <div class="copy-row">
-              <span class="mono muted" style="font-size:0.66rem;">Hardened Docker · Pair with Caddy or Tailscale</span>
+              <span class="mono muted" style="font-size:0.66rem;">4-arch Docker (amd64/arm64/armv7/riscv64) · Windows: <code>irm https://challenger.lukejudges.com/install-relay.ps1 | iex</code></span>
               <button type="button" class="btn-secondary" data-copy="relay-install-cmd">Copy</button>
             </div>
           </div>
@@ -4682,6 +4693,6 @@ const info = await client.request({ command: "account_info", account: "rHb9CJAWy
   </div>
 </div>
 
-<script type="module" src="./app.js?v=74"></script>
+<script type="module" src="./app.js?v=79"></script>
 </body>
 </html>

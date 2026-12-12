@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Challenger Mesh · Open XRPL WebSocket RPC Guide</title>
+  <meta name="description" content="Engineering quickstart, live WebSocket tester, rate limits, and parity benchmarks for wss://mesh.lukejudges.com.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Challenger Mesh · Open XRPL WebSocket RPC">
+  <meta property="og:description" content="5-region Rust XRPL relay mesh + full-history R2 Lakehouse behind wss://mesh.lukejudges.com. No API key, 3,000 req/min per IP.">
+  <meta property="og:image" content="https://challenger.lukejudges.com/assets/og-zero-trust-xrpl-mesh.jpg?v=2">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg:#0D0C0B; --bg2:#131210; --bg3:#191714;
+      --ink:#F3EFE6; --ink2:#CBC5B9; --muted:#9C948A;
+      --rule:rgba(243,239,230,.15); --rule2:rgba(243,239,230,.32);
+      --ok:#2EE898; --warn:#FFB23E; --err:#FF6B6B; --code:#080807;
+      --display:'Barlow Condensed','Arial Narrow',Arial,sans-serif;
+      --sans:'Instrument Sans',ui-sans-serif,system-ui,-apple-system,sans-serif;
+      --mono:'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    }
+    *, *::before, *::after { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink2); font-family:var(--sans); line-height:1.62; -webkit-font-smoothing:antialiased; }
+    a { color:var(--ok); text-decoration:none; }
+    a:hover { text-decoration:underline; }
+    .wrap { max-width:960px; margin:0 auto; padding:28px clamp(16px,4vw,28px) 72px; }
+    .topbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; padding-bottom:18px; border-bottom:1px solid var(--rule); margin-bottom:28px; }
+    .brand { font-family:var(--display); font-size:24px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; color:var(--ink); display:flex; align-items:center; gap:10px; }
+    .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); box-shadow:0 0 10px rgba(46,232,152,.7); }
+    .toplinks { display:flex; flex-wrap:wrap; gap:14px; font-family:var(--mono); font-size:12px; text-transform:uppercase; letter-spacing:.07em; }
+    .toplinks a { color:var(--muted); }
+    .toplinks a:hover { color:var(--ink); text-decoration:none; }
+
+    .eyebrow { font-family:var(--mono); font-size:11.5px; text-transform:uppercase; letter-spacing:.09em; color:var(--ok); margin:0 0 8px; }
+    h1 { font-family:var(--display); font-size:clamp(34px,5.5vw,56px); line-height:1.02; text-transform:uppercase; color:var(--ink); margin:0 0 14px; letter-spacing:.01em; }
+    h2 { font-family:var(--display); font-size:clamp(24px,3.2vw,30px); text-transform:uppercase; color:var(--ink); margin:40px 0 14px; padding-top:22px; border-top:1px solid var(--rule); letter-spacing:.015em; }
+    h3 { font-family:var(--mono); font-size:12.5px; text-transform:uppercase; letter-spacing:.08em; color:var(--ink); margin:0 0 8px; }
+    p { margin:0 0 14px; font-size:15.5px; }
+    .lead { font-size:17px; color:var(--ink); max-width:74ch; margin-bottom:22px; }
+
+    .endpoint-bar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; background:var(--bg2); border:1px solid var(--ok); border-radius:3px; padding:14px 16px; margin:18px 0 22px; }
+    .endpoint-url { font-family:var(--mono); font-size:clamp(15px,2.4vw,19px); font-weight:600; color:var(--ok); word-break:break-all; }
+    .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:36px; padding:0 14px; font-family:var(--mono); font-size:11.5px; font-weight:600; text-transform:uppercase; letter-spacing:.06em; border:1px solid var(--rule2); border-radius:2px; background:transparent; color:var(--ink); cursor:pointer; transition:all .12s ease; }
+    .btn:hover { border-color:var(--ok); color:var(--ok); text-decoration:none; }
+    .btn.primary { background:var(--ink); color:var(--bg); border-color:var(--ink); }
+    .btn.primary:hover { background:transparent; color:var(--ink); }
+    .btn.copied { border-color:var(--ok); color:var(--ok); }
+
+    .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin:18px 0 26px; }
+    .stat { background:var(--bg2); border:1px solid var(--rule); border-radius:2px; padding:14px; }
+    .stat-k { font-family:var(--mono); font-size:10.5px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin-bottom:4px; }
+    .stat-v { font-family:var(--display); font-size:28px; line-height:1.05; color:var(--ink); }
+    .stat-s { font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:4px; }
+
+    .tester { background:var(--bg2); border:1px solid var(--rule2); border-radius:2px; padding:16px; margin:18px 0 24px; }
+    .tester-btns { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+    .tester-meta { font-family:var(--mono); font-size:11.5px; color:var(--muted); margin-bottom:10px; display:flex; flex-wrap:wrap; gap:14px; }
+    .tester-meta strong { color:var(--ok); }
+    .tester-out { background:var(--code); border:1px solid var(--rule); border-radius:2px; padding:12px; font-family:var(--mono); font-size:12px; line-height:1.5; color:var(--ink2); max-height:280px; overflow:auto; white-space:pre-wrap; word-break:break-word; }
+
+    .code-box { margin:14px 0 20px; background:var(--code); border:1px solid var(--rule2); border-radius:2px; overflow:hidden; }
+    .code-bar { display:flex; align-items:center; justify-content:space-between; padding:7px 12px; background:var(--bg2); border-bottom:1px solid var(--rule); }
+    .code-lang { font-family:var(--mono); font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); }
+    .code-box pre { margin:0; padding:13px 15px; overflow-x:auto; font-family:var(--mono); font-size:12.5px; line-height:1.55; color:var(--ink); }
+    code { font-family:var(--mono); color:var(--ok); font-size:.88em; }
+    pre code { color:var(--ink); }
+
+    .tbl-wrap { overflow-x:auto; border:1px solid var(--rule2); border-radius:2px; margin:16px 0 24px; }
+    table { width:100%; min-width:520px; border-collapse:collapse; font-size:13.5px; }
+    th, td { text-align:left; padding:10px 13px; border-bottom:1px solid var(--rule); vertical-align:top; }
+    th { background:var(--bg2); font-family:var(--mono); font-size:11px; text-transform:uppercase; letter-spacing:.07em; color:var(--ink); }
+    tr:last-child td { border-bottom:none; }
+
+    .grid-2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(270px,1fr)); gap:14px; margin:16px 0 24px; }
+    .card { background:var(--bg2); border:1px solid var(--rule); border-radius:2px; padding:16px; }
+    .card p { font-size:14px; margin:0; }
+
+    .note { background:var(--bg2); border:1px solid var(--rule2); border-left:3px solid var(--warn); padding:14px 16px; border-radius:2px; margin:18px 0; font-size:14px; }
+    .note strong { color:var(--warn); font-family:var(--mono); font-size:11.5px; text-transform:uppercase; letter-spacing:.07em; display:block; margin-bottom:4px; }
+    footer { margin-top:48px; padding-top:18px; border-top:1px solid var(--rule); font-family:var(--mono); font-size:11.5px; color:var(--muted); display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand"><span class="dot"></span><span>Challenger Mesh RPC</span></div>
+      <nav class="toplinks">
+        <a href="https://challenger.lukejudges.com/mesh">Live Map</a>
+        <a href="https://mesh.lukejudges.com/router/stats">Router Stats</a>
+        <a href="https://challenger.lukejudges.com/network.json">network.json</a>
+        <a href="https://archive.lukejudges.com/">R2 Archive</a>
+        <a href="https://light.lukejudges.com/">Light WASM</a>
+        <a href="https://github.com/LJ-XRPL/challenger">GitHub</a>
+      </nav>
+    </header>
+
+    <p class="eyebrow">Engineering Quickstart · Mainnet · Zero API Key</p>
+    <h1>Open Global XRPL WebSocket Mesh</h1>
+    <p class="lead">Drop-in XRPL WebSocket RPC routed across 5 global Rust relays (EU, US-East, US-West, APAC, GCC) with full-history fallback to Cloudflare R2 Lakehouse back to Genesis <code>#32,570</code>.</p>
+
+    <div class="endpoint-bar">
+      <span class="endpoint-url" id="epUrl">wss://mesh.lukejudges.com/</span>
+      <button class="btn primary" type="button" data-copy-text="wss://mesh.lukejudges.com/">Copy WSS URL</button>
+    </div>
+
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-k">Active Core Regions</div>
+        <div class="stat-v" id="sRegions">5</div>
+        <div class="stat-s" id="sRegionList">EU · US-E · US-W · APAC · GCC</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Validated Tip</div>
+        <div class="stat-v" id="sTip">Loading...</div>
+        <div class="stat-s" id="sRoute">Checking nearest relay...</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Per-IP Rate Limit</div>
+        <div class="stat-v">3,000/m</div>
+        <div class="stat-s">50 req/s · 128 sockets/IP</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Parity vs s2.ripple.com</div>
+        <div class="stat-v">23/24</div>
+        <div class="stat-s">0 fail · 1 ref s2 error</div>
+      </div>
+    </div>
+
+    <h2>1. Test Live in Browser (Direct WSS)</h2>
+    <p>Click any command below to open a real WebSocket to <code>wss://mesh.lukejudges.com/</code> directly from your browser and inspect the latency, payload size, and raw response.</p>
+    <div class="tester">
+      <div class="tester-btns">
+        <button class="btn" type="button" data-cmd="fee">fee</button>
+        <button class="btn" type="button" data-cmd="book_offers">book_offers</button>
+        <button class="btn" type="button" data-cmd="amm_info">amm_info</button>
+        <button class="btn" type="button" data-cmd="acct_tip">account_tx (tip, limit 20)</button>
+        <button class="btn" type="button" data-cmd="acct_fwd">account_tx (forward + marker)</button>
+        <button class="btn" type="button" data-cmd="acct_v2">account_tx (api_version: 2)</button>
+      </div>
+      <div class="tester-meta">
+        <span>Status: <strong id="tStatus">Idle</strong></span>
+        <span>Latency: <strong id="tMs">-</strong></span>
+        <span>Payload: <strong id="tBytes">-</strong></span>
+      </div>
+      <pre class="tester-out" id="tOut">Click a button above to send a live request to wss://mesh.lukejudges.com/.</pre>
+    </div>
+
+    <h2>2. Drop-In Code Snippets</h2>
+
+    <div class="code-box">
+      <div class="code-bar">
+        <span class="code-lang">JavaScript (xrpl.js v4)</span>
+        <button class="btn" type="button" data-copy-pre>Copy</button>
+      </div>
+      <pre><code>import { Client } from "xrpl";
+
+const client = new Client("wss://mesh.lukejudges.com/");
+await client.connect();
+
+const res = await client.request({
+  command: "account_tx",
+  account: "rGRUZfeqTrwizmiT4fZdVYgEWdoac2WBQ",
+  limit: 20,
+  api_version: 2,
+});
+console.log("Txs:", res.result.transactions.length, "Marker:", res.result.marker);
+
+await client.disconnect();</code></pre>
+    </div>
+
+    <div class="code-box">
+      <div class="code-bar">
+        <span class="code-lang">Python (xrpl-py)</span>
+        <button class="btn" type="button" data-copy-pre>Copy</button>
+      </div>
+      <pre><code>from xrpl.clients import WebsocketClient
+from xrpl.models.requests import AccountTx
+
+with WebsocketClient("wss://mesh.lukejudges.com/") as client:
+    resp = client.request(AccountTx(
+        account="rGRUZfeqTrwizmiT4fZdVYgEWdoac2WBQ",
+        limit=20,
+        forward=True,
+        ledger_index_min=108870000,
+        ledger_index_max=108880000,
+    ))
+    print(len(resp.result["transactions"]), resp.result.get("marker"))</code></pre>
+    </div>
+
+    <div class="code-box">
+      <div class="code-bar">
+        <span class="code-lang">Differential Parity Suite (Rust, vs s2.ripple.com)</span>
+        <button class="btn" type="button" data-copy-pre>Copy</button>
+      </div>
+      <pre><code>git clone https://github.com/LJ-XRPL/challenger.git
+cd challenger
+cargo run -p xrpl-pitwall -- parity --target wss://mesh.lukejudges.com/ --ref wss://s2.ripple.com/</code></pre>
+    </div>
+
+    <h2>3. Limits, Architecture, and Honest Caveats</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Dimension</th><th>Value</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Transport</strong></td><td>WebSocket only (<code>wss://</code>)</td><td>HTTP <code>POST /rpc</code> on <code>mesh.</code> returns <code>426</code> to avoid per-request Worker billing. Regional origins accept HTTP POST.</td></tr>
+          <tr><td><strong>Per-IP RPC limit</strong></td><td>3,000 req/min (50 req/s)</td><td>64 in-flight RPCs per socket, 600 frames / 10s, up to 128 concurrent sockets per IP.</td></tr>
+          <tr><td><strong>Outbound WS buffer</strong></td><td>8 MiB</td><td>Matches the 8 MiB upstream hub cap; supports full expanded ledgers, <code>account_tx</code> up to <code>limit: 200</code>, and large <code>book_offers</code> responses cleanly.</td></tr>
+          <tr><td><strong>Full history</strong></td><td>Genesis <code>#32,570</code> to tip</td><td>Hub + R2 Lakehouse stitching on <code>account_tx</code>; supports <code>marker</code>, <code>forward: true</code>, <code>binary: true</code>, <code>api_version: 2</code>, and <code>-1</code> sentinels.</td></tr>
+          <tr><td><strong>Tx submit</strong></td><td>60 tx/min per IP</td><td>Preflight checked before forwarding to hub / peers.</td></tr>
+          <tr><td><strong>Routing</strong></td><td>Cloudflare Edge UCB bandit</td><td>Scores 5 core relays by geo + EWMA RTT + error rate (<a href="https://mesh.lukejudges.com/router/stats">/router/stats</a>).</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>Regional Hub Topology</h3>
+        <p><code>eu</code>, <code>us-east</code>, and <code>gcc</code> run local Bonneville hubs (sub-5 ms local RPC). <code>us-west</code> and <code>apac</code> are lightweight edge relays that fall back over HTTPS to regional hubs for <code>book_offers</code> / <code>amm_info</code>.</p>
+      </div>
+      <div class="card">
+        <h3>Zero-Trust Client Path</h3>
+        <p>Relays also serve compact binary SHAMap proofs and 80% UNL quorum streams. See <a href="https://light.lukejudges.com/">light.lukejudges.com</a> (219 KB Rust/WASM verifier) and the <a href="https://challenger.lukejudges.com/blog/building-a-zero-trust-xrpl-mesh/">mesh architecture write-up</a>.</p>
+      </div>
+    </div>
+
+    <div class="note">
+      <strong>Known Rough Edges / Feedback Welcome</strong>
+      Use a persistent WebSocket rather than reconnecting per poll. Anonymised error/param-key misses (<code>schema_misses</code>, zero PII) are recorded on each relay so any obscure <code>rippled</code> or Clio flag diff you hit turns directly into a parity test.
+    </div>
+
+    <footer>
+      <span>Challenger Mesh · Personal Open-Source Rust XRPL Infrastructure</span>
+      <span><a href="https://challenger.lukejudges.com/mesh">Mesh</a> · <a href="https://archive.lukejudges.com/">Archive</a> · <a href="https://challenger.lukejudges.com/blog/">Blog</a></span>
+    </footer>
+  </div>
+
+  <script src="/rpc-guide.js?v=1" defer></script>
+</body>
+</html>

@@ -5,9 +5,9 @@
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "portrait",
-  "background_color": "#141414",
-  "theme_color": "#141414",
+  "orientation": "any",
+  "background_color": "#0D0C0B",
+  "theme_color": "#0D0C0B",
   "categories": ["finance", "utilities", "developer"],
   "icons": [
     {

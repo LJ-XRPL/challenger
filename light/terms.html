@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Terms of Use &amp; Risk Disclosure · Challenger Light</title>
+  <meta name="description" content="Terms of Use, Non-Affiliation Notice, and Limitation of Liability for Challenger Light (light.lukejudges.com).">
+  <link rel="canonical" href="https://light.lukejudges.com/terms.html">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #0D0C0B;
+      --surface: #131210;
+      --surface-2: #1A1815;
+      --border: #26231F;
+      --border-strong: #3A352F;
+      --ink: #F3EFE6;
+      --ink-2: #CBC5B9;
+      --mute: #9C948A;
+      --ok: #2EE898;
+      --warn: #FFB23E;
+      --display: "Barlow Condensed", system-ui, sans-serif;
+      --sans: "Instrument Sans", system-ui, -apple-system, sans-serif;
+      --mono: "IBM Plex Mono", ui-monospace, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink-2);
+      font-family: var(--sans);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      background: rgba(13, 12, 11, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 0.85rem 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.6rem;
+      color: var(--ink);
+      text-decoration: none;
+      font-family: var(--display);
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .brand img { width: 28px; height: 28px; border-radius: 2px; border: 1px solid var(--border-strong); }
+    .back-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.42rem 0.85rem;
+      border: 1px solid var(--border-strong);
+      border-radius: 2px;
+      background: var(--surface-2);
+      color: var(--ink);
+      text-decoration: none;
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .back-btn:hover { border-color: var(--ok); }
+    main {
+      max-width: 50rem;
+      margin: 0 auto;
+      padding: 2.25rem 1.25rem 4rem;
+    }
+    h1, h2 {
+      font-family: var(--display);
+      color: var(--ink);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    h1 { font-size: clamp(1.9rem, 4vw, 2.5rem); margin: 0 0 0.35rem; line-height: 1.05; }
+    h2 { font-size: 1.2rem; margin: 1.85rem 0 0.45rem; }
+    .meta {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--mute);
+      margin-bottom: 1.4rem;
+    }
+    .callout {
+      padding: 0.9rem 1rem;
+      background: rgba(255, 178, 62, 0.09);
+      border: 1px solid rgba(255, 178, 62, 0.42);
+      border-radius: 2px;
+      color: var(--ink);
+      font-size: 0.88rem;
+    }
+    .callout strong { color: var(--warn); }
+    p, li { font-size: 0.92rem; }
+    ul { padding-left: 1.25rem; }
+    a { color: var(--ok); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { font-family: var(--mono); font-size: 0.84em; color: var(--ink); background: var(--surface-2); padding: 0.1rem 0.32rem; border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./">
+      <img src="./icon-192.png?v=5" alt="">
+      <span>Challenger Light</span>
+    </a>
+    <a class="back-btn" href="./">← Back to Node</a>
+  </header>
+
+  <main>
+    <h1>Terms of Use &amp; Risk Disclosure</h1>
+    <div class="meta">Effective Date: December 6, 2026 · Applies to <code>light.lukejudges.com</code>, Challenger Pay (P2P), &amp; Challenger Light open-source software</div>
+
+    <div class="callout">
+      <strong>Independent Third-Party Project:</strong> Challenger Light is an independent, community-built experimental software project created by Luke Judges. It is <strong>not affiliated with, sponsored by, operated by, or endorsed by Ripple Labs Inc. ("Ripple"), the XRP Ledger Foundation ("XRPLF"), or any XRPL validator operator</strong>. References to "XRP" and "XRP Ledger" ("XRPL") are strictly descriptive of protocol compatibility.
+    </div>
+
+    <h2>1. Acceptance of Terms</h2>
+    <p>
+      By accessing or using Challenger Light (<code>https://light.lukejudges.com</code>) or its associated WebAssembly verifier, SDK, or public WebSocket relays, you agree to be bound by these Terms of Use. If you do not agree to every provision below, discontinue use immediately.
+    </p>
+
+    <h2>2. Experimental Software · "AS IS" &amp; No Warranties</h2>
+    <p>
+      Challenger Light is experimental, open-source software licensed under the MIT License and provided strictly <strong>"AS IS"</strong> and <strong>"AS AVAILABLE"</strong>, without warranty of any kind, express or implied—including, without limitation, any warranties of merchantability, fitness for a particular purpose, title, non-infringement, cryptographic completeness, accuracy of balances or proofs, or uninterrupted availability.
+    </p>
+    <p>
+      While the client verifies UNL manifests, validator signatures, and SHAMap Merkle proofs locally in WebAssembly, software bugs, browser environment flaws, network partitions, stale headers, or consensus edge cases may occur. Never rely exclusively on Challenger Light for high-value financial settlements without independent verification across multiple trusted tools.
+    </p>
+
+    <h2 id="challenger-pay">3. Challenger Pay (Experimental P2P) · Sole Responsibility for Saving Your Key</h2>
+    <div class="callout" style="margin: 0.65rem 0 0.9rem;">
+      <strong>YOU MUST SAVE YOUR PRIVATE KEY BEFORE FUNDING:</strong> Challenger Pay is a 100% non-custodial, browser-local wallet. Your 64-character hex Ed25519 private seed is generated locally in WebAssembly and stored <strong>only</strong> in your browser's local storage encrypted with your PIN/passphrase. <strong>Neither Luke Judges nor any server, relay, or third party ever receives, stores, or can recover your private key or PIN.</strong>
+    </div>
+    <ul>
+      <li><strong>Permanent loss if key is not saved:</strong> You are solely responsible for writing down and securely backing up your 64-character hex Ed25519 private seed offline <strong>before</strong> sending any XRP to your address. If you fail to save your key, forget your PIN/passphrase, clear browser site data, uninstall the app, switch devices, or lose your device, <strong>your XRP will be permanently and irreversibly lost</strong>.</li>
+      <li><strong>Browser storage eviction risk (including iOS Safari):</strong> Browser <code>localStorage</code> is not permanent storage. In particular, iOS Safari and other mobile browsers may automatically purge site storage after <strong>7 days of inactivity</strong> (especially if not installed to your Home Screen as a PWA) or during OS storage cleanup. Never rely on browser storage as your only copy of your key.</li>
+      <li><strong>Raw 32-byte Ed25519 hex seed format:</strong> Challenger Pay backs up a raw 32-byte (64-character hex) Ed25519 private key rather than a BIP-39 mnemonic or XRPL <code>sEd...</code> family seed. Store the exact 64 hex characters safely offline and keep them strictly secret—anyone with that hex string has full, irreversible control of your funds.</li>
+      <li><strong>Irreversible Mainnet payments &amp; small-amount testing:</strong> Challenger Pay broadcasts live XRPL Mainnet payments. Once validated on the XRP Ledger, transactions cannot be reversed, cancelled, or refunded. Because this feature is experimental, only fund it with small amounts of XRP you are prepared to lose.</li>
+      <li><strong>Public <code>@handle</code> directory:</strong> Claiming a <code>@handle</code> publishes a signed mapping between your <code>@handle</code> and public <code>r...</code> address in the public directory. Retired handles are tombstoned and cannot be reassigned to another address.</li>
+      <li><strong>No custody or advice:</strong> Challenger Light and Challenger Pay are non-custodial open-source software tools—not a bank, custodian, money transmitter, broker, or exchange. Nothing here constitutes financial, investment, tax, or legal advice.</li>
+    </ul>
+
+    <h2>4. Transport Relays, Freshness &amp; Origin Trust</h2>
+    <p>
+      While a transport relay cannot forge UNL validator signatures or SHAMap Merkle proofs, <strong>relays are not invisible or powerless</strong>:
+    </p>
+    <ul>
+      <li><strong>Privacy &amp; censorship:</strong> Public relays observe your IP address and queried accounts/transactions, and may drop, delay, rate-limit, or censor <code>tx_blob</code> broadcasts or proof queries.</li>
+      <li><strong>Single-relay freshness / eclipse risk:</strong> If you connect to only a single malicious relay on startup, it could withhold newer ledgers or replay genuine validator-signed ledgers from earlier in the active UNL validity window. Configuring multiple independent relays (or running the direct-P2P desktop binary) mitigates this.</li>
+      <li><strong>Web origin trust:</strong> Browser users rely on this HTTPS origin to serve unmodified HTML/JS/WASM assets. Blockchain transactions are <strong>irreversible</strong> once validated on the XRP Ledger; verify all fields offline before signing.</li>
+    </ul>
+
+    <h2>5. Limitation of Liability &amp; Assumption of Risk</h2>
+    <p>
+      To the fullest extent permitted by applicable law, in no event shall Luke Judges, project contributors, or relay operators be liable for any direct, indirect, incidental, special, exemplary, punitive, or consequential damages—including, without limitation, <strong>loss of funds, digital assets, tokens, anticipated profits, data, goodwill, or business interruption</strong>—arising out of or in connection with your access to, use of, or reliance upon Challenger Light, whether based in contract, tort (including negligence), strict liability, or any other legal theory, even if advised of the possibility of such damages.
+    </p>
+    <p>
+      You expressly acknowledge the inherent technical, cryptographic, and market risks of interacting with decentralized public ledgers and assume 100% of the responsibility and risk for your use of this software.
+    </p>
+
+    <h2>6. Acceptable Use &amp; Privacy</h2>
+    <p>
+      Automated denial-of-service, scraping, or bypassing relay rate limits is prohibited. If enabled, the optional Uptime Leaderboard sends an anonymous 60-second heartbeat containing a locally generated random node ID, chosen callsign, platform type, and verified ledger sequence; you may pause heartbeats at any time in <strong>Settings &amp; RPC</strong>.
+    </p>
+
+    <h2>7. Open Source &amp; Contact</h2>
+    <p>
+      Source code and MIT license: <a href="https://github.com/LJ-XRPL/challenger" target="_blank" rel="noopener">github.com/LJ-XRPL/challenger</a>. Issues and security disclosures may be reported via GitHub Issues.
+    </p>
+  </main>
+</body>
+</html>

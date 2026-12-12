@@ -1,10 +1,10 @@
-const CACHE_NAME = "challenger-light-v74";
+const CACHE_NAME = "challenger-light-v81";
 const SHELL = [
   "./",
   "./index.html",
   "./terms.html",
-  "./app.js?v=74",
-  "./pay.js?v=60",
+  "./app.js?v=79",
+  "./pay.js?v=77",
   "./qr.js?v=60",
   "./worker.js",
   "./challenger-light.js",
@@ -16,6 +16,36 @@ const SHELL = [
   "./apple-touch-icon.png",
   "./hero.jpg",
 ];
+const SHELL_URLS = new Set(SHELL.map((u) => new URL(u, self.location.href).href));
+const STATIC_ASSET_RE = /\.(?:js|wasm|png|jpe?g|svg|ico|css|woff2)$/i;
+
+function isCacheFirstAsset(url) {
+  if (url.pathname.endsWith("/manifest.webmanifest")) return false;
+  return SHELL_URLS.has(url.href)
+    ? STATIC_ASSET_RE.test(url.pathname)
+    : !url.search && STATIC_ASSET_RE.test(url.pathname);
+}
+
+function isCacheableRequest(req, url) {
+  if (SHELL_URLS.has(url.href)) return true;
+  if (url.search) return false;
+  return (
+    req.mode === "navigate" ||
+    url.pathname.endsWith("/manifest.webmanifest") ||
+    STATIC_ASSET_RE.test(url.pathname)
+  );
+}
+
+function safeSameOriginUrl(relUrl) {
+  const fallback = new URL("./", self.location.href).href;
+  try {
+    const parsed = new URL(String(relUrl || "./"), self.location.href);
+    if (parsed.origin !== self.location.origin) return fallback;
+    return parsed.href;
+  } catch {
+    return fallback;
+  }
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -84,13 +114,31 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  const shouldCache = isCacheableRequest(req, url);
+
+  if (isCacheFirstAsset(url)) {
+    event.respondWith(
+      (async () => {
+        const cached = await caches.match(req);
+        if (cached) return cached;
+        const fresh = await fetch(req);
+        if (shouldCache && fresh && fresh.ok && fresh.status === 200 && fresh.type === "basic") {
+          const copy = fresh.clone();
+          event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)));
+        }
+        return fresh;
+      })()
+    );
+    return;
+  }
+
   event.respondWith(
     (async () => {
       try {
         const fresh = await fetch(req);
-        if (fresh && fresh.ok && fresh.status === 200 && fresh.type === "basic") {
-          const cache = await caches.open(CACHE_NAME);
-          await cache.put(req, fresh.clone());
+        if (shouldCache && fresh && fresh.ok && fresh.status === 200 && fresh.type === "basic") {
+          const copy = fresh.clone();
+          event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)));
         }
         return fresh;
       } catch (err) {
@@ -164,7 +212,7 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const relUrl = (event.notification.data && event.notification.data.url) || "./";
-  const targetUrl = new URL(relUrl, self.location.href).href;
+  const targetUrl = safeSameOriginUrl(relUrl);
 
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
