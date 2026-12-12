@@ -330,6 +330,7 @@ async function buildForwardHeaders(request, env, baseUrl) {
     if (clientIp) h.set("X-Challenger-Client-IP", clientIp);
     if (env && env.EDGE_SECRET) h.set("X-Challenger-Edge-Key", env.EDGE_SECRET);
   } else {
+    h.delete("X-Challenger-Key");
     h.delete("X-Challenger-Loadtest");
     h.delete("Cookie");
     h.delete("Authorization");

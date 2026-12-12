@@ -176,6 +176,7 @@ struct CliConfig {
     edge_secret: Option<String>,
     allowlist_ips: HashSet<IpAddr>,
     loadtest_key: Option<String>,
+    tester_keys: Vec<String>,
     rpc_fallbacks: Vec<String>,
     has_own_rpc_hub: bool,
 }
@@ -226,6 +227,15 @@ where
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let tester_keys: Vec<String> = std::env::var("CHALLENGER_TESTER_KEYS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut rpc_fallbacks: Vec<String> = Vec::new();
 
     let mut args = iter.into_iter();
@@ -447,6 +457,7 @@ where
         edge_secret,
         allowlist_ips,
         loadtest_key,
+        tester_keys,
         rpc_fallbacks,
         has_own_rpc_hub,
     })
@@ -1083,6 +1094,16 @@ impl Drop for PerIpInflightGuard {
 /// `X-Challenger-Loadtest` matching `CHALLENGER_LOADTEST_KEY`.
 const LOADTEST_SYNTHETIC_IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 254));
 
+/// Synthetic RFC 2544 IP for an authenticated early-tester key index (`X-Challenger-Key`
+/// matching an entry in `CHALLENGER_TESTER_KEYS`). Each key gets its own isolated bucket
+/// in `198.18.1.0/16` with bounded boosted limits (5x RPC/frames, 4x inflight, 2x conns).
+fn tester_synthetic_ip(key_idx: usize) -> IpAddr {
+    let idx = key_idx.min(65_000);
+    let third = 1u8.saturating_add((idx / 254) as u8);
+    let fourth = 1u8.saturating_add((idx % 254) as u8);
+    IpAddr::V4(std::net::Ipv4Addr::new(198, 18, third, fourth))
+}
+
 impl AppState {
     fn has_valid_loadtest_header(&self, headers: &HeaderMap) -> bool {
         let Some(ref secret) = self.config.loadtest_key else {
@@ -1092,6 +1113,38 @@ impl AppState {
             .get("x-challenger-loadtest")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|provided| ct_eq(provided.trim().as_bytes(), secret.as_bytes()))
+    }
+
+    fn match_tester_header(&self, headers: &HeaderMap) -> Option<IpAddr> {
+        if self.config.tester_keys.is_empty() {
+            return None;
+        }
+        let provided = headers
+            .get("x-challenger-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        // Scan all configured keys without short-circuiting to avoid timing leaks.
+        let mut matched_idx: Option<usize> = None;
+        for (i, key) in self.config.tester_keys.iter().enumerate() {
+            if ct_eq(provided.as_bytes(), key.as_bytes()) {
+                matched_idx = Some(i);
+            }
+        }
+        matched_idx.map(tester_synthetic_ip)
+    }
+
+    fn is_tester_ip(&self, raw_ip: IpAddr) -> bool {
+        if self.config.tester_keys.is_empty() {
+            return false;
+        }
+        match normalize_client_ip(raw_ip) {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                o[0] == 198 && o[1] == 18 && o[2] >= 1
+            }
+            IpAddr::V6(_) => false,
+        }
     }
 
     fn is_ip_allowlisted(&self, raw_ip: IpAddr) -> bool {
@@ -1119,6 +1172,10 @@ impl AppState {
         let ip = normalize_client_ip(raw_ip);
         let cap = if self.is_ip_allowlisted(ip) {
             self.config.max_inflight_proofs.max(1)
+        } else if self.is_tester_ip(ip) {
+            MAX_PER_IP_INFLIGHT_PROOFS
+                .saturating_mul(4)
+                .min(self.config.max_inflight_proofs.max(1))
         } else {
             MAX_PER_IP_INFLIGHT_PROOFS.min(self.config.max_inflight_proofs.max(1))
         };
@@ -1138,10 +1195,15 @@ impl AppState {
         if self.is_ip_allowlisted(ip) {
             return true;
         }
+        let cap = if self.is_tester_ip(ip) {
+            self.config.max_proofs_per_min.saturating_mul(5)
+        } else {
+            self.config.max_proofs_per_min
+        };
         if !check_rate_limit(
             &self.rate_limits,
             ip,
-            self.config.max_proofs_per_min,
+            cap,
             Duration::from_secs(60),
         )
         .await
@@ -1200,7 +1262,12 @@ impl AppState {
         if self.is_ip_allowlisted(ip) {
             return true;
         }
-        let cap = self.config.max_proofs_per_min.saturating_mul(5).max(3000);
+        let base_cap = self.config.max_proofs_per_min.saturating_mul(5).max(3000);
+        let cap = if self.is_tester_ip(ip) {
+            base_cap.saturating_mul(5)
+        } else {
+            base_cap
+        };
         let ok = check_rate_limit(&self.rpc_rate_limits, ip, cap, Duration::from_secs(60)).await;
         if !ok {
             self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
@@ -1220,10 +1287,15 @@ impl AppState {
         if self.is_ip_allowlisted(ip) {
             return true;
         }
+        let cap = if self.is_tester_ip(ip) {
+            self.config.max_connects_per_min.saturating_mul(5)
+        } else {
+            self.config.max_connects_per_min
+        };
         check_rate_limit(
             &self.connect_rate_limits,
             ip,
-            self.config.max_connects_per_min,
+            cap,
             Duration::from_secs(60),
         )
         .await
@@ -2820,7 +2892,12 @@ impl ClientSlotGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let entry = per_ip.entry(ip).or_insert(0);
-            if !state.is_ip_allowlisted(ip) && *entry >= state.config.max_clients_per_ip {
+            let per_ip_cap = if state.is_tester_ip(ip) {
+                state.config.max_clients_per_ip.saturating_mul(2)
+            } else {
+                state.config.max_clients_per_ip
+            };
+            if !state.is_ip_allowlisted(ip) && *entry >= per_ip_cap {
                 return Err(SlotError::PerIpCap);
             }
             *entry += 1;
@@ -2948,6 +3025,8 @@ async fn ws_upgrade_common(
     );
     let client_ip = if state.has_valid_loadtest_header(&headers) {
         LOADTEST_SYNTHETIC_IP
+    } else if let Some(tester_ip) = state.match_tester_header(&headers) {
+        tester_ip
     } else {
         extracted_ip
     };
@@ -3260,8 +3339,21 @@ async fn handle_ws_client(
     }
 
     let is_allowlisted = state.is_ip_allowlisted(ip);
-    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(if is_allowlisted { 2048 } else { 128 });
-    let conn_inflight = Arc::new(Semaphore::new(if is_allowlisted { 1024 } else { 64 }));
+    let is_tester = state.is_tester_ip(ip);
+    let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel::<String>(if is_allowlisted {
+        2048
+    } else if is_tester {
+        512
+    } else {
+        128
+    });
+    let conn_inflight = Arc::new(Semaphore::new(if is_allowlisted {
+        1024
+    } else if is_tester {
+        256
+    } else {
+        64
+    }));
     let (_ws_closed_tx, ws_closed_rx) = tokio::sync::watch::channel(false);
     let mut frame_window: VecDeque<Instant> = VecDeque::with_capacity(64);
     let mut bad_frames: u32 = 0;
@@ -3274,7 +3366,7 @@ async fn handle_ws_client(
     );
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    const MAX_FRAMES_PER_10S: usize = 600;
+    let max_frames_per_10s: usize = if is_tester { 3000 } else { 600 };
     const MAX_BAD_FRAMES: u32 = 10;
 
     loop {
@@ -3386,7 +3478,7 @@ async fn handle_ws_client(
                     while frame_window.front().is_some_and(|&t| t < cutoff) {
                         frame_window.pop_front();
                     }
-                    if !is_allowlisted && frame_window.len() >= MAX_FRAMES_PER_10S {
+                    if !is_allowlisted && frame_window.len() >= max_frames_per_10s {
                         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
                         state.ban_ip(ip, Duration::from_secs(300)).await;
                         warn!(%ip, "banned client for 5m due to WS frame flood");
@@ -5359,6 +5451,8 @@ async fn http_rpc_handler(
     );
     let client_ip = if state.has_valid_loadtest_header(&headers) {
         LOADTEST_SYNTHETIC_IP
+    } else if let Some(tester_ip) = state.match_tester_header(&headers) {
+        tester_ip
     } else {
         extracted_ip
     };
@@ -6506,5 +6600,15 @@ mod tests {
         assert_eq!(misses.len(), 50);
         assert_eq!(misses[0]["command"], "hot_missing_cmd");
         assert_eq!(misses[0]["count"], 12);
+    }
+
+    #[test]
+    fn tester_key_maps_to_isolated_synthetic_ips() {
+        let ip0 = tester_synthetic_ip(0);
+        let ip1 = tester_synthetic_ip(1);
+        assert_ne!(ip0, ip1);
+        assert_ne!(ip0, LOADTEST_SYNTHETIC_IP);
+        assert_eq!(ip0, IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 1, 1)));
+        assert_eq!(ip1, IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 1, 2)));
     }
 }
