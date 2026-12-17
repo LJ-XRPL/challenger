@@ -105,8 +105,9 @@ fn parse_seed_ed25519(seed_hex: &str) -> Result<(SecretKey, PublicKey, AccountId
 #[must_use]
 pub fn handle_claim_message(handle: &str, address: &str, timestamp: u64) -> Vec<u8> {
     let ts_str = timestamp.to_string();
-    let mut out =
-        Vec::with_capacity(HANDLE_CLAIM_DOMAIN.len() + handle.len() + address.len() + ts_str.len() + 2);
+    let mut out = Vec::with_capacity(
+        HANDLE_CLAIM_DOMAIN.len() + handle.len() + address.len() + ts_str.len() + 2,
+    );
     out.extend_from_slice(HANDLE_CLAIM_DOMAIN);
     out.extend_from_slice(handle.as_bytes());
     out.push(0);
@@ -179,7 +180,8 @@ pub fn verify_handle_claim(
         Ok(h) => h,
         Err(_) => return Ok(false),
     };
-    let pk_raw = hex::decode(pub_key_hex.trim()).map_err(|e| format!("invalid pub_key hex: {e}"))?;
+    let pk_raw =
+        hex::decode(pub_key_hex.trim()).map_err(|e| format!("invalid pub_key hex: {e}"))?;
     let pk_arr: [u8; 33] = pk_raw
         .try_into()
         .map_err(|_| "pub_key must be 33 bytes".to_owned())?;

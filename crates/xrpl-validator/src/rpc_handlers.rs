@@ -175,8 +175,7 @@ impl NodeRuntime {
                     match self.resolve_target_ledger(&params, "validated") {
                         Ok((snap, _, _)) => {
                             tokio::task::spawn_blocking(move || {
-                                let _ =
-                                    reply.send(crate::history_rpc::book_offers(&snap, &params));
+                                let _ = reply.send(crate::history_rpc::book_offers(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -230,39 +229,37 @@ impl NodeRuntime {
                 method,
                 params,
                 reply,
-            } => {
-                match self.resolve_target_ledger(&params, "validated") {
-                    Ok((snap, is_open, validated)) => {
-                        let rules = self
-                            .ledger_mgr
-                            .rules_for_snapshot(&snap)
-                            .unwrap_or_else(|_| self.ledger_mgr.rules());
-                        let fees = self.ledger_mgr.fees();
-                        tokio::task::spawn_blocking(move || {
-                            let view = OpenView::from_maps(
-                                snap.header.clone(),
-                                snap.state_map.clone(),
-                                snap.tx_map.clone(),
-                                rules,
-                                fees,
-                                true,
-                            );
-                            let result = crate::niche_rpc::run_niche_on_view(
-                                &method,
-                                &view,
-                                &snap.header,
-                                is_open,
-                                validated,
-                                &params,
-                            );
-                            let _ = reply.send(result);
-                        });
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                    }
+            } => match self.resolve_target_ledger(&params, "validated") {
+                Ok((snap, is_open, validated)) => {
+                    let rules = self
+                        .ledger_mgr
+                        .rules_for_snapshot(&snap)
+                        .unwrap_or_else(|_| self.ledger_mgr.rules());
+                    let fees = self.ledger_mgr.fees();
+                    tokio::task::spawn_blocking(move || {
+                        let view = OpenView::from_maps(
+                            snap.header.clone(),
+                            snap.state_map.clone(),
+                            snap.tx_map.clone(),
+                            rules,
+                            fees,
+                            true,
+                        );
+                        let result = crate::niche_rpc::run_niche_on_view(
+                            &method,
+                            &view,
+                            &snap.header,
+                            is_open,
+                            validated,
+                            &params,
+                        );
+                        let _ = reply.send(result);
+                    });
                 }
-            }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
             NodeCommand::SubmitMultisigned { params, reply } => {
                 let res = if self.bootstrap.is_some() {
                     Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))

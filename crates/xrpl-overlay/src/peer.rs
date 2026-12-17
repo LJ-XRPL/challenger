@@ -492,8 +492,7 @@ pub(crate) struct TxDedupFilter {
 impl TxDedupFilter {
     pub(crate) fn new(total_capacity: usize) -> Self {
         let shard_cap = (total_capacity / TX_DEDUP_SHARDS).max(2);
-        let shards =
-            std::array::from_fn(|_| std::sync::Mutex::new(RotatingTxMap::new(shard_cap)));
+        let shards = std::array::from_fn(|_| std::sync::Mutex::new(RotatingTxMap::new(shard_cap)));
         Self {
             shards,
             dropped_duplicates: AtomicU64::new(0),
@@ -1108,10 +1107,10 @@ async fn process_buffered_frames(
                 }
             }
             PeerMessage::ProposeSet(prop) if verify_consensus_signatures => {
-                let trusted = trusted_signers
-                    .read()
-                    .ok()
-                    .is_none_or(|g| g.as_ref().is_none_or(|set| set.contains(&prop.node_pub_key)));
+                let trusted = trusted_signers.read().ok().is_none_or(|g| {
+                    g.as_ref()
+                        .is_none_or(|set| set.contains(&prop.node_pub_key))
+                });
                 if !trusted {
                     continue;
                 }

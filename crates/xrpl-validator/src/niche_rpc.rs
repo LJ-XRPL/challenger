@@ -16,10 +16,10 @@ use xrpl_codec::{
 };
 use xrpl_crypto::{AccountId, AccountPublicKey, Hash256, HashPrefix, PublicKey};
 use xrpl_shamap::LedgerHeader;
-use xrpl_tx_engine::flags::{LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_HIGH_NO_RIPPLE, LSF_LOW_NO_RIPPLE};
-use xrpl_tx_engine::{
-    dir_for_each, FeeSettings, Keylet, OpenView, ReadView, Rules,
+use xrpl_tx_engine::flags::{
+    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_HIGH_NO_RIPPLE, LSF_LOW_NO_RIPPLE,
 };
+use xrpl_tx_engine::{dir_for_each, FeeSettings, Keylet, OpenView, ReadView, Rules};
 
 use crate::error::RpcError;
 use crate::ledger_store::open_view_from_bonneville;
@@ -152,45 +152,114 @@ pub(crate) fn version_rpc() -> Value {
 /// Static `server_definitions` RPC (minimal XRPL-compatible codec tables).
 pub(crate) fn server_definitions_rpc() -> Value {
     let ledger_entry_types: serde_json::Map<String, Value> = [
-        ("AccountRoot", 97), ("Amendments", 102), ("AMM", 121), ("Check", 67),
-        ("DepositPreauth", 112), ("DID", 73), ("DirectoryNode", 100), ("Escrow", 117),
-        ("FeeSettings", 115), ("LedgerHashes", 104), ("MPToken", 127), ("MPTokenIssuance", 126),
-        ("NegativeUNL", 78), ("NFTokenOffer", 55), ("NFTokenPage", 80), ("Offer", 111),
-        ("Oracle", 128), ("PayChannel", 120), ("PermissionedDomain", 130), ("RippleState", 114),
-        ("SignerList", 83), ("Ticket", 84), ("Vault", 132),
+        ("AccountRoot", 97),
+        ("Amendments", 102),
+        ("AMM", 121),
+        ("Check", 67),
+        ("DepositPreauth", 112),
+        ("DID", 73),
+        ("DirectoryNode", 100),
+        ("Escrow", 117),
+        ("FeeSettings", 115),
+        ("LedgerHashes", 104),
+        ("MPToken", 127),
+        ("MPTokenIssuance", 126),
+        ("NegativeUNL", 78),
+        ("NFTokenOffer", 55),
+        ("NFTokenPage", 80),
+        ("Offer", 111),
+        ("Oracle", 128),
+        ("PayChannel", 120),
+        ("PermissionedDomain", 130),
+        ("RippleState", 114),
+        ("SignerList", 83),
+        ("Ticket", 84),
+        ("Vault", 132),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), json!(v)))
     .collect();
 
     let tx_types: serde_json::Map<String, Value> = [
-        ("Payment", 0), ("EscrowCreate", 1), ("EscrowFinish", 2), ("AccountSet", 3),
-        ("EscrowCancel", 4), ("SetRegularKey", 5), ("OfferCreate", 7), ("OfferCancel", 8),
-        ("TicketCreate", 10), ("SignerListSet", 12), ("PaymentChannelCreate", 13),
-        ("PaymentChannelFund", 14), ("PaymentChannelClaim", 15), ("CheckCreate", 16),
-        ("CheckCash", 17), ("CheckCancel", 18), ("DepositPreauth", 19), ("TrustSet", 20),
-        ("AccountDelete", 21), ("NFTokenMint", 25), ("NFTokenBurn", 26),
-        ("NFTokenCreateOffer", 27), ("NFTokenCancelOffer", 28), ("NFTokenAcceptOffer", 29),
-        ("Clawback", 30), ("AMMClawback", 31), ("AMMCreate", 35), ("AMMDeposit", 36),
-        ("AMMWithdraw", 37), ("AMMVote", 38), ("AMMBid", 39), ("AMMDelete", 40),
-        ("DIDSet", 49), ("DIDDelete", 50), ("OracleSet", 51), ("OracleDelete", 52),
-        ("MPTokenIssuanceCreate", 54), ("MPTokenIssuanceDestroy", 55),
-        ("MPTokenIssuanceSet", 56), ("MPTokenAuthorize", 57), ("CredentialCreate", 58),
-        ("CredentialAccept", 59), ("CredentialDelete", 60), ("PermissionedDomainSet", 62),
-        ("PermissionedDomainDelete", 63), ("VaultCreate", 65), ("VaultSet", 66),
-        ("VaultDelete", 67), ("VaultDeposit", 68), ("VaultWithdraw", 69),
-        ("VaultClawback", 70), ("Batch", 71),
+        ("Payment", 0),
+        ("EscrowCreate", 1),
+        ("EscrowFinish", 2),
+        ("AccountSet", 3),
+        ("EscrowCancel", 4),
+        ("SetRegularKey", 5),
+        ("OfferCreate", 7),
+        ("OfferCancel", 8),
+        ("TicketCreate", 10),
+        ("SignerListSet", 12),
+        ("PaymentChannelCreate", 13),
+        ("PaymentChannelFund", 14),
+        ("PaymentChannelClaim", 15),
+        ("CheckCreate", 16),
+        ("CheckCash", 17),
+        ("CheckCancel", 18),
+        ("DepositPreauth", 19),
+        ("TrustSet", 20),
+        ("AccountDelete", 21),
+        ("NFTokenMint", 25),
+        ("NFTokenBurn", 26),
+        ("NFTokenCreateOffer", 27),
+        ("NFTokenCancelOffer", 28),
+        ("NFTokenAcceptOffer", 29),
+        ("Clawback", 30),
+        ("AMMClawback", 31),
+        ("AMMCreate", 35),
+        ("AMMDeposit", 36),
+        ("AMMWithdraw", 37),
+        ("AMMVote", 38),
+        ("AMMBid", 39),
+        ("AMMDelete", 40),
+        ("DIDSet", 49),
+        ("DIDDelete", 50),
+        ("OracleSet", 51),
+        ("OracleDelete", 52),
+        ("MPTokenIssuanceCreate", 54),
+        ("MPTokenIssuanceDestroy", 55),
+        ("MPTokenIssuanceSet", 56),
+        ("MPTokenAuthorize", 57),
+        ("CredentialCreate", 58),
+        ("CredentialAccept", 59),
+        ("CredentialDelete", 60),
+        ("PermissionedDomainSet", 62),
+        ("PermissionedDomainDelete", 63),
+        ("VaultCreate", 65),
+        ("VaultSet", 66),
+        ("VaultDelete", 67),
+        ("VaultDeposit", 68),
+        ("VaultWithdraw", 69),
+        ("VaultClawback", 70),
+        ("Batch", 71),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), json!(v)))
     .collect();
 
     let types: serde_json::Map<String, Value> = [
-        ("Int16", 1), ("Int32", 2), ("Int64", 3), ("Hash128", 4), ("Hash256", 5),
-        ("Amount", 6), ("Blob", 7), ("AccountID", 8), ("STObject", 14), ("STArray", 15),
-        ("UInt8", 16), ("Hash160", 17), ("PathSet", 18), ("Vector256", 19), ("UInt96", 20),
-        ("UInt192", 21), ("UInt384", 22), ("UInt512", 23), ("Issue", 24),
-        ("XChainBridge", 25), ("Currency", 26),
+        ("Int16", 1),
+        ("Int32", 2),
+        ("Int64", 3),
+        ("Hash128", 4),
+        ("Hash256", 5),
+        ("Amount", 6),
+        ("Blob", 7),
+        ("AccountID", 8),
+        ("STObject", 14),
+        ("STArray", 15),
+        ("UInt8", 16),
+        ("Hash160", 17),
+        ("PathSet", 18),
+        ("Vector256", 19),
+        ("UInt96", 20),
+        ("UInt192", 21),
+        ("UInt384", 22),
+        ("UInt512", 23),
+        ("Issue", 24),
+        ("XChainBridge", 25),
+        ("Currency", 26),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), json!(v)))
@@ -226,8 +295,7 @@ fn parse_account_field(params: &Value, field: &str) -> Result<AccountId, RpcErro
         .get(field)
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params(format!("Missing field '{field}'.")))?;
-    AccountId::from_base58(s)
-        .map_err(|_| RpcError::act_malformed(format!("Malformed '{field}'.")))
+    AccountId::from_base58(s).map_err(|_| RpcError::act_malformed(format!("Malformed '{field}'.")))
 }
 
 fn parse_hash256_field(params: &Value, field: &str) -> Result<Hash256, RpcError> {
@@ -282,9 +350,9 @@ fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
             .flatten()
             .ok_or_else(|| RpcError::act_not_found("AMM entry not found."))?
     } else {
-        let a1 = params
-            .get("asset")
-            .ok_or_else(|| RpcError::invalid_params("Specify 'amm_account' or 'asset' and 'asset2'."))?;
+        let a1 = params.get("asset").ok_or_else(|| {
+            RpcError::invalid_params("Specify 'amm_account' or 'asset' and 'asset2'.")
+        })?;
         let a2 = params
             .get("asset2")
             .ok_or_else(|| RpcError::invalid_params("Missing field 'asset2'."))?;
@@ -459,12 +527,16 @@ fn amm_pool_balance(view: &OpenView, amm_acct: AccountId, issue: Issue) -> Value
             amount_to_json(&amt)
         }
         Issue::Iou { currency, issuer } => {
-            if let Ok(Some(line)) = view.read(&Keylet::ripple_state(&amm_acct, &issuer, &currency)) {
+            if let Ok(Some(line)) = view.read(&Keylet::ripple_state(&amm_acct, &issuer, &currency))
+            {
                 if let (Some(low_lim), Some(bal)) = (
                     line.get_amount(&sf::LOW_LIMIT),
                     line.get_amount(&sf::BALANCE),
                 ) {
-                    if let Issue::Iou { issuer: low_acct, .. } = low_lim.issue() {
+                    if let Issue::Iou {
+                        issuer: low_acct, ..
+                    } = low_lim.issue()
+                    {
                         let signed = if low_acct == amm_acct { bal } else { bal.neg() };
                         let mut j = amount_to_json(&signed);
                         if let Some(m) = j.as_object_mut() {
@@ -495,7 +567,12 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
         .unwrap_or(200)
         .min(MAX_SCAN_ENTRIES as u64) as usize;
 
-    if view.read(&Keylet::account(&account)).ok().flatten().is_none() {
+    if view
+        .read(&Keylet::account(&account))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err(RpcError::act_not_found("Account not found."));
     }
 
@@ -512,7 +589,10 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
                 ch.insert("channel_id".to_owned(), Value::String(key.to_string()));
                 ch.insert("account".to_owned(), Value::String(account.to_base58()));
                 if let Some(d) = dst {
-                    ch.insert("destination_account".to_owned(), Value::String(d.to_base58()));
+                    ch.insert(
+                        "destination_account".to_owned(),
+                        Value::String(d.to_base58()),
+                    );
                 }
                 if let Some(amt) = sle.get_amount(&sf::AMOUNT) {
                     ch.insert("amount".to_owned(), amount_to_json(&amt));
@@ -521,7 +601,10 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
                     ch.insert("balance".to_owned(), amount_to_json(&bal));
                 }
                 if let Some(pk) = sle.get_vl(&sf::PUBLIC_KEY) {
-                    ch.insert("public_key_hex".to_owned(), Value::String(hex::encode_upper(pk)));
+                    ch.insert(
+                        "public_key_hex".to_owned(),
+                        Value::String(hex::encode_upper(pk)),
+                    );
                 }
                 if let Some(sd) = sle.get_u32(&sf::SETTLE_DELAY) {
                     ch.insert("settle_delay".to_owned(), json!(sd));
@@ -553,7 +636,12 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
 
 fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
-    if view.read(&Keylet::account(&account)).ok().flatten().is_none() {
+    if view
+        .read(&Keylet::account(&account))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err(RpcError::act_not_found("Account not found."));
     }
     let limit = params
@@ -593,8 +681,12 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
                 sle.get_amount(&sf::BALANCE),
             ) {
                 if let (
-                    Issue::Iou { issuer: low_acct, .. },
-                    Issue::Iou { issuer: high_acct, .. },
+                    Issue::Iou {
+                        issuer: low_acct, ..
+                    },
+                    Issue::Iou {
+                        issuer: high_acct, ..
+                    },
                     Some(cur),
                 ) = (low_lim.issue(), high_lim.issue(), bal.currency())
                 {
@@ -643,7 +735,12 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_u64)
         .unwrap_or(200)
         .min(MAX_SCAN_ENTRIES as u64) as usize;
-    if view.read(&Keylet::account(&account)).ok().flatten().is_none() {
+    if view
+        .read(&Keylet::account(&account))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err(RpcError::act_not_found("Account not found."));
     }
 
@@ -654,8 +751,14 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         }
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::Offer as u16) {
             let mut o = serde_json::Map::new();
-            o.insert("flags".to_owned(), json!(sle.get_u32(&sf::FLAGS).unwrap_or(0)));
-            o.insert("seq".to_owned(), json!(sle.get_u32(&sf::SEQUENCE).unwrap_or(0)));
+            o.insert(
+                "flags".to_owned(),
+                json!(sle.get_u32(&sf::FLAGS).unwrap_or(0)),
+            );
+            o.insert(
+                "seq".to_owned(),
+                json!(sle.get_u32(&sf::SEQUENCE).unwrap_or(0)),
+            );
             if let Some(tg) = sle.get_amount(&sf::TAKER_GETS) {
                 o.insert("taker_gets".to_owned(), amount_to_json(&tg));
             }
@@ -684,7 +787,12 @@ fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_u64)
         .unwrap_or(100)
         .min(MAX_SCAN_ENTRIES as u64) as usize;
-    if view.read(&Keylet::account(&account)).ok().flatten().is_none() {
+    if view
+        .read(&Keylet::account(&account))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err(RpcError::act_not_found("Account not found."));
     }
 
@@ -726,7 +834,8 @@ fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
                         let issuer = AccountId::from_slice(&b[4..24]).ok();
                         let scrambled_taxon = u32::from_be_bytes([b[24], b[25], b[26], b[27]]);
                         let serial = u32::from_be_bytes([b[28], b[29], b[30], b[31]]);
-                        let taxon = scrambled_taxon ^ ((384160001u32.wrapping_mul(serial)).wrapping_add(2459));
+                        let taxon = scrambled_taxon
+                            ^ ((384160001u32.wrapping_mul(serial)).wrapping_add(2459));
                         let mut obj = serde_json::Map::new();
                         obj.insert("NFTokenID".to_owned(), Value::String(id.to_string()));
                         obj.insert("Flags".to_owned(), json!(flags));
@@ -754,7 +863,12 @@ fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
 
 fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
-    if view.read(&Keylet::account(&account)).ok().flatten().is_none() {
+    if view
+        .read(&Keylet::account(&account))
+        .ok()
+        .flatten()
+        .is_none()
+    {
         return Err(RpcError::act_not_found("Account not found."));
     }
 
@@ -792,8 +906,12 @@ fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
                 sle.get_amount(&sf::BALANCE),
             ) {
                 if let (
-                    Issue::Iou { issuer: low_acct, .. },
-                    Issue::Iou { issuer: high_acct, .. },
+                    Issue::Iou {
+                        issuer: low_acct, ..
+                    },
+                    Issue::Iou {
+                        issuer: high_acct, ..
+                    },
                     Some(cur),
                 ) = (low_lim.issue(), high_lim.issue(), bal.currency())
                 {
@@ -943,8 +1061,12 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
                 sle.get_amount(&sf::BALANCE),
             ) {
                 if let (
-                    Issue::Iou { issuer: low_acct, .. },
-                    Issue::Iou { issuer: high_acct, .. },
+                    Issue::Iou {
+                        issuer: low_acct, ..
+                    },
+                    Issue::Iou {
+                        issuer: high_acct, ..
+                    },
                     Some(cur),
                 ) = (low_lim.issue(), high_lim.issue(), bal.currency())
                 {
@@ -1003,7 +1125,10 @@ fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Result<Value, Rp
         if let Some(amt) = sle.get_amount(&sf::AMOUNT) {
             o.insert("amount".to_owned(), amount_to_json(&amt));
         }
-        o.insert("flags".to_owned(), json!(sle.get_u32(&sf::FLAGS).unwrap_or(0)));
+        o.insert(
+            "flags".to_owned(),
+            json!(sle.get_u32(&sf::FLAGS).unwrap_or(0)),
+        );
         o.insert("nft_offer_index".to_owned(), Value::String(key.to_string()));
         if let Some(owner) = sle.get_account(&sf::OWNER) {
             o.insert("owner".to_owned(), Value::String(owner.to_base58()));
@@ -1037,7 +1162,9 @@ fn vault_info(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
             .get("seq")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| RpcError::invalid_params("Missing 'vault_id' or ('owner' and 'seq')."))?;
+            .ok_or_else(|| {
+                RpcError::invalid_params("Missing 'vault_id' or ('owner' and 'seq').")
+            })?;
         Keylet::vault(&owner, seq)
     };
 
@@ -1422,7 +1549,10 @@ mod tests {
         for acct in [alice, bob] {
             let sle = create_account_root(acct, 100_000_000, 1).unwrap();
             state_map
-                .put(*Keylet::account(&acct).key.as_bytes(), serialize(&sle).unwrap())
+                .put(
+                    *Keylet::account(&acct).key.as_bytes(),
+                    serialize(&sle).unwrap(),
+                )
                 .unwrap();
         }
         let header = LedgerHeader {
@@ -1528,7 +1658,7 @@ mod tests {
                 sf::PRICE_DATA_SERIES,
                 xrpl_codec::STArray(vec![(sf::PRICE_DATA, pd)]),
             )
-                .unwrap();
+            .unwrap();
             (Keylet::oracle(&acct, doc_id), serialize(&sle).unwrap())
         };
 

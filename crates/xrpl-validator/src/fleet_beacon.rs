@@ -238,8 +238,8 @@ pub async fn send_beacon(url: &str, body: &[u8]) -> Result<u16, String> {
             .map_err(|e| format!("connect failed: {e}"))?;
         let mut resp_buf = [0u8; 256];
         let n = if https {
-            let mut builder = SslConnector::builder(SslMethod::tls())
-                .map_err(|e| format!("ssl builder: {e}"))?;
+            let mut builder =
+                SslConnector::builder(SslMethod::tls()).map_err(|e| format!("ssl builder: {e}"))?;
             for ca_path in [
                 "/etc/ssl/certs/ca-certificates.crt",
                 "/etc/pki/tls/certs/ca-bundle.crt",

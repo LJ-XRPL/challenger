@@ -15,10 +15,10 @@ use xrpl_overlay::messages::{TMLedgerData, TMLedgerInfoType, TMLedgerType, TMRep
 use xrpl_overlay::{OverlayHandle, PeerId, TMGetLedger};
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 
+pub(crate) use self::coordinator::{detect_total_ram_gib, FetchEvent, FinishedFetch};
 use self::coordinator::{
     AskBatch, BeginFetch, Command, FetchHandle, FetchOptions, MapKind, ReplyJob,
 };
-pub(crate) use self::coordinator::{detect_total_ram_gib, FetchEvent, FinishedFetch};
 use self::peer_model::{PeerContext, PeerDecisionModel};
 use crate::error::ValidatorError;
 use crate::ledger_store::LedgerManager;
@@ -1289,7 +1289,8 @@ impl SyncEngine {
                             "ignoring LiBase response with mismatched ledger_seq"
                         );
                         self.stalled_peers.insert(peer_id, now_ms);
-                        self.peer_model.record_reply(peer_id, 100, 0, 1, true, false);
+                        self.peer_model
+                            .record_reply(peer_id, 100, 0, 1, true, false);
                         self.send_base_request(hash, now_ms, overlay).await;
                         return Ok(None);
                     }
@@ -2467,8 +2468,7 @@ impl SyncEngine {
             return;
         };
 
-        let mut free_peers =
-            self.ordered_free_peers(&peers, Some(seq), false, is_backfill, now_ms);
+        let mut free_peers = self.ordered_free_peers(&peers, Some(seq), false, is_backfill, now_ms);
         if let Some(pruned) = self.no_ledger_peers.get(&acq) {
             if free_peers.iter().any(|p| !pruned.contains(p)) {
                 free_peers.retain(|p| !pruned.contains(p));
@@ -3646,7 +3646,8 @@ mod tests {
             is_backfill: false,
             stalled: false,
         };
-        sync.peer_model.record_reply(fast_peer, 40, 16, 0, false, false);
+        sync.peer_model
+            .record_reply(fast_peer, 40, 16, 0, false, false);
         assert!(sync.peer_model.score(fast_peer, ctx) > sync.peer_model.score(slow_peer, ctx));
     }
 

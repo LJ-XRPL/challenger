@@ -1641,7 +1641,7 @@ impl LedgerManager {
         let atomic_seq = self
             .store_metrics
             .bonneville_latest_seq
-            .load(Ordering::Relaxed) as u32;
+            .load(Ordering::Relaxed);
         let tip_seq = if atomic_seq > 0 {
             atomic_seq
         } else {
@@ -3357,8 +3357,7 @@ impl CloseLedgerJob {
                 }
             }
             let retried_txs: Vec<Hash256> = remaining.into_iter().map(|otx| otx.tx_id).collect();
-            let tx_exec_ms =
-                u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let tx_exec_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             store_metrics
                 .close_last_tx_exec_ms
                 .store(tx_exec_ms, Ordering::Relaxed);
@@ -6037,7 +6036,7 @@ mod tests {
             .try_get(Keylet::account(&first).key.as_bytes())
             .expect("lookup genesis account")
             .expect("genesis account root must exist");
-        let sle = STObject::from_bytes(&raw).expect("decode genesis account SLE");
+        let sle = STObject::from_bytes(raw).expect("decode genesis account SLE");
         assert_eq!(sle.get_account(&sf::ACCOUNT), Some(first));
         assert_eq!(
             sle.get_amount(&sf::BALANCE),
@@ -6107,9 +6106,9 @@ mod tests {
             assert_eq!(hdr.ledger_seq, seq);
             assert_eq!(hdr.hash256(), expected_hash);
 
-            let (state_hdr, state_snap) = mgr
-                .state_snapshot_for_seq(seq)
-                .unwrap_or_else(|| panic!("retained seq {seq} Bonneville snapshot must be readable"));
+            let (state_hdr, state_snap) = mgr.state_snapshot_for_seq(seq).unwrap_or_else(|| {
+                panic!("retained seq {seq} Bonneville snapshot must be readable")
+            });
             assert_eq!(state_hdr.hash256(), expected_hash);
             assert!(state_snap
                 .get(&Keylet::account(&genesis_account_id()).key.0)

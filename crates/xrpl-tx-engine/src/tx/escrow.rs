@@ -885,11 +885,15 @@ const K_MAX_WASM_DATA_LENGTH: usize = 1024;
 fn read_wasm_fees(view: &dyn ReadView) -> Result<(u32, u32, u32), TER> {
     match view.read(&Keylet::fees()) {
         Ok(Some(fee_sle)) => Ok((
-            fee_sle.get_u32(&sf::GAS_LIMIT).unwrap_or(K_DEFAULT_GAS_LIMIT),
+            fee_sle
+                .get_u32(&sf::GAS_LIMIT)
+                .unwrap_or(K_DEFAULT_GAS_LIMIT),
             fee_sle
                 .get_u32(&sf::BYTECODE_SIZE_LIMIT)
                 .unwrap_or(K_DEFAULT_BYTECODE_SIZE_LIMIT),
-            fee_sle.get_u32(&sf::GAS_PRICE).unwrap_or(K_DEFAULT_GAS_PRICE),
+            fee_sle
+                .get_u32(&sf::GAS_PRICE)
+                .unwrap_or(K_DEFAULT_GAS_PRICE),
         )),
         Ok(None) => Ok((
             K_DEFAULT_GAS_LIMIT,
@@ -966,8 +970,7 @@ impl Transactor for EscrowCreate {
             }
         }
         if let Some(code) = tx.get_vl(&sf::BYTECODE) {
-            if code.is_empty()
-                || code.len() > crate::tx::pseudo::K_MAX_BYTECODE_SIZE_LIMIT as usize
+            if code.is_empty() || code.len() > crate::tx::pseudo::K_MAX_BYTECODE_SIZE_LIMIT as usize
             {
                 return TER::TemMalformed;
             }
@@ -1320,8 +1323,11 @@ impl Transactor for EscrowFinish {
                 .saturating_mul(32u64.saturating_add((fb.len() as u64) / 16))
         });
         let gas_extra = ctx.tx.get_u32(&sf::GAS).map_or(0u64, |allowance| {
-            let (_, _, gas_price) =
-                read_wasm_fees(ctx.view).unwrap_or((K_DEFAULT_GAS_LIMIT, K_DEFAULT_BYTECODE_SIZE_LIMIT, K_DEFAULT_GAS_PRICE));
+            let (_, _, gas_price) = read_wasm_fees(ctx.view).unwrap_or((
+                K_DEFAULT_GAS_LIMIT,
+                K_DEFAULT_BYTECODE_SIZE_LIMIT,
+                K_DEFAULT_GAS_PRICE,
+            ));
             (u64::from(allowance)
                 .saturating_mul(u64::from(gas_price))
                 .saturating_add(MICRO_DROPS_PER_DROP - 1))
@@ -2398,8 +2404,13 @@ mod tests {
                 .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
                 .unwrap();
             no_cancel.set_u32(sf::FINISH_AFTER, 20).unwrap();
-            no_cancel.set_vl(sf::BYTECODE, vec![0x00, 0x61, 0x73, 0x6d]).unwrap();
-            assert_eq!(run(&mut v, no_cancel, &alice_pk, &alice_sk), TER::TemBadExpiration);
+            no_cancel
+                .set_vl(sf::BYTECODE, vec![0x00, 0x61, 0x73, 0x6d])
+                .unwrap();
+            assert_eq!(
+                run(&mut v, no_cancel, &alice_pk, &alice_sk),
+                TER::TemBadExpiration
+            );
 
             // Create a SmartEscrow with stored bytecode, CancelAfter, and Data.
             let mut create = tx_base(TransactionType::EscrowCreate, alice, 1);
@@ -2409,7 +2420,9 @@ mod tests {
                 .unwrap();
             create.set_u32(sf::FINISH_AFTER, 20).unwrap();
             create.set_u32(sf::CANCEL_AFTER, 100).unwrap();
-            create.set_vl(sf::BYTECODE, vec![0x00, 0x61, 0x73, 0x6d]).unwrap();
+            create
+                .set_vl(sf::BYTECODE, vec![0x00, 0x61, 0x73, 0x6d])
+                .unwrap();
             create.set_vl(sf::DATA, vec![0x01, 0x02]).unwrap();
             assert_eq!(run(&mut v, create, &alice_pk, &alice_sk), TER::TesSuccess);
 
@@ -2433,7 +2446,8 @@ mod tests {
             fin.set_account(sf::OWNER, alice).unwrap();
             fin.set_u32(sf::OFFER_SEQUENCE, 1).unwrap();
             fin.set_u32(sf::GAS, 10_000).unwrap();
-            fin.set_amount(sf::FEE, STAmount::xrp(20_000).unwrap()).unwrap();
+            fin.set_amount(sf::FEE, STAmount::xrp(20_000).unwrap())
+                .unwrap();
             assert_eq!(run(&mut v, fin, &bob_pk, &bob_sk), TER::TecFailedProcessing);
 
             // Escrow must still exist and bob's balance must only have decreased by the fee.
@@ -2565,7 +2579,9 @@ mod tests {
             cred_sle
                 .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Credential.as_u16())
                 .unwrap();
-            cred_sle.set_u32(sf::FLAGS, crate::flags::LSF_ACCEPTED).unwrap();
+            cred_sle
+                .set_u32(sf::FLAGS, crate::flags::LSF_ACCEPTED)
+                .unwrap();
             cred_sle.set_account(sf::SUBJECT, alice).unwrap();
             cred_sle.set_account(sf::ISSUER, issuer).unwrap();
             cred_sle.set_vl(sf::CREDENTIAL_TYPE, cred_type).unwrap();
@@ -2576,7 +2592,8 @@ mod tests {
             let mut fin = tx_base(TransactionType::EscrowFinish, carol, 1);
             fin.set_account(sf::OWNER, alice).unwrap();
             fin.set_u32(sf::OFFER_SEQUENCE, 1).unwrap();
-            fin.set_vector256(sf::CREDENTIAL_IDS, vec![cred_k.key]).unwrap();
+            fin.set_vector256(sf::CREDENTIAL_IDS, vec![cred_k.key])
+                .unwrap();
             assert_eq!(
                 run(&mut v, fin, &carol_pk, &carol_sk),
                 TER::TecBadCredentials

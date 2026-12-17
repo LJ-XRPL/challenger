@@ -80,9 +80,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, ValidatorError> {
                     .ok_or_else(|| ValidatorError::Config("--db <DIR> is required".to_owned()))?,
             );
             let expected_hash_opt = flag_val(&args[1..], "--expected-hash");
-            let allow_unverified = args[1..]
-                .iter()
-                .any(|a| a == "--allow-unverified-snapshot");
+            let allow_unverified = args[1..].iter().any(|a| a == "--allow-unverified-snapshot");
             let expected_hash = match expected_hash_opt {
                 Some(raw) => Some(raw.parse::<xrpl_crypto::Hash256>().map_err(|_| {
                     ValidatorError::Config(format!("invalid --expected-hash `{raw}`"))

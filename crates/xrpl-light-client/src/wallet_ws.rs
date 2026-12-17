@@ -277,7 +277,9 @@ fn parse_strict_host_authority(raw: &str) -> Option<&str> {
         || raw.contains('@')
         || raw.contains('/')
         || raw.contains('\\')
-        || raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return None;
     }
@@ -327,7 +329,9 @@ fn is_allowed_wallet_origin(origin: &str) -> bool {
         if let Some(rest) = o.strip_prefix(scheme) {
             return !rest.is_empty()
                 && !rest.contains('@')
-                && !rest.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+                && !rest
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
         }
     }
     for prefix in ["http://", "https://"] {
@@ -768,7 +772,8 @@ pub(crate) async fn get_cached_fee_settings(state: &Arc<ClientState>) -> (u64, u
         }
     }
 
-    let (base_fee, reserve_base, reserve_inc, verified) = fetch_verified_fee_settings_live(state).await;
+    let (base_fee, reserve_base, reserve_inc, verified) =
+        fetch_verified_fee_settings_live(state).await;
     if verified {
         *state.fee_cache.write().await = Some(CachedFeeSettings {
             base_fee,
@@ -852,9 +857,10 @@ async fn fetch_verified_fee_settings_live(state: &Arc<ClientState>) -> (u64, u64
         );
     };
 
-    let base_fee = parse_fee_field(&node, "BaseFeeDrops", "BaseFee").unwrap_or(DEFAULT_BASE_FEE_DROPS);
-    let reserve_base =
-        parse_fee_field(&node, "ReserveBaseDrops", "ReserveBase").unwrap_or(DEFAULT_RESERVE_BASE_DROPS);
+    let base_fee =
+        parse_fee_field(&node, "BaseFeeDrops", "BaseFee").unwrap_or(DEFAULT_BASE_FEE_DROPS);
+    let reserve_base = parse_fee_field(&node, "ReserveBaseDrops", "ReserveBase")
+        .unwrap_or(DEFAULT_RESERVE_BASE_DROPS);
     let reserve_inc = parse_fee_field(&node, "ReserveIncrementDrops", "ReserveIncrement")
         .unwrap_or(DEFAULT_RESERVE_INC_DROPS);
 
@@ -1091,25 +1097,23 @@ async fn fetch_verified_owner_objects(
     param: &Value,
     limit: usize,
 ) -> Result<(u32, String, String, Vec<Value>, bool), Value> {
-    let _walk_permit = tokio::time::timeout(
-        Duration::from_secs(2),
-        state.account_objects_sem.acquire(),
-    )
-    .await
-    .map_err(|_| {
-        json!({
-            "status": "error",
-            "error": "tooBusy",
-            "error_message": "too many concurrent account_objects / account_lines requests",
-        })
-    })?
-    .map_err(|_| {
-        json!({
-            "status": "error",
-            "error": "internal",
-            "error_message": "concurrency limiter closed",
-        })
-    })?;
+    let _walk_permit =
+        tokio::time::timeout(Duration::from_secs(2), state.account_objects_sem.acquire())
+            .await
+            .map_err(|_| {
+                json!({
+                    "status": "error",
+                    "error": "tooBusy",
+                    "error_message": "too many concurrent account_objects / account_lines requests",
+                })
+            })?
+            .map_err(|_| {
+                json!({
+                    "status": "error",
+                    "error": "internal",
+                    "error_message": "concurrency limiter closed",
+                })
+            })?;
 
     let account_id = AccountId::from_base58(account.trim()).map_err(|e| {
         json!({
@@ -1128,19 +1132,14 @@ async fn fetch_verified_owner_objects(
 
     let target_hash = {
         let v = state.verifier.read().await;
-        resolve_state_target_ledger(
-            &v,
-            selector,
-            unix_now_secs(),
-            state.config.max_tip_age_secs,
-        )
-        .map_err(|_| {
-            json!({
-                "status": "error",
-                "error": "lgrNotFound",
-                "error_message": "target quorum-validated ledger not available",
-            })
-        })?
+        resolve_state_target_ledger(&v, selector, unix_now_secs(), state.config.max_tip_age_secs)
+            .map_err(|_| {
+                json!({
+                    "status": "error",
+                    "error": "lgrNotFound",
+                    "error_message": "target quorum-validated ledger not available",
+                })
+            })?
     };
 
     let (ledger_seq, ledger_hash_hex, account_hash_hex) = {
@@ -1243,25 +1242,23 @@ async fn fetch_verified_owner_objects(
         for &obj_key in chunk {
             let st = Arc::clone(state);
             set.spawn(async move {
-                let _proof_permit = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    st.object_proof_sem.acquire(),
-                )
-                .await
-                .map_err(|_| {
-                    json!({
-                        "status": "error",
-                        "error": "tooBusy",
-                        "error_message": "SHAMap proof pipeline busy",
-                    })
-                })?
-                .map_err(|_| {
-                    json!({
-                        "status": "error",
-                        "error": "internal",
-                        "error_message": "proof limiter closed",
-                    })
-                })?;
+                let _proof_permit =
+                    tokio::time::timeout(Duration::from_secs(3), st.object_proof_sem.acquire())
+                        .await
+                        .map_err(|_| {
+                            json!({
+                                "status": "error",
+                                "error": "tooBusy",
+                                "error_message": "SHAMap proof pipeline busy",
+                            })
+                        })?
+                        .map_err(|_| {
+                            json!({
+                                "status": "error",
+                                "error": "internal",
+                                "error_message": "proof limiter closed",
+                            })
+                        })?;
 
                 let proof = fetch_verified_proof_from_peers(
                     &st,
@@ -1481,11 +1478,21 @@ pub(crate) fn ripple_state_to_account_line(node: &Value, queried_account: &str) 
     ) = if is_low {
         (
             high_issuer,
-            low_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
-            high_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
+            low_limit
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("0"),
+            high_limit
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("0"),
             raw_balance.to_owned(),
-            node.get("LowQualityIn").and_then(Value::as_u64).unwrap_or(0),
-            node.get("LowQualityOut").and_then(Value::as_u64).unwrap_or(0),
+            node.get("LowQualityIn")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            node.get("LowQualityOut")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             (flags & LSF_LOW_NO_RIPPLE) != 0,
             (flags & LSF_HIGH_NO_RIPPLE) != 0,
             (flags & LSF_LOW_FREEZE) != 0,
@@ -1496,11 +1503,21 @@ pub(crate) fn ripple_state_to_account_line(node: &Value, queried_account: &str) 
     } else {
         (
             low_issuer,
-            high_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
-            low_limit.get("value").and_then(Value::as_str).unwrap_or("0"),
+            high_limit
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("0"),
+            low_limit
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("0"),
             negate_decimal_string(raw_balance),
-            node.get("HighQualityIn").and_then(Value::as_u64).unwrap_or(0),
-            node.get("HighQualityOut").and_then(Value::as_u64).unwrap_or(0),
+            node.get("HighQualityIn")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            node.get("HighQualityOut")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             (flags & LSF_HIGH_NO_RIPPLE) != 0,
             (flags & LSF_LOW_NO_RIPPLE) != 0,
             (flags & LSF_HIGH_FREEZE) != 0,
@@ -1605,7 +1622,10 @@ mod tests {
 
         // Userinfo / bracket smuggling in Host -> rejected even with allow_any_origin
         let mut smuggle = HeaderMap::new();
-        smuggle.insert(header::HOST, HeaderValue::from_static("localhost:80@evil.com"));
+        smuggle.insert(
+            header::HOST,
+            HeaderValue::from_static("localhost:80@evil.com"),
+        );
         assert!(validate_wallet_ws_headers(&smuggle, listen, false, false).is_err());
         assert!(validate_wallet_ws_headers(&smuggle, listen, true, false).is_err());
 
@@ -1740,10 +1760,7 @@ mod tests {
     #[test]
     fn parse_args_supports_wallet_ws_flags() {
         let cfg1 = crate::parse_args_from(["--wallet-ws"]).unwrap();
-        assert_eq!(
-            cfg1.wallet_ws,
-            Some("127.0.0.1:6006".parse().unwrap())
-        );
+        assert_eq!(cfg1.wallet_ws, Some("127.0.0.1:6006".parse().unwrap()));
         assert!(!cfg1.wallet_ws_allow_any_origin);
 
         let cfg2 = crate::parse_args_from([
@@ -1752,17 +1769,11 @@ mod tests {
             "--wallet-ws-allow-any-origin",
         ])
         .unwrap();
-        assert_eq!(
-            cfg2.wallet_ws,
-            Some("127.0.0.1:7070".parse().unwrap())
-        );
+        assert_eq!(cfg2.wallet_ws, Some("127.0.0.1:7070".parse().unwrap()));
         assert!(cfg2.wallet_ws_allow_any_origin);
 
         let cfg3 = crate::parse_args_from(["--wallet-ws", "--no-tui"]).unwrap();
-        assert_eq!(
-            cfg3.wallet_ws,
-            Some("127.0.0.1:6006".parse().unwrap())
-        );
+        assert_eq!(cfg3.wallet_ws, Some("127.0.0.1:6006".parse().unwrap()));
         assert_eq!(cfg3.tui, Some(false));
     }
 

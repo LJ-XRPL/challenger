@@ -667,8 +667,7 @@ impl FlatState {
         seqs.iter()
             .map(|&seq| {
                 let v = self.version(seq)?;
-                let (arena, segments) =
-                    shared.get_or_insert_with(|| self.snapshot_components());
+                let (arena, segments) = shared.get_or_insert_with(|| self.snapshot_components());
                 Some(Arc::new(StateSnapshot {
                     seq: v.seq,
                     root: v.root,
@@ -2760,7 +2759,10 @@ mod tests {
 
         // Bad header root must roll back cleanly without advancing latest_seq.
         let bad = st.apply_ledger_with_header(2, &changes, |_| make_header(2, [0xFF; 32]));
-        assert!(matches!(bad, Err(FlatStateError::RootMismatch { seq: 2, .. })));
+        assert!(matches!(
+            bad,
+            Err(FlatStateError::RootMismatch { seq: 2, .. })
+        ));
         assert_eq!(st.latest_seq(), 1);
         assert_eq!(st.get(&k1).unwrap().as_deref(), Some(&[0xAA; 32][..]));
         assert_eq!(st.get(&k2).unwrap(), None);

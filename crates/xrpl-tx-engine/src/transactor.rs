@@ -1680,14 +1680,8 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
                 tx_id,
             });
         }
-        let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
-            &mut sandbox,
-            &acct,
-            tx,
-            tx_id,
-            requested_fee,
-            false,
-        )?;
+        let (_, reset_fee) =
+            consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee, false)?;
         fee_charged = reset_fee;
 
         // Match `rippled::Transactor::removeUnfundedOffers` (`Transactor.cpp:1332-1346`):
@@ -1740,14 +1734,8 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
                 tx_id,
             });
         }
-        let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
-            &mut sandbox,
-            &acct,
-            tx,
-            tx_id,
-            requested_fee,
-            false,
-        )?;
+        let (_, reset_fee) =
+            consume_seq_proxy_and_pay_fee(&mut sandbox, &acct, tx, tx_id, requested_fee, false)?;
         fee_charged = reset_fee;
         result = enforce_invariants(
             &sandbox,
@@ -1774,8 +1762,14 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     }
 
     let commit = sandbox.into_commit();
-    match commit.apply_to_open_view_with_bytes(open_view, tx, tx_id, raw_tx, result, parent_batch_id)
-    {
+    match commit.apply_to_open_view_with_bytes(
+        open_view,
+        tx,
+        tx_id,
+        raw_tx,
+        result,
+        parent_batch_id,
+    ) {
         Ok(apply_result) => Ok(apply_result),
         // Match `rippled::Transactor::operator()` (`Transactor.cpp:1872-1897`):
         // When serialized metadata exceeds `MAX_VL_LEN` (918,744 bytes), `open_view` was left
@@ -1899,7 +1893,7 @@ mod tests {
         let (open_view, tx, acct) = make_setup();
         // Closed-ledger view (without ENFORCE_INVARIANTS so synthetic objects reach metadata VL
         // encoding directly) so `build_metadata` -> `write_vl` hits `VlLengthTooLarge`.
-        let mut view = OpenView::genesis(Rules::default(), open_view.fees().clone(), false);
+        let mut view = OpenView::genesis(Rules::default(), *open_view.fees(), false);
         let sle = create_account_root(acct, 100_000_000, 1).unwrap();
         view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
         view.header_mut().drops = 100_000_000;
@@ -1907,9 +1901,15 @@ mod tests {
 
         let drops_before = view.header().drops;
 
-        let res =
-            apply_with_transactor(&OversizeMetaTx, &mut view, &tx, ApplyFlags::NONE, None, None)
-                .expect("oversized metadata must reset to tecOVERSIZE, not Err");
+        let res = apply_with_transactor(
+            &OversizeMetaTx,
+            &mut view,
+            &tx,
+            ApplyFlags::NONE,
+            None,
+            None,
+        )
+        .expect("oversized metadata must reset to tecOVERSIZE, not Err");
         assert_eq!(res.ter, TER::TecOversize);
         assert!(res.applied);
         assert!(res.meta.is_some());
@@ -1921,7 +1921,10 @@ mod tests {
         assert_eq!(after.get_u32(&sf::SEQUENCE), Some(2));
         let mut synthetic_key = [0u8; 32];
         synthetic_key[31] = 0xEE;
-        assert!(view.read(&Keylet::unchecked(Hash256::from_bytes(synthetic_key))).unwrap().is_none());
+        assert!(view
+            .read(&Keylet::unchecked(Hash256::from_bytes(synthetic_key)))
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1933,7 +1936,7 @@ mod tests {
             } else {
                 Rules::default()
             };
-            let mut v = OpenView::genesis(rules, open_view.fees().clone(), false);
+            let mut v = OpenView::genesis(rules, *open_view.fees(), false);
             let mut sle = create_account_root(acct, 100_000_000, 1).unwrap();
             sle.set_vl(sf::DOMAIN, vec![0x61u8; 256]).unwrap();
             sle.set_h128(sf::EMAIL_HASH, xrpl_codec::Hash128([0x42u8; 16]))
@@ -1958,9 +1961,15 @@ mod tests {
         let legacy_bytes = legacy_res.meta.as_ref().unwrap().to_bytes().unwrap();
 
         let mut compact_view = make_view(true);
-        let compact_res =
-            apply_with_transactor(&NoopTx, &mut compact_view, &tx, ApplyFlags::NONE, None, None)
-                .unwrap();
+        let compact_res = apply_with_transactor(
+            &NoopTx,
+            &mut compact_view,
+            &tx,
+            ApplyFlags::NONE,
+            None,
+            None,
+        )
+        .unwrap();
         let compact_meta = compact_res.meta.as_ref().unwrap();
         let compact_bytes = compact_meta.to_bytes().unwrap();
 
@@ -2011,7 +2020,7 @@ mod tests {
         let (open_view, tx, acct) = make_setup();
         let mut view = OpenView::genesis(
             Rules::from_ids([feature_ids::COMPACT_METADATA]),
-            open_view.fees().clone(),
+            *open_view.fees(),
             false,
         );
         let sle = create_account_root(acct, 100_000_000, 1).unwrap();
@@ -2600,9 +2609,7 @@ mod tests {
                 .unwrap();
             tkt_sle.set_u32(sf::FLAGS, 0).unwrap();
             tkt_sle.set_account(sf::ACCOUNT, alice).unwrap();
-            tkt_sle
-                .set_u32(sf::TICKET_SEQUENCE, u32::MAX - 1)
-                .unwrap();
+            tkt_sle.set_u32(sf::TICKET_SEQUENCE, u32::MAX - 1).unwrap();
             tkt_sle.set_u64(sf::OWNER_NODE, page).unwrap();
             sb.insert(tkt_k.key, tkt_sle).unwrap();
             sb.into_commit()
@@ -2719,14 +2726,19 @@ mod tests {
         );
 
         let mut sb = Sandbox::new(&view, ApplyFlags::NONE);
-        let owner_node = owner_dir_add(&mut sb, &maker, offer_k.key).unwrap().unwrap();
+        let owner_node = owner_dir_add(&mut sb, &maker, offer_k.key)
+            .unwrap()
+            .unwrap();
         let _book_node = dir_add(&mut sb, true, &book_dir, offer_k.key, |root| {
             root.set_u64(sf::EXCHANGE_RATE, q)?;
             root.set_h160(
                 sf::TAKER_PAYS_CURRENCY,
                 xrpl_codec::Hash160(xrpl_codec::Currency::XRP.0),
             )?;
-            root.set_h160(sf::TAKER_PAYS_ISSUER, xrpl_codec::Hash160(AccountId::ZERO.0))?;
+            root.set_h160(
+                sf::TAKER_PAYS_ISSUER,
+                xrpl_codec::Hash160(AccountId::ZERO.0),
+            )?;
             root.set_h160(sf::TAKER_GETS_CURRENCY, xrpl_codec::Hash160(usd.0))?;
             root.set_h160(sf::TAKER_GETS_ISSUER, xrpl_codec::Hash160(issuer.0))?;
             Ok(())
@@ -2743,7 +2755,9 @@ mod tests {
         offer_sle.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
         offer_sle.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
         offer_sle.set_u64(sf::OWNER_NODE, owner_node).unwrap();
-        offer_sle.set_h256(sf::BOOK_DIRECTORY, book_dir.key).unwrap();
+        offer_sle
+            .set_h256(sf::BOOK_DIRECTORY, book_dir.key)
+            .unwrap();
         // Corrupt BookNode to page 99 so `offer_delete` unlinks owner dir then returns TefBadLedger!
         offer_sle.set_u64(sf::BOOK_NODE, 99).unwrap();
         sb.insert(offer_k.key, offer_sle).unwrap();

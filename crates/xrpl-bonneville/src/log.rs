@@ -450,12 +450,7 @@ impl RecordCache {
             .iter()
             .map(|s| s.read().map(|g| g.map.len()).unwrap_or(0))
             .sum();
-        (
-            hits,
-            misses,
-            len,
-            RECORD_CACHE_SHARDS * self.shard_cap,
-        )
+        (hits, misses, len, RECORD_CACHE_SHARDS * self.shard_cap)
     }
 }
 

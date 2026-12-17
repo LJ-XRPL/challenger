@@ -335,8 +335,7 @@ pub fn compare_exec_response(
                             exp_b.len()
                         ));
                         if let (Ok(ao), Ok(eo)) = (deserialize(&act_b), deserialize(&exp_b)) {
-                            if let (Ok(aj), Ok(ej)) =
-                                (stobject_to_json(&ao), stobject_to_json(&eo))
+                            if let (Ok(aj), Ok(ej)) = (stobject_to_json(&ao), stobject_to_json(&eo))
                             {
                                 diff_json_objects(
                                     &format!("inner_meta[{short}]"),

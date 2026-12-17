@@ -101,5 +101,8 @@ async fn pq_tls_exporter_session_cookie_matches_between_peers() {
 
     let c1 = run_bound().await;
     let c2 = run_bound().await;
-    assert_ne!(c1, c2, "distinct PQ TLS sessions must derive distinct cookies");
+    assert_ne!(
+        c1, c2,
+        "distinct PQ TLS sessions must derive distinct cookies"
+    );
 }

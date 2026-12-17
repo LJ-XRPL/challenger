@@ -144,7 +144,11 @@ pub async fn connect_pq_tls_bound(
         .connect(server_name, stream)
         .await
         .map_err(|e| OverlayError::Tls(format!("PQ TLS connect failed: {e}")))?;
-    let kx = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+    let kx = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|g| g.name());
     let cookie = export_pq_session_cookie(tls.get_ref().1)?;
     Ok((tls, kx, cookie))
 }
@@ -166,7 +170,11 @@ pub async fn accept_pq_tls_bound(
         .accept(stream)
         .await
         .map_err(|e| OverlayError::Tls(format!("PQ TLS accept failed: {e}")))?;
-    let kx = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+    let kx = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|g| g.name());
     let cookie = export_pq_session_cookie(tls.get_ref().1)?;
     Ok((tls, kx, cookie))
 }
@@ -175,7 +183,13 @@ pub async fn accept_pq_tls_bound(
 pub async fn connect_pq_tls(
     connector: &TlsConnector,
     stream: TcpStream,
-) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NamedGroup>), OverlayError> {
+) -> Result<
+    (
+        tokio_rustls::client::TlsStream<TcpStream>,
+        Option<NamedGroup>,
+    ),
+    OverlayError,
+> {
     let (tls, kx, _cookie) = connect_pq_tls_bound(connector, stream).await?;
     Ok((tls, kx))
 }
@@ -184,7 +198,13 @@ pub async fn connect_pq_tls(
 pub async fn accept_pq_tls(
     acceptor: &TlsAcceptor,
     stream: TcpStream,
-) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, Option<NamedGroup>), OverlayError> {
+) -> Result<
+    (
+        tokio_rustls::server::TlsStream<TcpStream>,
+        Option<NamedGroup>,
+    ),
+    OverlayError,
+> {
     let (tls, kx, _cookie) = accept_pq_tls_bound(acceptor, stream).await?;
     Ok((tls, kx))
 }

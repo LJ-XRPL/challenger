@@ -449,10 +449,7 @@ mod tests {
 
                     for w in model.weights {
                         assert!(w.is_finite(), "weight became non-finite: {w}");
-                        assert!(
-                            (-3.0..=3.0).contains(&w),
-                            "weight escaped [-3.0, 3.0]: {w}"
-                        );
+                        assert!((-3.0..=3.0).contains(&w), "weight escaped [-3.0, 3.0]: {w}");
                     }
 
                     for stalled in [false, true] {

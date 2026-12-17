@@ -247,7 +247,9 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcom
                 let k = k.trim();
                 let v = v.trim();
                 if k.eq_ignore_ascii_case("transfer-encoding") {
-                    return Ok(ReadOutcome::NotImplemented("Transfer-Encoding not supported"));
+                    return Ok(ReadOutcome::NotImplemented(
+                        "Transfer-Encoding not supported",
+                    ));
                 } else if k.eq_ignore_ascii_case("content-length") {
                     if has_content_len {
                         return Ok(ReadOutcome::BadRequest("duplicate Content-Length"));
@@ -331,7 +333,15 @@ async fn handle_conn(
                 content_type,
                 authorization,
                 body,
-            })) => (method, path, host, origin, content_type, authorization, body),
+            })) => (
+                method,
+                path,
+                host,
+                origin,
+                content_type,
+                authorization,
+                body,
+            ),
             Ok(Ok(ReadOutcome::Eof)) => return Ok(()),
             Ok(Ok(ReadOutcome::HeadersTooLarge)) => {
                 write_response(
@@ -430,12 +440,13 @@ async fn handle_conn(
         return Ok(());
     }
 
-    let is_post_tool_route =
-        method == "POST" && (path == "/mcp" || path.starts_with("/tools/"));
+    let is_post_tool_route = method == "POST" && (path == "/mcp" || path.starts_with("/tools/"));
     if is_post_tool_route {
-        let is_json = content_type
-            .as_deref()
-            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/json"));
+        let is_json = content_type.as_deref().is_some_and(|ct| {
+            ct.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        });
         if !is_json {
             write_response(
                 &mut stream,
@@ -552,7 +563,15 @@ async fn handle_conn(
                     .await?;
                 }
                 None => {
-                    write_response(&mut stream, 202, "Accepted", "application/json", allowed_origin, b"").await?;
+                    write_response(
+                        &mut stream,
+                        202,
+                        "Accepted",
+                        "application/json",
+                        allowed_origin,
+                        b"",
+                    )
+                    .await?;
                 }
             }
         }

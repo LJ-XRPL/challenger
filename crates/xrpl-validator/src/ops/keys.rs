@@ -51,7 +51,7 @@ fn scrub_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-fn scrub_string(s: &mut String) {
+fn scrub_string(s: &mut str) {
     // SAFETY: zero-bytes (`0x00`) are valid UTF-8 (`\0`), preserving `String`'s UTF-8 invariant.
     unsafe {
         scrub_bytes(s.as_bytes_mut());

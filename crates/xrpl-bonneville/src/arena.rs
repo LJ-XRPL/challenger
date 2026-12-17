@@ -80,6 +80,9 @@ pub(crate) struct Slab {
     restore_valid: bool,
 }
 
+/// One chunk of a [`Slab`]: shared, copy-on-write slot buffers.
+type SlabChunk = Arc<Vec<Arc<Vec<u8>>>>;
+
 /// Immutable point-in-time view of a [`Slab`]'s 2-level chunk directory.
 #[derive(Clone)]
 pub(crate) struct SlabSnapshot {
@@ -87,7 +90,7 @@ pub(crate) struct SlabSnapshot {
     shift: u32,
     len: u32,
     chunk_count: usize,
-    dir: Arc<[Arc<Vec<Arc<Vec<u8>>>>]>,
+    dir: Arc<[SlabChunk]>,
 }
 
 impl SlabSnapshot {
@@ -196,11 +199,7 @@ impl Slab {
 
     fn pop_from_chunk(&mut self, cid: u32) -> Option<u32> {
         let idx = self.free_by_chunk.get_mut(&cid)?.pop()?;
-        if self
-            .free_by_chunk
-            .get(&cid)
-            .is_some_and(Vec::is_empty)
-        {
+        if self.free_by_chunk.get(&cid).is_some_and(Vec::is_empty) {
             self.free_by_chunk.remove(&cid);
             if self.active_alloc_chunk == Some(cid) {
                 self.active_alloc_chunk = None;
@@ -272,11 +271,7 @@ impl Slab {
         }
         // 2. Pick a chunk that has accumulated enough free slots to amortize its CoW copy.
         while let Some(cid) = self.ready_chunks.pop() {
-            if self
-                .free_by_chunk
-                .get(&cid)
-                .is_some_and(|v| !v.is_empty())
-            {
+            if self.free_by_chunk.get(&cid).is_some_and(|v| !v.is_empty()) {
                 self.active_alloc_chunk = Some(cid);
                 if let Some(idx) = self.pop_from_chunk(cid) {
                     return idx;

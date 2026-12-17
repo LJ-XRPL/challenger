@@ -84,10 +84,7 @@ impl RpcLazyBacking {
     /// Returns whether `key` is currently cached in RAM (for diagnostics and tests).
     #[must_use]
     pub fn is_cached(&self, key: &[u8; 32]) -> bool {
-        self.cache
-            .read()
-            .ok()
-            .is_some_and(|g| g.contains_key(key))
+        self.cache.read().ok().is_some_and(|g| g.contains_key(key))
     }
 }
 
@@ -113,7 +110,9 @@ impl StateBacking for RpcLazyBacking {
             Ok(res) => {
                 if let Some(hex_str) = res.get("node_binary").and_then(Value::as_str) {
                     let bytes = hex::decode(hex_str).map_err(|_| {
-                        self.record_error("upstream ledger_entry returned invalid hex in node_binary");
+                        self.record_error(
+                            "upstream ledger_entry returned invalid hex in node_binary",
+                        );
                         TxEngineError::InvalidViewOperation(
                             "upstream ledger_entry invalid node_binary",
                         )
@@ -459,10 +458,7 @@ fn normalize_tx_json_with_network(
         } else {
             default_fee_drops.min(MAX_SAFE_FEE_DROPS)
         };
-        obj.insert(
-            "Fee".to_owned(),
-            Value::String(capped_default.to_string()),
-        );
+        obj.insert("Fee".to_owned(), Value::String(capped_default.to_string()));
     }
 
     let fee_drops: u64 = match obj.get("Fee") {
@@ -691,7 +687,9 @@ pub fn simulate_tx_sync(
     let normalized =
         normalize_tx_json_with_network(tx_json, &view, default_fee, tip.seq, tip.network_id)?;
     if let Some(err) = backing.sticky_error() {
-        return Err(format!("simulation aborted due to upstream RPC failure: {err}"));
+        return Err(format!(
+            "simulation aborted due to upstream RPC failure: {err}"
+        ));
     }
     let tx_obj = STObject::from_json(&normalized)
         .map_err(|e| format!("failed to parse transaction JSON: {e}"))?;
@@ -702,7 +700,9 @@ pub fn simulate_tx_sync(
         .apply(&mut view, &tx_obj, flags)
         .map_err(|e| format!("tx engine error: {e}"))?;
     if let Some(err) = backing.sticky_error() {
-        return Err(format!("simulation aborted due to upstream RPC failure: {err}"));
+        return Err(format!(
+            "simulation aborted due to upstream RPC failure: {err}"
+        ));
     }
 
     let diffs = extract_diffs_from_meta(outcome.meta.as_ref());
@@ -873,7 +873,9 @@ impl SandboxManager {
                     .map_err(|e| format!("failed to create account root: {e}"))?
             };
             if let Some(err) = backing.sticky_error() {
-                return Err(format!("sandbox create aborted due to upstream RPC failure: {err}"));
+                return Err(format!(
+                    "sandbox create aborted due to upstream RPC failure: {err}"
+                ));
             }
             view.raw_insert(key.key, &sle)
                 .map_err(|e| format!("failed to fund account in sandbox: {e}"))?;
@@ -976,7 +978,9 @@ impl SandboxManager {
                 sb.tip.network_id,
             )?;
             if let Some(err) = sb.backing.sticky_error() {
-                return Err(format!("tx[{idx}] aborted due to upstream RPC failure: {err}"));
+                return Err(format!(
+                    "tx[{idx}] aborted due to upstream RPC failure: {err}"
+                ));
             }
             // If unsigned, authorize via synthetic sandbox RegularKey so `ApplyFlags::PREVERIFIED_SIG`
             // commits real state mutations into the isolated fork without needing private keys.
@@ -1015,7 +1019,9 @@ impl SandboxManager {
                 .apply(&mut sb.view, &tx_obj, flags)
                 .map_err(|e| format!("tx[{idx}] engine error: {e}"))?;
             if let Some(err) = sb.backing.sticky_error() {
-                return Err(format!("tx[{idx}] aborted due to upstream RPC failure: {err}"));
+                return Err(format!(
+                    "tx[{idx}] aborted due to upstream RPC failure: {err}"
+                ));
             }
             sb.tx_count += 1;
             results.push(json!({

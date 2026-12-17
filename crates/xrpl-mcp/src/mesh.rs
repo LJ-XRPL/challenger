@@ -54,7 +54,12 @@ const MAX_PRE_SEQ_GAP: u32 = 8;
 
 /// Core Challenger Mesh relays (`key`, `id`, `region`, `base_url`).
 pub const CORE_RELAYS: &[(&str, &str, &str, &str)] = &[
-    ("eu", "eu-relayer", "eu-central", "https://light.lukejudges.com"),
+    (
+        "eu",
+        "eu-relayer",
+        "eu-central",
+        "https://light.lukejudges.com",
+    ),
     (
         "us-east",
         "us-east-relayer",
@@ -73,7 +78,12 @@ pub const CORE_RELAYS: &[(&str, &str, &str, &str)] = &[
         "ap-southeast",
         "https://apac.light.lukejudges.com",
     ),
-    ("gcc", "gcc-relayer", "me-central", "https://gcc.lukejudges.com"),
+    (
+        "gcc",
+        "gcc-relayer",
+        "me-central",
+        "https://gcc.lukejudges.com",
+    ),
 ];
 
 /// Parsed and SSRF-validated `https://` URL.
@@ -245,11 +255,17 @@ pub async fn fetch_https_json_with_limit(
 ) -> Result<Value, String> {
     let parsed = parse_and_validate_https_url(url)?;
     let url_owned = url.to_owned();
-    tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
-        fetch_https_json_blocking(&parsed, timeout, max_bytes)
-    }))
+    tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || fetch_https_json_blocking(&parsed, timeout, max_bytes)),
+    )
     .await
-    .map_err(|_| format!("HTTPS request to {url_owned} timed out after {}s", timeout.as_secs()))?
+    .map_err(|_| {
+        format!(
+            "HTTPS request to {url_owned} timed out after {}s",
+            timeout.as_secs()
+        )
+    })?
     .map_err(|e| format!("HTTPS worker task failed: {e}"))?
 }
 
@@ -374,8 +390,8 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
             .next()
             .unwrap_or("")
             .trim();
-        let chunk_len = usize::from_str_radix(len_str, 16)
-            .map_err(|_| "invalid hex chunk size".to_owned())?;
+        let chunk_len =
+            usize::from_str_radix(len_str, 16).map_err(|_| "invalid hex chunk size".to_owned())?;
         data = &data[pos + 2..];
         if chunk_len == 0 {
             break;
@@ -446,10 +462,14 @@ pub async fn tool_mesh_status(args: &Value) -> Result<Value, String> {
                     }
                     let clients = n.get("clients").and_then(Value::as_u64).unwrap_or(0);
                     let proofs_served = n.get("proofs_served").and_then(Value::as_u64).unwrap_or(0);
-                    let proof_cache_hits =
-                        n.get("proof_cache_hits").and_then(Value::as_u64).unwrap_or(0);
-                    let proof_coalesced =
-                        n.get("proof_coalesced").and_then(Value::as_u64).unwrap_or(0);
+                    let proof_cache_hits = n
+                        .get("proof_cache_hits")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let proof_coalesced = n
+                        .get("proof_coalesced")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     let proof_hedged = n.get("proof_hedged").and_then(Value::as_u64).unwrap_or(0);
                     let proof_peer_timeouts = n
                         .get("proof_peer_timeouts")
@@ -471,8 +491,8 @@ pub async fn tool_mesh_status(args: &Value) -> Result<Value, String> {
                     total_proof_hedged = total_proof_hedged.saturating_add(proof_hedged);
                     total_proof_peer_timeouts =
                         total_proof_peer_timeouts.saturating_add(proof_peer_timeouts);
-                    total_submit_preflight_rejected = total_submit_preflight_rejected
-                        .saturating_add(submit_preflight_rejected);
+                    total_submit_preflight_rejected =
+                        total_submit_preflight_rejected.saturating_add(submit_preflight_rejected);
                     total_submit_hub_forwarded =
                         total_submit_hub_forwarded.saturating_add(submit_hub_forwarded);
 
@@ -557,7 +577,12 @@ fn build_relay_health_url(base_or_url: &str) -> Result<String, String> {
     }
 }
 
-fn summarize_relay_health(id: &str, region: Option<&str>, url: &str, res: Result<Value, String>) -> Value {
+fn summarize_relay_health(
+    id: &str,
+    region: Option<&str>,
+    url: &str,
+    res: Result<Value, String>,
+) -> Value {
     match res {
         Ok(h) => json!({
             "relay": id,
@@ -862,14 +887,10 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
 
 /// Implements `xrpl_submit_preflight`: key-free local + optional live-RPC pre-flight
 /// validation of a hex-encoded signed canonical XRPL `tx_blob`. Never broadcasts!
-pub async fn tool_submit_preflight(
-    rpc: Option<&RpcClient>,
-    args: &Value,
-) -> Result<Value, String> {
-    let tx_blob = args
-        .get("tx_blob")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing required parameter `tx_blob` (hex-encoded signed XRPL transaction)".to_owned())?;
+pub async fn tool_submit_preflight(rpc: Option<&RpcClient>, args: &Value) -> Result<Value, String> {
+    let tx_blob = args.get("tx_blob").and_then(Value::as_str).ok_or_else(|| {
+        "missing required parameter `tx_blob` (hex-encoded signed XRPL transaction)".to_owned()
+    })?;
 
     let trimmed = tx_blob.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TX_BLOB_BYTES * 2 {
@@ -935,10 +956,7 @@ pub async fn tool_submit_preflight(
         }
     };
 
-    let tx_hash = hex::encode_upper(sha512_half_prefixed(
-        HashPrefix::TransactionId,
-        &[&raw_tx],
-    ));
+    let tx_hash = hex::encode_upper(sha512_half_prefixed(HashPrefix::TransactionId, &[&raw_tx]));
     let tx_type = tx_obj
         .get_u16(&sf::TRANSACTION_TYPE)
         .and_then(TransactionType::from_u16)
@@ -1200,7 +1218,9 @@ pub async fn tool_submit_preflight(
                         false,
                         "tefPAST_SEQ",
                         -190,
-                        &format!("Sequence {seq} has already passed (account sequence is {live_seq})."),
+                        &format!(
+                            "Sequence {seq} has already passed (account sequence is {live_seq})."
+                        ),
                         Some(tx_hash),
                         tx_type,
                         Some(account_str),
@@ -1385,15 +1405,20 @@ pub fn tool_verify_proof(args: &Value) -> Result<Value, String> {
     let root_hex = args
         .get("root_hash")
         .and_then(Value::as_str)
-        .ok_or_else(|| "missing required parameter `root_hash` (64-hex account_hash or transaction_hash)".to_owned())?;
-    let key_hex = args
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing required parameter `key` (64-hex leaf keylet or tx_hash)".to_owned())?;
+        .ok_or_else(|| {
+            "missing required parameter `root_hash` (64-hex account_hash or transaction_hash)"
+                .to_owned()
+        })?;
+    let key_hex = args.get("key").and_then(Value::as_str).ok_or_else(|| {
+        "missing required parameter `key` (64-hex leaf keylet or tx_hash)".to_owned()
+    })?;
     let proof_arr = args
         .get("proof_nodes")
         .and_then(Value::as_array)
-        .ok_or_else(|| "missing required parameter `proof_nodes` (array of hex-encoded SHAMap wire nodes)".to_owned())?;
+        .ok_or_else(|| {
+            "missing required parameter `proof_nodes` (array of hex-encoded SHAMap wire nodes)"
+                .to_owned()
+        })?;
 
     let root_norm = root_hex.trim().to_ascii_uppercase();
     let key_norm = key_hex.trim().to_ascii_uppercase();
@@ -1551,7 +1576,8 @@ pub async fn tool_lakehouse_ledger(args: &Value) -> Result<Value, String> {
         .trim_end_matches('/');
 
     let url = format!("{base}/{ledger_index}");
-    let body = fetch_https_json_with_limit(&url, MESH_HTTP_TIMEOUT, MAX_LAKEHOUSE_RESPONSE_BYTES).await?;
+    let body =
+        fetch_https_json_with_limit(&url, MESH_HTTP_TIMEOUT, MAX_LAKEHOUSE_RESPONSE_BYTES).await?;
     let res = body.get("result").cloned().unwrap_or(body);
 
     let all_txs = res

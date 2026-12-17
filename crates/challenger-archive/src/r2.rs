@@ -60,9 +60,8 @@ impl R2Client {
         let (date_stamp, amz_date) = format_utc_timestamps(now);
         let host = self.host_header();
         let canonical_uri = format!("/{}/{}", self.bucket, key.trim_start_matches('/'));
-        let canonical_headers = format!(
-            "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-        );
+        let canonical_headers =
+            format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
         let signed_headers = "host;x-amz-content-sha256;x-amz-date";
         let canonical_request = format!(
             "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
@@ -73,7 +72,10 @@ impl R2Client {
             sha256_hex(canonical_request.as_bytes())
         );
 
-        let k_date = hmac_sha256(format!("AWS4{}", self.secret_key).as_bytes(), date_stamp.as_bytes());
+        let k_date = hmac_sha256(
+            format!("AWS4{}", self.secret_key).as_bytes(),
+            date_stamp.as_bytes(),
+        );
         let k_region = hmac_sha256(&k_date, b"auto");
         let k_service = hmac_sha256(&k_region, b"s3");
         let k_signing = hmac_sha256(&k_service, b"aws4_request");
@@ -87,7 +89,12 @@ impl R2Client {
         (url, auth, amz_date, payload_hash.to_owned())
     }
 
-    pub async fn put_object(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<(), String> {
+    pub async fn put_object(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), String> {
         let payload_hash = sha256_hex(&body);
         let (url, auth, amz_date, hash_hdr) = self.sign_headers("PUT", key, &payload_hash);
         let resp = self
@@ -159,11 +166,17 @@ impl ObjectStore {
             ObjectStore::Local(root) => {
                 let path = local_path(root, key);
                 if let Some(p) = path.parent() {
-                    tokio::fs::create_dir_all(p).await.map_err(|e| e.to_string())?;
+                    tokio::fs::create_dir_all(p)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
                 let tmp = path.with_extension("tmp");
-                tokio::fs::write(&tmp, &body).await.map_err(|e| e.to_string())?;
-                tokio::fs::rename(&tmp, &path).await.map_err(|e| e.to_string())?;
+                tokio::fs::write(&tmp, &body)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::fs::rename(&tmp, &path)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 Ok(())
             }
             ObjectStore::R2(c) => c.put_object(key, body, content_type).await,

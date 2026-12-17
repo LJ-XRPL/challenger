@@ -507,9 +507,18 @@ mod tests {
         let (a0_s1_id, a0_s1_obj, a0_s1_raw) = make_tx(0, 1, 500);
         let (a0_s2_id, a0_s2_obj, a0_s2_raw) = make_tx(0, 2, 300);
         let (a0_s3_id, a0_s3_obj, a0_s3_raw) = make_tx(0, 3, 100);
-        assert_eq!(q.enqueue(&view, a0_s1_id, &a0_s1_obj, a0_s1_raw), TER::TerQueued);
-        assert_eq!(q.enqueue(&view, a0_s2_id, &a0_s2_obj, a0_s2_raw), TER::TerQueued);
-        assert_eq!(q.enqueue(&view, a0_s3_id, &a0_s3_obj, a0_s3_raw), TER::TerQueued);
+        assert_eq!(
+            q.enqueue(&view, a0_s1_id, &a0_s1_obj, a0_s1_raw),
+            TER::TerQueued
+        );
+        assert_eq!(
+            q.enqueue(&view, a0_s2_id, &a0_s2_obj, a0_s2_raw),
+            TER::TerQueued
+        );
+        assert_eq!(
+            q.enqueue(&view, a0_s3_id, &a0_s3_obj, a0_s3_raw),
+            TER::TerQueued
+        );
 
         // Fill remaining capacity with distinct accounts at fee = 200.
         let mut idx = 0usize;
@@ -542,7 +551,10 @@ mod tests {
         let (hi_id, hi_obj, hi_raw) = make_tx(0xFE, 1, 1_000);
         assert_eq!(q.enqueue(&view, hi_id, &hi_obj, hi_raw), TER::TerQueued);
         assert_eq!(q.txs.len(), cap);
-        assert!(!q.txs.contains_key(&a0_s3_id), "lowest-fee tx must be evicted");
+        assert!(
+            !q.txs.contains_key(&a0_s3_id),
+            "lowest-fee tx must be evicted"
+        );
         assert!(q.txs.contains_key(&a0_s1_id), "earlier seq 1 must remain");
         assert!(q.txs.contains_key(&a0_s2_id), "earlier seq 2 must remain");
 

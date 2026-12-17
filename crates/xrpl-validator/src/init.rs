@@ -593,12 +593,19 @@ mod tests {
             .expect("generated config must contain valid non-empty validator keypair");
         assert_eq!(parsed_keys.public_key, node.public_key);
         assert!(cfg.rpc_addr.unwrap().ip().is_loopback());
-        assert!(cfg.rpc_admin.iter().all(|ip| ip == "127.0.0.1" || ip == "::1"));
+        assert!(cfg
+            .rpc_admin
+            .iter()
+            .all(|ip| ip == "127.0.0.1" || ip == "::1"));
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(&node.config_path).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(&node.config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(
                 mode, 0o600,
                 "config containing [validation_seed] must have 0600 permissions, got {mode:04o}"

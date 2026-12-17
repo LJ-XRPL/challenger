@@ -1312,7 +1312,11 @@ async fn test_ledger_historical(target: &mut WsClient, ref_c: &mut WsClient) -> 
             &t,
             &r,
             ParityStatus::Fail,
-            format!("tx list mismatch target={} ref={}", t_txs.len(), r_txs.len()),
+            format!(
+                "tx list mismatch target={} ref={}",
+                t_txs.len(),
+                r_txs.len()
+            ),
         );
     }
     make_row(
@@ -1701,13 +1705,7 @@ async fn test_account_tx_hist_paginated(target: &mut WsClient, ref_c: &mut WsCli
     });
     let (t1, r1) = call_both(target, ref_c, &req1).await;
     if let Some((st, note)) = check_transport_and_success(&t1, &r1) {
-        return make_row(
-            "account_tx_hist_p1+p2",
-            &t1,
-            &r1,
-            st,
-            format!("p1: {note}"),
-        );
+        return make_row("account_tx_hist_p1+p2", &t1, &r1, st, format!("p1: {note}"));
     }
     let (tr1, rr1) = (json_result(&t1), json_result(&r1));
     let Some(t_marker) = tr1.get("marker").filter(|v| !v.is_null()).cloned() else {
@@ -2225,7 +2223,13 @@ async fn test_subscribe_unsubscribe(target: &mut WsClient, ref_c: &mut WsClient)
         err: r2.err.clone(),
     };
     if let Some((st, note)) = check_transport_and_success(&t2, &r2) {
-        return make_row("subscribe_unsub", &tot_t, &tot_r, st, format!("unsub: {note}"));
+        return make_row(
+            "subscribe_unsub",
+            &tot_t,
+            &tot_r,
+            st,
+            format!("unsub: {note}"),
+        );
     }
 
     let Some(tp) = t_push else {

@@ -484,7 +484,8 @@ impl TetrisGame {
             let yi = y as i32;
 
             // Well row
-            let well_inner = if self.game_over && (y == WELL_H / 2 - 1 || y == WELL_H / 2 || y == WELL_H / 2 + 1)
+            let well_inner = if self.game_over
+                && (y == WELL_H / 2 - 1 || y == WELL_H / 2 || y == WELL_H / 2 + 1)
             {
                 let txt = if y == WELL_H / 2 - 1 {
                     center_plain("MEMPOOL FULL", well_cols)
@@ -527,8 +528,18 @@ impl TetrisGame {
 
             // Sidebar row (16 visible columns inside box)
             let side_inner = match y {
-                0 => format!("{}{BOLD}{}{}", theme.accent, center_plain("NEXT PIECE", SIDE_W), RESET),
-                1 => format!("{}{}{}", self.next.color(), center_plain(self.next.label(), SIDE_W), RESET),
+                0 => format!(
+                    "{}{BOLD}{}{}",
+                    theme.accent,
+                    center_plain("NEXT PIECE", SIDE_W),
+                    RESET
+                ),
+                1 => format!(
+                    "{}{}{}",
+                    self.next.color(),
+                    center_plain(self.next.label(), SIDE_W),
+                    RESET
+                ),
                 2..=5 => {
                     let py = (y - 2) as i32;
                     let mut preview = String::with_capacity(64);
@@ -567,8 +578,18 @@ impl TetrisGame {
                     };
                     format!("{col}{BOLD}{}{RESET}", center_plain(st, SIDE_W))
                 }
-                16 => format!("{}{}{}", theme.muted, center_plain("Space: HardDrop", SIDE_W), RESET),
-                _ => format!("{}{}{}", theme.muted, center_plain("Up/W:  Rotate", SIDE_W), RESET),
+                16 => format!(
+                    "{}{}{}",
+                    theme.muted,
+                    center_plain("Space: HardDrop", SIDE_W),
+                    RESET
+                ),
+                _ => format!(
+                    "{}{}{}",
+                    theme.muted,
+                    center_plain("Up/W:  Rotate", SIDE_W),
+                    RESET
+                ),
             };
 
             lines.push(format!(
@@ -619,12 +640,7 @@ mod tests {
         g.handle_key(ArcadeKey::Action);
         assert!(g.score() > 0);
         // At least 4 locked cells should now exist on the board
-        let locked: usize = g
-            .board
-            .iter()
-            .flatten()
-            .filter(|c| c.is_some())
-            .count();
+        let locked: usize = g.board.iter().flatten().filter(|c| c.is_some()).count();
         assert_eq!(locked, 4);
     }
 

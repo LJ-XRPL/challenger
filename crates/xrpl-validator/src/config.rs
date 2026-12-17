@@ -168,8 +168,7 @@ impl CliArgs {
                     parsed.bootstrap_snapshot = Some(val);
                 }
                 s if s.starts_with("--bootstrap-snapshot=") => {
-                    parsed.bootstrap_snapshot =
-                        Some(s["--bootstrap-snapshot=".len()..].to_owned());
+                    parsed.bootstrap_snapshot = Some(s["--bootstrap-snapshot=".len()..].to_owned());
                 }
                 "--help" | "-h" => parsed.help = true,
                 "--version" => parsed.version = true,
@@ -1464,9 +1463,7 @@ fn parse_transaction_queue(lines: &[String]) -> Result<TransactionQueueConfig, V
         })?;
         let nz = |name: &str| -> Result<usize, ValidatorError> {
             let v = usize::try_from(n).map_err(|_| {
-                ValidatorError::Config(format!(
-                    "[transaction_queue] `{name}` out of range: {n}"
-                ))
+                ValidatorError::Config(format!("[transaction_queue] `{name}` out of range: {n}"))
             })?;
             if v == 0 {
                 return Err(ValidatorError::Config(format!(
@@ -1764,11 +1761,15 @@ protocol = peer
         assert_eq!(cfg.transaction_queue.maximum_txn_per_account, 25);
         assert_eq!(cfg.transaction_queue.ledgers_in_queue, 10);
 
-        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../challenger-example.cfg");
+        let example_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../challenger-example.cfg");
         let example_text = fs::read_to_string(&example_path).expect("read challenger-example.cfg");
         let example_cfg = ValidatorConfig::from_ini_str(&example_text, Path::new("."))
             .expect("challenger-example.cfg must parse cleanly");
-        assert_eq!(example_cfg.transaction_queue, TransactionQueueConfig::default());
+        assert_eq!(
+            example_cfg.transaction_queue,
+            TransactionQueueConfig::default()
+        );
     }
 
     #[test]

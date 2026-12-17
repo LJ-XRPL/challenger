@@ -204,7 +204,12 @@ mod tests {
         assert!(err.contains("fund_accounts exceeds maximum"));
 
         let created = mgr
-            .create(None, LiveTip::default(), &[(Some(ALICE.to_owned()), 500)], false)
+            .create(
+                None,
+                LiveTip::default(),
+                &[(Some(ALICE.to_owned()), 500)],
+                false,
+            )
             .unwrap();
         let id = created["sandbox_id"].as_str().unwrap().to_owned();
 
@@ -350,13 +355,13 @@ mod tests {
 
     #[test]
     fn rpc_lazy_backing_never_caches_rpc_errors_and_implements_succ() {
+        use crate::rpc_client::RpcClient;
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
         };
-        use crate::rpc_client::RpcClient;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -584,17 +589,41 @@ mod tests {
 
     #[tokio::test]
     async fn http_guards_block_dns_rebinding_and_csrf_while_preserving_proxy_and_monitor() {
+        use crate::http::is_allowed_host;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
-        use crate::http::is_allowed_host;
 
         let bind_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        assert!(is_allowed_host(Some("127.0.0.1:5094"), bind_ip, "https://challenger.lukejudges.com"));
-        assert!(is_allowed_host(Some("localhost:5094"), bind_ip, "https://challenger.lukejudges.com"));
-        assert!(is_allowed_host(Some("[::1]:5094"), bind_ip, "https://challenger.lukejudges.com"));
-        assert!(is_allowed_host(Some("challenger.lukejudges.com"), bind_ip, "https://challenger.lukejudges.com"));
-        assert!(!is_allowed_host(Some("evil.rebind.com:5094"), bind_ip, "https://challenger.lukejudges.com"));
-        assert!(!is_allowed_host(None, bind_ip, "https://challenger.lukejudges.com"));
+        assert!(is_allowed_host(
+            Some("127.0.0.1:5094"),
+            bind_ip,
+            "https://challenger.lukejudges.com"
+        ));
+        assert!(is_allowed_host(
+            Some("localhost:5094"),
+            bind_ip,
+            "https://challenger.lukejudges.com"
+        ));
+        assert!(is_allowed_host(
+            Some("[::1]:5094"),
+            bind_ip,
+            "https://challenger.lukejudges.com"
+        ));
+        assert!(is_allowed_host(
+            Some("challenger.lukejudges.com"),
+            bind_ip,
+            "https://challenger.lukejudges.com"
+        ));
+        assert!(!is_allowed_host(
+            Some("evil.rebind.com:5094"),
+            bind_ip,
+            "https://challenger.lukejudges.com"
+        ));
+        assert!(!is_allowed_host(
+            None,
+            bind_ip,
+            "https://challenger.lukejudges.com"
+        ));
 
         // Probe an unused ephemeral port and run `serve_http` briefly
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -625,7 +654,10 @@ mod tests {
         // 2. Stack monitor GET /openapi.json with Host: 127.0.0.1:<port> -> 200
         let r_openapi = send_raw(
             addr,
-            &format!("GET /openapi.json HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port()),
+            &format!(
+                "GET /openapi.json HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
         )
         .await;
         assert!(r_openapi.starts_with("HTTP/1.1 200"), "{r_openapi}");
@@ -697,8 +729,14 @@ mod tests {
         )
         .await;
         assert!(r_opt_local.starts_with("HTTP/1.1 204"), "{r_opt_local}");
-        assert!(r_opt_local.contains("Access-Control-Allow-Origin: http://localhost:3000"), "{r_opt_local}");
-        assert!(!r_opt_local.contains("Access-Control-Allow-Origin: *"), "{r_opt_local}");
+        assert!(
+            r_opt_local.contains("Access-Control-Allow-Origin: http://localhost:3000"),
+            "{r_opt_local}"
+        );
+        assert!(
+            !r_opt_local.contains("Access-Control-Allow-Origin: *"),
+            "{r_opt_local}"
+        );
 
         // 8. Duplicate Host / Origin / Content-Type headers -> 400 Bad Request
         let r_dup_host = send_raw(
@@ -965,10 +1003,12 @@ mod tests {
         assert_eq!(runbook[0]["action"], "check_if_local_or_cloud");
         assert_eq!(runbook[1]["action"], "detect_environment");
         assert_eq!(runbook[4]["action"], "verify_relay_health");
-        assert!(mac["cloud_chat_fallback"]["copy_paste_one_liners"]["macos_or_linux_docker"]
-            .as_str()
-            .unwrap()
-            .contains("install-relay.sh"));
+        assert!(
+            mac["cloud_chat_fallback"]["copy_paste_one_liners"]["macos_or_linux_docker"]
+                .as_str()
+                .unwrap()
+                .contains("install-relay.sh")
+        );
 
         // 2. Windows guide uses PowerShell install-relay.ps1
         let win = srv

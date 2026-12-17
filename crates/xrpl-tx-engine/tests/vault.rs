@@ -1321,8 +1321,11 @@ fn vault_deposit_rejects_zero_asset_vault_with_worthless_shares_until_clawback()
     let mut claw = base_tx(TransactionType::VaultClawback, &owner, 2, 0);
     claw.set_h256(sf::VAULT_ID, key.key).unwrap();
     claw.set_account(sf::HOLDER, depositor.id).unwrap();
-    claw.set_amount(sf::AMOUNT, STAmount::mpt(10 * XRP, false, share_id).unwrap())
-        .unwrap();
+    claw.set_amount(
+        sf::AMOUNT,
+        STAmount::mpt(10 * XRP, false, share_id).unwrap(),
+    )
+    .unwrap();
     assert_eq!(run(&mut view, claw, &owner), TER::TesSuccess);
 
     // Now that both AssetsTotal == 0 and OutstandingAmount == 0, deposit succeeds at initial rate.
@@ -1405,7 +1408,7 @@ fn vault_deposit_succeeds_when_wide_total_mantissa_exceeds_i64_max() {
         &depositor,
         2,
         key.key,
-        STAmount::xrp(1 * XRP).unwrap(),
+        STAmount::xrp(XRP).unwrap(),
     );
     assert_eq!(run(&mut view, dep2, &depositor), TER::TesSuccess);
 }

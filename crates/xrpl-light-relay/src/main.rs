@@ -6,6 +6,9 @@
 //! raw signed UNL JSON at `/unl` (so mobile browsers avoid CORS while still verifying the
 //! publisher's signature locally in WASM), and optionally serves the static Challenger Light PWA.
 
+// Tuple-heavy caches and channels; aliases would not make them clearer.
+#![allow(clippy::type_complexity)]
+
 mod lakehouse;
 mod peer_model;
 use peer_model::{PeerContext, PeerDecisionModel};
@@ -35,9 +38,9 @@ use xrpl_codec::sf;
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
 use xrpl_light_core::LightVerifier;
 use xrpl_overlay::{
-    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId,
-    PeerMessage, TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType,
-    TMProofPathResponse, TMTransaction, TransactionStatus, TransportMode,
+    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
+    TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathResponse,
+    TMTransaction, TransactionStatus, TransportMode,
 };
 use xrpl_shamap::{
     DecodedNode, LedgerHeader, SHAMapNodeID, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN,
@@ -958,11 +961,8 @@ impl RpcTelemetry {
     }
 
     fn snapshot(&self) -> serde_json::Value {
-        let methods: HashMap<&'static str, u64> = self
-            .methods
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let methods: HashMap<&'static str, u64> =
+            self.methods.lock().map(|m| m.clone()).unwrap_or_default();
         let mut backends: HashMap<&'static str, (u64, u64)> = HashMap::new();
         if let Ok(mb) = self.by_method_backend.lock() {
             for ((_, b), s) in mb.iter() {
@@ -973,7 +973,12 @@ impl RpcTelemetry {
         }
         let backends_json: serde_json::Map<String, serde_json::Value> = backends
             .into_iter()
-            .map(|(k, (tot, err))| (k.to_owned(), serde_json::json!({ "total": tot, "errors": err })))
+            .map(|(k, (tot, err))| {
+                (
+                    k.to_owned(),
+                    serde_json::json!({ "total": tot, "errors": err }),
+                )
+            })
             .collect();
         let mut samples: Vec<u32> = self
             .latencies_ms
@@ -1055,8 +1060,15 @@ impl RpcTelemetry {
             }
             cum += s.buckets[RPC_LATENCY_BUCKETS_MS.len()];
             let _ = writeln!(out, "challenger_rpc_duration_ms_bucket{{method=\"{method}\",backend=\"{b}\",le=\"+Inf\"}} {cum}");
-            let _ = writeln!(out, "challenger_rpc_duration_ms_sum{{method=\"{method}\",backend=\"{b}\"}} {}", s.latency_ms_sum);
-            let _ = writeln!(out, "challenger_rpc_duration_ms_count{{method=\"{method}\",backend=\"{b}\"}} {cum}");
+            let _ = writeln!(
+                out,
+                "challenger_rpc_duration_ms_sum{{method=\"{method}\",backend=\"{b}\"}} {}",
+                s.latency_ms_sum
+            );
+            let _ = writeln!(
+                out,
+                "challenger_rpc_duration_ms_count{{method=\"{method}\",backend=\"{b}\"}} {cum}"
+            );
         }
     }
 }
@@ -1072,7 +1084,8 @@ struct AppState {
     config: CliConfig,
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
-    pending_proofs: std::sync::Mutex<HashMap<ProofKey, (u64, Vec<oneshot::Sender<TMProofPathResponse>>)>>,
+    pending_proofs:
+        std::sync::Mutex<HashMap<ProofKey, (u64, Vec<oneshot::Sender<TMProofPathResponse>>)>>,
     cookie_to_proof: std::sync::Mutex<HashMap<u32, (ProofKey, bool, Instant)>>,
     peer_model: std::sync::Mutex<PeerDecisionModel>,
     next_cookie: AtomicU64,
@@ -1117,7 +1130,8 @@ struct AppState {
     hub_rpc_sem: Arc<Semaphore>,
     heavy_hub_sem: Arc<Semaphore>,
     hub_read_cache: RwLock<HashMap<String, (u32, Instant, RpcBackend, Arc<String>)>>,
-    hub_read_inflight: std::sync::Mutex<HashMap<String, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>>>,
+    hub_read_inflight:
+        std::sync::Mutex<HashMap<String, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>>>,
     cheap_rpc_cache: std::sync::RwLock<Option<(u32, Instant, CheapRpcSnapshot)>>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     rpc_http: reqwest::Client,
@@ -1261,14 +1275,7 @@ impl AppState {
         } else {
             self.config.max_proofs_per_min
         };
-        if !check_rate_limit(
-            &self.rate_limits,
-            ip,
-            cap,
-            Duration::from_secs(60),
-        )
-        .await
-        {
+        if !check_rate_limit(&self.rate_limits, ip, cap, Duration::from_secs(60)).await {
             self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -1353,13 +1360,7 @@ impl AppState {
         } else {
             self.config.max_connects_per_min
         };
-        check_rate_limit(
-            &self.connect_rate_limits,
-            ip,
-            cap,
-            Duration::from_secs(60),
-        )
-        .await
+        check_rate_limit(&self.connect_rate_limits, ip, cap, Duration::from_secs(60)).await
     }
 
     async fn is_ip_banned(&self, raw_ip: IpAddr) -> bool {
@@ -1423,7 +1424,10 @@ impl AppState {
                 guard.clear();
             }
         }
-        if guard.get(&hash).is_some_and(|ts| now.duration_since(*ts) < ttl) {
+        if guard
+            .get(&hash)
+            .is_some_and(|ts| now.duration_since(*ts) < ttl)
+        {
             return false;
         }
         guard.insert(hash, now);
@@ -1463,7 +1467,7 @@ impl AppState {
                     .filter(|(k, _)| k.as_str() != FEE_SETTINGS_KEYLET_HEX)
                     .map(|(k, (_, c))| (k.clone(), *c))
                     .collect();
-                ranked.sort_by(|a, b| b.1.cmp(&a.1));
+                ranked.sort_by_key(|e| std::cmp::Reverse(e.1));
                 for (k, _) in ranked.into_iter().take(16) {
                     keys_to_warm.push(k);
                 }
@@ -1472,12 +1476,14 @@ impl AppState {
             if self.config.has_own_rpc_hub {
                 if let Ok(mut hot_rpc) = self.hot_hub_rpcs.lock() {
                     let now = Instant::now();
-                    hot_rpc.retain(|_, (ts, _, _, _)| now.duration_since(*ts) <= Duration::from_secs(90));
+                    hot_rpc.retain(|_, (ts, _, _, _)| {
+                        now.duration_since(*ts) <= Duration::from_secs(90)
+                    });
                     let mut ranked: Vec<(u32, String, serde_json::Value)> = hot_rpc
                         .values()
                         .map(|(_, c, cmd, req)| (*c, cmd.clone(), req.clone()))
                         .collect();
-                    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+                    ranked.sort_by_key(|e| std::cmp::Reverse(e.0));
                     for (_, cmd, req) in ranked.into_iter().take(16) {
                         hub_rpcs_to_warm.push((cmd, req));
                     }
@@ -1775,7 +1781,10 @@ async fn main() {
                 if let Some(ref lh) = st.lakehouse {
                     let n = lh.prewarm_state_indexes().await;
                     if n > 0 {
-                        info!(checkpoints = n, "pre-warmed CHALSTATE v1 block indexes in RAM");
+                        info!(
+                            checkpoints = n,
+                            "pre-warmed CHALSTATE v1 block indexes in RAM"
+                        );
                     }
                     if !footers_warmed {
                         if lh.prewarm_dict().await {
@@ -1792,7 +1801,10 @@ async fn main() {
                             if tip > 32_000 {
                                 let fw = lh.prewarm_recent_footers(tip, 200).await;
                                 if fw > 0 {
-                                    info!(packs = fw, "pre-warmed recent CHALPACK v3 footers in RAM");
+                                    info!(
+                                        packs = fw,
+                                        "pre-warmed recent CHALPACK v3 footers in RAM"
+                                    );
                                     footers_warmed = true;
                                 }
                                 break;
@@ -1817,7 +1829,8 @@ async fn main() {
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs()
-                            .saturating_sub(946_684_800) as u32;
+                            .saturating_sub(946_684_800)
+                            as u32;
                         match st.edge_verifier.write().await.ingest_unl(&body, now_re) {
                             Ok(sum) => {
                                 info!(
@@ -2037,11 +2050,10 @@ async fn run_peer_connector(state: Arc<AppState>) {
             // dials a potentially closer regional XRPL peer.
             let has_candidates = !state.discovered_peers.lock().await.is_empty();
             if has_candidates && current.len() >= 4 {
-                let candidate = state
-                    .peer_model
-                    .lock()
-                    .ok()
-                    .and_then(|pm| pm.worst_eviction_candidate(&current, 110.0, is_local_peer_ip));
+                let candidate =
+                    state.peer_model.lock().ok().and_then(|pm| {
+                        pm.worst_eviction_candidate(&current, 110.0, is_local_peer_ip)
+                    });
                 if let Some((worst_id, rtt_ms)) = candidate {
                     info!(peer_id = %worst_id, rtt_ms = rtt_ms.round() as u64, "evicting slow/toxic peer to seek lower-RTT regional peer");
                     let _ = state.overlay.disconnect(worst_id).await;
@@ -2063,7 +2075,11 @@ async fn run_peer_connector(state: Arc<AppState>) {
                 .lock()
                 .ok()
                 .map_or(0, |pm| pm.fast_peer_count(&cur_peers, 80.0));
-            if fast_n < 4 { 8 } else { 20 }
+            if fast_n < 4 {
+                8
+            } else {
+                20
+            }
         };
         tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
     }
@@ -2181,9 +2197,9 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                 state.non_unl_filtered.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 state.proposals_relayed.fetch_add(1, Ordering::Relaxed);
-                                let _ = state
-                                    .broadcast_tx
-                                    .send(BroadcastItem::Proposal(pack_binary_frame(0x04, &payload)));
+                                let _ = state.broadcast_tx.send(BroadcastItem::Proposal(
+                                    pack_binary_frame(0x04, &payload),
+                                ));
                             }
                         }
                     }
@@ -2220,7 +2236,9 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                                     .map(|h| h.ledger_seq)
                                                     .or_else(|| {
                                                         ev.latest_quorum_tip()
-                                                            .filter(|(h, seq)| *h == lh_arr && *seq > 0)
+                                                            .filter(|(h, seq)| {
+                                                                *h == lh_arr && *seq > 0
+                                                            })
                                                             .map(|(_, seq)| seq)
                                                     })
                                             } else {
@@ -2416,7 +2434,7 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                             continue;
                         }
                         if let Some(cookie64) = data.request_cookie {
-                            let cookie = cookie64 as u32;
+                            let cookie = cookie64;
                             if u64::from(cookie) != u64::from(cookie64) {
                                 continue;
                             }
@@ -2457,7 +2475,12 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                 }
                                 if is_corrupt {
                                     if let Ok(mut pm) = state.peer_model.lock() {
-                                        pm.record_reply(peer_id, sent_at.elapsed().as_millis() as u64, false, true);
+                                        pm.record_reply(
+                                            peer_id,
+                                            sent_at.elapsed().as_millis() as u64,
+                                            false,
+                                            true,
+                                        );
                                     }
                                     continue;
                                 }
@@ -2641,11 +2664,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     let peers = state.overlay.peers().await;
     let latest = state.latest_ledger_seq.load(Ordering::Relaxed);
     let discovered = state.discovered_peers.lock().await.len();
-    let unique_ips = state
-        .active_per_ip
-        .lock()
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let unique_ips = state.active_per_ip.lock().map(|m| m.len()).unwrap_or(0);
     let (unl_validators, quorum_required) = {
         let ev = state.edge_verifier.read().await;
         (ev.unl_count(), ev.quorum_required())
@@ -2727,7 +2746,10 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "uptime_secs": state.started_at.elapsed().as_secs(),
     });
     let mut headers = HeaderMap::new();
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -2751,11 +2773,13 @@ fn is_internal_metrics_ip(ip: IpAddr) -> bool {
 fn read_process_rss_and_fds() -> (Option<u64>, Option<usize>) {
     let rss = std::fs::read_to_string("/proc/self/statm")
         .ok()
-        .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
+        .and_then(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u64>().ok())
+        })
         .map(|pages| pages * 4096);
-    let fds = std::fs::read_dir("/proc/self/fd")
-        .ok()
-        .map(|rd| rd.count());
+    let fds = std::fs::read_dir("/proc/self/fd").ok().map(|rd| rd.count());
     (rss, fds)
 }
 
@@ -2792,145 +2816,392 @@ async fn metrics_handler(
     };
     let active_bans = {
         let now = Instant::now();
-        state.banned_ips.lock().await.values().filter(|&&until| until > now).count()
+        state
+            .banned_ips
+            .lock()
+            .await
+            .values()
+            .filter(|&&until| until > now)
+            .count()
     };
 
     let mut out = String::with_capacity(4096);
-    let _ = writeln!(out, "# HELP challenger_relay_uptime_seconds Relay process uptime in seconds");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_uptime_seconds Relay process uptime in seconds"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_uptime_seconds gauge");
-    let _ = writeln!(out, "challenger_relay_uptime_seconds {}", state.started_at.elapsed().as_secs());
+    let _ = writeln!(
+        out,
+        "challenger_relay_uptime_seconds {}",
+        state.started_at.elapsed().as_secs()
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_latest_ledger_seq Latest quorum-validated ledger sequence");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_latest_ledger_seq Latest quorum-validated ledger sequence"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_latest_ledger_seq gauge");
     let _ = writeln!(out, "challenger_relay_latest_ledger_seq {latest}");
 
-    let _ = writeln!(out, "# HELP challenger_relay_peers_connected Active XRPL overlay peers");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_peers_connected Active XRPL overlay peers"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_peers_connected gauge");
     let _ = writeln!(out, "challenger_relay_peers_connected {peers_connected}");
 
-    let _ = writeln!(out, "# HELP challenger_relay_peers_discovered Discovered overlay peer candidates");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_peers_discovered Discovered overlay peer candidates"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_peers_discovered gauge");
     let _ = writeln!(out, "challenger_relay_peers_discovered {discovered}");
 
-    let _ = writeln!(out, "# HELP challenger_relay_unl_validators Active UNL validator count");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_unl_validators Active UNL validator count"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_unl_validators gauge");
     let _ = writeln!(out, "challenger_relay_unl_validators {unl_validators}");
 
-    let _ = writeln!(out, "# HELP challenger_relay_quorum_required Required UNL validation quorum");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_quorum_required Required UNL validation quorum"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_quorum_required gauge");
     let _ = writeln!(out, "challenger_relay_quorum_required {quorum_required}");
 
-    let _ = writeln!(out, "# HELP challenger_relay_clients_active Active WebSocket clients by mode");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_clients_active Active WebSocket clients by mode"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_clients_active gauge");
-    let _ = writeln!(out, "challenger_relay_clients_active{{type=\"total\"}} {}", state.active_clients.load(Ordering::Relaxed));
-    let _ = writeln!(out, "challenger_relay_clients_active{{type=\"compact\"}} {}", state.compact_clients.load(Ordering::Relaxed));
-    let _ = writeln!(out, "challenger_relay_clients_active{{type=\"mesh\"}} {}", state.mesh_clients.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "challenger_relay_clients_active{{type=\"total\"}} {}",
+        state.active_clients.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_clients_active{{type=\"compact\"}} {}",
+        state.compact_clients.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_clients_active{{type=\"mesh\"}} {}",
+        state.mesh_clients.load(Ordering::Relaxed)
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_unique_client_ips Active unique client IPs");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_unique_client_ips Active unique client IPs"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_unique_client_ips gauge");
     let _ = writeln!(out, "challenger_relay_unique_client_ips {unique_ips}");
 
-    let _ = writeln!(out, "# HELP challenger_relay_clients_max Configured maximum concurrent clients");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_clients_max Configured maximum concurrent clients"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_clients_max gauge");
-    let _ = writeln!(out, "challenger_relay_clients_max {}", state.config.max_clients);
+    let _ = writeln!(
+        out,
+        "challenger_relay_clients_max {}",
+        state.config.max_clients
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_mesh_connections_total Total edge-routed mesh connections");
-    let _ = writeln!(out, "# TYPE challenger_relay_mesh_connections_total counter");
-    let _ = writeln!(out, "challenger_relay_mesh_connections_total {}", state.mesh_connections_total.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_mesh_connections_total Total edge-routed mesh connections"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE challenger_relay_mesh_connections_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_mesh_connections_total {}",
+        state.mesh_connections_total.load(Ordering::Relaxed)
+    );
 
     let _ = writeln!(out, "# HELP challenger_relay_rejected_connections_total Rejected WebSocket connections by reason");
-    let _ = writeln!(out, "# TYPE challenger_relay_rejected_connections_total counter");
-    let _ = writeln!(out, "challenger_relay_rejected_connections_total{{reason=\"origin_denied\"}} {}", state.reject_counters.origin_denied.load(Ordering::Relaxed));
-    let _ = writeln!(out, "challenger_relay_rejected_connections_total{{reason=\"ip_banned\"}} {}", state.reject_counters.ip_banned.load(Ordering::Relaxed));
-    let _ = writeln!(out, "challenger_relay_rejected_connections_total{{reason=\"connect_rate_limit\"}} {}", state.reject_counters.connect_rate_limit.load(Ordering::Relaxed));
-    let _ = writeln!(out, "challenger_relay_rejected_connections_total{{reason=\"per_ip_cap\"}} {}", state.reject_counters.per_ip_cap.load(Ordering::Relaxed));
-    let _ = writeln!(out, "challenger_relay_rejected_connections_total{{reason=\"global_cap\"}} {}", state.reject_counters.global_cap.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "# TYPE challenger_relay_rejected_connections_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_rejected_connections_total{{reason=\"origin_denied\"}} {}",
+        state.reject_counters.origin_denied.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_rejected_connections_total{{reason=\"ip_banned\"}} {}",
+        state.reject_counters.ip_banned.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_rejected_connections_total{{reason=\"connect_rate_limit\"}} {}",
+        state
+            .reject_counters
+            .connect_rate_limit
+            .load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_rejected_connections_total{{reason=\"per_ip_cap\"}} {}",
+        state.reject_counters.per_ip_cap.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_rejected_connections_total{{reason=\"global_cap\"}} {}",
+        state.reject_counters.global_cap.load(Ordering::Relaxed)
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_rate_limited_requests_total Total rate-limited requests");
-    let _ = writeln!(out, "# TYPE challenger_relay_rate_limited_requests_total counter");
-    let _ = writeln!(out, "challenger_relay_rate_limited_requests_total {}", state.rate_limited_requests.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_rate_limited_requests_total Total rate-limited requests"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE challenger_relay_rate_limited_requests_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_rate_limited_requests_total {}",
+        state.rate_limited_requests.load(Ordering::Relaxed)
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_banned_ips_active Currently banned IP count");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_banned_ips_active Currently banned IP count"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_banned_ips_active gauge");
     let _ = writeln!(out, "challenger_relay_banned_ips_active {active_bans}");
 
-    let _ = writeln!(out, "# HELP challenger_relay_validations_relayed_total Total UNL validations relayed");
-    let _ = writeln!(out, "# TYPE challenger_relay_validations_relayed_total counter");
-    let _ = writeln!(out, "challenger_relay_validations_relayed_total {}", state.validations_relayed.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_validations_relayed_total Total UNL validations relayed"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE challenger_relay_validations_relayed_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_validations_relayed_total {}",
+        state.validations_relayed.load(Ordering::Relaxed)
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_proposals_relayed_total Total consensus proposals relayed");
-    let _ = writeln!(out, "# TYPE challenger_relay_proposals_relayed_total counter");
-    let _ = writeln!(out, "challenger_relay_proposals_relayed_total {}", state.proposals_relayed.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_proposals_relayed_total Total consensus proposals relayed"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE challenger_relay_proposals_relayed_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_proposals_relayed_total {}",
+        state.proposals_relayed.load(Ordering::Relaxed)
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_non_unl_filtered_total Total non-UNL messages filtered");
-    let _ = writeln!(out, "# TYPE challenger_relay_non_unl_filtered_total counter");
-    let _ = writeln!(out, "challenger_relay_non_unl_filtered_total {}", state.non_unl_filtered.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_non_unl_filtered_total Total non-UNL messages filtered"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE challenger_relay_non_unl_filtered_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_non_unl_filtered_total {}",
+        state.non_unl_filtered.load(Ordering::Relaxed)
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_proofs_served_total Total Merkle proofs served");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_proofs_served_total Total Merkle proofs served"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_proofs_served_total counter");
-    let _ = writeln!(out, "challenger_relay_proofs_served_total {}", state.proofs_served.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP challenger_relay_bytes_served_total Total HTTP and WebSocket response bytes served");
+    let _ = writeln!(
+        out,
+        "challenger_relay_proofs_served_total {}",
+        state.proofs_served.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_bytes_served_total Total HTTP and WebSocket response bytes served"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_bytes_served_total counter");
-    let _ = writeln!(out, "challenger_relay_bytes_served_total {}", state.bytes_served_total.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "challenger_relay_bytes_served_total {}",
+        state.bytes_served_total.load(Ordering::Relaxed)
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_proof_cache_hits_total Total Merkle proof cache hits");
-    let _ = writeln!(out, "# TYPE challenger_relay_proof_cache_hits_total counter");
-    let _ = writeln!(out, "challenger_relay_proof_cache_hits_total {}", state.proof_cache_hits.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_proof_cache_hits_total Total Merkle proof cache hits"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE challenger_relay_proof_cache_hits_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "challenger_relay_proof_cache_hits_total {}",
+        state.proof_cache_hits.load(Ordering::Relaxed)
+    );
 
-    let _ = writeln!(out, "# HELP challenger_relay_proof_coalesced_total Total coalesced Merkle proof requests");
+    let _ = writeln!(
+        out,
+        "# HELP challenger_relay_proof_coalesced_total Total coalesced Merkle proof requests"
+    );
     let _ = writeln!(out, "# TYPE challenger_relay_proof_coalesced_total counter");
-    let _ = writeln!(out, "challenger_relay_proof_coalesced_total {}", state.proof_coalesced.load(Ordering::Relaxed));
+    let _ = writeln!(
+        out,
+        "challenger_relay_proof_coalesced_total {}",
+        state.proof_coalesced.load(Ordering::Relaxed)
+    );
 
     state.rpc_telemetry.write_prometheus(&mut out);
 
     if let Some(lh) = &state.lakehouse {
         let s = lh.metrics_snapshot().await;
-        let _ = writeln!(out, "# HELP challenger_lakehouse_r2_requests_total Total R2 GET/Range-GET requests");
+        let _ = writeln!(
+            out,
+            "# HELP challenger_lakehouse_r2_requests_total Total R2 GET/Range-GET requests"
+        );
         let _ = writeln!(out, "# TYPE challenger_lakehouse_r2_requests_total counter");
-        let _ = writeln!(out, "challenger_lakehouse_r2_requests_total {}", s.r2_requests);
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_r2_requests_total {}",
+            s.r2_requests
+        );
 
-        let _ = writeln!(out, "# HELP challenger_lakehouse_r2_errors_total Total failed R2 requests");
+        let _ = writeln!(
+            out,
+            "# HELP challenger_lakehouse_r2_errors_total Total failed R2 requests"
+        );
         let _ = writeln!(out, "# TYPE challenger_lakehouse_r2_errors_total counter");
         let _ = writeln!(out, "challenger_lakehouse_r2_errors_total {}", s.r2_errors);
 
-        let _ = writeln!(out, "# HELP challenger_lakehouse_r2_bytes_read_total Total bytes read from R2");
-        let _ = writeln!(out, "# TYPE challenger_lakehouse_r2_bytes_read_total counter");
-        let _ = writeln!(out, "challenger_lakehouse_r2_bytes_read_total {}", s.r2_bytes_read);
+        let _ = writeln!(
+            out,
+            "# HELP challenger_lakehouse_r2_bytes_read_total Total bytes read from R2"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE challenger_lakehouse_r2_bytes_read_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_r2_bytes_read_total {}",
+            s.r2_bytes_read
+        );
 
-        let _ = writeln!(out, "# HELP challenger_lakehouse_footer_cache_hits_total CHALPACK footer cache hits");
-        let _ = writeln!(out, "# TYPE challenger_lakehouse_footer_cache_hits_total counter");
-        let _ = writeln!(out, "challenger_lakehouse_footer_cache_hits_total {}", s.footer_cache_hits);
+        let _ = writeln!(
+            out,
+            "# HELP challenger_lakehouse_footer_cache_hits_total CHALPACK footer cache hits"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE challenger_lakehouse_footer_cache_hits_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_footer_cache_hits_total {}",
+            s.footer_cache_hits
+        );
 
-        let _ = writeln!(out, "# HELP challenger_lakehouse_footer_cache_misses_total CHALPACK footer cache misses");
-        let _ = writeln!(out, "# TYPE challenger_lakehouse_footer_cache_misses_total counter");
-        let _ = writeln!(out, "challenger_lakehouse_footer_cache_misses_total {}", s.footer_cache_misses);
+        let _ = writeln!(
+            out,
+            "# HELP challenger_lakehouse_footer_cache_misses_total CHALPACK footer cache misses"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE challenger_lakehouse_footer_cache_misses_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_footer_cache_misses_total {}",
+            s.footer_cache_misses
+        );
 
-        let _ = writeln!(out, "# HELP challenger_lakehouse_footer_cache_entries Cached CHALPACK footers");
-        let _ = writeln!(out, "# TYPE challenger_lakehouse_footer_cache_entries gauge");
-        let _ = writeln!(out, "challenger_lakehouse_footer_cache_entries {}", s.footer_cache_entries);
+        let _ = writeln!(
+            out,
+            "# HELP challenger_lakehouse_footer_cache_entries Cached CHALPACK footers"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE challenger_lakehouse_footer_cache_entries gauge"
+        );
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_footer_cache_entries {}",
+            s.footer_cache_entries
+        );
 
-        let _ = writeln!(out, "# HELP challenger_lakehouse_ledgers_decoded_total Historical ledgers decoded from R2");
-        let _ = writeln!(out, "# TYPE challenger_lakehouse_ledgers_decoded_total counter");
-        let _ = writeln!(out, "challenger_lakehouse_ledgers_decoded_total {}", s.ledgers_decoded);
+        let _ = writeln!(
+            out,
+            "# HELP challenger_lakehouse_ledgers_decoded_total Historical ledgers decoded from R2"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE challenger_lakehouse_ledgers_decoded_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_ledgers_decoded_total {}",
+            s.ledgers_decoded
+        );
 
-        let _ = writeln!(out, "# HELP challenger_lakehouse_tx_lookups_total Historical tx index lookups");
+        let _ = writeln!(
+            out,
+            "# HELP challenger_lakehouse_tx_lookups_total Historical tx index lookups"
+        );
         let _ = writeln!(out, "# TYPE challenger_lakehouse_tx_lookups_total counter");
-        let _ = writeln!(out, "challenger_lakehouse_tx_lookups_total {}", s.tx_lookups);
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_tx_lookups_total {}",
+            s.tx_lookups
+        );
 
         let _ = writeln!(out, "# HELP challenger_lakehouse_account_tx_lookups_total Historical account_tx bitmap lookups");
-        let _ = writeln!(out, "# TYPE challenger_lakehouse_account_tx_lookups_total counter");
-        let _ = writeln!(out, "challenger_lakehouse_account_tx_lookups_total {}", s.account_tx_lookups);
+        let _ = writeln!(
+            out,
+            "# TYPE challenger_lakehouse_account_tx_lookups_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_account_tx_lookups_total {}",
+            s.account_tx_lookups
+        );
 
         let _ = writeln!(out, "# HELP challenger_lakehouse_r2_duration_ms R2 GET/Range-GET latency histogram in milliseconds");
         let _ = writeln!(out, "# TYPE challenger_lakehouse_r2_duration_ms histogram");
         let mut cum = 0u64;
         for (i, &le) in lakehouse::R2_LATENCY_BUCKETS_MS.iter().enumerate() {
             cum += s.r2_latency_buckets[i];
-            let _ = writeln!(out, "challenger_lakehouse_r2_duration_ms_bucket{{le=\"{le}\"}} {cum}");
+            let _ = writeln!(
+                out,
+                "challenger_lakehouse_r2_duration_ms_bucket{{le=\"{le}\"}} {cum}"
+            );
         }
         cum += s.r2_latency_buckets[lakehouse::R2_LATENCY_BUCKETS_MS.len()];
-        let _ = writeln!(out, "challenger_lakehouse_r2_duration_ms_bucket{{le=\"+Inf\"}} {cum}");
-        let _ = writeln!(out, "challenger_lakehouse_r2_duration_ms_sum {}", s.r2_latency_ms_sum);
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_r2_duration_ms_bucket{{le=\"+Inf\"}} {cum}"
+        );
+        let _ = writeln!(
+            out,
+            "challenger_lakehouse_r2_duration_ms_sum {}",
+            s.r2_latency_ms_sum
+        );
         let _ = writeln!(out, "challenger_lakehouse_r2_duration_ms_count {cum}");
     }
 
@@ -2938,12 +3209,18 @@ async fn metrics_handler(
         .await
         .unwrap_or((None, None));
     if let Some(rss_bytes) = rss {
-        let _ = writeln!(out, "# HELP challenger_process_resident_memory_bytes Process resident set size in bytes");
+        let _ = writeln!(
+            out,
+            "# HELP challenger_process_resident_memory_bytes Process resident set size in bytes"
+        );
         let _ = writeln!(out, "# TYPE challenger_process_resident_memory_bytes gauge");
         let _ = writeln!(out, "challenger_process_resident_memory_bytes {rss_bytes}");
     }
     if let Some(fd_count) = fds {
-        let _ = writeln!(out, "# HELP challenger_process_open_fds Open file descriptors");
+        let _ = writeln!(
+            out,
+            "# HELP challenger_process_open_fds Open file descriptors"
+        );
         let _ = writeln!(out, "# TYPE challenger_process_open_fds gauge");
         let _ = writeln!(out, "challenger_process_open_fds {fd_count}");
     }
@@ -2958,7 +3235,10 @@ async fn metrics_handler(
 
 async fn unl_handler(State(state): State<Arc<AppState>>) -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -2995,7 +3275,11 @@ struct ClientSlotGuard {
 }
 
 impl ClientSlotGuard {
-    fn try_acquire(state: Arc<AppState>, raw_ip: IpAddr, mesh_routed: bool) -> Result<Self, SlotError> {
+    fn try_acquire(
+        state: Arc<AppState>,
+        raw_ip: IpAddr,
+        mesh_routed: bool,
+    ) -> Result<Self, SlotError> {
         let ip = normalize_client_ip(raw_ip);
         {
             let mut per_ip = state
@@ -3143,12 +3427,18 @@ async fn ws_upgrade_common(
     };
     if !mesh_routed && !is_origin_allowed(&headers, &state.config.allowed_origins) {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-        state.reject_counters.origin_denied.fetch_add(1, Ordering::Relaxed);
+        state
+            .reject_counters
+            .origin_denied
+            .fetch_add(1, Ordering::Relaxed);
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     if state.is_ip_banned(client_ip).await {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-        state.reject_counters.ip_banned.fetch_add(1, Ordering::Relaxed);
+        state
+            .reject_counters
+            .ip_banned
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "temporarily banned due to abusive traffic",
@@ -3157,7 +3447,10 @@ async fn ws_upgrade_common(
     }
     if !state.check_connect_rate_limit(client_ip).await {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-        state.reject_counters.connect_rate_limit.fetch_add(1, Ordering::Relaxed);
+        state
+            .reject_counters
+            .connect_rate_limit
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "too many WebSocket connection attempts",
@@ -3168,7 +3461,10 @@ async fn ws_upgrade_common(
         Ok(s) => s,
         Err(SlotError::PerIpCap) => {
             state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-            state.reject_counters.per_ip_cap.fetch_add(1, Ordering::Relaxed);
+            state
+                .reject_counters
+                .per_ip_cap
+                .fetch_add(1, Ordering::Relaxed);
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many concurrent connections from this IP",
@@ -3177,7 +3473,10 @@ async fn ws_upgrade_common(
         }
         Err(SlotError::GlobalCap) => {
             state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-            state.reject_counters.global_cap.fetch_add(1, Ordering::Relaxed);
+            state
+                .reject_counters
+                .global_cap
+                .fetch_add(1, Ordering::Relaxed);
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "relay at max client capacity",
@@ -3189,7 +3488,9 @@ async fn ws_upgrade_common(
         .max_write_buffer_size(WS_MAX_WRITE_BUFFER_BYTES)
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_ws_client(socket, client_ip, state, slot, start_in_rpc_mode))
+        .on_upgrade(move |socket| {
+            handle_ws_client(socket, client_ip, state, slot, start_in_rpc_mode)
+        })
 }
 
 /// Returns true if the peer IP is loopback, RFC1918 private, link-local, or IPv6 ULA
@@ -3271,7 +3572,10 @@ fn extract_client_ip_with_edge(
     edge_secret: Option<&str>,
 ) -> (IpAddr, bool) {
     if let Some(secret) = edge_secret {
-        if let Some(provided) = headers.get("x-challenger-edge-key").and_then(|v| v.to_str().ok()) {
+        if let Some(provided) = headers
+            .get("x-challenger-edge-key")
+            .and_then(|v| v.to_str().ok())
+        {
             if ct_eq(provided.trim().as_bytes(), secret.as_bytes()) {
                 for hdr in ["x-challenger-client-ip", "cf-connecting-ip"] {
                     if let Some(ip) = headers
@@ -3308,7 +3612,11 @@ fn extract_client_ip_with_edge(
 /// synthetic RFC 3849 documentation IPv6 bucket (`2001:db8:c4a1:0::/64 + 64-bit hash`) so
 /// community relays can rate-limit per user fairly without ever seeing a real client IP.
 fn parse_client_hash_bucket(headers: &HeaderMap) -> Option<IpAddr> {
-    let raw = headers.get("x-challenger-client-hash")?.to_str().ok()?.trim();
+    let raw = headers
+        .get("x-challenger-client-hash")?
+        .to_str()
+        .ok()?
+        .trim();
     if raw.len() != 16 {
         return None;
     }
@@ -3380,7 +3688,10 @@ async fn ws_send_batch_timeout(
         }
         ws_tx.flush().await
     };
-    matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, fut).await, Ok(Ok(())))
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, fut).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn handle_ws_client(
@@ -3482,7 +3793,8 @@ async fn handle_ws_client(
     const MAX_BAD_FRAMES: u32 = 10;
 
     loop {
-        let idle_deadline = tokio::time::Instant::from_std(last_client_activity + WS_CLIENT_IDLE_TIMEOUT);
+        let idle_deadline =
+            tokio::time::Instant::from_std(last_client_activity + WS_CLIENT_IDLE_TIMEOUT);
 
         tokio::select! {
             _ = tokio::time::sleep_until(idle_deadline) => {
@@ -4061,7 +4373,12 @@ async fn handle_rippled_rpc(
                 )
                 .await;
                 let mut verified_ok = false;
-                if let ServerMsg::ProofRes { path_hex, error: None, .. } = pr {
+                if let ServerMsg::ProofRes {
+                    path_hex,
+                    error: None,
+                    ..
+                } = pr
+                {
                     let path: Vec<Vec<u8>> = path_hex
                         .iter()
                         .filter_map(|p| hex::decode(p).ok())
@@ -4164,7 +4481,10 @@ async fn handle_rippled_rpc(
                     return err("internal", "unexpected proof response");
                 }
             };
-            let path: Vec<Vec<u8>> = path_hex.iter().filter_map(|p| hex::decode(p).ok()).collect();
+            let path: Vec<Vec<u8>> = path_hex
+                .iter()
+                .filter_map(|p| hex::decode(p).ok())
+                .collect();
             let hdr_bytes = header_opt
                 .and_then(|hx| hex::decode(hx).ok())
                 .unwrap_or(raw_hdr);
@@ -4230,9 +4550,7 @@ async fn handle_rippled_rpc(
                     "tx_hash": tx_hash,
                     "peers_sent": peers_sent,
                 })),
-                ServerMsg::SubmitRes {
-                    error: Some(e), ..
-                } => err("temMALFORMED", &e),
+                ServerMsg::SubmitRes { error: Some(e), .. } => err("temMALFORMED", &e),
                 _ => err("internal", "submit failed"),
             }
         }
@@ -4246,7 +4564,10 @@ async fn handle_rippled_rpc(
             if is_allowed_public_rpc_method(cmd) {
                 proxy_rippled_rpc(state, cmd, &req, &id).await
             } else {
-                err("unknownCmd", &format!("Unknown or disallowed command '{cmd}'"))
+                err(
+                    "unknownCmd",
+                    &format!("Unknown or disallowed command '{cmd}'"),
+                )
             }
         }
     }
@@ -4304,7 +4625,9 @@ const MAX_UPSTREAM_RPC_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Sanitizes client-supplied JSON-RPC parameters before forwarding to `--rpc-fallback`,
 /// stripping admin/OOM/secret fields and clamping `limit` to `<= 400`.
-fn sanitize_forwarded_rpc_params(ws_req: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+fn sanitize_forwarded_rpc_params(
+    ws_req: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut param_obj = serde_json::Map::new();
     if let Some(obj) = ws_req.as_object() {
         for (k, v) in obj {
@@ -4343,7 +4666,10 @@ fn sanitize_forwarded_rpc_params(ws_req: &serde_json::Value) -> serde_json::Map<
 }
 
 /// Reads an upstream JSON-RPC HTTP response with a hard byte ceiling to prevent OOM amplification.
-async fn read_bounded_rpc_json(mut resp: reqwest::Response, max_bytes: usize) -> Option<serde_json::Value> {
+async fn read_bounded_rpc_json(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<serde_json::Value> {
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return None;
     }
@@ -4501,10 +4827,7 @@ fn hub_read_cache_key(
                 is_immutable_historical = true;
             }
         }
-    } else if let Some(max_li) = param_obj
-        .get("ledger_index_max")
-        .and_then(|v| v.as_i64())
-    {
+    } else if let Some(max_li) = param_obj.get("ledger_index_max").and_then(|v| v.as_i64()) {
         if max_li > 0 && (max_li as u64) < u64::from(tip_seq) {
             is_immutable_historical = true;
         }
@@ -4700,13 +5023,15 @@ async fn try_fast_ws_rpc_cache(
         if let Some(prev_key) = hub_read_cache_key(cmd, &param_obj, tip_seq - 1) {
             let swr_hit = {
                 let cache = state.hub_read_cache.read().await;
-                cache.get(&prev_key).and_then(|(cached_seq, ts, backend, raw)| {
-                    if *cached_seq == tip_seq - 1 && ts.elapsed() < Duration::from_secs(6) {
-                        Some((*backend, Arc::clone(raw)))
-                    } else {
-                        None
-                    }
-                })
+                cache
+                    .get(&prev_key)
+                    .and_then(|(cached_seq, ts, backend, raw)| {
+                        if *cached_seq == tip_seq - 1 && ts.elapsed() < Duration::from_secs(6) {
+                            Some((*backend, Arc::clone(raw)))
+                        } else {
+                            None
+                        }
+                    })
             };
             if let Some((backend, raw_result)) = swr_hit {
                 record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
@@ -4720,7 +5045,13 @@ async fn try_fast_ws_rpc_cache(
                     let cmd_owned = cmd.to_owned();
                     let req_owned = ws_req.clone();
                     tokio::spawn(async move {
-                        let _ = proxy_rippled_rpc(&st, &cmd_owned, &req_owned, &serde_json::Value::Null).await;
+                        let _ = proxy_rippled_rpc(
+                            &st,
+                            &cmd_owned,
+                            &req_owned,
+                            &serde_json::Value::Null,
+                        )
+                        .await;
                     });
                 }
                 let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
@@ -4752,7 +5083,8 @@ async fn store_hub_read_cache(
                 if k.starts_with("hist:") {
                     now.duration_since(*t) < Duration::from_secs(60)
                 } else {
-                    *s >= tip_seq.saturating_sub(1) && now.duration_since(*t) < Duration::from_secs(6)
+                    *s >= tip_seq.saturating_sub(1)
+                        && now.duration_since(*t) < Duration::from_secs(6)
                 }
             });
             if cache.len() >= 4096 {
@@ -4806,7 +5138,10 @@ async fn proxy_rippled_rpc(
         if cmd == "ledger" {
             if let Some(seq) = ws_req
                 .get("ledger_index")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .and_then(|n| u32::try_from(n).ok())
             {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
@@ -4826,8 +5161,10 @@ async fn proxy_rippled_rpc(
         } else if cmd == "account_tx" {
             let p = parse_account_tx_params(ws_req);
             let route_to_lakehouse = p.forward
-                || p.ledger_max.is_some_and(|m| m < tip_seq.saturating_sub(1000))
-                || p.marker.is_some_and(|(l, _)| l < tip_seq.saturating_sub(200));
+                || p.ledger_max
+                    .is_some_and(|m| m < tip_seq.saturating_sub(1000))
+                || p.marker
+                    .is_some_and(|(l, _)| l < tip_seq.saturating_sub(200));
             if route_to_lakehouse {
                 if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
                     if let Ok(Some(res)) = lh
@@ -4846,14 +5183,8 @@ async fn proxy_rippled_rpc(
                     {
                         let param_obj = sanitize_forwarded_rpc_params(ws_req);
                         if let Some(key) = hub_read_cache_key(cmd, &param_obj, tip_seq) {
-                            store_hub_read_cache(
-                                state,
-                                &key,
-                                tip_seq,
-                                RpcBackend::Lakehouse,
-                                &res,
-                            )
-                            .await;
+                            store_hub_read_cache(state, &key, tip_seq, RpcBackend::Lakehouse, &res)
+                                .await;
                         }
                         return (
                             serde_json::json!({
@@ -4872,7 +5203,10 @@ async fn proxy_rippled_rpc(
                 ws_req.get("account").and_then(|v| v.as_str()),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
@@ -4894,12 +5228,18 @@ async fn proxy_rippled_rpc(
                 ws_req.get("account").and_then(|v| v.as_str()),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) = lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await {
+                    let limit =
+                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    if let Ok(Some(res)) =
+                        lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await
+                    {
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -4915,11 +5255,16 @@ async fn proxy_rippled_rpc(
         } else if cmd == "ledger_entry" {
             if let Some(seq) = ws_req
                 .get("ledger_index")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .and_then(|n| u32::try_from(n).ok())
             {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    if let Ok(Some(res)) = lh.handle_ledger_entry_rpc_req(ws_req, seq, tip_seq).await {
+                    if let Ok(Some(res)) =
+                        lh.handle_ledger_entry_rpc_req(ws_req, seq, tip_seq).await
+                    {
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -4937,11 +5282,15 @@ async fn proxy_rippled_rpc(
                 ws_req.get("account").and_then(|v| v.as_str()),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    let limit =
+                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
                     let obj_type = ws_req.get("type").and_then(|v| v.as_str());
                     if let Ok(Some(res)) = lh
                         .handle_account_objects_rpc(acct, seq, obj_type, limit, tip_seq)
@@ -4964,12 +5313,19 @@ async fn proxy_rippled_rpc(
                 ws_req.get("account").and_then(|v| v.as_str()),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) = lh.handle_account_offers_rpc(acct, seq, limit, tip_seq).await {
+                    let limit =
+                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    if let Ok(Some(res)) = lh
+                        .handle_account_offers_rpc(acct, seq, limit, tip_seq)
+                        .await
+                    {
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -4988,7 +5344,10 @@ async fn proxy_rippled_rpc(
                 ws_req.get("asset2"),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
@@ -5008,13 +5367,19 @@ async fn proxy_rippled_rpc(
         } else if cmd == "ledger_data" {
             if let Some(seq) = ws_req
                 .get("ledger_index")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .and_then(|n| u32::try_from(n).ok())
             {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
                     let marker = ws_req.get("marker").and_then(|v| v.as_str());
-                    let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let binary = ws_req
+                        .get("binary")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if let Ok(Some(res)) = lh
                         .handle_ledger_data_rpc(seq, limit, marker, binary, tip_seq)
                         .await
@@ -5036,12 +5401,16 @@ async fn proxy_rippled_rpc(
                 ws_req.get("account").and_then(|v| v.as_str()),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let dest = ws_req.get("destination_account").and_then(|v| v.as_str());
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    let limit =
+                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
                     if let Ok(Some(res)) = lh
                         .handle_account_channels_rpc(acct, dest, seq, limit, tip_seq)
                         .await
@@ -5063,11 +5432,16 @@ async fn proxy_rippled_rpc(
                 ws_req.get("account").and_then(|v| v.as_str()),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    if let Ok(Some(res)) = lh.handle_account_currencies_rpc(acct, seq, tip_seq).await {
+                    if let Ok(Some(res)) =
+                        lh.handle_account_currencies_rpc(acct, seq, tip_seq).await
+                    {
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -5085,12 +5459,18 @@ async fn proxy_rippled_rpc(
                 ws_req.get("account").and_then(|v| v.as_str()),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) = lh.handle_account_nfts_rpc(acct, seq, limit, tip_seq).await {
+                    let limit =
+                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    if let Ok(Some(res)) =
+                        lh.handle_account_nfts_rpc(acct, seq, limit, tip_seq).await
+                    {
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -5108,7 +5488,10 @@ async fn proxy_rippled_rpc(
                 ws_req.get("account").and_then(|v| v.as_str()),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
@@ -5144,14 +5527,16 @@ async fn proxy_rippled_rpc(
                 ws_req.get("taker_pays"),
                 ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
-                    if let Ok(Some(res)) = lh
-                        .handle_book_offers_rpc(tg, tp, seq, limit, tip_seq)
-                        .await
+                    if let Ok(Some(res)) =
+                        lh.handle_book_offers_rpc(tg, tp, seq, limit, tip_seq).await
                     {
                         return (
                             serde_json::json!({
@@ -5246,7 +5631,10 @@ async fn proxy_rippled_rpc(
                 .or_else(|| ws_req.get("tx_hash"))
                 .and_then(|v| v.as_str())
             {
-                let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                let binary = ws_req
+                    .get("binary")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let api_ver = ws_req
                     .get("api_version")
                     .and_then(|v| v.as_u64())
@@ -5265,7 +5653,10 @@ async fn proxy_rippled_rpc(
                 }
                 // Race live hub vs sovereign Lakehouse `tx_global` in parallel so historical
                 // `tx` lookups never wait ~90ms for the hub to return `txnNotFound` first.
-                let min_l = ws_req.get("min_ledger").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
+                let min_l = ws_req
+                    .get("min_ledger")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
                 let max_l = ws_req
                     .get("max_ledger")
                     .or_else(|| ws_req.get("ledger_index"))
@@ -5275,9 +5666,14 @@ async fn proxy_rippled_rpc(
                     for url in &state.config.rpc_fallbacks {
                         if let Ok(resp) = state.rpc_http.post(url).json(&http_body).send().await {
                             if resp.status().is_success() {
-                                if let Some(v) = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await {
+                                if let Some(v) =
+                                    read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await
+                                {
                                     if let Some(result) = v.get("result") {
-                                        let status = result.get("status").and_then(|s| s.as_str()).unwrap_or("success");
+                                        let status = result
+                                            .get("status")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("success");
                                         if status != "error" {
                                             return Some(result.clone());
                                         }
@@ -5338,7 +5734,10 @@ async fn proxy_rippled_rpc(
         } else if cmd == "ledger" {
             if let Some(seq) = ws_req
                 .get("ledger_index")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
                 .and_then(|n| u32::try_from(n).ok())
             {
                 if tip_seq > 2000 && seq < tip_seq - 2000 {
@@ -5397,7 +5796,10 @@ async fn proxy_rippled_rpc(
             Ok(resp) if resp.status().is_success() => {
                 if let Some(v) = read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await {
                     if let Some(result) = v.get("result") {
-                        let status = result.get("status").and_then(|s| s.as_str()).unwrap_or("success");
+                        let status = result
+                            .get("status")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("success");
                         if status == "error" {
                             hub_error_resp = Some(serde_json::json!({
                                 "id": id,
@@ -5425,10 +5827,9 @@ async fn proxy_rippled_rpc(
                                     && hub_marker_none
                                     && !p.forward
                                 {
-                                    if let (Some(hm), Some(acct)) = (
-                                        hub_min,
-                                        ws_req.get("account").and_then(|v| v.as_str()),
-                                    ) {
+                                    if let (Some(hm), Some(acct)) =
+                                        (hub_min, ws_req.get("account").and_then(|v| v.as_str()))
+                                    {
                                         if hm > p.ledger_min.unwrap_or(32_570) {
                                             if let Ok(Some(lh_res)) = lh
                                                 .handle_account_tx_rpc(lakehouse::AccountTxQuery {
@@ -5569,7 +5970,10 @@ async fn proxy_rippled_rpc(
             "ledger" => {
                 if let Some(seq) = ws_req
                     .get("ledger_index")
-                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .and_then(|n| u32::try_from(n).ok())
                 {
                     if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
@@ -5591,21 +5995,27 @@ async fn proxy_rippled_rpc(
                     .or_else(|| ws_req.get("tx_hash"))
                     .and_then(|v| v.as_str())
                 {
-                    let min_l = ws_req.get("min_ledger").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
+                    let min_l = ws_req
+                        .get("min_ledger")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok());
                     let max_l = ws_req
                         .get("max_ledger")
                         .or_else(|| ws_req.get("ledger_index"))
                         .and_then(|v| v.as_u64())
                         .and_then(|n| u32::try_from(n).ok());
-                    let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let binary = ws_req
+                        .get("binary")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let api_ver = ws_req
                         .get("api_version")
                         .and_then(|v| v.as_u64())
                         .map(|n| n as u32)
                         .unwrap_or(1);
-                    if let Some(res) =
-                        lh.handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver)
-                            .await
+                    if let Some(res) = lh
+                        .handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver)
+                        .await
                     {
                         return (
                             serde_json::json!({
@@ -5665,7 +6075,10 @@ async fn proxy_rippled_rpc(
                     ws_req.get("account").and_then(|v| v.as_str()),
                     ws_req
                         .get("ledger_index")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .and_then(|n| u32::try_from(n).ok()),
                 ) {
                     if let Ok(Some(res)) = lh.handle_account_info_rpc(acct, seq, tip_seq).await {
@@ -5686,11 +6099,17 @@ async fn proxy_rippled_rpc(
                     ws_req.get("account").and_then(|v| v.as_str()),
                     ws_req
                         .get("ledger_index")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .and_then(|n| u32::try_from(n).ok()),
                 ) {
-                    let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) = lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await {
+                    let limit =
+                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    if let Ok(Some(res)) =
+                        lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await
+                    {
                         return (
                             serde_json::json!({
                                 "id": id,
@@ -5740,8 +6159,14 @@ async fn http_rpc_handler(
     body: axum::body::Bytes,
 ) -> Response {
     let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp_headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
 
     if body.len() > 64 * 1024 {
         return (StatusCode::PAYLOAD_TOO_LARGE, resp_headers, r#"{"result":{"status":"error","error":"invalidParams","error_message":"request too large"}}"#.to_owned()).into_response();
@@ -5765,7 +6190,13 @@ async fn http_rpc_handler(
     }
 
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return (StatusCode::BAD_REQUEST, resp_headers, r#"{"result":{"status":"error","error":"jsonInvalid","error_message":"invalid JSON"}}"#.to_owned()).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            resp_headers,
+            r#"{"result":{"status":"error","error":"jsonInvalid","error_message":"invalid JSON"}}"#
+                .to_owned(),
+        )
+            .into_response();
     };
     let method = val
         .get("method")
@@ -5779,7 +6210,12 @@ async fn http_rpc_handler(
     // Normalize HTTP JSON-RPC `{method, params: [{...}]}` into WS shape `{command, ...}`.
     // Insert `command` and `id` AFTER copying params so `params[0].command` can never overwrite routing/telemetry.
     let mut ws_obj = serde_json::Map::new();
-    if let Some(p0) = val.get("params").and_then(|p| p.as_array()).and_then(|a| a.first()).and_then(|o| o.as_object()) {
+    if let Some(p0) = val
+        .get("params")
+        .and_then(|p| p.as_array())
+        .and_then(|a| a.first())
+        .and_then(|o| o.as_object())
+    {
         for (k, v) in p0 {
             if k != "command" && k != "method" && k != "id" {
                 ws_obj.insert(k.clone(), v.clone());
@@ -5792,7 +6228,10 @@ async fn http_rpc_handler(
             }
         }
     }
-    ws_obj.insert("id".to_owned(), val.get("id").cloned().unwrap_or(serde_json::Value::Null));
+    ws_obj.insert(
+        "id".to_owned(),
+        val.get("id").cloned().unwrap_or(serde_json::Value::Null),
+    );
     ws_obj.insert("command".to_owned(), serde_json::json!(method));
 
     let ws_req = serde_json::Value::Object(ws_obj);
@@ -5800,11 +6239,13 @@ async fn http_rpc_handler(
     let t0 = Instant::now();
     let (res, backend) = handle_rippled_rpc(&state, client_ip, ws_req).await;
     let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
-    let err_code = (!ok).then(|| {
-        res.get("error")
-            .or_else(|| res.get("result").and_then(|r| r.get("error")))
-            .and_then(|e| e.as_str())
-    }).flatten();
+    let err_code = (!ok)
+        .then(|| {
+            res.get("error")
+                .or_else(|| res.get("result").and_then(|r| r.get("error")))
+                .and_then(|e| e.as_str())
+        })
+        .flatten();
     let expected_client_err = err_code.is_some_and(is_expected_xrpl_client_error);
     if let Some(code) = err_code {
         if !expected_client_err {
@@ -5813,7 +6254,12 @@ async fn http_rpc_handler(
                 .record_schema_miss(method, param_keys, code);
         }
     }
-    state.rpc_telemetry.record_with_backend(method, backend, ok || expected_client_err, t0.elapsed().as_millis() as u32);
+    state.rpc_telemetry.record_with_backend(
+        method,
+        backend,
+        ok || expected_client_err,
+        t0.elapsed().as_millis() as u32,
+    );
 
     let out = if let Some(mut result) = res.get("result").cloned() {
         if let Some(obj) = result.as_object_mut() {
@@ -5929,7 +6375,12 @@ async fn handle_proof_request(
 
     // Reject ledger hashes the relay has not seen quorum-validated (prevents upstream DoS
     // with random/unvalidated ledger hashes).
-    if !state.edge_verifier.read().await.is_quorum_validated(&lh_arr) {
+    if !state
+        .edge_verifier
+        .read()
+        .await
+        .is_quorum_validated(&lh_arr)
+    {
         return make_err("ledger_hash has not been quorum-validated by this relay".to_owned());
     }
 
@@ -5997,7 +6448,10 @@ async fn handle_proof_request(
                     .pending_proofs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if pending.get(&self.proof_key).is_some_and(|(gen_id, _)| *gen_id == self.generation) {
+                if pending
+                    .get(&self.proof_key)
+                    .is_some_and(|(gen_id, _)| *gen_id == self.generation)
+                {
                     pending.remove(&self.proof_key);
                 }
             }
@@ -6098,42 +6552,50 @@ async fn handle_proof_request(
         .enumerate()
         .filter_map(|(i, p)| is_local_peer_ip(p.addr.ip()).then_some(i))
         .collect();
-    let (idx, secondary_idx, adaptive_first_ms, use_fast_hedge, dual_cast_now) = if !local_indices.is_empty() {
-        (
-            local_indices[rr % local_indices.len()],
-            None,
-            PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
-            false,
-            false,
-        )
-    } else {
-        let pm = state.peer_model.lock().ok();
-        let ctx = PeerContext {
-            overlay_rtt_ms: 120,
-            seq_lag: 0.0,
-            is_backfill: false,
-            stalled: false,
+    let (idx, secondary_idx, adaptive_first_ms, use_fast_hedge, dual_cast_now) =
+        if !local_indices.is_empty() {
+            (
+                local_indices[rr % local_indices.len()],
+                None,
+                PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
+                false,
+                false,
+            )
+        } else {
+            let pm = state.peer_model.lock().ok();
+            let ctx = PeerContext {
+                overlay_rtt_ms: 120,
+                seq_lag: 0.0,
+                is_backfill: false,
+                stalled: false,
+            };
+            let mut ranked: Vec<(usize, f64)> = peers
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, pm.as_ref().map_or(0.0, |m| m.score(p.id, ctx))))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let best_i = ranked.first().map(|x| x.0).unwrap_or(0);
+            let second_i = ranked.get(1).map(|x| x.0);
+            let primary_rtt = pm
+                .as_ref()
+                .and_then(|m| m.peer_rtt_ms(peers[best_i].id))
+                .unwrap_or(100.0);
+            let first_ms = pm
+                .as_ref()
+                .map_or(PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64, |m| {
+                    m.slot_timeout_ms(peers[best_i].id, PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64)
+                });
+            // If best peer is >40ms away (e.g. APAC/GCC), dual-cast to top-2 peers immediately (0ms hedge)
+            let dual_now = second_i.is_some() && primary_rtt > 40.0;
+            (
+                best_i,
+                second_i,
+                first_ms,
+                second_i.is_some() && !dual_now,
+                dual_now,
+            )
         };
-        let mut ranked: Vec<(usize, f64)> = peers
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (i, pm.as_ref().map_or(0.0, |m| m.score(p.id, ctx))))
-            .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let best_i = ranked.first().map(|x| x.0).unwrap_or(0);
-        let second_i = ranked.get(1).map(|x| x.0);
-        let primary_rtt = pm
-            .as_ref()
-            .and_then(|m| m.peer_rtt_ms(peers[best_i].id))
-            .unwrap_or(100.0);
-        let first_ms = pm.as_ref().map_or(
-            PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64,
-            |m| m.slot_timeout_ms(peers[best_i].id, PROOF_FIRST_TRY_TIMEOUT.as_millis() as u64),
-        );
-        // If best peer is >40ms away (e.g. APAC/GCC), dual-cast to top-2 peers immediately (0ms hedge)
-        let dual_now = second_i.is_some() && primary_rtt > 40.0;
-        (best_i, second_i, first_ms, second_i.is_some() && !dual_now, dual_now)
-    };
     let primary = peers[idx].id;
 
     let outcome: Result<TMProofPathResponse, String> = async {
@@ -6575,16 +7037,27 @@ mod tests {
         let public_peer: IpAddr = "198.51.100.7".parse().unwrap();
 
         let mut h1 = HeaderMap::new();
-        h1.insert("x-challenger-client-hash", "0123456789abcdef".parse().unwrap());
+        h1.insert(
+            "x-challenger-client-hash",
+            "0123456789abcdef".parse().unwrap(),
+        );
         h1.insert("cf-connecting-ip", "203.0.113.9".parse().unwrap());
 
         let mut h2 = HeaderMap::new();
-        h2.insert("x-challenger-client-hash", "fedcba9876543210".parse().unwrap());
+        h2.insert(
+            "x-challenger-client-hash",
+            "fedcba9876543210".parse().unwrap(),
+        );
         h2.insert("cf-connecting-ip", "203.0.113.9".parse().unwrap());
 
         let b1 = extract_client_ip(&h1, proxy, true);
         let b2 = extract_client_ip(&h2, proxy, true);
-        assert_eq!(b1, "2001:db8:c4a1:0:123:4567:89ab:cdef".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            b1,
+            "2001:db8:c4a1:0:123:4567:89ab:cdef"
+                .parse::<IpAddr>()
+                .unwrap()
+        );
         assert_ne!(b1, b2);
         // Synthetic client-hash buckets MUST survive normalize_client_ip without collapsing to /48.
         assert_eq!(normalize_client_ip(b1), b1);
@@ -6625,9 +7098,14 @@ mod tests {
             "limit": 999999
         });
         let out = sanitize_forwarded_rpc_params(&req);
-        assert_eq!(out.get("ledger_index"), Some(&serde_json::json!("validated")));
+        assert_eq!(
+            out.get("ledger_index"),
+            Some(&serde_json::json!("validated"))
+        );
         assert_eq!(out.get("limit"), Some(&serde_json::json!(400)));
-        for forbidden in ["id", "command", "accounts", "full", "vetoed", "secret", "seed"] {
+        for forbidden in [
+            "id", "command", "accounts", "full", "vetoed", "secret", "seed",
+        ] {
             assert!(!out.contains_key(forbidden), "should strip {forbidden}");
         }
     }
@@ -6696,7 +7174,9 @@ mod tests {
         assert!(has_unsafe_path_component(Path::new("sub/.git/config")));
         assert!(has_unsafe_path_component(Path::new("../etc/passwd")));
         assert!(!has_unsafe_path_component(Path::new("index.html")));
-        assert!(!has_unsafe_path_component(Path::new("pkg/xrpl_light_wasm_bg.wasm")));
+        assert!(!has_unsafe_path_component(Path::new(
+            "pkg/xrpl_light_wasm_bg.wasm"
+        )));
     }
 
     #[test]
@@ -6713,8 +7193,7 @@ mod tests {
 
     #[test]
     fn client_msg_set_mode_deserializes_cleanly() {
-        let msg: ClientMsg =
-            serde_json::from_str(r#"{"type":"set_mode","compact":true}"#).unwrap();
+        let msg: ClientMsg = serde_json::from_str(r#"{"type":"set_mode","compact":true}"#).unwrap();
         assert!(matches!(msg, ClientMsg::SetMode { compact: true }));
 
         let msg_off: ClientMsg =
@@ -6744,14 +7223,14 @@ mod tests {
             proof_cache: RwLock::new(HashMap::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
-        hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
+            hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
-        verified_fee_cache: std::sync::Mutex::new(None),
+            verified_fee_cache: std::sync::Mutex::new(None),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),
@@ -6829,15 +7308,23 @@ mod tests {
     fn edge_secret_extracts_real_client_ip_and_rejects_spoof() {
         let public_cf_egress: IpAddr = "172.68.10.5".parse().unwrap();
         let mut h = HeaderMap::new();
-        h.insert("x-challenger-client-ip", HeaderValue::from_static("198.51.100.42"));
-        h.insert("x-challenger-edge-key", HeaderValue::from_static("super-secret-edge-key"));
+        h.insert(
+            "x-challenger-client-ip",
+            HeaderValue::from_static("198.51.100.42"),
+        );
+        h.insert(
+            "x-challenger-edge-key",
+            HeaderValue::from_static("super-secret-edge-key"),
+        );
 
-        let (ip, mesh) = extract_client_ip_with_edge(&h, public_cf_egress, false, Some("super-secret-edge-key"));
+        let (ip, mesh) =
+            extract_client_ip_with_edge(&h, public_cf_egress, false, Some("super-secret-edge-key"));
         assert!(mesh);
         assert_eq!(ip, "198.51.100.42".parse::<IpAddr>().unwrap());
 
         // Wrong key must NOT trust X-Challenger-Client-IP.
-        let (ip_bad, mesh_bad) = extract_client_ip_with_edge(&h, public_cf_egress, false, Some("wrong-key"));
+        let (ip_bad, mesh_bad) =
+            extract_client_ip_with_edge(&h, public_cf_egress, false, Some("wrong-key"));
         assert!(!mesh_bad);
         assert_eq!(ip_bad, public_cf_egress);
     }
@@ -6863,7 +7350,9 @@ mod tests {
         t.record_with_backend("ledger", RpcBackend::Lakehouse, true, 120);
         let mut prom = String::new();
         t.write_prometheus(&mut prom);
-        assert!(prom.contains("challenger_rpc_requests_total{method=\"simulate\",backend=\"hub\",status=\"ok\"} 1"));
+        assert!(prom.contains(
+            "challenger_rpc_requests_total{method=\"simulate\",backend=\"hub\",status=\"ok\"} 1"
+        ));
         assert!(prom.contains("challenger_rpc_requests_total{method=\"ledger\",backend=\"lakehouse\",status=\"ok\"} 1"));
         assert!(prom.contains("challenger_rpc_duration_ms_bucket{method=\"ledger\",backend=\"lakehouse\",le=\"250\"} 1"));
     }

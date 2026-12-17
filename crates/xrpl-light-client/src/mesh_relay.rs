@@ -776,9 +776,8 @@ async fn run_auto_quick_tunnel_and_register(
     info!(url = %tunnel_url, "auto Cloudflare Quick Tunnel active for mesh relay");
     metrics.set_public_url(Some(tunnel_url.clone()));
 
-    let drain_task = tokio::spawn(async move {
-        while let Ok(Some(_)) = lines.next_line().await {}
-    });
+    let drain_task =
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
     run_mesh_registration_loop(tunnel_url, region, callsign, metrics, shutdown_rx).await;
 
@@ -961,10 +960,7 @@ fn extract_client_ip(headers: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>)
     peer.map(|ConnectInfo(addr)| addr.ip())
 }
 
-async fn mesh_http_rpc_handler(
-    State(relay): State<MeshRelayState>,
-    body: String,
-) -> Response {
+async fn mesh_http_rpc_handler(State(relay): State<MeshRelayState>, body: String) -> Response {
     let Ok(_permit) = relay.http_limit.clone().try_acquire_owned() else {
         return cors_json_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1229,7 +1225,10 @@ mod tests {
     fn cli_flags_parse_join_mesh_defaults_and_overrides() {
         let default_cfg = parse_args_from(std::iter::empty::<&str>()).expect("default args");
         assert!(!default_cfg.mesh.enabled);
-        assert_eq!(default_cfg.mesh.listen, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            default_cfg.mesh.listen,
+            "0.0.0.0:8080".parse::<SocketAddr>().unwrap()
+        );
         assert_eq!(default_cfg.mesh.public_url, None);
         assert_eq!(default_cfg.mesh.region, None);
 
@@ -1244,7 +1243,10 @@ mod tests {
         ])
         .expect("mesh args valid");
         assert!(mesh_cfg.mesh.enabled);
-        assert_eq!(mesh_cfg.mesh.listen, "127.0.0.1:9090".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            mesh_cfg.mesh.listen,
+            "127.0.0.1:9090".parse::<SocketAddr>().unwrap()
+        );
         assert_eq!(
             mesh_cfg.mesh.public_url.as_deref(),
             Some("https://relay.example.com/")
@@ -1306,11 +1308,8 @@ mod tests {
         assert_eq!(with_region["region"], "eu-central");
         assert_eq!(with_region["callsign"], "Quorum-Falcon-A1");
 
-        let auto_region = build_register_payload(
-            "https://my-node.example.com",
-            None,
-            "Apex-Runner-9F",
-        );
+        let auto_region =
+            build_register_payload("https://my-node.example.com", None, "Apex-Runner-9F");
         assert_eq!(auto_region["url"], "https://my-node.example.com");
         assert!(auto_region["region"].is_null());
         assert_eq!(auto_region["callsign"], "Apex-Runner-9F");
@@ -1318,8 +1317,10 @@ mod tests {
 
     #[test]
     fn client_limiter_enforces_global_and_per_ip_limits_and_releases_on_drop() {
-        let mut cfg = MeshConfig::default();
-        cfg.enabled = true;
+        let cfg = MeshConfig {
+            enabled: true,
+            ..MeshConfig::default()
+        };
         let mut metrics = MeshMetrics::from_config(&cfg);
         metrics.max_clients = 3;
         let metrics = Arc::new(metrics);
@@ -1349,9 +1350,11 @@ mod tests {
 
     #[test]
     fn metrics_snapshot_tracks_latency_percentiles_and_registration() {
-        let mut cfg = MeshConfig::default();
-        cfg.public_url = Some("https://relay.example.com".to_owned());
-        cfg.region = Some("eu-central".to_owned());
+        let cfg = MeshConfig {
+            public_url: Some("https://relay.example.com".to_owned()),
+            region: Some("eu-central".to_owned()),
+            ..MeshConfig::default()
+        };
         let metrics = MeshMetrics::from_config(&cfg);
 
         for ms in [1u64, 2, 3, 4, 10, 20, 50, 100] {
@@ -1427,7 +1430,10 @@ mod tests {
         assert!(!mesh_metrics.is_serving());
 
         // 1. Live start via toggle()
-        let started = controller.toggle(Arc::clone(&state)).await.expect("start relay");
+        let started = controller
+            .toggle(Arc::clone(&state))
+            .await
+            .expect("start relay");
         assert!(started);
         assert!(mesh_metrics.is_serving());
         let bound_addr = mesh_metrics.listen_addr();
@@ -1442,7 +1448,10 @@ mod tests {
             .await
             .expect("write request");
         let mut resp_bytes = Vec::new();
-        stream.read_to_end(&mut resp_bytes).await.expect("read response");
+        stream
+            .read_to_end(&mut resp_bytes)
+            .await
+            .expect("read response");
         let resp_str = String::from_utf8_lossy(&resp_bytes);
         assert!(
             resp_str.starts_with("HTTP/1.1 200 OK"),
@@ -1479,7 +1488,10 @@ mod tests {
         );
 
         // 3. Live stop via toggle()
-        let stopped_state = controller.toggle(Arc::clone(&state)).await.expect("stop relay");
+        let stopped_state = controller
+            .toggle(Arc::clone(&state))
+            .await
+            .expect("stop relay");
         assert!(!stopped_state);
         assert!(!mesh_metrics.is_serving());
 

@@ -474,7 +474,11 @@ impl ProtoMessage for TMProposeSet {
                 }
                 7 => checked_signature = Some(reader.read_bool(wt)?),
                 10 => {
-                    check_repeated_cap(added_transactions.len(), MAX_PROTO_TXS, "addedTransactions")?;
+                    check_repeated_cap(
+                        added_transactions.len(),
+                        MAX_PROTO_TXS,
+                        "addedTransactions",
+                    )?;
                     added_transactions
                         .push(decode_hash256(reader.read_bytes(wt)?, "addedTransactions")?);
                 }
@@ -1750,11 +1754,7 @@ impl ProtoMessage for TMCluster {
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
                 1 => {
-                    check_repeated_cap(
-                        cluster_nodes.len(),
-                        MAX_PROTO_META_ITEMS,
-                        "clusterNodes",
-                    )?;
+                    check_repeated_cap(cluster_nodes.len(), MAX_PROTO_META_ITEMS, "clusterNodes")?;
                     let sub = reader.read_bytes(wt)?;
                     cluster_nodes.push(TMClusterNode::decode_proto(sub)?);
                 }

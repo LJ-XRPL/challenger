@@ -55,7 +55,14 @@ pub(crate) fn simulate_from_ledger_snapshot(
         fees,
         true,
     );
-    simulate_on_view(&mut view, &snap.header, is_open, validated, network_id, params)
+    simulate_on_view(
+        &mut view,
+        &snap.header,
+        is_open,
+        validated,
+        network_id,
+        params,
+    )
 }
 
 /// Core XLS-69 dry-run executor operating on a throwaway [`OpenView`].
@@ -136,20 +143,14 @@ pub(crate) fn simulate_on_view(
         "engine_result".to_owned(),
         Value::String(apply_res.ter.token().to_owned()),
     );
-    res.insert(
-        "engine_result_code".to_owned(),
-        json!(apply_res.ter.code()),
-    );
+    res.insert("engine_result_code".to_owned(), json!(apply_res.ter.code()));
     res.insert(
         "engine_result_message".to_owned(),
         Value::String(apply_res.ter.human().to_owned()),
     );
 
     if is_open {
-        res.insert(
-            "ledger_current_index".to_owned(),
-            json!(header.ledger_seq),
-        );
+        res.insert("ledger_current_index".to_owned(), json!(header.ledger_seq));
     } else {
         res.insert("ledger_index".to_owned(), json!(header.ledger_seq));
         res.insert(
@@ -167,9 +168,9 @@ pub(crate) fn simulate_on_view(
             Value::String(hex::encode_upper(tx_bytes)),
         );
         if let Some(meta) = &apply_res.meta {
-            let meta_bytes = meta
-                .to_bytes()
-                .map_err(|e| RpcError::invalid_transaction(format!("Failed to serialize meta: {e}")))?;
+            let meta_bytes = meta.to_bytes().map_err(|e| {
+                RpcError::invalid_transaction(format!("Failed to serialize meta: {e}"))
+            })?;
             res.insert(
                 "meta_blob".to_owned(),
                 Value::String(hex::encode_upper(meta_bytes)),
@@ -262,7 +263,10 @@ mod tests {
         for (acct, bal) in [(alice, 100_000_000u64), (bob, 50_000_000u64)] {
             let sle = create_account_root(acct, bal, 7).unwrap();
             state_map
-                .put(*Keylet::account(&acct).key.as_bytes(), serialize(&sle).unwrap())
+                .put(
+                    *Keylet::account(&acct).key.as_bytes(),
+                    serialize(&sle).unwrap(),
+                )
                 .unwrap();
         }
         let header = LedgerHeader {
@@ -361,7 +365,10 @@ mod tests {
         for (acct, bal) in [(alice, 100_000_000u64), (bob, 50_000_000u64)] {
             let sle = create_account_root(acct, bal, 11).unwrap();
             state_map
-                .put(*Keylet::account(&acct).key.as_bytes(), serialize(&sle).unwrap())
+                .put(
+                    *Keylet::account(&acct).key.as_bytes(),
+                    serialize(&sle).unwrap(),
+                )
                 .unwrap();
         }
         let tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);

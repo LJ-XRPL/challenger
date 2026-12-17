@@ -710,9 +710,7 @@ mod tests {
         err_batch
             .set_amount(sf::FEE, STAmount::xrp(50).unwrap())
             .unwrap();
-        err_batch
-            .set_array(sf::RAW_TRANSACTIONS, err_raw)
-            .unwrap();
+        err_batch.set_array(sf::RAW_TRANSACTIONS, err_raw).unwrap();
         sign_transaction(&mut err_batch, &apk.0, ask.as_secret_key()).unwrap();
 
         assert!(engine

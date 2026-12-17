@@ -1413,7 +1413,10 @@ fn account_tx_scan<FLoad>(
     mut load_tx_map: FLoad,
 ) -> Result<Value, RpcError>
 where
-    FLoad: FnMut(u32, &mut dyn FnMut(&LedgerHeader, &SHAMap) -> Result<(), RpcError>) -> Result<(), RpcError>,
+    FLoad: FnMut(
+        u32,
+        &mut dyn FnMut(&LedgerHeader, &SHAMap) -> Result<(), RpcError>,
+    ) -> Result<(), RpcError>,
 {
     let mut result = json!({"status": "success", "account": p.address, "ledger_index_min": p.start,
         "ledger_index_max": p.end, "validated": true, "limit": p.lim});
@@ -2048,7 +2051,8 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
     }
     let scan_min = oldest.max(latest.saturating_sub(1023));
     for seq in (scan_min..=latest).rev() {
-        let Some((header, tx_map)) = manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)? else {
+        let Some((header, tx_map)) = manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)?
+        else {
             continue;
         };
         if let Some(bytes) = tx_map.get(&tx_hash.0) {
@@ -2365,6 +2369,7 @@ pub(crate) fn tx_lookup_from_store(
 /// Formats a single transaction entry for `ledger(transactions: true)` using `rippled`'s
 /// API v1 flat tx + `"metaData"` JSON schema (or hex hash / binary blob when requested).
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn format_ledger_tx_entry(
     key: &[u8; 32],
     payload: &[u8],
@@ -2425,10 +2430,7 @@ pub(crate) fn format_ledger_tx_entry_versioned(
         );
         if api_version >= 2 {
             if let Some(mb) = meta_bytes_opt {
-                item.insert(
-                    "meta_blob".to_owned(),
-                    Value::String(hex::encode_upper(mb)),
-                );
+                item.insert("meta_blob".to_owned(), Value::String(hex::encode_upper(mb)));
             }
         } else {
             item.insert("ledger_index".to_owned(), json!(ledger_seq));
@@ -2879,11 +2881,19 @@ fn amount_to_f64(amt: &STAmount) -> f64 {
     match amt {
         STAmount::Xrp { drops, negative } => {
             let v = (*drops as f64) / 1_000_000.0;
-            if *negative { -v } else { v }
+            if *negative {
+                -v
+            } else {
+                v
+            }
         }
         STAmount::Iou { value, .. } => {
             let v = (value.mantissa as f64) * 10f64.powi(i32::from(value.exponent));
-            if value.negative { -v } else { v }
+            if value.negative {
+                -v
+            } else {
+                v
+            }
         }
         STAmount::Mpt { value, .. } => *value as f64,
     }
@@ -3054,8 +3064,11 @@ fn ripple_path_find_impl<S: StateRead>(state: &S, params: &Value) -> Result<Valu
     let dst_amt_val = params
         .get("destination_amount")
         .ok_or_else(|| ReadErr::Rpc(RpcError::invalid_params("Missing `destination_amount`")))?;
-    let dst_amt = xrpl_codec::amount_from_json(dst_amt_val)
-        .map_err(|e| ReadErr::Rpc(RpcError::invalid_params(format!("Invalid `destination_amount`: {e}"))))?;
+    let dst_amt = xrpl_codec::amount_from_json(dst_amt_val).map_err(|e| {
+        ReadErr::Rpc(RpcError::invalid_params(format!(
+            "Invalid `destination_amount`: {e}"
+        )))
+    })?;
 
     let src_root = state
         .get_sle(&Keylet::account(&src_acct).key.0)?
@@ -3511,7 +3524,8 @@ mod tests {
             .set_amount(sf::FEE, STAmount::xrp(2_000_000).unwrap())
             .unwrap();
         let p_del = encode_pair(&acct_del, &meta_ok);
-        let out_del = format_tx_entry(&post_seq_header, &Hash256([6u8; 32]), &p_del, false).unwrap();
+        let out_del =
+            format_tx_entry(&post_seq_header, &Hash256([6u8; 32]), &p_del, false).unwrap();
         assert_eq!(out_del["delivered_amount"], "unavailable");
 
         // 4. Failed Payment (tecPATH_PARTIAL = 101 != 0) -> delivered_amount MUST be absent!
@@ -3562,7 +3576,7 @@ mod tests {
         let chk = xrpl_crypto::sha256(&xrpl_crypto::sha256(&raw));
         raw.extend_from_slice(&chk[..4]);
         let alpha = xrpl_crypto::XRPL_ALPHABET;
-        let mut digits = vec![0u8; 40];
+        let mut digits = [0u8; 40];
         let mut dlen = 0usize;
         for &b in &raw {
             let mut carry = u32::from(b);
@@ -3693,10 +3707,12 @@ mod tests {
         xrpl_codec::write_vl(&serialize(&tx).unwrap(), &mut payload).unwrap();
         xrpl_codec::write_vl(&serialize(&meta).unwrap(), &mut payload).unwrap();
 
-        let mut header = LedgerHeader::default();
-        header.ledger_seq = 100_000_000;
-        header.close_time = 86_400;
-        header.hash = [0xAA; 32];
+        let header = LedgerHeader {
+            ledger_seq: 100_000_000,
+            close_time: 86_400,
+            hash: [0xAA; 32],
+            ..LedgerHeader::default()
+        };
 
         // API v2 JSON `tx` response
         let v2_json =

@@ -1379,7 +1379,10 @@ mod tests {
 
         // Both peer 0 and peer 1 send `shared_tx` to the hub.
         peers[0]
-            .send_to(peer_to_hub_ids[0], &PeerMessage::Transaction(shared_tx.clone()))
+            .send_to(
+                peer_to_hub_ids[0],
+                &PeerMessage::Transaction(shared_tx.clone()),
+            )
             .await
             .unwrap();
         // Wait for the hub to receive the first copy so peer 0 is definitely first.
@@ -1398,7 +1401,10 @@ mod tests {
             }
         };
         peers[1]
-            .send_to(peer_to_hub_ids[1], &PeerMessage::Transaction(shared_tx.clone()))
+            .send_to(
+                peer_to_hub_ids[1],
+                &PeerMessage::Transaction(shared_tx.clone()),
+            )
             .await
             .unwrap();
         // Wait until peer 1's duplicate is recorded and dropped at the hub's peer edge.
@@ -1412,8 +1418,13 @@ mod tests {
 
         // Relay from hub: must exclude peer 0 (origin) AND peer 1 (known duplicate sender),
         // and cap fan-out at tx_relay_fanout = 2 out of the 3 remaining peers (2, 3, 4).
-        let sent = hub.relay_transaction(Some(first_peer), shared_tx.clone()).await;
-        assert_eq!(sent, 2, "relay_transaction must cap fan-out at tx_relay_fanout=2");
+        let sent = hub
+            .relay_transaction(Some(first_peer), shared_tx.clone())
+            .await;
+        assert_eq!(
+            sent, 2,
+            "relay_transaction must cap fan-out at tx_relay_fanout=2"
+        );
 
         // Verify peer 0 and peer 1 do NOT receive echo-backs.
         for (idx, rx) in peer_rxs.iter_mut().take(2).enumerate() {

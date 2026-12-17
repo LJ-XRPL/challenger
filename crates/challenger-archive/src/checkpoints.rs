@@ -8,8 +8,8 @@
 //!   4. Applies `StateOp`s sequentially into an O(1) `HashMap<[u8; 32], Vec<u8>>` and only sorts
 //!      in parallel (`par_sort_unstable_by_key`) at each 1M-ledger checkpoint boundary.
 
-use crate::r2::ObjectStore;
 use crate::decode_binary_ledger;
+use crate::r2::ObjectStore;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
@@ -42,6 +42,7 @@ struct DecodedPackOps {
     ledgers: Vec<(u32, Vec<StateOp>)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_build_checkpoints(
     store: Arc<ObjectStore>,
     archive_base: String,
@@ -76,7 +77,11 @@ pub async fn run_build_checkpoints(
                 if latest >= cur_start && latest < to_seq {
                     let cp_key = format!("state_v3/{latest:09}.cstate");
                     if let Ok(Some(cp_blob)) = store.get(&cp_key).await {
-                        info!(seq = latest, mb = format!("{:.2}", cp_blob.len() as f64 / 1048576.0), "resuming from existing R2 CHALSTATE checkpoint");
+                        info!(
+                            seq = latest,
+                            mb = format!("{:.2}", cp_blob.len() as f64 / 1048576.0),
+                            "resuming from existing R2 CHALSTATE checkpoint"
+                        );
                         state = tokio::task::spawn_blocking(move || decode_chalstate_all(&cp_blob))
                             .await
                             .map_err(|e| e.to_string())??;
@@ -91,7 +96,11 @@ pub async fn run_build_checkpoints(
                         }
                         cur_start = latest + 1;
                         resumed = true;
-                        info!(resume_from = cur_start, entries = state.len(), "resumed state map cleanly");
+                        info!(
+                            resume_from = cur_start,
+                            entries = state.len(),
+                            "resumed state map cleanly"
+                        );
                     }
                 }
             }
@@ -144,10 +153,14 @@ pub async fn run_build_checkpoints(
                 let dict_c = Arc::clone(&dict_bg);
                 in_flight.push_back(tokio::spawn(async move {
                     let raw = fetch_r2_pack_with_retry(&store_c, &key).await?;
-                    let ledgers = tokio::task::spawn_blocking(move || decode_cpack_to_ops(&raw, &dict_c))
-                        .await
-                        .map_err(|e| e.to_string())??;
-                    Ok::<DecodedPackOps, String>(DecodedPackOps { pack_base: b, ledgers })
+                    let ledgers =
+                        tokio::task::spawn_blocking(move || decode_cpack_to_ops(&raw, &dict_c))
+                            .await
+                            .map_err(|e| e.to_string())??;
+                    Ok::<DecodedPackOps, String>(DecodedPackOps {
+                        pack_base: b,
+                        ledgers,
+                    })
                 }));
             }
 
@@ -200,7 +213,11 @@ pub async fn run_build_checkpoints(
                         "uploaded CHALSTATE v1 checkpoint to R2"
                     );
                 } else {
-                    info!(seq, entries = state.len(), "checkpoint already in R2; skipped upload");
+                    info!(
+                        seq,
+                        entries = state.len(),
+                        "checkpoint already in R2; skipped upload"
+                    );
                 }
                 if !checkpoints_done.contains(&seq) {
                     checkpoints_done.push(seq);
@@ -409,7 +426,8 @@ fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<(u32, Vec<StateOp
     let mut slices: Vec<&[u8]> = Vec::with_capacity(count.min(65_536));
     for i in 0..count {
         let p = dir_start + i * DIR_ENTRY_BYTES;
-        let Ok(off) = usize::try_from(u64::from_le_bytes(pack[p..p + 8].try_into().unwrap())) else {
+        let Ok(off) = usize::try_from(u64::from_le_bytes(pack[p..p + 8].try_into().unwrap()))
+        else {
             continue;
         };
         let len = u32::from_le_bytes(pack[p + 8..p + 12].try_into().unwrap()) as usize;
@@ -507,7 +525,8 @@ fn encode_chalstate(
     state: &HashMap<[u8; 32], Vec<u8>>,
     zstd_level: i32,
 ) -> Result<Vec<u8>, String> {
-    let mut entries: Vec<(&[u8; 32], &[u8])> = state.iter().map(|(k, v)| (k, v.as_slice())).collect();
+    let mut entries: Vec<(&[u8; 32], &[u8])> =
+        state.iter().map(|(k, v)| (k, v.as_slice())).collect();
     entries.par_sort_unstable_by_key(|(k, _)| **k);
     let chunks: Vec<&[(&[u8; 32], &[u8])]> = entries.chunks(STATE_BLOCK_ENTRIES).collect();
 
@@ -667,7 +686,12 @@ pub async fn run_repair_dir_indexes(
         })
         .unwrap_or_default();
     cps.sort_unstable();
-    info!(count = cps.len(), from = from_seq, to = to_seq, "starting DirectoryNode.Indexes repair");
+    info!(
+        count = cps.len(),
+        from = from_seq,
+        to = to_seq,
+        "starting DirectoryNode.Indexes repair"
+    );
 
     for seq in cps {
         let t0 = Instant::now();
