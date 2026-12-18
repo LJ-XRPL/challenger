@@ -720,8 +720,8 @@ pub struct RelayNodeTelemetry {
     pub latest_ledger_seq: u32,
     /// Total state/tx proofs served.
     pub proofs_served: u64,
-    /// Proofs satisfied from the in-memory proof cache.
-    pub proof_cache_hits: u64,
+    /// Proofs satisfied from the in-memory proof cache; `None` when the relay omits it.
+    pub proof_cache_hits: Option<u64>,
     /// Concurrent identical proof requests coalesced onto an in-flight lookup.
     pub proof_coalesced: u64,
     /// Hedged secondary proof lookups issued after slow primary peer response.
@@ -742,21 +742,36 @@ pub struct RelayNodeTelemetry {
     pub p95_ms: Option<u64>,
     /// 99th percentile (p99) RPC latency in milliseconds, if samples exist.
     pub p99_ms: Option<u64>,
+    /// RPC latency sample count (`rpc_telemetry.samples`), if published.
+    pub rpc_samples: Option<u64>,
+    /// Operator-facing display label (community relays publish `label`).
+    pub label: Option<String>,
+    /// Directory `kind` (e.g. `relay`, `community-relay`), if published.
+    pub kind: Option<String>,
+    /// Directory `identity_verified`, if published.
+    pub identity_verified: Option<bool>,
+    /// Relay uptime in seconds (`uptime_secs`), if published.
+    pub uptime_secs: Option<u64>,
 }
 
 impl RelayNodeTelemetry {
     /// Proof cache hit percentage (`0..=100`), or `None` when no proofs have been served.
     #[must_use]
     pub fn cache_hit_pct(&self) -> Option<u64> {
+        let hits = self.proof_cache_hits?;
         if self.proofs_served == 0 {
             None
         } else {
-            Some(
-                self.proof_cache_hits
-                    .min(self.proofs_served)
-                    .saturating_mul(100)
-                    / self.proofs_served,
-            )
+            Some(hits.min(self.proofs_served).saturating_mul(100) / self.proofs_served)
+        }
+    }
+
+    /// Display name: the community `label` when present, otherwise the raw `id`.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        match self.label.as_deref().map(str::trim) {
+            Some(label) if !label.is_empty() => label,
+            _ => self.id.as_str(),
         }
     }
 }
@@ -780,11 +795,63 @@ fn relay_opt_u64(node: &Value, key: &str, rpc_key: &str) -> Option<u64> {
     })
 }
 
+/// A parsed Challenger Mesh `/network.json` manifest: relay rows plus freshness metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MeshManifest {
+    /// Relay rows from the manifest `nodes` array.
+    pub relays: Vec<RelayNodeTelemetry>,
+    /// Manifest `generated_at` (Unix seconds), if published.
+    pub generated_at: Option<u64>,
+    /// Manifest `ttl_secs`, if published.
+    pub ttl_secs: Option<u64>,
+}
+
+/// Maximum length (in chars) kept from untrusted directory strings such as `label`.
+const MESH_TEXT_MAX_CHARS: usize = 64;
+
+/// Sanitizes an untrusted directory string for terminal display: drops control characters
+/// (ESC, newline, tab, C1 controls, ...) and caps the length at [`MESH_TEXT_MAX_CHARS`]
+/// (ending in `…` when truncated). Returns `None` if nothing printable remains.
+fn sanitize_mesh_text(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MESH_TEXT_MAX_CHARS {
+        return Some(trimmed.to_owned());
+    }
+    let mut out: String = trimmed.chars().take(MESH_TEXT_MAX_CHARS - 1).collect();
+    out.push('…');
+    Some(out)
+}
+
+fn relay_opt_str(node: &Value, key: &str) -> Option<String> {
+    node.get(key)
+        .and_then(Value::as_str)
+        .and_then(sanitize_mesh_text)
+}
+
+/// Normalizes a manifest `generated_at` to Unix seconds; values that look like milliseconds
+/// (> 1e11, i.e. year 5138 in seconds) are divided by 1000.
+fn normalize_mesh_timestamp(ts: u64) -> u64 {
+    if ts > 100_000_000_000 {
+        ts / 1000
+    } else {
+        ts
+    }
+}
+
 /// Parses a Challenger Mesh `/network.json` payload into a list of [`RelayNodeTelemetry`].
 ///
 /// Accepts both flat per-node metric fields (as emitted by `challenger-mesh`) and
 /// nested `rpc_telemetry` / `telemetry` sub-objects.
 pub fn parse_mesh_manifest(body: &str) -> Result<Vec<RelayNodeTelemetry>, String> {
+    parse_mesh_manifest_full(body).map(|m| m.relays)
+}
+
+/// Parses a Challenger Mesh `/network.json` payload including `generated_at` / `ttl_secs`.
+pub(crate) fn parse_mesh_manifest_full(body: &str) -> Result<MeshManifest, String> {
     let root: Value =
         serde_json::from_str(body).map_err(|e| format!("invalid mesh manifest JSON: {e}"))?;
     let nodes = root
@@ -800,13 +867,13 @@ pub fn parse_mesh_manifest(body: &str) -> Result<Vec<RelayNodeTelemetry>, String
         let id = item
             .get("id")
             .and_then(Value::as_str)
-            .unwrap_or("-")
-            .to_owned();
+            .and_then(sanitize_mesh_text)
+            .unwrap_or_else(|| "-".to_owned());
         let region = item
             .get("region")
             .and_then(Value::as_str)
-            .unwrap_or("-")
-            .to_owned();
+            .and_then(sanitize_mesh_text)
+            .unwrap_or_else(|| "-".to_owned());
         let healthy = item
             .get("healthy")
             .and_then(Value::as_bool)
@@ -823,7 +890,14 @@ pub fn parse_mesh_manifest(body: &str) -> Result<Vec<RelayNodeTelemetry>, String
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
         let proofs_served = relay_u64(item, "proofs_served");
-        let proof_cache_hits = relay_u64(item, "proof_cache_hits");
+        let proof_cache_hits = item
+            .get("proof_cache_hits")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                item.get("telemetry")
+                    .and_then(|t| t.get("proof_cache_hits"))
+                    .and_then(Value::as_u64)
+            });
         let proof_coalesced = relay_u64(item, "proof_coalesced");
         let proof_hedged = relay_u64(item, "proof_hedged");
         let proof_peer_timeouts = relay_u64(item, "proof_peer_timeouts");
@@ -838,6 +912,11 @@ pub fn parse_mesh_manifest(body: &str) -> Result<Vec<RelayNodeTelemetry>, String
         let p50_ms = relay_opt_u64(item, "p50_ms", "p50_ms");
         let p95_ms = relay_opt_u64(item, "p95_ms", "p95_ms");
         let p99_ms = relay_opt_u64(item, "p99_ms", "p99_ms");
+        let rpc_samples = relay_opt_u64(item, "samples", "samples");
+        let label = relay_opt_str(item, "label");
+        let kind = relay_opt_str(item, "kind");
+        let identity_verified = item.get("identity_verified").and_then(Value::as_bool);
+        let uptime_secs = item.get("uptime_secs").and_then(Value::as_u64);
 
         out.push(RelayNodeTelemetry {
             id,
@@ -858,12 +937,24 @@ pub fn parse_mesh_manifest(body: &str) -> Result<Vec<RelayNodeTelemetry>, String
             p50_ms,
             p95_ms,
             p99_ms,
+            rpc_samples,
+            label,
+            kind,
+            identity_verified,
+            uptime_secs,
         });
     }
-    Ok(out)
+    Ok(MeshManifest {
+        relays: out,
+        generated_at: root
+            .get("generated_at")
+            .and_then(Value::as_u64)
+            .map(normalize_mesh_timestamp),
+        ttl_secs: root.get("ttl_secs").and_then(Value::as_u64),
+    })
 }
 
-async fn fetch_mesh_manifest(url: &str) -> Result<Vec<RelayNodeTelemetry>, String> {
+async fn fetch_mesh_manifest(url: &str) -> Result<MeshManifest, String> {
     let (status, body) = xrpl_overlay::http::http_request(
         "GET",
         url,
@@ -876,7 +967,246 @@ async fn fetch_mesh_manifest(url: &str) -> Result<Vec<RelayNodeTelemetry>, Strin
     if status != 200 {
         return Err(format!("mesh manifest HTTP {status}"));
     }
-    parse_mesh_manifest(&body)
+    parse_mesh_manifest_full(&body)
+}
+
+/// A relay whose `latest_ledger_seq` trails the node's validated ledger by more than this
+/// many ledgers is flagged as lagging. ~10 ledgers is roughly 40 s of mainnet closes,
+/// comfortably beyond normal probe/manifest skew of a few ledgers.
+const MESH_TIP_LAG_LEDGERS: u64 = 10;
+
+/// RPC latency percentiles computed from fewer samples than this are shown as low-sample
+/// (`low`) instead of a millisecond value, so e.g. `0/0ms` from 5 samples is not read as fast.
+const MESH_MIN_RPC_SAMPLES: u64 = 10;
+
+/// Fallback staleness window used only when the manifest omits `ttl_secs`.
+const MESH_DEFAULT_TTL_SECS: u64 = 300;
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Freshness of the Mesh Fleet data held by the TUI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeshFleetStatus {
+    /// `generated_at` of the last successfully parsed manifest (Unix seconds).
+    pub generated_at: Option<u64>,
+    /// `ttl_secs` of the last successfully parsed manifest.
+    pub ttl_secs: Option<u64>,
+    /// Local Unix time of the last successful poll.
+    pub fetched_at: Option<u64>,
+    /// Error from the most recent poll, if it failed.
+    pub last_error: Option<String>,
+}
+
+impl MeshFleetStatus {
+    /// Records a successful poll.
+    fn record_ok(&mut self, manifest: &MeshManifest, now: u64) {
+        self.generated_at = manifest.generated_at;
+        self.ttl_secs = manifest.ttl_secs;
+        self.fetched_at = Some(now);
+        self.last_error = None;
+    }
+
+    /// Records a failed poll; previously fetched rows and metadata are kept.
+    fn record_err(&mut self, err: String) {
+        self.last_error = Some(err);
+    }
+}
+
+/// State sent from the background manifest poller to the render loop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MeshFleetState {
+    relays: Vec<RelayNodeTelemetry>,
+    status: MeshFleetStatus,
+}
+
+/// Why the Mesh Fleet data should be treated as stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MeshStaleness {
+    /// The most recent poll failed.
+    PollFailed(String),
+    /// The manifest is older than its TTL.
+    Expired { age_secs: u64, ttl_secs: u64 },
+}
+
+/// Age of the manifest in seconds: `now - generated_at` when published, otherwise the time
+/// since the last successful local fetch. If `generated_at` is ahead of the local clock
+/// (clock skew between this host and the directory), the local fetch time is used instead.
+/// `None` if nothing was ever fetched.
+fn mesh_manifest_age_secs(status: &MeshFleetStatus, now: u64) -> Option<u64> {
+    match status.generated_at {
+        Some(generated) if generated <= now => Some(now - generated),
+        _ => status.fetched_at.map(|t| now.saturating_sub(t)),
+    }
+}
+
+/// Returns the staleness reason, if any. A failed poll wins over an expired manifest.
+fn mesh_staleness(status: &MeshFleetStatus, now: u64) -> Option<MeshStaleness> {
+    if let Some(err) = &status.last_error {
+        return Some(MeshStaleness::PollFailed(err.clone()));
+    }
+    let age = mesh_manifest_age_secs(status, now)?;
+    let ttl = status.ttl_secs.unwrap_or(MESH_DEFAULT_TTL_SECS);
+    (age > ttl).then_some(MeshStaleness::Expired {
+        age_secs: age,
+        ttl_secs: ttl,
+    })
+}
+
+/// Compact duration for ages/uptimes: `42s`, `5m`, `3h`, `2d`.
+fn format_mesh_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+/// Human-readable stale/offline warning, including data age and the last error.
+fn mesh_stale_warning(stale: &MeshStaleness, age_secs: Option<u64>, has_rows: bool) -> String {
+    let age = age_secs.map_or_else(|| "unknown".to_owned(), format_mesh_duration);
+    match stale {
+        MeshStaleness::PollFailed(err) if has_rows => {
+            format!("⚠ STALE · manifest poll failed: {err} · showing data {age} old")
+        }
+        MeshStaleness::PollFailed(err) => format!("⚠ OFFLINE · manifest poll failed: {err}"),
+        MeshStaleness::Expired { age_secs, ttl_secs } => format!(
+            "⚠ STALE · manifest {} old exceeds ttl {ttl_secs}s",
+            format_mesh_duration(*age_secs)
+        ),
+    }
+}
+
+/// Ledgers by which a relay tip trails the node's validated ledger, when that exceeds
+/// [`MESH_TIP_LAG_LEDGERS`]. `None` when either ledger is unknown or the relay is not lagging.
+fn mesh_tip_lag(relay_tip: u32, node_validated: Option<u64>) -> Option<u64> {
+    let node = node_validated.filter(|v| *v > 0)?;
+    if relay_tip == 0 {
+        return None;
+    }
+    let lag = node.saturating_sub(u64::from(relay_tip));
+    (lag > MESH_TIP_LAG_LEDGERS).then_some(lag)
+}
+
+/// CACHE% cell: `n/a` when the relay does not report cache hits (or served no proofs).
+fn format_mesh_cache(relay: &RelayNodeTelemetry) -> String {
+    relay
+        .cache_hit_pct()
+        .map_or_else(|| "n/a".to_owned(), |pct| format!("{pct}%"))
+}
+
+/// Classified RPC latency for a relay, used for both the cell text and its color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeshRpcLatency {
+    /// Latency not reported.
+    Missing,
+    /// Percentiles computed from fewer than [`MESH_MIN_RPC_SAMPLES`] samples.
+    LowSamples,
+    /// Usable percentiles (at least one of p50/p95 present).
+    Values { p50: Option<u64>, p95: Option<u64> },
+}
+
+fn mesh_rpc_latency(relay: &RelayNodeTelemetry) -> MeshRpcLatency {
+    if relay.rpc_samples.is_some_and(|n| n < MESH_MIN_RPC_SAMPLES) {
+        MeshRpcLatency::LowSamples
+    } else if relay.p50_ms.is_none() && relay.p95_ms.is_none() {
+        MeshRpcLatency::Missing
+    } else {
+        MeshRpcLatency::Values {
+            p50: relay.p50_ms,
+            p95: relay.p95_ms,
+        }
+    }
+}
+
+/// RPC p50/p95 cell: `n/a` when latency is not reported, `low` when the sample count is
+/// known and below [`MESH_MIN_RPC_SAMPLES`].
+fn format_mesh_rpc_latency(relay: &RelayNodeTelemetry) -> String {
+    match mesh_rpc_latency(relay) {
+        MeshRpcLatency::LowSamples => "low".to_owned(),
+        MeshRpcLatency::Missing => "n/a".to_owned(),
+        MeshRpcLatency::Values { p50, p95 } => match (p50, p95) {
+            (Some(p50), Some(p95)) => format!("{p50}/{p95}ms"),
+            (Some(p50), None) => format!("{p50}/-ms"),
+            (None, Some(p95)) => format!("-/{p95}ms"),
+            (None, None) => "n/a".to_owned(),
+        },
+    }
+}
+
+/// Identity tag: kind (`core` for `relay`, `comm` for `community-relay`, other kinds as
+/// published) plus `✓`/`✗` when `identity_verified` is published.
+fn format_mesh_identity(relay: &RelayNodeTelemetry) -> String {
+    let kind = match relay.kind.as_deref() {
+        Some("relay") => "core".to_owned(),
+        Some("community-relay") => "comm".to_owned(),
+        Some(other) => other.to_owned(),
+        None => String::new(),
+    };
+    let verified = match relay.identity_verified {
+        Some(true) => "✓",
+        Some(false) => "✗",
+        None => "",
+    };
+    format!("{kind}{verified}")
+}
+
+/// Maximum chars of the identity tag folded into the RELAY column on narrower terminals.
+const MESH_FOLDED_TAG_MAX_CHARS: usize = 6;
+
+/// Display names for all relays: the community `label` when present, otherwise the `id`.
+/// When several relays share the same name (e.g. two community relays labelled `Alaska2`),
+/// the last 4 chars of the relay id are appended (`Alaska2·c1cd`) to tell them apart.
+fn mesh_display_names(relays: &[RelayNodeTelemetry]) -> Vec<String> {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for relay in relays {
+        *counts.entry(relay.display_name()).or_default() += 1;
+    }
+    relays
+        .iter()
+        .map(|relay| {
+            let name = relay.display_name();
+            if counts.get(name).copied().unwrap_or(0) > 1 {
+                let skip = relay.id.chars().count().saturating_sub(4);
+                let suffix: String = relay.id.chars().skip(skip).collect();
+                format!("{name}·{suffix}")
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect()
+}
+
+/// Truncates a relay display name like [`truncate_plain`], but when the name carries a
+/// duplicate-label suffix (`Alaska2·cd3b`) the suffix is kept so the rows stay distinguishable.
+fn truncate_mesh_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_owned();
+    }
+    if let Some((head, suffix)) = name.rsplit_once('·') {
+        let suffix_len = suffix.chars().count() + 2; // "…" + "·" + suffix
+        if max_chars > suffix_len {
+            let mut out: String = head.chars().take(max_chars - suffix_len).collect();
+            out.push('…');
+            out.push('·');
+            out.push_str(suffix);
+            return out;
+        }
+    }
+    truncate_plain(name, max_chars)
+}
+
+/// Uptime cell from `uptime_secs`; `n/a` when the relay does not publish it.
+fn format_mesh_uptime(uptime_secs: Option<u64>) -> String {
+    uptime_secs.map_or_else(|| "n/a".to_owned(), format_mesh_duration)
 }
 
 const LOCAL_GIT_SHA: &str = env!("CHALLENGER_GIT_SHA");
@@ -1376,6 +1706,8 @@ pub struct TuiViewState {
     pub toast: Option<String>,
     /// Latest Challenger Mesh relay fleet telemetry polled from `/network.json`.
     pub mesh_relays: Vec<RelayNodeTelemetry>,
+    /// Freshness (manifest age, TTL, last poll error) of [`Self::mesh_relays`].
+    pub mesh_status: MeshFleetStatus,
     /// Background GitHub `main` update status (`Shift+U` to check or upgrade).
     pub update_status: UpdateStatus,
     /// True while waiting for `y` confirmation to run an upgrade after pressing `Shift+U`.
@@ -1579,17 +1911,24 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
     let mut need_redraw = true;
 
     // Non-blocking background poller for the Challenger Mesh `/network.json` manifest.
-    // Runs every 10s with a 3s timeout and stays silent on offline/error so it never
-    // blocks validator telemetry or keyboard input.
+    // Runs every 10s with a 3s timeout and never blocks validator telemetry or keyboard
+    // input; poll failures are recorded so the view can mark the kept rows as stale.
     let (mesh_tx, mut mesh_rx) =
-        tokio::sync::watch::channel::<Vec<RelayNodeTelemetry>>(Vec::new());
+        tokio::sync::watch::channel::<MeshFleetState>(MeshFleetState::default());
     let mesh_url = args.mesh_manifest.clone();
     let mesh_task = tokio::spawn(async move {
+        let mut state = MeshFleetState::default();
         loop {
-            if let Ok(relays) = fetch_mesh_manifest(&mesh_url).await {
-                if mesh_tx.send(relays).is_err() {
-                    break;
+            // Failures are published (not swallowed) so the view can mark kept rows stale.
+            match fetch_mesh_manifest(&mesh_url).await {
+                Ok(manifest) => {
+                    state.status.record_ok(&manifest, unix_now_secs());
+                    state.relays = manifest.relays;
                 }
+                Err(err) => state.status.record_err(err),
+            }
+            if mesh_tx.send(state.clone()).is_err() {
+                break;
             }
             tokio::time::sleep(MESH_POLL_INTERVAL).await;
         }
@@ -1690,7 +2029,9 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
 
     loop {
         if mesh_rx.has_changed().unwrap_or(false) {
-            view.mesh_relays = mesh_rx.borrow_and_update().clone();
+            let state = mesh_rx.borrow_and_update().clone();
+            view.mesh_relays = state.relays;
+            view.mesh_status = state.status;
             need_redraw = true;
         }
         if update_rx.has_changed().unwrap_or(false) {
@@ -2146,6 +2487,9 @@ pub fn render_frame_with_state(
         let max_relay_rows = rows.saturating_sub(out_lines.len() + 7).clamp(6, 40);
         out_lines.extend(render_mesh_fleet_card(
             &view.mesh_relays,
+            &view.mesh_status,
+            node_validated_seq(node),
+            unix_now_secs(),
             width,
             max_relay_rows,
             palette,
@@ -3391,6 +3735,27 @@ fn render_peers_card(
     render_titled_card(&title, palette.accent, &rows, width, palette)
 }
 
+/// The node's quorum-validated ledger sequence, if known.
+fn node_validated_seq(node: &NodeState) -> Option<u64> {
+    node.snapshot
+        .as_ref()
+        .map(|snap| json_u64(snap, &["ledger", "validated", "ledger_seq"]))
+        .filter(|seq| *seq > 0)
+}
+
+/// Aggregate cache hit percentage over relays that report cache hits, or `None`.
+fn mesh_aggregate_cache_pct(relays: &[RelayNodeTelemetry]) -> Option<u64> {
+    let mut hits = 0u64;
+    let mut served = 0u64;
+    for r in relays {
+        if let Some(h) = r.proof_cache_hits {
+            hits = hits.saturating_add(h.min(r.proofs_served));
+            served = served.saturating_add(r.proofs_served);
+        }
+    }
+    hits.saturating_mul(100).checked_div(served)
+}
+
 fn render_mesh_fleet_summary_line(
     relays: &[RelayNodeTelemetry],
     width: usize,
@@ -3399,18 +3764,10 @@ fn render_mesh_fleet_summary_line(
     let total = relays.len();
     let live = relays.iter().filter(|r| r.healthy).count();
     let total_clients: u64 = relays.iter().map(|r| r.clients).sum();
-    let total_proofs: u64 = relays.iter().map(|r| r.proofs_served).sum();
-    let total_cache_hits: u64 = relays
-        .iter()
-        .map(|r| r.proof_cache_hits.min(r.proofs_served))
-        .sum();
     let total_hedged: u64 = relays.iter().map(|r| r.proof_hedged).sum();
 
-    let cache_str = if total_proofs > 0 {
-        format!("{}% cache", total_cache_hits.saturating_mul(100) / total_proofs)
-    } else {
-        "- cache".to_owned()
-    };
+    let cache_str = mesh_aggregate_cache_pct(relays)
+        .map_or_else(|| "n/a cache".to_owned(), |pct| format!("{pct}% cache"));
     let health_color = if live == total && total > 0 {
         palette.primary
     } else if live > 0 {
@@ -3438,38 +3795,49 @@ fn render_mesh_fleet_summary_line(
 
 fn render_mesh_fleet_card(
     relays: &[RelayNodeTelemetry],
+    status: &MeshFleetStatus,
+    node_validated: Option<u64>,
+    now: u64,
     width: usize,
     max_rows: usize,
     palette: ThemePalette,
 ) -> Vec<String> {
     let inner = width.saturating_sub(4);
+    let stale = mesh_staleness(status, now);
+    let age = mesh_manifest_age_secs(status, now);
     if relays.is_empty() {
-        return render_titled_card(
-            "MESH RELAY FLEET",
-            palette.accent,
-            &[format!(
+        let msg = match &stale {
+            Some(s @ MeshStaleness::PollFailed(_)) => format!(
+                "{}{}{RESET}",
+                palette.danger,
+                mesh_stale_warning(s, age, false)
+            ),
+            _ => format!(
                 "{}Awaiting Challenger Mesh relay fleet telemetry (/network.json)...{RESET}",
                 palette.muted
-            )],
-            width,
-            palette,
-        );
+            ),
+        };
+        return render_titled_card("MESH RELAY FLEET", palette.accent, &[msg], width, palette);
     }
 
     let total = relays.len();
     let live = relays.iter().filter(|r| r.healthy).count();
     let total_clients: u64 = relays.iter().map(|r| r.clients).sum();
     let total_proofs: u64 = relays.iter().map(|r| r.proofs_served).sum();
-    let total_cache_hits: u64 = relays
-        .iter()
-        .map(|r| r.proof_cache_hits.min(r.proofs_served))
-        .sum();
     let total_hedged: u64 = relays.iter().map(|r| r.proof_hedged).sum();
-    let agg_cache_str = if total_proofs > 0 {
-        format!("{}%", total_cache_hits.saturating_mul(100) / total_proofs)
+    let agg_cache_str =
+        mesh_aggregate_cache_pct(relays).map_or_else(|| "n/a".to_owned(), |pct| format!("{pct}%"));
+    let age_str = age.map_or_else(|| "n/a".to_owned(), format_mesh_duration);
+    let age_color = if stale.is_some() {
+        palette.warn
     } else {
-        "-".to_owned()
+        palette.bright
     };
+    let lagging = relays
+        .iter()
+        .filter(|r| mesh_tip_lag(r.latest_ledger_seq, node_validated).is_some())
+        .count();
+
     let health_color = if live == total {
         palette.primary
     } else if live > 0 {
@@ -3478,12 +3846,27 @@ fn render_mesh_fleet_card(
         palette.danger
     };
 
-    let title = format!("MESH RELAY FLEET ({live}/{total} LIVE)");
-    let mut rows = Vec::with_capacity(max_rows.min(relays.len()) + 4);
+    let title = if stale.is_some() {
+        format!("MESH RELAY FLEET ({live}/{total} LIVE) · STALE")
+    } else {
+        format!("MESH RELAY FLEET ({live}/{total} LIVE)")
+    };
+    let mut rows = Vec::with_capacity(max_rows.min(relays.len()) + 6);
+    if let Some(s) = &stale {
+        rows.push(format!(
+            "{BOLD}{}{}{RESET}",
+            palette.warn,
+            mesh_stale_warning(s, age, true)
+        ));
+    }
 
-    // Summary header bar
+    // Summary header bar. AGE comes first so it stays visible on narrow terminals, where the
+    // row is clipped at the right edge; narrow cards also use tighter separators.
+    let hsep = if inner < 90 { " " } else { "  " };
     rows.push(format!(
-        "{}LIVE {RESET}{BOLD}{health_color}{live}/{total}{RESET}  {}·{RESET}  {}CLIENTS {RESET}{BOLD}{}{}{RESET}  {}·{RESET}  {}PROOFS {RESET}{BOLD}{}{}{RESET}  {}·{RESET}  {}CACHE {RESET}{BOLD}{}{agg_cache_str}{RESET}  {}·{RESET}  {}HEDGED {RESET}{BOLD}{}{}{RESET}",
+        "{}AGE {RESET}{BOLD}{age_color}{age_str}{RESET}{hsep}{}·{RESET}{hsep}{}LIVE {RESET}{BOLD}{health_color}{live}/{total}{RESET}{hsep}{}·{RESET}{hsep}{}CLIENTS {RESET}{BOLD}{}{}{RESET}{hsep}{}·{RESET}{hsep}{}PROOFS {RESET}{BOLD}{}{}{RESET}{hsep}{}·{RESET}{hsep}{}CACHE {RESET}{BOLD}{}{agg_cache_str}{RESET}{hsep}{}·{RESET}{hsep}{}HEDGED {RESET}{BOLD}{}{}{RESET}",
+        palette.muted,
+        palette.border,
         palette.muted,
         palette.border,
         palette.muted,
@@ -3501,14 +3884,33 @@ fn render_mesh_fleet_card(
         palette.accent,
         format_commas(total_hedged),
     ));
+    if lagging > 0 {
+        let subject = if lagging == 1 {
+            "1 relay trails".to_owned()
+        } else {
+            format!("{lagging} relays trail")
+        };
+        rows.push(format!(
+            "{0}⚠ {subject} node validated ledger by >{MESH_TIP_LAG_LEDGERS} ledgers{RESET}",
+            palette.warn
+        ));
+    }
     rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
 
     let sep = if inner >= 112 { "  " } else { " " };
     let id_w = if inner >= 112 { 16 } else { 15 };
     let reg_w = 10;
+    // Wide terminals get identity/uptime columns; narrower ones fold a short identity tag
+    // into the RELAY column.
+    let wide = inner >= 132;
+    let ident_hdr = if wide {
+        format!("{sep}{:<6}{sep}{:>5}", "KIND", "UP")
+    } else {
+        String::new()
+    };
 
     rows.push(format!(
-        "{}{:<id_w$}{sep}{:<reg_w$}{sep}{:<2}{sep}{:>7}{sep}{:>7}{sep}{:>6}{sep}{:>6}{sep}{:>4}{sep}{:>10}{sep}{:>11}{sep}{:>10}{RESET}",
+        "{}{:<id_w$}{ident_hdr}{sep}{:<reg_w$}{sep}{:<2}{sep}{:>7}{sep}{:>7}{sep}{:>6}{sep}{:>6}{sep}{:>4}{sep}{:>10}{sep}{:>11}{sep}{:>10}{RESET}",
         palette.muted,
         "RELAY",
         "REGION",
@@ -3524,8 +3926,41 @@ fn render_mesh_fleet_card(
     ));
     rows.push(format!("{}{}{RESET}", palette.border, "─".repeat(inner)));
 
-    for relay in relays.iter().take(max_rows) {
-        let id = truncate_plain(&relay.id, id_w);
+    let names = mesh_display_names(relays);
+    for (relay, name) in relays.iter().zip(&names).take(max_rows) {
+        let identity = format_mesh_identity(relay);
+        let name = name.as_str();
+        let id = if wide || identity.is_empty() {
+            truncate_mesh_name(name, id_w)
+        } else {
+            // Fold the identity tag into the RELAY column, keeping a short tag visible.
+            // The tag is capped so a long published `kind` cannot push the name out or
+            // shift the following columns.
+            let tag = truncate_plain(
+                &identity,
+                MESH_FOLDED_TAG_MAX_CHARS.min(id_w.saturating_sub(2)),
+            );
+            let tag_w = tag.chars().count() + 1;
+            format!(
+                "{} {tag}",
+                truncate_mesh_name(name, id_w.saturating_sub(tag_w).max(1))
+            )
+        };
+        let ident_cell = if wide {
+            let kind_color = if relay.identity_verified == Some(false) {
+                palette.warn
+            } else {
+                palette.soft
+            };
+            format!(
+                "{sep}{kind_color}{:<6}{RESET}{sep}{}{:>5}{RESET}",
+                truncate_plain(&identity, 6),
+                palette.soft,
+                format_mesh_uptime(relay.uptime_secs),
+            )
+        } else {
+            String::new()
+        };
         let region = truncate_plain(&relay.region, reg_w);
         let (st_color, st_icon) = if relay.healthy {
             (palette.primary, "● ")
@@ -3534,11 +3969,12 @@ fn render_mesh_fleet_card(
         };
         let clients_str = format_count(relay.clients);
         let proofs_str = format_count(relay.proofs_served);
-        let (cache_color, cache_str) = match relay.cache_hit_pct() {
-            Some(pct) if pct >= 80 => (palette.primary, format!("{pct}%")),
-            Some(pct) if pct >= 50 => (palette.warn, format!("{pct}%")),
-            Some(pct) => (palette.soft, format!("{pct}%")),
-            None => (palette.muted, "-".to_owned()),
+        let cache_str = format_mesh_cache(relay);
+        let cache_color = match relay.cache_hit_pct() {
+            Some(pct) if pct >= 80 => palette.primary,
+            Some(pct) if pct >= 50 => palette.warn,
+            Some(_) => palette.soft,
+            None => palette.muted,
         };
         let hedged_color = if relay.proof_hedged > 0 {
             palette.accent
@@ -3557,28 +3993,27 @@ fn render_mesh_fleet_card(
             format_count(relay.submit_preflight_rejected),
             format_count(relay.submit_hub_forwarded)
         );
-        let (rpc_lat_color, rpc_lat_str) = match (relay.p50_ms, relay.p95_ms) {
-            (Some(p50), Some(p95)) => {
-                let c = if p95 < 100 {
-                    palette.primary
-                } else if p95 < 300 {
-                    palette.warn
-                } else {
-                    palette.danger
-                };
-                (c, format!("{p50}/{p95}ms"))
-            }
-            (Some(p50), None) => (palette.soft, format!("{p50}/-ms")),
-            _ => (palette.muted, "-".to_owned()),
+        let rpc_lat_str = format_mesh_rpc_latency(relay);
+        let rpc_lat_color = match mesh_rpc_latency(relay) {
+            MeshRpcLatency::Missing | MeshRpcLatency::LowSamples => palette.muted,
+            MeshRpcLatency::Values { p95: Some(p95), .. } if p95 < 100 => palette.primary,
+            MeshRpcLatency::Values { p95: Some(p95), .. } if p95 < 300 => palette.warn,
+            MeshRpcLatency::Values { p95: Some(_), .. } => palette.danger,
+            MeshRpcLatency::Values { .. } => palette.soft,
         };
-        let (tip_color, tip_str) = if relay.latest_ledger_seq > 0 {
+        let tip_lag = mesh_tip_lag(relay.latest_ledger_seq, node_validated);
+        let (tip_color, tip_str) = if tip_lag.is_some() {
+            // Lagging relays keep their absolute tip and get a red ▼ marker (the lag amount
+            // is in the warning row above the table).
+            (palette.danger, format!("{}▼", relay.latest_ledger_seq))
+        } else if relay.latest_ledger_seq > 0 {
             (palette.accent, format!("#{}", relay.latest_ledger_seq))
         } else {
             (palette.muted, "-".to_owned())
         };
 
         rows.push(format!(
-            "{}{:<id_w$}{RESET}{sep}{}{:<reg_w$}{RESET}{sep}{st_color}{st_icon}{RESET}{sep}{}{:>7}{RESET}{sep}{}{:>7}{RESET}{sep}{cache_color}{:>6}{RESET}{sep}{hedged_color}{:>6}{RESET}{sep}{tmo_color}{:>4}{RESET}{sep}{}{:>10}{RESET}{sep}{rpc_lat_color}{:>11}{RESET}{sep}{tip_color}{:>10}{RESET}",
+            "{}{:<id_w$}{RESET}{ident_cell}{sep}{}{:<reg_w$}{RESET}{sep}{st_color}{st_icon}{RESET}{sep}{}{:>7}{RESET}{sep}{}{:>7}{RESET}{sep}{cache_color}{:>6}{RESET}{sep}{hedged_color}{:>6}{RESET}{sep}{tmo_color}{:>4}{RESET}{sep}{}{:>10}{RESET}{sep}{rpc_lat_color}{:>11}{RESET}{sep}{tip_color}{:>10}{RESET}",
             palette.bright,
             id,
             palette.soft,
@@ -5468,7 +5903,7 @@ mod tests {
         assert_eq!(relays[0].clients, 84);
         assert_eq!(relays[0].latest_ledger_seq, 95_432_100);
         assert_eq!(relays[0].proofs_served, 1000);
-        assert_eq!(relays[0].proof_cache_hits, 920);
+        assert_eq!(relays[0].proof_cache_hits, Some(920));
         assert_eq!(relays[0].cache_hit_pct(), Some(92));
         assert_eq!(relays[0].proof_coalesced, 45);
         assert_eq!(relays[0].proof_hedged, 312);
@@ -5508,7 +5943,7 @@ mod tests {
                 clients: 80,
                 latest_ledger_seq: 95_432_100,
                 proofs_served: 1000,
-                proof_cache_hits: 920,
+                proof_cache_hits: Some(920),
                 proof_coalesced: 40,
                 proof_hedged: 402,
                 proof_peer_timeouts: 1,
@@ -5519,6 +5954,7 @@ mod tests {
                 p50_ms: Some(12),
                 p95_ms: Some(45),
                 p99_ms: Some(90),
+                ..RelayNodeTelemetry::default()
             },
             RelayNodeTelemetry {
                 id: "us-east-relayer".to_owned(),
@@ -5528,7 +5964,7 @@ mod tests {
                 clients: 61,
                 latest_ledger_seq: 95_432_100,
                 proofs_served: 1000,
-                proof_cache_hits: 900,
+                proof_cache_hits: Some(900),
                 proof_coalesced: 30,
                 proof_hedged: 500,
                 proof_peer_timeouts: 0,
@@ -5539,6 +5975,7 @@ mod tests {
                 p50_ms: Some(18),
                 p95_ms: Some(62),
                 p99_ms: Some(110),
+                ..RelayNodeTelemetry::default()
             },
             RelayNodeTelemetry {
                 id: "us-west-relayer".to_owned(),
@@ -5548,7 +5985,7 @@ mod tests {
                 clients: 45,
                 latest_ledger_seq: 95_432_100,
                 proofs_served: 500,
-                proof_cache_hits: 455,
+                proof_cache_hits: Some(455),
                 proof_coalesced: 12,
                 proof_hedged: 250,
                 proof_peer_timeouts: 0,
@@ -5559,6 +5996,7 @@ mod tests {
                 p50_ms: Some(21),
                 p95_ms: Some(74),
                 p99_ms: Some(130),
+                ..RelayNodeTelemetry::default()
             },
             RelayNodeTelemetry {
                 id: "apac-relayer".to_owned(),
@@ -5568,7 +6006,7 @@ mod tests {
                 clients: 35,
                 latest_ledger_seq: 95_432_100,
                 proofs_served: 500,
-                proof_cache_hits: 455,
+                proof_cache_hits: Some(455),
                 proof_coalesced: 10,
                 proof_hedged: 150,
                 proof_peer_timeouts: 3,
@@ -5579,6 +6017,7 @@ mod tests {
                 p50_ms: Some(28),
                 p95_ms: Some(95),
                 p99_ms: Some(180),
+                ..RelayNodeTelemetry::default()
             },
             RelayNodeTelemetry {
                 id: "gcc-relayer".to_owned(),
@@ -5588,7 +6027,7 @@ mod tests {
                 clients: 20,
                 latest_ledger_seq: 95_432_100,
                 proofs_served: 0,
-                proof_cache_hits: 0,
+                proof_cache_hits: Some(0),
                 proof_coalesced: 0,
                 proof_hedged: 100,
                 proof_peer_timeouts: 0,
@@ -5599,6 +6038,7 @@ mod tests {
                 p50_ms: Some(30),
                 p95_ms: Some(88),
                 p99_ms: Some(140),
+                ..RelayNodeTelemetry::default()
             },
             RelayNodeTelemetry {
                 id: "community-jp-1".to_owned(),
@@ -5608,7 +6048,7 @@ mod tests {
                 clients: 0,
                 latest_ledger_seq: 0,
                 proofs_served: 0,
-                proof_cache_hits: 0,
+                proof_cache_hits: Some(0),
                 proof_coalesced: 0,
                 proof_hedged: 0,
                 proof_peer_timeouts: 4,
@@ -5619,6 +6059,7 @@ mod tests {
                 p50_ms: None,
                 p95_ms: None,
                 p99_ms: None,
+                ..RelayNodeTelemetry::default()
             },
         ];
 
@@ -5710,6 +6151,656 @@ mod tests {
         let help_frame = render_frame_with_state(&[node.clone()], 0, 120, 32, &help_view);
         assert!(help_frame.contains("Toggle Mesh Relay Fleet performance table"));
         assert!(help_frame.contains("Check for updates / upgrade Challenger to latest main"));
+    }
+
+    fn strip_for_test(s: &str) -> String {
+        let mut out = String::new();
+        let mut esc = false;
+        for c in s.chars() {
+            if esc {
+                if c.is_ascii_alphabetic() {
+                    esc = false;
+                }
+            } else if c == '\x1b' {
+                esc = true;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn live_mesh_manifest() -> MeshManifest {
+        // Shape captured from https://challenger.lukejudges.com/network.json (trimmed to 3 nodes).
+        let body = json!({
+            "ok": true,
+            "schema": "challenger-network-v1",
+            "generated_at": 1_797_505_793u64,
+            "ttl_secs": 300,
+            "nodes": [
+                {
+                    "id": "eu-relayer", "kind": "relay", "region": "eu-central", "healthy": true,
+                    "clients": 74, "latest_ledger_seq": 109_048_650u64, "proofs_served": 74_617,
+                    "proof_cache_hits": 7_019, "uptime_secs": 151_016,
+                    "rpc_telemetry": { "total": 200_829, "samples": 466, "p50_ms": 4, "p95_ms": 1_775 }
+                },
+                {
+                    "id": "us-east-relayer", "kind": "relay", "region": "us-east", "healthy": true,
+                    "clients": 50, "latest_ledger_seq": 109_048_600u64, "proofs_served": 41_593,
+                    "proof_cache_hits": 2_442, "uptime_secs": 3_700,
+                    "rpc_telemetry": { "total": 2_446, "samples": 5, "p50_ms": 0, "p95_ms": 0 }
+                },
+                {
+                    "id": "comm-4a072b648f", "label": "max-afs1", "kind": "community-relay",
+                    "identity_verified": false, "region": "af-south", "healthy": true,
+                    "clients": 0, "latest_ledger_seq": 109_048_650u64, "proofs_served": 6_038,
+                    "rpc_telemetry": { "total": 6_337, "errors": 0 }
+                }
+            ]
+        })
+        .to_string();
+        parse_mesh_manifest_full(&body).expect("valid manifest")
+    }
+
+    #[test]
+    fn mesh_manifest_parses_freshness_identity_and_optional_telemetry() {
+        let m = live_mesh_manifest();
+        assert_eq!(m.generated_at, Some(1_797_505_793));
+        assert_eq!(m.ttl_secs, Some(300));
+        assert_eq!(m.relays.len(), 3);
+
+        let core = &m.relays[0];
+        assert_eq!(core.kind.as_deref(), Some("relay"));
+        assert_eq!(core.label, None);
+        assert_eq!(core.identity_verified, None);
+        assert_eq!(core.uptime_secs, Some(151_016));
+        assert_eq!(core.proof_cache_hits, Some(7_019));
+        assert_eq!(core.rpc_samples, Some(466));
+
+        let comm = &m.relays[2];
+        assert_eq!(comm.label.as_deref(), Some("max-afs1"));
+        assert_eq!(comm.kind.as_deref(), Some("community-relay"));
+        assert_eq!(comm.identity_verified, Some(false));
+        assert_eq!(comm.uptime_secs, None);
+        // Community relays omit proof_cache_hits: stays None instead of defaulting to 0.
+        assert_eq!(comm.proof_cache_hits, None);
+        assert_eq!(comm.cache_hit_pct(), None);
+        assert_eq!(comm.p50_ms, None);
+        assert_eq!(comm.rpc_samples, None);
+
+        let bare = parse_mesh_manifest_full(r#"{"nodes": []}"#).unwrap();
+        assert_eq!(bare.generated_at, None);
+        assert_eq!(bare.ttl_secs, None);
+    }
+
+    #[test]
+    fn mesh_manifest_age_and_staleness() {
+        let m = live_mesh_manifest();
+        let mut st = MeshFleetStatus::default();
+        assert_eq!(st, MeshFleetStatus::default());
+        assert_eq!(mesh_manifest_age_secs(&st, 1_000), None);
+        assert_eq!(mesh_staleness(&st, 1_000), None);
+
+        st.record_ok(&m, 1_797_505_800);
+        assert_eq!(st.fetched_at, Some(1_797_505_800));
+        assert_eq!(mesh_manifest_age_secs(&st, 1_797_505_805), Some(12));
+        assert_eq!(mesh_staleness(&st, 1_797_505_805), None);
+        // Exactly at TTL is still fresh; past TTL is stale.
+        assert_eq!(mesh_staleness(&st, 1_797_505_793 + 300), None);
+        assert_eq!(
+            mesh_staleness(&st, 1_797_505_793 + 301),
+            Some(MeshStaleness::Expired {
+                age_secs: 301,
+                ttl_secs: 300
+            })
+        );
+
+        // Failed poll marks stale even when the manifest is young; rows/metadata are kept.
+        st.record_err("mesh manifest HTTP 503".to_owned());
+        assert_eq!(st.generated_at, Some(1_797_505_793));
+        assert_eq!(
+            mesh_staleness(&st, 1_797_505_805),
+            Some(MeshStaleness::PollFailed(
+                "mesh manifest HTTP 503".to_owned()
+            ))
+        );
+        assert_eq!(
+            mesh_stale_warning(&mesh_staleness(&st, 1_797_505_805).unwrap(), Some(12), true),
+            "⚠ STALE · manifest poll failed: mesh manifest HTTP 503 · showing data 12s old"
+        );
+        assert_eq!(
+            mesh_stale_warning(&mesh_staleness(&st, 1_797_505_805).unwrap(), None, false),
+            "⚠ OFFLINE · manifest poll failed: mesh manifest HTTP 503"
+        );
+
+        // Recovery clears the error.
+        st.record_ok(&m, 1_797_505_810);
+        assert_eq!(st.last_error, None);
+
+        // No generated_at: fall back to local fetch time and default TTL.
+        let no_meta = MeshManifest::default();
+        let mut st2 = MeshFleetStatus::default();
+        st2.record_ok(&no_meta, 5_000);
+        assert_eq!(mesh_manifest_age_secs(&st2, 5_100), Some(100));
+        assert_eq!(mesh_staleness(&st2, 5_300), None);
+        assert_eq!(
+            mesh_staleness(&st2, 5_301),
+            Some(MeshStaleness::Expired {
+                age_secs: 301,
+                ttl_secs: MESH_DEFAULT_TTL_SECS
+            })
+        );
+
+        assert_eq!(format_mesh_duration(42), "42s");
+        assert_eq!(format_mesh_duration(300), "5m");
+        assert_eq!(format_mesh_duration(7_200), "2h");
+        assert_eq!(format_mesh_duration(151_016), "1d");
+    }
+
+    #[test]
+    fn mesh_tip_lag_flag_threshold() {
+        let node = Some(109_048_650);
+        assert_eq!(mesh_tip_lag(109_048_650, node), None);
+        assert_eq!(mesh_tip_lag(109_048_640, node), None); // exactly 10 behind: not flagged
+        assert_eq!(mesh_tip_lag(109_048_639, node), Some(11));
+        assert_eq!(mesh_tip_lag(109_048_000, node), Some(650));
+        assert_eq!(mesh_tip_lag(109_048_700, node), None); // ahead of node
+        assert_eq!(mesh_tip_lag(0, node), None); // unknown relay tip
+        assert_eq!(mesh_tip_lag(109_048_000, None), None); // unknown node ledger
+        assert_eq!(mesh_tip_lag(109_048_000, Some(0)), None);
+    }
+
+    #[test]
+    fn mesh_telemetry_formatting_distinguishes_missing_zero_and_low_samples() {
+        let base = RelayNodeTelemetry {
+            proofs_served: 1_000,
+            ..RelayNodeTelemetry::default()
+        };
+        // Missing cache hits -> n/a; reported zero -> 0%.
+        let missing = RelayNodeTelemetry {
+            proof_cache_hits: None,
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_cache(&missing), "n/a");
+        let zero = RelayNodeTelemetry {
+            proof_cache_hits: Some(0),
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_cache(&zero), "0%");
+        let some = RelayNodeTelemetry {
+            proof_cache_hits: Some(900),
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_cache(&some), "90%");
+        let no_proofs = RelayNodeTelemetry {
+            proofs_served: 0,
+            proof_cache_hits: Some(0),
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_cache(&no_proofs), "n/a");
+
+        // Aggregate ignores relays that do not report cache hits.
+        assert_eq!(
+            mesh_aggregate_cache_pct(&[some.clone(), missing.clone()]),
+            Some(90)
+        );
+        assert_eq!(
+            mesh_aggregate_cache_pct(std::slice::from_ref(&missing)),
+            None
+        );
+
+        // Latency missing -> n/a.
+        assert_eq!(format_mesh_rpc_latency(&base), "n/a");
+        // 0/0ms with few samples -> low-sample marker.
+        let low = RelayNodeTelemetry {
+            p50_ms: Some(0),
+            p95_ms: Some(0),
+            rpc_samples: Some(5),
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_rpc_latency(&low), "low");
+        let zero_samples = RelayNodeTelemetry {
+            p50_ms: Some(0),
+            p95_ms: Some(0),
+            rpc_samples: Some(0),
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_rpc_latency(&zero_samples), "low");
+        // Enough samples: real values, including a genuine 0 ms.
+        let ok = RelayNodeTelemetry {
+            p50_ms: Some(0),
+            p95_ms: Some(1),
+            rpc_samples: Some(512),
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_rpc_latency(&ok), "0/1ms");
+        let edge = RelayNodeTelemetry {
+            p50_ms: Some(4),
+            p95_ms: Some(9),
+            rpc_samples: Some(MESH_MIN_RPC_SAMPLES),
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_rpc_latency(&edge), "4/9ms");
+        // Samples not published but latency present: show latency.
+        let no_samples = RelayNodeTelemetry {
+            p50_ms: Some(12),
+            p95_ms: Some(45),
+            rpc_samples: None,
+            ..base.clone()
+        };
+        assert_eq!(format_mesh_rpc_latency(&no_samples), "12/45ms");
+    }
+
+    #[test]
+    fn mesh_identity_label_kind_verified_and_uptime_display() {
+        let m = live_mesh_manifest();
+        let core = &m.relays[0];
+        let comm = &m.relays[2];
+        assert_eq!(core.display_name(), "eu-relayer");
+        assert_eq!(comm.display_name(), "max-afs1");
+        let blank_label = RelayNodeTelemetry {
+            id: "comm-x".to_owned(),
+            label: Some("  ".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(blank_label.display_name(), "comm-x");
+
+        assert_eq!(format_mesh_identity(core), "core");
+        assert_eq!(format_mesh_identity(comm), "comm✗");
+        let verified = RelayNodeTelemetry {
+            kind: Some("community-relay".to_owned()),
+            identity_verified: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(format_mesh_identity(&verified), "comm✓");
+        let unknown = RelayNodeTelemetry::default();
+        assert_eq!(format_mesh_identity(&unknown), "");
+        let other = RelayNodeTelemetry {
+            kind: Some("archive".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(format_mesh_identity(&other), "archive");
+
+        assert_eq!(format_mesh_uptime(core.uptime_secs), "1d");
+        assert_eq!(format_mesh_uptime(m.relays[1].uptime_secs), "1h");
+        assert_eq!(format_mesh_uptime(comm.uptime_secs), "n/a");
+        assert_eq!(format_mesh_uptime(Some(0)), "0s");
+    }
+
+    #[test]
+    fn mesh_fleet_card_renders_stale_warning_identity_and_tip_lag() {
+        let m = live_mesh_manifest();
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        node.apply_snapshot(mock_telemetry(), Instant::now());
+        // Explicit clock so the test does not depend on wall-clock ticks.
+        let now = 1_797_505_805;
+        let fresh = MeshFleetStatus {
+            generated_at: Some(now - 12),
+            ttl_secs: m.ttl_secs,
+            fetched_at: Some(now),
+            last_error: None,
+        };
+
+        for width in [100usize, 120, 140] {
+            let view = TuiViewState {
+                show_mesh: true,
+                mesh_relays: m.relays.clone(),
+                mesh_status: fresh.clone(),
+                ..TuiViewState::default()
+            };
+            let frame = strip_for_test(
+                &render_mesh_fleet_card(
+                    &view.mesh_relays,
+                    &view.mesh_status,
+                    node_validated_seq(&node),
+                    now,
+                    width,
+                    20,
+                    view.theme.palette(),
+                )
+                .join("\n"),
+            );
+            assert!(frame.contains("AGE 12s"), "{frame}");
+            assert!(!frame.contains("STALE"), "{frame}");
+            assert!(frame.contains("max-afs1"), "{frame}");
+            assert!(!frame.contains("comm-4a072b648f"), "{frame}");
+            assert!(frame.contains("comm✗"), "{frame}");
+            assert!(frame.contains("core"), "{frame}");
+            assert!(frame.contains("n/a"), "{frame}");
+            assert!(frame.contains("low"), "{frame}");
+            if width == 140 {
+                assert!(frame.contains("KIND"), "{frame}");
+                assert!(frame.contains("UP"), "{frame}");
+                assert!(frame.contains("1d"), "{frame}");
+            }
+            for line in frame.lines() {
+                let vis = visible_width(line);
+                assert!(
+                    vis <= width,
+                    "mesh overlay exceeded width {width} (got {vis}): {line}"
+                );
+            }
+
+            // Failed poll: rows kept, clearly marked stale with the error.
+            let failed = MeshFleetStatus {
+                last_error: Some("mesh manifest HTTP 503".to_owned()),
+                ..fresh.clone()
+            };
+            let view = TuiViewState {
+                show_mesh: true,
+                mesh_relays: m.relays.clone(),
+                mesh_status: failed.clone(),
+                ..TuiViewState::default()
+            };
+            let frame = strip_for_test(
+                &render_mesh_fleet_card(
+                    &view.mesh_relays,
+                    &view.mesh_status,
+                    node_validated_seq(&node),
+                    now,
+                    width,
+                    20,
+                    view.theme.palette(),
+                )
+                .join("\n"),
+            );
+            assert!(frame.contains("· STALE"), "{frame}");
+            assert!(
+                frame.contains("⚠ STALE · manifest poll failed: mesh manifest HTTP 503"),
+                "{frame}"
+            );
+            assert!(frame.contains("eu-relayer"), "{frame}");
+
+            // Expired manifest.
+            let expired = MeshFleetStatus {
+                generated_at: Some(now - 900),
+                ..fresh.clone()
+            };
+            let view = TuiViewState {
+                show_mesh: true,
+                mesh_relays: m.relays.clone(),
+                mesh_status: expired,
+                ..TuiViewState::default()
+            };
+            let frame = strip_for_test(
+                &render_mesh_fleet_card(
+                    &view.mesh_relays,
+                    &view.mesh_status,
+                    node_validated_seq(&node),
+                    now,
+                    width,
+                    20,
+                    view.theme.palette(),
+                )
+                .join("\n"),
+            );
+            assert!(
+                frame.contains("⚠ STALE · manifest 15m old exceeds ttl 300s"),
+                "{frame}"
+            );
+
+            let _ = failed;
+        }
+
+        // Never fetched and poll failing: offline placeholder instead of "Awaiting...".
+        let view = TuiViewState {
+            show_mesh: true,
+            mesh_status: MeshFleetStatus {
+                last_error: Some("connection refused".to_owned()),
+                ..MeshFleetStatus::default()
+            },
+            ..TuiViewState::default()
+        };
+        let frame = strip_for_test(
+            &render_mesh_fleet_card(
+                &view.mesh_relays,
+                &view.mesh_status,
+                node_validated_seq(&node),
+                now,
+                120,
+                20,
+                view.theme.palette(),
+            )
+            .join("\n"),
+        );
+        assert!(
+            frame.contains("⚠ OFFLINE · manifest poll failed: connection refused"),
+            "{frame}"
+        );
+
+        // Tip lag: node validated far ahead of relay tips flags every relay.
+        let mut relays = m.relays.clone();
+        relays[1].latest_ledger_seq = 109_048_000;
+        let card = strip_for_test(
+            &render_mesh_fleet_card(
+                &relays,
+                &fresh,
+                Some(109_048_650),
+                now,
+                160,
+                20,
+                TuiTheme::default().palette(),
+            )
+            .join("\n"),
+        );
+        assert!(
+            card.contains("⚠ 1 relay trails node validated ledger by >10 ledgers"),
+            "{card}"
+        );
+        // Lagging relay keeps its absolute tip and gets the ▼ marker.
+        assert!(card.contains("109048000▼"), "{card}");
+        assert_eq!(card.matches('▼').count(), 1, "{card}");
+        assert!(!card.contains("▼-"), "{card}");
+
+        // Plural grammar.
+        relays[2].latest_ledger_seq = 109_048_000;
+        let card = strip_for_test(
+            &render_mesh_fleet_card(
+                &relays,
+                &fresh,
+                Some(109_048_650),
+                now,
+                160,
+                20,
+                TuiTheme::default().palette(),
+            )
+            .join("\n"),
+        );
+        assert!(
+            card.contains("⚠ 2 relays trail node validated ledger by >10 ledgers"),
+            "{card}"
+        );
+        assert_eq!(card.matches('▼').count(), 2, "{card}");
+    }
+
+    #[test]
+    fn mesh_directory_strings_are_sanitized_and_capped() {
+        let long = "x".repeat(100);
+        let body = json!({
+            "generated_at": 1_797_505_793_000u64,
+            "nodes": [
+                { "id": "comm-a\nb", "region": "us\teast", "label": "line1\nline2\ttab", "kind": "community-relay" },
+                { "id": "comm-esc", "region": "eu", "label": "\u{1b}[31mred\u{1b}[0m", "kind": "comm\u{9b}unity" },
+                { "id": "comm-long", "region": "eu", "label": long, "kind": "community-relay" },
+                { "id": "\u{7}", "region": "\n", "label": "\n\t" }
+            ]
+        })
+        .to_string();
+        let m = parse_mesh_manifest_full(&body).unwrap();
+        // Millisecond generated_at is normalized to seconds.
+        assert_eq!(m.generated_at, Some(1_797_505_793));
+        assert_eq!(m.relays[0].label.as_deref(), Some("line1line2tab"));
+        assert_eq!(m.relays[0].id, "comm-ab");
+        assert_eq!(m.relays[0].region, "useast");
+        assert_eq!(m.relays[1].label.as_deref(), Some("[31mred[0m"));
+        assert_eq!(m.relays[1].kind.as_deref(), Some("community"));
+        let capped = m.relays[2].label.as_deref().unwrap();
+        assert_eq!(capped.chars().count(), MESH_TEXT_MAX_CHARS);
+        assert!(capped.ends_with('…'));
+        // Control-only strings fall back to defaults / id.
+        assert_eq!(m.relays[3].id, "-");
+        assert_eq!(m.relays[3].region, "-");
+        assert_eq!(m.relays[3].label, None);
+        for relay in &m.relays {
+            for text in [
+                Some(&relay.id),
+                Some(&relay.region),
+                relay.label.as_ref(),
+                relay.kind.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(!text.chars().any(char::is_control), "{text:?}");
+            }
+        }
+        assert_eq!(normalize_mesh_timestamp(1_797_505_793), 1_797_505_793);
+    }
+
+    #[test]
+    fn mesh_age_falls_back_to_fetch_time_on_clock_skew() {
+        let mut st = MeshFleetStatus::default();
+        let future = MeshManifest {
+            generated_at: Some(10_000),
+            ttl_secs: Some(300),
+            ..MeshManifest::default()
+        };
+        st.record_ok(&future, 9_000);
+        // generated_at is ahead of the local clock: use time since local fetch.
+        assert_eq!(mesh_manifest_age_secs(&st, 9_050), Some(50));
+        assert_eq!(mesh_staleness(&st, 9_050), None);
+        assert_eq!(
+            mesh_staleness(&st, 9_301),
+            Some(MeshStaleness::Expired {
+                age_secs: 301,
+                ttl_secs: 300
+            })
+        );
+    }
+
+    #[test]
+    fn mesh_duplicate_labels_get_short_id_suffix() {
+        let mk = |id: &str, label: Option<&str>| RelayNodeTelemetry {
+            id: id.to_owned(),
+            label: label.map(ToOwned::to_owned),
+            ..RelayNodeTelemetry::default()
+        };
+        let relays = vec![
+            mk("eu-relayer", None),
+            mk("comm-af21c1cd3b", Some("Alaska2")),
+            mk("comm-ef9a075ddc", Some("Alaska2")),
+            mk("comm-01ff0c9e3c", Some("Alaska")),
+        ];
+        assert_eq!(
+            mesh_display_names(&relays),
+            vec!["eu-relayer", "Alaska2·cd3b", "Alaska2·5ddc", "Alaska"]
+        );
+        let card = strip_for_test(
+            &render_mesh_fleet_card(
+                &relays,
+                &MeshFleetStatus::default(),
+                None,
+                0,
+                160,
+                20,
+                TuiTheme::default().palette(),
+            )
+            .join("\n"),
+        );
+        assert!(card.contains("Alaska2·cd3b"), "{card}");
+        assert!(card.contains("Alaska2·5ddc"), "{card}");
+        // Truncated names keep the disambiguating suffix.
+        assert_eq!(truncate_mesh_name("Alaska2·cd3b", 9), "Ala…·cd3b");
+        assert_eq!(truncate_mesh_name("Alaska2·cd3b", 12), "Alaska2·cd3b");
+        assert_eq!(truncate_mesh_name("us-east-relayer", 8), "us-east…");
+        for width in [80usize, 120] {
+            let narrow = strip_for_test(
+                &render_mesh_fleet_card(
+                    &relays,
+                    &MeshFleetStatus::default(),
+                    None,
+                    0,
+                    width,
+                    20,
+                    TuiTheme::default().palette(),
+                )
+                .join("\n"),
+            );
+            assert!(narrow.contains("·cd3b"), "w={width}\n{narrow}");
+            assert!(narrow.contains("·5ddc"), "w={width}\n{narrow}");
+        }
+    }
+
+    #[test]
+    fn mesh_long_kind_does_not_shift_folded_columns() {
+        let mk = |id: &str, kind: &str| RelayNodeTelemetry {
+            id: id.to_owned(),
+            kind: Some(kind.to_owned()),
+            region: "us-east".to_owned(),
+            healthy: true,
+            latest_ledger_seq: 109_048_650,
+            ..RelayNodeTelemetry::default()
+        };
+        let normal = vec![mk("comm-aaaa1111", "community-relay")];
+        let long = vec![mk("comm-aaaa1111", "community-relay-with-a-very-long-kind")];
+        for width in [80usize, 100, 120] {
+            let render = |relays: &[RelayNodeTelemetry]| {
+                strip_for_test(
+                    &render_mesh_fleet_card(
+                        relays,
+                        &MeshFleetStatus::default(),
+                        None,
+                        0,
+                        width,
+                        20,
+                        TuiTheme::default().palette(),
+                    )
+                    .join("\n"),
+                )
+            };
+            let a = render(&normal);
+            let b = render(&long);
+            let row = |card: &str| {
+                card.lines()
+                    .find(|l| l.contains("us-east"))
+                    .unwrap()
+                    .to_owned()
+            };
+            let (ra, rb) = (row(&a), row(&b));
+            // REGION column starts at the same visible offset in both renders.
+            let off = |r: &str| visible_width(&r[..r.find("us-east").unwrap()]);
+            assert_eq!(off(&ra), off(&rb), "w={width}\n{ra}\n{rb}");
+            assert_eq!(visible_width(&ra), visible_width(&rb), "w={width}");
+            assert!(rb.contains("comm-aaaa1111") || rb.contains("comm-"), "{rb}");
+        }
+    }
+
+    #[test]
+    fn mesh_fleet_card_keeps_age_visible_at_width_80() {
+        let m = live_mesh_manifest();
+        let now = 1_797_505_805;
+        let fresh = MeshFleetStatus {
+            generated_at: Some(now - 12),
+            ttl_secs: Some(300),
+            fetched_at: Some(now),
+            last_error: None,
+        };
+        let card = strip_for_test(
+            &render_mesh_fleet_card(
+                &m.relays,
+                &fresh,
+                None,
+                now,
+                80,
+                20,
+                TuiTheme::default().palette(),
+            )
+            .join("\n"),
+        );
+        assert!(card.contains("AGE 12s"), "{card}");
+        for line in card.lines() {
+            assert!(visible_width(line) <= 80, "{line}");
+        }
     }
 
     #[test]
