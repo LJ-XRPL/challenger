@@ -581,11 +581,12 @@ fn summarize_account_diffs(backing: &RpcLazyBacking, view: &OpenView) -> Vec<Val
 
 /// Synthetic 33-byte Ed25519 public key used to authorize unsigned transactions inside
 /// isolated ephemeral sandboxes via `RegularKey` + `ApplyFlags::PREVERIFIED_SIG`.
-const SANDBOX_SIGNER_PUBKEY: [u8; 33] = {
-    let mut k = [0x42u8; 33];
-    k[0] = 0xED;
-    k
-};
+// Must be a valid Ed25519 curve point: preflight parses `SigningPubKey` even under `PREVERIFIED_SIG`.
+const SANDBOX_SIGNER_PUBKEY: [u8; 33] = [
+    0xED, 0xEA, 0x4A, 0x6C, 0x63, 0xE2, 0x9C, 0x52, 0x0A, 0xBE, 0xF5, 0x50, 0x7B, 0x13, 0x2E, 0xC5,
+    0xF9, 0x95, 0x47, 0x76, 0xAE, 0xBE, 0xBE, 0x7B, 0x92, 0x42, 0x1E, 0xEA, 0x69, 0x14, 0x46, 0xD2,
+    0x2C,
+];
 
 fn sandbox_signer_account_id() -> AccountId {
     AccountId::from_public_key(&SANDBOX_SIGNER_PUBKEY)
@@ -1113,5 +1114,18 @@ impl SandboxManager {
             "sandbox_id": sandbox_id,
             "dropped": existed,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_signer_pubkey_is_valid_ed25519_point() {
+        // Preflight parses `SigningPubKey` even under `PREVERIFIED_SIG`, so the synthetic
+        // sandbox key must decode as a valid Ed25519 curve point.
+        assert_eq!(SANDBOX_SIGNER_PUBKEY[0], 0xED);
+        assert!(xrpl_crypto::PublicKey::from_bytes(SANDBOX_SIGNER_PUBKEY).is_ok());
     }
 }
