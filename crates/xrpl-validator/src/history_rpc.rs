@@ -14,8 +14,11 @@ use xrpl_crypto::{AccountId, Hash256};
 use xrpl_nodestore::{load_ledger_header_and_tx_map, LedgerSnapshot, NodeStore};
 use xrpl_shamap::{LedgerHeader, SHAMap, SHAMapKind};
 use xrpl_tx_engine::flags::{
-    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
-    LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
+    LSF_ALLOW_TRUST_LINE_CLAWBACK, LSF_ALLOW_TRUST_LINE_LOCKING, LSF_DEFAULT_RIPPLE,
+    LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_INCOMING_CHECK,
+    LSF_DISALLOW_INCOMING_NFTOKEN_OFFER, LSF_DISALLOW_INCOMING_PAY_CHAN,
+    LSF_DISALLOW_INCOMING_TRUSTLINE, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE, LSF_NO_FREEZE,
+    LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
 };
 use xrpl_tx_engine::Keylet;
 
@@ -502,23 +505,33 @@ fn format_currency(c: &Currency) -> String {
     }
 }
 
-fn format_account_info(sle: &STObject, key: &Hash256) -> Result<(Value, Value), RpcError> {
-    let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-    let mut acct_data = stobject_to_json(sle).map_err(syntax)?;
-    if let Some(m) = acct_data.as_object_mut() {
-        m.insert("index".to_owned(), Value::String(key.to_string()));
-    }
-    let account_flags = json!({
+pub(crate) fn format_account_flags(flags: u32) -> Value {
+    json!({
+        "allowTrustLineClawback": (flags & LSF_ALLOW_TRUST_LINE_CLAWBACK) != 0,
+        "allowTrustLineLocking": (flags & LSF_ALLOW_TRUST_LINE_LOCKING) != 0,
         "defaultRipple": (flags & LSF_DEFAULT_RIPPLE) != 0,
         "depositAuth": (flags & LSF_DEPOSIT_AUTH) != 0,
         "disableMasterKey": (flags & LSF_DISABLE_MASTER) != 0,
+        "disallowIncomingCheck": (flags & LSF_DISALLOW_INCOMING_CHECK) != 0,
+        "disallowIncomingNFTokenOffer": (flags & LSF_DISALLOW_INCOMING_NFTOKEN_OFFER) != 0,
+        "disallowIncomingPayChan": (flags & LSF_DISALLOW_INCOMING_PAY_CHAN) != 0,
+        "disallowIncomingTrustline": (flags & LSF_DISALLOW_INCOMING_TRUSTLINE) != 0,
         "disallowIncomingXRP": (flags & LSF_DISALLOW_XRP) != 0,
         "globalFreeze": (flags & LSF_GLOBAL_FREEZE) != 0,
         "noFreeze": (flags & LSF_NO_FREEZE) != 0,
         "passwordSpent": (flags & LSF_PASSWORD_SPENT) != 0,
         "requireAuthorization": (flags & LSF_REQUIRE_AUTH) != 0,
         "requireDestinationTag": (flags & LSF_REQUIRE_DEST_TAG) != 0,
-    });
+    })
+}
+
+fn format_account_info(sle: &STObject, key: &Hash256) -> Result<(Value, Value), RpcError> {
+    let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+    let mut acct_data = stobject_to_json(sle).map_err(syntax)?;
+    if let Some(m) = acct_data.as_object_mut() {
+        m.insert("index".to_owned(), Value::String(key.to_string()));
+    }
+    let account_flags = format_account_flags(flags);
     Ok((acct_data, account_flags))
 }
 
@@ -616,60 +629,234 @@ fn format_ripple_state(
 // Generic StateRead RPC implementations
 // ---------------------------------------------------------------------------
 
-fn walk_owner_directory_read<S: StateRead>(
+struct DirPageCursor {
+    dir_key: Hash256,
+    page_idx: u64,
+    obj_key: Hash256,
+}
+
+fn parse_dir_page_marker(params: &Value) -> Result<Option<(Hash256, u64)>, RpcError> {
+    let Some(val) = params.get("marker") else {
+        return Ok(None);
+    };
+    let s = val
+        .as_str()
+        .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?;
+    let (key_str, page_str) = s
+        .split_once(',')
+        .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?;
+    if key_str.len() != 64 {
+        return Err(RpcError::invalid_params("Invalid marker."));
+    }
+    let obj_key = key_str
+        .parse::<Hash256>()
+        .map_err(|_| RpcError::invalid_params("Invalid marker."))?;
+    let page_idx = page_str
+        .parse::<u64>()
+        .map_err(|_| RpcError::invalid_params("Invalid marker."))?;
+    Ok(Some((obj_key, page_idx)))
+}
+
+fn parse_dir_node_marker(params: &Value) -> Result<Option<(Hash256, Hash256)>, RpcError> {
+    let Some(val) = params.get("marker") else {
+        return Ok(None);
+    };
+    let s = val
+        .as_str()
+        .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?;
+    let (dir_str, obj_str) = s
+        .split_once(',')
+        .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?;
+    if dir_str.len() != 64 || obj_str.len() != 64 {
+        return Err(RpcError::invalid_params("Invalid marker."));
+    }
+    let dir_key = dir_str
+        .parse::<Hash256>()
+        .map_err(|_| RpcError::invalid_params("Invalid marker."))?;
+    let obj_key = obj_str
+        .parse::<Hash256>()
+        .map_err(|_| RpcError::invalid_params("Invalid marker."))?;
+    Ok(Some((dir_key, obj_key)))
+}
+
+fn peek_next_dir_entry<S: StateRead>(
     state: &S,
-    account: AccountId,
-    max_items: usize,
-) -> Result<Vec<(Hash256, STObject)>, ReadErr> {
-    let root_key = Keylet::owner_dir(&account).key;
-    let mut page_idx = 0u64;
-    let mut visited = HashSet::new();
-    let mut out = Vec::new();
-    for _ in 0..256 {
-        if !visited.insert(page_idx) {
-            break;
-        }
-        let page_key = if page_idx == 0 {
+    root_key: Hash256,
+    start_page: u64,
+    visited: &mut HashSet<Hash256>,
+) -> Result<Option<DirPageCursor>, ReadErr> {
+    let mut page_idx = start_page;
+    for _ in 0..32 {
+        let dir_key = if page_idx == 0 {
             root_key
         } else {
             Keylet::page(root_key, page_idx).key
         };
-        let Some(dir) = state.get_sle(&page_key.0)? else {
-            break;
+        if !visited.insert(dir_key) {
+            return Ok(None);
+        }
+        let Some(dir) = state.get_sle(&dir_key.0)? else {
+            return Ok(None);
         };
-        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
-            for key in indexes {
-                if out.len() >= max_items {
-                    return Ok(out);
-                }
-                if let Some(sle) = state.get_sle(&key.0)? {
-                    out.push((*key, sle));
-                }
-            }
+        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
+            return Ok(None);
+        }
+        if let Some(first) = dir.get_vector256(&sf::INDEXES).and_then(|v| v.first()) {
+            return Ok(Some(DirPageCursor {
+                dir_key,
+                page_idx,
+                obj_key: *first,
+            }));
         }
         match dir.get_u64(&sf::INDEX_NEXT) {
             Some(next) if next != 0 => page_idx = next,
-            _ => break,
+            _ => return Ok(None),
         }
     }
-    Ok(out)
+    Ok(None)
+}
+
+struct DirWalkStart {
+    dir_key: Hash256,
+    page_idx: u64,
+    resume_obj: Option<Hash256>,
+    validate_owner: bool,
+}
+
+fn walk_owner_directory_paged<S: StateRead, T, F>(
+    state: &S,
+    account: AccountId,
+    start: DirWalkStart,
+    max_matches: usize,
+    max_scan: usize,
+    mut f: F,
+) -> Result<(Vec<T>, Option<DirPageCursor>), ReadErr>
+where
+    F: FnMut(Hash256, STObject) -> Result<Option<T>, ReadErr>,
+{
+    let root_key = Keylet::owner_dir(&account).key;
+    let mut cur_dir_key = start.dir_key;
+    let mut cur_page_idx = start.page_idx;
+    let mut resume_obj = start.resume_obj;
+    let validate_owner = start.validate_owner;
+    let mut visited = HashSet::new();
+    let mut out = Vec::with_capacity(max_matches.min(400));
+    let mut scanned = 0usize;
+    let mut first_page = true;
+
+    for _ in 0..256 {
+        if !visited.insert(cur_dir_key) {
+            break;
+        }
+        let Some(dir) = state.get_sle(&cur_dir_key.0)? else {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker.").into());
+            }
+            break;
+        };
+        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
+            if first_page && (validate_owner || resume_obj.is_some()) {
+                return Err(RpcError::invalid_params("Invalid marker.").into());
+            }
+            break;
+        }
+        if first_page && validate_owner {
+            let owns_dir = dir.get_account(&sf::OWNER) == Some(account)
+                || cur_dir_key == root_key
+                || dir.get_h256(&sf::ROOT_INDEX) == Some(root_key);
+            if !owns_dir {
+                return Err(RpcError::invalid_params("Invalid marker.").into());
+            }
+        }
+        first_page = false;
+
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            let start_idx = match resume_obj.take() {
+                Some(target) => indexes
+                    .iter()
+                    .position(|k| *k == target)
+                    .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?,
+                None => 0,
+            };
+            for &key in &indexes[start_idx..] {
+                if out.len() >= max_matches || scanned >= max_scan {
+                    return Ok((
+                        out,
+                        Some(DirPageCursor {
+                            dir_key: cur_dir_key,
+                            page_idx: cur_page_idx,
+                            obj_key: key,
+                        }),
+                    ));
+                }
+                scanned += 1;
+                if let Some(sle) = state.get_sle(&key.0)? {
+                    if let Some(item) = f(key, sle)? {
+                        out.push(item);
+                    }
+                }
+            }
+        } else {
+            resume_obj = None;
+        }
+
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => {
+                if out.len() >= max_matches || scanned >= max_scan {
+                    let next_cursor = peek_next_dir_entry(state, root_key, next, &mut visited)?;
+                    return Ok((out, next_cursor));
+                }
+                cur_page_idx = next;
+                cur_dir_key = Keylet::page(root_key, next).key;
+            }
+            _ => return Ok((out, None)),
+        }
+    }
+    Ok((out, None))
 }
 
 fn account_info_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
-    let keylet = parse_account_info_key(params)?;
+    let account = parse_account(params.get("account"), "account")?;
+    let keylet = Keylet::account(&account);
     let sle = state
         .get_sle(&keylet.key.0)?
         .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
-    let (acct_data, account_flags) = format_account_info(&sle, &keylet.key)?;
+    let (mut acct_data, account_flags) = format_account_info(&sle, &keylet.key)?;
+    let include_signer_lists = flag(params, "signer_lists")?;
+    let api_version = params
+        .get("api_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let mut top_signer_lists: Option<Vec<Value>> = None;
+    if include_signer_lists {
+        let sl_key = Keylet::signers(&account).key;
+        let mut list = Vec::new();
+        if let Some(sl_sle) = state.get_sle(&sl_key.0)? {
+            let mut sl_json = stobject_to_json(&sl_sle).map_err(syntax)?;
+            if let Some(m) = sl_json.as_object_mut() {
+                m.insert("index".to_owned(), Value::String(sl_key.to_string()));
+            }
+            list.push(sl_json);
+        }
+        if api_version >= 2 {
+            top_signer_lists = Some(list);
+        } else if let Some(m) = acct_data.as_object_mut() {
+            m.insert("signer_lists".to_owned(), Value::Array(list));
+        }
+    }
     let header = state.header();
-    Ok(json!({
+    let mut res = json!({
         "status": "success",
         "account_data": acct_data,
         "account_flags": account_flags,
         "validated": state.validated(),
         "ledger_index": header.ledger_seq,
         "ledger_hash": hex::encode_upper(header.hash),
-    }))
+    });
+    if let Some(list) = top_signer_lists {
+        res["signer_lists"] = Value::Array(list);
+    }
+    Ok(res)
 }
 
 fn ledger_data_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
@@ -751,32 +938,53 @@ fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value
         return Err(RpcError::act_not_found("Account not found.").into());
     }
     let filter = parse_type_filter(params)?;
-    // rippled clamps account_objects limit to [10, 400].
-    let lim = limit(params, 400)?.clamp(10, 400);
-    let owned = walk_owner_directory_read(state, account, lim.saturating_mul(2).max(400))?;
-    let mut objects = Vec::new();
-    for (key, sle) in owned {
-        if let Some(expected_type) = filter {
-            if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(expected_type.as_u16()) {
-                continue;
+    let lim = limit(params, 200)?.clamp(1, 400);
+    let root_key = Keylet::owner_dir(&account).key;
+    let (start_dir_key, resume_obj, validate_owner) = match parse_dir_node_marker(params)? {
+        Some((dir_key, obj_key)) => (dir_key, Some(obj_key), true),
+        None => (root_key, None, false),
+    };
+    let max_scan = lim.clamp(200, 400);
+    let (objects, next_cursor) = walk_owner_directory_paged(
+        state,
+        account,
+        DirWalkStart {
+            dir_key: start_dir_key,
+            page_idx: 0,
+            resume_obj,
+            validate_owner,
+        },
+        lim,
+        max_scan,
+        |key, sle| {
+            if let Some(expected_type) = filter {
+                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(expected_type.as_u16()) {
+                    return Ok(None);
+                }
             }
-        }
-        let mut obj = stobject_to_json(&sle).map_err(syntax)?;
-        obj["index"] = json!(hex::encode_upper(key.as_bytes()));
-        objects.push(obj);
-        if objects.len() >= lim {
-            break;
-        }
-    }
+            let mut obj = stobject_to_json(&sle).map_err(syntax)?;
+            obj["index"] = json!(hex::encode_upper(key.as_bytes()));
+            Ok(Some(obj))
+        },
+    )?;
     let header = state.header();
-    Ok(json!({
+    let mut res = json!({
         "status": "success",
         "account": account.to_base58(),
         "account_objects": objects,
         "ledger_hash": header.hash256().to_string(),
         "ledger_index": header.ledger_seq,
+        "limit": lim,
         "validated": state.validated(),
-    }))
+    });
+    if let Some(cursor) = next_cursor {
+        res["marker"] = json!(format!(
+            "{},{}",
+            hex::encode_upper(cursor.dir_key.as_bytes()),
+            hex::encode_upper(cursor.obj_key.as_bytes()),
+        ));
+    }
+    Ok(res)
 }
 
 fn account_lines_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
@@ -788,26 +996,51 @@ fn account_lines_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, 
         .get("peer")
         .map(|v| parse_account(Some(v), "peer"))
         .transpose()?;
-    let lim = limit(params, 400)?;
-    let owned = walk_owner_directory_read(state, account, 2048)?;
-    let mut lines = Vec::new();
-    for (_key, sle) in owned {
-        if let Some(entry) = format_ripple_state(&sle, account, peer_filter) {
-            lines.push(entry);
-            if lines.len() >= lim {
-                break;
-            }
+    let lim = limit(params, 400)?.clamp(1, 400);
+    let root_key = Keylet::owner_dir(&account).key;
+    let (start_dir_key, start_page_idx, resume_obj) = match parse_dir_page_marker(params)? {
+        Some((obj_key, page_idx)) => {
+            let dir_key = if page_idx == 0 {
+                root_key
+            } else {
+                Keylet::page(root_key, page_idx).key
+            };
+            (dir_key, page_idx, Some(obj_key))
         }
-    }
+        None => (root_key, 0, None),
+    };
+    let max_scan = lim.clamp(200, 400);
+    let (lines, next_cursor) = walk_owner_directory_paged(
+        state,
+        account,
+        DirWalkStart {
+            dir_key: start_dir_key,
+            page_idx: start_page_idx,
+            resume_obj,
+            validate_owner: false,
+        },
+        lim,
+        max_scan,
+        |_key, sle| Ok(format_ripple_state(&sle, account, peer_filter)),
+    )?;
     let header = state.header();
-    Ok(json!({
+    let mut res = json!({
         "status": "success",
         "account": account.to_base58(),
         "lines": lines,
         "ledger_hash": header.hash256().to_string(),
         "ledger_index": header.ledger_seq,
+        "limit": lim,
         "validated": state.validated(),
-    }))
+    });
+    if let Some(cursor) = next_cursor {
+        res["marker"] = json!(format!(
+            "{},{}",
+            hex::encode_upper(cursor.obj_key.as_bytes()),
+            cursor.page_idx,
+        ));
+    }
+    Ok(res)
 }
 
 fn book_offers_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
@@ -1117,6 +1350,10 @@ pub(crate) fn try_account_info_raw_cached(
     params: &Value,
     out: &mut Vec<u8>,
 ) -> Option<Result<(), RpcError>> {
+    // Fall back to full account_info_read when signer_lists is present.
+    if params.get("signer_lists").is_some() {
+        return None;
+    }
     let keylet = match parse_account_info_key(params) {
         Ok(k) => k,
         Err(e) => return Some(Err(e)),
@@ -3833,5 +4070,204 @@ mod tests {
         assert_eq!(lgr_v2["tx_json"]["DeliverMax"], "500000");
         assert_eq!(lgr_v2["meta"]["delivered_amount"], "500000");
         assert!(lgr_v2.get("metaData").is_none());
+    }
+
+    #[test]
+    fn account_lines_objects_pagination_and_account_info_signer_lists() {
+        let acct = AccountId([0x11; 20]);
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+
+        let mut acct_sle = STObject::new();
+        acct_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap())
+            .unwrap();
+        acct_sle
+            .set_u32(
+                sf::FLAGS,
+                LSF_DEFAULT_RIPPLE | LSF_ALLOW_TRUST_LINE_CLAWBACK | LSF_DISALLOW_INCOMING_CHECK,
+            )
+            .unwrap();
+        acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        acct_sle.set_u32(sf::OWNER_COUNT, 7).unwrap();
+        state_map
+            .put(
+                *Keylet::account(&acct).key.as_bytes(),
+                serialize(&acct_sle).unwrap(),
+            )
+            .unwrap();
+
+        let mut sl_sle = STObject::new();
+        sl_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::SignerList.as_u16())
+            .unwrap();
+        sl_sle.set_u32(sf::SIGNER_QUORUM, 2).unwrap();
+        sl_sle.set_u32(sf::SIGNER_LIST_ID, 0).unwrap();
+        state_map
+            .put(
+                *Keylet::signers(&acct).key.as_bytes(),
+                serialize(&sl_sle).unwrap(),
+            )
+            .unwrap();
+
+        // Create 7 RippleState trustlines split across 2 owner-directory pages (4 + 3).
+        let usd = Currency::from_iso("USD").unwrap();
+        let mut page0_keys = Vec::new();
+        let mut page1_keys = Vec::new();
+        for i in 0u8..7 {
+            let peer = AccountId([0x20 + i; 20]);
+            let line_key = Hash256([0xA0 + i; 32]);
+            let mut rs = STObject::new();
+            rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            rs.set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(1000, 0, false, usd, acct).unwrap(),
+            )
+            .unwrap();
+            rs.set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(usd, peer).unwrap())
+                .unwrap();
+            rs.set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(u64::from(i + 1), 0, false, usd, acct).unwrap(),
+            )
+            .unwrap();
+            state_map
+                .put(*line_key.as_bytes(), serialize(&rs).unwrap())
+                .unwrap();
+            if i < 4 {
+                page0_keys.push(line_key);
+            } else {
+                page1_keys.push(line_key);
+            }
+        }
+
+        let root_dir_key = Keylet::owner_dir(&acct).key;
+        let page1_dir_key = Keylet::page(root_dir_key, 1).key;
+
+        let mut dir0 = STObject::new();
+        dir0.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+        dir0.set_account(sf::OWNER, acct).unwrap();
+        dir0.set_h256(sf::ROOT_INDEX, root_dir_key).unwrap();
+        dir0.set_u64(sf::INDEX_NEXT, 1).unwrap();
+        dir0.set_vector256(sf::INDEXES, page0_keys).unwrap();
+        state_map
+            .put(*root_dir_key.as_bytes(), serialize(&dir0).unwrap())
+            .unwrap();
+
+        let mut dir1 = STObject::new();
+        dir1.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+        dir1.set_account(sf::OWNER, acct).unwrap();
+        dir1.set_h256(sf::ROOT_INDEX, root_dir_key).unwrap();
+        dir1.set_u64(sf::INDEX_PREVIOUS, 0).unwrap();
+        dir1.set_vector256(sf::INDEXES, page1_keys).unwrap();
+        state_map
+            .put(*page1_dir_key.as_bytes(), serialize(&dir1).unwrap())
+            .unwrap();
+
+        let snap = LedgerSnapshot {
+            header: LedgerHeader {
+                ledger_seq: 42,
+                validated: true,
+                ..LedgerHeader::default()
+            },
+            state_map,
+            tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+        };
+
+        // 1. account_lines pagination (limit 3 across 7 lines -> 3 + 3 + 1)
+        let mut collected_peers = Vec::new();
+        let mut marker: Option<Value> = None;
+        let mut pages = 0usize;
+        loop {
+            let mut req = json!({ "account": acct.to_base58(), "limit": 3 });
+            if let Some(m) = marker.take() {
+                req["marker"] = m;
+            }
+            let res = account_lines(&snap, &req).unwrap();
+            assert_eq!(res["limit"], 3);
+            let lines = res["lines"].as_array().unwrap();
+            for l in lines {
+                collected_peers.push(l["account"].as_str().unwrap().to_owned());
+            }
+            pages += 1;
+            if let Some(m) = res.get("marker") {
+                marker = Some(m.clone());
+            } else {
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(collected_peers.len(), 7);
+        assert_eq!(
+            collected_peers.iter().collect::<HashSet<_>>().len(),
+            7,
+            "no duplicate lines across pages"
+        );
+
+        // 2. account_objects exact limit (limit 5 -> 5 + 2)
+        let obj_p1 =
+            account_objects(&snap, &json!({ "account": acct.to_base58(), "limit": 5 })).unwrap();
+        assert_eq!(obj_p1["limit"], 5);
+        assert_eq!(obj_p1["account_objects"].as_array().unwrap().len(), 5);
+        let obj_marker = obj_p1["marker"].as_str().unwrap().to_owned();
+        let obj_p2 = account_objects(
+            &snap,
+            &json!({ "account": acct.to_base58(), "limit": 5, "marker": obj_marker }),
+        )
+        .unwrap();
+        assert_eq!(obj_p2["account_objects"].as_array().unwrap().len(), 2);
+        assert!(obj_p2.get("marker").is_none());
+
+        // Malformed marker is rejected
+        assert!(account_lines(
+            &snap,
+            &json!({ "account": acct.to_base58(), "marker": "bad" })
+        )
+        .is_err());
+        assert!(account_objects(
+            &snap,
+            &json!({ "account": acct.to_base58(), "marker": "bad" })
+        )
+        .is_err());
+
+        // 3. account_info flags (all 15) + signer_lists in API v1 and v2
+        let info_v1 = unwrap_no_miss(account_info_read(
+            &snap,
+            &json!({ "account": acct.to_base58(), "signer_lists": true }),
+        ))
+        .unwrap();
+        assert_eq!(info_v1["account_flags"].as_object().unwrap().len(), 15);
+        assert_eq!(info_v1["account_flags"]["defaultRipple"], true);
+        assert_eq!(info_v1["account_flags"]["allowTrustLineClawback"], true);
+        assert_eq!(info_v1["account_flags"]["disallowIncomingCheck"], true);
+        assert_eq!(info_v1["account_flags"]["noFreeze"], false);
+        assert_eq!(
+            info_v1["account_data"]["signer_lists"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(info_v1.get("signer_lists").is_none());
+
+        let info_v2 = unwrap_no_miss(account_info_read(
+            &snap,
+            &json!({ "account": acct.to_base58(), "signer_lists": true, "api_version": 2 }),
+        ))
+        .unwrap();
+        assert_eq!(info_v2["signer_lists"].as_array().unwrap().len(), 1);
+        assert!(info_v2["account_data"].get("signer_lists").is_none());
     }
 }

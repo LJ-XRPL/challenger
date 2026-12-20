@@ -6,10 +6,6 @@ use xrpl_consensus::ConsensusPhase;
 use xrpl_crypto::{AccountId, Hash256};
 use xrpl_nodestore::LedgerSnapshot;
 use xrpl_overlay::messages::{TMTransaction, TransactionStatus};
-use xrpl_tx_engine::flags::{
-    LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_GLOBAL_FREEZE,
-    LSF_NO_FREEZE, LSF_PASSWORD_SPENT, LSF_REQUIRE_AUTH, LSF_REQUIRE_DEST_TAG,
-};
 use xrpl_tx_engine::{ApplyFlags, Keylet, OpenView, ReadView, TER};
 
 use crate::error::{RpcError, ValidatorError};
@@ -919,24 +915,65 @@ impl NodeRuntime {
         let account_id = AccountId::from_base58(acct_str)
             .map_err(|_| RpcError::act_malformed("Account malformed."))?;
 
-        let (snap, is_open, validated) = self.resolve_target_ledger(params, "validated")?;
-        let rules = self
-            .ledger_mgr
-            .rules_for_snapshot(&snap)
-            .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+        let include_signer_lists = match params.get("signer_lists") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| RpcError::invalid_params("signer_lists must be boolean"))?,
+        };
+        let api_version = params
+            .get("api_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+
+        let is_current = params.get("ledger_hash").is_none()
+            && params
+                .get("ledger_index")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == "current");
+
         let keylet = Keylet::account(&account_id);
-        let view = OpenView::from_maps(
-            snap.header.clone(),
-            snap.state_map,
-            snap.tx_map,
-            rules,
-            self.ledger_mgr.fees(),
-            is_open,
-        );
-        let sle = view
-            .read(&keylet)
-            .map_err(|e| RpcError::act_not_found(e.to_string()))?
-            .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+        let (header, is_open, validated, sle, signer_list_sle) = if is_current {
+            // Read directly from self.open_view so Bonneville-backed open ledgers resolve all accounts.
+            let sle = self
+                .open_view
+                .read(&keylet)
+                .map_err(|e| RpcError::act_not_found(e.to_string()))?
+                .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+            let sl_sle = if include_signer_lists {
+                self.open_view
+                    .read(&Keylet::signers(&account_id))
+                    .map_err(|e| RpcError::internal(format!("signer list read failed: {e}")))?
+            } else {
+                None
+            };
+            (self.open_view.header().clone(), true, false, sle, sl_sle)
+        } else {
+            let (snap, is_open, validated) = self.resolve_target_ledger(params, "validated")?;
+            let rules = self
+                .ledger_mgr
+                .rules_for_snapshot(&snap)
+                .map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+            let view = OpenView::from_maps(
+                snap.header.clone(),
+                snap.state_map,
+                snap.tx_map,
+                rules,
+                self.ledger_mgr.fees(),
+                is_open,
+            );
+            let sle = view
+                .read(&keylet)
+                .map_err(|e| RpcError::act_not_found(e.to_string()))?
+                .ok_or_else(|| RpcError::act_not_found("Account not found."))?;
+            let sl_sle = if include_signer_lists {
+                view.read(&Keylet::signers(&account_id))
+                    .map_err(|e| RpcError::internal(format!("signer list read failed: {e}")))?
+            } else {
+                None
+            };
+            (snap.header, is_open, validated, sle, sl_sle)
+        };
 
         let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
         let mut acct_data =
@@ -945,17 +982,26 @@ impl NodeRuntime {
             m.insert("index".to_owned(), Value::String(keylet.key.to_string()));
         }
 
-        let account_flags = json!({
-            "defaultRipple": (flags & LSF_DEFAULT_RIPPLE) != 0,
-            "depositAuth": (flags & LSF_DEPOSIT_AUTH) != 0,
-            "disableMasterKey": (flags & LSF_DISABLE_MASTER) != 0,
-            "disallowIncomingXRP": (flags & LSF_DISALLOW_XRP) != 0,
-            "globalFreeze": (flags & LSF_GLOBAL_FREEZE) != 0,
-            "noFreeze": (flags & LSF_NO_FREEZE) != 0,
-            "passwordSpent": (flags & LSF_PASSWORD_SPENT) != 0,
-            "requireAuthorization": (flags & LSF_REQUIRE_AUTH) != 0,
-            "requireDestinationTag": (flags & LSF_REQUIRE_DEST_TAG) != 0,
-        });
+        let account_flags = crate::history_rpc::format_account_flags(flags);
+
+        let mut top_signer_lists: Option<Vec<Value>> = None;
+        if include_signer_lists {
+            let sl_key = Keylet::signers(&account_id).key;
+            let mut list = Vec::new();
+            if let Some(sl_sle) = signer_list_sle {
+                let mut sl_json =
+                    stobject_to_json(&sl_sle).map_err(|e| RpcError::bad_syntax(e.to_string()))?;
+                if let Some(m) = sl_json.as_object_mut() {
+                    m.insert("index".to_owned(), Value::String(sl_key.to_string()));
+                }
+                list.push(sl_json);
+            }
+            if api_version >= 2 {
+                top_signer_lists = Some(list);
+            } else if let Some(m) = acct_data.as_object_mut() {
+                m.insert("signer_lists".to_owned(), Value::Array(list));
+            }
+        }
 
         let mut res = serde_json::Map::new();
         res.insert("status".to_owned(), Value::String("success".to_owned()));
@@ -963,29 +1009,15 @@ impl NodeRuntime {
         res.insert("account_flags".to_owned(), account_flags);
         res.insert("validated".to_owned(), Value::Bool(validated));
         if is_open {
-            res.insert(
-                "ledger_current_index".to_owned(),
-                json!(snap.header.ledger_seq),
-            );
+            res.insert("ledger_current_index".to_owned(), json!(header.ledger_seq));
         } else {
-            res.insert("ledger_index".to_owned(), json!(snap.header.ledger_seq));
+            res.insert("ledger_index".to_owned(), json!(header.ledger_seq));
             res.insert(
                 "ledger_hash".to_owned(),
-                Value::String(hex::encode_upper(snap.header.hash)),
+                Value::String(hex::encode_upper(header.hash)),
             );
         }
-
-        if params
-            .get("signer_lists")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            let mut list = Vec::new();
-            if let Ok(Some(sl_sle)) = view.read(&Keylet::signers(&account_id)) {
-                if let Ok(sl_json) = stobject_to_json(&sl_sle) {
-                    list.push(sl_json);
-                }
-            }
+        if let Some(list) = top_signer_lists {
             res.insert("signer_lists".to_owned(), Value::Array(list));
         }
 

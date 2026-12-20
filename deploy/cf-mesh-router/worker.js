@@ -798,30 +798,12 @@ export default {
       return new Response("All Challenger Mesh relays unreachable", { status: 503 });
     }
 
-    // Standard HTTP (/health, /ready, /unl, etc.) with bandit geo-failover.
-    // Enforce WebSocket-only RPC on mesh.lukejudges.com so Worker invocations stay at 1 per WS connection (0 per RPC message).
-    const httpPath = normPath === "/" ? "/health" : normPath;
-    if (request.method === "POST" && (httpPath === "/rpc" || httpPath === "/rpc/")) {
-      return new Response(
-        JSON.stringify({
-          result: {
-            status: "error",
-            error: "websocketRequired",
-            error_message:
-              "mesh.lukejudges.com is WebSocket-only. Connect via wss://mesh.lukejudges.com/.",
-          },
-        }),
-        {
-          status: 426,
-          headers: {
-            "Content-Type": "application/json",
-            "Upgrade": "websocket",
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
-          },
-        },
-      );
-    }
+    // Standard HTTP (/health, /ready, /unl, JSON-RPC POST / and POST /rpc) with bandit geo-failover.
+    // Standard XRPL JSON-RPC clients POST to `/` or `/rpc`; GET `/` serves `/health`.
+    const httpPath =
+      normPath === "/"
+        ? (request.method === "POST" ? "/rpc" : "/health")
+        : (normPath === "/rpc/" ? "/rpc" : normPath);
     const isCoreOnlyHttp =
       httpPath === "/rpc" ||
       httpPath.startsWith("/rpc/") ||
@@ -833,14 +815,52 @@ export default {
     let bodyText = null;
     let rpcCacheKey = null;
     let rpcCacheMode = null;
+    let expectedLedgerIndex = null;
     if (request.method === "POST" && httpPath === "/rpc") {
+      const MAX_RPC_BODY_BYTES = 65_536;
+      const clHeader = request.headers.get("Content-Length");
+      if (clHeader !== null && Number(clHeader) > MAX_RPC_BODY_BYTES) {
+        return new Response(
+          JSON.stringify({ result: { status: "error", error: "payloadTooLarge", error_message: "JSON-RPC body exceeds 64 KiB limit." } }),
+          { status: 413, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" } },
+        );
+      }
+      if (request.body) {
+        const reader = request.body.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_RPC_BODY_BYTES) {
+            try { await reader.cancel(); } catch {}
+            return new Response(
+              JSON.stringify({ result: { status: "error", error: "payloadTooLarge", error_message: "JSON-RPC body exceeds 64 KiB limit." } }),
+              { status: 413, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" } },
+            );
+          }
+          chunks.push(value);
+        }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        bodyText = new TextDecoder().decode(merged);
+      } else {
+        bodyText = "";
+      }
       try {
-        bodyText = await request.text();
         if (bodyText.length > 0 && bodyText.length <= 16_384) {
           const parsed = JSON.parse(bodyText);
           const method = String(parsed?.method || parsed?.command || "").toLowerCase();
           const p = Array.isArray(parsed?.params) ? (parsed.params[0] || {}) : parsed;
           const li = p?.ledger_index;
+          const rawApiVer = p?.api_version;
+          const hasValidApiVer =
+            rawApiVer === undefined || rawApiVer === 1 || rawApiVer === 2;
           const isNumericHistorical =
             typeof li === "number" && Number.isInteger(li) && li >= 32570 && li < 1_000_000_000;
           const isBoundedAccountTx =
@@ -851,16 +871,17 @@ export default {
             p.ledger_index_max >= p.ledger_index_min &&
             p.ledger_index_max < 1_000_000_000;
           const isImmutableRpc =
-            (method === "tx" && typeof p?.transaction === "string" && /^[0-9a-fA-F]{64}$/.test(p.transaction)) ||
-            isBoundedAccountTx ||
-            (isNumericHistorical &&
-              (method === "account_info" ||
-                method === "account_lines" ||
-                method === "account_objects" ||
-                method === "account_offers" ||
-                method === "ledger_entry" ||
-                method === "amm_info" ||
-                method === "ledger"));
+            hasValidApiVer &&
+            ((method === "tx" && typeof p?.transaction === "string" && /^[0-9a-fA-F]{64}$/.test(p.transaction)) ||
+              isBoundedAccountTx ||
+              (isNumericHistorical &&
+                (method === "account_info" ||
+                  method === "account_lines" ||
+                  method === "account_objects" ||
+                  method === "account_offers" ||
+                  method === "ledger_entry" ||
+                  method === "amm_info" ||
+                  method === "ledger")));
           const isLiveTipMicroCache =
             method === "fee" ||
             method === "server_info" ||
@@ -870,9 +891,10 @@ export default {
             method === "ping";
           if (isImmutableRpc || isLiveTipMicroCache) {
             if (isImmutableRpc) {
+              if (isNumericHistorical) expectedLedgerIndex = li;
               const canonical = JSON.stringify({
                 m: method,
-                v: Number(p?.api_version) || 1,
+                v: rawApiVer === 2 ? 2 : 1,
                 p: Object.keys(p || {})
                   .sort()
                   .reduce((acc, k) => {
@@ -882,7 +904,7 @@ export default {
               });
               const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(canonical));
               const hashHex = toHex(new Uint8Array(digest));
-              rpcCacheKey = new Request(`https://mesh.lukejudges.com/__edge_rpc_cache/v1/${hashHex}`, {
+              rpcCacheKey = new Request(`https://mesh.lukejudges.com/__edge_rpc_cache/v2/${hashHex}`, {
                 method: "GET",
               });
               rpcCacheMode = "immutable";
@@ -915,6 +937,7 @@ export default {
         const resp = await fetch(`${base}${httpPath}${url.search}`, {
           method: request.method,
           headers: await buildForwardHeaders(request, env, base),
+          redirect: "error",
           body:
             request.method === "GET" || request.method === "HEAD"
               ? undefined
@@ -939,8 +962,13 @@ export default {
             out.headers.set("X-Challenger-Edge-Cache", "MISS");
             try {
               const j = JSON.parse(respText);
+              const ledgerMatches =
+                expectedLedgerIndex === null || j?.result?.ledger_index === expectedLedgerIndex;
               const canCacheImmutable =
-                rpcCacheMode === "immutable" && j?.result?.status === "success" && j?.result?.validated === true;
+                rpcCacheMode === "immutable" &&
+                j?.result?.status === "success" &&
+                j?.result?.validated === true &&
+                ledgerMatches;
               const canCacheMicro = rpcCacheMode === "micro" && j?.result?.status === "success";
               if (canCacheImmutable || canCacheMicro) {
                 const toCache = new Response(respText, {

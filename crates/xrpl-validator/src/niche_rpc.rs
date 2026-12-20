@@ -7,14 +7,15 @@
 //! (or resolved [`OpenView`]) with zero consensus event-loop hop.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
 use xrpl_bonneville::StateSnapshot;
 use xrpl_codec::{
-    amount_to_json, sf, stobject_to_json, Currency, Issue, LedgerEntryType, STAmount,
+    amount_to_json, sf, stobject_to_json, ter_code_to_name, Currency, Issue, LedgerEntryType,
+    STAmount, STType, TransactionType, ALL_FIELDS,
 };
-use xrpl_crypto::{AccountId, AccountPublicKey, Hash256, HashPrefix, PublicKey};
+use xrpl_crypto::{sha512_half, AccountId, AccountPublicKey, Hash256, HashPrefix, PublicKey};
 use xrpl_shamap::LedgerHeader;
 use xrpl_tx_engine::flags::{
     LSF_DEFAULT_RIPPLE, LSF_DEPOSIT_AUTH, LSF_HIGH_NO_RIPPLE, LSF_LOW_NO_RIPPLE,
@@ -149,129 +150,167 @@ pub(crate) fn version_rpc() -> Value {
     })
 }
 
-/// Static `server_definitions` RPC (minimal XRPL-compatible codec tables).
-pub(crate) fn server_definitions_rpc() -> Value {
-    let ledger_entry_types: serde_json::Map<String, Value> = [
-        ("AccountRoot", 97),
-        ("Amendments", 102),
-        ("AMM", 121),
-        ("Check", 67),
-        ("DepositPreauth", 112),
-        ("DID", 73),
-        ("DirectoryNode", 100),
-        ("Escrow", 117),
-        ("FeeSettings", 115),
-        ("LedgerHashes", 104),
-        ("MPToken", 127),
-        ("MPTokenIssuance", 126),
-        ("NegativeUNL", 78),
-        ("NFTokenOffer", 55),
-        ("NFTokenPage", 80),
-        ("Offer", 111),
-        ("Oracle", 128),
-        ("PayChannel", 120),
-        ("PermissionedDomain", 130),
-        ("RippleState", 114),
-        ("SignerList", 83),
-        ("Ticket", 84),
-        ("Vault", 132),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), json!(v)))
-    .collect();
+fn st_type_definition_name(ty: STType) -> &'static str {
+    match ty {
+        STType::UInt16 => "UInt16",
+        STType::UInt32 => "UInt32",
+        STType::UInt64 => "UInt64",
+        STType::Hash128 => "Hash128",
+        STType::Hash256 => "Hash256",
+        STType::Amount => "Amount",
+        STType::Vl => "Blob",
+        STType::Account => "AccountID",
+        STType::Number => "Number",
+        STType::Int32 => "Int32",
+        STType::Object => "STObject",
+        STType::Array => "STArray",
+        STType::UInt8 => "UInt8",
+        STType::Hash160 => "Hash160",
+        STType::PathSet => "PathSet",
+        STType::Vector256 => "Vector256",
+        STType::UInt192 => "UInt192",
+        STType::Issue => "Issue",
+        STType::Currency => "Currency",
+    }
+}
 
-    let tx_types: serde_json::Map<String, Value> = [
-        ("Payment", 0),
-        ("EscrowCreate", 1),
-        ("EscrowFinish", 2),
-        ("AccountSet", 3),
-        ("EscrowCancel", 4),
-        ("SetRegularKey", 5),
-        ("OfferCreate", 7),
-        ("OfferCancel", 8),
-        ("TicketCreate", 10),
-        ("SignerListSet", 12),
-        ("PaymentChannelCreate", 13),
-        ("PaymentChannelFund", 14),
-        ("PaymentChannelClaim", 15),
-        ("CheckCreate", 16),
-        ("CheckCash", 17),
-        ("CheckCancel", 18),
-        ("DepositPreauth", 19),
-        ("TrustSet", 20),
-        ("AccountDelete", 21),
-        ("NFTokenMint", 25),
-        ("NFTokenBurn", 26),
-        ("NFTokenCreateOffer", 27),
-        ("NFTokenCancelOffer", 28),
-        ("NFTokenAcceptOffer", 29),
-        ("Clawback", 30),
-        ("AMMClawback", 31),
-        ("AMMCreate", 35),
-        ("AMMDeposit", 36),
-        ("AMMWithdraw", 37),
-        ("AMMVote", 38),
-        ("AMMBid", 39),
-        ("AMMDelete", 40),
-        ("DIDSet", 49),
-        ("DIDDelete", 50),
-        ("OracleSet", 51),
-        ("OracleDelete", 52),
-        ("MPTokenIssuanceCreate", 54),
-        ("MPTokenIssuanceDestroy", 55),
-        ("MPTokenIssuanceSet", 56),
-        ("MPTokenAuthorize", 57),
-        ("CredentialCreate", 58),
-        ("CredentialAccept", 59),
-        ("CredentialDelete", 60),
-        ("PermissionedDomainSet", 62),
-        ("PermissionedDomainDelete", 63),
-        ("VaultCreate", 65),
-        ("VaultSet", 66),
-        ("VaultDelete", 67),
-        ("VaultDeposit", 68),
-        ("VaultWithdraw", 69),
-        ("VaultClawback", 70),
-        ("Batch", 71),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), json!(v)))
-    .collect();
+struct CachedServerDefinitions {
+    hash: String,
+    full_response: Value,
+}
 
-    let types: serde_json::Map<String, Value> = [
-        ("Int16", 1),
-        ("Int32", 2),
-        ("Int64", 3),
-        ("Hash128", 4),
-        ("Hash256", 5),
-        ("Amount", 6),
-        ("Blob", 7),
-        ("AccountID", 8),
-        ("STObject", 14),
-        ("STArray", 15),
-        ("UInt8", 16),
-        ("Hash160", 17),
-        ("PathSet", 18),
-        ("Vector256", 19),
-        ("UInt96", 20),
-        ("UInt192", 21),
-        ("UInt384", 22),
-        ("UInt512", 23),
-        ("Issue", 24),
-        ("XChainBridge", 25),
-        ("Currency", 26),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), json!(v)))
-    .collect();
+fn cached_server_definitions() -> &'static CachedServerDefinitions {
+    static DEFS: OnceLock<CachedServerDefinitions> = OnceLock::new();
+    DEFS.get_or_init(|| {
+        let mut fields: Vec<Value> = Vec::with_capacity(ALL_FIELDS.len());
+        for f in ALL_FIELDS {
+            fields.push(json!([
+                f.name,
+                {
+                    "nth": f.field_code,
+                    "isVLEncoded": f.st_type.is_vl_encoded(),
+                    "isSerialized": f.is_serialized(),
+                    "isSigningField": f.is_signing,
+                    "type": st_type_definition_name(f.st_type),
+                }
+            ]));
+        }
 
-    json!({
-        "status": "success",
-        "FIELDS": [],
-        "LEDGER_ENTRY_TYPES": Value::Object(ledger_entry_types),
-        "TRANSACTION_TYPES": Value::Object(tx_types),
-        "TYPES": Value::Object(types),
+        let mut ledger_entry_types = serde_json::Map::new();
+        for code in 0u16..=0x0100 {
+            if let Some(le) = LedgerEntryType::from_u16(code) {
+                ledger_entry_types.insert(le.name().to_owned(), json!(code));
+            }
+        }
+        ledger_entry_types.insert(
+            LedgerEntryType::Child.name().to_owned(),
+            json!(LedgerEntryType::Child.as_u16()),
+        );
+
+        let mut tx_types = serde_json::Map::new();
+        for code in 0u16..=256 {
+            if let Some(tt) = TransactionType::from_u16(code) {
+                tx_types.insert(tt.name().to_owned(), json!(code));
+            }
+        }
+
+        let mut tx_results = serde_json::Map::new();
+        for code in 0u8..=255 {
+            if let Some(name) = ter_code_to_name(code) {
+                tx_results.insert(name.to_owned(), json!(code));
+            }
+        }
+
+        let types: serde_json::Map<String, Value> = [
+            ("UInt16", 1),
+            ("UInt32", 2),
+            ("UInt64", 3),
+            ("Hash128", 4),
+            ("Hash256", 5),
+            ("Amount", 6),
+            ("Blob", 7),
+            ("AccountID", 8),
+            ("Number", 9),
+            ("Int32", 10),
+            ("STObject", 14),
+            ("STArray", 15),
+            ("UInt8", 16),
+            ("Hash160", 17),
+            ("PathSet", 18),
+            ("Vector256", 19),
+            ("UInt96", 20),
+            ("UInt192", 21),
+            ("UInt384", 22),
+            ("UInt512", 23),
+            ("Issue", 24),
+            ("XChainBridge", 25),
+            ("Currency", 26),
+            ("Transaction", 10001),
+            ("LedgerEntry", 10002),
+            ("Validation", 10003),
+            ("Metadata", 10004),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), json!(v)))
+        .collect();
+
+        let account_set_flags = json!({
+            "asfRequireDest": 1,
+            "asfRequireAuth": 2,
+            "asfDisallowXRP": 3,
+            "asfDisableMaster": 4,
+            "asfAccountTxnID": 5,
+            "asfNoFreeze": 6,
+            "asfGlobalFreeze": 7,
+            "asfDefaultRipple": 8,
+            "asfDepositAuth": 9,
+            "asfAuthorizedNFTokenMinter": 10,
+            "asfDisallowIncomingNFTokenOffer": 12,
+            "asfDisallowIncomingCheck": 13,
+            "asfDisallowIncomingPayChan": 14,
+            "asfDisallowIncomingTrustline": 15,
+            "asfAllowTrustLineClawback": 16,
+            "asfAllowTrustLineLocking": 17,
+        });
+
+        let payload = json!({
+            "ACCOUNT_SET_FLAGS": account_set_flags,
+            "FIELDS": fields,
+            "LEDGER_ENTRY_TYPES": Value::Object(ledger_entry_types),
+            "TRANSACTION_RESULTS": Value::Object(tx_results),
+            "TRANSACTION_TYPES": Value::Object(tx_types),
+            "TYPES": Value::Object(types),
+        });
+        let canonical = serde_json::to_vec(&payload).unwrap_or_default();
+        let digest = sha512_half(&canonical);
+        let hash = hex::encode_upper(digest);
+
+        let mut full_response = payload;
+        if let Some(m) = full_response.as_object_mut() {
+            m.insert("hash".to_owned(), Value::String(hash.clone()));
+            m.insert("status".to_owned(), Value::String("success".to_owned()));
+        }
+
+        CachedServerDefinitions {
+            hash,
+            full_response,
+        }
     })
+}
+
+/// Static `server_definitions` RPC with full XRPL codec tables, deterministic `hash`,
+/// and `hash` request parameter deduplication.
+pub(crate) fn server_definitions_rpc(params: &Value) -> Value {
+    let defs = cached_server_definitions();
+    if let Some(client_hash) = params.get("hash").and_then(Value::as_str) {
+        if client_hash.eq_ignore_ascii_case(&defs.hash) {
+            return json!({
+                "hash": defs.hash,
+                "status": "success",
+            });
+        }
+    }
+    defs.full_response.clone()
 }
 
 fn attach_ledger_meta(val: &mut Value, header: &LedgerHeader, is_open: bool, validated: bool) {
@@ -728,13 +767,70 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
     Ok(Value::Object(out))
 }
 
+fn parse_dir_page_marker(params: &Value) -> Result<Option<(Hash256, u64)>, RpcError> {
+    let Some(val) = params.get("marker") else {
+        return Ok(None);
+    };
+    let s = val
+        .as_str()
+        .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?;
+    let (key_str, page_str) = s
+        .split_once(',')
+        .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?;
+    if key_str.len() != 64 {
+        return Err(RpcError::invalid_params("Invalid marker."));
+    }
+    let obj_key = key_str
+        .parse::<Hash256>()
+        .map_err(|_| RpcError::invalid_params("Invalid marker."))?;
+    let page_idx = page_str
+        .parse::<u64>()
+        .map_err(|_| RpcError::invalid_params("Invalid marker."))?;
+    Ok(Some((obj_key, page_idx)))
+}
+
+fn peek_next_view_dir_entry(
+    view: &OpenView,
+    root_key: Hash256,
+    start_page: u64,
+    visited: &mut HashSet<u64>,
+) -> Option<(Hash256, u64)> {
+    let mut page_idx = start_page;
+    for _ in 0..32 {
+        if !visited.insert(page_idx) {
+            return None;
+        }
+        let page_kl = if page_idx == 0 {
+            Keylet::unchecked(root_key)
+        } else {
+            Keylet::page(root_key, page_idx)
+        };
+        let dir = view.read(&page_kl).ok().flatten()?;
+        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
+            return None;
+        }
+        if let Some(first) = dir.get_vector256(&sf::INDEXES).and_then(|v| v.first()) {
+            return Some((*first, page_idx));
+        }
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => page_idx = next,
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
-    let limit = params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(200)
-        .min(MAX_SCAN_ENTRIES as u64) as usize;
+    let limit = match params.get("limit") {
+        None => 200usize,
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| n != 0)
+            .map(|n| n.min(MAX_SCAN_ENTRIES as u64) as usize)
+            .ok_or_else(|| RpcError::invalid_params("limit must be a positive integer"))?,
+    };
+    let marker = parse_dir_page_marker(params)?;
     if view
         .read(&Keylet::account(&account))
         .ok()
@@ -744,49 +840,134 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         return Err(RpcError::act_not_found("Account not found."));
     }
 
+    let root_key = Keylet::owner_dir(&account).key;
+    let (mut page_idx, mut resume_obj) = match marker {
+        Some((obj_key, pg)) => (pg, Some(obj_key)),
+        None => (0u64, None),
+    };
+    let max_scan = limit.clamp(200, MAX_SCAN_ENTRIES);
+    let mut visited = HashSet::new();
     let mut offers = Vec::new();
-    dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
-        if offers.len() >= limit {
-            return Ok(false);
-        }
-        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::Offer as u16) {
-            let mut o = serde_json::Map::new();
-            o.insert(
-                "flags".to_owned(),
-                json!(sle.get_u32(&sf::FLAGS).unwrap_or(0)),
-            );
-            o.insert(
-                "seq".to_owned(),
-                json!(sle.get_u32(&sf::SEQUENCE).unwrap_or(0)),
-            );
-            if let Some(tg) = sle.get_amount(&sf::TAKER_GETS) {
-                o.insert("taker_gets".to_owned(), amount_to_json(&tg));
-            }
-            if let Some(tp) = sle.get_amount(&sf::TAKER_PAYS) {
-                o.insert("taker_pays".to_owned(), amount_to_json(&tp));
-            }
-            if let Some(exp) = sle.get_u32(&sf::EXPIRATION) {
-                o.insert("expiration".to_owned(), json!(exp));
-            }
-            offers.push(Value::Object(o));
-        }
-        Ok(true)
-    })
-    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
+    let mut scanned = 0usize;
+    let mut next_marker: Option<(Hash256, u64)> = None;
 
-    Ok(json!({
+    let mut first_page = true;
+    for _ in 0..256 {
+        if !visited.insert(page_idx) {
+            break;
+        }
+        let page_kl = if page_idx == 0 {
+            Keylet::unchecked(root_key)
+        } else {
+            Keylet::page(root_key, page_idx)
+        };
+        let Some(dir) = view.read(&page_kl).ok().flatten() else {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            break;
+        };
+        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            break;
+        }
+        first_page = false;
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            let start_idx = match resume_obj.take() {
+                Some(target) => indexes
+                    .iter()
+                    .position(|k| *k == target)
+                    .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?,
+                None => 0,
+            };
+            let mut stopped = false;
+            for &key in &indexes[start_idx..] {
+                if offers.len() >= limit || scanned >= max_scan {
+                    next_marker = Some((key, page_idx));
+                    stopped = true;
+                    break;
+                }
+                scanned += 1;
+                if let Ok(Some(sle)) = view.read(&Keylet::unchecked(key)) {
+                    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::Offer as u16) {
+                        let mut o = serde_json::Map::new();
+                        o.insert(
+                            "flags".to_owned(),
+                            json!(sle.get_u32(&sf::FLAGS).unwrap_or(0)),
+                        );
+                        o.insert(
+                            "seq".to_owned(),
+                            json!(sle.get_u32(&sf::SEQUENCE).unwrap_or(0)),
+                        );
+                        if let Some(tg) = sle.get_amount(&sf::TAKER_GETS) {
+                            o.insert("taker_gets".to_owned(), amount_to_json(&tg));
+                        }
+                        if let Some(tp) = sle.get_amount(&sf::TAKER_PAYS) {
+                            o.insert("taker_pays".to_owned(), amount_to_json(&tp));
+                        }
+                        if let Some(exp) = sle.get_u32(&sf::EXPIRATION) {
+                            o.insert("expiration".to_owned(), json!(exp));
+                        }
+                        offers.push(Value::Object(o));
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+        } else {
+            resume_obj = None;
+        }
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => {
+                if offers.len() >= limit || scanned >= max_scan {
+                    next_marker = peek_next_view_dir_entry(view, root_key, next, &mut visited);
+                    break;
+                }
+                page_idx = next;
+            }
+            _ => break,
+        }
+    }
+
+    let mut res = json!({
         "account": account.to_base58(),
+        "limit": limit,
         "offers": offers,
-    }))
+    });
+    if let Some((obj_key, pg)) = next_marker {
+        res["marker"] = json!(format!("{},{}", hex::encode_upper(obj_key.as_bytes()), pg));
+    }
+    Ok(res)
 }
 
 fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     let account = parse_account_field(params, "account")?;
-    let limit = params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(100)
-        .min(MAX_SCAN_ENTRIES as u64) as usize;
+    let limit = match params.get("limit") {
+        None => 100usize,
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| n != 0)
+            .map(|n| n.min(MAX_SCAN_ENTRIES as u64) as usize)
+            .ok_or_else(|| RpcError::invalid_params("limit must be a positive integer"))?,
+    };
+    let marker_page: Option<Hash256> = match params.get("marker") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?;
+            if s.len() != 64 {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            Some(
+                s.parse::<Hash256>()
+                    .map_err(|_| RpcError::invalid_params("Invalid marker."))?,
+            )
+        }
+    };
     if view
         .read(&Keylet::account(&account))
         .ok()
@@ -798,21 +979,31 @@ fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
 
     let min_key = Keylet::nftoken_page_min(&account).key;
     let max_key = Keylet::nftoken_page_max(&account).key;
+    if let Some(mk) = marker_page {
+        if mk < min_key || mk > max_key {
+            return Err(RpcError::invalid_params("Invalid marker."));
+        }
+    }
 
+    const MAX_NFT_PAGES: usize = 64;
     let mut nfts = Vec::new();
-    let mut cur = min_key;
-    // Check exact min_key first, then walk succ up to max_key.
+    let mut cur = marker_page.unwrap_or(min_key);
     let mut first = true;
-    while nfts.len() < limit {
+    let mut pages_scanned = 0usize;
+    let mut next_marker: Option<Hash256> = None;
+
+    loop {
+        // Use an unbounded successor query and check `k > max_key` so the terminal
+        // `max_key` NFTokenPage is included (view.succ upper bound is exclusive).
         let next_key = if first {
             first = false;
             if view.read(&Keylet::unchecked(cur)).ok().flatten().is_some() {
                 Some(cur)
             } else {
-                view.succ(&cur, Some(&max_key))
+                view.succ(&cur, None)
             }
         } else {
-            view.succ(&cur, Some(&max_key))
+            view.succ(&cur, None)
         };
         let Some(k) = next_key else {
             break;
@@ -820,13 +1011,15 @@ fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         if k > max_key {
             break;
         }
+        if nfts.len() >= limit || pages_scanned >= MAX_NFT_PAGES {
+            next_marker = Some(k);
+            break;
+        }
+        pages_scanned += 1;
         cur = k;
         if let Ok(Some(page)) = view.read(&Keylet::unchecked(k)) {
             if let Some(arr) = page.get_array(&sf::NFTOKENS) {
                 for (_f, tok) in arr.iter() {
-                    if nfts.len() >= limit {
-                        break;
-                    }
                     if let Some(id) = tok.get_h256(&sf::NFTOKEN_ID) {
                         let b = id.as_bytes();
                         let flags = u16::from_be_bytes([b[0], b[1]]);
@@ -855,10 +1048,15 @@ fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         }
     }
 
-    Ok(json!({
+    let mut res = json!({
         "account": account.to_base58(),
         "account_nfts": nfts,
-    }))
+        "limit": limit,
+    });
+    if let Some(mk) = next_marker {
+        res["marker"] = json!(hex::encode_upper(mk.as_bytes()));
+    }
+    Ok(res)
 }
 
 fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
@@ -1803,5 +2001,146 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(missing.error, "objectNotFound");
+    }
+
+    #[test]
+    fn server_definitions_includes_fields_hash_and_deduplicates_matching_hash() {
+        let full = server_definitions_rpc(&json!({}));
+        assert_eq!(full["status"], "success");
+        let hash = full["hash"].as_str().unwrap();
+        assert_eq!(hash.len(), 64);
+        assert!(full["FIELDS"].as_array().unwrap().len() >= 300);
+        assert!(full["TRANSACTION_TYPES"].as_object().unwrap().len() >= 50);
+        assert_eq!(full["TRANSACTION_RESULTS"]["tesSUCCESS"], 0);
+        assert_eq!(full["ACCOUNT_SET_FLAGS"]["asfDefaultRipple"], 8);
+
+        let unchanged = server_definitions_rpc(&json!({ "hash": hash }));
+        assert_eq!(unchanged["status"], "success");
+        assert_eq!(unchanged["hash"], hash);
+        assert!(unchanged.get("FIELDS").is_none());
+    }
+
+    #[test]
+    fn account_offers_bounds_scan_and_pages_with_marker() {
+        let acct = AccountId::from_bytes([0x33; 20]);
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+
+        let mut acct_sle = xrpl_codec::STObject::new();
+        acct_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap())
+            .unwrap();
+        acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        state_map
+            .put(
+                *Keylet::account(&acct).key.as_bytes(),
+                serialize(&acct_sle).unwrap(),
+            )
+            .unwrap();
+
+        // Populate 8 directory pages (240 dummy keys) followed by 1 real Offer on page 8.
+        let root_dir = Keylet::owner_dir(&acct).key;
+        for pg in 0u64..8 {
+            let mut keys = Vec::with_capacity(30);
+            for j in 0u32..30 {
+                let mut b = [0u8; 32];
+                b[0..8].copy_from_slice(&pg.to_be_bytes());
+                b[8..12].copy_from_slice(&j.to_be_bytes());
+                keys.push(Hash256::from_bytes(b));
+            }
+            let mut dir = xrpl_codec::STObject::new();
+            dir.set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::DirectoryNode.as_u16(),
+            )
+            .unwrap();
+            dir.set_account(sf::OWNER, acct).unwrap();
+            dir.set_u64(sf::INDEX_NEXT, pg + 1).unwrap();
+            dir.set_vector256(sf::INDEXES, keys).unwrap();
+            let dir_key = if pg == 0 {
+                root_dir
+            } else {
+                Keylet::page(root_dir, pg).key
+            };
+            state_map
+                .put(*dir_key.as_bytes(), serialize(&dir).unwrap())
+                .unwrap();
+        }
+
+        let offer_kl = Keylet::offer(&acct, 42);
+        let mut offer = xrpl_codec::STObject::new();
+        offer
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+            .unwrap();
+        offer.set_account(sf::ACCOUNT, acct).unwrap();
+        offer.set_u32(sf::SEQUENCE, 42).unwrap();
+        offer
+            .set_amount(sf::TAKER_GETS, STAmount::xrp(1_000_000).unwrap())
+            .unwrap();
+        offer
+            .set_amount(sf::TAKER_PAYS, STAmount::xrp(2_000_000).unwrap())
+            .unwrap();
+        state_map
+            .put(*offer_kl.key.as_bytes(), serialize(&offer).unwrap())
+            .unwrap();
+
+        let mut dir8 = xrpl_codec::STObject::new();
+        dir8.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+        dir8.set_account(sf::OWNER, acct).unwrap();
+        dir8.set_vector256(sf::INDEXES, vec![offer_kl.key]).unwrap();
+        state_map
+            .put(
+                *Keylet::page(root_dir, 8).key.as_bytes(),
+                serialize(&dir8).unwrap(),
+            )
+            .unwrap();
+
+        let header = LedgerHeader {
+            ledger_seq: 102,
+            ..LedgerHeader::default()
+        };
+        let view = OpenView::from_maps(
+            header.clone(),
+            state_map,
+            SHAMap::new(SHAMapKind::TransactionWithMeta),
+            Rules::default(),
+            FeeSettings::default(),
+            true,
+        );
+
+        // First call stops after max_scan=200 entries and returns a marker (fast, no full scan).
+        let p1 = run_niche_on_view(
+            "account_offers",
+            &view,
+            &header,
+            false,
+            true,
+            &json!({ "account": acct.to_base58(), "limit": 10 }),
+        )
+        .unwrap();
+        assert_eq!(p1["offers"].as_array().unwrap().len(), 0);
+        assert_eq!(p1["limit"], 10);
+        let marker = p1["marker"].as_str().unwrap().to_owned();
+
+        // Second call resumes from marker and finds the offer on page 8 with no remaining marker.
+        let p2 = run_niche_on_view(
+            "account_offers",
+            &view,
+            &header,
+            false,
+            true,
+            &json!({ "account": acct.to_base58(), "limit": 10, "marker": marker }),
+        )
+        .unwrap();
+        assert_eq!(p2["offers"].as_array().unwrap().len(), 1);
+        assert_eq!(p2["offers"][0]["seq"], 42);
+        assert!(p2.get("marker").is_none());
     }
 }

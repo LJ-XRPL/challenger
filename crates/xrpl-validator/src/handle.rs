@@ -728,7 +728,7 @@ impl ValidatorHandle {
             return Ok(crate::niche_rpc::version_rpc());
         }
         if method == "server_definitions" {
-            return Ok(crate::niche_rpc::server_definitions_rpc());
+            return Ok(crate::niche_rpc::server_definitions_rpc(&params));
         }
         if matches!(
             method,

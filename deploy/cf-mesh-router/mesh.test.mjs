@@ -19,7 +19,7 @@ const upgrade = { status: 101, webSocket: {} }
 async function fixture(nodes = [community], reply = () => upgrade, archive) {
   const calls = [], writes = new Map(), pending = []
   const worker = runInNewContext(source.replace('export default {', 'globalThis.worker = {'), {
-    URL, Headers, Request, Response, TextEncoder, crypto, AbortSignal, DecompressionStream,
+    URL, Headers, Request, Response, TextEncoder, TextDecoder, crypto, AbortSignal, DecompressionStream,
     caches: { default: {
       match: async key => writes.get(key.url)?.clone(),
       put: async (key, response) => writes.set(key.url, response)
@@ -142,12 +142,30 @@ test('full outage returns 503 after one attempt per configured core relay', asyn
   assert.equal(new Set(calls.map(c => c.url.origin)).size, calls.length)
 })
 
-test('HTTP RPC stays disabled without contacting relays', async () => {
-  const { send, calls } = await fixture()
-  const response = await send('/rpc', { method: 'POST' })
-  assert.equal(response.status, 426)
-  assert.equal(response.headers.get('Cache-Control'), 'no-store')
-  assert.equal(calls.length, 0)
+test('HTTP JSON-RPC POST / and POST /rpc route to trusted core origins at /rpc', async () => {
+  const rpcReply = () => Response.json({ result: { status: 'success' } })
+  const { send, calls } = await fixture([community], rpcReply)
+  const body = JSON.stringify({ method: 'account_info', params: [{ account: 'rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh' }] })
+  for (const p of ['/', '/rpc', '/rpc/']) {
+    const response = await send(p, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    })
+    assert.equal(response.status, 200)
+  }
+  assert.equal(calls.length, 3)
+  for (const call of calls) {
+    assert.match(call.url.hostname, /\.lukejudges\.com$/)
+    assert.equal(call.url.pathname, '/rpc')
+  }
+  const oversized = await send('/rpc', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: 'x'.repeat(65_537),
+  })
+  assert.equal(oversized.status, 413)
+  assert.equal(calls.length, 3)
 })
 
 // Synthetic header from xrpl-shamap/src/ledger_header.rs, test_ledger_header_non_consensus_close_flag.

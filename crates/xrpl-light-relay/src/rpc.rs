@@ -316,10 +316,21 @@ async fn handle_rippled_rpc_inner(
             if !state.check_per_ip_proof_rate_limit(client_ip).await {
                 return err("slowDown", "rate limit exceeded");
             }
-            // Historical account_info (numeric ledger_index or ledger_hash) routes via parity fallback
-            let is_historical = req.get("ledger_hash").is_some()
-                || req.get("ledger_index").is_some_and(|v| v.is_u64());
-            if is_historical {
+            // Historical, open-ledger ("current"), signer_lists, or queue account_info queries
+            // must route via parity fallback so open-ledger state, SignerList objects, and
+            // validated=false semantics match rippled.
+            let needs_fallback = req.get("ledger_hash").is_some()
+                || req.get("ledger_index").is_some_and(|v| {
+                    v.is_u64()
+                        || v.as_str()
+                            .is_none_or(|s| !matches!(s, "validated" | "closed"))
+                })
+                || req
+                    .get("signer_lists")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                || req.get("queue").and_then(|v| v.as_bool()).unwrap_or(false);
+            if needs_fallback {
                 return proxy_rippled_rpc_inner(state, cmd, &req, &id, already_holds_hub_permit)
                     .await;
             }
@@ -396,15 +407,17 @@ async fn handle_rippled_rpc_inner(
             if !verified.included {
                 return err("actNotFound", "Account not found.");
             }
+            let flags = verified.flags.unwrap_or(0);
             let result = serde_json::json!({
                 "account_data": {
                     "Account": verified.address,
                     "Balance": verified.balance_drops.unwrap_or_else(|| "0".to_owned()),
-                    "Flags": verified.flags.unwrap_or(0),
+                    "Flags": flags,
                     "LedgerEntryType": "AccountRoot",
                     "OwnerCount": verified.owner_count.unwrap_or(0),
                     "Sequence": verified.sequence.unwrap_or(0),
                 },
+                "account_flags": account_flags_json(flags),
                 "ledger_hash": hex::encode_upper(h.as_bytes()),
                 "ledger_index": seq,
                 "validated": verified.quorum_validated,
@@ -473,6 +486,27 @@ async fn handle_rippled_rpc_inner(
             }
         }
     }
+}
+
+/// Formats the 15 canonical XRPL `AccountRoot` ledger entry flags into the `account_flags` object.
+fn account_flags_json(flags: u32) -> serde_json::Value {
+    serde_json::json!({
+        "allowTrustLineClawback": (flags & 0x8000_0000) != 0,
+        "allowTrustLineLocking": (flags & 0x4000_0000) != 0,
+        "defaultRipple": (flags & 0x0080_0000) != 0,
+        "depositAuth": (flags & 0x0100_0000) != 0,
+        "disableMasterKey": (flags & 0x0010_0000) != 0,
+        "disallowIncomingCheck": (flags & 0x0800_0000) != 0,
+        "disallowIncomingNFTokenOffer": (flags & 0x0400_0000) != 0,
+        "disallowIncomingPayChan": (flags & 0x1000_0000) != 0,
+        "disallowIncomingTrustline": (flags & 0x2000_0000) != 0,
+        "disallowIncomingXRP": (flags & 0x0008_0000) != 0,
+        "globalFreeze": (flags & 0x0040_0000) != 0,
+        "noFreeze": (flags & 0x0020_0000) != 0,
+        "passwordSpent": (flags & 0x0001_0000) != 0,
+        "requireAuthorization": (flags & 0x0004_0000) != 0,
+        "requireDestinationTag": (flags & 0x0002_0000) != 0,
+    })
 }
 
 /// Strict allowlist of safe public XRPL JSON-RPC methods (never proxies admin/signing methods).
@@ -1144,56 +1178,71 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
         } else if cmd == "account_info" {
-            if let (Some(acct), Some(seq)) = (
-                ws_req.get("account").and_then(|v| v.as_str()),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok()),
-            ) {
-                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    if let Ok(Some(res)) = lh.handle_account_info_rpc(acct, seq, tip_seq).await {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+            let unsupported_lakehouse_flag = ws_req
+                .get("signer_lists")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || ws_req
+                    .get("queue")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            if !unsupported_lakehouse_flag {
+                if let (Some(acct), Some(seq)) = (
+                    ws_req.get("account").and_then(|v| v.as_str()),
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                        if let Ok(Some(res)) = lh.handle_account_info_rpc(acct, seq, tip_seq).await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
         } else if cmd == "account_lines" {
-            if let (Some(acct), Some(seq)) = (
-                ws_req.get("account").and_then(|v| v.as_str()),
-                ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok()),
-            ) {
-                if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
-                    let limit =
-                        ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                    if let Ok(Some(res)) =
-                        lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await
-                    {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+            let unsupported_lakehouse_param =
+                ws_req.get("marker").is_some() || ws_req.get("peer").is_some();
+            if !unsupported_lakehouse_param {
+                if let (Some(acct), Some(seq)) = (
+                    ws_req.get("account").and_then(|v| v.as_str()),
+                    ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
+                        let limit =
+                            ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                        if let Ok(Some(res)) =
+                            lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
                     }
                 }
             }
@@ -2391,5 +2440,16 @@ mod tests {
             hub_read_cache_key("account_info", &p_giant, 90_000_000),
             None
         );
+    }
+
+    #[test]
+    fn account_flags_json_emits_all_15_rippled_flags() {
+        let f = account_flags_json(0x0080_0000 | 0x0004_0000 | 0x8000_0000);
+        assert_eq!(f.as_object().unwrap().len(), 15);
+        assert_eq!(f["defaultRipple"], true);
+        assert_eq!(f["requireAuthorization"], true);
+        assert_eq!(f["allowTrustLineClawback"], true);
+        assert_eq!(f["disallowIncomingXRP"], false);
+        assert_eq!(f["allowTrustLineLocking"], false);
     }
 }
