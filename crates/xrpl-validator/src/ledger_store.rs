@@ -125,7 +125,17 @@ pub(crate) fn open_view_from_bonneville(
     rules: Rules,
     fees: FeeSettings,
 ) -> OpenView {
-    OpenView::new_open_backed(header, Arc::new(BonnevilleBacking { snap }), rules, fees)
+    // Preserve the target `header` verbatim (matching `OpenView::from_maps` on the SHAMap
+    // fallback path) so read-only RPCs (`simulate`, `ripple_path_find`, `amm_info`, etc.)
+    // evaluate against the requested ledger rather than a synthetic `+1` child header.
+    OpenView::from_backing(
+        header.clone(),
+        Arc::new(BonnevilleBacking { snap }),
+        SHAMap::new(SHAMapKind::TransactionNoMeta),
+        rules,
+        fees,
+        true,
+    )
 }
 
 impl std::fmt::Debug for BonnevilleBacking {

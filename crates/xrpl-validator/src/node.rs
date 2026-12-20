@@ -445,6 +445,7 @@ impl ValidatorNode {
             held_txs: BTreeMap::new(),
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
+            relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
             last_self_validation: None,
             overlay_rx_counts: seeded_overlay_counters(),
@@ -537,6 +538,7 @@ pub(crate) struct NodeRuntime {
     pub(crate) tx_queue: TxQueue,
     pub(crate) seen_txs: RotatingSet<Hash256>,
     seen_proposals: RotatingSet<Hash256>,
+    relayed_proposals: RotatingSet<Hash256>,
     seen_validations: RotatingSet<Hash256>,
     last_self_validation: Option<SignedValidation>,
     overlay_rx_counts: BTreeMap<String, u64>,
@@ -2077,6 +2079,10 @@ impl NodeRuntime {
                     self.inc_tx("mtPROPOSE_LEDGER", sent as u64);
                 }
                 ConsensusAction::RelayProposal(pp) => {
+                    let sup_id = pp.suppression_id();
+                    if self.relayed_proposals.contains(&sup_id) {
+                        continue;
+                    }
                     let tm_prop = TMProposeSet {
                         propose_seq: pp.proposal.propose_seq,
                         current_tx_hash: pp.proposal.position,
@@ -2097,6 +2103,9 @@ impl NodeRuntime {
                     } else {
                         self.overlay.broadcast_proposal(tm_prop).await
                     };
+                    if sent > 0 {
+                        self.relayed_proposals.insert(sup_id);
+                    }
                     self.inc_tx("mtPROPOSE_LEDGER", sent as u64);
                 }
                 ConsensusAction::ShareDisputedTx { tx_id, raw_tx } => {
@@ -3623,6 +3632,7 @@ mod tests {
             held_txs: BTreeMap::new(),
             seen_txs: RotatingSet::new(MAX_SEEN_CACHE),
             seen_proposals: RotatingSet::new(MAX_SEEN_CACHE),
+            relayed_proposals: RotatingSet::new(MAX_SEEN_CACHE),
             seen_validations: RotatingSet::new(MAX_SEEN_CACHE),
             last_self_validation: None,
             overlay_rx_counts: seeded_overlay_counters(),
