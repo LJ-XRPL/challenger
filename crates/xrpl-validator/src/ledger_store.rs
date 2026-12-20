@@ -467,9 +467,23 @@ fn commit_flat_locked(
             },
             _ => flat.diff_to_shamap(state).map_err(flat_err)?,
         };
+        let contiguous_parent = current_seq.checked_add(1) == Some(seq)
+            && flat
+                .header_at(current_seq)
+                .and_then(|raw| LedgerHeader::decode_raw(raw, false).ok())
+                .is_some_and(|prev| prev.hash == header.parent_hash);
         let count = changes.len();
         match flat.apply_ledger(seq, &header_raw, &changes) {
-            Ok(_) => count,
+            Ok(_) => {
+                if contiguous_parent {
+                    crate::niche_rpc::record_gateway_ledger_delta(
+                        header.parent_hash,
+                        header.hash,
+                        &changes,
+                    );
+                }
+                count
+            }
             Err(xrpl_bonneville::FlatStateError::Limit(msg)) => {
                 if !state.is_complete() {
                     return Err(flat_err(FlatStateError::Limit(msg)));

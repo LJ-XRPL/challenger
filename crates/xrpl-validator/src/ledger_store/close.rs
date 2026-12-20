@@ -819,6 +819,11 @@ impl CloseLedgerJob {
                         .store(diff_count, Ordering::Relaxed);
                     header
                 };
+                crate::niche_rpc::record_gateway_ledger_delta(
+                    header.parent_hash,
+                    header.hash,
+                    &changes,
+                );
                 let mut tx_map = view.tx_map().clone();
                 tx_map.set_immutable();
                 (header, tx_map, None)
