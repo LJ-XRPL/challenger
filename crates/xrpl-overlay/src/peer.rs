@@ -327,6 +327,7 @@ pub(crate) struct PeerTable {
     pub(crate) by_id: HashMap<PeerId, PeerHandle>,
     pub(crate) by_pubkey: HashMap<NodePublicKey, PeerId>,
     pub(crate) accepting_inbound: usize,
+    pub(crate) accepting_inbound_by_ip: HashMap<std::net::IpAddr, usize>,
     pub(crate) local_closed_ledger: Option<Hash256>,
     pub(crate) local_previous_ledger: Option<Hash256>,
     pub(crate) local_ledger_seq: Option<u32>,
@@ -343,10 +344,47 @@ impl PeerTable {
             by_id: HashMap::new(),
             by_pubkey: HashMap::new(),
             accepting_inbound: 0,
+            accepting_inbound_by_ip: HashMap::new(),
             local_closed_ledger: closed,
             local_previous_ledger: previous,
             local_ledger_seq: seq,
         }
+    }
+}
+
+/// Per-peer rate limiter for unauthenticated control messages (`TMStatusChange`,
+/// `TMEndpoints`) so a single peer cannot starve the priority lane while preserving
+/// strict in-order delivery of legitimate status updates for validator peer sync.
+#[derive(Debug, Default)]
+struct PeerControlLimiter {
+    status_window: Option<(Instant, u32)>,
+    endpoints_window: Option<(Instant, u32)>,
+}
+
+impl PeerControlLimiter {
+    fn check(slot: &mut Option<(Instant, u32)>, max_per_window: u32, window: Duration) -> bool {
+        let now = Instant::now();
+        match slot {
+            Some((start, count)) if now.duration_since(*start) < window => {
+                if *count >= max_per_window {
+                    return false;
+                }
+                *count += 1;
+                true
+            }
+            _ => {
+                *slot = Some((now, 1));
+                true
+            }
+        }
+    }
+
+    fn allow_status_change(&mut self) -> bool {
+        Self::check(&mut self.status_window, 16, Duration::from_secs(2))
+    }
+
+    fn allow_endpoints(&mut self) -> bool {
+        Self::check(&mut self.endpoints_window, 4, Duration::from_secs(10))
     }
 }
 
@@ -722,6 +760,7 @@ async fn run_peer_session<S>(
     });
 
     let mut pending_ping: Option<(u32, Instant)> = None;
+    let mut control_limiter = PeerControlLimiter::default();
     let mut last_ping_sent: Option<Instant> = None;
     let tick_period = compute_tick_period(ping_interval, ping_timeout);
     let mut ticker = tokio::time::interval(tick_period);
@@ -737,6 +776,7 @@ async fn run_peer_session<S>(
         public_key,
         &mut read_buf,
         &mut pending_ping,
+        &mut control_limiter,
         &info,
         &write_tx,
         &event_tx,
@@ -831,6 +871,7 @@ async fn run_peer_session<S>(
                             public_key,
                             &mut read_buf,
                             &mut pending_ping,
+                            &mut control_limiter,
                             &info,
                             &write_tx,
                             &event_tx,
@@ -987,6 +1028,7 @@ async fn process_buffered_frames(
     public_key: NodePublicKey,
     read_buf: &mut BytesMut,
     pending_ping: &mut Option<(u32, Instant)>,
+    control_limiter: &mut PeerControlLimiter,
     info: &Arc<RwLock<PeerInfo>>,
     write_tx: &mpsc::Sender<Bytes>,
     event_tx: &OverlayEventSender,
@@ -1052,6 +1094,10 @@ async fn process_buffered_frames(
                 }
             },
             PeerMessage::StatusChange(status) => {
+                if !control_limiter.allow_status_change() {
+                    tracing::trace!(%peer_id, "rate-limiting excess TMStatusChange at peer edge");
+                    continue;
+                }
                 let local_seq = table.read().ok().and_then(|t| t.local_ledger_seq);
                 if let Ok(mut guard) = info.write() {
                     if let Some(ns) = status.new_status {
@@ -1076,6 +1122,12 @@ async fn process_buffered_frames(
                     if let Some(prev) = status.ledger_hash_previous {
                         guard.previous_ledger = Some(prev);
                     }
+                }
+            }
+            PeerMessage::Endpoints(_) => {
+                if !control_limiter.allow_endpoints() {
+                    tracing::trace!(%peer_id, "rate-limiting excess TMEndpoints at peer edge");
+                    continue;
                 }
             }
             PeerMessage::Transaction(tx) => {
@@ -1601,11 +1653,13 @@ mod tests {
         }
 
         let pings_sent = AtomicU64::new(0);
+        let mut limiter = PeerControlLimiter::default();
         process_buffered_frames(
             peer_id,
             peer_pk,
             &mut buf,
             &mut pending_ping,
+            &mut limiter,
             &info,
             &write_tx,
             &event_tx,
@@ -1720,11 +1774,13 @@ mod tests {
             .unwrap();
         }
         let pings_sent = AtomicU64::new(0);
+        let mut limiter1 = PeerControlLimiter::default();
         process_buffered_frames(
             PeerId(1),
             pk1,
             &mut buf1,
             &mut ping1,
+            &mut limiter1,
             &info1,
             &wtx1,
             &event_tx,
@@ -1803,11 +1859,13 @@ mod tests {
         .encode_frame(&mut buf2)
         .unwrap();
 
+        let mut limiter2 = PeerControlLimiter::default();
         process_buffered_frames(
             PeerId(2),
             pk2,
             &mut buf2,
             &mut ping2,
+            &mut limiter2,
             &info2,
             &wtx2,
             &event_tx,

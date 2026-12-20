@@ -1894,14 +1894,40 @@ impl AppState {
         if !is_public_ip(addr.ip()) || addr.port() == 0 {
             return;
         }
+        let canonical_ip = addr.ip().to_canonical();
+        let subnet = peer_subnet_key(canonical_ip);
         let mut guard = self.discovered_peers.lock().await;
-        if guard.contains(&addr) {
+        // Fail closed when queue is full so a flooding peer cannot flush existing peers.
+        if guard.len() >= DISCOVERED_PEERS_CAPACITY {
             return;
         }
-        if guard.len() >= DISCOVERED_PEERS_CAPACITY {
-            guard.pop_front();
+        let mut same_subnet = 0usize;
+        for existing in guard.iter() {
+            let ex_ip = existing.ip().to_canonical();
+            if ex_ip == canonical_ip {
+                return;
+            }
+            if peer_subnet_key(ex_ip) == subnet {
+                same_subnet += 1;
+                if same_subnet >= 2 {
+                    return;
+                }
+            }
         }
         guard.push_back(addr);
+    }
+}
+
+fn peer_subnet_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            IpAddr::V4(std::net::Ipv4Addr::new(o[0], o[1], o[2], 0))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+        }
     }
 }
 
@@ -1927,7 +1953,8 @@ fn should_request_header(requested: &mut HashMap<Hash256, Instant>, hash: Hash25
     if requested.len() >= CAP {
         requested.retain(|_, t| now.duration_since(*t) < COOLDOWN);
         if requested.len() >= CAP {
-            requested.clear();
+            // Fail closed under flood instead of clearing the cooldown map.
+            return false;
         }
     }
     requested.insert(hash, now);

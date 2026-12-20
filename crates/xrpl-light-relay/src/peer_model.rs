@@ -8,7 +8,6 @@
 //! hedge timeouts and slow-peer eviction. Zero external dependencies, O(1) per update.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 
 use xrpl_overlay::{PeerId, PeerInfo};
 
@@ -221,11 +220,11 @@ impl PeerDecisionModel {
         &self,
         peers: &[PeerInfo],
         evict_above_rtt_ms: f64,
-        is_local: fn(IpAddr) -> bool,
+        is_protected: impl Fn(&PeerInfo) -> bool,
     ) -> Option<(PeerId, f64)> {
         let mut worst: Option<(PeerId, bool, f64)> = None;
         for p in peers {
-            if is_local(p.addr.ip()) {
+            if is_protected(p) {
                 continue;
             }
             let Some(st) = self.peers.get(&p.id) else {

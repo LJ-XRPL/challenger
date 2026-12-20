@@ -4,11 +4,39 @@ use super::*;
 
 pub(super) async fn run_peer_connector(state: Arc<AppState>) {
     let mut attempt: u64 = 0;
+    let mut seed_peer_ids: HashSet<PeerId> = HashSet::new();
     loop {
         let current = state.overlay.peers().await;
+        // Prune disconnected PeerIds from seed_peer_ids so seed tracking never goes stale.
+        let live_ids: HashSet<PeerId> = current.iter().map(|p| p.id).collect();
+        seed_peer_ids.retain(|id| live_ids.contains(id));
+        let connected_seed_count = current
+            .iter()
+            .filter(|p| seed_peer_ids.contains(&p.id) || is_local_peer_ip(p.addr.ip()))
+            .count();
+
+        // If peer table is full but all configured seed hubs disconnected, free one non-seed slot.
+        if current.len() >= state.config.max_peers
+            && !state.config.peers.is_empty()
+            && connected_seed_count == 0
+        {
+            if let Some(victim) = current
+                .iter()
+                .find(|p| !is_local_peer_ip(p.addr.ip()) && !seed_peer_ids.contains(&p.id))
+            {
+                let _ = state.overlay.disconnect(victim.id).await;
+                if let Ok(mut pm) = state.peer_model.lock() {
+                    pm.remove_peer(victim.id);
+                }
+            }
+        }
+
+        let current = state.overlay.peers().await;
         if current.len() < state.config.max_peers {
-            // 1. Dial configured seed hubs if needed.
-            if current.len() < state.config.peers.len().min(state.config.max_peers) {
+            // 1. Dial configured seed hubs if needed (always ensure seed hubs stay connected).
+            if current.len() < state.config.peers.len().min(state.config.max_peers)
+                || (!state.config.peers.is_empty() && connected_seed_count == 0)
+            {
                 for target in &state.config.peers {
                     let connected_addrs: HashSet<SocketAddr> = state
                         .overlay
@@ -31,6 +59,7 @@ pub(super) async fn run_peer_connector(state: Arc<AppState>) {
                                     .await
                                 {
                                     Ok(peer_id) => {
+                                        seed_peer_ids.insert(peer_id);
                                         let connect_ms = dial_t0.elapsed().as_millis() as u64;
                                         if let Ok(mut pm) = state.peer_model.lock() {
                                             pm.observe_connect_rtt(peer_id, connect_ms);
@@ -49,20 +78,24 @@ pub(super) async fn run_peer_connector(state: Arc<AppState>) {
                 }
             }
 
-            // 2. Top up remaining slots from mtENDPOINTS-discovered public peers.
+            // 2. Top up remaining slots from mtENDPOINTS-discovered public peers with
+            //    per-IP (max 1) and per-/24 (/48 IPv6) subnet (max 2) diversity caps.
             while state.overlay.peers().await.len() < state.config.max_peers {
                 let next_addr = { state.discovered_peers.lock().await.pop_front() };
                 let Some(addr) = next_addr else {
                     break;
                 };
-                let connected_addrs: HashSet<SocketAddr> = state
-                    .overlay
-                    .peers()
-                    .await
-                    .into_iter()
-                    .map(|p| p.addr)
-                    .collect();
-                if connected_addrs.contains(&addr) {
+                let target_ip = addr.ip().to_canonical();
+                let target_subnet = peer_subnet_key(target_ip);
+                let live_peers = state.overlay.peers().await;
+                let already_same_ip = live_peers
+                    .iter()
+                    .any(|p| p.addr.ip().to_canonical() == target_ip);
+                let same_subnet_count = live_peers
+                    .iter()
+                    .filter(|p| peer_subnet_key(p.addr.ip()) == target_subnet)
+                    .count();
+                if already_same_ip || same_subnet_count >= 2 {
                     continue;
                 }
                 debug!(addr = %addr, "dialing discovered XRPL peer");
@@ -86,14 +119,15 @@ pub(super) async fn run_peer_connector(state: Arc<AppState>) {
             }
         } else {
             // Regional convergence: when peer slots are full and fresher discovered peers exist,
-            // evict the single worst toxic or high-RTT (>110ms) non-local peer so the next cycle
-            // dials a potentially closer regional XRPL peer.
+            // evict the single worst toxic or high-RTT (>110ms) non-local, non-seed peer so the
+            // next cycle dials a potentially closer regional XRPL peer without risking seed eclipse.
             let has_candidates = !state.discovered_peers.lock().await.is_empty();
             if has_candidates && current.len() >= 4 {
-                let candidate =
-                    state.peer_model.lock().ok().and_then(|pm| {
-                        pm.worst_eviction_candidate(&current, 110.0, is_local_peer_ip)
-                    });
+                let candidate = state.peer_model.lock().ok().and_then(|pm| {
+                    pm.worst_eviction_candidate(&current, 110.0, |p| {
+                        is_local_peer_ip(p.addr.ip()) || seed_peer_ids.contains(&p.id)
+                    })
+                });
                 if let Some((worst_id, rtt_ms)) = candidate {
                     info!(peer_id = %worst_id, rtt_ms = rtt_ms.round() as u64, "evicting slow/toxic peer to seek lower-RTT regional peer");
                     let _ = state.overlay.disconnect(worst_id).await;
@@ -178,6 +212,9 @@ pub(super) async fn run_overlay_loop(
     let mut unvalidated_header_frames: HashMap<Hash256, (u32, Arc<Vec<u8>>)> = HashMap::new();
     let mut unvalidated_header_order: VecDeque<Hash256> = VecDeque::new();
     let mut header_peer_cursor: usize = 0;
+    let mut endpoints_budget: HashMap<PeerId, (Instant, usize)> = HashMap::new();
+    let mut status_header_per_peer: HashMap<PeerId, (Instant, usize)> = HashMap::new();
+    let mut status_header_global: (Instant, usize) = (Instant::now(), 0);
 
     while let Some(event) = event_rx.recv().await {
         match event {
@@ -185,12 +222,16 @@ pub(super) async fn run_overlay_loop(
                 info!(peer_id = %info.id, addr = %info.addr, ua = ?info.user_agent, "peer active");
                 broadcast_peer_list(&state).await;
                 if let Some(hash) = info.closed_ledger {
-                    request_ledger_header(&state.overlay, info.id, hash).await;
+                    if should_request_header(&mut requested_headers, hash) {
+                        request_ledger_header(&state.overlay, info.id, hash).await;
+                    }
                 }
             }
             OverlayEvent::PeerDisconnected {
                 peer_id, reason, ..
             } => {
+                endpoints_budget.remove(&peer_id);
+                status_header_per_peer.remove(&peer_id);
                 if let Ok(mut pm) = state.peer_model.lock() {
                     pm.remove_peer(peer_id);
                 }
@@ -318,6 +359,9 @@ pub(super) async fn run_overlay_loop(
 
                         if quorum_met {
                             if let Some((seq, hdr_frame)) = unvalidated_header_frames.remove(&lh) {
+                                let _ = state
+                                    .broadcast_tx
+                                    .send(BroadcastItem::HeaderOrManifest(Arc::clone(&hdr_frame)));
                                 state.record_quorum_header(lh, seq, hdr_frame).await;
                             } else if let Some(seq) = verified_hdr_seq {
                                 state
@@ -403,7 +447,18 @@ pub(super) async fn run_overlay_loop(
                     }
                 }
                 PeerMessage::Endpoints(eps) => {
+                    const MAX_ENDPOINTS_PER_PEER_PER_MIN: usize = 16;
+                    let now = Instant::now();
+                    let entry = endpoints_budget.entry(peer_id).or_insert((now, 0));
+                    if now.duration_since(entry.0) >= Duration::from_secs(60) {
+                        *entry = (now, 0);
+                    }
                     for ep in eps.endpoints_v2 {
+                        if entry.1 >= MAX_ENDPOINTS_PER_PEER_PER_MIN {
+                            break;
+                        }
+                        // Charge per-peer budget before parsing so malformed entries cannot bypass it.
+                        entry.1 += 1;
                         if let Ok(addr) = ep.endpoint.parse::<SocketAddr>() {
                             state.add_discovered_peer(addr).await;
                         }
@@ -413,6 +468,19 @@ pub(super) async fn run_overlay_loop(
                     if data.info_type == TMLedgerInfoType::LiBase {
                         if let Some(first) = data.nodes.first() {
                             if let Some((header, raw_118)) = extract_header(&first.nodedata) {
+                                let hash = Hash256(header.hash);
+                                // Drop duplicate or unsolicited LiBase headers so peers cannot
+                                // replay quorum-validated headers onto broadcast_tx or evict
+                                // legitimate pre-quorum headers.
+                                if received_header_set.contains(&hash) {
+                                    requested_headers.remove(&hash);
+                                    continue;
+                                }
+                                let was_requested = requested_headers.remove(&hash).is_some()
+                                    || quorum_retried_set.contains(&hash);
+                                if !was_requested {
+                                    continue;
+                                }
                                 let hdr_verdict = state
                                     .edge_verifier
                                     .write()
@@ -421,8 +489,6 @@ pub(super) async fn run_overlay_loop(
                                 let Ok(hr) = hdr_verdict else {
                                     continue;
                                 };
-                                let hash = Hash256(header.hash);
-                                requested_headers.remove(&hash);
                                 if received_header_set.insert(hash) {
                                     if received_headers.len() >= 256 {
                                         if let Some(old) = received_headers.pop_front() {
@@ -434,12 +500,11 @@ pub(super) async fn run_overlay_loop(
                                 let frame = pack_binary_frame(BIN_TAG_LEDGER_HEADER, raw_118);
                                 if hr.quorum_validated {
                                     unvalidated_header_frames.remove(&hash);
+                                    let _ = state
+                                        .broadcast_tx
+                                        .send(BroadcastItem::HeaderOrManifest(Arc::clone(&frame)));
                                     state
-                                        .record_quorum_header(
-                                            hash,
-                                            header.ledger_seq,
-                                            Arc::clone(&frame),
-                                        )
+                                        .record_quorum_header(hash, header.ledger_seq, frame)
                                         .await;
                                 } else {
                                     if unvalidated_header_order.len() >= 128 {
@@ -455,15 +520,12 @@ pub(super) async fn run_overlay_loop(
                                         received_header_set.remove(&old);
                                     }
                                     if unvalidated_header_frames
-                                        .insert(hash, (header.ledger_seq, Arc::clone(&frame)))
+                                        .insert(hash, (header.ledger_seq, frame))
                                         .is_none()
                                     {
                                         unvalidated_header_order.push_back(hash);
                                     }
                                 }
-                                let _ = state
-                                    .broadcast_tx
-                                    .send(BroadcastItem::HeaderOrManifest(frame));
                             }
                         }
                     } else if matches!(
@@ -560,17 +622,34 @@ pub(super) async fn run_overlay_loop(
                 }
                 PeerMessage::StatusChange(st) => {
                     if let Some(lh) = st.ledger_hash {
-                        if !received_header_set.contains(&lh)
-                            && should_request_header(&mut requested_headers, lh)
-                        {
-                            request_ledger_header_fanout(
-                                &state,
-                                peer_id,
-                                lh,
-                                &mut header_peer_cursor,
-                                4,
-                            )
-                            .await;
+                        const STATUS_WINDOW: Duration = Duration::from_secs(4);
+                        const MAX_PER_PEER_PER_WINDOW: usize = 4;
+                        const MAX_GLOBAL_PER_WINDOW: usize = 16;
+                        if !received_header_set.contains(&lh) {
+                            let now = Instant::now();
+                            if now.duration_since(status_header_global.0) >= STATUS_WINDOW {
+                                status_header_global = (now, 0);
+                            }
+                            let peer_entry =
+                                status_header_per_peer.entry(peer_id).or_insert((now, 0));
+                            if now.duration_since(peer_entry.0) >= STATUS_WINDOW {
+                                *peer_entry = (now, 0);
+                            }
+                            if peer_entry.1 < MAX_PER_PEER_PER_WINDOW
+                                && status_header_global.1 < MAX_GLOBAL_PER_WINDOW
+                                && should_request_header(&mut requested_headers, lh)
+                            {
+                                peer_entry.1 += 1;
+                                status_header_global.1 += 1;
+                                request_ledger_header_fanout(
+                                    &state,
+                                    peer_id,
+                                    lh,
+                                    &mut header_peer_cursor,
+                                    4,
+                                )
+                                .await;
+                            }
                         }
                     }
                 }

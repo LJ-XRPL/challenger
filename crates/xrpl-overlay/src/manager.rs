@@ -699,8 +699,28 @@ async fn run_accept_loop(
     }
 }
 
+/// Normalizes an inbound peer IP for per-IP rate limiting and connection caps:
+/// - Unwraps IPv4-mapped IPv6 addresses via `to_canonical()`.
+/// - Leaves loopback addresses untouched (local testing/co-located services).
+/// - Groups non-loopback IPv6 addresses into `/48` subnet buckets so a single IPv6 allocation
+///   cannot bypass `max_inbound_per_ip` or `pending_inbound_by_ip` by rotating `/128` suffixes.
+fn normalize_inbound_ip_bucket(ip: IpAddr) -> IpAddr {
+    let canonical = ip.to_canonical();
+    if canonical.is_loopback() {
+        return canonical;
+    }
+    match canonical {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+        }
+    }
+}
+
 struct AcceptingReservation {
     table: Arc<RwLock<PeerTable>>,
+    ip_bucket: Option<IpAddr>,
     active: bool,
 }
 
@@ -723,40 +743,63 @@ impl AcceptingReservation {
         {
             return None;
         }
-        let canonical_ip = peer_ip.to_canonical();
-        if !canonical_ip.is_loopback() && max_inbound_per_ip > 0 {
-            let same_ip = tbl
+        let bucket = normalize_inbound_ip_bucket(peer_ip);
+        let tracked_bucket = if !bucket.is_loopback() && max_inbound_per_ip > 0 {
+            let connected_same_bucket = tbl
                 .by_id
                 .values()
                 .filter(|h| {
                     let snap = h.snapshot();
                     snap.direction == PeerDirection::Inbound
-                        && snap.addr.ip().to_canonical() == canonical_ip
+                        && normalize_inbound_ip_bucket(snap.addr.ip()) == bucket
                 })
                 .count();
-            if same_ip >= max_inbound_per_ip {
+            let pending_same_bucket = tbl
+                .accepting_inbound_by_ip
+                .get(&bucket)
+                .copied()
+                .unwrap_or(0);
+            if connected_same_bucket + pending_same_bucket >= max_inbound_per_ip {
                 return None;
             }
-        }
+            *tbl.accepting_inbound_by_ip.entry(bucket).or_insert(0) += 1;
+            Some(bucket)
+        } else {
+            None
+        };
         tbl.accepting_inbound += 1;
         Some(Self {
             table: Arc::clone(table),
+            ip_bucket: tracked_bucket,
             active: true,
         })
     }
 
-    fn disarm(&mut self) {
-        self.active = false;
+    fn release_from_locked(&mut self, tbl: &mut PeerTable) {
+        if self.active {
+            tbl.accepting_inbound = tbl.accepting_inbound.saturating_sub(1);
+            if let Some(bucket) = self.ip_bucket.take() {
+                if let Some(count) = tbl.accepting_inbound_by_ip.get_mut(&bucket) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        tbl.accepting_inbound_by_ip.remove(&bucket);
+                    }
+                }
+            }
+            self.active = false;
+        }
     }
 }
 
 impl Drop for AcceptingReservation {
     fn drop(&mut self) {
         if self.active {
-            if let Ok(mut tbl) = self.table.write() {
-                tbl.accepting_inbound = tbl.accepting_inbound.saturating_sub(1);
-            }
-            self.active = false;
+            let table = Arc::clone(&self.table);
+            if let Ok(mut tbl) = table.write() {
+                self.release_from_locked(&mut tbl);
+            } else {
+                self.active = false;
+            };
         }
     }
 }
@@ -791,8 +834,8 @@ impl Drop for PendingIpGuard {
 }
 
 fn try_acquire_pending_ip(inner: &OverlayInner, peer_ip: IpAddr) -> Option<PendingIpGuard> {
-    let canonical_ip = peer_ip.to_canonical();
-    if canonical_ip.is_loopback() {
+    let bucket = normalize_inbound_ip_bucket(peer_ip);
+    if bucket.is_loopback() {
         return Some(PendingIpGuard { inner: None });
     }
     let cap = effective_max_pending_per_ip(&inner.config);
@@ -800,13 +843,13 @@ fn try_acquire_pending_ip(inner: &OverlayInner, peer_ip: IpAddr) -> Option<Pendi
         .pending_inbound_by_ip
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let current = map.get(&canonical_ip).copied().unwrap_or(0);
+    let current = map.get(&bucket).copied().unwrap_or(0);
     if current >= cap {
         return None;
     }
-    map.insert(canonical_ip, current + 1);
+    map.insert(bucket, current + 1);
     Some(PendingIpGuard {
-        inner: Some((Arc::clone(&inner.pending_inbound_by_ip), canonical_ip)),
+        inner: Some((Arc::clone(&inner.pending_inbound_by_ip), bucket)),
     })
 }
 
@@ -843,8 +886,8 @@ async fn handle_inbound_owned(
             .filter(|h| h.snapshot().direction == PeerDirection::Inbound)
             .count();
         let ip_full = {
-            let canonical_ip = peer_addr.ip().to_canonical();
-            !canonical_ip.is_loopback()
+            let bucket = normalize_inbound_ip_bucket(peer_addr.ip());
+            !bucket.is_loopback()
                 && inner.config.max_inbound_per_ip > 0
                 && tbl
                     .by_id
@@ -852,9 +895,14 @@ async fn handle_inbound_owned(
                     .filter(|h| {
                         let snap = h.snapshot();
                         snap.direction == PeerDirection::Inbound
-                            && snap.addr.ip().to_canonical() == canonical_ip
+                            && normalize_inbound_ip_bucket(snap.addr.ip()) == bucket
                     })
                     .count()
+                    + tbl
+                        .accepting_inbound_by_ip
+                        .get(&bucket)
+                        .copied()
+                        .unwrap_or(0)
                     >= inner.config.max_inbound_per_ip
         };
         tbl.by_id.len() >= inner.config.max_peers || inbound_count >= max_inbound || ip_full
@@ -1042,8 +1090,27 @@ async fn register_authenticated_peer(
             return Err(OverlayError::ChannelClosed);
         }
         if let Some(mut res) = inbound_reservation.take() {
-            tbl.accepting_inbound = tbl.accepting_inbound.saturating_sub(1);
-            res.disarm();
+            res.release_from_locked(&mut tbl);
+        }
+
+        if direction == PeerDirection::Inbound && inner.config.max_inbound_per_ip > 0 {
+            let bucket = normalize_inbound_ip_bucket(addr.ip());
+            if !bucket.is_loopback() {
+                let connected_same_bucket = tbl
+                    .by_id
+                    .values()
+                    .filter(|h| {
+                        let snap = h.snapshot();
+                        snap.direction == PeerDirection::Inbound
+                            && normalize_inbound_ip_bucket(snap.addr.ip()) == bucket
+                    })
+                    .count();
+                if connected_same_bucket >= inner.config.max_inbound_per_ip {
+                    return Err(OverlayError::MaxPeersReached(
+                        inner.config.max_inbound_per_ip,
+                    ));
+                }
+            }
         }
 
         let is_tls = stream.is_tls();
@@ -1588,5 +1655,38 @@ mod tests {
         );
 
         handle.shutdown().await;
+    }
+
+    #[test]
+    fn ipv6_slash48_bucketing_and_accepting_reservation_enforce_per_ip_cap() {
+        let ip6_a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let ip6_b: IpAddr = "2001:db8:abcd:9999::ffff".parse().unwrap();
+        let ip6_other: IpAddr = "2001:db8:beef:1::1".parse().unwrap();
+        assert_eq!(
+            normalize_inbound_ip_bucket(ip6_a),
+            normalize_inbound_ip_bucket(ip6_b)
+        );
+        assert_ne!(
+            normalize_inbound_ip_bucket(ip6_a),
+            normalize_inbound_ip_bucket(ip6_other)
+        );
+
+        let table = Arc::new(RwLock::new(PeerTable::new(None, None, None)));
+        let r1 = AcceptingReservation::try_acquire(&table, 16, 16, ip6_a, 2)
+            .expect("first reservation in /48 allowed");
+        let r2 = AcceptingReservation::try_acquire(&table, 16, 16, ip6_b, 2)
+            .expect("second reservation in same /48 allowed");
+        assert!(
+            AcceptingReservation::try_acquire(&table, 16, 16, ip6_b, 2).is_none(),
+            "third concurrent reservation in same /48 must be rejected"
+        );
+        let r_other = AcceptingReservation::try_acquire(&table, 16, 16, ip6_other, 2)
+            .expect("different /48 allowed");
+        drop(r1);
+        drop(r2);
+        drop(r_other);
+        let tbl = table.read().unwrap();
+        assert_eq!(tbl.accepting_inbound, 0);
+        assert!(tbl.accepting_inbound_by_ip.is_empty());
     }
 }
