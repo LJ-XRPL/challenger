@@ -1364,8 +1364,12 @@ pub(crate) fn account_lines_from_snapshot(
     params: &Value,
 ) -> Result<Value, RpcError> {
     let account = parse_account(params.get("account"), "account")?;
+    let acct_key = Keylet::account(&account).key.0;
+    let Some(acct_loc) = snap.find_loc(&acct_key) else {
+        return Err(RpcError::act_not_found("Account not found."));
+    };
     if snap
-        .get(&Keylet::account(&account).key.0)
+        .get_arc_by_loc(&acct_key, acct_loc)
         .map_err(syntax)?
         .is_none()
     {
@@ -1594,7 +1598,7 @@ pub(crate) fn account_lines_from_snapshot(
 
     let chunk_results: Result<Vec<Vec<(usize, Value)>>, RpcError> = pool.install(|| {
         located
-            .par_chunks(64)
+            .par_chunks(8)
             .map(|chunk| {
                 let mut local = Vec::with_capacity(chunk.len());
                 let mut decode_err: Option<RpcError> = None;
