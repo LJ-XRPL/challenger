@@ -578,7 +578,9 @@ fn parse_ripple_state_shortcut(rs: &Value, name: &str) -> Result<Hash256, RpcErr
         .get("accounts")
         .and_then(Value::as_array)
         .filter(|a| a.len() == 2)
-        .ok_or_else(|| RpcError::invalid_params(format!("{name}.accounts must be a 2-element array")))?;
+        .ok_or_else(|| {
+            RpcError::invalid_params(format!("{name}.accounts must be a 2-element array"))
+        })?;
     let a = parse_account(accts.first(), &format!("{name}.accounts[0]"))?;
     let b = parse_account(accts.get(1), &format!("{name}.accounts[1]"))?;
     if a == b {
@@ -641,7 +643,9 @@ const LEDGER_ENTRY_SHORTCUTS: &[&str] = &[
     "signer_list",
 ];
 
-fn resolve_ledger_entry_key(params: &Value) -> Result<(Hash256, Option<LedgerEntryType>), RpcError> {
+fn resolve_ledger_entry_key(
+    params: &Value,
+) -> Result<(Hash256, Option<LedgerEntryType>), RpcError> {
     let present_count = LEDGER_ENTRY_SHORTCUTS
         .iter()
         .filter(|&&field| params.get(field).is_some())
@@ -658,11 +662,17 @@ fn resolve_ledger_entry_key(params: &Value) -> Result<(Hash256, Option<LedgerEnt
     }
     if let Some(acct_val) = params.get("account_root") {
         let acct = parse_account(Some(acct_val), "account_root")?;
-        return Ok((Keylet::account(&acct).key, Some(LedgerEntryType::AccountRoot)));
+        return Ok((
+            Keylet::account(&acct).key,
+            Some(LedgerEntryType::AccountRoot),
+        ));
     }
     if let Some(acct_val) = params.get("account") {
         let acct = parse_account(Some(acct_val), "account")?;
-        return Ok((Keylet::account(&acct).key, Some(LedgerEntryType::AccountRoot)));
+        return Ok((
+            Keylet::account(&acct).key,
+            Some(LedgerEntryType::AccountRoot),
+        ));
     }
     if let Some(offer) = params.get("offer") {
         return Ok((
@@ -840,7 +850,13 @@ fn resolve_ledger_entry_key(params: &Value) -> Result<(Hash256, Option<LedgerEnt
     }
     if let Some(nft_offer) = params.get("nft_offer") {
         return Ok((
-            parse_hash_or_acct_seq(nft_offer, "nft_offer", "owner", "seq", Keylet::nftoken_offer)?,
+            parse_hash_or_acct_seq(
+                nft_offer,
+                "nft_offer",
+                "owner",
+                "seq",
+                Keylet::nftoken_offer,
+            )?,
             Some(LedgerEntryType::NFTokenOffer),
         ));
     }
@@ -1687,14 +1703,20 @@ fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value
         _ => None,
     };
 
+    let min_key = Keylet::nftoken_page_min(&account).key;
+    let max_key = Keylet::nftoken_page_max(&account).key;
+    if let Some(rk) = nft_resume_key {
+        if rk < min_key || rk > max_key {
+            return Err(RpcError::invalid_params("Invalid marker.").into());
+        }
+    }
+
     // NFTokenPages live outside OwnerDirectory in [nftoken_page_min, nftoken_page_max].
     let mut objects = Vec::new();
     let mut nft_next_marker: Option<(Hash256, Hash256)> = None;
     let wants_nft_pages = (parsed_marker.is_none() || nft_resume_key.is_some())
         && (filter.is_none() || filter == Some(LedgerEntryType::NFTokenPage));
     if wants_nft_pages {
-        let min_key = Keylet::nftoken_page_min(&account).key;
-        let max_key = Keylet::nftoken_page_max(&account).key;
         let mut cur = nft_resume_key.unwrap_or(min_key);
         let mut first = true;
         let mut pages_seen = 0usize;
@@ -1721,7 +1743,8 @@ fn account_objects_read<S: StateRead>(state: &S, params: &Value) -> Result<Value
             cur = k;
             pages_seen += 1;
             if let Some(sle) = state.get_sle(&k_bytes)? {
-                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::NFTokenPage.as_u16())
+                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE)
+                    == Some(LedgerEntryType::NFTokenPage.as_u16())
                 {
                     let mut obj = stobject_to_json(&sle).map_err(syntax)?;
                     obj["index"] = json!(hex::encode_upper(k.as_bytes()));
@@ -1921,7 +1944,8 @@ fn book_owner_funds<S: StateRead>(
                     return Ok(STAmount::zero_for_issue(*issue));
                 }
             }
-            let Some(line) = state.get_sle(&Keylet::ripple_state(&owner, issuer, currency).key.0)?
+            let Some(line) =
+                state.get_sle(&Keylet::ripple_state(&owner, issuer, currency).key.0)?
             else {
                 return Ok(STAmount::zero_for_issue(*issue));
             };
@@ -1949,9 +1973,7 @@ fn book_owner_funds<S: StateRead>(
             } else {
                 Ok(match signed {
                     STAmount::Iou {
-                        value,
-                        currency: c,
-                        ..
+                        value, currency: c, ..
                     } => STAmount::Iou {
                         value,
                         currency: c,
@@ -2120,7 +2142,9 @@ fn book_offers_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, Re
                                         funded_gets
                                             .div(tg, Some(no_issue))
                                             .and_then(|ratio| tp.mul(&ratio, Some(tp.issue())))
-                                            .unwrap_or_else(|_| STAmount::zero_for_issue(tp.issue()))
+                                            .unwrap_or_else(|_| {
+                                                STAmount::zero_for_issue(tp.issue())
+                                            })
                                     };
                                     obj["taker_gets_funded"] =
                                         xrpl_codec::amount_to_json(&funded_gets);
@@ -2137,8 +2161,9 @@ fn book_offers_read<S: StateRead>(state: &S, params: &Value) -> Result<Value, Re
             }
             match dir.get_u64(&sf::INDEX_NEXT) {
                 Some(next_pg) if next_pg != 0 && visited_pages.insert(next_pg) => {
-                    cur_dir_key =
-                        Keylet::page(Hash256::from_bytes(root_dir_key), next_pg).key.0;
+                    cur_dir_key = Keylet::page(Hash256::from_bytes(root_dir_key), next_pg)
+                        .key
+                        .0;
                 }
                 _ => break,
             }
@@ -2374,7 +2399,8 @@ pub(crate) fn account_lines_from_snapshot(
         };
 
         let next_page: Option<u64>;
-        if let Some((next_opt, indexes_raw)) = crate::rpc::niche::fast_parse_directory_node(&raw_dir)
+        if let Some((next_opt, indexes_raw)) =
+            crate::rpc::niche::fast_parse_directory_node(&raw_dir)
         {
             first_page = false;
             let chunks = indexes_raw.as_chunks::<32>().0;
@@ -2861,16 +2887,15 @@ mod tests;
 
 pub(crate) use sign::decode_xrpl_base58_seed;
 pub(crate) use sign::sign_rpc;
-pub(crate) use tx::{
-    account_tx, account_tx_from_store, apply_v2_payment_deliver_max,
-    format_ledger_tx_entry_versioned, ledger_with_txs_from_store, nft_history_from_store,
-    parse_api_version, ripple_epoch_to_iso, try_ledger_header_from_tip,
-    try_ledger_with_txs_cached, try_tx_lookup_cached, tx_lookup, tx_lookup_from_store,
-    unix_secs_to_iso, RecentTxCache,
-};
 #[cfg(test)]
 #[allow(unused_imports)]
 use sign::{ripple_path_find, ripple_path_find_from_snapshot, ED25519_SEED_PREFIX};
+pub(crate) use tx::{
+    account_tx, account_tx_from_store, apply_v2_payment_deliver_max,
+    format_ledger_tx_entry_versioned, ledger_with_txs_from_store, nft_history_from_store,
+    parse_api_version, ripple_epoch_to_iso, try_ledger_header_from_tip, try_ledger_with_txs_cached,
+    try_tx_lookup_cached, tx_lookup, tx_lookup_from_store, unix_secs_to_iso, RecentTxCache,
+};
 #[cfg(test)]
 #[allow(unused_imports)]
 use tx::{
@@ -2935,38 +2960,72 @@ mod parity_tests {
         // All shortcuts resolve to expected Keylet & LedgerEntryType
         assert_eq!(
             resolve_ledger_entry_key(&json!({ "account": addr })).unwrap(),
-            (Keylet::account(&acct).key, Some(LedgerEntryType::AccountRoot))
+            (
+                Keylet::account(&acct).key,
+                Some(LedgerEntryType::AccountRoot)
+            )
         );
         assert_eq!(
-            resolve_ledger_entry_key(&json!({ "state": { "accounts": [addr, addr2], "currency": "USD" } })).unwrap(),
-            (Keylet::ripple_state(&acct, &acct2, &parse_currency("USD").unwrap()).key, Some(LedgerEntryType::RippleState))
+            resolve_ledger_entry_key(
+                &json!({ "state": { "accounts": [addr, addr2], "currency": "USD" } })
+            )
+            .unwrap(),
+            (
+                Keylet::ripple_state(&acct, &acct2, &parse_currency("USD").unwrap()).key,
+                Some(LedgerEntryType::RippleState)
+            )
         );
         assert_eq!(
             resolve_ledger_entry_key(&json!({ "check": { "account": addr, "seq": 5 } })).unwrap(),
-            (Keylet::check_entry(&acct, 5).key, Some(LedgerEntryType::Check))
+            (
+                Keylet::check_entry(&acct, 5).key,
+                Some(LedgerEntryType::Check)
+            )
         );
         assert_eq!(
-            resolve_ledger_entry_key(&json!({ "payment_channel": { "account": addr, "destination": addr2, "seq": 9 } })).unwrap(),
-            (Keylet::paychan(&acct, &acct2, 9).key, Some(LedgerEntryType::PayChannel))
+            resolve_ledger_entry_key(
+                &json!({ "payment_channel": { "account": addr, "destination": addr2, "seq": 9 } })
+            )
+            .unwrap(),
+            (
+                Keylet::paychan(&acct, &acct2, 9).key,
+                Some(LedgerEntryType::PayChannel)
+            )
         );
         assert_eq!(
-            resolve_ledger_entry_key(&json!({ "deposit_preauth": { "owner": addr, "authorized": addr2 } })).unwrap(),
-            (Keylet::deposit_preauth(&acct, &acct2).key, Some(LedgerEntryType::DepositPreauth))
+            resolve_ledger_entry_key(
+                &json!({ "deposit_preauth": { "owner": addr, "authorized": addr2 } })
+            )
+            .unwrap(),
+            (
+                Keylet::deposit_preauth(&acct, &acct2).key,
+                Some(LedgerEntryType::DepositPreauth)
+            )
         );
         assert_eq!(
-            resolve_ledger_entry_key(&json!({ "directory": { "owner": addr, "sub_index": 2 } })).unwrap(),
-            (Keylet::page(Keylet::owner_dir(&acct).key, 2).key, Some(LedgerEntryType::DirectoryNode))
+            resolve_ledger_entry_key(&json!({ "directory": { "owner": addr, "sub_index": 2 } }))
+                .unwrap(),
+            (
+                Keylet::page(Keylet::owner_dir(&acct).key, 2).key,
+                Some(LedgerEntryType::DirectoryNode)
+            )
         );
         assert_eq!(
             resolve_ledger_entry_key(&json!({ "nft_offer": { "owner": addr, "seq": 3 } })).unwrap(),
-            (Keylet::nftoken_offer(&acct, 3).key, Some(LedgerEntryType::NFTokenOffer))
+            (
+                Keylet::nftoken_offer(&acct, 3).key,
+                Some(LedgerEntryType::NFTokenOffer)
+            )
         );
         assert_eq!(
             resolve_ledger_entry_key(&json!({ "did": addr })).unwrap(),
             (Keylet::did(&acct).key, Some(LedgerEntryType::DID))
         );
         assert_eq!(
-            resolve_ledger_entry_key(&json!({ "oracle": { "account": addr, "oracle_document_id": 11 } })).unwrap(),
+            resolve_ledger_entry_key(
+                &json!({ "oracle": { "account": addr, "oracle_document_id": 11 } })
+            )
+            .unwrap(),
             (Keylet::oracle(&acct, 11).key, Some(LedgerEntryType::Oracle))
         );
         assert_eq!(
@@ -2977,11 +3036,20 @@ mod parity_tests {
         let mpt_hex = hex::encode_upper(mpt_id);
         assert_eq!(
             resolve_ledger_entry_key(&json!({ "mpt_issuance": mpt_hex })).unwrap(),
-            (Keylet::mptoken_issuance(&mpt_id).key, Some(LedgerEntryType::MPTokenIssuance))
+            (
+                Keylet::mptoken_issuance(&mpt_id).key,
+                Some(LedgerEntryType::MPTokenIssuance)
+            )
         );
         assert_eq!(
-            resolve_ledger_entry_key(&json!({ "mptoken": { "mpt_issuance_id": mpt_hex, "account": addr2 } })).unwrap(),
-            (Keylet::mptoken(&Keylet::mptoken_issuance(&mpt_id).key, &acct2).key, Some(LedgerEntryType::MPToken))
+            resolve_ledger_entry_key(
+                &json!({ "mptoken": { "mpt_issuance_id": mpt_hex, "account": addr2 } })
+            )
+            .unwrap(),
+            (
+                Keylet::mptoken(&Keylet::mptoken_issuance(&mpt_id).key, &acct2).key,
+                Some(LedgerEntryType::MPToken)
+            )
         );
         assert_eq!(
             resolve_ledger_entry_key(&json!({ "amendments": true })).unwrap(),
@@ -3001,11 +3069,17 @@ mod parity_tests {
         );
         assert_eq!(
             resolve_ledger_entry_key(&json!({ "negative_unl": true })).unwrap(),
-            (Keylet::negative_unl().key, Some(LedgerEntryType::NegativeUnl))
+            (
+                Keylet::negative_unl().key,
+                Some(LedgerEntryType::NegativeUnl)
+            )
         );
         assert_eq!(
             resolve_ledger_entry_key(&json!({ "signer_list": { "account": addr } })).unwrap(),
-            (Keylet::signers(&acct).key, Some(LedgerEntryType::SignerList))
+            (
+                Keylet::signers(&acct).key,
+                Some(LedgerEntryType::SignerList)
+            )
         );
 
         // unexpectedLedgerType check when fetched SLE mismatches requested shortcut
@@ -3064,18 +3138,25 @@ mod parity_tests {
 
         // Limit clamps: 2048 binary, 256 JSON
         assert_eq!(
-            parse_ledger_data_params(&json!({"binary": true, "limit": 5000})).unwrap().1,
+            parse_ledger_data_params(&json!({"binary": true, "limit": 5000}))
+                .unwrap()
+                .1,
             2048
         );
         assert_eq!(
-            parse_ledger_data_params(&json!({"binary": false, "limit": 5000})).unwrap().1,
+            parse_ledger_data_params(&json!({"binary": false, "limit": 5000}))
+                .unwrap()
+                .1,
             256
         );
 
         // Type filter + binary header
         let res = ledger_data(&snap, &json!({"binary": true, "type": "fee_settings"})).unwrap();
         assert_eq!(res["ledger"]["closed"], json!(true));
-        assert_eq!(res["ledger"]["ledger_data"].as_str().unwrap().len(), 118 * 2);
+        assert_eq!(
+            res["ledger"]["ledger_data"].as_str().unwrap().len(),
+            118 * 2
+        );
         assert_eq!(res["state"].as_array().unwrap().len(), 1);
         assert_eq!(res["state"][0]["index"], Keylet::fees().key.to_string());
     }
@@ -3114,7 +3195,10 @@ mod parity_tests {
         let offer_id = Hash256([0xCD; 32]);
         let mut created_offer = STObject::new();
         created_offer
-            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenOffer.as_u16())
+            .set_u16(
+                sf::LEDGER_ENTRY_TYPE,
+                LedgerEntryType::NFTokenOffer.as_u16(),
+            )
             .unwrap();
         created_offer.set_h256(sf::LEDGER_INDEX, offer_id).unwrap();
         let mut aff2 = STArray::new();
@@ -3164,5 +3248,99 @@ mod parity_tests {
             meta3_json["mpt_issuance_id"],
             hex::encode_upper(Keylet::make_mpt_id(77, &issuer))
         );
+    }
+
+    #[test]
+    fn account_objects_rejects_out_of_range_nftoken_page_marker() {
+        let acct = AccountId([0x22; 20]);
+        let other = AccountId([0x11; 20]);
+
+        let mk_acct = |a: AccountId| {
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+                .unwrap();
+            sle.set_account(sf::ACCOUNT, a).unwrap();
+            serialize(&sle).unwrap()
+        };
+        let mk_nft_page = || {
+            let mut sle = STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage.as_u16())
+                .unwrap();
+            sle.set_array(sf::NFTOKENS, STArray::new()).unwrap();
+            serialize(&sle).unwrap()
+        };
+
+        let own_page = Keylet::nftoken_page_max(&acct).key;
+        let foreign_page = Keylet::nftoken_page_max(&other).key;
+
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        state_map
+            .put(Keylet::account(&acct).key.0, mk_acct(acct))
+            .unwrap();
+        state_map
+            .put(Keylet::account(&other).key.0, mk_acct(other))
+            .unwrap();
+        state_map.put(own_page.0, mk_nft_page()).unwrap();
+        state_map.put(foreign_page.0, mk_nft_page()).unwrap();
+
+        let snap = LedgerSnapshot {
+            header: LedgerHeader {
+                ledger_seq: 100,
+                validated: true,
+                ..LedgerHeader::default()
+            },
+            state_map,
+            tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+        };
+
+        // Forged marker pointing at another account's NFTokenPage must be rejected.
+        let forged_marker = format!(
+            "{},{}",
+            hex::encode_upper(Hash256::ZERO.as_bytes()),
+            hex::encode_upper(foreign_page.as_bytes()),
+        );
+        let err = account_objects(
+            &snap,
+            &json!({
+                "account": acct.to_base58(),
+                "marker": forged_marker,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.error, "invalidParams");
+
+        // Above max_key must also be rejected.
+        let above_marker = format!(
+            "{},{}",
+            hex::encode_upper(Hash256::ZERO.as_bytes()),
+            hex::encode_upper([0xFFu8; 32]),
+        );
+        let err_above = account_objects(
+            &snap,
+            &json!({
+                "account": acct.to_base58(),
+                "marker": above_marker,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_above.error, "invalidParams");
+
+        // In-range marker for the account's own NFTokenPage succeeds.
+        let valid_marker = format!(
+            "{},{}",
+            hex::encode_upper(Hash256::ZERO.as_bytes()),
+            hex::encode_upper(own_page.as_bytes()),
+        );
+        let res = account_objects(
+            &snap,
+            &json!({
+                "account": acct.to_base58(),
+                "marker": valid_marker,
+            }),
+        )
+        .unwrap();
+        let objs = res["account_objects"].as_array().unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0]["index"], hex::encode_upper(own_page.as_bytes()));
     }
 }

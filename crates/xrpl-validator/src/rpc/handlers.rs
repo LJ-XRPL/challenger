@@ -58,7 +58,8 @@ impl NodeRuntime {
                         }
                         Ok((snap, false, _)) => {
                             tokio::task::spawn_blocking(move || {
-                                let _ = reply.send(crate::rpc::history::ledger_data(&snap, &params));
+                                let _ =
+                                    reply.send(crate::rpc::history::ledger_data(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -91,7 +92,10 @@ impl NodeRuntime {
                 }
             }
             NodeCommand::Tx { params, reply } => {
-                let _ = reply.send(crate::rpc::history::tx_lookup(&mut self.ledger_mgr, &params));
+                let _ = reply.send(crate::rpc::history::tx_lookup(
+                    &mut self.ledger_mgr,
+                    &params,
+                ));
             }
             NodeCommand::AccountTx { params, reply } => {
                 let _ = reply.send(crate::rpc::history::account_tx(
@@ -125,8 +129,8 @@ impl NodeRuntime {
                     match self.resolve_target_ledger(&params, "validated") {
                         Ok((snap, _, _)) => {
                             tokio::task::spawn_blocking(move || {
-                                let _ =
-                                    reply.send(crate::rpc::history::account_objects(&snap, &params));
+                                let _ = reply
+                                    .send(crate::rpc::history::account_objects(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -171,7 +175,8 @@ impl NodeRuntime {
                     match self.resolve_target_ledger(&params, "validated") {
                         Ok((snap, _, _)) => {
                             tokio::task::spawn_blocking(move || {
-                                let _ = reply.send(crate::rpc::history::book_offers(&snap, &params));
+                                let _ =
+                                    reply.send(crate::rpc::history::book_offers(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -386,12 +391,9 @@ impl NodeRuntime {
         let fm = self.tx_queue.metrics(&self.open_view);
         let ref_level = fm.reference_level.max(1);
         let load_factor_server = LOAD_BASE;
-        let load_factor_fee_esc = u64::try_from(
-            fm.open_ledger_level
-                .saturating_mul(u128::from(LOAD_BASE))
-                / ref_level,
-        )
-        .unwrap_or(u64::MAX);
+        let load_factor_fee_esc =
+            u64::try_from(fm.open_ledger_level.saturating_mul(u128::from(LOAD_BASE)) / ref_level)
+                .unwrap_or(u64::MAX);
         let load_factor = load_factor_server.max(load_factor_fee_esc);
 
         let mut info = json!({
@@ -434,7 +436,10 @@ impl NodeRuntime {
                         }
                     })
                     .unwrap_or_else(|| "none".to_owned());
-                obj.insert("pubkey_validator".to_owned(), Value::String(pubkey_validator));
+                obj.insert(
+                    "pubkey_validator".to_owned(),
+                    Value::String(pubkey_validator),
+                );
             }
             if fm.open_ledger_level != fm.reference_level {
                 obj.insert(
@@ -514,16 +519,17 @@ impl NodeRuntime {
         let fm = self.tx_queue.metrics(&self.open_view);
         let ref_level = fm.reference_level.max(1);
         let load_factor_server = LOAD_BASE;
-        let load_factor_fee_esc = u64::try_from(
-            fm.open_ledger_level
-                .saturating_mul(u128::from(LOAD_BASE))
-                / ref_level,
-        )
-        .unwrap_or(u64::MAX);
+        let load_factor_fee_esc =
+            u64::try_from(fm.open_ledger_level.saturating_mul(u128::from(LOAD_BASE)) / ref_level)
+                .unwrap_or(u64::MAX);
         let load_factor = load_factor_server
             .max(load_factor_fee_esc)
             .min(u64::from(u32::MAX));
-        let clip_u32 = |v: u128| u64::try_from(v).unwrap_or(u64::from(u32::MAX)).min(u64::from(u32::MAX));
+        let clip_u32 = |v: u128| {
+            u64::try_from(v)
+                .unwrap_or(u64::from(u32::MAX))
+                .min(u64::from(u32::MAX))
+        };
 
         let mut state = json!({
             "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
@@ -1398,23 +1404,15 @@ impl NodeRuntime {
                 if let (Some(mk), Some(ek)) = (master, ephemeral) {
                     if pk == mk || pk == ek {
                         let mut details = serde_json::Map::new();
-                        details.insert(
-                            "master_key".to_owned(),
-                            Value::String(mk.to_base58()),
-                        );
-                        details.insert(
-                            "ephemeral_key".to_owned(),
-                            Value::String(ek.to_base58()),
-                        );
+                        details.insert("master_key".to_owned(), Value::String(mk.to_base58()));
+                        details.insert("ephemeral_key".to_owned(), Value::String(ek.to_base58()));
                         if let Some(seq) = obj.get_u32(&sf::SEQUENCE) {
                             details.insert("seq".to_owned(), json!(seq));
                         }
                         if let Some(domain_bytes) = obj.get_vl(&sf::DOMAIN) {
                             if let Ok(domain) = std::str::from_utf8(domain_bytes) {
-                                details.insert(
-                                    "domain".to_owned(),
-                                    Value::String(domain.to_owned()),
-                                );
+                                details
+                                    .insert("domain".to_owned(), Value::String(domain.to_owned()));
                             }
                         }
                         return Ok(json!({

@@ -617,10 +617,10 @@ async fn main() -> Result<(), String> {
         } else {
             cfg.to_seq
         };
-        let work_dir = cfg
-            .state_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/tmp/challenger-tx-global"));
+        let work_dir = match cfg.state_dir.clone() {
+            Some(dir) => dir,
+            None => tx_global::create_private_work_dir()?,
+        };
         return tx_global::run_build_tx_global(Arc::new(store), from, to, work_dir, cfg.overwrite)
             .await;
     }

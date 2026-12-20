@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -34,6 +35,62 @@ pub const STATE_MAGIC: &[u8; 8] = b"CHALSTAT";
 pub const STATE_VERSION: u32 = 1;
 pub const STATE_BLOCK_ENTRIES: usize = 4096;
 
+const MAX_ARCHIVE_BLOCKS: usize = 65_536;
+const MAX_BLOCK_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+fn decompress_bounded<R: Read>(
+    mut reader: R,
+    max_block_bytes: usize,
+    total_decompressed: &AtomicUsize,
+    max_total_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if total_decompressed.load(Ordering::Relaxed) > max_total_bytes {
+            return Err(format!(
+                "{label} cumulative decompressed size exceeds {max_total_bytes} byte limit"
+            ));
+        }
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("{label} zstd decompress: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_block_bytes {
+            return Err(format!(
+                "{label} block exceeds {max_block_bytes} byte decompressed limit"
+            ));
+        }
+        let mut cur = total_decompressed.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(n);
+            match total_decompressed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if next > max_total_bytes {
+                        return Err(format!(
+                            "{label} cumulative decompressed size exceeds {max_total_bytes} byte limit"
+                        ));
+                    }
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
 enum StateOp {
     Insert([u8; 32], Vec<u8>),
     Delete([u8; 32]),
@@ -276,6 +333,13 @@ pub async fn run_build_checkpoints(
 }
 
 fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, String> {
+    decode_chalstate_all_with_limit(blob, MAX_TOTAL_DECOMPRESSED_BYTES)
+}
+
+fn decode_chalstate_all_with_limit(
+    blob: &[u8],
+    max_total_decompressed: usize,
+) -> Result<HashMap<[u8; 32], Vec<u8>>, String> {
     if blob.len() < 36 {
         return Err("CHALSTATE too short".into());
     }
@@ -292,6 +356,11 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
     ))
     .map_err(|_| "CHALSTATE index_offset overflow".to_string())?;
     let block_count = u32::from_le_bytes(blob[t_off + 32..t_off + 36].try_into().unwrap()) as usize;
+    if block_count > MAX_ARCHIVE_BLOCKS {
+        return Err(format!(
+            "CHALSTATE block_count {block_count} exceeds limit {MAX_ARCHIVE_BLOCKS}"
+        ));
+    }
 
     let index_bytes = block_count
         .checked_mul(44)
@@ -303,7 +372,7 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
         return Err("CHALSTATE index out of bounds".into());
     }
 
-    let mut ranges = Vec::with_capacity(block_count.min(65_536));
+    let mut ranges = Vec::with_capacity(block_count);
     let mut prev_end = 0usize;
     for i in 0..block_count {
         let p = index_offset + i * 44;
@@ -320,18 +389,19 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
         ranges.push((off, end));
     }
 
+    let total_decompressed = AtomicUsize::new(0);
     let decoded_blocks: Result<Vec<Vec<([u8; 32], Vec<u8>)>>, String> = ranges
         .par_iter()
         .map(|&(off, end)| {
             let mut dec = zstd::stream::Decoder::new(&blob[off..end])
                 .map_err(|e| format!("zstd resume block: {e}"))?;
-            let mut raw = Vec::new();
-            std::io::Read::take(&mut dec, 32 * 1024 * 1024 + 1)
-                .read_to_end(&mut raw)
-                .map_err(|e| format!("zstd resume block: {e}"))?;
-            if raw.len() > 32 * 1024 * 1024 {
-                return Err("CHALSTATE block exceeds 32 MiB decompressed limit".into());
-            }
+            let raw = decompress_bounded(
+                &mut dec,
+                MAX_BLOCK_DECOMPRESSED_BYTES,
+                &total_decompressed,
+                max_total_decompressed,
+                "CHALSTATE",
+            )?;
             let mut items = Vec::with_capacity(STATE_BLOCK_ENTRIES);
             let mut p = 0usize;
             while p + 36 <= raw.len() {
@@ -430,6 +500,14 @@ async fn fetch_r2_pack_with_retry(store: &ObjectStore, key: &str) -> Result<Vec<
 }
 
 fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<(u32, Vec<StateOp>)>, String> {
+    decode_cpack_to_ops_with_limit(pack, dict, MAX_TOTAL_DECOMPRESSED_BYTES)
+}
+
+fn decode_cpack_to_ops_with_limit(
+    pack: &[u8],
+    dict: &[u8],
+    max_total_decompressed: usize,
+) -> Result<Vec<(u32, Vec<StateOp>)>, String> {
     if pack.len() < TRAILER_BYTES {
         return Ok(Vec::new());
     }
@@ -438,6 +516,11 @@ fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<(u32, Vec<StateOp
         return Err("invalid CHALPACK magic".into());
     }
     let count = u32::from_le_bytes(pack[t_off + 16..t_off + 20].try_into().unwrap()) as usize;
+    if count > MAX_ARCHIVE_BLOCKS {
+        return Err(format!(
+            "CHALPACK count {count} exceeds limit {MAX_ARCHIVE_BLOCKS}"
+        ));
+    }
     let dir_bytes = count
         .checked_mul(DIR_ENTRY_BYTES)
         .ok_or_else(|| "CHALPACK directory size overflow".to_string())?;
@@ -445,7 +528,7 @@ fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<(u32, Vec<StateOp
         return Err("CHALPACK directory truncated".into());
     }
     let dir_start = t_off - dir_bytes;
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(count.min(65_536));
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(count);
     for i in 0..count {
         let p = dir_start + i * DIR_ENTRY_BYTES;
         let off = usize::try_from(u64::from_le_bytes(pack[p..p + 8].try_into().unwrap()))
@@ -470,18 +553,19 @@ fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<(u32, Vec<StateOp
     let slices: Vec<&[u8]> = spans.iter().map(|&(off, end)| &pack[off..end]).collect();
 
     // Parallel zstd decompression + tx meta decode + SLE encode across all CPU cores!
+    let total_decompressed = AtomicUsize::new(0);
     let ledgers: Result<Vec<(u32, Vec<StateOp>)>, String> = slices
         .par_iter()
         .map(|comp| {
             let mut dec = zstd::stream::Decoder::with_dictionary(*comp, dict)
                 .map_err(|e| format!("zstd dict: {e}"))?;
-            let mut raw = Vec::new();
-            std::io::Read::take(&mut dec, 32 * 1024 * 1024 + 1)
-                .read_to_end(&mut raw)
-                .map_err(|e| format!("zstd decompress: {e}"))?;
-            if raw.len() > 32 * 1024 * 1024 {
-                return Err("CHALPACK ledger exceeds 32 MiB decompressed limit".into());
-            }
+            let raw = decompress_bounded(
+                &mut dec,
+                MAX_BLOCK_DECOMPRESSED_BYTES,
+                &total_decompressed,
+                max_total_decompressed,
+                "CHALPACK",
+            )?;
             let bl = decode_binary_ledger(&raw)?;
             let ops = extract_ledger_ops(&bl);
             Ok((bl.seq, ops))
@@ -798,4 +882,117 @@ pub async fn run_repair_dir_indexes(
     }
     info!("ALL_DIR_INDEX_REPAIRS_COMPLETE");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_synthetic_chalstate(block_payloads: &[Vec<u8>], entry_count: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut index = Vec::new();
+        for (i, raw) in block_payloads.iter().enumerate() {
+            let comp = zstd::bulk::compress(raw, 1).expect("compress block");
+            let off = out.len() as u64;
+            let len = comp.len() as u32;
+            out.extend_from_slice(&comp);
+            let mut first_key = [0u8; 32];
+            first_key[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+            index.extend_from_slice(&first_key);
+            index.extend_from_slice(&off.to_le_bytes());
+            index.extend_from_slice(&len.to_le_bytes());
+        }
+        let index_offset = out.len() as u64;
+        out.extend_from_slice(&index);
+        out.extend_from_slice(STATE_MAGIC);
+        out.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        out.extend_from_slice(&32_570u32.to_le_bytes());
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        out.extend_from_slice(&index_offset.to_le_bytes());
+        out.extend_from_slice(&(block_payloads.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn build_synthetic_cpack(slot_payloads: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut dir = Vec::new();
+        for raw in slot_payloads {
+            let comp = zstd::bulk::compress(raw, 1).expect("compress slot");
+            let off = out.len() as u64;
+            let len = comp.len() as u32;
+            out.extend_from_slice(&comp);
+            dir.extend_from_slice(&off.to_le_bytes());
+            dir.extend_from_slice(&len.to_le_bytes());
+        }
+        out.extend_from_slice(&dir);
+        out.extend_from_slice(PACK_MAGIC);
+        out.extend_from_slice(&3u32.to_le_bytes()); // version
+        out.extend_from_slice(&32_000u32.to_le_bytes()); // base_seq
+        out.extend_from_slice(&(slot_payloads.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn decode_chalstate_rejects_cumulative_decompression_bomb() {
+        // 4 blocks, each containing 1 record of 32 KiB zeros (~128 KiB total decompressed, tiny on wire).
+        let mut blocks = Vec::new();
+        for i in 0..4u8 {
+            let mut raw = Vec::with_capacity(36 + 32 * 1024);
+            raw.extend_from_slice(&[i; 32]);
+            raw.extend_from_slice(&(32 * 1024u32).to_le_bytes());
+            raw.extend_from_slice(&vec![0u8; 32 * 1024]);
+            blocks.push(raw);
+        }
+        let blob = build_synthetic_chalstate(&blocks, 4);
+
+        let err = decode_chalstate_all_with_limit(&blob, 64 * 1024).unwrap_err();
+        assert!(
+            err.contains("cumulative decompressed size exceeds"),
+            "expected cumulative cap error, got: {err}"
+        );
+
+        let ok = decode_chalstate_all_with_limit(&blob, 256 * 1024)
+            .expect("should succeed under generous cap");
+        assert_eq!(ok.len(), 4);
+    }
+
+    #[test]
+    fn decode_cpack_rejects_cumulative_decompression_bomb() {
+        // 4 slots, each 32 KiB zeros (~128 KiB total decompressed, tiny when zstd-compressed).
+        let slots = vec![vec![0u8; 32 * 1024]; 4];
+        let pack = build_synthetic_cpack(&slots);
+
+        let err = decode_cpack_to_ops_with_limit(&pack, &[], 64 * 1024).unwrap_err();
+        assert!(
+            err.contains("cumulative decompressed size exceeds"),
+            "expected cumulative cap error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_excessive_block_and_slot_counts() {
+        let mut chalstate_trailer = Vec::new();
+        chalstate_trailer.extend_from_slice(STATE_MAGIC);
+        chalstate_trailer.extend_from_slice(&STATE_VERSION.to_le_bytes());
+        chalstate_trailer.extend_from_slice(&32_570u32.to_le_bytes());
+        chalstate_trailer.extend_from_slice(&0u64.to_le_bytes());
+        chalstate_trailer.extend_from_slice(&0u64.to_le_bytes());
+        chalstate_trailer.extend_from_slice(&((MAX_ARCHIVE_BLOCKS + 1) as u32).to_le_bytes());
+        let err = decode_chalstate_all(&chalstate_trailer).unwrap_err();
+        assert!(
+            err.contains("exceeds limit"),
+            "expected CHALSTATE block_count limit error, got: {err}"
+        );
+
+        let mut cpack_trailer = Vec::new();
+        cpack_trailer.extend_from_slice(PACK_MAGIC);
+        cpack_trailer.extend_from_slice(&3u32.to_le_bytes());
+        cpack_trailer.extend_from_slice(&32_000u32.to_le_bytes());
+        cpack_trailer.extend_from_slice(&((MAX_ARCHIVE_BLOCKS + 1) as u32).to_le_bytes());
+        let err = decode_cpack_to_ops(&cpack_trailer, &[]).unwrap_err();
+        assert!(
+            err.contains("exceeds limit"),
+            "expected CHALPACK count limit error, got: {err}"
+        );
+    }
 }

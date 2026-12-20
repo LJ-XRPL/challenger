@@ -51,7 +51,13 @@ fn amm_asset_is_frozen(view: &OpenView, amm_acct: AccountId, issue: Issue) -> Op
             } = low_lim.issue()
             {
                 let iss_is_low = low_acct == issuer;
-                let frozen = (flags & if iss_is_low { LSF_LOW_FREEZE } else { LSF_HIGH_FREEZE }) != 0;
+                let frozen = (flags
+                    & if iss_is_low {
+                        LSF_LOW_FREEZE
+                    } else {
+                        LSF_HIGH_FREEZE
+                    })
+                    != 0;
                 return Some(frozen);
             }
         }
@@ -76,12 +82,7 @@ pub(super) fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcErro
                 .ok_or_else(|| RpcError::act_malformed("Malformed 'account'."))?;
             let acct = AccountId::from_base58(s)
                 .map_err(|_| RpcError::act_malformed("Malformed 'account'."))?;
-            if view
-                .read(&Keylet::account(&acct))
-                .ok()
-                .flatten()
-                .is_none()
-            {
+            if view.read(&Keylet::account(&acct)).ok().flatten().is_none() {
                 return Err(RpcError::act_not_found("Account not found."));
             }
             Some(acct)
@@ -169,7 +170,11 @@ pub(super) fn amm_info(view: &OpenView, params: &Value) -> Result<Value, RpcErro
     amm_obj.insert("trading_fee".to_owned(), json!(trading_fee));
     if let Ok(full_json) = stobject_to_json(&amm_sle) {
         if let Some(slot) = full_json.get("AuctionSlot") {
-            if slot.get("Account").or_else(|| slot.get("account")).is_some() {
+            if slot
+                .get("Account")
+                .or_else(|| slot.get("account"))
+                .is_some()
+            {
                 let ref_time = view.parent_close_time();
                 amm_obj.insert(
                     "auction_slot".to_owned(),
@@ -335,4 +340,3 @@ fn amm_pool_balance(view: &OpenView, amm_acct: AccountId, issue: Issue) -> Value
         Issue::Mpt { .. } => amount_to_json(&STAmount::zero_for_issue(issue)),
     }
 }
-

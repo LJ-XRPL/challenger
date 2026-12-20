@@ -14,8 +14,8 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use xrpl_bonneville::StateSnapshot;
 use xrpl_codec::{
-    amount_to_json, deserialize, read_vl, sf, stobject_to_json, Currency, Issue,
-    LedgerEntryType, STAmount, STObject, STType, TransactionType, ALL_FIELDS,
+    amount_to_json, deserialize, read_vl, sf, stobject_to_json, Currency, Issue, LedgerEntryType,
+    STAmount, STObject, STType, TransactionType, ALL_FIELDS,
 };
 use xrpl_crypto::{sha512_half, AccountId, AccountPublicKey, Hash256, HashPrefix, PublicKey};
 use xrpl_shamap::LedgerHeader;
@@ -135,7 +135,6 @@ fn parse_hash256_field(params: &Value, field: &str) -> Result<Hash256, RpcError>
         .map_err(|_| RpcError::invalid_params(format!("Malformed 64-hex '{field}'.")))
 }
 
-
 mod account;
 mod amm;
 mod definitions;
@@ -167,7 +166,7 @@ use amm::{format_amm_auction_slot, format_amm_vote_slots, format_ripple_time_iso
 #[cfg(test)]
 use gateway_balances::{
     apply_gateway_contribution, extract_gateway_line_contribution,
-    fast_extract_gateway_line_contribution, finish_gateway_balances,
-    gateway_incremental_cache, try_incremental_gateway_balances, GatewayBalancesAcc,
-    GatewayLineContribution, IncrementalGatewayEntry,
+    fast_extract_gateway_line_contribution, finish_gateway_balances, gateway_incremental_cache,
+    try_incremental_gateway_balances, GatewayBalancesAcc, GatewayLineContribution,
+    IncrementalGatewayEntry,
 };

@@ -563,6 +563,12 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
   return resp;
 }
 
+function isJsonContentType(contentType) {
+  if (!contentType) return false;
+  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
+  return mediaType === "application/json" || /^application\/[a-z0-9.+-]+\+json$/.test(mediaType);
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -587,16 +593,43 @@ export default {
           "Content-Type": "text/plain; charset=utf-8",
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+    // Reject double-encoded paths, control characters, and backslashes before normalization.
+    if (
+      decodedPath.includes("%") ||
+      /[\x00-\x1f\x7f]/.test(decodedPath) ||
+      decodedPath.includes("\\")
+    ) {
+      return new Response("Bad Request", {
+        status: 400,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+    const collapsedPath = decodedPath.replace(/\/+/g, "/");
+    // Reject dot-prefixed path segments (/.env, /../metrics, /./, etc.).
+    if (collapsedPath.includes("/.")) {
+      return new Response("Forbidden", {
+        status: 403,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
     let normPath;
     try {
-      if (decodedPath.includes("\\")) {
-        throw new Error("backslash in path");
-      }
       normPath = new URL(
-        decodedPath.replace(/\/+/g, "/"),
+        collapsedPath,
         "https://example.invalid"
       ).pathname;
     } catch {
@@ -606,16 +639,19 @@ export default {
           "Content-Type": "text/plain; charset=utf-8",
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
-    if (normPath === "/metrics" || normPath.startsWith("/metrics/")) {
+    const lowerNormPath = normPath.toLowerCase();
+    if (lowerNormPath === "/metrics" || lowerNormPath.startsWith("/metrics/")) {
       return new Response("Forbidden", {
         status: 403,
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
@@ -846,6 +882,33 @@ export default {
         },
       );
     }
+    const ALLOWED_HTTP_METHODS = new Set(["GET", "HEAD"]);
+    if (!ALLOWED_HTTP_METHODS.has(request.method)) {
+      return new Response(JSON.stringify({ error: "method_not_allowed" }), {
+        status: 405,
+        headers: {
+          "Content-Type": "application/json",
+          "Allow": "GET, HEAD, OPTIONS",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'",
+        },
+      });
+    }
+    const ALLOWED_HTTP_PATHS = new Set(["/health", "/ready", "/unl", "/vpn/info"]);
+    if (!ALLOWED_HTTP_PATHS.has(httpPath)) {
+      return new Response(JSON.stringify({ error: "not_found" }), {
+        status: 404,
+        headers: {
+          "Content-Type": "application/json",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'",
+        },
+      });
+    }
     const isCoreOnlyHttp =
       httpPath === "/rpc" ||
       httpPath.startsWith("/rpc/") ||
@@ -995,16 +1058,38 @@ export default {
           continue;
         }
         if (resp.ok || resp.status < 500) {
+          if (!isJsonContentType(resp.headers.get("Content-Type"))) {
+            try { await resp.body?.cancel(); } catch {}
+            updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+            return new Response(
+              JSON.stringify({ error: "invalid_upstream_content_type" }),
+              {
+                status: 502,
+                headers: {
+                  "Content-Type": "application/json",
+                  "Access-Control-Allow-Origin": "*",
+                  "Cache-Control": "no-store",
+                  "X-Content-Type-Options": "nosniff",
+                  "Content-Security-Policy": "default-src 'none'",
+                },
+              }
+            );
+          }
           if (resp.ok) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
             updateBandit(cand.node.id, cand.x, reward, rtt, true);
           }
+          const outHeaders = new Headers(resp.headers);
+          outHeaders.delete("Set-Cookie");
+          outHeaders.delete("Set-Cookie2");
+          outHeaders.set("X-Content-Type-Options", "nosniff");
+          outHeaders.set("Content-Security-Policy", "default-src 'none'");
           let out;
           if (rpcCacheKey && resp.ok) {
             const respText = await resp.text();
             out = new Response(respText, {
               status: resp.status,
-              headers: resp.headers,
+              headers: outHeaders,
             });
             out.headers.set("X-Challenger-Edge-Cache", "MISS");
             try {
@@ -1032,7 +1117,11 @@ export default {
               // Ignore non-JSON response for edge cache.
             }
           } else {
-            out = new Response(resp.body, resp);
+            out = new Response(resp.body, {
+              status: resp.status,
+              statusText: resp.statusText,
+              headers: outHeaders,
+            });
           }
           out.headers.set("X-Challenger-Region", String(cand.node.region || "community"));
           out.headers.set("X-Challenger-Node-Id", String(cand.node.id || "unknown"));

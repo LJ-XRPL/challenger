@@ -1062,9 +1062,11 @@ async fn fetch_closed_ledger_txs(
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(Ok(val)) =
-                tokio::time::timeout(Duration::from_millis(1200), resp.json::<serde_json::Value>())
-                    .await
+            let Ok(Ok(val)) = tokio::time::timeout(
+                Duration::from_millis(1200),
+                resp.json::<serde_json::Value>(),
+            )
+            .await
             else {
                 continue;
             };
@@ -2048,13 +2050,9 @@ impl AppState {
                 let ledger_hash_upper = hex::encode_upper(hash.as_bytes());
                 let close_time = decoded_hdr.map(|hdr| hdr.close_time).unwrap_or(0);
                 tokio::spawn(async move {
-                    let fetched = fetch_closed_ledger_txs(
-                        &st_stream,
-                        seq,
-                        &ledger_hash_upper,
-                        close_time,
-                    )
-                    .await;
+                    let fetched =
+                        fetch_closed_ledger_txs(&st_stream, seq, &ledger_hash_upper, close_time)
+                            .await;
                     let txn_count = fetched.as_ref().map_or(0, |v| v.txs.len() as u64);
                     let _ = st_stream
                         .broadcast_tx

@@ -63,8 +63,8 @@ pub(super) async fn handle_submit_tx(
             }
         }
     } else if let Some(signers) = tx_obj.get_array(&sf::SIGNERS) {
-        if signers.is_empty() {
-            return make_err("multi-sign transaction has empty Signers array".to_owned());
+        if let Err(msg) = verify_multisign_signers(&tx_obj, signers) {
+            return make_err(msg);
         }
     } else {
         return make_err("unsigned transaction rejected (sign locally in your wallet)".to_owned());
@@ -542,6 +542,69 @@ pub(super) fn ledger_data_to_proof_response(
     }
 }
 
+fn verify_multisign_signers(
+    tx_obj: &xrpl_codec::STObject,
+    signers: &xrpl_codec::STArray,
+) -> Result<(), String> {
+    const MAX_MULTI_SIGNERS: usize = 32;
+    match tx_obj.get_vl(&sf::SIGNING_PUB_KEY) {
+        Some([]) => {}
+        Some(_) => {
+            return Err("multi-sign transaction must have empty SigningPubKey".to_owned());
+        }
+        None => {
+            return Err("multi-sign transaction missing SigningPubKey".to_owned());
+        }
+    }
+    if signers.is_empty() {
+        return Err("multi-sign transaction has empty Signers array".to_owned());
+    }
+    if signers.len() > MAX_MULTI_SIGNERS {
+        return Err(format!(
+            "multi-sign transaction exceeds maximum of {MAX_MULTI_SIGNERS} signers"
+        ));
+    }
+    let mut seen_signers = HashSet::with_capacity(signers.len());
+    for (idx, (wrapper, signer)) in signers.iter().enumerate() {
+        if *wrapper != sf::SIGNER {
+            return Err(format!("Signers[{idx}] is not a Signer object"));
+        }
+        let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
+            return Err(format!("Signers[{idx}] missing Account"));
+        };
+        if !seen_signers.insert(signer_acct) {
+            return Err(format!(
+                "duplicate signer account {} in Signers array",
+                signer_acct.to_base58()
+            ));
+        }
+        let Some(pk_bytes) = signer.get_vl(&sf::SIGNING_PUB_KEY) else {
+            return Err(format!("Signers[{idx}] missing SigningPubKey"));
+        };
+        if pk_bytes.len() != 33 {
+            return Err(format!(
+                "Signers[{idx}] has invalid SigningPubKey length (expected 33 bytes)"
+            ));
+        }
+        let Ok(pk) = xrpl_crypto::PublicKey::from_slice(pk_bytes) else {
+            return Err(format!("Signers[{idx}] has invalid SigningPubKey"));
+        };
+        let Some(sig_bytes) = signer.get_vl(&sf::TXN_SIGNATURE) else {
+            return Err(format!("Signers[{idx}] missing TxnSignature"));
+        };
+        if sig_bytes.is_empty() || sig_bytes.len() > 72 {
+            return Err(format!("Signers[{idx}] has invalid TxnSignature length"));
+        }
+        match xrpl_codec::sign::verify_multisigner(tx_obj, &signer_acct, &pk, sig_bytes) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                return Err(format!("Signers[{idx}] has invalid transaction signature"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn format_proof_res(
     id: String,
     ledger_hash: String,
@@ -557,5 +620,98 @@ fn format_proof_res(
         ledger_header_hex: resp.ledger_header.map(hex::encode),
         path_hex: resp.path.into_iter().map(hex::encode).collect(),
         error: resp.error.map(|e| format!("{e:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xrpl_codec::{STAmount, STArray, STObject, TransactionType};
+    use xrpl_crypto::{AccountId, KeyType, SecretKey};
+
+    fn make_multisig_base(acct: AccountId) -> STObject {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(24).unwrap()).unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, Vec::new()).unwrap();
+        tx
+    }
+
+    fn mk_signer_entry(acct: AccountId, pk: &[u8], sig: &[u8]) -> STObject {
+        let mut s = STObject::new();
+        s.set_account(sf::ACCOUNT, acct).unwrap();
+        s.set_vl(sf::SIGNING_PUB_KEY, pk.to_vec()).unwrap();
+        s.set_vl(sf::TXN_SIGNATURE, sig.to_vec()).unwrap();
+        s
+    }
+
+    #[test]
+    fn verify_multisign_signers_rejects_forged_and_accepts_valid() {
+        let sk1 = SecretKey::random();
+        let pk1 = sk1.derive_public_key(KeyType::Ed25519).unwrap();
+        let acct1 = AccountId::from_public_key(pk1.as_bytes());
+
+        let sk2 = SecretKey::random();
+        let pk2 = sk2.derive_public_key(KeyType::Secp256k1).unwrap();
+        let acct2 = AccountId::from_public_key(pk2.as_bytes());
+
+        let base = make_multisig_base(acct1);
+        let sig1 = xrpl_codec::sign::multisign_transaction(&base, &acct1, &pk1, &sk1).unwrap();
+        let sig2 = xrpl_codec::sign::multisign_transaction(&base, &acct2, &pk2, &sk2).unwrap();
+
+        // Valid multi-sig (Ed25519 + Secp256k1) passes.
+        let mut valid_signers = STArray::new();
+        valid_signers
+            .push(
+                sf::SIGNER,
+                mk_signer_entry(acct1, pk1.as_bytes(), sig1.as_bytes()),
+            )
+            .unwrap();
+        valid_signers
+            .push(
+                sf::SIGNER,
+                mk_signer_entry(acct2, pk2.as_bytes(), sig2.as_bytes()),
+            )
+            .unwrap();
+        assert!(verify_multisign_signers(&base, &valid_signers).is_ok());
+
+        // Dummy/forged signature bytes rejected.
+        let mut forged_signers = STArray::new();
+        forged_signers
+            .push(
+                sf::SIGNER,
+                mk_signer_entry(acct1, pk1.as_bytes(), &[0xAA; 64]),
+            )
+            .unwrap();
+        let err = verify_multisign_signers(&base, &forged_signers).unwrap_err();
+        assert!(err.contains("invalid transaction signature"), "{err}");
+
+        // Non-empty SigningPubKey rejected.
+        let mut bad_pk_tx = base.clone();
+        bad_pk_tx
+            .set_vl(sf::SIGNING_PUB_KEY, pk1.as_bytes().to_vec())
+            .unwrap();
+        let err = verify_multisign_signers(&bad_pk_tx, &valid_signers).unwrap_err();
+        assert!(err.contains("empty SigningPubKey"), "{err}");
+
+        // Duplicate signer account rejected.
+        let mut dup_signers = STArray::new();
+        dup_signers
+            .push(
+                sf::SIGNER,
+                mk_signer_entry(acct1, pk1.as_bytes(), sig1.as_bytes()),
+            )
+            .unwrap();
+        dup_signers
+            .push(
+                sf::SIGNER,
+                mk_signer_entry(acct1, pk1.as_bytes(), sig1.as_bytes()),
+            )
+            .unwrap();
+        let err = verify_multisign_signers(&base, &dup_signers).unwrap_err();
+        assert!(err.contains("duplicate signer"), "{err}");
     }
 }

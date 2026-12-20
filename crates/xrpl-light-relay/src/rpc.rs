@@ -415,8 +415,8 @@ async fn handle_rippled_rpc_inner(
             let flags = verified.flags.unwrap_or(0);
             let account_data = path
                 .first()
-                .and_then(|leaf| {
-                    match xrpl_shamap::DecodedNode::from_wire_bytes(leaf).ok()? {
+                .and_then(
+                    |leaf| match xrpl_shamap::DecodedNode::from_wire_bytes(leaf).ok()? {
                         xrpl_shamap::DecodedNode::Leaf { key, data, .. } => {
                             let sle = xrpl_codec::deserialize(&data).ok()?;
                             let mut val = xrpl_codec::stobject_to_json(&sle).ok()?;
@@ -429,8 +429,8 @@ async fn handle_rippled_rpc_inner(
                             Some(val)
                         }
                         _ => None,
-                    }
-                })
+                    },
+                )
                 .unwrap_or_else(|| {
                     serde_json::json!({
                         "Account": verified.address,
@@ -687,7 +687,38 @@ fn is_cacheable_hub_result(cmd: &str, result: &serde_json::Value) -> bool {
         && (is_validated || non_ledger_cmd)
 }
 
-fn parse_account_tx_params(ws_req: &serde_json::Value) -> ParsedAccountTxParams {
+fn is_client_validation_rpc_error(err_resp: &serde_json::Value) -> bool {
+    let Some(code) = err_resp.get("error").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    matches!(
+        code,
+        "invalidParams"
+            | "actMalformed"
+            | "lgrIdxMalformed"
+            | "lgrIdxsInvalid"
+            | "invalidLgrRange"
+            | "badSyntax"
+            | "malformedMarker"
+            | "malformedRequest"
+            | "malformedTransaction"
+            | "malformedAddress"
+            | "malformedAccount"
+            | "malformedOwner"
+            | "malformedCurrency"
+            | "dstActMalformed"
+            | "srcActMalformed"
+            | "srcCurMalformed"
+            | "dstAmtMalformed"
+            | "invalidHotwallet"
+            | "unknownCmd"
+            | "unexpectedLedgerType"
+    )
+}
+
+fn parse_account_tx_params(
+    ws_req: &serde_json::Value,
+) -> Result<ParsedAccountTxParams, &'static str> {
     let parse_ledger_bound = |key: &str| -> Option<u32> {
         ws_req
             .get(key)
@@ -710,24 +741,36 @@ fn parse_account_tx_params(ws_req: &serde_json::Value) -> ParsedAccountTxParams 
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let api_version = parse_api_version(ws_req);
-    let marker = ws_req.get("marker").and_then(|m| {
-        let l = m
-            .get("ledger")
-            .and_then(|v| v.as_u64())
-            .and_then(|n| u32::try_from(n).ok())?;
-        let s = match m.get("seq") {
-            Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok())?,
-            None => {
-                if forward {
-                    0
-                } else {
-                    u32::MAX
+    let marker = match ws_req.get("marker") {
+        None => None,
+        Some(m) => {
+            let Some(obj) = m.as_object() else {
+                return Err("invalidParams");
+            };
+            let Some(l) = obj
+                .get("ledger")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+            else {
+                return Err("invalidParams");
+            };
+            let s = match obj.get("seq") {
+                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) => n,
+                    None => return Err("invalidParams"),
+                },
+                None => {
+                    if forward {
+                        0
+                    } else {
+                        u32::MAX
+                    }
                 }
-            }
-        };
-        Some((l, s))
-    });
-    ParsedAccountTxParams {
+            };
+            Some((l, s))
+        }
+    };
+    Ok(ParsedAccountTxParams {
         ledger_min,
         ledger_max,
         limit,
@@ -735,7 +778,7 @@ fn parse_account_tx_params(ws_req: &serde_json::Value) -> ParsedAccountTxParams 
         forward,
         api_version,
         marker,
-    }
+    })
 }
 
 fn extract_account_tx_hash(entry: &serde_json::Value) -> Option<&str> {
@@ -1577,7 +1620,20 @@ async fn proxy_rippled_rpc_inner(
                 }
             }
         } else if cmd == "account_tx" {
-            let p = parse_account_tx_params(ws_req);
+            let p = match parse_account_tx_params(ws_req) {
+                Ok(p) => p,
+                Err(code) => {
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "status": "error",
+                            "error": code,
+                            "error_message": "Invalid marker.",
+                        }),
+                        RpcBackend::Relay,
+                    );
+                }
+            };
             // Archived Lakehouse packs end at `open_pack_base - 1` (`max_archived_base + 999`);
             // the un-archived tail `[open_pack_base, tip_seq]` lives on the live hub.
             let open_pack_base = (tip_seq / 1000) * 1000;
@@ -1997,24 +2053,38 @@ async fn proxy_rippled_rpc_inner(
             {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
-                    let marker = ws_req.get("marker").and_then(|v| v.as_str());
+                    let marker = ws_req.get("marker");
                     let binary = ws_req
                         .get("binary")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    if let Ok(Some(res)) = lh
+                    match lh
                         .handle_ledger_data_rpc(seq, limit, marker, binary, tip_seq)
                         .await
                     {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
+                        Ok(Some(res)) => {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
+                        Err(e) if e == "invalidParams" => {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "error",
+                                    "error": "invalidParams",
+                                    "error_message": "Invalid marker.",
+                                }),
+                                RpcBackend::Relay,
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2493,7 +2563,20 @@ async fn proxy_rippled_rpc_inner(
                         // cover the full requested `account_tx` range.
                         if cmd == "account_tx" {
                             if let Some(lh) = &state.lakehouse {
-                                let p = parse_account_tx_params(ws_req);
+                                let p = match parse_account_tx_params(ws_req) {
+                                    Ok(p) => p,
+                                    Err(code) => {
+                                        return (
+                                            serde_json::json!({
+                                                "id": id,
+                                                "status": "error",
+                                                "error": code,
+                                                "error_message": "Invalid marker.",
+                                            }),
+                                            RpcBackend::Relay,
+                                        );
+                                    }
+                                };
                                 let hub_txs = result.get("transactions").and_then(|t| t.as_array());
                                 let hub_len = hub_txs.map_or(0, Vec::len);
                                 let hub_marker_none = result.get("marker").is_none();
@@ -2647,176 +2730,196 @@ async fn proxy_rippled_rpc_inner(
         }
     }
 
+    let hub_client_validation_error = hub_error_resp
+        .as_ref()
+        .is_some_and(is_client_validation_rpc_error);
+
     // 2) R2 Lakehouse fallback when live Bonneville hub doesn't hold an older ledger/tx/account_tx.
-    if let Some(lh) = &state.lakehouse {
-        match cmd {
-            "ledger" => {
-                if let Some(seq) = ws_req
-                    .get("ledger_index")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .and_then(|n| u32::try_from(n).ok())
-                {
-                    if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
-                    }
-                }
-            }
-            "tx" => {
-                if let Some(txh) = ws_req
-                    .get("transaction")
-                    .or_else(|| ws_req.get("tx_hash"))
-                    .and_then(|v| v.as_str())
-                {
-                    let min_l = ws_req
-                        .get("min_ledger")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|n| u32::try_from(n).ok());
-                    let max_l = ws_req
-                        .get("max_ledger")
-                        .or_else(|| ws_req.get("ledger_index"))
-                        .and_then(|v| v.as_u64())
-                        .and_then(|n| u32::try_from(n).ok());
-                    let binary = ws_req
-                        .get("binary")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let api_ver = parse_api_version(ws_req);
-                    if let Some(res) = lh
-                        .handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver)
-                        .await
-                    {
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
-                    }
-                }
-            }
-            "account_tx" => {
-                if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
-                    let p = parse_account_tx_params(ws_req);
-                    if let Ok(Some(res)) = lh
-                        .handle_account_tx_rpc(lakehouse::AccountTxQuery {
-                            account: acct,
-                            ledger_min: p.ledger_min,
-                            ledger_max: p.ledger_max,
-                            limit: p.limit,
-                            tip_seq,
-                            binary: p.binary,
-                            forward: p.forward,
-                            api_version: p.api_version,
-                            marker: p.marker,
+    if !hub_client_validation_error {
+        if let Some(lh) = &state.lakehouse {
+            match cmd {
+                "ledger" => {
+                    if let Some(seq) = ws_req
+                        .get("ledger_index")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                         })
-                        .await
+                        .and_then(|n| u32::try_from(n).ok())
                     {
-                        if is_singleflight_leader {
-                            if let Some(ref key) = hub_cache_key {
-                                store_hub_read_cache(
-                                    state,
-                                    key,
-                                    tip_seq,
+                        if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
+                    }
+                }
+                "tx" => {
+                    if let Some(txh) = ws_req
+                        .get("transaction")
+                        .or_else(|| ws_req.get("tx_hash"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let min_l = ws_req
+                            .get("min_ledger")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok());
+                        let max_l = ws_req
+                            .get("max_ledger")
+                            .or_else(|| ws_req.get("ledger_index"))
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok());
+                        let binary = ws_req
+                            .get("binary")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let api_ver = parse_api_version(ws_req);
+                        if let Some(res) = lh
+                            .handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver)
+                            .await
+                        {
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
+                    }
+                }
+                "account_tx" => {
+                    if let Some(acct) = ws_req.get("account").and_then(|v| v.as_str()) {
+                        let p = match parse_account_tx_params(ws_req) {
+                            Ok(p) => p,
+                            Err(code) => {
+                                return (
+                                    serde_json::json!({
+                                        "id": id,
+                                        "status": "error",
+                                        "error": code,
+                                        "error_message": "Invalid marker.",
+                                    }),
+                                    RpcBackend::Relay,
+                                );
+                            }
+                        };
+                        if let Ok(Some(res)) = lh
+                            .handle_account_tx_rpc(lakehouse::AccountTxQuery {
+                                account: acct,
+                                ledger_min: p.ledger_min,
+                                ledger_max: p.ledger_max,
+                                limit: p.limit,
+                                tip_seq,
+                                binary: p.binary,
+                                forward: p.forward,
+                                api_version: p.api_version,
+                                marker: p.marker,
+                            })
+                            .await
+                        {
+                            if is_singleflight_leader {
+                                if let Some(ref key) = hub_cache_key {
+                                    store_hub_read_cache(
+                                        state,
+                                        key,
+                                        tip_seq,
+                                        RpcBackend::Lakehouse,
+                                        &res,
+                                    )
+                                    .await;
+                                }
+                            }
+                            return (
+                                serde_json::json!({
+                                    "id": id,
+                                    "status": "success",
+                                    "type": "response",
+                                    "result": res,
+                                }),
+                                RpcBackend::Lakehouse,
+                            );
+                        }
+                    }
+                }
+                "account_info" => {
+                    let unsupported_lakehouse_flag = ws_req
+                        .get("signer_lists")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || ws_req
+                            .get("queue")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                    if !unsupported_lakehouse_flag {
+                        if let (Some(acct), Some(seq)) = (
+                            ws_req.get("account").and_then(|v| v.as_str()),
+                            ws_req
+                                .get("ledger_index")
+                                .and_then(|v| {
+                                    v.as_u64()
+                                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                })
+                                .and_then(|n| u32::try_from(n).ok()),
+                        ) {
+                            if let Ok(Some(res)) =
+                                lh.handle_account_info_rpc(acct, seq, tip_seq).await
+                            {
+                                return (
+                                    serde_json::json!({
+                                        "id": id,
+                                        "status": "success",
+                                        "type": "response",
+                                        "result": res,
+                                    }),
                                     RpcBackend::Lakehouse,
-                                    &res,
-                                )
-                                .await;
+                                );
                             }
                         }
-                        return (
-                            serde_json::json!({
-                                "id": id,
-                                "status": "success",
-                                "type": "response",
-                                "result": res,
-                            }),
-                            RpcBackend::Lakehouse,
-                        );
                     }
                 }
-            }
-            "account_info" => {
-                let unsupported_lakehouse_flag = ws_req
-                    .get("signer_lists")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    || ws_req
-                        .get("queue")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                if !unsupported_lakehouse_flag {
-                    if let (Some(acct), Some(seq)) = (
-                        ws_req.get("account").and_then(|v| v.as_str()),
-                        ws_req
-                            .get("ledger_index")
-                            .and_then(|v| {
-                                v.as_u64()
-                                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                            })
-                            .and_then(|n| u32::try_from(n).ok()),
-                    ) {
-                        if let Ok(Some(res)) = lh.handle_account_info_rpc(acct, seq, tip_seq).await
-                        {
-                            return (
-                                serde_json::json!({
-                                    "id": id,
-                                    "status": "success",
-                                    "type": "response",
-                                    "result": res,
-                                }),
-                                RpcBackend::Lakehouse,
-                            );
+                "account_lines" => {
+                    let unsupported_lakehouse_param =
+                        ws_req.get("marker").is_some() || ws_req.get("peer").is_some();
+                    if !unsupported_lakehouse_param {
+                        if let (Some(acct), Some(seq)) = (
+                            ws_req.get("account").and_then(|v| v.as_str()),
+                            ws_req
+                                .get("ledger_index")
+                                .and_then(|v| {
+                                    v.as_u64()
+                                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                })
+                                .and_then(|n| u32::try_from(n).ok()),
+                        ) {
+                            let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200)
+                                as usize;
+                            if let Ok(Some(res)) =
+                                lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await
+                            {
+                                return (
+                                    serde_json::json!({
+                                        "id": id,
+                                        "status": "success",
+                                        "type": "response",
+                                        "result": res,
+                                    }),
+                                    RpcBackend::Lakehouse,
+                                );
+                            }
                         }
                     }
                 }
+                _ => {}
             }
-            "account_lines" => {
-                let unsupported_lakehouse_param =
-                    ws_req.get("marker").is_some() || ws_req.get("peer").is_some();
-                if !unsupported_lakehouse_param {
-                    if let (Some(acct), Some(seq)) = (
-                        ws_req.get("account").and_then(|v| v.as_str()),
-                        ws_req
-                            .get("ledger_index")
-                            .and_then(|v| {
-                                v.as_u64()
-                                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                            })
-                            .and_then(|n| u32::try_from(n).ok()),
-                    ) {
-                        let limit =
-                            ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
-                        if let Ok(Some(res)) =
-                            lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await
-                        {
-                            return (
-                                serde_json::json!({
-                                    "id": id,
-                                    "status": "success",
-                                    "type": "response",
-                                    "result": res,
-                                }),
-                                RpcBackend::Lakehouse,
-                            );
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -3013,7 +3116,8 @@ mod tests {
         let p_default = parse_account_tx_params(&serde_json::json!({
             "command": "account_tx",
             "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
-        }));
+        }))
+        .unwrap();
         assert_eq!(p_default.ledger_min, None);
         assert_eq!(p_default.ledger_max, None);
         assert_eq!(p_default.limit, 20);
@@ -3031,7 +3135,8 @@ mod tests {
             "forward": true,
             "api_version": 2,
             "marker": { "ledger": 42_000_000 }
-        }));
+        }))
+        .unwrap();
         assert_eq!(p_sentinels.ledger_min, None);
         assert_eq!(p_sentinels.ledger_max, None);
         assert_eq!(p_sentinels.limit, 50);
@@ -3047,7 +3152,8 @@ mod tests {
             "ledger_index_max": 90_000_000,
             "forward": false,
             "marker": { "ledger": 88_000_000 }
-        }));
+        }))
+        .unwrap();
         assert_eq!(p_rev.ledger_min, Some(32_570));
         assert_eq!(p_rev.ledger_max, Some(90_000_000));
         assert_eq!(p_rev.marker, Some((88_000_000, u32::MAX)));
@@ -3056,10 +3162,54 @@ mod tests {
             "ledger_index_min": 0,
             "ledger_index_max": 50_000_000,
             "marker": { "ledger": 49_999_999, "seq": 7 }
-        }));
+        }))
+        .unwrap();
         assert_eq!(p_exact.ledger_min, None);
         assert_eq!(p_exact.ledger_max, Some(50_000_000));
         assert_eq!(p_exact.marker, Some((49_999_999, 7)));
+
+        // Malformed markers must return Err("invalidParams") rather than collapsing to None
+        for bad_marker in [
+            serde_json::json!("not-an-object"),
+            serde_json::json!(123),
+            serde_json::json!({}),
+            serde_json::json!({ "ledger": "not-a-number" }),
+            serde_json::json!({ "ledger": 50_000_000, "seq": "bad" }),
+            serde_json::json!({ "ledger": -1 }),
+            serde_json::json!(null),
+        ] {
+            let err = parse_account_tx_params(&serde_json::json!({
+                "marker": bad_marker
+            }))
+            .unwrap_err();
+            assert_eq!(
+                err, "invalidParams",
+                "expected invalidParams for {bad_marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_validation_rpc_error_classifier_blocks_lakehouse_fallthrough() {
+        for code in [
+            "invalidParams",
+            "actMalformed",
+            "lgrIdxMalformed",
+            "invalidLgrRange",
+            "badSyntax",
+            "malformedMarker",
+        ] {
+            assert!(
+                is_client_validation_rpc_error(&serde_json::json!({ "error": code })),
+                "{code} should be classified as client validation error"
+            );
+        }
+        for code in ["lgrNotFound", "txnNotFound", "actNotFound", "entryNotFound"] {
+            assert!(
+                !is_client_validation_rpc_error(&serde_json::json!({ "error": code })),
+                "{code} should still allow Lakehouse fallback"
+            );
+        }
     }
 
     #[test]

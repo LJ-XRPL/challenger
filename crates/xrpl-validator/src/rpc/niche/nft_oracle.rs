@@ -451,4 +451,3 @@ pub(super) fn nft_info(view: &OpenView, params: &Value) -> Result<Value, RpcErro
 
     Err(RpcError::object_not_found("NFT not found"))
 }
-

@@ -113,7 +113,9 @@ async fn node_fetches_signed_list_discovers_peer_and_bootstraps_published_hash()
     let handle = node.handle();
     let server_info = || async { handle.call_rpc("server_info", Value::Null).await.unwrap() };
     assert_eq!(server_info().await["info"]["server_state"], "syncing");
-    assert!(server_info().await["info"].get("validated_ledger").is_none());
+    assert!(server_info().await["info"]
+        .get("validated_ledger")
+        .is_none());
     assert!(!cfg.resolved_node_db_path.join("validated.dat").exists());
 
     timeout(Duration::from_secs(8), publisher)

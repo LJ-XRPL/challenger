@@ -12,8 +12,8 @@ use xrpl_overlay::PeerId;
 use xrpl_shamap::LedgerHeader;
 
 use crate::error::{RpcError, ValidatorError};
-use crate::rpc::history::{self as history_rpc, AccountJsonCache, RecentTxCache};
 use crate::ledger_store::LedgerManager;
+use crate::rpc::history::{self as history_rpc, AccountJsonCache, RecentTxCache};
 use crate::rpc::RpcRuntimeMetrics;
 use crate::telemetry::TelemetrySnapshot;
 

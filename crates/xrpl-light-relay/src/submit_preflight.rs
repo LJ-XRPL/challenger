@@ -5,13 +5,14 @@
 //! `--submit-rpc` hub), returning structured XRPL-compatible `engine_result`
 //! codes on rejection.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde_json::Value;
 use xrpl_codec::field::sf;
-use xrpl_codec::sign::verify_transaction_signature;
+use xrpl_codec::sign::{verify_multisigner, verify_transaction_signature};
 use xrpl_codec::{STAmount, STObject, TransactionType};
-use xrpl_crypto::{AccountId, Hash256};
+use xrpl_crypto::{AccountId, Hash256, PublicKey};
 use xrpl_overlay::messages::{TMTransaction, TransactionStatus};
 
 /// Maximum accepted raw `tx_blob` size in bytes (matches relay limit).
@@ -240,11 +241,96 @@ pub fn decode_and_validate_static(tx_blob_hex: &str) -> Result<DecodedTx, Prefli
             }
         }
     } else if let Some(signers) = tx_obj.get_array(&sf::SIGNERS) {
+        const MAX_MULTI_SIGNERS: usize = 32;
+        match tx_obj.get_vl(&sf::SIGNING_PUB_KEY) {
+            Some([]) => {}
+            Some(_) => {
+                return Err(PreflightRejection::tem_bad_signature(
+                    "Malformed: Multi-sign transaction must have empty SigningPubKey.",
+                    Some(tx_hash),
+                ));
+            }
+            None => {
+                return Err(PreflightRejection::tem_bad_signature(
+                    "Malformed: Multi-sign transaction missing SigningPubKey.",
+                    Some(tx_hash),
+                ));
+            }
+        }
         if signers.is_empty() {
             return Err(PreflightRejection::tem_bad_signature(
                 "Malformed: Multi-sign transaction has empty Signers array.",
                 Some(tx_hash),
             ));
+        }
+        if signers.len() > MAX_MULTI_SIGNERS {
+            return Err(PreflightRejection::tem_bad_signature(
+                format!("Malformed: Multi-sign transaction exceeds maximum of {MAX_MULTI_SIGNERS} signers."),
+                Some(tx_hash),
+            ));
+        }
+        let mut seen_signers = HashSet::with_capacity(signers.len());
+        for (idx, (wrapper, signer)) in signers.iter().enumerate() {
+            if *wrapper != sf::SIGNER {
+                return Err(PreflightRejection::tem_bad_signature(
+                    format!("Malformed: Signers[{idx}] is not a Signer object."),
+                    Some(tx_hash),
+                ));
+            }
+            let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
+                return Err(PreflightRejection::tem_bad_signature(
+                    format!("Malformed: Signers[{idx}] missing Account."),
+                    Some(tx_hash),
+                ));
+            };
+            if !seen_signers.insert(signer_acct) {
+                return Err(PreflightRejection::tem_bad_signature(
+                    format!(
+                        "Malformed: Duplicate signer account {} in Signers array.",
+                        signer_acct.to_base58()
+                    ),
+                    Some(tx_hash),
+                ));
+            }
+            let Some(pk_bytes) = signer.get_vl(&sf::SIGNING_PUB_KEY) else {
+                return Err(PreflightRejection::tem_bad_signature(
+                    format!("Malformed: Signers[{idx}] missing SigningPubKey."),
+                    Some(tx_hash),
+                ));
+            };
+            if pk_bytes.len() != 33 {
+                return Err(PreflightRejection::tem_bad_signature(
+                    format!("Malformed: Signers[{idx}] has invalid SigningPubKey length."),
+                    Some(tx_hash),
+                ));
+            }
+            let Ok(pk) = PublicKey::from_slice(pk_bytes) else {
+                return Err(PreflightRejection::tem_bad_signature(
+                    format!("Malformed: Signers[{idx}] has invalid SigningPubKey."),
+                    Some(tx_hash),
+                ));
+            };
+            let Some(sig_bytes) = signer.get_vl(&sf::TXN_SIGNATURE) else {
+                return Err(PreflightRejection::tem_bad_signature(
+                    format!("Malformed: Signers[{idx}] missing TxnSignature."),
+                    Some(tx_hash),
+                ));
+            };
+            if sig_bytes.is_empty() || sig_bytes.len() > 72 {
+                return Err(PreflightRejection::tem_bad_signature(
+                    format!("Malformed: Signers[{idx}] has invalid TxnSignature length."),
+                    Some(tx_hash),
+                ));
+            }
+            match verify_multisigner(&tx_obj, &signer_acct, &pk, sig_bytes) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    return Err(PreflightRejection::tem_bad_signature(
+                        format!("Malformed: Signers[{idx}] has bad multi-signature."),
+                        Some(tx_hash),
+                    ));
+                }
+            }
         }
     } else {
         return Err(PreflightRejection::tem_bad_signature(
@@ -655,8 +741,8 @@ mod tests {
     }
 
     #[test]
-    fn multisig_with_non_empty_signers_passes_and_empty_signers_rejected() {
-        let (pk, _) = derive_test_keypair("preflight-multisig", KeyType::Ed25519);
+    fn multisig_verifies_signatures_and_rejects_forged_or_empty_signers() {
+        let (pk, sk) = derive_test_keypair("preflight-multisig", KeyType::Ed25519);
         let src = AccountId::from_public_key(pk.as_bytes());
 
         // Empty Signers -> rejected
@@ -676,18 +762,33 @@ mod tests {
         let err = decode_and_validate_static(&blob_empty).unwrap_err();
         assert_eq!(err.engine_result, "temBAD_SIGNATURE");
 
-        // Non-empty Signers -> accepted by edge static check
-        let mut signer_inner = STObject::new();
-        signer_inner.set_account(sf::ACCOUNT, src).unwrap();
-        signer_inner
+        // Dummy/forged Signers -> rejected
+        let mut forged_signer = STObject::new();
+        forged_signer.set_account(sf::ACCOUNT, src).unwrap();
+        forged_signer
             .set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
             .unwrap();
-        signer_inner
+        forged_signer
             .set_vl(sf::TXN_SIGNATURE, vec![0xAA; 64])
             .unwrap();
-        let mut signers = STArray::new();
-        signers.push(sf::SIGNER, signer_inner).unwrap();
+        let mut forged_signers = STArray::new();
+        forged_signers.push(sf::SIGNER, forged_signer).unwrap();
 
+        let mut tx_forged = STObject::new();
+        tx_forged
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
+        tx_forged.set_account(sf::ACCOUNT, src).unwrap();
+        tx_forged
+            .set_amount(sf::FEE, STAmount::xrp(24).unwrap())
+            .unwrap();
+        tx_forged.set_vl(sf::SIGNING_PUB_KEY, Vec::new()).unwrap();
+        tx_forged.set_array(sf::SIGNERS, forged_signers).unwrap();
+        let blob_forged = hex::encode_upper(serialize(&tx_forged).unwrap());
+        let err = decode_and_validate_static(&blob_forged).unwrap_err();
+        assert_eq!(err.engine_result, "temBAD_SIGNATURE");
+
+        // Valid cryptographically signed multi-sig -> accepted
         let mut tx_multi = STObject::new();
         tx_multi
             .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
@@ -697,6 +798,17 @@ mod tests {
             .set_amount(sf::FEE, STAmount::xrp(24).unwrap())
             .unwrap();
         tx_multi.set_vl(sf::SIGNING_PUB_KEY, Vec::new()).unwrap();
+        let sig = xrpl_codec::sign::multisign_transaction(&tx_multi, &src, &pk, &sk).unwrap();
+        let mut signer_inner = STObject::new();
+        signer_inner.set_account(sf::ACCOUNT, src).unwrap();
+        signer_inner
+            .set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        signer_inner
+            .set_vl(sf::TXN_SIGNATURE, sig.into_bytes())
+            .unwrap();
+        let mut signers = STArray::new();
+        signers.push(sf::SIGNER, signer_inner).unwrap();
         tx_multi.set_array(sf::SIGNERS, signers).unwrap();
         let blob_multi = hex::encode_upper(serialize(&tx_multi).unwrap());
         assert!(decode_and_validate_static(&blob_multi).is_ok());

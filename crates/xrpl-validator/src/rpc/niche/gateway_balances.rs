@@ -60,7 +60,10 @@ impl GatewayLineContribution {
 #[derive(Clone, Copy, Debug)]
 enum CachedGatewayItem {
     Line(ExactGatewayLineContribution),
-    Locked { currency: Currency, amount: STAmount },
+    Locked {
+        currency: Currency,
+        amount: STAmount,
+    },
 }
 
 fn add_clamped_amount(map: &mut BTreeMap<Currency, STAmount>, currency: Currency, delta: STAmount) {
@@ -918,12 +921,8 @@ fn fast_parse_ripple_line(raw: &[u8]) -> Option<Option<ParsedRippleLine>> {
                     return None;
                 }
                 if field_code == sf::FLAGS.field_code {
-                    flags = u32::from_be_bytes([
-                        raw[pos],
-                        raw[pos + 1],
-                        raw[pos + 2],
-                        raw[pos + 3],
-                    ]);
+                    flags =
+                        u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
                 }
                 pos = end;
             }
@@ -1571,4 +1570,3 @@ mod tests {
         assert_eq!(res_h1["locked"]["USD"], "42.5");
     }
 }
-

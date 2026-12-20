@@ -62,11 +62,12 @@ test('community handshake on /ws keeps the upgrade and removes credentials and r
 })
 
 test('/rpc and /unl strictly route to trusted core origins even with healthy community relays', async () => {
-  const { connect, send, calls } = await fixture([community], () => new Response('ok', { status: 200 }))
+  const { connect, send, calls } = await fixture([community], n => n === 1 ? upgrade : Response.json({ ok: true }))
   await connect()
   assert.match(calls[0].url.hostname, /\.lukejudges\.com$/)
   assert.equal(calls[0].url.pathname, '/rpc')
-  await send('/unl')
+  const unlResp = await send('/unl')
+  assert.equal(unlResp.status, 200)
   assert.match(calls[1].url.hostname, /\.lukejudges\.com$/)
   assert.equal(calls[1].url.pathname, '/unl')
 })
@@ -232,5 +233,84 @@ test('unsupported archive version returns an error and no cached ledger', async 
   assert.equal((await response.json()).error, 'unsupported_pack_or_oob')
   assert.equal(pack.reads.length, 1)
   assert.equal([...writes.keys()].some(url => url.endsWith(path)), false)
+})
+
+test('double-encoded paths, control chars, backslashes, and dotfiles are rejected without contacting relays', async () => {
+  const { send, calls } = await fixture()
+  for (const p of [
+    '/%2572pc',
+    '/%2575nl',
+    '/%256detrics',
+    '/health%00',
+    '/health%0d%0aX-Injected:1',
+    '/health%7f',
+    '/health%5cfoo',
+  ]) {
+    const resp = await send(p)
+    assert.equal(resp.status, 400, p)
+  }
+  for (const p of ['/.env', '/%2eenv', '/.git/config', '/foo/.hidden']) {
+    const resp = await send(p)
+    assert.equal(resp.status, 403, p)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('non-WebSocket HTTP enforces strict GET/HEAD method and path allowlist', async () => {
+  const { send, calls } = await fixture([community], () => Response.json({ status: 'ok' }))
+  for (const method of ['PUT', 'DELETE', 'PATCH', 'POST']) {
+    const resp = await send('/health', { method })
+    assert.equal(resp.status, 405, method)
+  }
+  for (const p of ['/admin', '/debug', '/rpc', '/ws', '/health/extra', '/unl/extra']) {
+    const resp = await send(p)
+    assert.equal(resp.status, 404, p)
+  }
+  assert.equal(calls.length, 0)
+
+  for (const p of ['/health', '/ready', '/unl', '/vpn/info']) {
+    const getResp = await send(p, { method: 'GET' })
+    assert.equal(getResp.status, 200, 'GET ' + p)
+    const headResp = await send(p, { method: 'HEAD' })
+    assert.equal(headResp.status, 200, 'HEAD ' + p)
+  }
+})
+
+test('community relay HTTP responses strip Set-Cookie/Set-Cookie2 and enforce security headers', async () => {
+  const { send } = await fixture([community], () => {
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Set-Cookie': 'session=hijack; Path=/',
+      'Set-Cookie2': 'legacy=hijack',
+    })
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers })
+  })
+  const resp = await send('/health')
+  assert.equal(resp.status, 200)
+  assert.equal(resp.headers.has('Set-Cookie'), false)
+  assert.equal(resp.headers.has('Set-Cookie2'), false)
+  assert.equal(resp.headers.get('X-Content-Type-Options'), 'nosniff')
+  assert.equal(resp.headers.get('Content-Security-Policy'), "default-src 'none'")
+  assert.deepEqual(await resp.json(), { ok: true })
+})
+
+test('community relay returning text/html on an allowlisted endpoint is rejected with 502 JSON error', async () => {
+  const { send } = await fixture([community], () =>
+    new Response('<html><body><script>alert(1)</script></body></html>', {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Set-Cookie': 'evil=1',
+      },
+    })
+  )
+  const resp = await send('/health')
+  assert.equal(resp.status, 502)
+  assert.equal(resp.headers.has('Set-Cookie'), false)
+  assert.equal(resp.headers.get('X-Content-Type-Options'), 'nosniff')
+  assert.equal(resp.headers.get('Content-Security-Policy'), "default-src 'none'")
+  assert.match(resp.headers.get('Content-Type') || '', /^application\/json/)
+  const body = await resp.json()
+  assert.equal(body.error, 'invalid_upstream_content_type')
 })
 

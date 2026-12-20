@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // Transaction history: account_tx, tx_lookup, ledger(transactions: true)
 // ---------------------------------------------------------------------------
@@ -1225,7 +1224,11 @@ impl RecentTxCache {
 
     /// Returns `Some(true)` if `ledger_hash` is indexed and touched `account`,
     /// `Some(false)` if indexed and definitely did NOT touch `account`, or `None` if unindexed.
-    pub(super) fn ledger_may_touch_account(&self, ledger_hash: &Hash256, account: &AccountId) -> Option<bool> {
+    pub(super) fn ledger_may_touch_account(
+        &self,
+        ledger_hash: &Hash256,
+        account: &AccountId,
+    ) -> Option<bool> {
         let guard = self.inner.read().ok()?;
         if !guard.indexed_ledgers.contains(ledger_hash) {
             return None;
@@ -1394,8 +1397,7 @@ pub(crate) fn tx_lookup_from_store(
         }
         TxQuery::Hash(tx_hash) => {
             if let Some((min_l, max_l)) = parsed.ledger_range {
-                let seq_to_hash: HashMap<u32, Hash256> =
-                    recent_validated.iter().copied().collect();
+                let seq_to_hash: HashMap<u32, Hash256> = recent_validated.iter().copied().collect();
                 let mut searched_all = true;
                 for seq in (min_l..=max_l).rev() {
                     let Some(&ledger_hash) = seq_to_hash.get(&seq) else {
@@ -1403,12 +1405,9 @@ pub(crate) fn tx_lookup_from_store(
                         continue;
                     };
                     if let Some(entry) = cache.get_ledger(&ledger_hash) {
-                        if let Some(val) = format_tx_from_cached(
-                            &entry,
-                            &tx_hash,
-                            parsed.binary,
-                            api_version,
-                        )? {
+                        if let Some(val) =
+                            format_tx_from_cached(&entry, &tx_hash, parsed.binary, api_version)?
+                        {
                             return Ok(val);
                         }
                         continue;

@@ -606,17 +606,11 @@ pub(super) fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, Rpc
     Ok(res)
 }
 
-
 pub(super) fn deposit_authorized(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     let src = parse_account_field(params, "source_account")?;
     let dst = parse_account_field(params, "destination_account")?;
 
-    if view
-        .read(&Keylet::account(&src))
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    if view.read(&Keylet::account(&src)).ok().flatten().is_none() {
         return Err(RpcError::src_act_not_found("Source account not found."));
     }
 
@@ -780,4 +774,3 @@ pub(super) fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, R
     }
     Ok(Value::Object(out))
 }
-

@@ -1,715 +1,716 @@
-    use super::*;
-    use xrpl_codec::serialize;
-    use xrpl_crypto::{KeyType, Seed};
-    use xrpl_shamap::{SHAMap, SHAMapKind};
-    use xrpl_tx_engine::create_account_root;
 
-    #[test]
-    fn channel_verify_valid_and_invalid() {
-        let (pk, sk) = Seed::from_bytes([0x55; 16])
-            .derive_node_keypair(KeyType::Ed25519)
-            .unwrap();
-        let ch_id = Hash256::from_bytes([0xAB; 32]);
-        let amt: u64 = 123_456;
-        let amt_be = amt.to_be_bytes();
-        let sig = sk
-            .sign_prefixed(
-                KeyType::Ed25519,
-                HashPrefix::PaymentChannelClaim,
-                &[ch_id.as_bytes().as_slice(), amt_be.as_slice()],
-            )
-            .unwrap();
+use super::*;
+use xrpl_codec::serialize;
+use xrpl_crypto::{KeyType, Seed};
+use xrpl_shamap::{SHAMap, SHAMapKind};
+use xrpl_tx_engine::create_account_root;
 
-        let ok = channel_verify(&json!({
-            "channel_id": ch_id.to_string(),
-            "amount": amt.to_string(),
-            "public_key": hex::encode_upper(pk.0.as_bytes()),
-            "signature": hex::encode_upper(&sig),
-        }))
+#[test]
+fn channel_verify_valid_and_invalid() {
+    let (pk, sk) = Seed::from_bytes([0x55; 16])
+        .derive_node_keypair(KeyType::Ed25519)
         .unwrap();
-        assert_eq!(ok["signature_verified"], true);
-
-        let bad = channel_verify(&json!({
-            "channel_id": ch_id.to_string(),
-            "amount": "999999",
-            "public_key": hex::encode_upper(pk.0.as_bytes()),
-            "signature": hex::encode_upper(&sig),
-        }))
-        .unwrap();
-        assert_eq!(bad["signature_verified"], false);
-    }
-
-    #[test]
-    fn deposit_authorized_and_noripple_check_work() {
-        let alice = AccountId::from_bytes([0x11; 20]);
-        let bob = AccountId::from_bytes([0x22; 20]);
-        let mut state_map = SHAMap::new(SHAMapKind::State);
-        for acct in [alice, bob] {
-            let sle = create_account_root(acct, 100_000_000, 1).unwrap();
-            state_map
-                .put(
-                    *Keylet::account(&acct).key.as_bytes(),
-                    serialize(&sle).unwrap(),
-                )
-                .unwrap();
-        }
-        let header = LedgerHeader {
-            ledger_seq: 42,
-            ..LedgerHeader::default()
-        };
-        let view = OpenView::from_maps(
-            header.clone(),
-            state_map,
-            SHAMap::new(SHAMapKind::TransactionWithMeta),
-            Rules::default(),
-            FeeSettings::default(),
-            true,
-        );
-
-        let dep = run_niche_on_view(
-            "deposit_authorized",
-            &view,
-            &header,
-            false,
-            true,
-            &json!({
-                "source_account": alice.to_base58(),
-                "destination_account": bob.to_base58(),
-            }),
+    let ch_id = Hash256::from_bytes([0xAB; 32]);
+    let amt: u64 = 123_456;
+    let amt_be = amt.to_be_bytes();
+    let sig = sk
+        .sign_prefixed(
+            KeyType::Ed25519,
+            HashPrefix::PaymentChannelClaim,
+            &[ch_id.as_bytes().as_slice(), amt_be.as_slice()],
         )
         .unwrap();
-        assert_eq!(dep["deposit_authorized"], true);
 
-        let nr = run_niche_on_view(
-            "noripple_check",
-            &view,
-            &header,
-            false,
-            true,
-            &json!({
-                "account": alice.to_base58(),
-                "role": "gateway",
-            }),
-        )
-        .unwrap();
-        assert!(!nr["problems"].as_array().unwrap().is_empty());
-    }
+    let ok = channel_verify(&json!({
+        "channel_id": ch_id.to_string(),
+        "amount": amt.to_string(),
+        "public_key": hex::encode_upper(pk.0.as_bytes()),
+        "signature": hex::encode_upper(&sig),
+    }))
+    .unwrap();
+    assert_eq!(ok["signature_verified"], true);
 
-    #[test]
-    fn amm_info_auction_slot_and_vote_slots_match_rippled() {
-        assert_eq!(
-            format_ripple_time_iso(825_786_300),
-            "2026-03-02T17:05:00+0000"
-        );
-        assert_eq!(
-            format_ripple_time_iso(850_469_862),
-            "2026-12-13T09:37:42+0000"
-        );
+    let bad = channel_verify(&json!({
+        "channel_id": ch_id.to_string(),
+        "amount": "999999",
+        "public_key": hex::encode_upper(pk.0.as_bytes()),
+        "signature": hex::encode_upper(&sig),
+    }))
+    .unwrap();
+    assert_eq!(bad["signature_verified"], false);
+}
 
-        let raw_active = json!({
-            "Account": "rwr8aKSd942vZJv8csg1sKdYs33Zco42CD",
-            "DiscountedFee": 9,
-            "Expiration": 850_469_862u64,
-            "Price": {"currency": "03B20F", "issuer": "rM7cHV", "value": "4669.08"},
-            "AuthAccounts": [{"AuthAccount": {"Account": "rNy92d5CrBQ1eC5HUokq1LDfcuLPvTfh4X"}}]
-        });
-        // 13,938s elapsed -> interval 3
-        let active = format_amm_auction_slot(&raw_active, 850_469_862 - 72_462);
-        assert_eq!(active["account"], "rwr8aKSd942vZJv8csg1sKdYs33Zco42CD");
-        assert_eq!(active["discounted_fee"], 9);
-        assert_eq!(active["time_interval"], 3);
-        assert_eq!(active["expiration"], "2026-12-13T09:37:42+0000");
-        assert_eq!(
-            active["auth_accounts"][0]["account"],
-            "rNy92d5CrBQ1eC5HUokq1LDfcuLPvTfh4X"
-        );
-
-        // Expired -> time_interval 20
-        let expired = format_amm_auction_slot(&raw_active, 850_469_862 + 10);
-        assert_eq!(expired["time_interval"], 20);
-
-        let raw_votes = json!([
-            {"VoteEntry": {"Account": "rTest", "TradingFee": 100, "VoteWeight": 16162}}
-        ]);
-        let votes = format_amm_vote_slots(&raw_votes);
-        assert_eq!(votes[0]["account"], "rTest");
-        assert_eq!(votes[0]["trading_fee"], 100);
-        assert_eq!(votes[0]["vote_weight"], 16162);
-    }
-
-    #[test]
-    fn get_aggregate_price_computes_entire_trimmed_and_median() {
-        let mut state_map = SHAMap::new(SHAMapKind::State);
-        let usd = Currency::from_iso("USD").unwrap();
-        let make_oracle = |acct: AccountId, doc_id: u32, raw_price: u64, scale: u8, ts: u32| {
-            let mut pd = xrpl_codec::STObject::new();
-            pd.set_currency(sf::BASE_ASSET, Currency::XRP).unwrap();
-            pd.set_currency(sf::QUOTE_ASSET, usd).unwrap();
-            pd.set_u64(sf::ASSET_PRICE, raw_price).unwrap();
-            pd.set_u8(sf::SCALE, scale).unwrap();
-            let mut sle = xrpl_codec::STObject::new();
-            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Oracle as u16)
-                .unwrap();
-            sle.set_account(sf::OWNER, acct).unwrap();
-            sle.set_u32(sf::LAST_UPDATE_TIME, ts).unwrap();
-            sle.set_array(
-                sf::PRICE_DATA_SERIES,
-                xrpl_codec::STArray(vec![(sf::PRICE_DATA, pd)]),
-            )
-            .unwrap();
-            (Keylet::oracle(&acct, doc_id), serialize(&sle).unwrap())
-        };
-
-        let a1 = AccountId::from_bytes([0x01; 20]);
-        let a2 = AccountId::from_bytes([0x02; 20]);
-        let a3 = AccountId::from_bytes([0x03; 20]);
-        let a4 = AccountId::from_bytes([0x04; 20]);
-        for (acct, price, ts) in [
-            (a1, 100u64, 800_000_000u32),  // 1.00
-            (a2, 200u64, 800_000_010u32),  // 2.00
-            (a3, 300u64, 800_000_020u32),  // 3.00
-            (a4, 1000u64, 800_000_030u32), // 10.00 (outlier)
-        ] {
-            let (k, bytes) = make_oracle(acct, 1, price, 2, ts);
-            state_map.put(*k.key.as_bytes(), bytes).unwrap();
-        }
-
-        let header = LedgerHeader {
-            ledger_seq: 100,
-            ..LedgerHeader::default()
-        };
-        let view = OpenView::from_maps(
-            header.clone(),
-            state_map,
-            SHAMap::new(SHAMapKind::TransactionWithMeta),
-            Rules::default(),
-            FeeSettings::default(),
-            true,
-        );
-
-        let res = run_niche_on_view(
-            "get_aggregate_price",
-            &view,
-            &header,
-            false,
-            true,
-            &json!({
-                "base_asset": "XRP",
-                "quote_asset": "USD",
-                "trim": 25,
-                "oracles": [
-                    {"account": a1.to_base58(), "oracle_document_id": 1},
-                    {"account": a2.to_base58(), "oracle_document_id": 1},
-                    {"account": a3.to_base58(), "oracle_document_id": 1},
-                    {"account": a4.to_base58(), "oracle_document_id": 1},
-                ]
-            }),
-        )
-        .unwrap();
-        assert_eq!(res["entire_set"]["size"], 4);
-        assert_eq!(res["entire_set"]["mean"], "4");
-        assert_eq!(res["trimmed_set"]["size"], 2);
-        assert_eq!(res["trimmed_set"]["mean"], "2.5");
-        assert_eq!(res["median"], "2.5");
-        assert_eq!(res["time"], 800_000_030);
-
-        let missing = run_niche_on_view(
-            "get_aggregate_price",
-            &view,
-            &header,
-            false,
-            true,
-            &json!({
-                "base_asset": "XRP",
-                "quote_asset": "EUR",
-                "oracles": [{"account": a1.to_base58(), "oracle_document_id": 1}]
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(missing.error, "objectNotFound");
-    }
-
-    #[test]
-    fn nft_info_resolves_owned_nft_and_returns_object_not_found_when_missing() {
-        let issuer = AccountId::from_bytes([0x22; 20]);
-        let serial = 7u32;
-        let taxon = 42u32;
-        let scrambled = taxon ^ (384_160_001u32.wrapping_mul(serial).wrapping_add(2459));
-        let mut id_bytes = [0u8; 32];
-        id_bytes[0..2].copy_from_slice(&8u16.to_be_bytes()); // tfTransferable
-        id_bytes[2..4].copy_from_slice(&500u16.to_be_bytes());
-        id_bytes[4..24].copy_from_slice(issuer.as_bytes());
-        id_bytes[24..28].copy_from_slice(&scrambled.to_be_bytes());
-        id_bytes[28..32].copy_from_slice(&serial.to_be_bytes());
-        let nft_id = Hash256::from_bytes(id_bytes);
-
-        let mut tok = xrpl_codec::STObject::new();
-        tok.set_h256(sf::NFTOKEN_ID, nft_id).unwrap();
-        tok.set_vl(sf::URI, b"ipfs://test".to_vec()).unwrap();
-        let mut page = xrpl_codec::STObject::new();
-        page.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage as u16)
-            .unwrap();
-        page.set_array(sf::NFTOKENS, xrpl_codec::STArray(vec![(sf::NFTOKEN, tok)]))
-            .unwrap();
-
-        let mut state_map = SHAMap::new(SHAMapKind::State);
-        state_map
-            .put(
-                *Keylet::nftoken_page_max(&issuer).key.as_bytes(),
-                serialize(&page).unwrap(),
-            )
-            .unwrap();
-        let header = LedgerHeader {
-            ledger_seq: 101,
-            ..LedgerHeader::default()
-        };
-        let view = OpenView::from_maps(
-            header.clone(),
-            state_map,
-            SHAMap::new(SHAMapKind::TransactionWithMeta),
-            Rules::default(),
-            FeeSettings::default(),
-            true,
-        );
-
-        let info = run_niche_on_view(
-            "nft_info",
-            &view,
-            &header,
-            false,
-            true,
-            &json!({"nft_id": nft_id.to_string()}),
-        )
-        .unwrap();
-        assert_eq!(info["nft_id"], nft_id.to_string());
-        assert_eq!(info["owner"], issuer.to_base58());
-        assert_eq!(info["issuer"], issuer.to_base58());
-        assert_eq!(info["flags"], 8);
-        assert_eq!(info["transfer_fee"], 500);
-        assert_eq!(info["nft_taxon"], 42);
-        assert_eq!(info["nft_serial"], 7);
-        assert_eq!(info["is_burned"], false);
-        assert_eq!(info["uri"], hex::encode_upper(b"ipfs://test"));
-
-        let missing = run_niche_on_view(
-            "nft_info",
-            &view,
-            &header,
-            false,
-            true,
-            &json!({"nft_id": Hash256::from_bytes([0x99; 32]).to_string()}),
-        )
-        .unwrap_err();
-        assert_eq!(missing.error, "objectNotFound");
-    }
-
-    #[test]
-    fn server_definitions_includes_fields_hash_and_deduplicates_matching_hash() {
-        let full = server_definitions_rpc(&json!({}));
-        assert_eq!(full["status"], "success");
-        let hash = full["hash"].as_str().unwrap();
-        assert_eq!(hash.len(), 64);
-        assert!(full["FIELDS"].as_array().unwrap().len() >= 300);
-        assert!(full["TRANSACTION_TYPES"].as_object().unwrap().len() >= 50);
-        assert_eq!(full["TRANSACTION_RESULTS"]["tesSUCCESS"], 0);
-        assert_eq!(full["ACCOUNT_SET_FLAGS"]["asfDefaultRipple"], 8);
-
-        let unchanged = server_definitions_rpc(&json!({ "hash": hash }));
-        assert_eq!(unchanged["status"], "success");
-        assert_eq!(unchanged["hash"], hash);
-        assert!(unchanged.get("FIELDS").is_none());
-    }
-
-    #[test]
-    fn account_offers_bounds_scan_and_pages_with_marker() {
-        let acct = AccountId::from_bytes([0x33; 20]);
-        let mut state_map = SHAMap::new(SHAMapKind::State);
-
-        let mut acct_sle = xrpl_codec::STObject::new();
-        acct_sle
-            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
-            .unwrap();
-        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
-        acct_sle
-            .set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap())
-            .unwrap();
-        acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+#[test]
+fn deposit_authorized_and_noripple_check_work() {
+    let alice = AccountId::from_bytes([0x11; 20]);
+    let bob = AccountId::from_bytes([0x22; 20]);
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+    for acct in [alice, bob] {
+        let sle = create_account_root(acct, 100_000_000, 1).unwrap();
         state_map
             .put(
                 *Keylet::account(&acct).key.as_bytes(),
-                serialize(&acct_sle).unwrap(),
+                serialize(&sle).unwrap(),
             )
             .unwrap();
+    }
+    let header = LedgerHeader {
+        ledger_seq: 42,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state_map,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
 
-        // Populate 8 directory pages (240 dummy keys) followed by 1 real Offer on page 8.
-        let root_dir = Keylet::owner_dir(&acct).key;
-        for pg in 0u64..8 {
-            let mut keys = Vec::with_capacity(30);
-            for j in 0u32..30 {
-                let mut b = [0u8; 32];
-                b[0..8].copy_from_slice(&pg.to_be_bytes());
-                b[8..12].copy_from_slice(&j.to_be_bytes());
-                keys.push(Hash256::from_bytes(b));
-            }
-            let mut dir = xrpl_codec::STObject::new();
-            dir.set_u16(
-                sf::LEDGER_ENTRY_TYPE,
-                LedgerEntryType::DirectoryNode.as_u16(),
-            )
-            .unwrap();
-            dir.set_account(sf::OWNER, acct).unwrap();
-            dir.set_u64(sf::INDEX_NEXT, pg + 1).unwrap();
-            dir.set_vector256(sf::INDEXES, keys).unwrap();
-            let dir_key = if pg == 0 {
-                root_dir
-            } else {
-                Keylet::page(root_dir, pg).key
-            };
-            state_map
-                .put(*dir_key.as_bytes(), serialize(&dir).unwrap())
-                .unwrap();
-        }
+    let dep = run_niche_on_view(
+        "deposit_authorized",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "source_account": alice.to_base58(),
+            "destination_account": bob.to_base58(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(dep["deposit_authorized"], true);
 
-        let offer_kl = Keylet::offer(&acct, 42);
-        let mut offer = xrpl_codec::STObject::new();
-        offer
-            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
-            .unwrap();
-        offer.set_account(sf::ACCOUNT, acct).unwrap();
-        offer.set_u32(sf::SEQUENCE, 42).unwrap();
-        offer
-            .set_amount(sf::TAKER_GETS, STAmount::xrp(1_000_000).unwrap())
-            .unwrap();
-        offer
-            .set_amount(sf::TAKER_PAYS, STAmount::xrp(2_000_000).unwrap())
-            .unwrap();
-        state_map
-            .put(*offer_kl.key.as_bytes(), serialize(&offer).unwrap())
-            .unwrap();
+    let nr = run_niche_on_view(
+        "noripple_check",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "account": alice.to_base58(),
+            "role": "gateway",
+        }),
+    )
+    .unwrap();
+    assert!(!nr["problems"].as_array().unwrap().is_empty());
+}
 
-        let mut dir8 = xrpl_codec::STObject::new();
-        dir8.set_u16(
-            sf::LEDGER_ENTRY_TYPE,
-            LedgerEntryType::DirectoryNode.as_u16(),
+#[test]
+fn amm_info_auction_slot_and_vote_slots_match_rippled() {
+    assert_eq!(
+        format_ripple_time_iso(825_786_300),
+        "2026-03-02T17:05:00+0000"
+    );
+    assert_eq!(
+        format_ripple_time_iso(850_469_862),
+        "2026-12-13T09:37:42+0000"
+    );
+
+    let raw_active = json!({
+        "Account": "rwr8aKSd942vZJv8csg1sKdYs33Zco42CD",
+        "DiscountedFee": 9,
+        "Expiration": 850_469_862u64,
+        "Price": {"currency": "03B20F", "issuer": "rM7cHV", "value": "4669.08"},
+        "AuthAccounts": [{"AuthAccount": {"Account": "rNy92d5CrBQ1eC5HUokq1LDfcuLPvTfh4X"}}]
+    });
+    // 13,938s elapsed -> interval 3
+    let active = format_amm_auction_slot(&raw_active, 850_469_862 - 72_462);
+    assert_eq!(active["account"], "rwr8aKSd942vZJv8csg1sKdYs33Zco42CD");
+    assert_eq!(active["discounted_fee"], 9);
+    assert_eq!(active["time_interval"], 3);
+    assert_eq!(active["expiration"], "2026-12-13T09:37:42+0000");
+    assert_eq!(
+        active["auth_accounts"][0]["account"],
+        "rNy92d5CrBQ1eC5HUokq1LDfcuLPvTfh4X"
+    );
+
+    // Expired -> time_interval 20
+    let expired = format_amm_auction_slot(&raw_active, 850_469_862 + 10);
+    assert_eq!(expired["time_interval"], 20);
+
+    let raw_votes = json!([
+        {"VoteEntry": {"Account": "rTest", "TradingFee": 100, "VoteWeight": 16162}}
+    ]);
+    let votes = format_amm_vote_slots(&raw_votes);
+    assert_eq!(votes[0]["account"], "rTest");
+    assert_eq!(votes[0]["trading_fee"], 100);
+    assert_eq!(votes[0]["vote_weight"], 16162);
+}
+
+#[test]
+fn get_aggregate_price_computes_entire_trimmed_and_median() {
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+    let usd = Currency::from_iso("USD").unwrap();
+    let make_oracle = |acct: AccountId, doc_id: u32, raw_price: u64, scale: u8, ts: u32| {
+        let mut pd = xrpl_codec::STObject::new();
+        pd.set_currency(sf::BASE_ASSET, Currency::XRP).unwrap();
+        pd.set_currency(sf::QUOTE_ASSET, usd).unwrap();
+        pd.set_u64(sf::ASSET_PRICE, raw_price).unwrap();
+        pd.set_u8(sf::SCALE, scale).unwrap();
+        let mut sle = xrpl_codec::STObject::new();
+        sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Oracle as u16)
+            .unwrap();
+        sle.set_account(sf::OWNER, acct).unwrap();
+        sle.set_u32(sf::LAST_UPDATE_TIME, ts).unwrap();
+        sle.set_array(
+            sf::PRICE_DATA_SERIES,
+            xrpl_codec::STArray(vec![(sf::PRICE_DATA, pd)]),
         )
         .unwrap();
-        dir8.set_account(sf::OWNER, acct).unwrap();
-        dir8.set_vector256(sf::INDEXES, vec![offer_kl.key]).unwrap();
-        state_map
-            .put(
-                *Keylet::page(root_dir, 8).key.as_bytes(),
-                serialize(&dir8).unwrap(),
-            )
-            .unwrap();
+        (Keylet::oracle(&acct, doc_id), serialize(&sle).unwrap())
+    };
 
-        let header = LedgerHeader {
-            ledger_seq: 102,
-            ..LedgerHeader::default()
-        };
-        let view = OpenView::from_maps(
-            header.clone(),
-            state_map,
-            SHAMap::new(SHAMapKind::TransactionWithMeta),
-            Rules::default(),
-            FeeSettings::default(),
-            true,
-        );
-
-        // First call stops after max_scan=200 entries and returns a marker (fast, no full scan).
-        let p1 = run_niche_on_view(
-            "account_offers",
-            &view,
-            &header,
-            false,
-            true,
-            &json!({ "account": acct.to_base58(), "limit": 10 }),
-        )
-        .unwrap();
-        assert_eq!(p1["offers"].as_array().unwrap().len(), 0);
-        assert_eq!(p1["limit"], 10);
-        let marker = p1["marker"].as_str().unwrap().to_owned();
-
-        // Second call resumes from marker and finds the offer on page 8 with no remaining marker.
-        let p2 = run_niche_on_view(
-            "account_offers",
-            &view,
-            &header,
-            false,
-            true,
-            &json!({ "account": acct.to_base58(), "limit": 10, "marker": marker }),
-        )
-        .unwrap();
-        assert_eq!(p2["offers"].as_array().unwrap().len(), 1);
-        assert_eq!(p2["offers"][0]["seq"], 42);
-        assert!(p2.get("marker").is_none());
+    let a1 = AccountId::from_bytes([0x01; 20]);
+    let a2 = AccountId::from_bytes([0x02; 20]);
+    let a3 = AccountId::from_bytes([0x03; 20]);
+    let a4 = AccountId::from_bytes([0x04; 20]);
+    for (acct, price, ts) in [
+        (a1, 100u64, 800_000_000u32),  // 1.00
+        (a2, 200u64, 800_000_010u32),  // 2.00
+        (a3, 300u64, 800_000_020u32),  // 3.00
+        (a4, 1000u64, 800_000_030u32), // 10.00 (outlier)
+    ] {
+        let (k, bytes) = make_oracle(acct, 1, price, 2, ts);
+        state_map.put(*k.key.as_bytes(), bytes).unwrap();
     }
 
-    #[test]
-    fn fast_ripple_state_scanner_matches_full_codec_exactly() {
-        let issuer = AccountId::from_bytes([0x11; 20]);
-        let holder = AccountId::from_bytes([0x22; 20]);
-        let usd = Currency::from_iso("USD").unwrap();
+    let header = LedgerHeader {
+        ledger_seq: 100,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state_map,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
 
-        for (mantissa, exp, neg) in [
-            (123_456u64, -3i32, false),
-            (500_000u64, -2i32, true),
-            (1_000_000_000_000_000u64, -10i32, false),
-            (1_000_000_000_000_001u64, -1i32, false),
-            (1_000_000_000_000_001u64, -1i32, true),
-        ] {
-            let mut rs = STObject::new();
-            rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
-                .unwrap();
-            rs.set_u32(sf::FLAGS, 0x0010_0000).unwrap();
-            rs.set_u64(sf::LOW_NODE, 7).unwrap();
-            rs.set_h256(sf::PREVIOUS_TXN_ID, Hash256::from_bytes([0xAA; 32]))
-                .unwrap();
-            rs.set_amount(
-                sf::BALANCE,
-                STAmount::iou_from_u64(mantissa, exp, neg, usd, issuer).unwrap(),
-            )
-            .unwrap();
-            rs.set_amount(
-                sf::LOW_LIMIT,
-                STAmount::iou_from_u64(1000, 0, false, usd, issuer).unwrap(),
-            )
-            .unwrap();
-            rs.set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(usd, holder).unwrap())
-                .unwrap();
+    let res = run_niche_on_view(
+        "get_aggregate_price",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "base_asset": "XRP",
+            "quote_asset": "USD",
+            "trim": 25,
+            "oracles": [
+                {"account": a1.to_base58(), "oracle_document_id": 1},
+                {"account": a2.to_base58(), "oracle_document_id": 1},
+                {"account": a3.to_base58(), "oracle_document_id": 1},
+                {"account": a4.to_base58(), "oracle_document_id": 1},
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(res["entire_set"]["size"], 4);
+    assert_eq!(res["entire_set"]["mean"], "4");
+    assert_eq!(res["trimmed_set"]["size"], 2);
+    assert_eq!(res["trimmed_set"]["mean"], "2.5");
+    assert_eq!(res["median"], "2.5");
+    assert_eq!(res["time"], 800_000_030);
 
-            let raw = serialize(&rs).unwrap();
-            let fast = fast_extract_gateway_line_contribution(&raw, issuer)
-                .expect("fast scanner should handle standard RippleState")
-                .expect("non-zero balance should produce contribution");
-            let slow = extract_gateway_line_contribution(&rs, issuer)
-                .expect("slow extractor should produce contribution");
-            assert_eq!(fast.peer, slow.peer);
-            assert_eq!(fast.currency, slow.currency);
-            assert_eq!(fast.acct_bal_val.to_bits(), slow.acct_bal_val.to_bits());
+    let missing = run_niche_on_view(
+        "get_aggregate_price",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({
+            "base_asset": "XRP",
+            "quote_asset": "EUR",
+            "oracles": [{"account": a1.to_base58(), "oracle_document_id": 1}]
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(missing.error, "objectNotFound");
+}
+
+#[test]
+fn nft_info_resolves_owned_nft_and_returns_object_not_found_when_missing() {
+    let issuer = AccountId::from_bytes([0x22; 20]);
+    let serial = 7u32;
+    let taxon = 42u32;
+    let scrambled = taxon ^ (384_160_001u32.wrapping_mul(serial).wrapping_add(2459));
+    let mut id_bytes = [0u8; 32];
+    id_bytes[0..2].copy_from_slice(&8u16.to_be_bytes()); // tfTransferable
+    id_bytes[2..4].copy_from_slice(&500u16.to_be_bytes());
+    id_bytes[4..24].copy_from_slice(issuer.as_bytes());
+    id_bytes[24..28].copy_from_slice(&scrambled.to_be_bytes());
+    id_bytes[28..32].copy_from_slice(&serial.to_be_bytes());
+    let nft_id = Hash256::from_bytes(id_bytes);
+
+    let mut tok = xrpl_codec::STObject::new();
+    tok.set_h256(sf::NFTOKEN_ID, nft_id).unwrap();
+    tok.set_vl(sf::URI, b"ipfs://test".to_vec()).unwrap();
+    let mut page = xrpl_codec::STObject::new();
+    page.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage as u16)
+        .unwrap();
+    page.set_array(sf::NFTOKENS, xrpl_codec::STArray(vec![(sf::NFTOKEN, tok)]))
+        .unwrap();
+
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+    state_map
+        .put(
+            *Keylet::nftoken_page_max(&issuer).key.as_bytes(),
+            serialize(&page).unwrap(),
+        )
+        .unwrap();
+    let header = LedgerHeader {
+        ledger_seq: 101,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state_map,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+
+    let info = run_niche_on_view(
+        "nft_info",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({"nft_id": nft_id.to_string()}),
+    )
+    .unwrap();
+    assert_eq!(info["nft_id"], nft_id.to_string());
+    assert_eq!(info["owner"], issuer.to_base58());
+    assert_eq!(info["issuer"], issuer.to_base58());
+    assert_eq!(info["flags"], 8);
+    assert_eq!(info["transfer_fee"], 500);
+    assert_eq!(info["nft_taxon"], 42);
+    assert_eq!(info["nft_serial"], 7);
+    assert_eq!(info["is_burned"], false);
+    assert_eq!(info["uri"], hex::encode_upper(b"ipfs://test"));
+
+    let missing = run_niche_on_view(
+        "nft_info",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({"nft_id": Hash256::from_bytes([0x99; 32]).to_string()}),
+    )
+    .unwrap_err();
+    assert_eq!(missing.error, "objectNotFound");
+}
+
+#[test]
+fn server_definitions_includes_fields_hash_and_deduplicates_matching_hash() {
+    let full = server_definitions_rpc(&json!({}));
+    assert_eq!(full["status"], "success");
+    let hash = full["hash"].as_str().unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(full["FIELDS"].as_array().unwrap().len() >= 300);
+    assert!(full["TRANSACTION_TYPES"].as_object().unwrap().len() >= 50);
+    assert_eq!(full["TRANSACTION_RESULTS"]["tesSUCCESS"], 0);
+    assert_eq!(full["ACCOUNT_SET_FLAGS"]["asfDefaultRipple"], 8);
+
+    let unchanged = server_definitions_rpc(&json!({ "hash": hash }));
+    assert_eq!(unchanged["status"], "success");
+    assert_eq!(unchanged["hash"], hash);
+    assert!(unchanged.get("FIELDS").is_none());
+}
+
+#[test]
+fn account_offers_bounds_scan_and_pages_with_marker() {
+    let acct = AccountId::from_bytes([0x33; 20]);
+    let mut state_map = SHAMap::new(SHAMapKind::State);
+
+    let mut acct_sle = xrpl_codec::STObject::new();
+    acct_sle
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+        .unwrap();
+    acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+    acct_sle
+        .set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap())
+        .unwrap();
+    acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+    state_map
+        .put(
+            *Keylet::account(&acct).key.as_bytes(),
+            serialize(&acct_sle).unwrap(),
+        )
+        .unwrap();
+
+    // Populate 8 directory pages (240 dummy keys) followed by 1 real Offer on page 8.
+    let root_dir = Keylet::owner_dir(&acct).key;
+    for pg in 0u64..8 {
+        let mut keys = Vec::with_capacity(30);
+        for j in 0u32..30 {
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&pg.to_be_bytes());
+            b[8..12].copy_from_slice(&j.to_be_bytes());
+            keys.push(Hash256::from_bytes(b));
         }
-
-        // Non-RippleState (Offer) is skipped cleanly by fast scanner with Some(None).
-        let mut offer = STObject::new();
-        offer
-            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
-            .unwrap();
-        offer.set_account(sf::ACCOUNT, issuer).unwrap();
-        let raw_offer = serialize(&offer).unwrap();
-        assert!(fast_extract_gateway_line_contribution(&raw_offer, issuer)
-            .expect("Offer should return Some(None)")
-            .is_none());
-    }
-
-    #[test]
-    fn fast_directory_node_scanner_and_incremental_gateway_cache_work() {
-        let issuer = AccountId::from_bytes([0x44; 20]);
-        let holder1 = AccountId::from_bytes([0x55; 20]);
-        let holder2 = AccountId::from_bytes([0x66; 20]);
-        let usd = Currency::from_iso("USD").unwrap();
-
-        // 1. Verify fast_parse_directory_node matches full codec.
-        let k1 = Hash256::from_bytes([0xA1; 32]);
-        let k2 = Hash256::from_bytes([0xA2; 32]);
-        let mut dir = STObject::new();
+        let mut dir = xrpl_codec::STObject::new();
         dir.set_u16(
             sf::LEDGER_ENTRY_TYPE,
             LedgerEntryType::DirectoryNode.as_u16(),
         )
         .unwrap();
-        dir.set_u64(sf::INDEX_NEXT, 9).unwrap();
-        dir.set_h256(sf::ROOT_INDEX, Hash256::from_bytes([0x01; 32]))
+        dir.set_account(sf::OWNER, acct).unwrap();
+        dir.set_u64(sf::INDEX_NEXT, pg + 1).unwrap();
+        dir.set_vector256(sf::INDEXES, keys).unwrap();
+        let dir_key = if pg == 0 {
+            root_dir
+        } else {
+            Keylet::page(root_dir, pg).key
+        };
+        state_map
+            .put(*dir_key.as_bytes(), serialize(&dir).unwrap())
             .unwrap();
-        dir.set_account(sf::OWNER, issuer).unwrap();
-        dir.set_vector256(sf::INDEXES, vec![k1, k2]).unwrap();
-        let raw_dir = serialize(&dir).unwrap();
-        let (next_opt, indexes_raw) =
-            fast_parse_directory_node(&raw_dir).expect("fast directory scanner should succeed");
-        assert_eq!(next_opt, Some(9));
-        assert_eq!(indexes_raw.len(), 64);
-        assert_eq!(&indexes_raw[0..32], k1.as_bytes());
-        assert_eq!(&indexes_raw[32..64], k2.as_bytes());
+    }
 
-        // 2. Seed incremental cache at h0 with k1 (issuer owes holder1 100 USD).
-        let h0 = [0x10; 32];
-        let h1 = [0x11; 32];
-        let h_gap = [0x99; 32];
-        let mut initial = BTreeMap::new();
-        initial.insert(
-            k1,
-            GatewayLineContribution {
-                peer: holder1,
-                currency: "USD".to_owned(),
-                acct_bal_val: -100.0,
-                frozen: false,
-            },
-        );
-        gateway_incremental_cache()
-            .write()
-            .unwrap()
-            .upsert(IncrementalGatewayEntry {
-                account: issuer,
-                ledger_hash: h0,
-                lines: initial,
-            });
+    let offer_kl = Keylet::offer(&acct, 42);
+    let mut offer = xrpl_codec::STObject::new();
+    offer
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+        .unwrap();
+    offer.set_account(sf::ACCOUNT, acct).unwrap();
+    offer.set_u32(sf::SEQUENCE, 42).unwrap();
+    offer
+        .set_amount(sf::TAKER_GETS, STAmount::xrp(1_000_000).unwrap())
+        .unwrap();
+    offer
+        .set_amount(sf::TAKER_PAYS, STAmount::xrp(2_000_000).unwrap())
+        .unwrap();
+    state_map
+        .put(*offer_kl.key.as_bytes(), serialize(&offer).unwrap())
+        .unwrap();
 
-        // Build ledger delta h0 -> h1: delete k1, create k2 (issuer owes holder2 250 USD).
-        let mut rs2 = STObject::new();
-        rs2.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
-            .unwrap();
-        rs2.set_amount(
-            sf::BALANCE,
-            STAmount::iou_from_u64(250, 0, true, usd, issuer).unwrap(),
+    let mut dir8 = xrpl_codec::STObject::new();
+    dir8.set_u16(
+        sf::LEDGER_ENTRY_TYPE,
+        LedgerEntryType::DirectoryNode.as_u16(),
+    )
+    .unwrap();
+    dir8.set_account(sf::OWNER, acct).unwrap();
+    dir8.set_vector256(sf::INDEXES, vec![offer_kl.key]).unwrap();
+    state_map
+        .put(
+            *Keylet::page(root_dir, 8).key.as_bytes(),
+            serialize(&dir8).unwrap(),
         )
         .unwrap();
-        rs2.set_amount(
+
+    let header = LedgerHeader {
+        ledger_seq: 102,
+        ..LedgerHeader::default()
+    };
+    let view = OpenView::from_maps(
+        header.clone(),
+        state_map,
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+        Rules::default(),
+        FeeSettings::default(),
+        true,
+    );
+
+    // First call stops after max_scan=200 entries and returns a marker (fast, no full scan).
+    let p1 = run_niche_on_view(
+        "account_offers",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({ "account": acct.to_base58(), "limit": 10 }),
+    )
+    .unwrap();
+    assert_eq!(p1["offers"].as_array().unwrap().len(), 0);
+    assert_eq!(p1["limit"], 10);
+    let marker = p1["marker"].as_str().unwrap().to_owned();
+
+    // Second call resumes from marker and finds the offer on page 8 with no remaining marker.
+    let p2 = run_niche_on_view(
+        "account_offers",
+        &view,
+        &header,
+        false,
+        true,
+        &json!({ "account": acct.to_base58(), "limit": 10, "marker": marker }),
+    )
+    .unwrap();
+    assert_eq!(p2["offers"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["offers"][0]["seq"], 42);
+    assert!(p2.get("marker").is_none());
+}
+
+#[test]
+fn fast_ripple_state_scanner_matches_full_codec_exactly() {
+    let issuer = AccountId::from_bytes([0x11; 20]);
+    let holder = AccountId::from_bytes([0x22; 20]);
+    let usd = Currency::from_iso("USD").unwrap();
+
+    for (mantissa, exp, neg) in [
+        (123_456u64, -3i32, false),
+        (500_000u64, -2i32, true),
+        (1_000_000_000_000_000u64, -10i32, false),
+        (1_000_000_000_000_001u64, -1i32, false),
+        (1_000_000_000_000_001u64, -1i32, true),
+    ] {
+        let mut rs = STObject::new();
+        rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs.set_u32(sf::FLAGS, 0x0010_0000).unwrap();
+        rs.set_u64(sf::LOW_NODE, 7).unwrap();
+        rs.set_h256(sf::PREVIOUS_TXN_ID, Hash256::from_bytes([0xAA; 32]))
+            .unwrap();
+        rs.set_amount(
+            sf::BALANCE,
+            STAmount::iou_from_u64(mantissa, exp, neg, usd, issuer).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
             sf::LOW_LIMIT,
             STAmount::iou_from_u64(1000, 0, false, usd, issuer).unwrap(),
         )
         .unwrap();
-        rs2.set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(usd, holder2).unwrap())
+        rs.set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(usd, holder).unwrap())
             .unwrap();
-        record_gateway_ledger_delta(
-            h0,
-            h1,
-            &[
-                (*k1.as_bytes(), None),
-                (*k2.as_bytes(), Some(serialize(&rs2).unwrap())),
-            ],
-        );
 
-        let hw = HashSet::new();
-        let res = try_incremental_gateway_balances(issuer, h1, &hw)
-            .expect("incremental cache should advance h0 -> h1");
-        assert_eq!(res["obligations"]["USD"], "250");
-
-        // With holder2 as hotwallet, obligations disappears and moves to balances without rescan.
-        let mut hw2 = HashSet::new();
-        hw2.insert(holder2);
-        let res_hw = try_incremental_gateway_balances(issuer, h1, &hw2)
-            .expect("hotwallet query should reuse same cached entry");
-        assert!(res_hw.get("obligations").is_none());
-        assert_eq!(res_hw["balances"][holder2.to_base58()][0]["value"], "250");
-
-        // Discontinuous ledger hash returns None (forces full rescan).
-        assert!(try_incremental_gateway_balances(issuer, h_gap, &hw).is_none());
+        let raw = serialize(&rs).unwrap();
+        let fast = fast_extract_gateway_line_contribution(&raw, issuer)
+            .expect("fast scanner should handle standard RippleState")
+            .expect("non-zero balance should produce contribution");
+        let slow = extract_gateway_line_contribution(&rs, issuer)
+            .expect("slow extractor should produce contribution");
+        assert_eq!(fast.peer, slow.peer);
+        assert_eq!(fast.currency, slow.currency);
+        assert_eq!(fast.acct_bal_val.to_bits(), slow.acct_bal_val.to_bits());
     }
 
-    #[test]
-    fn gateway_balances_separates_issuer_frozen_balances() {
-        let issuer = AccountId([0x21; 20]);
-        let holder_frozen_low = AccountId([0x22; 20]);
-        let holder_frozen_high = AccountId([0x10; 20]);
-        let holder_peer_froze = AccountId([0x23; 20]);
-        let btc = Currency::from_iso("BTC").unwrap();
+    // Non-RippleState (Offer) is skipped cleanly by fast scanner with Some(None).
+    let mut offer = STObject::new();
+    offer
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Offer.as_u16())
+        .unwrap();
+    offer.set_account(sf::ACCOUNT, issuer).unwrap();
+    let raw_offer = serialize(&offer).unwrap();
+    assert!(fast_extract_gateway_line_contribution(&raw_offer, issuer)
+        .expect("Offer should return Some(None)")
+        .is_none());
+}
 
-        // 1. Issuer is low account, issuer sets lsfLowFreeze -> goes to frozen_balances.
-        let mut rs_low = STObject::new();
-        rs_low
-            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
-            .unwrap();
-        rs_low.set_u32(sf::FLAGS, LSF_LOW_FREEZE).unwrap();
-        rs_low
-            .set_amount(
-                sf::BALANCE,
-                STAmount::iou_from_u64(125, -1, true, btc, issuer).unwrap(),
-            )
-            .unwrap();
-        rs_low
-            .set_amount(sf::LOW_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
-            .unwrap();
-        rs_low
-            .set_amount(
-                sf::HIGH_LIMIT,
-                STAmount::iou_from_u64(100, 0, false, btc, holder_frozen_low).unwrap(),
-            )
-            .unwrap();
-        let raw_low = serialize(&rs_low).unwrap();
-        let fast_low = fast_extract_gateway_line_contribution(&raw_low, issuer)
-            .unwrap()
-            .unwrap();
-        let slow_low = extract_gateway_line_contribution(&rs_low, issuer).unwrap();
-        assert!(fast_low.frozen && slow_low.frozen);
-        assert_eq!(fast_low.acct_bal_val, slow_low.acct_bal_val);
+#[test]
+fn fast_directory_node_scanner_and_incremental_gateway_cache_work() {
+    let issuer = AccountId::from_bytes([0x44; 20]);
+    let holder1 = AccountId::from_bytes([0x55; 20]);
+    let holder2 = AccountId::from_bytes([0x66; 20]);
+    let usd = Currency::from_iso("USD").unwrap();
 
-        // 2. Issuer is high account, issuer sets lsfHighFreeze -> goes to frozen_balances.
-        let mut rs_high = STObject::new();
-        rs_high
-            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
-            .unwrap();
-        rs_high.set_u32(sf::FLAGS, LSF_HIGH_FREEZE).unwrap();
-        rs_high
-            .set_amount(
-                sf::BALANCE,
-                STAmount::iou_from_u64(50, -1, false, btc, issuer).unwrap(),
-            )
-            .unwrap();
-        rs_high
-            .set_amount(
-                sf::LOW_LIMIT,
-                STAmount::iou_from_u64(100, 0, false, btc, holder_frozen_high).unwrap(),
-            )
-            .unwrap();
-        rs_high
-            .set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
-            .unwrap();
-        let raw_high = serialize(&rs_high).unwrap();
-        let fast_high = fast_extract_gateway_line_contribution(&raw_high, issuer)
-            .unwrap()
-            .unwrap();
-        assert!(fast_high.frozen);
+    // 1. Verify fast_parse_directory_node matches full codec.
+    let k1 = Hash256::from_bytes([0xA1; 32]);
+    let k2 = Hash256::from_bytes([0xA2; 32]);
+    let mut dir = STObject::new();
+    dir.set_u16(
+        sf::LEDGER_ENTRY_TYPE,
+        LedgerEntryType::DirectoryNode.as_u16(),
+    )
+    .unwrap();
+    dir.set_u64(sf::INDEX_NEXT, 9).unwrap();
+    dir.set_h256(sf::ROOT_INDEX, Hash256::from_bytes([0x01; 32]))
+        .unwrap();
+    dir.set_account(sf::OWNER, issuer).unwrap();
+    dir.set_vector256(sf::INDEXES, vec![k1, k2]).unwrap();
+    let raw_dir = serialize(&dir).unwrap();
+    let (next_opt, indexes_raw) =
+        fast_parse_directory_node(&raw_dir).expect("fast directory scanner should succeed");
+    assert_eq!(next_opt, Some(9));
+    assert_eq!(indexes_raw.len(), 64);
+    assert_eq!(&indexes_raw[0..32], k1.as_bytes());
+    assert_eq!(&indexes_raw[32..64], k2.as_bytes());
 
-        // 3. Issuer is low account, counterparty sets lsfHighFreeze -> stays in obligations.
-        let mut rs_peer = STObject::new();
-        rs_peer
-            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
-            .unwrap();
-        rs_peer.set_u32(sf::FLAGS, LSF_HIGH_FREEZE).unwrap();
-        rs_peer
-            .set_amount(
-                sf::BALANCE,
-                STAmount::iou_from_u64(300, 0, true, btc, issuer).unwrap(),
-            )
-            .unwrap();
-        rs_peer
-            .set_amount(sf::LOW_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
-            .unwrap();
-        rs_peer
-            .set_amount(
-                sf::HIGH_LIMIT,
-                STAmount::iou_from_u64(1000, 0, false, btc, holder_peer_froze).unwrap(),
-            )
-            .unwrap();
-        let raw_peer = serialize(&rs_peer).unwrap();
-        let fast_peer = fast_extract_gateway_line_contribution(&raw_peer, issuer)
-            .unwrap()
-            .unwrap();
-        assert!(!fast_peer.frozen);
+    // 2. Seed incremental cache at h0 with k1 (issuer owes holder1 100 USD).
+    let h0 = [0x10; 32];
+    let h1 = [0x11; 32];
+    let h_gap = [0x99; 32];
+    let mut initial = BTreeMap::new();
+    initial.insert(
+        k1,
+        GatewayLineContribution {
+            peer: holder1,
+            currency: "USD".to_owned(),
+            acct_bal_val: -100.0,
+            frozen: false,
+        },
+    );
+    gateway_incremental_cache()
+        .write()
+        .unwrap()
+        .upsert(IncrementalGatewayEntry {
+            account: issuer,
+            ledger_hash: h0,
+            lines: initial,
+        });
 
-        let mut acc = GatewayBalancesAcc::default();
-        let empty_hw = HashSet::new();
-        apply_gateway_contribution(fast_low, &empty_hw, &mut acc);
-        apply_gateway_contribution(fast_high, &empty_hw, &mut acc);
-        apply_gateway_contribution(fast_peer, &empty_hw, &mut acc);
-        let res = finish_gateway_balances(issuer, acc);
-        assert_eq!(res["obligations"]["BTC"], "300");
-        assert_eq!(
-            res["frozen_balances"][holder_frozen_low.to_base58()][0]["value"],
-            "12.5"
-        );
-        assert_eq!(
-            res["frozen_balances"][holder_frozen_high.to_base58()][0]["value"],
-            "5"
-        );
+    // Build ledger delta h0 -> h1: delete k1, create k2 (issuer owes holder2 250 USD).
+    let mut rs2 = STObject::new();
+    rs2.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+        .unwrap();
+    rs2.set_amount(
+        sf::BALANCE,
+        STAmount::iou_from_u64(250, 0, true, usd, issuer).unwrap(),
+    )
+    .unwrap();
+    rs2.set_amount(
+        sf::LOW_LIMIT,
+        STAmount::iou_from_u64(1000, 0, false, usd, issuer).unwrap(),
+    )
+    .unwrap();
+    rs2.set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(usd, holder2).unwrap())
+        .unwrap();
+    record_gateway_ledger_delta(
+        h0,
+        h1,
+        &[
+            (*k1.as_bytes(), None),
+            (*k2.as_bytes(), Some(serialize(&rs2).unwrap())),
+        ],
+    );
 
-        // 4. Hotwallet takes precedence over frozen_balances (matches rippled GatewayBalances.cpp).
-        let mut hw = HashSet::new();
-        hw.insert(holder_frozen_low);
-        let mut acc_hw = GatewayBalancesAcc::default();
-        apply_gateway_contribution(slow_low, &hw, &mut acc_hw);
-        let res_hw = finish_gateway_balances(issuer, acc_hw);
-        assert!(res_hw.get("frozen_balances").is_none());
-        assert_eq!(
-            res_hw["balances"][holder_frozen_low.to_base58()][0]["value"],
-            "12.5"
-        );
-    }
+    let hw = HashSet::new();
+    let res = try_incremental_gateway_balances(issuer, h1, &hw)
+        .expect("incremental cache should advance h0 -> h1");
+    assert_eq!(res["obligations"]["USD"], "250");
+
+    // With holder2 as hotwallet, obligations disappears and moves to balances without rescan.
+    let mut hw2 = HashSet::new();
+    hw2.insert(holder2);
+    let res_hw = try_incremental_gateway_balances(issuer, h1, &hw2)
+        .expect("hotwallet query should reuse same cached entry");
+    assert!(res_hw.get("obligations").is_none());
+    assert_eq!(res_hw["balances"][holder2.to_base58()][0]["value"], "250");
+
+    // Discontinuous ledger hash returns None (forces full rescan).
+    assert!(try_incremental_gateway_balances(issuer, h_gap, &hw).is_none());
+}
+
+#[test]
+fn gateway_balances_separates_issuer_frozen_balances() {
+    let issuer = AccountId([0x21; 20]);
+    let holder_frozen_low = AccountId([0x22; 20]);
+    let holder_frozen_high = AccountId([0x10; 20]);
+    let holder_peer_froze = AccountId([0x23; 20]);
+    let btc = Currency::from_iso("BTC").unwrap();
+
+    // 1. Issuer is low account, issuer sets lsfLowFreeze -> goes to frozen_balances.
+    let mut rs_low = STObject::new();
+    rs_low
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+        .unwrap();
+    rs_low.set_u32(sf::FLAGS, LSF_LOW_FREEZE).unwrap();
+    rs_low
+        .set_amount(
+            sf::BALANCE,
+            STAmount::iou_from_u64(125, -1, true, btc, issuer).unwrap(),
+        )
+        .unwrap();
+    rs_low
+        .set_amount(sf::LOW_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
+        .unwrap();
+    rs_low
+        .set_amount(
+            sf::HIGH_LIMIT,
+            STAmount::iou_from_u64(100, 0, false, btc, holder_frozen_low).unwrap(),
+        )
+        .unwrap();
+    let raw_low = serialize(&rs_low).unwrap();
+    let fast_low = fast_extract_gateway_line_contribution(&raw_low, issuer)
+        .unwrap()
+        .unwrap();
+    let slow_low = extract_gateway_line_contribution(&rs_low, issuer).unwrap();
+    assert!(fast_low.frozen && slow_low.frozen);
+    assert_eq!(fast_low.acct_bal_val, slow_low.acct_bal_val);
+
+    // 2. Issuer is high account, issuer sets lsfHighFreeze -> goes to frozen_balances.
+    let mut rs_high = STObject::new();
+    rs_high
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+        .unwrap();
+    rs_high.set_u32(sf::FLAGS, LSF_HIGH_FREEZE).unwrap();
+    rs_high
+        .set_amount(
+            sf::BALANCE,
+            STAmount::iou_from_u64(50, -1, false, btc, issuer).unwrap(),
+        )
+        .unwrap();
+    rs_high
+        .set_amount(
+            sf::LOW_LIMIT,
+            STAmount::iou_from_u64(100, 0, false, btc, holder_frozen_high).unwrap(),
+        )
+        .unwrap();
+    rs_high
+        .set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
+        .unwrap();
+    let raw_high = serialize(&rs_high).unwrap();
+    let fast_high = fast_extract_gateway_line_contribution(&raw_high, issuer)
+        .unwrap()
+        .unwrap();
+    assert!(fast_high.frozen);
+
+    // 3. Issuer is low account, counterparty sets lsfHighFreeze -> stays in obligations.
+    let mut rs_peer = STObject::new();
+    rs_peer
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+        .unwrap();
+    rs_peer.set_u32(sf::FLAGS, LSF_HIGH_FREEZE).unwrap();
+    rs_peer
+        .set_amount(
+            sf::BALANCE,
+            STAmount::iou_from_u64(300, 0, true, btc, issuer).unwrap(),
+        )
+        .unwrap();
+    rs_peer
+        .set_amount(sf::LOW_LIMIT, STAmount::zero_iou(btc, issuer).unwrap())
+        .unwrap();
+    rs_peer
+        .set_amount(
+            sf::HIGH_LIMIT,
+            STAmount::iou_from_u64(1000, 0, false, btc, holder_peer_froze).unwrap(),
+        )
+        .unwrap();
+    let raw_peer = serialize(&rs_peer).unwrap();
+    let fast_peer = fast_extract_gateway_line_contribution(&raw_peer, issuer)
+        .unwrap()
+        .unwrap();
+    assert!(!fast_peer.frozen);
+
+    let mut acc = GatewayBalancesAcc::default();
+    let empty_hw = HashSet::new();
+    apply_gateway_contribution(fast_low, &empty_hw, &mut acc);
+    apply_gateway_contribution(fast_high, &empty_hw, &mut acc);
+    apply_gateway_contribution(fast_peer, &empty_hw, &mut acc);
+    let res = finish_gateway_balances(issuer, acc);
+    assert_eq!(res["obligations"]["BTC"], "300");
+    assert_eq!(
+        res["frozen_balances"][holder_frozen_low.to_base58()][0]["value"],
+        "12.5"
+    );
+    assert_eq!(
+        res["frozen_balances"][holder_frozen_high.to_base58()][0]["value"],
+        "5"
+    );
+
+    // 4. Hotwallet takes precedence over frozen_balances (matches rippled GatewayBalances.cpp).
+    let mut hw = HashSet::new();
+    hw.insert(holder_frozen_low);
+    let mut acc_hw = GatewayBalancesAcc::default();
+    apply_gateway_contribution(slow_low, &hw, &mut acc_hw);
+    let res_hw = finish_gateway_balances(issuer, acc_hw);
+    assert!(res_hw.get("frozen_balances").is_none());
+    assert_eq!(
+        res_hw["balances"][holder_frozen_low.to_base58()][0]["value"],
+        "12.5"
+    );
+}

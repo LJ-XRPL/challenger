@@ -1844,6 +1844,9 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi != cp_seq {
+            return Ok(None);
+        }
         let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
             return Ok(None);
         };
@@ -2455,6 +2458,9 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi != cp_seq {
+            return Ok(None);
+        }
         let Some(sle_bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
             return Ok(None);
         };
@@ -2482,7 +2488,11 @@ impl LakehouseReader {
         amm_out.insert("trading_fee".to_owned(), json!(trading_fee));
 
         if let Some(slot) = amm_json.get("AuctionSlot") {
-            if slot.get("Account").or_else(|| slot.get("account")).is_some() {
+            if slot
+                .get("Account")
+                .or_else(|| slot.get("account"))
+                .is_some()
+            {
                 if let Some(ref_time) = self
                     .get_ledger(cp_seq)
                     .await
@@ -2522,10 +2532,11 @@ impl LakehouseReader {
         &self,
         target_seq: u32,
         limit: usize,
-        marker_hex: Option<&str>,
+        marker: Option<&Value>,
         binary: bool,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let lo_key = parse_ledger_data_marker(marker)?;
         let _permit = self
             .op_sem
             .try_acquire()
@@ -2534,11 +2545,10 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi != cp_seq {
+            return Ok(None);
+        }
         let cap = limit.clamp(1, 256);
-        let lo_key = marker_hex
-            .and_then(|m| hex::decode(m.trim()).ok())
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-            .unwrap_or([0u8; 32]);
         let (entries, next_marker) = self
             .scan_checkpoint_range(cp_seq, lo_key, [0xFFu8; 32], cap)
             .await?;
@@ -2806,10 +2816,7 @@ impl LakehouseReader {
                         if let Some(iss) = issuer {
                             entry.insert("Issuer".to_owned(), Value::String(iss.to_base58()));
                         }
-                        entry.insert(
-                            "NFTokenID".to_owned(),
-                            Value::String(hex::encode_upper(b)),
-                        );
+                        entry.insert("NFTokenID".to_owned(), Value::String(hex::encode_upper(b)));
                         entry.insert("NFTokenTaxon".to_owned(), json!(taxon));
                         entry.insert("TransferFee".to_owned(), json!(transfer_fee));
                         entry.insert("nft_serial".to_owned(), json!(serial));
@@ -2990,6 +2997,9 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi != cp_seq {
+            return Ok(None);
+        }
         let cap = limit.clamp(1, 200);
         let (dir_pages, _) = self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 16).await?;
         let mut offer_keys: Vec<[u8; 32]> = Vec::new();
@@ -3384,7 +3394,9 @@ fn insert_ripple_state_fields(
                 .unwrap_or("0")
                 .to_owned(),
             f.get("HighQualityIn").and_then(|v| v.as_u64()).unwrap_or(0),
-            f.get("HighQualityOut").and_then(|v| v.as_u64()).unwrap_or(0),
+            f.get("HighQualityOut")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
         )
     } else {
         return;
@@ -4393,16 +4405,25 @@ fn read_local_range(
     Ok(Some(buf))
 }
 
+fn parse_ledger_data_marker(marker: Option<&Value>) -> Result<[u8; 32], String> {
+    let Some(val) = marker else {
+        return Ok([0u8; 32]);
+    };
+    let Some(s) = val.as_str() else {
+        return Err("invalidParams".to_owned());
+    };
+    let trimmed = s.trim();
+    if trimmed.len() != 64 {
+        return Err("invalidParams".to_owned());
+    }
+    let bytes = hex::decode(trimmed).map_err(|_| "invalidParams".to_owned())?;
+    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| "invalidParams".to_owned())
+}
+
 #[cfg(test)]
 mod local_tests {
-    use super::{
-        extract_account_txs_from_ledger, read_local_range, ripple_epoch_to_iso,
-        sha512_half_prefixed, zstd_decode_bounded, BinaryLedger,
-    };
-    use serde_json::json;
-    use std::io::Cursor;
+    use super::*;
     use xrpl_codec::{serialize as encode_stobject, stobject_from_json};
-    use xrpl_crypto::AccountId;
 
     #[test]
     fn read_local_range_handles_full_slice_and_suffix() {
@@ -4551,5 +4572,91 @@ mod local_tests {
         // Limit smaller than decompressed payload fails.
         let err = zstd_decode_bounded(&comp, 4095).unwrap_err();
         assert!(err.contains("exceeds limit"), "unexpected err: {err}");
+    }
+
+    fn make_test_reader_with_checkpoint(cp_seq: u32) -> LakehouseReader {
+        LakehouseReader {
+            http: reqwest::Client::new(),
+            public_base_url: None,
+            endpoint: String::new(),
+            host: String::new(),
+            bucket: String::new(),
+            access_key: String::new(),
+            secret_key: Zeroizing::new(String::new()),
+            dict: OnceCell::new(),
+            footer_cache: RwLock::new(HashMap::new()),
+            ledger_cache: RwLock::new(BoundedLru::new(8)),
+            tx_cache: RwLock::new(BoundedLru::new(8)),
+            state_manifest_cache: RwLock::new(Some((Instant::now(), vec![cp_seq]))),
+            state_index_cache: RwLock::new(HashMap::new()),
+            state_block_cache: RwLock::new(BoundedLru::new(8)),
+            state_entry_cache: RwLock::new(BoundedLru::new(8)),
+            bloom_cache: RwLock::new(BoundedLru::new(8)),
+            acct_idx_cache: RwLock::new(BoundedLru::new(8)),
+            acct_idx_neg_cache: RwLock::new(HashMap::new()),
+            acct_idx_inflight: std::sync::Mutex::new(HashMap::new()),
+            op_sem: Arc::new(Semaphore::new(4)),
+            tx_global_headers: RwLock::new(HashMap::new()),
+            disk_cache_dir: None,
+            local_dir: None,
+            stats: LakehouseStats::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_account_state_rpcs_fail_closed_when_hi_ne_cp_seq() {
+        let lh = make_test_reader_with_checkpoint(90_000_000);
+        let target_seq = 90_000_001;
+        let tip_seq = 91_000_000;
+        let key_hex = "00".repeat(32);
+        let xrp = json!({ "currency": "XRP" });
+        let iou = json!({
+            "currency": "USD",
+            "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+        });
+
+        assert_eq!(
+            lh.handle_ledger_entry_rpc(&key_hex, target_seq, tip_seq, false)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_amm_info_rpc(&xrp, &iou, target_seq, tip_seq)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_ledger_data_rpc(target_seq, 10, None, false, tip_seq)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            lh.handle_book_offers_rpc(&xrp, &iou, target_seq, 10, tip_seq)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn ledger_data_rejects_malformed_and_non_string_marker() {
+        let lh = make_test_reader_with_checkpoint(90_000_000);
+        for bad in [
+            json!("not-hex"),
+            json!("AABBCC"),
+            json!(12345),
+            json!({ "ledger": 90_000_000 }),
+            json!(true),
+            json!(null),
+        ] {
+            let err = lh
+                .handle_ledger_data_rpc(90_000_000, 10, Some(&bad), false, 91_000_000)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "invalidParams", "expected invalidParams for {bad}");
+        }
     }
 }
