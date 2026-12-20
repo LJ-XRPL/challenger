@@ -1,0 +1,173 @@
+-- Laws of the Bloom filter specification: no false negatives, monotone inserts, sound unions.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bits use bit_and-two-pow, test_bit, test_bit-bit_or, test_bit-two-pow, two-pow-pos
+from native.List use get_or-set-ne, get_or-set_same, length-set
+from Rattle.xrpl_archive.specs use IsUnion, at, has, ins, ins_upto, mask, mem, mem_upto, probe, put, slot
+
+-- The code's test, `byte & mask != 0`, is the bit test.
+pub has_code : (x k : ℕ) → not (eqb (bit_and x (2 ^ k)) 0) ≡ test_bit x k
+has_code x k = grind (bit_and-two-pow k x, two-pow-pos k)
+
+-- A set bit stays set under `or`, and the mask's own bit is set by it.
+pub or_keeps : (x m k : ℕ) → test_bit x k ≡ true → test_bit (bit_or x m) k ≡ true
+or_keeps x m k p = grind (test_bit-bit_or x m k, p)
+
+pub or_sets : (x k : ℕ) → test_bit (bit_or x (2 ^ k)) k ≡ true
+or_sets x k = grind (test_bit-bit_or x (2 ^ k) k, test_bit-two-pow k k)
+
+pub or_right : (x y k : ℕ) → test_bit y k ≡ true → test_bit (bit_or x y) k ≡ true
+or_right x y k p = grind (test_bit-bit_or x y k, p)
+
+pub slot_lt : (n h : ℕ) → 0 < n → slot n h < n
+slot_lt n h p = grind
+
+pub put_len : (bits : List ℕ) (h : ℕ) → length (put bits h) ≡ length bits
+put_len bits h = grind (lengths)
+
+-- The probe that was just set is set.
+pub has_put_same : (bits : List ℕ) (h : ℕ) → has (put bits h) h ≡ true
+has_put_same bits h =
+  let cases : (length bits ≡ 0) ⊎ (0 < length bits) = omega in
+  elim cases
+    [ inl none ↦ grind (none)
+    | inr some ↦
+      let n : ℕ = length bits in
+      let inside : slot n h < n = slot_lt n h some in
+      let len : length (put bits h) ≡ n = put_len bits h in
+      let is : put bits h ≡ set bits (slot n h) (bit_or (at bits (slot n h)) (mask h)) = grind (some) in
+      let byte : at (put bits h) (slot n h) ≡ bit_or (at bits (slot n h)) (mask h) =
+        ap (λ l. at l (slot n h)) is ∙ get_or-set_same bits (slot n h) (bit_or (at bits (slot n h)) (mask h)) 0 inside in
+      let bit : test_bit (bit_or (at bits (slot n h)) (2 ^ (h % 8))) (h % 8) ≡ true = or_sets (at bits (slot n h)) (h % 8) in
+      grind only (len, byte, bit, some)
+    ]
+
+-- Setting a probe clears no other: monotonicity of one step.
+pub has_put_keep : (bits : List ℕ) (h g : ℕ) → has bits h ≡ true → has (put bits g) h ≡ true
+has_put_keep bits h g was =
+  let cases : (length bits ≡ 0) ⊎ (0 < length bits) = omega in
+  elim cases
+    [ inl none ↦ grind (none)
+    | inr some ↦
+      let n : ℕ = length bits in
+      let len : length (put bits g) ≡ n = put_len bits g in
+      let inside : slot n g < n = slot_lt n g some in
+      let is : put bits g ≡ set bits (slot n g) (bit_or (at bits (slot n g)) (mask g)) = grind (some) in
+      let old : test_bit (at bits (slot n h)) (h % 8) ≡ true = grind (was, some) in
+      let same : (slot n g ≡ slot n h) ⊎ (slot n g ≢ slot n h) = grind in
+      elim same
+        [ inl eq ↦
+          let byte : at (put bits g) (slot n h) ≡ bit_or (at bits (slot n h)) (mask g) =
+            ap (λ l. at l (slot n h)) is
+            ∙ ap (λ s. at (set bits s (bit_or (at bits s) (mask g))) (slot n h)) eq
+            ∙ get_or-set_same bits (slot n h) (bit_or (at bits (slot n h)) (mask g)) 0 (subst (λ s. s < n) eq inside) in
+          let bit : test_bit (bit_or (at bits (slot n h)) (mask g)) (h % 8) ≡ true =
+            or_keeps (at bits (slot n h)) (mask g) (h % 8) old in
+          grind only (len, byte, bit, some)
+        | inr ne ↦
+          let byte : at (put bits g) (slot n h) ≡ at bits (slot n h) =
+            ap (λ l. at l (slot n h)) is
+            ∙ get_or-set-ne bits (slot n g) (slot n h) (bit_or (at bits (slot n g)) (mask g)) 0 ne in
+          grind only (len, byte, old, some)
+        ]
+    ]
+
+-- Inserting a key clears no probe.
+pub has_ins_keep : (bits key : List ℕ) (h n : ℕ) → has bits h ≡ true → has (ins_upto bits key n) h ≡ true
+has_ins_keep bits key h zero was = was
+has_ins_keep bits key h (suc n) was =
+  has_put_keep (ins_upto bits key n) h (probe key n) (has_ins_keep bits key h n was)
+
+-- Inserting the first `n` probes of a key sets each of them.
+pub has_ins_same : (bits key : List ℕ) (i n : ℕ) → i < n → has (ins_upto bits key n) (probe key i) ≡ true
+has_ins_same bits key i zero lt = absurd omega
+has_ins_same bits key i (suc n) lt =
+  let cases : (i ≡ n) ⊎ (i < n) = omega in
+  elim cases
+    [ inl eq ↦ subst (λ j. has (put (ins_upto bits key n) (probe key n)) (probe key j) ≡ true) (sym eq)
+        (has_put_same (ins_upto bits key n) (probe key n))
+    | inr below ↦ has_put_keep (ins_upto bits key n) (probe key i) (probe key n) (has_ins_same bits key i n below)
+    ]
+
+-- `mem_upto` is exactly: each of the first `n` probes is set.
+pub mem_upto_all : (bits key : List ℕ) (n : ℕ)
+    → ((i : ℕ) → i < n → has bits (probe key i) ≡ true) → mem_upto bits key n ≡ true
+mem_upto_all bits key zero each = refl
+mem_upto_all bits key (suc n) each =
+  let before : mem_upto bits key n ≡ true = mem_upto_all bits key n (λ i lt. each i omega) in
+  let last : has bits (probe key n) ≡ true = each n omega in
+  grind only (before, last)
+
+pub mem_upto_each : (bits key : List ℕ) (n : ℕ)
+    → mem_upto bits key n ≡ true → (i : ℕ) → i < n → has bits (probe key i) ≡ true
+mem_upto_each bits key zero all i lt = absurd omega
+mem_upto_each bits key (suc n) all i lt =
+  let before : mem_upto bits key n ≡ true = grind (all) in
+  let last : has bits (probe key n) ≡ true = grind (all) in
+  let cases : (i ≡ n) ⊎ (i < n) = omega in
+  elim cases
+    [ inl eq ↦ subst (λ j. has bits (probe key j) ≡ true) (sym eq) last
+    | inr below ↦ mem_upto_each bits key n before i below
+    ]
+
+-- A probe that is not set, among the first `n`, refutes membership.
+pub mem_upto_false : (bits key : List ℕ) (i n : ℕ)
+    → i < n → has bits (probe key i) ≡ false → mem_upto bits key n ≡ false
+mem_upto_false bits key i n lt unset =
+  let cases : (mem_upto bits key n ≡ true) ⊎ (mem_upto bits key n ≡ false) = grind in
+  elim cases
+    [ inl all ↦ let set : has bits (probe key i) ≡ true = mem_upto_each bits key n all i lt in absurd (grind only (set, unset))
+    | inr none ↦ none
+    ]
+
+-- THEOREM (zero false negatives). A key that was inserted is contained, for every filter and key.
+pub mem_ins : (bits key : List ℕ) → mem (ins bits key) key ≡ true
+mem_ins bits key = mem_upto_all (ins bits key) key 5 (λ i lt. has_ins_same bits key i 5 lt)
+
+-- THEOREM (monotonicity). Inserting `added` never clears a key that was contained.
+pub mem_ins_keep : (bits present added : List ℕ) → mem bits present ≡ true → mem (ins bits added) present ≡ true
+mem_ins_keep bits present added was =
+  mem_upto_all (ins bits added) present 5
+    (λ i lt. has_ins_keep bits added (probe present i) 5 (mem_upto_each bits present 5 was i lt))
+
+-- A probe set in either filter is set in their union.
+pub has_union : (a b u : List ℕ) (h : ℕ) → IsUnion a b u
+    → (has a h ≡ true) ⊎ (has b h ≡ true) → has u h ≡ true
+has_union a b u h is either =
+  let cases : (length a ≡ 0) ⊎ (0 < length a) = omega in
+  elim cases
+    [ inl none ↦ grind (none, is.0)
+    | inr some ↦
+      let n : ℕ = length a in
+      let inside : slot n h < n = slot_lt n h some in
+      let byte : at u (slot n h) ≡ bit_or (at a (slot n h)) (at b (slot n h)) = is.2 (slot n h) inside in
+      elim either
+        [ inl left ↦
+          let old : test_bit (at a (slot n h)) (h % 8) ≡ true = grind (left, some) in
+          let bit : test_bit (bit_or (at a (slot n h)) (at b (slot n h))) (h % 8) ≡ true =
+            or_keeps (at a (slot n h)) (at b (slot n h)) (h % 8) old in
+          grind only (is.0, byte, bit, some)
+        | inr right ↦
+          let old : test_bit (at b (slot n h)) (h % 8) ≡ true = grind (right, some, is.1) in
+          let bit : test_bit (bit_or (at a (slot n h)) (at b (slot n h))) (h % 8) ≡ true =
+            or_right (at a (slot n h)) (at b (slot n h)) (h % 8) old in
+          grind only (is.0, byte, bit, some)
+        ]
+    ]
+
+-- THEOREM (union soundness). A key contained in either filter is contained in their union.
+pub mem_union : (a b u key : List ℕ) → IsUnion a b u
+    → (mem a key ≡ true) ⊎ (mem b key ≡ true) → mem u key ≡ true
+mem_union a b u key is either =
+  mem_upto_all u key 5
+    (λ i lt. has_union a b u (probe key i) is
+      (elim either
+        [ inl left ↦ inl (mem_upto_each a key 5 left i lt)
+        | inr right ↦ inr (mem_upto_each b key 5 right i lt)
+        ]))

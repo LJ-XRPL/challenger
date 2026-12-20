@@ -1,0 +1,38 @@
+-- A path of hops, evaluated in one forward pass, and the slippage guard.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_pathfind.types use Hop
+from Rattle.xrpl_pathfind.specs.Step use step_in, step_out
+
+-- What `amount` becomes after passing through every hop in turn.
+abbrev pub flow : List Hop → ℕ → ℕ
+flow [] amount = amount
+flow (hop ∷ rest) amount = flow rest (step_out hop amount)
+
+-- What the first hop takes of `amount`. The empty path is a direct transfer and takes all of it.
+abbrev pub first_in : List Hop → ℕ → ℕ
+first_in [] amount = amount
+first_in (hop ∷ _) amount = step_in hop amount
+
+-- What a path delivers for at most `send_max`. A path of more than 6 hops delivers nothing.
+abbrev pub path_out : List Hop → ℕ → ℕ
+path_out hops send_max = cond (leb (length hops) 6) (flow hops send_max) 0
+
+-- What a path takes from the sender: nothing if it delivers nothing.
+abbrev pub path_in : List Hop → ℕ → ℕ
+path_in hops send_max = cond (eqb (path_out hops send_max) 0) 0 (first_in hops send_max)
+
+-- The slippage guard: at most `send_max` spent, at least `deliver_min` delivered.
+abbrev pub slippage_ok : ℕ → ℕ → ℕ → ℕ → Bool
+slippage_ok in_used send_max out_got deliver_min = leb in_used send_max && leb deliver_min out_got
+
+-- A path's `(in_used, out_got)`, if it passes the guard.
+abbrev pub quote : List Hop → ℕ → ℕ → Option (ℕ × ℕ)
+quote hops send_max deliver_min =
+  cond (slippage_ok (path_in hops send_max) send_max (path_out hops send_max) deliver_min)
+    (Some (path_in hops send_max, path_out hops send_max))
+    None

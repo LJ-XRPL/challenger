@@ -1,0 +1,104 @@
+-- Arithmetic behind one hop (`specs/Step.antt`): rounding up and down, and the shapes of a step.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use
+    div-add-mod', div-le_of_le-mul, div-lt_iff_lt-mul, div-mul-le_self, le-div_iff_mul-le, le_of_mul-le-mul_right,
+    lt-div-mul-add, lt_of_mul-lt-mul_right, mod-lt, mul-le-mul_left, mul-le-mul_right, mul-pos
+from Rattle.xrpl_pathfind.specs.Step use amm_dead, amm_in, amm_net, amm_out, book_dead, book_in, book_out, ceil_div
+
+-- A Boolean is `true` or `false`.
+pub split : (t : Bool) → (t ≡ true) ⊎ (t ≡ false)
+split true = inl refl
+split false = inr refl
+
+-- A bound on both arms is a bound on the choice.
+pub cond_le : (t : Bool) (x y k : ℕ) → x ≤ k → y ≤ k → cond t x y ≤ k
+cond_le true x y k hx hy = hx
+cond_le false x y k hx hy = hy
+
+pub cond_mono : (t : Bool) (x y u v : ℕ) → x ≤ u → y ≤ v → cond t x y ≤ cond t u v
+cond_mono true x y u v hx hy = hx
+cond_mono false x y u v hx hy = hy
+
+-- `ceil_div n d` is the least `k` with `n ≤ k * d`.
+pub ceil_upper : (n d : ℕ) → 0 < d → n ≤ ceil_div n d * d
+ceil_upper n d live = grind (div-add-mod' n d, mod-lt n live)
+
+pub ceil_tight : (n d : ℕ) → 0 < d → ceil_div n d * d < n + d
+ceil_tight n d live = grind (div-add-mod' n d, mod-lt n live)
+
+pub ceil_le : (n d k : ℕ) → 0 < d → n ≤ k * d → ceil_div n d ≤ k
+ceil_le n d k live fits =
+  let below : ceil_div n d * d < (k + 1) * d = omega (ceil_tight n d live, fits) in
+  omega (lt_of_mul-lt-mul_right d below)
+
+-- Rounding down is monotone.
+pub floor_mono : (a b d : ℕ) → 0 < d → a ≤ b → a / d ≤ b / d
+floor_mono a b d live le = (le-div_iff_mul-le live).1 (omega (div-mul-le_self a d, le))
+
+-- Spending less than the whole offer buys at most the whole offer.
+pub part_le_all : (m oi oo : ℕ) → m ≤ oi → m * oo / oi ≤ oo
+part_le_all m oi oo le = div-le_of_le-mul oi (omega (mul-le-mul_right oo le))
+
+-- The three shapes of a book step: a dead offer, the whole offer, or part of it.
+pub book_cases : (m oi oo : ℕ) →
+    ((oi ≡ 0) ⊎ (oo ≡ 0)) × (book_out m oi oo ≡ 0) × (book_in m oi oo ≡ 0)
+  ⊎ ( (0 < oi) × (0 < oo) × (oi ≤ m) × (book_out m oi oo ≡ oo) × (book_in m oi oo ≡ oi)
+    ⊎ (0 < oi) × (0 < oo) × (m < oi) × (book_out m oi oo ≡ m * oo / oi)
+      × (book_in m oi oo ≡ ceil_div (m * oo / oi * oi) oo) )
+book_cases m oi oo = grind
+
+-- The fee never adds to the input.
+pub net_le : (m fee : ℕ) → amm_net m fee ≤ m
+net_le m fee =
+  let keep : 100000 - fee ≤ 100000 = omega in
+  div-le_of_le-mul 100000 (omega (mul-le-mul_left m keep))
+
+pub net_mono : (a b fee : ℕ) → a ≤ b → amm_net a fee ≤ amm_net b fee
+net_mono a b fee le = floor_mono (a * (100000 - fee)) (b * (100000 - fee)) 100000 omega (mul-le-mul_right (100000 - fee) le)
+
+-- The two shapes of an AMM step: a dead pool, or the constant-product formula.
+pub amm_cases : (m pi po fee : ℕ) →
+    (amm_out m pi po fee ≡ 0) × (amm_in m pi po fee ≡ 0)
+  ⊎ (0 < pi) × (0 < po) × (fee < 100000)
+    × (amm_out m pi po fee ≡ po * amm_net m fee / (pi + amm_net m fee))
+    × (amm_in m pi po fee ≡ m) × (0 < amm_out m pi po fee)
+amm_cases m pi po fee = grind
+
+-- A live pool follows the formula.
+pub amm_formula : (m pi po fee : ℕ) → 0 < pi → 0 < po → fee < 100000 →
+  amm_out m pi po fee ≡ po * amm_net m fee / (pi + amm_net m fee)
+amm_formula m pi po fee live_i live_o low = grind
+
+-- The pool's quote is below its balance.
+pub swap_lt : (pi po e : ℕ) → 0 < pi → 0 < po → po * e / (pi + e) < po
+swap_lt pi po e live_i live_o =
+  let below : 0 < pi + e = omega live_i in
+  (div-lt_iff_lt-mul below).1 (omega (mul-pos live_o live_i))
+
+-- What the pool pays out never exceeds what the formula allows.
+pub swap_fits : (pi po e : ℕ) → po * e / (pi + e) * (pi + e) ≤ po * e
+swap_fits pi po e = div-mul-le_self (po * e) (pi + e)
+
+-- The constant product does not fall: with `po = d + o`, paying out `o` for at least `e`.
+pub product_core : (pi d o e m : ℕ) → o * (pi + e) ≤ (d + o) * e → e ≤ m → pi * (d + o) ≤ (pi + m) * d
+product_core pi d o e m fits le = omega (fits, mul-le-mul_left d le)
+
+-- A larger net input never lowers the quote.
+pub swap_mono_core : (x pi po e t : ℕ) → x * (pi + e) ≤ po * e → x ≤ po → x * (pi + (e + t)) ≤ po * (e + t)
+swap_mono_core x pi po e t fits le = omega (fits, mul-le-mul_right t le)
+
+pub swap_mono : (pi po e f : ℕ) → 0 < pi → 0 < po → e ≤ f → po * e / (pi + e) ≤ po * f / (pi + f)
+swap_mono pi po e f live_i live_o le =
+  let below : 0 < pi + f = omega live_i in
+  let same : f ≡ e + (f - e) = omega le in
+  let small : po * e / (pi + e) ≤ po = omega (swap_lt pi po e live_i live_o) in
+  let wide : po * e / (pi + e) * (pi + (e + (f - e))) ≤ po * (e + (f - e)) =
+    swap_mono_core (po * e / (pi + e)) pi po e (f - e) (swap_fits pi po e) small in
+  let fits : po * e / (pi + e) * (pi + f) ≤ po * f =
+    subst (λ v. po * e / (pi + e) * (pi + v) ≤ po * v) (sym same) wide in
+  (le-div_iff_mul-le below).1 fits

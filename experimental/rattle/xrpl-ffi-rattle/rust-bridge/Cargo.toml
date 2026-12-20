@@ -1,0 +1,20 @@
+# The Rust side of xrpl-ffi-rattle. A workspace of its own: not a member of the Challenger
+# workspace, and it has no dependencies.
+[package]
+name = "xrpl-ffi-rattle-bridge"
+version = "0.0.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+[features]
+default = []
+# On x86-64 Linux: link the Rattle-compiled library (RATTLE_FFI_DIR) and call it through the C ABI.
+# On every other target the feature does nothing, and the kernels are compiled by `rustc`.
+rattle-native = []
+
+[profile.release]
+opt-level = 3
+debug = false
+
+[workspace]

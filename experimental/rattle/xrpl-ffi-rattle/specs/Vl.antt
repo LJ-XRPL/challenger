@@ -1,0 +1,64 @@
+-- XRPL variable-length prefix: the mathematical encoder/decoder that the code is proved equal to.
+-- Bytes are natural numbers; a `&[u8]` is a `List ℕ`. Same definitions as xrpl-codec-rattle's specs/Vl.antt.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_ffi.types use kernels-VlError as VlError, InvalidVlLength, UnexpectedEof, VlLengthTooLarge
+
+abbrev pub max_len : ℕ
+max_len = 918744
+
+-- The canonical prefix of `len`; empty when `len` is not representable.
+abbrev pub encode : ℕ → List ℕ
+encode len =
+  cond (leb len 192) [ len ]
+    (cond (leb len 12480) [ 193 + (len - 193) / 256, (len - 193) % 256 ]
+      (cond (leb len 918744)
+        [ 241 + (len - 12481) / 65536, (len - 12481) / 256 % 256, (len - 12481) % 256 ]
+        []))
+
+abbrev pub decode2 : ℕ → List ℕ → Result (ℕ × ℕ) VlError
+decode2 b0 [] = Err UnexpectedEof
+decode2 b0 (b1 ∷ _) = Ok (193 + (b0 - 193) * 256 + b1, 2)
+
+abbrev pub len3 : ℕ → ℕ → ℕ → ℕ
+len3 b0 b1 b2 = 12481 + (b0 - 241) * 65536 + b1 * 256 + b2
+
+abbrev pub decode3 : ℕ → List ℕ → Result (ℕ × ℕ) VlError
+decode3 b0 [] = Err UnexpectedEof
+decode3 b0 (b1 ∷ []) = Err UnexpectedEof
+decode3 b0 (b1 ∷ b2 ∷ _) =
+  cond (leb (len3 b0 b1 b2) 918744) (Ok (len3 b0 b1 b2, 3)) (Err VlLengthTooLarge)
+
+-- Decodes the prefix at the head of a byte string: `(payload length, prefix length)`.
+abbrev pub decode : List ℕ → Result (ℕ × ℕ) VlError
+decode [] = Err UnexpectedEof
+decode (b0 ∷ rest) =
+  cond (leb b0 192) (Ok (b0, 1))
+    (cond (leb b0 240) (decode2 b0 rest)
+      (cond (leb b0 254) (decode3 b0 rest) (Err InvalidVlLength)))
+
+-- The C status of a decode: the prefix length (1 to 3), or 16, 17, 18 for the three refusals.
+abbrev pub error_code : VlError → ℕ
+error_code UnexpectedEof = 16
+error_code VlLengthTooLarge = 17
+error_code InvalidVlLength = 18
+
+abbrev pub code : Result (ℕ × ℕ) VlError → ℕ
+code (Ok (len, n)) = n
+code (Err e) = error_code e
+
+-- What the C caller's length slot holds afterwards: the payload length, or what it held.
+abbrev pub payload : ℕ → Result (ℕ × ℕ) VlError → ℕ
+payload old (Ok (len, n)) = len
+payload old (Err e) = old

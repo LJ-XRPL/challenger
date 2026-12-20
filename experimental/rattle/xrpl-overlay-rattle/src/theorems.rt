@@ -1,0 +1,73 @@
+//! Round trips of the compiled code, as contracts.
+//!
+//! Each function composes functions of `framing` and `stream`, and its `ensures` is a law that
+//! holds for every input. Rattle proves it from those functions' contracts and the theorems in
+//! `proofs/Framing.antt` and `proofs/Stream.antt`.
+
+use crate::framing::{decode_header, encode_compressed_header, encode_header, Decoded};
+use crate::stream::{next_frame, Step};
+
+/// Encoding, then decoding: every length and type that `encode_header` accepts is read back.
+pub fn header_round_trip(payload_len: u32, msg_type: u16) -> Decoded
+    requires { specs.encodable msg_type payload_len ≡ true }
+    ensures { result ≡ specs.ready false payload_len 0 msg_type }
+{
+    let mut out = [0u8; 6];
+    let _accepted = encode_header(payload_len, msg_type, &mut out);
+    decode_header(&out)
+}
+
+/// The same for a compressed header.
+pub fn compressed_header_round_trip(payload_len: u32, uncompressed_len: u32, msg_type: u16) -> Decoded
+    requires { specs.encodable_compressed msg_type payload_len uncompressed_len ≡ true }
+    ensures { result ≡ specs.ready true payload_len uncompressed_len msg_type }
+{
+    let mut out = [0u8; 10];
+    let _accepted = encode_compressed_header(payload_len, uncompressed_len, msg_type, &mut out);
+    decode_header(&out)
+}
+
+/// Decoding, then encoding: an uncompressed header that decodes is re-encoded to the very six
+/// bytes that were read, and the encoder never refuses what the decoder accepted.
+pub fn reencode(buf: &[u8], out: &mut [u8; 6]) -> bool
+    ensures same { result ≡ true → out.new ≡ take 6 buf.now }
+    ensures accepted { (p u t : ℕ) → specs.decode buf.now ≡ specs.ready false p u t → result ≡ true }
+{
+    match decode_header(buf) {
+        Decoded::Ready { compressed, payload_len, uncompressed_len: _, msg_type } => {
+            if compressed {
+                return false;
+            }
+            encode_header(payload_len, msg_type, out)
+        }
+        _ => false,
+    }
+}
+
+/// The same for a compressed header and its ten bytes.
+pub fn reencode_compressed(buf: &[u8], out: &mut [u8; 10]) -> bool
+    ensures same { result ≡ true → out.new ≡ take 10 buf.now }
+    ensures accepted { (p u t : ℕ) → specs.decode buf.now ≡ specs.ready true p u t → result ≡ true }
+{
+    match decode_header(buf) {
+        Decoded::Ready { compressed, payload_len, uncompressed_len, msg_type } => {
+            if !compressed {
+                return false;
+            }
+            encode_compressed_header(payload_len, uncompressed_len, msg_type, out)
+        }
+        _ => false,
+    }
+}
+
+/// A header alone is a frame only if its payload is empty: with just the six bytes buffered,
+/// the walk waits for a longer payload and delivers an empty one.
+pub fn header_alone(payload_len: u32, msg_type: u16) -> Step
+    requires { specs.encodable msg_type payload_len ≡ true }
+    ensures empty { payload_len ≡ 0 → result ≡ specs.frame 6 6 msg_type }
+    ensures waits { 0 < payload_len → result ≡ types.Pending }
+{
+    let mut out = [0u8; 6];
+    let _accepted = encode_header(payload_len, msg_type, &mut out);
+    next_frame(&out, 0)
+}

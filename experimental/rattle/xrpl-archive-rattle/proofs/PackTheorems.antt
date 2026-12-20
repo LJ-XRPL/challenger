@@ -1,0 +1,205 @@
+-- Laws of the pack specification: the header encoding is injective, and tiled segments are gap-free.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use drop-eq-get_or-cons
+from Rattle.xrpl_archive.specs use InSeg, at, header_bytes, le32_at, tiled, valid
+from Rattle.xrpl_archive.types use pack-PackHeader
+
+-- ---------------------------------------------------------------------------------------------
+-- Header
+-- ---------------------------------------------------------------------------------------------
+
+-- The four little-endian bytes of a 32-bit number give it back.
+pub le32_join : (v : ℕ) → v < 2 ^ 32
+    → v % 256 + v / 256 % 256 * 256 + v / 65536 % 256 * 65536 + v / 16777216 % 256 * 16777216 ≡ v
+le32_join v lt = omega
+
+pub header_first : (f l s : ℕ) → f < 2 ^ 32 → le32_at (header_bytes f l s) 8 ≡ f
+header_first f l s lt = le32_join f lt
+
+pub header_last : (f l s : ℕ) → l < 2 ^ 32 → le32_at (header_bytes f l s) 12 ≡ l
+header_last f l s lt = le32_join l lt
+
+pub header_segments : (f l s : ℕ) → s < 2 ^ 32 → le32_at (header_bytes f l s) 16 ≡ s
+header_segments f l s lt = le32_join s lt
+
+-- THEOREM (the encoding is injective). Two headers with the same 20 bytes have the same fields.
+pub header_inj : (f l s g m t : ℕ) → f < 2 ^ 32 → l < 2 ^ 32 → s < 2 ^ 32 → g < 2 ^ 32 → m < 2 ^ 32 → t < 2 ^ 32
+    → header_bytes f l s ≡ header_bytes g m t → (f ≡ g) × (l ≡ m) × (s ≡ t)
+header_inj f l s g m t flt llt slt glt mlt tlt same =
+  ( sym (header_first f l s flt) ∙ ap (λ b. le32_at b 8) same ∙ header_first g m t glt
+  , sym (header_last f l s llt) ∙ ap (λ b. le32_at b 12) same ∙ header_last g m t mlt
+  , sym (header_segments f l s slt) ∙ ap (λ b. le32_at b 16) same ∙ header_segments g m t tlt
+  )
+
+pub header_of : ℕ → ℕ → ℕ → pack-PackHeader
+header_of f l s = record { first = f; last = l; segments = s; }
+
+-- Headers with the same fields are the same header.
+pub header_ext : (a b : pack-PackHeader) → a.first ≡ b.first → a.last ≡ b.last → a.segments ≡ b.segments → a ≡ b
+unfolding header_of
+header_ext a b p q r =
+  ap (λ f. header_of f a.last a.segments) p
+  ∙ ap (λ l. header_of b.first l a.segments) q
+  ∙ ap (λ s. header_of b.first b.last s) r
+
+pub option_cases {ℓ} : {A : Type ℓ} (o : Option A) → ((x : A) × (o ≡ Some x)) ⊎ (o ≡ None)
+option_cases (Some x) = inl (x, refl)
+option_cases None = inr refl
+
+-- ---------------------------------------------------------------------------------------------
+-- Ranges
+-- ---------------------------------------------------------------------------------------------
+
+-- Tables of different lengths tile nothing.
+pub tiled_len : (n e : ℕ) (fs cs : List ℕ) → tiled n e fs cs ≡ true → length fs ≡ length cs
+tiled_len n e [] [] t = refl
+tiled_len n e [] (c ∷ cs) t = absurd (grind only (t))
+tiled_len n e (f ∷ fs) [] t = absurd (grind only (t))
+tiled_len n e (f ∷ fs) (c ∷ cs) t =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let same : length fs ≡ length cs = tiled_len (n + c) e fs cs rest in
+  grind (same)
+
+-- Segments never end before they start.
+pub tiled_le : (n e : ℕ) (fs cs : List ℕ) → tiled n e fs cs ≡ true → n ≤ e
+tiled_le n e [] [] t = grind (t)
+tiled_le n e [] (c ∷ cs) t = absurd (grind only (t))
+tiled_le n e (f ∷ fs) [] t = absurd (grind only (t))
+tiled_le n e (f ∷ fs) (c ∷ cs) t =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let le : n + c ≤ e = tiled_le (n + c) e fs cs rest in
+  omega
+
+pub bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+pub tiled_len_false : (n e : ℕ) (fs cs : List ℕ) → length fs ≢ length cs → tiled n e fs cs ≡ false
+tiled_len_false n e fs cs ne =
+  elim (bool_cases (tiled n e fs cs)) [ inl t ↦ absurd (ne (tiled_len n e fs cs t)) | inr f ↦ f ]
+
+pub tiled_past : (n e : ℕ) (fs cs : List ℕ) → e < n → tiled n e fs cs ≡ false
+tiled_past n e fs cs lt =
+  elim (bool_cases (tiled n e fs cs))
+    [ inl t ↦ let le : n ≤ e = tiled_le n e fs cs t in absurd omega
+    | inr f ↦ f
+    ]
+
+-- One step of the code's loop: the tiling from segment `i` on is segment `i`'s checks and the
+-- tiling from segment `i + 1` on.
+pub tiled_step : (n e : ℕ) (fs cs : List ℕ) (i : ℕ) → i < length fs → i < length cs
+    → tiled n e (drop i fs) (drop i cs)
+      ≡ (eqb (at fs i) n && ltb 0 (at cs i) && tiled (n + at cs i) e (drop (i + 1) fs) (drop (i + 1) cs))
+tiled_step n e fs cs i flt clt =
+  let next : i + 1 ≡ suc i = omega in
+  let fd : drop i fs ≡ at fs i ∷ drop (i + 1) fs =
+    drop-eq-get_or-cons fs i 0 flt ∙ ap (λ k. at fs i ∷ drop k fs) (sym next) in
+  let cd : drop i cs ≡ at cs i ∷ drop (i + 1) cs =
+    drop-eq-get_or-cons cs i 0 clt ∙ ap (λ k. at cs i ∷ drop k cs) (sym next) in
+  ap (λ l. tiled n e l (drop i cs)) fd ∙ ap (λ l. tiled n e (at fs i ∷ drop (i + 1) fs) l) cd
+
+-- THEOREM (no gap). Every sequence of `n .. e` is in some segment.
+pub tiled_covers : (n e : ℕ) (fs cs : List ℕ) → tiled n e fs cs ≡ true
+    → (s : ℕ) → n ≤ s → s < e → (i : ℕ) × InSeg fs cs i s
+tiled_covers n e [] [] t s lo hi = absurd (grind (t))
+tiled_covers n e [] (c ∷ cs) t s lo hi = absurd (grind only (t))
+tiled_covers n e (f ∷ fs) [] t s lo hi = absurd (grind only (t))
+tiled_covers n e (f ∷ fs) (c ∷ cs) t s lo hi =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let start : f ≡ n = grind (t) in
+  let same : length fs ≡ length cs = tiled_len (n + c) e fs cs rest in
+  let cases : (s < n + c) ⊎ (n + c ≤ s) = omega in
+  elim cases
+    [ inl here ↦ (zero, (grind (same), grind, omega, omega))
+    | inr later ↦
+      let found : (i : ℕ) × InSeg fs cs i s = tiled_covers (n + c) e fs cs rest s later hi in
+      (suc found.0, (grind (same), grind (found.1.1), found.1.2, found.1.3))
+    ]
+
+-- Every segment lies inside `n .. e` and is not empty.
+pub tiled_inside : (n e : ℕ) (fs cs : List ℕ) → tiled n e fs cs ≡ true
+    → (i : ℕ) → i < length fs → (n ≤ at fs i) × (at fs i + at cs i ≤ e) × (0 < at cs i)
+tiled_inside n e [] [] t i lt = absurd (grind (lt))
+tiled_inside n e [] (c ∷ cs) t i lt = absurd (grind only (t))
+tiled_inside n e (f ∷ fs) [] t i lt = absurd (grind only (t))
+tiled_inside n e (f ∷ fs) (c ∷ cs) t zero lt =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let start : f ≡ n = grind (t) in
+  let some : 0 < c = grind (t) in
+  let le : n + c ≤ e = tiled_le (n + c) e fs cs rest in
+  (omega, omega, some)
+tiled_inside n e (f ∷ fs) (c ∷ cs) t (suc i) lt =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let below : i < length fs = grind (lt) in
+  let got : (n + c ≤ at fs i) × (at fs i + at cs i ≤ e) × (0 < at cs i) = tiled_inside (n + c) e fs cs rest i below in
+  (omega got.0, got.1, got.2)
+
+-- THEOREM (continuity). Each segment starts exactly where the one before it ends.
+pub tiled_adjacent : (n e : ℕ) (fs cs : List ℕ) → tiled n e fs cs ≡ true
+    → (i : ℕ) → suc i < length fs → at fs (suc i) ≡ at fs i + at cs i
+tiled_adjacent n e [] [] t i lt = absurd (grind (lt))
+tiled_adjacent n e [] (c ∷ cs) t i lt = absurd (grind only (t))
+tiled_adjacent n e (f ∷ fs) [] t i lt = absurd (grind only (t))
+tiled_adjacent n e (f ∷ []) (c ∷ cs) t zero lt = absurd (grind (lt))
+tiled_adjacent n e (f ∷ g ∷ fs) (c ∷ []) t zero lt = absurd (grind (t))
+tiled_adjacent n e (f ∷ g ∷ fs) (c ∷ d ∷ cs) t zero lt =
+  let start : f ≡ n = grind (t) in
+  let second : g ≡ n + c = grind (t) in
+  omega
+tiled_adjacent n e (f ∷ fs) (c ∷ cs) t (suc i) lt =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let below : suc i < length fs = grind (lt) in
+  tiled_adjacent (n + c) e fs cs rest i below
+
+-- The first segment starts at `n`, and the segments end at `e`: with `tiled_adjacent`, the
+-- whole of the continuity invariant.
+pub tiled_first : (n e : ℕ) (fs cs : List ℕ) → tiled n e fs cs ≡ true → 0 < length fs → at fs 0 ≡ n
+tiled_first n e [] cs t some = absurd (grind (some))
+tiled_first n e (f ∷ fs) [] t some = absurd (grind only (t))
+tiled_first n e (f ∷ fs) (c ∷ cs) t some = grind (t)
+
+-- THEOREM (no overlap). A sequence is in at most one segment.
+pub tiled_unique : (n e : ℕ) (fs cs : List ℕ) → tiled n e fs cs ≡ true
+    → (s i j : ℕ) → InSeg fs cs i s → InSeg fs cs j s → i ≡ j
+tiled_unique n e [] [] t s i j a b = absurd (grind (a.1))
+tiled_unique n e [] (c ∷ cs) t s i j a b = absurd (grind only (t))
+tiled_unique n e (f ∷ fs) [] t s i j a b = absurd (grind only (t))
+tiled_unique n e (f ∷ fs) (c ∷ cs) t s zero zero a b = refl
+tiled_unique n e (f ∷ fs) (c ∷ cs) t s zero (suc j) a b =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let start : f ≡ n = grind (t) in
+  let below : j < length fs = grind (b.1) in
+  let got : (n + c ≤ at fs j) × (at fs j + at cs j ≤ e) × (0 < at cs j) = tiled_inside (n + c) e fs cs rest j below in
+  absurd (omega (a.3, b.2, got.0, start))
+tiled_unique n e (f ∷ fs) (c ∷ cs) t s (suc i) zero a b =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let start : f ≡ n = grind (t) in
+  let below : i < length fs = grind (a.1) in
+  let got : (n + c ≤ at fs i) × (at fs i + at cs i ≤ e) × (0 < at cs i) = tiled_inside (n + c) e fs cs rest i below in
+  absurd (omega (b.3, a.2, got.0, start))
+tiled_unique n e (f ∷ fs) (c ∷ cs) t s (suc i) (suc j) a b =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let same : length fs ≡ length cs = tiled_len (n + c) e fs cs rest in
+  let below_i : i < length fs = grind (a.1) in
+  let below_j : j < length fs = grind (b.1) in
+  let eq : i ≡ j = tiled_unique (n + c) e fs cs rest s i j (same, below_i, a.2, a.3) (same, below_j, b.2, b.3) in
+  ap suc eq
+
+-- A segment holds at least one ledger, so there are no more segments than sequences: why a
+-- well-formed header has `segments ≤ last - first + 1`.
+pub tiled_count : (n e : ℕ) (fs cs : List ℕ) → tiled n e fs cs ≡ true → n + length fs ≤ e
+tiled_count n e [] [] t = grind (t)
+tiled_count n e [] (c ∷ cs) t = absurd (grind only (t))
+tiled_count n e (f ∷ fs) [] t = absurd (grind only (t))
+tiled_count n e (f ∷ fs) (c ∷ cs) t =
+  let rest : tiled (n + c) e fs cs ≡ true = grind (t) in
+  let some : 0 < c = grind (t) in
+  let le : n + c + length fs ≤ e = tiled_count (n + c) e fs cs rest in
+  grind (le, some)

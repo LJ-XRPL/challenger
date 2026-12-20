@@ -1,0 +1,228 @@
+//! `CheckCash` and `CheckCancel` (`rippled`'s `CheckCash.cpp`, `CheckCancel.cpp`), XRP checks.
+//!
+//! `now` is the parent ledger's close time, and `None` is an absent `Expiration`. A check
+//! expires when `now >= Expiration` (`hasExpired`). `src_liquid` is what the check's writer can
+//! spend: the balance above the reserve (`xrpLiquid`).
+
+use crate::CashError;
+
+pub const U64_MAX: u64 = 18446744073709551615;
+
+/// `hasExpired`: the close time has reached the expiration.
+#[total]
+pub fn has_expired(now: u32, expiration: Option<u32>) -> bool
+    ensures value { result ≡ specs.expired now expiration }
+    ensures passed { (exp : ℕ) → expiration ≡ Some exp → exp ≤ now → result ≡ true }
+    ensures live { (exp : ℕ) → expiration ≡ Some exp → now < exp → result ≡ false }
+    ensures never { expiration ≡ None → result ≡ false }
+{
+    match expiration {
+        None => false,
+        Some(exp) => now >= exp,
+    }
+}
+
+/// The most a check can deliver: `min(SendMax, src_liquid)`.
+#[total]
+pub fn deliverable(send_max: u64, src_liquid: u64) -> u64
+    ensures value { result ≡ specs.deliverable send_max src_liquid }
+    ensures within_send_max { result ≤ send_max }
+    ensures within_funds { result ≤ src_liquid }
+    ensures greatest { (p : ℕ) → p ≤ send_max → p ≤ src_liquid → p ≤ result }
+{
+    if send_max < src_liquid {
+        send_max
+    } else {
+        src_liquid
+    }
+}
+
+/// `CheckCash` with `Amount`: exactly `amount`, or nothing.
+#[total]
+pub fn cash_exact(amount: u64, send_max: u64, src_liquid: u64) -> Result<u64, CashError>
+    ensures paid {
+        (p : ℕ) → result ≡ Ok p → (p ≡ amount) × (0 < p) × (p ≤ send_max) × (p ≤ src_liquid)
+    }
+    ensures accepts { 0 < amount → amount ≤ send_max → amount ≤ src_liquid → result ≡ Ok amount }
+    ensures bad_amount { amount ≡ 0 → result ≡ Err types.BadAmount }
+    ensures well_formed { result ≢ Err types.Malformed }
+    ensures over_send_max { 0 < amount → send_max < amount → result ≡ Err types.OverSendMax }
+    ensures unfunded {
+        0 < amount → amount ≤ send_max → src_liquid < amount → result ≡ Err types.Unfunded
+    }
+{
+    if amount == 0 {
+        Err(CashError::BadAmount)
+    } else if amount > send_max {
+        Err(CashError::OverSendMax)
+    } else if src_liquid < amount {
+        Err(CashError::Unfunded)
+    } else {
+        Ok(amount)
+    }
+}
+
+/// `CheckCash` with `DeliverMin`: as much as the check and its writer's funds allow, and
+/// nothing if that is less than `deliver_min`.
+#[total]
+pub fn cash_flexible(deliver_min: u64, send_max: u64, src_liquid: u64) -> Result<u64, CashError>
+    ensures clamped {
+        (p : ℕ) → result ≡ Ok p →
+        (deliver_min ≤ p) × (p ≤ send_max) × (p ≤ src_liquid) × (0 < p)
+    }
+    ensures most { (p : ℕ) → result ≡ Ok p → p ≡ specs.deliverable send_max src_liquid }
+    ensures accepts {
+        0 < deliver_min → deliver_min ≤ send_max → deliver_min ≤ src_liquid →
+        result ≡ Ok (specs.deliverable send_max src_liquid)
+    }
+    ensures bad_amount { deliver_min ≡ 0 → result ≡ Err types.BadAmount }
+    ensures well_formed { result ≢ Err types.Malformed }
+    ensures over_send_max { 0 < deliver_min → send_max < deliver_min → result ≡ Err types.OverSendMax }
+    ensures unfunded {
+        0 < deliver_min → deliver_min ≤ send_max → src_liquid < deliver_min →
+        result ≡ Err types.Unfunded
+    }
+{
+    if deliver_min == 0 {
+        return Err(CashError::BadAmount);
+    }
+    if deliver_min > send_max {
+        return Err(CashError::OverSendMax);
+    }
+    let capped = deliverable(send_max, src_liquid);
+    let deliver = if deliver_min > capped { deliver_min } else { capped };
+    if src_liquid < deliver {
+        Err(CashError::Unfunded)
+    } else {
+        Ok(deliver)
+    }
+}
+
+/// The amount a `CheckCash` pays, from exactly one of `Amount` and `DeliverMin`.
+#[total]
+pub fn cash_amount(
+    amount: Option<u64>,
+    deliver_min: Option<u64>,
+    send_max: u64,
+    src_liquid: u64,
+) -> Result<u64, CashError>
+    ensures clamped { (p : ℕ) → result ≡ Ok p → (0 < p) × (p ≤ send_max) × (p ≤ src_liquid) }
+    ensures exact { (a p : ℕ) → amount ≡ Some a → result ≡ Ok p → p ≡ a }
+    ensures at_least { (dm p : ℕ) → deliver_min ≡ Some dm → result ≡ Ok p → dm ≤ p }
+    ensures one_field {
+        (p : ℕ) → result ≡ Ok p → specs.one_of amount deliver_min ≡ true
+    }
+    ensures accepts_exact {
+        (a : ℕ) → amount ≡ Some a → deliver_min ≡ None →
+        0 < a → a ≤ send_max → a ≤ src_liquid → result ≡ Ok a
+    }
+    ensures accepts_flexible {
+        (dm : ℕ) → amount ≡ None → deliver_min ≡ Some dm →
+        0 < dm → dm ≤ send_max → dm ≤ src_liquid →
+        result ≡ Ok (specs.deliverable send_max src_liquid)
+    }
+    ensures malformed { specs.one_of amount deliver_min ≡ false → result ≡ Err types.Malformed }
+    ensures well_formed { specs.one_of amount deliver_min ≡ true → result ≢ Err types.Malformed }
+{
+    match amount {
+        Some(a) => match deliver_min {
+            Some(_) => Err(CashError::Malformed),
+            None => cash_exact(a, send_max, src_liquid),
+        },
+        None => match deliver_min {
+            Some(dm) => cash_flexible(dm, send_max, src_liquid),
+            None => Err(CashError::Malformed),
+        },
+    }
+}
+
+/// `CheckCash` on an XRP check: the payout, the writer's liquid balance after it and the
+/// destination's balance after it.
+#[total]
+pub fn check_cash(
+    now: u32,
+    expiration: Option<u32>,
+    amount: Option<u64>,
+    deliver_min: Option<u64>,
+    send_max: u64,
+    src_liquid: u64,
+    dst_balance: u64,
+) -> Result<(u64, u64, u64), CashError>
+    ensures expiration_safe {
+        (p s d : ℕ) → result ≡ Ok (p, s, d) → specs.expired now expiration ≡ false
+    }
+    ensures not_after {
+        (p s d exp : ℕ) → result ≡ Ok (p, s, d) → expiration ≡ Some exp → now < exp
+    }
+    ensures clamped {
+        (p s d : ℕ) → result ≡ Ok (p, s, d) → (0 < p) × (p ≤ send_max) × (p ≤ src_liquid)
+    }
+    ensures exact { (a p s d : ℕ) → amount ≡ Some a → result ≡ Ok (p, s, d) → p ≡ a }
+    ensures at_least { (dm p s d : ℕ) → deliver_min ≡ Some dm → result ≡ Ok (p, s, d) → dm ≤ p }
+    ensures no_over_withdrawal {
+        (p s d : ℕ) → result ≡ Ok (p, s, d) → (s + p ≡ src_liquid) × (d ≡ dst_balance + p)
+    }
+    ensures conserved {
+        (p s d : ℕ) → result ≡ Ok (p, s, d) → s + d ≡ src_liquid + dst_balance
+    }
+    ensures accepts_exact {
+        (a : ℕ) → amount ≡ Some a → deliver_min ≡ None → specs.expired now expiration ≡ false →
+        0 < a → a ≤ send_max → a ≤ src_liquid → dst_balance + a ≤ specs.u64_max →
+        result ≡ Ok (a, src_liquid - a, dst_balance + a)
+    }
+    ensures accepts_flexible {
+        (dm : ℕ) → amount ≡ None → deliver_min ≡ Some dm → specs.expired now expiration ≡ false →
+        0 < dm → dm ≤ send_max → dm ≤ src_liquid →
+        dst_balance + specs.deliverable send_max src_liquid ≤ specs.u64_max →
+        result ≡ Ok (specs.deliverable send_max src_liquid,
+                     src_liquid - specs.deliverable send_max src_liquid,
+                     dst_balance + specs.deliverable send_max src_liquid)
+    }
+    ensures expired_error {
+        specs.one_of amount deliver_min ≡ true → specs.expired now expiration ≡ true →
+        (result ≡ Err types.Expired) ⊎ (result ≡ Err types.BadAmount)
+    }
+{
+    match cash_amount(amount, deliver_min, send_max, src_liquid) {
+        Err(CashError::Malformed) => Err(CashError::Malformed),
+        Err(CashError::BadAmount) => Err(CashError::BadAmount),
+        Err(why) => {
+            if has_expired(now, expiration) {
+                Err(CashError::Expired)
+            } else {
+                Err(why)
+            }
+        }
+        Ok(payout) => {
+            if has_expired(now, expiration) {
+                Err(CashError::Expired)
+            } else if dst_balance > U64_MAX - payout {
+                Err(CashError::CreditOverflow)
+            } else {
+                Ok((payout, src_liquid - payout, dst_balance + payout))
+            }
+        }
+    }
+}
+
+/// `CheckCancel`'s permission rule: the writer and the destination may cancel at any time,
+/// and anyone may cancel an expired check.
+#[total]
+pub fn can_cancel(now: u32, expiration: Option<u32>, is_source: bool, is_destination: bool) -> bool
+    ensures value { result ≡ specs.cancel_allowed now expiration is_source is_destination }
+    ensures expired_anyone { specs.expired now expiration ≡ true → result ≡ true }
+    ensures source { is_source ≡ true → result ≡ true }
+    ensures destination { is_destination ≡ true → result ≡ true }
+    ensures stranger {
+        specs.expired now expiration ≡ false → is_source ≡ false → is_destination ≡ false →
+        result ≡ false
+    }
+{
+    if has_expired(now, expiration) {
+        true
+    } else if is_source {
+        true
+    } else {
+        is_destination
+    }
+}

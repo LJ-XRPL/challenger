@@ -1,0 +1,45 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Masks
+pub mod Framing
+pub mod Stream
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_overlay.crate.proofs.Masks use mask_compressed, mask_lz4, mask_low, mask_plain
+from Rattle.xrpl_overlay.crate.proofs.Framing use decode_stable
+from Rattle.xrpl_overlay.crate.needs use
+    framing-classify-returns-then-b0-ne0-goal, framing-decode_header-returns-clause-stable-goal
+from Rattle.xrpl_overlay.types use framing-Decoded, NeedMore, Ready, Oversize, Malformed
+from Rattle.xrpl_overlay.specs use decode
+
+pub ruleset default_tactic = (auto, with_elements, mask_compressed, mask_lz4, mask_low, mask_plain)
+
+-- The compressed header whose algorithm or reserved bits are wrong: byte 0 is outside 144 to 147.
+pub framing-classify-returns-then-b0-ne0 {𝓁} : framing-classify-returns-then-b0-ne0-goal {𝓁}
+framing-classify-returns-then-b0-ne0 known =
+  let b : ℕ = known.element-buf.value in
+  let lt : b < 256 = omega (known.ranges-b0.b0) in
+  let hi : eqb (bit_and b 128) 0 ≡ ltb b 128 = mask_compressed b lt in
+  let lz : (eqb (bit_and b 240) 144 && eqb (bit_and b 12) 0) ≡ (leb 144 b && leb b 147) = mask_lz4 b lt in
+  elim known.after-if-b0-ne144-then-b0-ne0.branch
+    [ inl way ↦ grind (default_tactic, hi, lz, way.if-b0-ne144.is)
+    | inr way ↦ grind (default_tactic, hi, lz, way.if-b0-ne144.is, way.if-b0-ne0-else-b0-ne144.is)
+    ]
+
+pub framing-decode_header-returns-clause-stable {𝓁} : framing-decode_header-returns-clause-stable-goal {𝓁}
+framing-decode_header-returns-clause-stable known more ne =
+  grind (decode_stable known.args.buf.now more, known.classify.ensures.value)

@@ -1,0 +1,56 @@
+-- One hop of liquidity: what it delivers (`*_out`) and what it takes (`*_in`) for at most `in_max`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_pathfind.types use Hop
+
+-- `n / d` rounded up.
+abbrev pub ceil_div : ℕ → ℕ → ℕ
+ceil_div n d = n / d + cond (eqb (n % d) 0) 0 1
+
+-- An offer with a zero side.
+abbrev pub book_dead : ℕ → ℕ → Bool
+book_dead offer_in offer_out = eqb offer_in 0 || eqb offer_out 0
+
+-- What an offer `(offer_in, offer_out)` delivers for at most `in_max`: all of it if `in_max` covers
+-- it, else `in_max` at the offer's rate, rounded down.
+abbrev pub book_out : ℕ → ℕ → ℕ → ℕ
+book_out in_max offer_in offer_out =
+  cond (book_dead offer_in offer_out) 0
+    (cond (leb offer_in in_max) offer_out (in_max * offer_out / offer_in))
+
+-- What it takes for that: the output at the offer's rate, rounded up.
+abbrev pub book_in : ℕ → ℕ → ℕ → ℕ
+book_in in_max offer_in offer_out =
+  cond (book_dead offer_in offer_out) 0
+    (cond (leb offer_in in_max) offer_in (ceil_div (book_out in_max offer_in offer_out * offer_in) offer_out))
+
+-- An empty pool, or a trading fee of 100% or more (the fee's unit is 1/100000).
+abbrev pub amm_dead : ℕ → ℕ → ℕ → Bool
+amm_dead pool_in pool_out fee = eqb pool_in 0 || eqb pool_out 0 || leb 100000 fee
+
+-- The input after the trading fee, rounded down.
+abbrev pub amm_net : ℕ → ℕ → ℕ
+amm_net in_max fee = in_max * (100000 - fee) / 100000
+
+-- What a constant-product pool delivers for `in_max`, rounded down.
+abbrev pub amm_out : ℕ → ℕ → ℕ → ℕ → ℕ
+amm_out in_max pool_in pool_out fee =
+  cond (amm_dead pool_in pool_out fee) 0
+    (pool_out * amm_net in_max fee / (pool_in + amm_net in_max fee))
+
+-- What it takes: all of `in_max`, unless nothing is delivered.
+abbrev pub amm_in : ℕ → ℕ → ℕ → ℕ → ℕ
+amm_in in_max pool_in pool_out fee = cond (eqb (amm_out in_max pool_in pool_out fee) 0) 0 in_max
+
+-- A hop of either kind.
+abbrev pub step_out : Hop → ℕ → ℕ
+step_out hop in_max =
+  cond hop.amm (amm_out in_max hop.liq_in hop.liq_out hop.fee) (book_out in_max hop.liq_in hop.liq_out)
+
+abbrev pub step_in : Hop → ℕ → ℕ
+step_in hop in_max =
+  cond hop.amm (amm_in in_max hop.liq_in hop.liq_out hop.fee) (book_in in_max hop.liq_in hop.liq_out)

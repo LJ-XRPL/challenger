@@ -1,0 +1,29 @@
+-- XRPL close-time rounding (`rippled::roundCloseTime` / `effCloseTime`) as mathematics on ℕ.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A resolution of 0 is treated as 1 second.
+abbrev pub res : ℕ → ℕ
+res r = max r 1
+
+-- Nearest multiple of the resolution, midpoints up, before saturation.
+abbrev pub round_raw : ℕ → ℕ → ℕ
+round_raw t r = (t + res r / 2) - (t + res r / 2) % res r
+
+-- `0` is the disagreement sentinel; the result saturates at `u32::MAX`.
+abbrev pub round : ℕ → ℕ → ℕ
+round t r = cond (eqb t 0) 0 (min (round_raw t r) 4294967295)
+
+abbrev pub eff : ℕ → ℕ → ℕ → ℕ
+eff t r parent = cond (eqb t 0) 0 (max (round t r) (min (parent + 1) 4294967295))

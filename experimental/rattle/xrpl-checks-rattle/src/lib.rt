@@ -1,0 +1,45 @@
+#![targets("x86_64-linux")]
+
+//! Experimental verified XRPL Check, Payment Channel and reserve-sponsorship accounting kernel
+//! (Rattle + AnTT).
+//!
+//! `check` models the XRP path of `CheckCash` and the permission rule of `CheckCancel`
+//! (`crates/xrpl-tx-engine/src/tx/check.rs`), `paychan` the claim and close accounting of
+//! `crates/xrpl-tx-engine/src/tx/paychan.rs`, and `sponsor` the owner-count bookkeeping of
+//! `crates/xrpl-tx-engine/src/tx/sponsor.rs`. Research-only; not part of the Cargo workspace.
+
+pub mod check;
+pub mod paychan;
+pub mod sponsor;
+
+/// Why a `CheckCash` is refused.
+#[derive(Copy, Clone)]
+pub enum CashError {
+    /// Both or neither of `Amount` and `DeliverMin` (`temMALFORMED`).
+    Malformed,
+    /// A zero `Amount` or `DeliverMin` (`temBAD_AMOUNT`).
+    BadAmount,
+    /// The check's `Expiration` has passed (`tecEXPIRED`).
+    Expired,
+    /// More than the check's `SendMax` is asked for (`tecPATH_PARTIAL`).
+    OverSendMax,
+    /// The writer can't fund the payment (`tecUNFUNDED_PAYMENT`, or `tecPATH_PARTIAL` with `DeliverMin`).
+    Unfunded,
+    /// The destination's balance would pass a `u64`.
+    CreditOverflow,
+}
+
+/// Why a channel claim or close is refused.
+#[derive(Copy, Clone)]
+pub enum ChannelError {
+    /// The claimed balance is over the channel's amount, or not above what was already paid
+    /// (`tecUNFUNDED_PAYMENT`).
+    ChannelUnfunded,
+    /// The channel's `Balance` is over its `Amount`.
+    ChannelCorrupt,
+    /// An account's balance would pass a `u64`.
+    ChannelOverflow,
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,4 @@
+# Run cargo from this folder. With the feature `rattle-native`, a linked program is an image that
+# has to be joined with the Rattle code before it runs; the runner does that (tools/rattle-run.sh).
+[target.x86_64-unknown-linux-gnu]
+runner = "tools/rattle-run.sh"

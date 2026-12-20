@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! Run-time tests. Rust dialect: indices and arithmetic are checked as they run, and each test is
+//! `#[partial]`, since an `assert!` may fail. `rust/gen.py` copies this file to `rust/tests.rs`,
+//! so `rustc --test` runs the same vectors natively.
+
+use crate::bloom::Bloom;
+use crate::pack::{PackHeader, Packs};
+use crate::{BloomSpec, PackSpec};
+
+/// A key whose probes are 1, 2^8 + 9, 2^16 + 17, 2^24 + 25 and 2^32 - 1.
+const KEY_A: [u8; 20] = [1, 0, 0, 0, 9, 1, 0, 0, 17, 0, 1, 0, 25, 0, 0, 1, 255, 255, 255, 255];
+
+/// A key that shares no probe with `KEY_A` in a 64-byte filter.
+const KEY_B: [u8; 20] = [2, 0, 0, 0, 10, 1, 0, 0, 18, 0, 1, 0, 26, 0, 0, 1, 250, 255, 255, 255];
+
+#[partial]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[test]
+#[partial]
+fn probes_are_little_endian_words() {
+    assert!(Bloom::probe(&KEY_A, 0) == 1);
+    assert!(Bloom::probe(&KEY_A, 1) == 265);
+    assert!(Bloom::probe(&KEY_A, 2) == 65553);
+    assert!(Bloom::probe(&KEY_A, 3) == 16777241);
+    assert!(Bloom::probe(&KEY_A, 4) == 4294967295);
+    assert!(Bloom::probe(&KEY_A, 5) == 0);
+}
+
+#[test]
+#[partial]
+fn probe_bit_is_the_one_challenger_archive_sets() {
+    // `bits[(h >> 3) as usize] |= 1 << (h & 7)` after `h & (len * 8 - 1)`, for a power-of-two length.
+    let len: usize = 64;
+    let hashes: [u32; 5] = [1, 265, 65553, 16777241, 4294967295];
+    let mut i = 0;
+    while i < 5 {
+        let masked = hashes[i] & (len as u32 * 8 - 1);
+        assert!(Bloom::slot(len, hashes[i]) == (masked >> 3) as usize);
+        assert!(Bloom::mask(hashes[i]) == 1u8 << (masked & 7));
+        i += 1;
+    }
+    assert!(Bloom::slot(0, 12345) == 0);
+}
+
+#[test]
+#[partial]
+fn inserted_keys_are_contained() {
+    let mut bits = [0u8; 64];
+    assert!(!Bloom::contains(&bits, &KEY_A));
+    assert!(!Bloom::contains(&bits, &KEY_B));
+    Bloom::insert(&mut bits, &KEY_A);
+    assert!(Bloom::contains(&bits, &KEY_A));
+    assert!(!Bloom::contains(&bits, &KEY_B));
+    Bloom::insert(&mut bits, &KEY_B);
+    assert!(Bloom::contains(&bits, &KEY_A));
+    assert!(Bloom::contains(&bits, &KEY_B));
+}
+
+#[test]
+#[partial]
+fn insert_sets_exactly_the_probe_bits() {
+    let mut bits = [0u8; 64];
+    Bloom::insert(&mut bits, &KEY_A);
+    // Probes 1, 265, 65553, 16777241, 2^32 - 1 are bits 1, 265, 17, 25 and 511 of 512.
+    let mut expected = [0u8; 64];
+    expected[0] = 2;
+    expected[33] = 2;
+    expected[2] = 2;
+    expected[3] = 2;
+    expected[63] = 128;
+    assert!(same(&bits, &expected));
+}
+
+#[test]
+#[partial]
+fn empty_filter_rules_nothing_out() {
+    let mut bits: [u8; 0] = [];
+    assert!(Bloom::contains(&bits, &KEY_A));
+    Bloom::insert(&mut bits, &KEY_A);
+    assert!(Bloom::contains(&bits, &KEY_B));
+}
+
+#[test]
+#[partial]
+fn union_holds_both_sides() {
+    let mut left = [0u8; 64];
+    let mut right = [0u8; 64];
+    Bloom::insert(&mut left, &KEY_A);
+    Bloom::insert(&mut right, &KEY_B);
+    assert!(Bloom::union(&mut left, &right));
+    assert!(Bloom::contains(&left, &KEY_A));
+    assert!(Bloom::contains(&left, &KEY_B));
+    assert!(!Bloom::contains(&right, &KEY_A));
+    let short = [255u8; 8];
+    let before = left;
+    assert!(!Bloom::union(&mut left, &short));
+    assert!(same(&left, &before));
+}
+
+#[test]
+#[partial]
+fn header_bytes_are_the_xrpp_layout() {
+    let header = PackHeader { first: 32570, last: 99999, segments: 68 };
+    let wire = Packs::encode_pack_header(&header);
+    let expected: [u8; 20] = [88, 82, 80, 80, 1, 0, 0, 0, 58, 127, 0, 0, 159, 134, 1, 0, 68, 0, 0, 0];
+    assert!(same(&wire, &expected));
+    match Packs::decode_pack_header(&wire) {
+        Some(back) => {
+            assert!(back.first == 32570);
+            assert!(back.last == 99999);
+            assert!(back.segments == 68);
+        }
+        None => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn header_round_trips_at_the_extremes() {
+    let header = PackHeader { first: 0, last: 4294967295, segments: 4294967295 };
+    let wire = Packs::encode_pack_header(&header);
+    match Packs::decode_pack_header(&wire) {
+        Some(back) => {
+            assert!(back.first == 0);
+            assert!(back.last == 4294967295);
+            assert!(back.segments == 4294967295);
+        }
+        None => assert!(false),
+    }
+    let single = PackHeader { first: 4294967295, last: 4294967295, segments: 1 };
+    assert!(matches!(Packs::decode_pack_header(&Packs::encode_pack_header(&single)), Some(_)));
+}
+
+#[test]
+#[partial]
+fn header_rejects_what_is_not_well_formed() {
+    let good = Packs::encode_pack_header(&PackHeader { first: 100, last: 199, segments: 4 });
+    assert!(matches!(Packs::decode_pack_header(&good), Some(_)));
+    assert!(matches!(Packs::decode_pack_header(&good[..19]), None));
+    let mut bad = good;
+    bad[0] = 89;
+    assert!(matches!(Packs::decode_pack_header(&bad), None));
+    bad = good;
+    bad[4] = 2;
+    assert!(matches!(Packs::decode_pack_header(&bad), None));
+    bad = good;
+    bad[6] = 1;
+    assert!(matches!(Packs::decode_pack_header(&bad), None));
+    // last < first
+    let backwards = Packs::encode_pack_header(&PackHeader { first: 200, last: 199, segments: 1 });
+    assert!(matches!(Packs::decode_pack_header(&backwards), None));
+    // no segments, and more segments than ledgers
+    let none = Packs::encode_pack_header(&PackHeader { first: 100, last: 199, segments: 0 });
+    assert!(matches!(Packs::decode_pack_header(&none), None));
+    let many = Packs::encode_pack_header(&PackHeader { first: 100, last: 199, segments: 101 });
+    assert!(matches!(Packs::decode_pack_header(&many), None));
+    let full = Packs::encode_pack_header(&PackHeader { first: 100, last: 199, segments: 100 });
+    assert!(matches!(Packs::decode_pack_header(&full), Some(_)));
+}
+
+#[test]
+#[partial]
+fn contiguous_ranges_are_accepted() {
+    let firsts: [u32; 3] = [100, 150, 151];
+    let counts: [u32; 3] = [50, 1, 49];
+    assert!(Packs::ranges_contiguous(100, 199, &firsts, &counts));
+    assert!(matches!(Packs::segment_of(&firsts, &counts, 100), Some(0)));
+    assert!(matches!(Packs::segment_of(&firsts, &counts, 149), Some(0)));
+    assert!(matches!(Packs::segment_of(&firsts, &counts, 150), Some(1)));
+    assert!(matches!(Packs::segment_of(&firsts, &counts, 199), Some(2)));
+    assert!(matches!(Packs::segment_of(&firsts, &counts, 99), None));
+    assert!(matches!(Packs::segment_of(&firsts, &counts, 200), None));
+    // up to the last sequence there is
+    let top_firsts: [u32; 2] = [4294967290, 4294967293];
+    let top_counts: [u32; 2] = [3, 3];
+    assert!(Packs::ranges_contiguous(4294967290, 4294967295, &top_firsts, &top_counts));
+    assert!(matches!(Packs::segment_of(&top_firsts, &top_counts, 4294967295), Some(1)));
+}
+
+#[test]
+#[partial]
+fn gaps_overlaps_and_bad_ends_are_refused() {
+    let counts: [u32; 3] = [50, 1, 49];
+    // a gap, and an overlap
+    assert!(!Packs::ranges_contiguous(100, 199, &[100, 151, 152], &counts));
+    assert!(!Packs::ranges_contiguous(100, 199, &[100, 149, 150], &counts));
+    // wrong start, short end, long end
+    let firsts: [u32; 3] = [100, 150, 151];
+    assert!(!Packs::ranges_contiguous(99, 199, &firsts, &counts));
+    assert!(!Packs::ranges_contiguous(100, 200, &firsts, &counts));
+    assert!(!Packs::ranges_contiguous(100, 198, &firsts, &counts));
+    // an empty segment, tables of different lengths, no segments
+    assert!(!Packs::ranges_contiguous(100, 199, &[100, 150, 150, 151], &[50, 0, 1, 49]));
+    assert!(!Packs::ranges_contiguous(100, 199, &firsts, &[50, 1]));
+    assert!(!Packs::ranges_contiguous(100, 199, &[], &[]));
+    // counts that would wrap a `u32`
+    assert!(!Packs::ranges_contiguous(4294967295, 4294967295, &[4294967295], &[4294967295]));
+}

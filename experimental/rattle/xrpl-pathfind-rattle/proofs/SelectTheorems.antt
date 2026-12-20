@@ -1,0 +1,446 @@
+-- Theorems about choosing a path (`specs/Select.antt`). `best_path` is proved equal to `best_max`
+-- and `cheapest_path` to `best_min`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from native.List use get_elem?
+from Rattle.xrpl_pathfind.types use Hop
+from Rattle.xrpl_pathfind.specs.Path use path_in, path_out
+from Rattle.xrpl_pathfind.specs.Select use best_max, best_min, better, cheaper, scan_max, scan_min
+from Rattle.xrpl_pathfind.crate.proofs.PathTheorems use path_within_send_max
+from Rattle.xrpl_pathfind.crate.proofs.StepLemmas use split
+
+-- The order behind `better`: nothing beats itself, and what does not beat `x` does not beat
+-- anything that `x` does not beat.
+pub better_irrefl : (ci co : ℕ) → better ci co ci co ≡ false
+better_irrefl ci co = grind
+
+pub better_trans : (ci co xi xo yi yo : ℕ) →
+  better ci co xi xo ≡ false → better xi xo yi yo ≡ false → better ci co yi yo ≡ false
+better_trans ci co xi xo yi yo first second = grind
+
+pub better_step : (ci co xi xo yi yo : ℕ) →
+  better ci co yi yo ≡ false → better xi xo yi yo ≡ true → better ci co xi xo ≡ false
+better_step ci co xi xo yi yo first second = grind
+
+-- What `better ≡ false` says in numbers.
+pub better_false : (ci co bi bo : ℕ) → better ci co bi bo ≡ false → (co ≤ bo) × (co ≡ bo → bi ≤ ci)
+better_false ci co bi bo worse = grind
+
+pub better_true : (ci co bi bo : ℕ) → (bo ≡ 0 → bi ≡ 0) → better ci co bi bo ≡ true → 0 < co
+better_true ci co bi bo clean wins = grind
+
+mod _ {A : Type 0} (take give : A → ℕ → ℕ) (s : ℕ) where
+
+  -- What the best candidate takes and delivers, after a scan from `(bi, bo)`.
+  abbrev pub top_in : List A → ℕ → ℕ → ℕ
+  top_in [] bi bo = bi
+  top_in (c ∷ r) bi bo =
+    cond (better (take c s) (give c s) bi bo) (top_in r (take c s) (give c s)) (top_in r bi bo)
+
+  abbrev pub top_out : List A → ℕ → ℕ → ℕ
+  top_out [] bi bo = bo
+  top_out (c ∷ r) bi bo =
+    cond (better (take c s) (give c s) bi bo) (top_out r (take c s) (give c s)) (top_out r bi bo)
+
+  -- One step of the scan: the candidate wins and becomes the state, or it loses and nothing changes.
+  pub max_step : (c : A) (r : List A) (bi bo : ℕ) →
+      (better (take c s) (give c s) bi bo ≡ true)
+      × (top_in (c ∷ r) bi bo ≡ top_in r (take c s) (give c s))
+      × (top_out (c ∷ r) bi bo ≡ top_out r (take c s) (give c s))
+      × ((i : ℕ) (best : Option ℕ) →
+          scan_max take give s (c ∷ r) i best bi bo ≡ scan_max take give s r (i + 1) (Some i) (take c s) (give c s))
+    ⊎ (better (take c s) (give c s) bi bo ≡ false)
+      × (top_in (c ∷ r) bi bo ≡ top_in r bi bo)
+      × (top_out (c ∷ r) bi bo ≡ top_out r bi bo)
+      × ((i : ℕ) (best : Option ℕ) →
+          scan_max take give s (c ∷ r) i best bi bo ≡ scan_max take give s r (i + 1) best bi bo)
+  max_step c r bi bo =
+    elim (split (better (take c s) (give c s) bi bo))
+      [ inl wins ↦
+          inl (wins,
+            ap (λ t. cond t (top_in r (take c s) (give c s)) (top_in r bi bo)) wins,
+            ap (λ t. cond t (top_out r (take c s) (give c s)) (top_out r bi bo)) wins,
+            λ i best. ap (λ t. cond t (scan_max take give s r (i + 1) (Some i) (take c s) (give c s))
+                                      (scan_max take give s r (i + 1) best bi bo)) wins)
+      | inr loses ↦
+          inr (loses,
+            ap (λ t. cond t (top_in r (take c s) (give c s)) (top_in r bi bo)) loses,
+            ap (λ t. cond t (top_out r (take c s) (give c s)) (top_out r bi bo)) loses,
+            λ i best. ap (λ t. cond t (scan_max take give s r (i + 1) (Some i) (take c s) (give c s))
+                                      (scan_max take give s r (i + 1) best bi bo)) loses)
+      ]
+
+  -- The scan only improves: what does not beat the state does not beat the final state.
+  pub top_keeps : (r : List A) (bi bo ci co : ℕ) →
+    better ci co bi bo ≡ false → better ci co (top_in r bi bo) (top_out r bi bo) ≡ false
+  top_keeps [] bi bo ci co worse = worse
+  top_keeps (c ∷ r) bi bo ci co worse =
+    elim (max_step c r bi bo)
+      [ inl won ↦
+          let next : better ci co (top_in r (take c s) (give c s)) (top_out r (take c s) (give c s)) ≡ false =
+            top_keeps r (take c s) (give c s) ci co (better_step ci co (take c s) (give c s) bi bo worse won.0) in
+          subst (λ v. better ci co v (top_out (c ∷ r) bi bo) ≡ false) (sym won.1)
+            (subst (λ v. better ci co (top_in r (take c s) (give c s)) v ≡ false) (sym won.2) next)
+      | inr lost ↦
+          let next : better ci co (top_in r bi bo) (top_out r bi bo) ≡ false = top_keeps r bi bo ci co worse in
+          subst (λ v. better ci co v (top_out (c ∷ r) bi bo) ≡ false) (sym lost.1)
+            (subst (λ v. better ci co (top_in r bi bo) v ≡ false) (sym lost.2) next)
+      ]
+
+  -- No candidate in the list beats the final state.
+  pub top_beats_all : (r : List A) (bi bo j : ℕ) (q : A) → get_elem? r j ≡ Some q →
+    better (take q s) (give q s) (top_in r bi bo) (top_out r bi bo) ≡ false
+  top_beats_all [] bi bo j q spot = absurd (cc spot)
+  top_beats_all (c ∷ r) bi bo zero q spot =
+    let same : c ≡ q = cc spot in
+    let head : better (take c s) (give c s) (top_in (c ∷ r) bi bo) (top_out (c ∷ r) bi bo) ≡ false =
+      elim (max_step c r bi bo)
+        [ inl won ↦
+            let next : better (take c s) (give c s) (top_in r (take c s) (give c s)) (top_out r (take c s) (give c s)) ≡ false =
+              top_keeps r (take c s) (give c s) (take c s) (give c s) (better_irrefl (take c s) (give c s)) in
+            subst (λ v. better (take c s) (give c s) v (top_out (c ∷ r) bi bo) ≡ false) (sym won.1)
+              (subst (λ v. better (take c s) (give c s) (top_in r (take c s) (give c s)) v ≡ false) (sym won.2) next)
+        | inr lost ↦
+            let next : better (take c s) (give c s) (top_in r bi bo) (top_out r bi bo) ≡ false =
+              top_keeps r bi bo (take c s) (give c s) lost.0 in
+            subst (λ v. better (take c s) (give c s) v (top_out (c ∷ r) bi bo) ≡ false) (sym lost.1)
+              (subst (λ v. better (take c s) (give c s) (top_in r bi bo) v ≡ false) (sym lost.2) next)
+        ] in
+    subst (λ v. better (take v s) (give v s) (top_in (c ∷ r) bi bo) (top_out (c ∷ r) bi bo) ≡ false) same head
+  top_beats_all (c ∷ r) bi bo (suc j) q spot =
+    elim (max_step c r bi bo)
+      [ inl won ↦
+          let next : better (take q s) (give q s) (top_in r (take c s) (give c s)) (top_out r (take c s) (give c s)) ≡ false =
+            top_beats_all r (take c s) (give c s) j q spot in
+          subst (λ v. better (take q s) (give q s) v (top_out (c ∷ r) bi bo) ≡ false) (sym won.1)
+            (subst (λ v. better (take q s) (give q s) (top_in r (take c s) (give c s)) v ≡ false) (sym won.2) next)
+      | inr lost ↦
+          let next : better (take q s) (give q s) (top_in r bi bo) (top_out r bi bo) ≡ false =
+            top_beats_all r bi bo j q spot in
+          subst (λ v. better (take q s) (give q s) v (top_out (c ∷ r) bi bo) ≡ false) (sym lost.1)
+            (subst (λ v. better (take q s) (give q s) (top_in r bi bo) v ≡ false) (sym lost.2) next)
+      ]
+
+  -- Candidate `k` of `all` takes `a` and delivers `b`, which is something.
+  abbrev pub Picked : List A → ℕ → ℕ → ℕ → Type 0
+  Picked all k a b = (p : A) × (get_elem? all k ≡ Some p) × (take p s ≡ a) × (give p s ≡ b) × (0 < b)
+
+  -- The index that the scan returns is that of a candidate with the final state's amounts.
+  -- `r` is what is left of `all` from index `i` on.
+  pub max_picks : (all r : List A) (i : ℕ) (best : Option ℕ) (bi bo : ℕ)
+    → ((j : ℕ) (q : A) → get_elem? r j ≡ Some q → get_elem? all (i + j) ≡ Some q)
+    → ((k : ℕ) → best ≡ Some k → Picked all k bi bo)
+    → (bo ≡ 0 → bi ≡ 0)
+    → (k : ℕ) → scan_max take give s r i best bi bo ≡ Some k → Picked all k (top_in r bi bo) (top_out r bi bo)
+  max_picks all [] i best bi bo suffix held clean k found = held k found
+  max_picks all (c ∷ r) i best bi bo suffix held clean k found =
+    let rest : (j : ℕ) (q : A) → get_elem? r j ≡ Some q → get_elem? all (i + 1 + j) ≡ Some q =
+      λ j q spot.
+        let shift : i + suc j ≡ i + 1 + j = omega in
+        subst (λ n. get_elem? all n ≡ Some q) shift (suffix (suc j) q spot) in
+    elim (max_step c r bi bo)
+      [ inl won ↦
+          let some : 0 < give c s = better_true (take c s) (give c s) bi bo clean won.0 in
+          let here : get_elem? all i ≡ Some c =
+            let flat : i + zero ≡ i = omega in
+            subst (λ n. get_elem? all n ≡ Some c) flat (suffix zero c refl) in
+          let next : Picked all k (top_in r (take c s) (give c s)) (top_out r (take c s) (give c s)) =
+            max_picks all r (i + 1) (Some i) (take c s) (give c s) rest
+              (λ n is.
+                let same : i ≡ n = cc is in
+                subst (λ v. Picked all v (take c s) (give c s)) same (c, here, refl, refl, some))
+              (λ none. absurd (omega (none, some)))
+              k (sym (won.3 i best) ∙ found) in
+          subst (λ v. Picked all k v (top_out (c ∷ r) bi bo)) (sym won.1)
+            (subst (λ v. Picked all k (top_in r (take c s) (give c s)) v) (sym won.2) next)
+      | inr lost ↦
+          let next : Picked all k (top_in r bi bo) (top_out r bi bo) =
+            max_picks all r (i + 1) best bi bo rest held clean k (sym (lost.3 i best) ∙ found) in
+          subst (λ v. Picked all k v (top_out (c ∷ r) bi bo)) (sym lost.1)
+            (subst (λ v. Picked all k (top_in r bi bo) v) (sym lost.2) next)
+      ]
+
+  -- A scan that returns nothing started with nothing and never found a winner.
+  pub max_none : (r : List A) (i : ℕ) (best : Option ℕ) (bi bo : ℕ) → scan_max take give s r i best bi bo ≡ None →
+    (best ≡ None) × (top_in r bi bo ≡ bi) × (top_out r bi bo ≡ bo)
+  max_none [] i best bi bo none = (none, refl, refl)
+  max_none (c ∷ r) i best bi bo none =
+    elim (max_step c r bi bo)
+      [ inl won ↦
+          let next : (Some i ≡ None) × (top_in r (take c s) (give c s) ≡ take c s) × (top_out r (take c s) (give c s) ≡ give c s) =
+            max_none r (i + 1) (Some i) (take c s) (give c s) (sym (won.3 i best) ∙ none) in
+          absurd (cc next.0)
+      | inr lost ↦
+          let next : (best ≡ None) × (top_in r bi bo ≡ bi) × (top_out r bi bo ≡ bo) =
+            max_none r (i + 1) best bi bo (sym (lost.3 i best) ∙ none) in
+          (next.0, lost.1 ∙ next.1, lost.2 ∙ next.2)
+      ]
+
+  -- The generic theorem for `scan_max` from the empty state.
+  pub max_best : (all : List A) (k : ℕ) → scan_max take give s all 0 None 0 0 ≡ Some k →
+    (p : A) × (get_elem? all k ≡ Some p) × (0 < give p s)
+    × ((j : ℕ) (q : A) → get_elem? all j ≡ Some q →
+        (give q s ≤ give p s) × (give q s ≡ give p s → take p s ≤ take q s))
+  max_best all k found =
+    let picked : Picked all k (top_in all 0 0) (top_out all 0 0) =
+      max_picks all all 0 None 0 0
+        (λ j q spot.
+          let flat : j ≡ 0 + j = omega in
+          subst (λ n. get_elem? all n ≡ Some q) flat spot)
+        (λ n is. absurd (cc is))
+        (λ _. refl)
+        k found in
+    (picked.0, picked.1, omega (picked.3, picked.4),
+      λ j q spot.
+        let worse : better (take q s) (give q s) (take picked.0 s) (give picked.0 s) ≡ false =
+          subst (λ v. better (take q s) (give q s) v (give picked.0 s) ≡ false) (sym picked.2)
+            (subst (λ v. better (take q s) (give q s) (top_in all 0 0) v ≡ false) (sym picked.3)
+              (top_beats_all all 0 0 j q spot)) in
+        better_false (take q s) (give q s) (take picked.0 s) (give picked.0 s) worse)
+
+  pub max_empty : (all : List A) → scan_max take give s all 0 None 0 0 ≡ None →
+    (j : ℕ) (q : A) → get_elem? all j ≡ Some q → give q s ≡ 0
+  max_empty all none j q spot =
+    let flat : (None ≡ None) × (top_in all 0 0 ≡ 0) × (top_out all 0 0 ≡ 0) = max_none all 0 None 0 0 none in
+    let worse : better (take q s) (give q s) 0 0 ≡ false =
+      subst (λ v. better (take q s) (give q s) v 0 ≡ false) flat.1
+        (subst (λ v. better (take q s) (give q s) (top_in all 0 0) v ≡ false) flat.2
+          (top_beats_all all 0 0 j q spot)) in
+    omega (better_false (take q s) (give q s) 0 0 worse).0
+
+-- Best-path selection maximizes delivered output: the chosen path delivers something, no path
+-- delivers more, and no path that delivers as much takes less.
+pub best_path_maximal : (s : ℕ) (paths : List (List Hop)) (k : ℕ) → best_max s paths ≡ Some k →
+  (p : List Hop) × (get_elem? paths k ≡ Some p) × (0 < path_out p s)
+  × ((j : ℕ) (q : List Hop) → get_elem? paths j ≡ Some q →
+      (path_out q s ≤ path_out p s) × (path_out q s ≡ path_out p s → path_in p s ≤ path_in q s))
+best_path_maximal s paths k found = max_best path_in path_out s paths k found
+
+-- The chosen index is in range.
+pub best_path_in_range : (s : ℕ) (paths : List (List Hop)) (k : ℕ) → best_max s paths ≡ Some k → k < length paths
+best_path_in_range s paths k found = at_bound paths k (best_path_maximal s paths k found).1
+
+-- No path is chosen only if no path delivers anything.
+pub best_path_none : (s : ℕ) (paths : List (List Hop)) → best_max s paths ≡ None →
+  (j : ℕ) (q : List Hop) → get_elem? paths j ≡ Some q → path_out q s ≡ 0
+best_path_none s paths none = max_empty path_in path_out s paths none
+
+-- The order behind `cheaper`, in the same way.
+pub cheaper_self : (d ci co : ℕ) → cheaper d ci co true ci ≡ false
+cheaper_self d ci co = grind
+
+pub cheaper_step : (d ci co xi xo : ℕ) (f : Bool) (bi : ℕ) →
+  cheaper d ci co f bi ≡ false → cheaper d xi xo f bi ≡ true → cheaper d ci co true xi ≡ false
+cheaper_step d ci co xi xo f bi first second = grind
+
+pub cheaper_false : (d ci co : ℕ) (f : Bool) (bi : ℕ) →
+  cheaper d ci co f bi ≡ false → 0 < co → d ≤ co → (f ≡ true) × (bi ≤ ci)
+cheaper_false d ci co f bi worse some enough = grind
+
+pub cheaper_true : (d ci co : ℕ) (f : Bool) (bi : ℕ) → cheaper d ci co f bi ≡ true → (0 < co) × (d ≤ co)
+cheaper_true d ci co f bi wins = grind
+
+pub cheaper_unfound : (d ci co bi : ℕ) → cheaper d ci co false bi ≡ false → d ≤ co → co ≡ 0
+cheaper_unfound d ci co bi worse enough = grind
+
+mod _ {A : Type 0} (take give : A → ℕ → ℕ) (s d : ℕ) where
+
+  -- Whether a scan from `(found, bi)` ends with a candidate, and what that candidate takes.
+  abbrev pub low_found : List A → Bool → ℕ → Bool
+  low_found [] f bi = f
+  low_found (c ∷ r) f bi =
+    cond (cheaper d (take c s) (give c s) f bi) (low_found r true (take c s)) (low_found r f bi)
+
+  abbrev pub low_in : List A → Bool → ℕ → ℕ
+  low_in [] f bi = bi
+  low_in (c ∷ r) f bi =
+    cond (cheaper d (take c s) (give c s) f bi) (low_in r true (take c s)) (low_in r f bi)
+
+  -- One step of the scan.
+  pub min_step : (c : A) (r : List A) (f : Bool) (bi : ℕ) →
+      (cheaper d (take c s) (give c s) f bi ≡ true)
+      × (low_found (c ∷ r) f bi ≡ low_found r true (take c s))
+      × (low_in (c ∷ r) f bi ≡ low_in r true (take c s))
+      × ((i : ℕ) (best : Option ℕ) →
+          scan_min take give s d (c ∷ r) i best f bi ≡ scan_min take give s d r (i + 1) (Some i) true (take c s))
+    ⊎ (cheaper d (take c s) (give c s) f bi ≡ false)
+      × (low_found (c ∷ r) f bi ≡ low_found r f bi)
+      × (low_in (c ∷ r) f bi ≡ low_in r f bi)
+      × ((i : ℕ) (best : Option ℕ) →
+          scan_min take give s d (c ∷ r) i best f bi ≡ scan_min take give s d r (i + 1) best f bi)
+  min_step c r f bi =
+    elim (split (cheaper d (take c s) (give c s) f bi))
+      [ inl wins ↦
+          inl (wins,
+            ap (λ t. cond t (low_found r true (take c s)) (low_found r f bi)) wins,
+            ap (λ t. cond t (low_in r true (take c s)) (low_in r f bi)) wins,
+            λ i best. ap (λ t. cond t (scan_min take give s d r (i + 1) (Some i) true (take c s))
+                                      (scan_min take give s d r (i + 1) best f bi)) wins)
+      | inr loses ↦
+          inr (loses,
+            ap (λ t. cond t (low_found r true (take c s)) (low_found r f bi)) loses,
+            ap (λ t. cond t (low_in r true (take c s)) (low_in r f bi)) loses,
+            λ i best. ap (λ t. cond t (scan_min take give s d r (i + 1) (Some i) true (take c s))
+                                      (scan_min take give s d r (i + 1) best f bi)) loses)
+      ]
+
+  -- The scan only improves.
+  pub low_keeps : (r : List A) (f : Bool) (bi ci co : ℕ) →
+    cheaper d ci co f bi ≡ false → cheaper d ci co (low_found r f bi) (low_in r f bi) ≡ false
+  low_keeps [] f bi ci co worse = worse
+  low_keeps (c ∷ r) f bi ci co worse =
+    elim (min_step c r f bi)
+      [ inl won ↦
+          let next : cheaper d ci co (low_found r true (take c s)) (low_in r true (take c s)) ≡ false =
+            low_keeps r true (take c s) ci co (cheaper_step d ci co (take c s) (give c s) f bi worse won.0) in
+          subst (λ v. cheaper d ci co v (low_in (c ∷ r) f bi) ≡ false) (sym won.1)
+            (subst (λ v. cheaper d ci co (low_found r true (take c s)) v ≡ false) (sym won.2) next)
+      | inr lost ↦
+          let next : cheaper d ci co (low_found r f bi) (low_in r f bi) ≡ false = low_keeps r f bi ci co worse in
+          subst (λ v. cheaper d ci co v (low_in (c ∷ r) f bi) ≡ false) (sym lost.1)
+            (subst (λ v. cheaper d ci co (low_found r f bi) v ≡ false) (sym lost.2) next)
+      ]
+
+  -- No candidate in the list is cheaper than the final state.
+  pub low_beats_all : (r : List A) (f : Bool) (bi j : ℕ) (q : A) → get_elem? r j ≡ Some q →
+    cheaper d (take q s) (give q s) (low_found r f bi) (low_in r f bi) ≡ false
+  low_beats_all [] f bi j q spot = absurd (cc spot)
+  low_beats_all (c ∷ r) f bi zero q spot =
+    let same : c ≡ q = cc spot in
+    let head : cheaper d (take c s) (give c s) (low_found (c ∷ r) f bi) (low_in (c ∷ r) f bi) ≡ false =
+      elim (min_step c r f bi)
+        [ inl won ↦
+            let next : cheaper d (take c s) (give c s) (low_found r true (take c s)) (low_in r true (take c s)) ≡ false =
+              low_keeps r true (take c s) (take c s) (give c s) (cheaper_self d (take c s) (give c s)) in
+            subst (λ v. cheaper d (take c s) (give c s) v (low_in (c ∷ r) f bi) ≡ false) (sym won.1)
+              (subst (λ v. cheaper d (take c s) (give c s) (low_found r true (take c s)) v ≡ false) (sym won.2) next)
+        | inr lost ↦
+            let next : cheaper d (take c s) (give c s) (low_found r f bi) (low_in r f bi) ≡ false =
+              low_keeps r f bi (take c s) (give c s) lost.0 in
+            subst (λ v. cheaper d (take c s) (give c s) v (low_in (c ∷ r) f bi) ≡ false) (sym lost.1)
+              (subst (λ v. cheaper d (take c s) (give c s) (low_found r f bi) v ≡ false) (sym lost.2) next)
+        ] in
+    subst (λ v. cheaper d (take v s) (give v s) (low_found (c ∷ r) f bi) (low_in (c ∷ r) f bi) ≡ false) same head
+  low_beats_all (c ∷ r) f bi (suc j) q spot =
+    elim (min_step c r f bi)
+      [ inl won ↦
+          let next : cheaper d (take q s) (give q s) (low_found r true (take c s)) (low_in r true (take c s)) ≡ false =
+            low_beats_all r true (take c s) j q spot in
+          subst (λ v. cheaper d (take q s) (give q s) v (low_in (c ∷ r) f bi) ≡ false) (sym won.1)
+            (subst (λ v. cheaper d (take q s) (give q s) (low_found r true (take c s)) v ≡ false) (sym won.2) next)
+      | inr lost ↦
+          let next : cheaper d (take q s) (give q s) (low_found r f bi) (low_in r f bi) ≡ false =
+            low_beats_all r f bi j q spot in
+          subst (λ v. cheaper d (take q s) (give q s) v (low_in (c ∷ r) f bi) ≡ false) (sym lost.1)
+            (subst (λ v. cheaper d (take q s) (give q s) (low_found r f bi) v ≡ false) (sym lost.2) next)
+      ]
+
+  -- Candidate `k` of `all` takes `a`, and delivers something and at least `d`.
+  abbrev pub Chosen : List A → ℕ → ℕ → Type 0
+  Chosen all k a = (p : A) × (get_elem? all k ≡ Some p) × (take p s ≡ a) × (0 < give p s) × (d ≤ give p s)
+
+  -- The index that the scan returns is that of a candidate with the final state's input.
+  pub min_picks : (all r : List A) (i : ℕ) (best : Option ℕ) (f : Bool) (bi : ℕ)
+    → ((j : ℕ) (q : A) → get_elem? r j ≡ Some q → get_elem? all (i + j) ≡ Some q)
+    → ((k : ℕ) → best ≡ Some k → Chosen all k bi)
+    → (k : ℕ) → scan_min take give s d r i best f bi ≡ Some k → Chosen all k (low_in r f bi)
+  min_picks all [] i best f bi suffix held k found = held k found
+  min_picks all (c ∷ r) i best f bi suffix held k found =
+    let rest : (j : ℕ) (q : A) → get_elem? r j ≡ Some q → get_elem? all (i + 1 + j) ≡ Some q =
+      λ j q spot.
+        let shift : i + suc j ≡ i + 1 + j = omega in
+        subst (λ n. get_elem? all n ≡ Some q) shift (suffix (suc j) q spot) in
+    elim (min_step c r f bi)
+      [ inl won ↦
+          let fit : (0 < give c s) × (d ≤ give c s) = cheaper_true d (take c s) (give c s) f bi won.0 in
+          let here : get_elem? all i ≡ Some c =
+            let flat : i + zero ≡ i = omega in
+            subst (λ n. get_elem? all n ≡ Some c) flat (suffix zero c refl) in
+          let next : Chosen all k (low_in r true (take c s)) =
+            min_picks all r (i + 1) (Some i) true (take c s) rest
+              (λ n is.
+                let same : i ≡ n = cc is in
+                subst (λ v. Chosen all v (take c s)) same (c, here, refl, fit.0, fit.1))
+              k (sym (won.3 i best) ∙ found) in
+          subst (λ v. Chosen all k v) (sym won.2) next
+      | inr lost ↦
+          let next : Chosen all k (low_in r f bi) =
+            min_picks all r (i + 1) best f bi rest held k (sym (lost.3 i best) ∙ found) in
+          subst (λ v. Chosen all k v) (sym lost.2) next
+      ]
+
+  -- A scan that returns nothing started with nothing and never found a candidate.
+  pub min_none : (r : List A) (i : ℕ) (best : Option ℕ) (f : Bool) (bi : ℕ) →
+    scan_min take give s d r i best f bi ≡ None → (best ≡ None) × (low_found r f bi ≡ f)
+  min_none [] i best f bi none = (none, refl)
+  min_none (c ∷ r) i best f bi none =
+    elim (min_step c r f bi)
+      [ inl won ↦
+          let next : (Some i ≡ None) × (low_found r true (take c s) ≡ true) =
+            min_none r (i + 1) (Some i) true (take c s) (sym (won.3 i best) ∙ none) in
+          absurd (cc next.0)
+      | inr lost ↦
+          let next : (best ≡ None) × (low_found r f bi ≡ f) =
+            min_none r (i + 1) best f bi (sym (lost.3 i best) ∙ none) in
+          (next.0, lost.1 ∙ next.1)
+      ]
+
+  -- The generic theorems for `scan_min` from the empty state.
+  pub min_best : (all : List A) (k : ℕ) → scan_min take give s d all 0 None false 0 ≡ Some k →
+    (p : A) × (get_elem? all k ≡ Some p) × (0 < give p s) × (d ≤ give p s)
+    × ((j : ℕ) (q : A) → get_elem? all j ≡ Some q → 0 < give q s → d ≤ give q s → take p s ≤ take q s)
+  min_best all k found =
+    let chosen : Chosen all k (low_in all false 0) =
+      min_picks all all 0 None false 0
+        (λ j q spot.
+          let flat : j ≡ 0 + j = omega in
+          subst (λ n. get_elem? all n ≡ Some q) flat spot)
+        (λ n is. absurd (cc is))
+        k found in
+    (chosen.0, chosen.1, chosen.3, chosen.4,
+      λ j q spot some enough.
+        let worse : cheaper d (take q s) (give q s) (low_found all false 0) (low_in all false 0) ≡ false =
+          low_beats_all all false 0 j q spot in
+        let least : (low_found all false 0 ≡ true) × (low_in all false 0 ≤ take q s) =
+          cheaper_false d (take q s) (give q s) (low_found all false 0) (low_in all false 0) worse some enough in
+        omega (chosen.2, least.1))
+
+  pub min_empty : (all : List A) → scan_min take give s d all 0 None false 0 ≡ None →
+    (j : ℕ) (q : A) → get_elem? all j ≡ Some q → d ≤ give q s → give q s ≡ 0
+  min_empty all none j q spot enough =
+    let flat : (None ≡ None) × (low_found all false 0 ≡ false) = min_none all 0 None false 0 none in
+    let worse : cheaper d (take q s) (give q s) false (low_in all false 0) ≡ false =
+      subst (λ v. cheaper d (take q s) (give q s) v (low_in all false 0) ≡ false) flat.1
+        (low_beats_all all false 0 j q spot) in
+    cheaper_unfound d (take q s) (give q s) (low_in all false 0) worse enough
+
+-- Cheapest-path selection minimizes input for a fixed output: the chosen path delivers something
+-- and at least `d`, and no path that does so takes less.
+pub cheapest_path_minimal : (s d : ℕ) (paths : List (List Hop)) (k : ℕ) → best_min s d paths ≡ Some k →
+  (p : List Hop) × (get_elem? paths k ≡ Some p) × (0 < path_out p s) × (d ≤ path_out p s)
+  × ((j : ℕ) (q : List Hop) → get_elem? paths j ≡ Some q → 0 < path_out q s → d ≤ path_out q s →
+      path_in p s ≤ path_in q s)
+cheapest_path_minimal s d paths k found = min_best path_in path_out s d paths k found
+
+pub cheapest_path_in_range : (s d : ℕ) (paths : List (List Hop)) (k : ℕ) → best_min s d paths ≡ Some k →
+  k < length paths
+cheapest_path_in_range s d paths k found = at_bound paths k (cheapest_path_minimal s d paths k found).1
+
+-- No path is chosen only if no path delivers `d` and something.
+pub cheapest_path_none : (s d : ℕ) (paths : List (List Hop)) → best_min s d paths ≡ None →
+  (j : ℕ) (q : List Hop) → get_elem? paths j ≡ Some q → d ≤ path_out q s → path_out q s ≡ 0
+cheapest_path_none s d paths none = min_empty path_in path_out s d paths none
+
+-- End to end: the path that `cheapest_path` chooses passes the slippage guard for `(send_max, d)`.
+pub cheapest_path_within_limits : (s d : ℕ) (paths : List (List Hop)) (k : ℕ) → best_min s d paths ≡ Some k →
+  (p : List Hop) × (get_elem? paths k ≡ Some p) × (path_in p s ≤ s) × (d ≤ path_out p s)
+cheapest_path_within_limits s d paths k found =
+  let chosen : (p : List Hop) × (get_elem? paths k ≡ Some p) × (0 < path_out p s) × (d ≤ path_out p s)
+      × ((j : ℕ) (q : List Hop) → get_elem? paths j ≡ Some q → 0 < path_out q s → d ≤ path_out q s →
+          path_in p s ≤ path_in q s) = cheapest_path_minimal s d paths k found in
+  (chosen.0, chosen.1, path_within_send_max chosen.0 s, chosen.3)

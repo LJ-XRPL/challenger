@@ -1,0 +1,208 @@
+#![total]
+
+//! Experimental C-ABI export of verified XRPL kernels (Rattle + AnTT). Research-only.
+//!
+//! Three layers:
+//!
+//! * `kernels.rs` is the code: plain `no_std` Rust, which `rustc` compiles as well
+//!   (`../rust-bridge`, for every target that the native library doesn't cover).
+//! * `FfiSpec` below carries what a `.rs` file may not: each kernel's contract, as a trait
+//!   clause. The impl in `kernels.rs` owes them, so Rattle proves the shipping code against the
+//!   specifications in `specs/`.
+//! * The `rattle_*` functions are the C ABI: one `#[unsafe(no_mangle)] extern "C" fn` per kernel,
+//!   each with a contract of its own, in the terms that a C caller sees.
+//!
+//! `#![total]` covers all three: every function is proved to return, with no panic, no overflow
+//! and no out-of-bounds index, on every input. No export has a `requires`, since nothing could
+//! check one against a foreign caller: a call that the kernel would refuse returns a refusal.
+//!
+//! There is no `#![targets(..)]` line, so every proof holds for a 32-bit `usize` as well as a
+//! 64-bit one: the `rustc` build of `kernels.rs` for `wasm32` is covered too.
+
+pub mod kernels;
+
+pub use kernels::{Kernels, VlError};
+
+/// The contracts of `kernels.rs`. The impl there, `Kernels`, owes each clause.
+pub trait FfiSpec {
+    /// Writes the canonical VL prefix of `len` to the front of `out` and returns its size, 1 to 3.
+    /// Returns 0 and writes nothing if `len` is above 918,744.
+    fn encode_vl(len: usize, out: &mut [u8; 3]) -> usize
+        ensures bytes { take result out.new ≡ specs.vl.encode len }
+        ensures count { result ≡ length (specs.vl.encode len) }
+        ensures rest { drop result out.new ≡ drop result out.old };
+
+    /// Decodes a VL length prefix at `buf[pos..]`. Returns `(len, prefix_len)`.
+    ///
+    /// Rejects `0xFF`, lengths above 918,744, and truncated input, for any `buf` and `pos`.
+    fn decode_vl(buf: &[u8], pos: usize) -> Result<(usize, usize), VlError>
+        ensures value { result ≡ specs.vl.decode (drop pos buf.now) }
+        ensures bounds {
+            (len n : ℕ) → result ≡ Ok (len, n)
+            → (len ≤ 918744) × (1 ≤ n) × (n ≤ 3) × (pos + n ≤ length buf.now)
+        };
+
+    /// Rounds `close_time` to the nearest multiple of `resolution` seconds, midpoints up.
+    /// `0` (close-time disagreement sentinel) is preserved; results above `u32::MAX` saturate.
+    fn round_close_time(close_time: u32, resolution: u8) -> u32
+        ensures { result ≡ specs.timing.round close_time resolution };
+
+    /// Effective close time: rounded, then clamped to at least `parent_close_time + 1` (saturating).
+    fn eff_close_time(close_time: u32, resolution: u8, parent_close_time: u32) -> u32
+        ensures { result ≡ specs.timing.eff close_time resolution parent_close_time };
+
+    /// The input that is left after the trading fee: `dx * (100000 - fee) / 100000`.
+    fn after_fee(dx: u64, fee: u32) -> u64
+        requires fee_cap { fee ≤ 1000 }
+        ensures value { result ≡ specs.amm.after_fee dx fee }
+        ensures bounded { result ≤ dx };
+
+    /// The output `dy` of swapping `dx` into a pool `(x, y)`:
+    /// `y * dx' / (x + dx')`, where `dx'` is `dx` after the fee.
+    fn swap_out(x: u64, y: u64, dx: u64, fee: u32) -> u64
+        requires pool_in { 0 < x }
+        requires pool_out { 0 < y }
+        requires fee_cap { fee ≤ 1000 }
+        ensures value { result ≡ specs.amm.swap_out x y dx fee }
+        ensures never_drains { result < y }
+        ensures no_value_created { x * y ≤ (x + dx) * (y - result) }
+        ensures fee_costs { result ≤ y * dx / (x + dx) };
+
+    /// `swap_out` for any input: `None` unless both reserves are funded and the fee is at most 1%.
+    fn swap_out_checked(x: u64, y: u64, dx: u64, fee: u32) -> Option<u64>
+        ensures value {
+            result ≡ cond (specs.amm.live x y fee) (Some (specs.amm.swap_out x y dx fee)) None
+        }
+        ensures safe {
+            (dy : ℕ) → result ≡ Some dy → (dy < y) × (x * y ≤ (x + dx) * (y - dy))
+        };
+
+    /// The XOR of the outputs of each of `inputs` swapped alone into the pool `(x, y)`:
+    /// a batch of independent quotes in one call. 0 if the pool isn't live.
+    fn swap_out_fold(x: u64, y: u64, fee: u32, inputs: &[u64]) -> u64
+        ensures { result ≡ cond (specs.amm.live x y fee) (specs.amm.fold x y fee 0 inputs.now) 0 };
+
+    /// The full 128-bit product of two 64-bit amounts. It can't overflow.
+    fn wide_mul(a: u64, b: u64) -> u128
+        ensures { result ≡ a * b };
+
+    /// Whether an incoming offer crosses a resting one: every amount is non-zero and the maker's
+    /// rate `maker_pays / maker_gets` is no worse than the taker's limit `taker_gets / taker_pays`.
+    /// A passive taker needs a strictly better rate.
+    fn offers_cross(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> bool
+        ensures { result ≡ specs.crossing.cross taker_gets taker_pays maker_gets maker_pays is_passive };
+
+    /// Shares minted for depositing `assets`: `assets * total_shares / total_assets`, rounded down.
+    ///
+    /// An empty vault mints one share per asset unit. A deposit that would mint no shares is
+    /// refused, which is the guard against the inflation (donation) attack.
+    fn preview_deposit(assets: u64, total_assets: u64, total_shares: u64) -> Option<u64>
+        ensures value { result ≡ specs.vault.preview assets total_assets total_shares }
+        ensures nonzero { (sh : ℕ) → result ≡ Some sh → (0 < sh) × (0 < assets) }
+        ensures rounds_down { (sh : ℕ) → result ≡ Some sh → sh * total_assets ≤ assets * total_shares }
+        ensures tight {
+            (sh : ℕ) → result ≡ Some sh → 0 < total_assets →
+            assets * total_shares < (sh + 1) * total_assets
+        };
+}
+
+// ---------------------------------------------------------------------------
+// The C ABI. A `&[T]` is two C parameters, its address and its length; a `&mut T` is a pointer.
+// ---------------------------------------------------------------------------
+
+/// `size_t rattle_encode_vl(size_t len, uint8_t out[3])`: the prefix's size, or 0 if `len` has none.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_encode_vl(len: usize, out: &mut [u8; 3]) -> usize
+    ensures bytes { take result out.new ≡ specs.vl.encode len }
+    ensures count { result ≡ length (specs.vl.encode len) }
+    ensures rest { drop result out.new ≡ drop result out.old }
+{
+    Kernels::encode_vl(len, out)
+}
+
+/// `uint32_t rattle_decode_vl(const uint8_t *buf, size_t buf_len, size_t pos, size_t *len)`.
+///
+/// Returns the prefix's size (1 to 3) and stores the payload length in `*len`, or returns
+/// 16 (input ends inside the prefix), 17 (length above 918,744) or 18 (`0xFF`) and leaves `*len`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_decode_vl(buf: &[u8], pos: usize, len: &mut usize) -> u32
+    ensures status { result ≡ specs.vl.code (specs.vl.decode (drop pos buf.now)) }
+    ensures payload { len.new ≡ specs.vl.payload len.old (specs.vl.decode (drop pos buf.now)) }
+{
+    match Kernels::decode_vl(buf, pos) {
+        Ok((payload, prefix)) => {
+            *len = payload;
+            prefix as u32
+        }
+        Err(VlError::UnexpectedEof) => 16,
+        Err(VlError::VlLengthTooLarge) => 17,
+        Err(VlError::InvalidVlLength) => 18,
+    }
+}
+
+/// `uint32_t rattle_round_close_time(uint32_t close_time, uint8_t resolution)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_round_close_time(close_time: u32, resolution: u8) -> u32
+    ensures { result ≡ specs.timing.round close_time resolution }
+{
+    Kernels::round_close_time(close_time, resolution)
+}
+
+/// `uint32_t rattle_eff_close_time(uint32_t close_time, uint8_t resolution, uint32_t parent_close_time)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_eff_close_time(close_time: u32, resolution: u8, parent_close_time: u32) -> u32
+    ensures { result ≡ specs.timing.eff close_time resolution parent_close_time }
+{
+    Kernels::eff_close_time(close_time, resolution, parent_close_time)
+}
+
+/// `bool rattle_amm_swap_out(uint64_t x, uint64_t y, uint64_t dx, uint32_t fee, uint64_t *out)`.
+///
+/// Stores the swap's output in `*out` and returns `true`, or returns `false` and leaves `*out`
+/// if a reserve is empty or the fee is above 1,000.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_amm_swap_out(x: u64, y: u64, dx: u64, fee: u32, out: &mut u64) -> bool
+    ensures status { result ≡ specs.amm.live x y fee }
+    ensures value { out.new ≡ cond (specs.amm.live x y fee) (specs.amm.swap_out x y dx fee) out.old }
+    ensures never_drains { result ≡ true → out.new < y }
+    ensures no_value_created { result ≡ true → x * y ≤ (x + dx) * (y - out.new) }
+{
+    match Kernels::swap_out_checked(x, y, dx, fee) {
+        Some(dy) => {
+            *out = dy;
+            true
+        }
+        None => false,
+    }
+}
+
+/// `uint64_t rattle_amm_swap_out_fold(uint64_t x, uint64_t y, uint32_t fee, const uint64_t *inputs, size_t count)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_amm_swap_out_fold(x: u64, y: u64, fee: u32, inputs: &[u64]) -> u64
+    ensures { result ≡ cond (specs.amm.live x y fee) (specs.amm.fold x y fee 0 inputs.now) 0 }
+{
+    Kernels::swap_out_fold(x, y, fee, inputs)
+}
+
+/// `bool rattle_offers_cross(uint64_t taker_gets, uint64_t taker_pays, uint64_t maker_gets, uint64_t maker_pays, bool is_passive)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_offers_cross(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> bool
+    ensures { result ≡ specs.crossing.cross taker_gets taker_pays maker_gets maker_pays is_passive }
+{
+    Kernels::offers_cross(taker_gets, taker_pays, maker_gets, maker_pays, is_passive)
+}
+
+/// `uint64_t rattle_vault_preview_deposit(uint64_t assets, uint64_t total_assets, uint64_t total_shares)`.
+///
+/// The shares minted, or 0 for a refusal: an accepted deposit always mints at least one share.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_vault_preview_deposit(assets: u64, total_assets: u64, total_shares: u64) -> u64
+    ensures value { result ≡ specs.vault.or_zero (specs.vault.preview assets total_assets total_shares) }
+    ensures accepted { 0 < result → specs.vault.preview assets total_assets total_shares ≡ Some result }
+    ensures rounds_down { result * total_assets ≤ assets * total_shares }
+{
+    match Kernels::preview_deposit(assets, total_assets, total_shares) {
+        Some(shares) => shares,
+        None => 0,
+    }
+}

@@ -1,0 +1,5 @@
+/bazel-*
+/MODULE.bazel.lock
+# Copies of the sibling crates, written by tools/sync-deps.sh.
+/deps/
+/rust-bridge/target/

@@ -1,0 +1,69 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod AmmMath
+pub mod Bits
+pub mod TimingTheorems
+pub mod VlLemmas
+pub mod VlTheorems
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use drop_of_length-le
+from Rattle.xrpl_ffi.crate.proofs.AmmMath use fee_lowers, product_kept
+from Rattle.xrpl_ffi.crate.proofs.Bits use mask8
+from Rattle.xrpl_ffi.crate.proofs.VlLemmas use put1, put2, put3
+from Rattle.xrpl_ffi.crate.needs use
+    kernels-impl-FfiSpec-for-Kernels-encode_vl-returns-goal,
+    kernels-impl-FfiSpec-for-Kernels-swap_out-returns-goal
+
+pub ruleset default_tactic = (auto, drop_next, drop_of_length-le, mask8)
+
+-- Each branch wrote the prefix's bytes to the front of the three-byte buffer: `put1`, `put2`, `put3`.
+pub kernels-impl-FfiSpec-for-Kernels-encode_vl-returns {𝓁} : kernels-impl-FfiSpec-for-Kernels-encode_vl-returns-goal {𝓁}
+kernels-impl-FfiSpec-for-Kernels-encode_vl-returns known =
+  elim known.if-len-le192.branch
+    [ inl one ↦
+        grind (default_tactic, known.end-out, one.out-is, one.value-is,
+          put1 known.args.out.old (known.args.len % (2 ^ 8)) known.ranges.out-length)
+    | inr more ↦
+        elim more.if-len-le12480.branch
+          [ inl two ↦
+              grind (default_tactic, known.end-out, more.out-is, more.value-is, two.out-is, two.value-is,
+                put2 known.args.out.old (193 + ((two.adjusted.result / (2 ^ 8)) % (2 ^ 8)))
+                  ((bit_and two.adjusted.result 255) % (2 ^ 8)) known.ranges.out-length)
+          | inr most ↦
+              elim most.if-len-le918744.branch
+                [ inl three ↦
+                    grind (default_tactic, known.end-out, more.out-is, more.value-is, most.out-is, most.value-is,
+                      three.out-is, three.value-is,
+                      put3 known.args.out.old (241 + ((three.adjusted.result / (2 ^ 16)) % (2 ^ 8)))
+                        ((bit_and (three.adjusted.result / (2 ^ 8)) 255) % (2 ^ 8))
+                        ((bit_and three.adjusted.result 255) % (2 ^ 8)) known.ranges.out-length)
+                | inr none ↦
+                    grind (default_tactic, known.end-out, more.out-is, more.value-is, most.out-is, most.value-is,
+                      none.out-is, none.value-is)
+                ]
+          ]
+    ]
+
+-- The fee only lowers the input, so the pool's product doesn't fall (`product_kept`) and the output
+-- is at most that of the same swap without a fee (`fee_lowers`).
+pub kernels-impl-FfiSpec-for-Kernels-swap_out-returns {𝓁} : kernels-impl-FfiSpec-for-Kernels-swap_out-returns-goal {𝓁}
+kernels-impl-FfiSpec-for-Kernels-swap_out-returns known =
+  let small : known.paid.result ≤ known.args.dx = omega (known.paid.is, known.after_fee.ensures.bounded) in
+  grind (default_tactic,
+    product_kept known.args.x known.args.y known.args.dx known.paid.result small,
+    fee_lowers known.args.x known.args.y known.args.dx known.paid.result known.requires.pool_in small)

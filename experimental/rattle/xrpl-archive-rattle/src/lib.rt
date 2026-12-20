@@ -1,0 +1,98 @@
+#![total]
+
+//! Experimental verified archive kernels for Challenger (Rattle + AnTT). Research-only.
+//!
+//! Dual-compile layout: the code is in plain `.rs` files (`bloom.rs`, `pack.rs`), which `rustc`
+//! also compiles for any target (see `rust/lib.rs`). This `.rt` root carries what a `.rs` file may
+//! not: the crate-wide `#![total]` mark and, as trait clauses, each function's contract. An impl
+//! in a `.rs` file owes its trait's clauses, so every function below is proved total (it returns,
+//! and no index, overflow, shift or division check in it can ever fire) and proved to meet its
+//! `ensures`, for every input.
+//!
+//! There is no `#![targets(..)]` line, so every proof holds for a 32-bit `usize` as well as a 64-bit one.
+
+pub mod bloom;
+pub mod pack;
+pub mod theorems;
+
+pub use pack::PackHeader;
+
+/// Contracts of `bloom.rs`. `specs.has bits h` says that probe `h` is set in `bits`, and
+/// `specs.put bits h` sets it; `specs.mem` and `specs.ins` do that for the five probes of a key.
+/// A filter of no bytes holds every key: it can rule nothing out.
+pub trait BloomSpec {
+    /// Probe `i` of a key: the little-endian word at bytes `4 * i ..`. `0` for `i >= 5`.
+    fn probe(key: &[u8; 20], i: usize) -> u32
+        ensures { result ≡ specs.probe key.now i };
+
+    /// The byte of a `len`-byte filter that holds probe `hash`. `0` for an empty filter.
+    fn slot(len: usize, hash: u32) -> usize
+        ensures value { result ≡ specs.slot len hash }
+        ensures bound { 0 < len → result < len };
+
+    /// The bit of that byte that holds probe `hash`.
+    fn mask(hash: u32) -> u8
+        ensures { result ≡ specs.mask hash };
+
+    /// Sets the bit of probe `hash`. Changes no other bit, and never the length.
+    fn set_bit(bits: &mut [u8], hash: u32)
+        ensures { bits.new ≡ specs.put bits.old hash };
+
+    /// Whether the bit of probe `hash` is set.
+    fn test_bit(bits: &[u8], hash: u32) -> bool
+        ensures { result ≡ specs.has bits.now hash };
+
+    /// Adds a key: sets its five probes.
+    fn insert(bits: &mut [u8], key: &[u8; 20])
+        ensures { bits.new ≡ specs.ins bits.old key.now };
+
+    /// Whether all five probes of a key are set. `false` means that the key was never inserted.
+    fn contains(bits: &[u8], key: &[u8; 20]) -> bool
+        ensures { result ≡ specs.mem bits.now key.now };
+
+    /// `dst |= src`, byte by byte. `false`, and `dst` is unchanged, if the lengths differ.
+    fn union(dst: &mut [u8], src: &[u8]) -> bool
+        ensures len { length dst.new ≡ length dst.old }
+        ensures value { result ≡ eqb (length dst.old) (length src.now) }
+        ensures hit { result ≡ true → (j : ℕ) → j < length dst.old → specs.at dst.new j ≡ bit_or (specs.at dst.old j) (specs.at src.now j) }
+        ensures miss { result ≡ false → dst.new ≡ dst.old };
+}
+
+/// Contracts of `pack.rs`. `specs.header_bytes first last segments` is the 20 bytes of a header,
+/// `specs.valid` says which headers are well formed, and `specs.tiled next stop firsts counts`
+/// says that the segments tile the sequences `next .. stop` in order: no gap, no overlap, none empty.
+pub trait PackSpec {
+    /// Byte `k` of a little-endian `u32`; the top byte for `k >= 3`.
+    fn le_byte(value: u32, k: u8) -> u8
+        ensures { result ≡ specs.le_byte value k };
+
+    /// The little-endian `u32` at bytes `at .. at + 4`; `0` if they are not all there.
+    fn le32_at(bytes: &[u8], at: usize) -> u32
+        ensures { result ≡ specs.le32_at bytes.now at };
+
+    /// Whether a header is well formed: `first <= last`, and between 1 and `last - first + 1` segments.
+    fn header_valid(first: u32, last: u32, segments: u32) -> bool
+        ensures { result ≡ specs.valid first last segments };
+
+    /// The 20 bytes of a header.
+    fn encode_pack_header(header: &PackHeader) -> [u8; 20]
+        ensures { result ≡ specs.header_bytes header.now.first header.now.last header.now.segments };
+
+    /// The header that `bytes` is the encoding of, if it is the encoding of a well-formed one.
+    fn decode_pack_header(bytes: &[u8]) -> Option<PackHeader>
+        ensures hit { (h : types.pack-PackHeader) → result ≡ Some h → (bytes.now ≡ specs.header_bytes h.first h.last h.segments) × (specs.valid h.first h.last h.segments ≡ true) }
+        ensures miss { result ≡ None → (f l s : ℕ) → f < 2 ^ 32 → l < 2 ^ 32 → s < 2 ^ 32 → specs.valid f l s ≡ true → bytes.now ≢ specs.header_bytes f l s };
+
+    /// Whether the segments tile `first ..= last` exactly: the first starts at `first`, each next
+    /// one starts where the one before ends, none is empty, and the last ends at `last`.
+    fn ranges_contiguous(first: u32, last: u32, firsts: &[u32], counts: &[u32]) -> bool
+        ensures { result ≡ specs.tiled first (last + 1) firsts.now counts.now };
+
+    /// The index of the first segment that holds `seq`.
+    fn segment_of(firsts: &[u32], counts: &[u32], seq: u32) -> Option<usize>
+        ensures hit { (i : ℕ) → result ≡ Some i → specs.InSeg firsts.now counts.now i seq }
+        ensures miss { result ≡ None → length firsts.now ≡ length counts.now → (i : ℕ) → ¬ specs.InSeg firsts.now counts.now i seq };
+}
+
+#[cfg(test)]
+mod tests;

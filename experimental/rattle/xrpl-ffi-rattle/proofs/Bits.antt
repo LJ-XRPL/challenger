@@ -1,0 +1,29 @@
+-- Word-level facts that turn the code's masks and shifts into `/` and `%`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bits use bit_and-two-pow-sub-one, mul-two-pow-bit_or
+
+pub mask8 : (n : ℕ) → bit_and n 255 ≡ n % 256
+mask8 n = bit_and-two-pow-sub-one 8 n
+
+pub mask4 : (n : ℕ) → bit_and n 15 ≡ n % 16
+mask4 n = bit_and-two-pow-sub-one 4 n
+
+-- `(t << 4) | f` for a field nibble.
+pub or4 : (t f : ℕ) → f < 16 → bit_or (t * 16) f ≡ t * 16 + f
+or4 t f small = mul-two-pow-bit_or 4 t f small
+
+-- `(t << 16) | f` for a 16-bit field code.
+pub or16 : (t f : ℕ) → f < 65536 → bit_or (t * 65536) f ≡ t * 65536 + f
+or16 t f small = mul-two-pow-bit_or 16 t f small

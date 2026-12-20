@@ -1,0 +1,34 @@
+-- Exact offer-quality comparison and the crossing test. Same definitions as xrpl-orderbook-rattle's specs.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Offer `a` is at least as good as offer `b`: a_pays / a_gets ≤ b_pays / b_gets, cross-multiplied.
+abbrev pub le : ℕ → ℕ → ℕ → ℕ → Bool
+le a_pays a_gets b_pays b_gets = leb (a_pays * b_gets) (b_pays * a_gets)
+
+-- Offer `a` is strictly better than offer `b`.
+abbrev pub lt : ℕ → ℕ → ℕ → ℕ → Bool
+lt a_pays a_gets b_pays b_gets = ltb (a_pays * b_gets) (b_pays * a_gets)
+
+-- All four amounts are non-zero.
+abbrev pub live : ℕ → ℕ → ℕ → ℕ → Bool
+live taker_gets taker_pays maker_gets maker_pays =
+  (ltb 0 taker_gets && ltb 0 taker_pays) && (ltb 0 maker_gets && ltb 0 maker_pays)
+
+-- The maker's offer `(maker_pays, maker_gets)` against the taker's limit, which is the taker's own
+-- offer seen from the maker's book: `(taker_gets, taker_pays)`. Passive takers need a strictly better rate.
+abbrev pub cross : ℕ → ℕ → ℕ → ℕ → Bool → Bool
+cross taker_gets taker_pays maker_gets maker_pays passive =
+  live taker_gets taker_pays maker_gets maker_pays
+  && cond passive (lt maker_pays maker_gets taker_gets taker_pays) (le maker_pays maker_gets taker_gets taker_pays)

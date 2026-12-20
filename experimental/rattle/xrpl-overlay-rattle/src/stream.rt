@@ -1,0 +1,104 @@
+//! Walking a receive buffer frame by frame.
+//!
+//! `next_frame` looks at one cursor and never moves it. `scan` moves it over every whole frame.
+//! A step that delivers a frame moves the cursor by at least 6 bytes and never past the end of
+//! the buffer, so the walk stops: `scan` is total.
+
+use crate::framing::{decode_header, Decoded};
+
+/// What is at a cursor.
+#[derive(Copy, Clone)]
+pub enum Step {
+    /// The frame at the cursor is not all there yet.
+    Pending,
+    /// A whole uncompressed frame: its payload is `buf[payload_start..end]`, and the next frame
+    /// starts at `end`.
+    Frame { payload_start: usize, end: usize, msg_type: u16 },
+    /// A valid compressed header. Compression is not supported, so the peer is dropped.
+    Compressed,
+    /// A header whose length is over its type's limit.
+    Rejected,
+    /// No header starts with the byte at the cursor.
+    Corrupt,
+}
+
+/// Looks at the frame that starts at `pos`.
+///
+/// - `value`: the result is `specs.step`.
+/// - `progress`: a frame's payload starts 6 bytes after the cursor, ends inside the buffer, and
+///   is at most 16 MiB long. So the next cursor, `e`, is beyond this one and within the buffer.
+pub fn next_frame(buf: &[u8], pos: usize) -> Step
+    requires { pos ≤ length buf.now }
+    ensures value { result ≡ specs.step buf.now pos }
+    ensures progress {
+        (s e t : ℕ) → result ≡ specs.frame s e t →
+            (s ≡ pos + 6) × (s ≤ e) × (e ≤ length buf.now) × (e - s ≤ 16777216)
+    }
+{
+    match decode_header(&buf[pos..]) {
+        Decoded::NeedMore => Step::Pending,
+        Decoded::Oversize => Step::Rejected,
+        Decoded::Malformed => Step::Corrupt,
+        Decoded::Ready { compressed, payload_len, uncompressed_len: _, msg_type } => {
+            if compressed {
+                return Step::Compressed;
+            }
+            let avail = buf.len() - pos;
+            let need = payload_len as usize;
+            if avail - 6 < need {
+                return Step::Pending;
+            }
+            Step::Frame { payload_start: pos + 6, end: pos + 6 + need, msg_type }
+        }
+    }
+}
+
+/// Moves the cursor over the frame at `pos`, if a whole one is there, and leaves it otherwise.
+///
+/// - `monotone`: the cursor never moves back, and never past the end of the buffer.
+/// - `progress`: over a frame it moves to that frame's end, which is at least 6 bytes on.
+/// - `stays`: with no whole frame at the cursor, it stays.
+pub fn advance(buf: &[u8], pos: usize) -> usize
+    requires { pos ≤ length buf.now }
+    ensures monotone { (pos ≤ result) × (result ≤ length buf.now) }
+    ensures progress {
+        (e : ℕ) → specs.frame_end (specs.step buf.now pos) ≡ Some e → (result ≡ e) × (pos + 6 ≤ result)
+    }
+    ensures stays { specs.frame_end (specs.step buf.now pos) ≡ None → result ≡ pos }
+{
+    match next_frame(buf, pos) {
+        Step::Frame { payload_start: _, end, msg_type: _ } => end,
+        _ => pos,
+    }
+}
+
+/// Walks over every whole frame at the front of `buf`. Returns the number of frames, the number
+/// of bytes that they take, and why the walk stopped there.
+///
+/// - `bound`: no more is consumed than is buffered.
+/// - `progress`: each frame took at least 6 bytes.
+/// - `chain`: the cursor is where `frames` steps from 0 lead.
+/// - `stop`: the last step is the one at the final cursor, and it delivers no frame.
+/// - `most`: so the buffer has no further whole frame: `frames` is the most that it holds.
+pub fn scan(buf: &[u8]) -> (usize, usize, Step)
+    ensures bound { result.1 ≤ length buf.now }
+    ensures progress { 6 * result.0 ≤ result.1 }
+    ensures chain { specs.reach buf.now result.0 ≡ Some result.1 }
+    ensures stop { (result.2 ≡ specs.step buf.now result.1) × (specs.frame_end result.2 ≡ None) }
+    ensures most { specs.reach buf.now (result.0 + 1) ≡ None }
+{
+    let mut pos: usize = 0;
+    let mut frames: usize = 0;
+    'walk: loop {
+        let step = next_frame(buf, pos);
+        match step {
+            Step::Frame { payload_start: _, end, msg_type: _ } => {
+                pos = end;
+                frames += 1;
+            }
+            other => {
+                return (frames, pos, other);
+            }
+        }
+    }
+}

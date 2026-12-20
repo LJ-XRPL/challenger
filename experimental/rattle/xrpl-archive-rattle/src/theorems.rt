@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+
+//! The proof wrapper: laws of the compiled code, as contracts.
+//!
+//! Each function here composes functions of `bloom.rs` and `pack.rs`, and its `ensures` is the
+//! law. Rattle proves it from those functions' contracts and the theorems in
+//! `proofs/BloomTheorems.antt` and `proofs/PackTheorems.antt`. `rustc` never reads this file.
+
+use crate::bloom::Bloom;
+use crate::pack::{PackHeader, Packs};
+use crate::{BloomSpec, PackSpec};
+
+/// Zero false negatives: a key that was inserted is contained. For every filter and every key.
+pub fn no_false_negative(bits: &mut [u8], key: &[u8; 20]) -> bool
+    ensures { result ≡ true }
+{
+    Bloom::insert(bits, key);
+    Bloom::contains(bits, key)
+}
+
+/// Monotonicity: inserting `added` never clears `present`. Returns `before implies after`.
+pub fn insert_keeps(bits: &mut [u8], present: &[u8; 20], added: &[u8; 20]) -> bool
+    ensures { result ≡ true }
+{
+    let before = Bloom::contains(bits, present);
+    Bloom::insert(bits, added);
+    let after = Bloom::contains(bits, present);
+    !before || after
+}
+
+/// Union soundness: a key that either filter contains is contained in their union. Returns
+/// `(in left or in right) implies in union`; filters of different lengths have no union.
+pub fn union_sound(left: &mut [u8], right: &[u8], key: &[u8; 20]) -> bool
+    ensures { result ≡ true }
+{
+    let in_left = Bloom::contains(left, key);
+    let in_right = Bloom::contains(right, key);
+    if !Bloom::union(left, right) {
+        return true;
+    }
+    let in_union = Bloom::contains(left, key);
+    !(in_left || in_right) || in_union
+}
+
+/// Decoding the bytes of a well-formed header gives the header back.
+pub fn header_round_trip(header: &PackHeader) -> Option<PackHeader>
+    requires { specs.valid header.now.first header.now.last header.now.segments ≡ true }
+    ensures { result ≡ Some header.now }
+{
+    let wire = Packs::encode_pack_header(header);
+    Packs::decode_pack_header(&wire)
+}
+
+/// The bytes of a header that is not well formed are refused.
+pub fn header_refused(header: &PackHeader) -> Option<PackHeader>
+    requires { specs.valid header.now.first header.now.last header.now.segments ≡ false }
+    ensures { result ≡ None }
+{
+    let wire = Packs::encode_pack_header(header);
+    Packs::decode_pack_header(&wire)
+}
+
+/// Encoding what `decode_pack_header` accepted gives the same bytes back: no two inputs decode
+/// to the same header.
+pub fn header_reencode(bytes: &[u8]) -> Option<[u8; 20]>
+    ensures { (again : List ℕ) → result ≡ Some again → again ≡ bytes.now }
+{
+    match Packs::decode_pack_header(bytes) {
+        Some(header) => Some(Packs::encode_pack_header(&header)),
+        None => None,
+    }
+}
+
+/// Gap-free continuity: if the segments are contiguous over `first ..= last`, every sequence in
+/// that range is in a segment, and `segment_of` finds it.
+pub fn contiguous_covers(first: u32, last: u32, firsts: &[u32], counts: &[u32], seq: u32) -> Option<usize>
+    requires { (first ≤ seq) × (seq ≤ last) }
+    ensures found { specs.tiled first (last + 1) firsts.now counts.now ≡ true → result ≢ None }
+    ensures inside { (i : ℕ) → result ≡ Some i → specs.InSeg firsts.now counts.now i seq }
+{
+    if !Packs::ranges_contiguous(first, last, firsts, counts) {
+        return None;
+    }
+    Packs::segment_of(firsts, counts, seq)
+}

@@ -1,0 +1,62 @@
+-- Theorems about payment channels, stated on the definitions of `specs/Lib.antt`.
+-- `src/paychan.rt` is proved equal to these definitions (the `value` clauses). Nothing here cites a goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_checks.specs use channel_expired, closes_now, settle_expiration, u32_max
+
+-- The rule of fixCleanup3_2_0 is the stricter one: what it calls expired, the old rule did too.
+pub strict_implies_legacy :
+  (now : ℕ) (mark : Option ℕ) → channel_expired now mark true ≡ true → channel_expired now mark false ≡ true
+strict_implies_legacy now None dead = absurd grind
+strict_implies_legacy now (Some t) dead = grind
+
+-- The two rules differ only at the mark itself.
+pub rules_differ_at_mark :
+  (now t : ℕ) → now ≢ t → channel_expired now (Some t) true ≡ channel_expired now (Some t) false
+rules_differ_at_mark now t apart = grind
+
+-- Expiry is final under either rule.
+pub expiry_final :
+  (now later : ℕ) (mark : Option ℕ) (strict : Bool) → now ≤ later →
+  channel_expired now mark strict ≡ true → channel_expired later mark strict ≡ true
+expiry_final now later None strict order dead = absurd grind
+expiry_final now later (Some t) strict order dead = grind
+
+-- A close request never extends a channel's expiration, and never passes now + SettleDelay.
+pub settle_never_extends :
+  (now delay e : ℕ) → settle_expiration now delay (Some e) ≤ e
+settle_never_extends now delay e = grind
+
+pub settle_within_delay :
+  (now delay : ℕ) (expiration : Option ℕ) → settle_expiration now delay expiration ≤ now + delay
+settle_within_delay now delay None = grind
+settle_within_delay now delay (Some e) = grind
+
+-- It fits a u32 whenever the channel's own expiration does.
+pub settle_fits :
+  (now delay : ℕ) → settle_expiration now delay None ≤ u32_max
+settle_fits now delay = grind
+
+-- Asking twice changes nothing.
+pub settle_idempotent :
+  (now delay : ℕ) (expiration : Option ℕ) →
+  settle_expiration now delay (Some (settle_expiration now delay expiration)) ≡
+  settle_expiration now delay expiration
+settle_idempotent now delay None = grind
+settle_idempotent now delay (Some e) = grind
+
+-- The source alone can't close a channel that still holds funds at once.
+pub source_must_wait :
+  (chan_amount chan_balance : ℕ) → chan_balance < chan_amount → closes_now false chan_amount chan_balance ≡ false
+source_must_wait chan_amount chan_balance left = grind

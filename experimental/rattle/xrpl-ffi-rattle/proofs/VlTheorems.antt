@@ -1,0 +1,48 @@
+-- Theorems about the VL prefix specification (`specs/Vl.antt`). The code in `src/kernels.rs` is proved
+-- equal to these functions, so each theorem is a theorem about the compiled encoder and decoder.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_ffi.specs.Bytes use IsBytes
+from Rattle.xrpl_ffi.specs.Vl use decode, decode2, decode3, encode, len3
+from Rattle.xrpl_ffi.types use kernels-VlError as VlError, InvalidVlLength, UnexpectedEof, VlLengthTooLarge
+
+-- Every representable length has a prefix of 1 to 3 bytes, each of them a byte.
+pub encode_length : (len : ℕ) → len ≤ 918744 → (1 ≤ length (encode len)) × (length (encode len) ≤ 3)
+encode_length len h = grind
+
+pub encode_is_bytes : (len : ℕ) → len ≤ 918744 → IsBytes (encode len)
+encode_is_bytes len h = grind
+
+-- Round trip: decoding the prefix of `len`, followed by anything, gives back `len` and the prefix's size.
+pub roundtrip : (len : ℕ) (rest : List ℕ) → len ≤ 918744 → decode (encode len ++ rest) ≡ Ok (len, length (encode len))
+roundtrip len rest h = grind
+
+-- Canonicality: the bytes that the decoder consumed are exactly the encoder's output for that length,
+-- so no two distinct prefixes decode to the same length.
+pub canonical : (bs : List ℕ) (len n : ℕ) → IsBytes bs → decode bs ≡ Ok (len, n) → take n bs ≡ encode len
+canonical [] len n ok h = grind
+canonical (b0 ∷ []) len n ok h = grind
+canonical (b0 ∷ b1 ∷ []) len n ok h = grind
+canonical (b0 ∷ b1 ∷ b2 ∷ rest) len n ok h = grind
+
+-- A successful decode never reports more than the maximum, nor a prefix longer than the input.
+pub decode_bounds : (bs : List ℕ) (len n : ℕ) → IsBytes bs → decode bs ≡ Ok (len, n) → (len ≤ 918744) × (1 ≤ n) × (n ≤ length bs) × (n ≤ 3)
+decode_bounds [] len n ok h = grind
+decode_bounds (b0 ∷ []) len n ok h = grind
+decode_bounds (b0 ∷ b1 ∷ []) len n ok h = grind
+decode_bounds (b0 ∷ b1 ∷ b2 ∷ rest) len n ok h = grind
+
+-- The encoder is injective on representable lengths.
+pub encode_injective : (a b : ℕ) → a ≤ 918744 → b ≤ 918744 → encode a ≡ encode b → a ≡ b
+encode_injective a b ha hb same = grind (roundtrip a [], roundtrip b [])

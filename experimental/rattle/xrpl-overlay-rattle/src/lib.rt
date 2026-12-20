@@ -1,0 +1,18 @@
+#![total]
+
+//! Experimental verified XRPL overlay framing kernel (Rattle + AnTT). Research-only.
+//!
+//! `framing` is the header codec of the XRPL peer protocol: the 6-byte uncompressed header and
+//! the 10-byte compressed one. `stream` walks a receive buffer frame by frame. `theorems` states
+//! the round-trip laws as contracts of functions that compose the two.
+//!
+//! Every function is `#[total]` by the line above: it returns, and no index, overflow, division
+//! or cast check in it can fire, for every input. There is no `#![targets(..)]` line, so each
+//! proof holds for a 32-bit `usize` as well as a 64-bit one. The crate depends only on `core`.
+
+pub mod framing;
+pub mod stream;
+pub mod theorems;
+
+#[cfg(test)]
+mod tests;

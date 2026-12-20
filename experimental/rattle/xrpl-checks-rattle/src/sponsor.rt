@@ -1,0 +1,186 @@
+//! Reserve sponsorship owner-count accounting (`adjustOwnerCountSigned` with `featureSponsor`,
+//! and `SponsorshipTransfer`).
+//!
+//! Four counters describe one owner and one sponsor:
+//!
+//! - `owner_count`: the owner's `OwnerCount`, every object it owns;
+//! - `sponsored`: the owner's `SponsoredOwnerCount`, those of them a sponsor pays the reserve for;
+//! - `sponsoring`: the sponsor's `SponsoringOwnerCount`, the objects it pays the reserve for;
+//! - `remaining`: the `Sponsorship` agreement's `RemainingOwnerCount`, its unspent budget.
+//!
+//! The owner holds reserve for `owner_count - sponsored` objects and the sponsor for
+//! `sponsoring` (`specs.total_reserved` is their sum). A transition returns `None` instead of
+//! letting a counter wrap or clamp.
+
+pub const U32_MAX: u32 = 4294967295;
+
+/// A sponsored object is created: the sponsor takes its reserve and spends one unit of budget.
+/// Returns the new `(owner_count, sponsored, sponsoring, remaining)`.
+#[total]
+pub fn begin_sponsor(
+    owner_count: u32,
+    sponsored: u32,
+    sponsoring: u32,
+    remaining: u32,
+) -> Option<(u32, u32, u32, u32)>
+    ensures step {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        (o ≡ owner_count + 1) × (sd ≡ sponsored + 1) × (sg ≡ sponsoring + 1) × (rem + 1 ≡ remaining)
+    }
+    ensures one_more_reserved {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        specs.total_reserved o sd sg ≡ specs.total_reserved owner_count sponsored sponsoring + 1
+    }
+    ensures owner_pays_nothing {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        specs.owner_reserved o sd ≡ specs.owner_reserved owner_count sponsored
+    }
+    ensures budget_conserved {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) → sg + rem ≡ sponsoring + remaining
+    }
+    ensures keeps_invariant {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) → sponsored ≤ owner_count → sd ≤ o
+    }
+    ensures accepts {
+        0 < remaining → owner_count < specs.u32_max → sponsored < specs.u32_max →
+        sponsoring < specs.u32_max →
+        result ≡ Some (owner_count + 1, sponsored + 1, sponsoring + 1, remaining - 1)
+    }
+    ensures no_budget { remaining ≡ 0 → result ≡ None }
+{
+    if remaining == 0 || owner_count == U32_MAX || sponsored == U32_MAX || sponsoring == U32_MAX {
+        None
+    } else {
+        Some((owner_count + 1, sponsored + 1, sponsoring + 1, remaining - 1))
+    }
+}
+
+/// A sponsored object is deleted: its reserve is released. The spent budget does not come back.
+#[total]
+pub fn end_sponsor(
+    owner_count: u32,
+    sponsored: u32,
+    sponsoring: u32,
+    remaining: u32,
+) -> Option<(u32, u32, u32, u32)>
+    ensures step {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        (o + 1 ≡ owner_count) × (sd + 1 ≡ sponsored) × (sg + 1 ≡ sponsoring) × (rem ≡ remaining)
+    }
+    ensures one_less_reserved {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        specs.total_reserved o sd sg + 1 ≡ specs.total_reserved owner_count sponsored sponsoring
+    }
+    ensures owner_gains_nothing {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        specs.owner_reserved o sd ≡ specs.owner_reserved owner_count sponsored
+    }
+    ensures keeps_invariant {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) → sponsored ≤ owner_count → sd ≤ o
+    }
+    ensures accepts {
+        0 < owner_count → 0 < sponsored → 0 < sponsoring →
+        result ≡ Some (owner_count - 1, sponsored - 1, sponsoring - 1, remaining)
+    }
+    ensures nothing_sponsored { (sponsored ≡ 0) ⊎ (sponsoring ≡ 0) → result ≡ None }
+{
+    if owner_count == 0 || sponsored == 0 || sponsoring == 0 {
+        None
+    } else {
+        Some((owner_count - 1, sponsored - 1, sponsoring - 1, remaining))
+    }
+}
+
+/// The sponsor is taken off a live object (`SponsorshipTransfer` with no new sponsor): the
+/// object stays, and its reserve moves from the sponsor back to the owner.
+#[total]
+pub fn revoke_sponsor(
+    owner_count: u32,
+    sponsored: u32,
+    sponsoring: u32,
+    remaining: u32,
+) -> Option<(u32, u32, u32, u32)>
+    ensures step {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        (o ≡ owner_count) × (sd + 1 ≡ sponsored) × (sg + 1 ≡ sponsoring) × (rem ≡ remaining)
+    }
+    ensures conserved {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        specs.total_reserved o sd sg ≡ specs.total_reserved owner_count sponsored sponsoring
+    }
+    ensures owner_takes_over {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        specs.owner_reserved o sd ≡ specs.owner_reserved owner_count sponsored + 1
+    }
+    ensures keeps_invariant { (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) → sd < o }
+    ensures accepts {
+        0 < sponsored → 0 < sponsoring → sponsored ≤ owner_count →
+        result ≡ Some (owner_count, sponsored - 1, sponsoring - 1, remaining)
+    }
+    ensures nothing_sponsored { (sponsored ≡ 0) ⊎ (sponsoring ≡ 0) → result ≡ None }
+    ensures broken_state { owner_count < sponsored → result ≡ None }
+{
+    if sponsored == 0 || sponsoring == 0 || sponsored > owner_count {
+        None
+    } else {
+        Some((owner_count, sponsored - 1, sponsoring - 1, remaining))
+    }
+}
+
+/// A sponsored object is created and then deleted: every count is back where it was, and one
+/// unit of budget is spent.
+#[total]
+pub fn begin_then_end(
+    owner_count: u32,
+    sponsored: u32,
+    sponsoring: u32,
+    remaining: u32,
+) -> Option<(u32, u32, u32, u32)>
+    ensures restored {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        (o ≡ owner_count) × (sd ≡ sponsored) × (sg ≡ sponsoring) × (rem + 1 ≡ remaining)
+    }
+    ensures conserved {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        specs.total_reserved o sd sg ≡ specs.total_reserved owner_count sponsored sponsoring
+    }
+    ensures accepts {
+        0 < remaining → owner_count < specs.u32_max → sponsored < specs.u32_max →
+        sponsoring < specs.u32_max →
+        result ≡ Some (owner_count, sponsored, sponsoring, remaining - 1)
+    }
+{
+    match begin_sponsor(owner_count, sponsored, sponsoring, remaining) {
+        None => None,
+        Some((o, sd, sg, rem)) => end_sponsor(o, sd, sg, rem),
+    }
+}
+
+/// A sponsored object is created and then the sponsor is taken off it: the owner ends up
+/// holding the reserve for one more object, and the sponsor for no more than before.
+#[total]
+pub fn begin_then_revoke(
+    owner_count: u32,
+    sponsored: u32,
+    sponsoring: u32,
+    remaining: u32,
+) -> Option<(u32, u32, u32, u32)>
+    ensures owner_pays {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        (o ≡ owner_count + 1) × (sd ≡ sponsored) × (sg ≡ sponsoring) × (rem + 1 ≡ remaining)
+    }
+    ensures one_more_reserved {
+        (o sd sg rem : ℕ) → result ≡ Some (o, sd, sg, rem) →
+        specs.total_reserved o sd sg ≡ specs.total_reserved owner_count sponsored sponsoring + 1
+    }
+    ensures accepts {
+        0 < remaining → owner_count < specs.u32_max → sponsored < specs.u32_max →
+        sponsoring < specs.u32_max → sponsored ≤ owner_count →
+        result ≡ Some (owner_count + 1, sponsored, sponsoring, remaining - 1)
+    }
+{
+    match begin_sponsor(owner_count, sponsored, sponsoring, remaining) {
+        None => None,
+        Some((o, sd, sg, rem)) => revoke_sponsor(o, sd, sg, rem),
+    }
+}

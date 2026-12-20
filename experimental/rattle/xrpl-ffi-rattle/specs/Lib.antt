@@ -1,0 +1,13 @@
+-- Specification vocabulary for xrpl-ffi-rattle contracts.
+pub mod Amm
+pub mod Bytes
+pub mod Crossing
+pub mod Timing
+pub mod Vault
+pub mod Vl
+pub use Rattle.xrpl_ffi.specs.Amm as amm
+pub use Rattle.xrpl_ffi.specs.Bytes as bytes
+pub use Rattle.xrpl_ffi.specs.Crossing as crossing
+pub use Rattle.xrpl_ffi.specs.Timing as timing
+pub use Rattle.xrpl_ffi.specs.Vault as vault
+pub use Rattle.xrpl_ffi.specs.Vl as vl

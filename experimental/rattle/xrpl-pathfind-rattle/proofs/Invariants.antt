@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_pathfind.crate.given use path-eval_path-given, select-best_path-given, select-cheapest_path-given
+from Rattle.xrpl_pathfind.specs.Path use first_in, flow, path_in, path_out
+from Rattle.xrpl_pathfind.specs.Select use best_max, best_min, scan_max, scan_min
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What is left of the path, fed the current amount, delivers what the whole path delivers.
+-- `used` is `send_max` until the first hop has run, and what that hop took from then on.
+abbrev pub path-eval_path {𝓁} : path-eval_path-given {𝓁, _}
+path-eval_path = record {
+  loop-hop = λ now.
+    (flow now.hop-iterator now.amount ≡ flow now.hops.now now.send_max)
+    × (now.used ≤ now.send_max)
+    × (now.first ≡ true → (now.hop-iterator ≡ now.hops.now) × (now.amount ≡ now.send_max) × (now.used ≡ now.send_max))
+    × (now.first ≡ false → now.used ≡ first_in now.hops.now now.send_max);
+}
+
+-- Scanning the paths that are left from the current state gives the answer for all of them.
+abbrev pub select-best_path {𝓁} : select-best_path-given {𝓁, _}
+select-best_path = record {
+  loop-path = λ now.
+    (scan_max path_in path_out now.send_max now.path-iterator now.i now.best now.best_in now.best_out
+       ≡ best_max now.send_max now.paths.now)
+    × (now.i + length now.path-iterator ≡ length now.paths.now);
+}
+
+abbrev pub select-cheapest_path {𝓁} : select-cheapest_path-given {𝓁, _}
+select-cheapest_path = record {
+  loop-path = λ now.
+    (scan_min path_in path_out now.send_max now.deliver now.path-iterator now.i now.best now.found now.best_in
+       ≡ best_min now.send_max now.deliver now.paths.now)
+    × (now.i + length now.path-iterator ≡ length now.paths.now);
+}

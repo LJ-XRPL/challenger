@@ -1,0 +1,147 @@
+-- Theorems about the header's specification: `decode`, `header` and `compressed_header`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use drop-append, length-append, length-drop
+from Rattle.xrpl_overlay.types use framing-Decoded, NeedMore, Ready, Oversize, Malformed
+from Rattle.xrpl_overlay.specs use
+    Bytes, be16, be32, byte, cap, compressed_header, decode, effective, encodable, encodable_compressed, fits,
+    header, header_len, mtype, plen, ready, ulen
+
+-- ---- Fragments
+
+-- An answer other than `NeedMore` is final: bytes that arrive later don't change it.
+pub decode_stable : (buf more : List ℕ) → decode buf ≢ NeedMore → decode (buf ++ more) ≡ decode buf
+decode_stable buf more h = grind (elements, lengths)
+
+-- `NeedMore` is only said of a buffer shorter than the longer header.
+pub need_more_short : (buf : List ℕ) → decode buf ≡ NeedMore → length buf < 10
+need_more_short buf h = grind
+
+-- ---- The limit
+
+-- A header that is `Ready` is all there, its lengths are within the limit of its type, no limit
+-- is over 16 MiB, and header and payload together are at most 64 MiB.
+pub ready_bounded : (buf : List ℕ) (c : Bool) (p u t : ℕ) → decode buf ≡ Ready c p u t →
+  (header_len c ≤ length buf) × (p ≤ cap t) × (u ≤ cap t) × (cap t ≤ 16777216) × (header_len c + p ≤ 67108864)
+ready_bounded buf c p u t h = grind
+
+-- ---- Encoding, then decoding
+
+-- The six bytes of a header decode to its length and type, whatever follows them.
+pub decode_header_bytes : (p t : ℕ) (rest : List ℕ) → encodable t p ≡ true →
+  decode (header p t ++ rest) ≡ Ready false p 0 t
+decode_header_bytes p t rest ok = grind (lengths)
+
+-- The ten bytes of a compressed header decode to its lengths and type, whatever follows them.
+pub decode_compressed_bytes : (p u t : ℕ) (rest : List ℕ) → encodable_compressed t p u ≡ true →
+  decode (compressed_header p u t ++ rest) ≡ Ready true p u t
+decode_compressed_bytes p u t rest ok = grind (lengths)
+
+-- ---- Decoding, then encoding
+
+pub take6 : (buf : List ℕ) → 6 ≤ length buf →
+  take 6 buf ≡ [ byte buf 0, byte buf 1, byte buf 2, byte buf 3, byte buf 4, byte buf 5 ]
+take6 [] h = absurd omega
+take6 (a ∷ []) h = absurd omega
+take6 (a ∷ b ∷ []) h = absurd omega
+take6 (a ∷ b ∷ c ∷ []) h = absurd omega
+take6 (a ∷ b ∷ c ∷ d ∷ []) h = absurd omega
+take6 (a ∷ b ∷ c ∷ d ∷ e ∷ []) h = absurd omega
+take6 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ rest) h = refl
+
+pub take4 : (buf : List ℕ) → 4 ≤ length buf → take 4 buf ≡ [ byte buf 0, byte buf 1, byte buf 2, byte buf 3 ]
+take4 [] h = absurd omega
+take4 (a ∷ []) h = absurd omega
+take4 (a ∷ b ∷ []) h = absurd omega
+take4 (a ∷ b ∷ c ∷ []) h = absurd omega
+take4 (a ∷ b ∷ c ∷ d ∷ rest) h = refl
+
+-- An element in range is a byte.
+pub byte_small : (buf : List ℕ) → Bytes buf → (i : ℕ) → i < length buf → byte buf i < 256
+byte_small buf small i below = small i (byte buf i) (get_elem?-eq-get_or buf 0 below)
+
+-- An uncompressed header that decodes is the header of its length and type, and the encoder
+-- accepts those: the first six bytes are `header p t`.
+pub ready_plain : (buf : List ℕ) → Bytes buf → (p u t : ℕ) → decode buf ≡ Ready false p u t →
+  (take 6 buf ≡ header p t) × (u ≡ 0) × (encodable t p ≡ true)
+ready_plain buf small p u t h =
+  let long : 6 ≤ length buf = grind in
+  let b0 : byte buf 0 < 4 = grind in
+  let b1 : byte buf 1 < 256 = byte_small buf small 1 omega in
+  let b2 : byte buf 2 < 256 = byte_small buf small 2 omega in
+  let b3 : byte buf 3 < 256 = byte_small buf small 3 omega in
+  let b4 : byte buf 4 < 256 = byte_small buf small 4 omega in
+  let b5 : byte buf 5 < 256 = byte_small buf small 5 omega in
+  let pe : p ≡ plen buf = grind in
+  let te : t ≡ mtype buf = grind in
+  let bytes : header p t ≡ [ byte buf 0, byte buf 1, byte buf 2, byte buf 3, byte buf 4, byte buf 5 ] =
+    grind only (pe, te, b0, b1, b2, b3, b4, b5) in
+  (take6 buf long ∙ sym bytes, grind, grind)
+
+pub take10 : (buf : List ℕ) → 10 ≤ length buf →
+  take 10 buf ≡ [ byte buf 0, byte buf 1, byte buf 2, byte buf 3, byte buf 4, byte buf 5, byte buf 6, byte buf 7,
+                  byte buf 8, byte buf 9 ]
+take10 [] h = absurd omega
+take10 (a ∷ []) h = absurd omega
+take10 (a ∷ b ∷ []) h = absurd omega
+take10 (a ∷ b ∷ c ∷ []) h = absurd omega
+take10 (a ∷ b ∷ c ∷ d ∷ []) h = absurd omega
+take10 (a ∷ b ∷ c ∷ d ∷ e ∷ []) h = absurd omega
+take10 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) h = absurd omega
+take10 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ []) h = absurd omega
+take10 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ i ∷ []) h = absurd omega
+take10 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ i ∷ j ∷ []) h = absurd omega
+take10 (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ i ∷ j ∷ k ∷ rest) h = refl
+
+-- A compressed header that decodes is the header of its lengths and type, and the encoder
+-- accepts those: the first ten bytes are `compressed_header p u t`.
+pub ready_packed : (buf : List ℕ) → Bytes buf → (p u t : ℕ) → decode buf ≡ Ready true p u t →
+  (take 10 buf ≡ compressed_header p u t) × (encodable_compressed t p u ≡ true)
+ready_packed buf small p u t h =
+  let long : 10 ≤ length buf = grind in
+  let b0 : (144 ≤ byte buf 0) × (byte buf 0 ≤ 147) = grind in
+  let b1 : byte buf 1 < 256 = byte_small buf small 1 omega in
+  let b2 : byte buf 2 < 256 = byte_small buf small 2 omega in
+  let b3 : byte buf 3 < 256 = byte_small buf small 3 omega in
+  let b4 : byte buf 4 < 256 = byte_small buf small 4 omega in
+  let b5 : byte buf 5 < 256 = byte_small buf small 5 omega in
+  let b6 : byte buf 6 < 256 = byte_small buf small 6 omega in
+  let b7 : byte buf 7 < 256 = byte_small buf small 7 omega in
+  let b8 : byte buf 8 < 256 = byte_small buf small 8 omega in
+  let b9 : byte buf 9 < 256 = byte_small buf small 9 omega in
+  let pe : p ≡ plen buf = grind in
+  let ue : u ≡ ulen buf = grind in
+  let te : t ≡ mtype buf = grind in
+  let bytes : compressed_header p u t
+      ≡ [ byte buf 0, byte buf 1, byte buf 2, byte buf 3, byte buf 4, byte buf 5, byte buf 6, byte buf 7,
+          byte buf 8, byte buf 9 ] =
+    grind only (pe, ue, te, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9) in
+  (take10 buf long ∙ sym bytes, grind)
+
+-- ---- One to one
+
+-- Two lengths and types with the same six bytes are the same: the encoder is one to one.
+pub header_injective : (p t q s : ℕ) → encodable t p ≡ true → encodable s q ≡ true → header p t ≡ header q s →
+  (p ≡ q) × (t ≡ s)
+header_injective p t q s ok1 ok2 same =
+  let one : decode (header p t ++ []) ≡ Ready false p 0 t = decode_header_bytes p t [] ok1 in
+  let two : decode (header q s ++ []) ≡ Ready false q 0 s = decode_header_bytes q s [] ok2 in
+  let both : Ready false p 0 t ≡ Ready false q 0 s = sym one ∙ ap (λ h. decode (h ++ [])) same ∙ two in
+  (cc, cc)
+
+-- Two buffers of bytes whose uncompressed headers decode alike start with the same six bytes:
+-- the decoder is one to one on headers.
+pub decode_injective : (a b : List ℕ) → Bytes a → Bytes b → (p u t : ℕ) →
+  decode a ≡ Ready false p u t → decode b ≡ Ready false p u t → take 6 a ≡ take 6 b
+decode_injective a b sa sb p u t ha hb = (ready_plain a sa p u t ha).0 ∙ sym (ready_plain b sb p u t hb).0

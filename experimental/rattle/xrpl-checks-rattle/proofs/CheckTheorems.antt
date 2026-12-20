@@ -1,0 +1,74 @@
+-- Theorems about checks, stated on the definitions of `specs/Lib.antt`.
+-- `src/check.rt` is proved equal to these definitions (the `value` clauses). Nothing here cites a goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_checks.specs use cancel_allowed, deliverable, expired, one_of
+
+-- Before its expiration a check is live; from the expiration on it is dead.
+pub live_before : (now exp : ℕ) → now < exp → expired now (Some exp) ≡ false
+live_before now exp early = grind
+
+pub dead_from : (now exp : ℕ) → exp ≤ now → expired now (Some exp) ≡ true
+dead_from now exp late = grind
+
+-- A check without Expiration never expires.
+pub no_expiration : (now : ℕ) → expired now None ≡ false
+no_expiration now = refl
+
+-- Expiry is final: an expired check is expired at every later close time.
+pub expiry_final :
+  (now later : ℕ) (expiration : Option ℕ) → now ≤ later → expired now expiration ≡ true →
+  expired later expiration ≡ true
+expiry_final now later None order dead = absurd grind
+expiry_final now later (Some exp) order dead = grind
+
+-- An expired check can be cancelled by anyone, so it never stays in the ledger for want of a party.
+pub expired_cancellable :
+  (now : ℕ) (expiration : Option ℕ) (is_source is_destination : Bool) →
+  expired now expiration ≡ true → cancel_allowed now expiration is_source is_destination ≡ true
+expired_cancellable now expiration is_source is_destination dead = grind
+
+-- A third party can cancel only an expired check.
+pub stranger_needs_expiry :
+  (now : ℕ) (expiration : Option ℕ) → cancel_allowed now expiration false false ≡ true →
+  expired now expiration ≡ true
+stranger_needs_expiry now expiration can = grind
+
+-- The two parties can always cancel.
+pub parties_can_cancel :
+  (now : ℕ) (expiration : Option ℕ) (other : Bool) →
+  (cancel_allowed now expiration true other ≡ true) × (cancel_allowed now expiration other true ≡ true)
+parties_can_cancel now expiration other = (grind, grind)
+
+-- `deliverable` is the minimum of SendMax and the writer's funds.
+pub deliverable_bounds :
+  (send_max src_liquid : ℕ) →
+  (deliverable send_max src_liquid ≤ send_max) × (deliverable send_max src_liquid ≤ src_liquid)
+deliverable_bounds send_max src_liquid = (grind, grind)
+
+pub deliverable_greatest :
+  (send_max src_liquid p : ℕ) → p ≤ send_max → p ≤ src_liquid → p ≤ deliverable send_max src_liquid
+deliverable_greatest send_max src_liquid p a b = grind
+
+pub deliverable_is_min : (send_max src_liquid : ℕ) → deliverable send_max src_liquid ≡ min send_max src_liquid
+deliverable_is_min send_max src_liquid = grind
+
+-- A DeliverMin within both bounds is always met by what is delivered.
+pub deliver_min_met :
+  (send_max src_liquid dm : ℕ) → dm ≤ send_max → dm ≤ src_liquid → dm ≤ deliverable send_max src_liquid
+deliver_min_met send_max src_liquid dm a b = deliverable_greatest send_max src_liquid dm a b
+
+-- Amount and DeliverMin exclude each other.
+pub one_of_exclusive : (a dm : ℕ) → one_of (Some a) (Some dm) ≡ false
+one_of_exclusive a dm = refl

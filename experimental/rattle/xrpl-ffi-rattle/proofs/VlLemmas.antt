@@ -1,0 +1,39 @@
+-- Writes to the front of a three-byte buffer, as lists. Nothing here cites a goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub put1 : (xs : List ℕ) (u : ℕ) → length xs ≡ 3 →
+  (take 1 (set xs 0 u) ≡ [ u ]) × (drop 1 (set xs 0 u) ≡ drop 1 xs)
+put1 [] u h = grind
+put1 (a ∷ []) u h = grind
+put1 (a ∷ b ∷ []) u h = grind
+put1 (a ∷ b ∷ c ∷ []) u h = (refl, refl)
+put1 (a ∷ b ∷ c ∷ d ∷ rest) u h = grind
+
+pub put2 : (xs : List ℕ) (u v : ℕ) → length xs ≡ 3 →
+  (take 2 (set (set xs 0 u) 1 v) ≡ [ u, v ]) × (drop 2 (set (set xs 0 u) 1 v) ≡ drop 2 xs)
+put2 [] u v h = grind
+put2 (a ∷ []) u v h = grind
+put2 (a ∷ b ∷ []) u v h = grind
+put2 (a ∷ b ∷ c ∷ []) u v h = (refl, refl)
+put2 (a ∷ b ∷ c ∷ d ∷ rest) u v h = grind
+
+pub put3 : (xs : List ℕ) (u v w : ℕ) → length xs ≡ 3 →
+  (take 3 (set (set (set xs 0 u) 1 v) 2 w) ≡ [ u, v, w ])
+  × (drop 3 (set (set (set xs 0 u) 1 v) 2 w) ≡ drop 3 xs)
+put3 [] u v w h = grind
+put3 (a ∷ []) u v w h = grind
+put3 (a ∷ b ∷ []) u v w h = grind
+put3 (a ∷ b ∷ c ∷ []) u v w h = (refl, refl)
+put3 (a ∷ b ∷ c ∷ d ∷ rest) u v w h = grind

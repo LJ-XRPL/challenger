@@ -1,0 +1,69 @@
+-- The masks that the code puts on byte 0, as the ranges that the specification names. Each fact
+-- is checked for all 256 bytes by running it.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub all_below : (ℕ → Bool) → ℕ → Bool
+all_below p zero = true
+all_below p (suc n) = p n && all_below p n
+
+pub all_below_sound : (p : ℕ → Bool) (n : ℕ) → all_below p n ≡ true → (d : ℕ) → d < n → p d ≡ true
+all_below_sound p zero h d lt = absurd omega
+all_below_sound p (suc n) h d lt =
+  let here : p n ≡ true = grind in
+  let rest : all_below p n ≡ true = grind in
+  let cases : (d ≡ n) ⊎ (d < n) = omega in
+  elim cases
+    [ inl same ↦ subst (λ k. p k ≡ true) (sym same) here
+    | inr below ↦ all_below_sound p n rest d below
+    ]
+
+-- Two tests agree.
+abbrev pub same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+abbrev pub masks_ok : ℕ → Bool
+masks_ok b =
+  same (eqb (bit_and b 128) 0) (ltb b 128)
+  && same (eqb (bit_and b 240) 144 && eqb (bit_and b 12) 0) (leb 144 b && leb b 147)
+  && eqb (bit_and b 3) (b % 4)
+  && same (eqb (bit_and b 252) 0) (ltb b 4)
+
+pub masks_checked : all_below masks_ok 256 ≡ true
+masks_checked = refl
+
+-- Bit 7 (`0x80`) is clear exactly below 128.
+pub mask_compressed : (b : ℕ) → b < 256 → eqb (bit_and b 128) 0 ≡ ltb b 128
+mask_compressed b lt =
+  let ok : masks_ok b ≡ true = all_below_sound masks_ok 256 masks_checked b lt in
+  grind
+
+-- The top four bits are `0x9` and bits 3 and 2 are clear exactly from 144 to 147.
+pub mask_lz4 : (b : ℕ) → b < 256 →
+  (eqb (bit_and b 240) 144 && eqb (bit_and b 12) 0) ≡ (leb 144 b && leb b 147)
+mask_lz4 b lt =
+  let ok : masks_ok b ≡ true = all_below_sound masks_ok 256 masks_checked b lt in
+  grind
+
+-- The low two bits (`0x03`) are the remainder by 4.
+pub mask_low : (b : ℕ) → b < 256 → bit_and b 3 ≡ b % 4
+mask_low b lt =
+  let ok : masks_ok b ≡ true = all_below_sound masks_ok 256 masks_checked b lt in
+  grind
+
+-- The top six bits (`0xFC`) are clear exactly below 4.
+pub mask_plain : (b : ℕ) → b < 256 → eqb (bit_and b 252) 0 ≡ ltb b 4
+mask_plain b lt =
+  let ok : masks_ok b ≡ true = all_below_sound masks_ok 256 masks_checked b lt in
+  grind

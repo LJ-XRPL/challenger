@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+//! Run-time tests. Rust dialect: indices and arithmetic are checked as they run, and each test is
+//! `#[partial]`, since an `assert!` may fail. The vectors are those of
+//! `crates/xrpl-overlay/src/framing.rs`, and more for truncated and fragmented buffers.
+
+use crate::framing::{
+    decode_header, encode_compressed_header, encode_header, fits, max_payload_len, Decoded,
+};
+use crate::stream::{advance, next_frame, scan, Step};
+
+/// `mtPING` with the payload `08 00`, then `mtVALIDATION` with the payload `0a 03 61 62 63`.
+const WIRE: [u8; 19] = [0, 0, 0, 2, 0, 3, 8, 0, 0, 0, 0, 5, 0, 41, 10, 3, 97, 98, 99];
+
+#[partial]
+fn is_ready(decoded: Decoded, c: bool, p: u32, u: u32, t: u16) -> bool {
+    match decoded {
+        Decoded::Ready { compressed, payload_len, uncompressed_len, msg_type } => {
+            compressed == c && payload_len == p && uncompressed_len == u && msg_type == t
+        }
+        _ => false,
+    }
+}
+
+#[partial]
+fn is_frame(step: Step, s: usize, e: usize, t: u16) -> bool {
+    match step {
+        Step::Frame { payload_start, end, msg_type } => payload_start == s && end == e && msg_type == t,
+        _ => false,
+    }
+}
+
+#[test]
+#[partial]
+fn header_round_trips() {
+    let mut out = [0u8; 6];
+    assert!(encode_header(4, 3, &mut out));
+    assert!(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 4 && out[4] == 0 && out[5] == 3);
+    assert!(is_ready(decode_header(&out), false, 4, 0, 3));
+
+    // The largest payload of all, 16 MiB of `mtLEDGER_DATA`.
+    assert!(encode_header(16_777_216, 32, &mut out));
+    assert!(out[0] == 1 && out[1] == 0 && out[2] == 0 && out[3] == 0 && out[4] == 0 && out[5] == 32);
+    assert!(is_ready(decode_header(&out), false, 16_777_216, 0, 32));
+    assert!(!encode_header(16_777_217, 32, &mut out));
+    assert!(out[0] == 1 && out[5] == 32);
+}
+
+#[test]
+#[partial]
+fn unknown_message_type_round_trips() {
+    let mut out = [0u8; 6];
+    assert!(encode_header(6, 999, &mut out));
+    assert!(out[4] == 3 && out[5] == 231);
+    assert!(is_ready(decode_header(&out), false, 6, 0, 999));
+    assert!(encode_header(65_536, 65_535, &mut out));
+    assert!(is_ready(decode_header(&out), false, 65_536, 0, 65_535));
+}
+
+#[test]
+#[partial]
+fn compressed_header_round_trips() {
+    let mut out = [0u8; 10];
+    assert!(encode_compressed_header(10, 20, 30, &mut out));
+    assert!(out[0] == 0x90 && out[3] == 10 && out[5] == 30 && out[9] == 20);
+    assert!(is_ready(decode_header(&out), true, 10, 20, 30));
+    assert!(matches!(next_frame(&out, 0), Step::Compressed));
+
+    assert!(encode_compressed_header(16_777_216, 16_777_216, 64, &mut out));
+    assert!(out[0] == 0x91 && out[6] == 1);
+    assert!(is_ready(decode_header(&out), true, 16_777_216, 16_777_216, 64));
+    assert!(!encode_compressed_header(10, 1_048_577, 30, &mut out));
+}
+
+#[test]
+#[partial]
+fn truncated_headers_need_more() {
+    assert!(matches!(decode_header(&[]), Decoded::NeedMore));
+    let plain = [0u8, 0, 0, 4, 0, 3];
+    let mut n = 0;
+    while n < 6 {
+        assert!(matches!(decode_header(&plain[..n]), Decoded::NeedMore));
+        n += 1;
+    }
+    let packed = [0x90u8, 0, 0, 10, 0, 30, 0, 0, 0, 20];
+    let mut n = 0;
+    while n < 10 {
+        assert!(matches!(decode_header(&packed[..n]), Decoded::NeedMore));
+        n += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn invalid_markers_are_malformed() {
+    // A wrong algorithm, a reserved bit, and each marker bit of an uncompressed header. One byte
+    // is enough to tell.
+    assert!(matches!(decode_header(&[0xA0, 0, 0, 1, 0, 3]), Decoded::Malformed));
+    assert!(matches!(decode_header(&[0x94, 0, 0, 1, 0, 3]), Decoded::Malformed));
+    assert!(matches!(decode_header(&[0x80]), Decoded::Malformed));
+    assert!(matches!(decode_header(&[0xFF]), Decoded::Malformed));
+    assert!(matches!(decode_header(&[0x04, 0, 0, 1, 0, 3]), Decoded::Malformed));
+    assert!(matches!(decode_header(&[0x08, 0, 0, 1, 0, 3]), Decoded::Malformed));
+    assert!(matches!(decode_header(&[0x40, 0, 0, 1, 0, 3]), Decoded::Malformed));
+    assert!(matches!(decode_header(&[0x7F]), Decoded::Malformed));
+    assert!(matches!(next_frame(&[0x7F, 0, 0], 0), Step::Corrupt));
+
+    // Exactly 4 + 4 of the 256 first bytes start a header.
+    let mut accepted = 0;
+    let mut b: u32 = 0;
+    while b < 256 {
+        if !matches!(decode_header(&[b as u8]), Decoded::Malformed) {
+            accepted += 1;
+        }
+        b += 1;
+    }
+    assert!(accepted == 8);
+}
+
+#[test]
+#[partial]
+fn ping_limit_counts_the_header() {
+    // 1019 + 6 = 1025 > 1024.
+    assert!(matches!(decode_header(&[0, 0, 0x03, 0xFB, 0, 3]), Decoded::Oversize));
+    assert!(matches!(next_frame(&[0, 0, 0x03, 0xFB, 0, 3], 0), Step::Rejected));
+    // 1018 + 6 = 1024: the header is fine, and the walk waits for the body.
+    assert!(is_ready(decode_header(&[0, 0, 0x03, 0xFA, 0, 3]), false, 1018, 0, 3));
+    assert!(matches!(next_frame(&[0, 0, 0x03, 0xFA, 0, 3], 0), Step::Pending));
+    assert!(fits(3, 1018, 6));
+    assert!(!fits(3, 1018, 10));
+}
+
+#[test]
+#[partial]
+fn limits_are_per_message_type() {
+    assert!(max_payload_len(3) == 1_024);
+    assert!(max_payload_len(59) == 1_024);
+    assert!(max_payload_len(41) == 65_536);
+    assert!(max_payload_len(30) == 1_048_576);
+    assert!(max_payload_len(32) == 16_777_216);
+    assert!(max_payload_len(999) == 65_536);
+
+    // 64 KiB + 1 is too much for `mtVALIDATION`, and fine for `mtTRANSACTION`.
+    assert!(matches!(decode_header(&[0, 1, 0, 1, 0, 41]), Decoded::Oversize));
+    assert!(is_ready(decode_header(&[0, 1, 0, 1, 0, 30]), false, 65_537, 0, 30));
+    let mut out = [7u8; 6];
+    assert!(!encode_header(65_537, 34, &mut out));
+    assert!(out[0] == 7 && out[5] == 7);
+
+    // The largest length that 26 bits hold is over every limit.
+    assert!(matches!(decode_header(&[3, 255, 255, 255, 0, 32]), Decoded::Oversize));
+}
+
+#[test]
+#[partial]
+fn fragments_deliver_each_frame_once() {
+    // One more byte at a time, as from a socket.
+    let mut n = 0;
+    while n <= 19 {
+        let (frames, consumed, stop) = scan(&WIRE[..n]);
+        if n < 8 {
+            assert!(frames == 0 && consumed == 0);
+        } else if n < 19 {
+            assert!(frames == 1 && consumed == 8);
+        } else {
+            assert!(frames == 2 && consumed == 19);
+        }
+        assert!(matches!(stop, Step::Pending));
+        n += 1;
+    }
+    assert!(is_frame(next_frame(&WIRE, 0), 6, 8, 3));
+    assert!(is_frame(next_frame(&WIRE, 8), 14, 19, 41));
+    assert!(matches!(next_frame(&WIRE, 19), Step::Pending));
+    assert!(advance(&WIRE, 0) == 8);
+    assert!(advance(&WIRE, 8) == 19);
+    assert!(advance(&WIRE, 19) == 19);
+    assert!(advance(&WIRE[..18], 8) == 8);
+}
+
+#[test]
+#[partial]
+fn the_walk_stops_at_a_bad_frame() {
+    // A whole `mtPING`, then a byte that starts no header.
+    let (frames, consumed, stop) = scan(&[0, 0, 0, 0, 0, 3, 0x40, 1, 2, 3]);
+    assert!(frames == 1 && consumed == 6);
+    assert!(matches!(stop, Step::Corrupt));
+
+    // Then an oversized one, and then a compressed one.
+    let (frames, consumed, stop) = scan(&[0, 0, 0, 0, 0, 3, 0, 1, 0, 1, 0, 41]);
+    assert!(frames == 1 && consumed == 6);
+    assert!(matches!(stop, Step::Rejected));
+    let (frames, consumed, stop) = scan(&[0, 0, 0, 0, 0, 3, 0x90, 0, 0, 10, 0, 30, 0, 0, 0, 20]);
+    assert!(frames == 1 && consumed == 6);
+    assert!(matches!(stop, Step::Compressed));
+
+    // Empty frames still move the cursor: three of them are 18 bytes.
+    let (frames, consumed, stop) = scan(&[0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 3]);
+    assert!(frames == 3 && consumed == 18);
+    assert!(matches!(stop, Step::Pending));
+}

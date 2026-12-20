@@ -1,0 +1,224 @@
+//! The XRPL overlay frame header.
+//!
+//! Wire format, as in `rippled`'s `ProtocolMessage.h`. All integers are big-endian.
+//!
+//! - Uncompressed, 6 bytes: the top six bits of byte 0 are zero, the next 26 bits are the payload
+//!   length, and bytes 4 and 5 are the message type.
+//! - Compressed, 10 bytes: byte 0 has bit 7 set, the algorithm `001` (LZ4) in bits 6 to 4 and
+//!   zeros in bits 3 and 2. The low 26 bits of bytes 0 to 3 are the payload length, bytes 4 and 5
+//!   the message type, and bytes 6 to 9 the uncompressed length.
+//!
+//! `decode_header` reads only what is buffered. Its contract is `specs.decode`, a definition by
+//! cases over the list of bytes, and the theorems in `proofs/Framing.antt` are about that
+//! definition.
+
+/// Uncompressed header length in bytes.
+pub const HEADER_LEN: usize = 6;
+
+/// Compressed (LZ4) header length in bytes.
+pub const COMPRESSED_HEADER_LEN: usize = 10;
+
+/// The largest payload of any message: 64 MiB.
+pub const MAX_MESSAGE_SIZE: u32 = 67_108_864;
+
+/// The largest length that 26 bits can hold.
+pub const MAX_UNCOMPRESSED_PAYLOAD_LEN: u32 = 0x03FF_FFFF;
+
+/// The largest `mtPING` frame, header included.
+pub const MAX_PING_MESSAGE_SIZE: u32 = 1_024;
+
+pub const MT_MANIFESTS: u16 = 2;
+pub const MT_PING: u16 = 3;
+pub const MT_TRANSACTION: u16 = 30;
+pub const MT_GET_LEDGER: u16 = 31;
+pub const MT_LEDGER_DATA: u16 = 32;
+pub const MT_GET_OBJECTS: u16 = 42;
+pub const MT_VALIDATOR_LIST_COLLECTION: u16 = 56;
+pub const MT_PROOF_PATH_RESPONSE: u16 = 58;
+pub const MT_REPLAY_DELTA_REQ: u16 = 59;
+pub const MT_REPLAY_DELTA_RESPONSE: u16 = 60;
+pub const MT_HAVE_TRANSACTIONS: u16 = 63;
+pub const MT_TRANSACTIONS: u16 = 64;
+
+/// What the front of a receive buffer holds.
+#[derive(Copy, Clone)]
+pub enum Decoded {
+    /// The header is not all there yet. Nothing is wrong so far.
+    NeedMore,
+    /// A whole, valid header. `uncompressed_len` is 0 unless `compressed`.
+    Ready { compressed: bool, payload_len: u32, uncompressed_len: u32, msg_type: u16 },
+    /// A whole header whose length is over the limit of its message type.
+    Oversize,
+    /// Byte 0 is the start of no header.
+    Malformed,
+}
+
+/// The largest payload of a message type, in bytes. For `mtPING` the limit is on header plus
+/// payload. No limit is over 16 MiB.
+pub fn max_payload_len(code: u16) -> u32
+    ensures { result ≡ specs.cap code }
+{
+    if code == MT_PING || code == MT_REPLAY_DELTA_REQ {
+        MAX_PING_MESSAGE_SIZE
+    } else if code == MT_LEDGER_DATA || code == MT_TRANSACTIONS || code == MT_GET_OBJECTS || code == MT_REPLAY_DELTA_RESPONSE {
+        16_777_216
+    } else if code == MT_MANIFESTS
+        || code == MT_VALIDATOR_LIST_COLLECTION
+        || code == MT_TRANSACTION
+        || code == MT_GET_LEDGER
+        || code == MT_PROOF_PATH_RESPONSE
+        || code == MT_HAVE_TRANSACTIONS
+    {
+        1_048_576
+    } else {
+        65_536
+    }
+}
+
+/// Whether a length is within the limit of its message type.
+pub fn fits(code: u16, len: u32, header_len: u32) -> bool
+    ensures { result ≡ specs.fits code len header_len }
+{
+    let effective: u64 = if code == MT_PING { len as u64 + header_len as u64 } else { len as u64 };
+    effective <= max_payload_len(code) as u64
+}
+
+/// Two bytes as a big-endian number.
+pub fn be16(a: u8, b: u8) -> u16
+    ensures { result ≡ specs.be16 a b }
+{
+    (a as u16) * 256 + (b as u16)
+}
+
+/// Four bytes as a big-endian number.
+pub fn be32(a: u8, b: u8, c: u8, d: u8) -> u32
+    ensures { result ≡ specs.be32 a b c d }
+{
+    (((a as u32) * 256 + (b as u32)) * 256 + (c as u32)) * 256 + (d as u32)
+}
+
+/// `decode_header` without its theorems: the result is `specs.decode` of the bytes.
+fn classify(buf: &[u8]) -> Decoded
+    ensures { result ≡ specs.decode buf.now }
+{
+    if buf.len() == 0 {
+        return Decoded::NeedMore;
+    }
+    let b0 = buf[0];
+    if (b0 & 0x80) != 0 {
+        if (b0 & 0xF0) != 0x90 || (b0 & 0x0C) != 0 {
+            return Decoded::Malformed;
+        }
+        if buf.len() < COMPRESSED_HEADER_LEN {
+            return Decoded::NeedMore;
+        }
+        let payload_len = be32(b0 & 0x03, buf[1], buf[2], buf[3]);
+        let msg_type = be16(buf[4], buf[5]);
+        let uncompressed_len = be32(buf[6], buf[7], buf[8], buf[9]);
+        if !fits(msg_type, payload_len, 10) {
+            return Decoded::Oversize;
+        }
+        if !fits(msg_type, uncompressed_len, 10) {
+            return Decoded::Oversize;
+        }
+        return Decoded::Ready { compressed: true, payload_len, uncompressed_len, msg_type };
+    }
+    if (b0 & 0xFC) != 0 {
+        return Decoded::Malformed;
+    }
+    if buf.len() < HEADER_LEN {
+        return Decoded::NeedMore;
+    }
+    let payload_len = be32(b0 & 0x03, buf[1], buf[2], buf[3]);
+    let msg_type = be16(buf[4], buf[5]);
+    if !fits(msg_type, payload_len, 6) {
+        return Decoded::Oversize;
+    }
+    Decoded::Ready { compressed: false, payload_len, uncompressed_len: 0, msg_type }
+}
+
+/// Reads the header at the front of `buf`, which may hold any bytes and be of any length.
+///
+/// - `value`: the result is `specs.decode` of the bytes.
+/// - `bounded`: a `Ready` header's lengths are within its type's limit, so at most 16 MiB, and
+///   header plus payload are at most 64 MiB.
+/// - `short`, `enough`: `NeedMore` is only said of fewer than 10 bytes, and never of 10 or more.
+/// - `stable`: any other answer is final, whatever bytes arrive later.
+pub fn decode_header(buf: &[u8]) -> Decoded
+    ensures value { result ≡ specs.decode buf.now }
+    ensures bounded {
+        (c : Bool) (p u t : ℕ) → result ≡ specs.ready c p u t →
+            (p ≤ specs.cap t) × (u ≤ specs.cap t) × (specs.cap t ≤ 16777216) × (specs.header_len c + p ≤ 67108864)
+    }
+    ensures short { result ≡ types.NeedMore → length buf.now < 10 }
+    ensures enough { 10 ≤ length buf.now → result ≢ types.NeedMore }
+    ensures stable { (more : List ℕ) → result ≢ types.NeedMore → specs.decode (buf.now ++ more) ≡ result }
+{
+    classify(buf)
+}
+
+/// Writes the 6-byte header of an uncompressed frame. Returns `false`, and writes nothing, if the
+/// length is over 26 bits or over the limit of the message type.
+///
+/// - `decodes`: whatever follows the six bytes, `decode_header` reads back this length and type.
+pub fn encode_header(payload_len: u32, msg_type: u16, out: &mut [u8; 6]) -> bool
+    ensures verdict { result ≡ specs.encodable msg_type payload_len }
+    ensures bytes { result ≡ true → out.new ≡ specs.header payload_len msg_type }
+    ensures decodes {
+        result ≡ true → (rest : List ℕ) → specs.decode (out.new ++ rest) ≡ specs.ready false payload_len 0 msg_type
+    }
+    ensures kept { result ≡ false → out.new ≡ out.old }
+{
+    if payload_len > MAX_UNCOMPRESSED_PAYLOAD_LEN {
+        return false;
+    }
+    if !fits(msg_type, payload_len, 6) {
+        return false;
+    }
+    *out = [
+        (payload_len / 16_777_216) as u8,
+        (payload_len / 65_536 % 256) as u8,
+        (payload_len / 256 % 256) as u8,
+        (payload_len % 256) as u8,
+        (msg_type / 256) as u8,
+        (msg_type % 256) as u8,
+    ];
+    true
+}
+
+/// Writes the 10-byte header of an LZ4-compressed frame. Returns `false`, and writes nothing, if
+/// a length is over 26 bits or over the limit of the message type.
+///
+/// - `decodes`: whatever follows the ten bytes, `decode_header` reads back these lengths and type.
+pub fn encode_compressed_header(payload_len: u32, uncompressed_len: u32, msg_type: u16, out: &mut [u8; 10]) -> bool
+    ensures verdict { result ≡ specs.encodable_compressed msg_type payload_len uncompressed_len }
+    ensures bytes { result ≡ true → out.new ≡ specs.compressed_header payload_len uncompressed_len msg_type }
+    ensures decodes {
+        result ≡ true → (rest : List ℕ) →
+            specs.decode (out.new ++ rest) ≡ specs.ready true payload_len uncompressed_len msg_type
+    }
+    ensures kept { result ≡ false → out.new ≡ out.old }
+{
+    if payload_len > MAX_UNCOMPRESSED_PAYLOAD_LEN {
+        return false;
+    }
+    if !fits(msg_type, payload_len, 10) {
+        return false;
+    }
+    if !fits(msg_type, uncompressed_len, 10) {
+        return false;
+    }
+    *out = [
+        (144 + payload_len / 16_777_216) as u8,
+        (payload_len / 65_536 % 256) as u8,
+        (payload_len / 256 % 256) as u8,
+        (payload_len % 256) as u8,
+        (msg_type / 256) as u8,
+        (msg_type % 256) as u8,
+        (uncompressed_len / 16_777_216) as u8,
+        (uncompressed_len / 65_536 % 256) as u8,
+        (uncompressed_len / 256 % 256) as u8,
+        (uncompressed_len % 256) as u8,
+    ];
+    true
+}

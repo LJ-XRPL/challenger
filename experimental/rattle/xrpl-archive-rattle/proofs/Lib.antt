@@ -1,0 +1,102 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod BloomTheorems
+pub mod PackTheorems
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+from Rattle.xrpl_archive.crate.proofs.BloomTheorems use has_code, mem_ins, mem_ins_keep, mem_union, mem_upto_false
+from Rattle.xrpl_archive.crate.proofs.PackTheorems use
+    header_ext, header_inj, option_cases, tiled_covers, tiled_len_false, tiled_past, tiled_step
+from Rattle.xrpl_archive.specs use InSeg, IsUnion, at, has, header_bytes, ins, mem, tiled, valid
+from Rattle.xrpl_archive.types use pack-PackHeader
+from Rattle.xrpl_archive.crate.needs use
+    bloom-impl-BloomSpec-for-Bloom-union-loop-i-preserved-goal,
+    theorems-union_sound-returns-goal, theorems-header_round_trip-returns-goal,
+    theorems-header_refused-returns-goal, theorems-contiguous_covers-returns-clause-found-goal
+
+pub ruleset default_tactic = (auto, with_elements, with_powers, has_code, mem_ins, mem_ins_keep, mem_upto_false,
+  tiled_len_false, tiled_past, tiled_step)
+
+pub bloom-impl-BloomSpec-for-Bloom-union-loop-i-preserved {𝓁} : bloom-impl-BloomSpec-for-Bloom-union-loop-i-preserved-goal {𝓁}
+bloom-impl-BloomSpec-for-Bloom-union-loop-i-preserved known = grind (default_tactic, elements, lengths)
+
+-- The union's contract is `IsUnion`, so the specification theorem applies.
+pub theorems-union_sound-returns {𝓁} : theorems-union_sound-returns-goal {𝓁}
+theorems-union_sound-returns known =
+  let same : length known.args.right.now ≡ length known.args.left.old =
+    grind only (known.union.ensures.value, known.if-not-union.is) in
+  let is : IsUnion known.args.left.old known.args.right.now known.borrow-union.new =
+    (known.union.ensures.len, same, known.union.ensures.hit known.if-not-union.is) in
+  let sound : (mem known.args.left.old known.args.key.now ≡ true) ⊎ (mem known.args.right.now known.args.key.now ≡ true)
+      → mem known.borrow-union.new known.args.key.now ≡ true =
+    mem_union known.args.left.old known.args.right.now known.borrow-union.new known.args.key.now is in
+  grind (default_tactic, sound)
+
+-- The decoder can't refuse the bytes of a well-formed header, and what it returns has the same
+-- bytes, so by injectivity the same fields.
+pub theorems-header_round_trip-returns {𝓁} : theorems-header_round_trip-returns-goal {𝓁}
+theorems-header_round_trip-returns known =
+  elim (option_cases known.decode_pack_header.result)
+    [ inl some ↦
+      let got : (known.encode_pack_header-wire.result ≡ header_bytes some.0.first some.0.last some.0.segments)
+          × (valid some.0.first some.0.last some.0.segments ≡ true) =
+        known.decode_pack_header.ensures.hit some.0 some.1 in
+      let small : (some.0.first < 2 ^ 32) × (some.0.last < 2 ^ 32) × (some.0.segments < 2 ^ 32) =
+        grind (known.decode_pack_header.range-variants.Some some.0 some.1) in
+      let fields : (some.0.first ≡ known.args.header.now.first) × (some.0.last ≡ known.args.header.now.last)
+          × (some.0.segments ≡ known.args.header.now.segments) =
+        header_inj some.0.first some.0.last some.0.segments
+          known.args.header.now.first known.args.header.now.last known.args.header.now.segments
+          small.0 small.1 small.2 known.ranges.header-first known.ranges.header-last known.ranges.header-segments
+          (sym got.0 ∙ known.encode_pack_header-wire.ensures.value) in
+      some.1 ∙ ap Some (header_ext some.0 known.args.header.now fields.0 fields.1 fields.2)
+    | inr none ↦
+      absurd (known.decode_pack_header.ensures.miss none
+        known.args.header.now.first known.args.header.now.last known.args.header.now.segments
+        known.ranges.header-first known.ranges.header-last known.ranges.header-segments
+        known.requires known.encode_pack_header-wire.ensures.value)
+    ]
+
+-- What the decoder returns is well formed and has the same bytes, so the same fields: a header
+-- that is not well formed is never returned.
+pub theorems-header_refused-returns {𝓁} : theorems-header_refused-returns-goal {𝓁}
+theorems-header_refused-returns known =
+  elim (option_cases known.decode_pack_header.result)
+    [ inl some ↦
+      let got : (known.encode_pack_header-wire.result ≡ header_bytes some.0.first some.0.last some.0.segments)
+          × (valid some.0.first some.0.last some.0.segments ≡ true) =
+        known.decode_pack_header.ensures.hit some.0 some.1 in
+      let small : (some.0.first < 2 ^ 32) × (some.0.last < 2 ^ 32) × (some.0.segments < 2 ^ 32) =
+        grind (known.decode_pack_header.range-variants.Some some.0 some.1) in
+      let fields : (some.0.first ≡ known.args.header.now.first) × (some.0.last ≡ known.args.header.now.last)
+          × (some.0.segments ≡ known.args.header.now.segments) =
+        header_inj some.0.first some.0.last some.0.segments
+          known.args.header.now.first known.args.header.now.last known.args.header.now.segments
+          small.0 small.1 small.2 known.ranges.header-first known.ranges.header-last known.ranges.header-segments
+          (sym got.0 ∙ known.encode_pack_header-wire.ensures.value) in
+      absurd (grind only (got.1, fields.0, fields.1, fields.2, known.requires))
+    | inr none ↦ none
+    ]
+
+-- A tiling covers `seq`, and `segment_of` returns `None` only if no segment holds it.
+pub theorems-contiguous_covers-returns-clause-found {𝓁} : theorems-contiguous_covers-returns-clause-found-goal {𝓁}
+theorems-contiguous_covers-returns-clause-found known = λ tiles none.
+  let found : (i : ℕ) × InSeg known.args.firsts.now known.args.counts.now i known.args.seq =
+    tiled_covers known.args.first (known.args.last + 1) known.args.firsts.now known.args.counts.now tiles
+      known.args.seq known.requires.0 (omega known.requires.1) in
+  known.segment_of.ensures.miss none found.1.0 found.0 found.1

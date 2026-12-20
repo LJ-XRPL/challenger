@@ -1,0 +1,58 @@
+-- Theorems about reserve sponsorship counts, stated on the definitions of `specs/Lib.antt`.
+-- Nothing here cites a goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_checks.specs use owner_reserved, total_reserved
+
+-- Creating a sponsored object reserves exactly one more object, and none of it falls on the owner.
+pub begin_adds_one :
+  (o sd sg : ℕ) → total_reserved (o + 1) (sd + 1) (sg + 1) ≡ total_reserved o sd sg + 1
+begin_adds_one o sd sg = omega
+
+pub begin_spares_owner : (o sd : ℕ) → owner_reserved (o + 1) (sd + 1) ≡ owner_reserved o sd
+begin_spares_owner o sd = omega
+
+-- Deleting it releases exactly one.
+pub end_removes_one :
+  (o sd sg : ℕ) → 0 < o → 0 < sd → 0 < sg →
+  total_reserved (o - 1) (sd - 1) (sg - 1) + 1 ≡ total_reserved o sd sg
+end_removes_one o sd sg a b c = omega
+
+-- Begin and end cancel out.
+pub begin_end_cancel :
+  (o sd sg : ℕ) → total_reserved ((o + 1) - 1) ((sd + 1) - 1) ((sg + 1) - 1) ≡ total_reserved o sd sg
+begin_end_cancel o sd sg = omega
+
+-- Taking the sponsor off a live object conserves the total: the owner's share grows by the one
+-- the sponsor's share loses.
+pub revoke_conserves :
+  (o sd sg : ℕ) → 0 < sd → 0 < sg → sd ≤ o →
+  (total_reserved o (sd - 1) (sg - 1) ≡ total_reserved o sd sg) ×
+  (owner_reserved o (sd - 1) ≡ owner_reserved o sd + 1)
+revoke_conserves o sd sg a b c = (omega, omega)
+
+-- Without `sd ≤ o` it would not: the guard in `revoke_sponsor` is needed.
+pub revoke_needs_invariant : total_reserved 0 (1 - 1) (1 - 1) ≢ total_reserved 0 1 1
+revoke_needs_invariant same = absurd omega
+
+-- Between one owner and one sponsor (`sponsored ≡ sponsoring`), every object has exactly one
+-- reserve payer: the total reserved is the owner count.
+pub every_object_reserved_once :
+  (o sd sg : ℕ) → sd ≡ sg → sd ≤ o → total_reserved o sd sg ≡ o
+every_object_reserved_once o sd sg same bound = omega
+
+-- The owner's and the sponsor's shares never count an object twice.
+pub shares_split :
+  (o sd sg : ℕ) → sd ≤ o → owner_reserved o sd + sd ≡ o
+shares_split o sd sg bound = omega

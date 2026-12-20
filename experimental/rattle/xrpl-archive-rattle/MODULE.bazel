@@ -1,0 +1,9 @@
+"""Experimental Rattle/AnTT verification track for Challenger (xrpl-rs). Not part of the Cargo workspace."""
+
+module(name = "xrpl_rattle_experimental")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",  # local bootstrapped Rattle checkout
+)

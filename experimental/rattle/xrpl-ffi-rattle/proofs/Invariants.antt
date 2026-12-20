@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_ffi.crate.given use kernels-impl-FfiSpec-for-Kernels-swap_out_fold-given
+from Rattle.xrpl_ffi.specs.Amm use fold, live
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Folding what is left from the accumulator gives the whole batch's answer; the pool stays live.
+abbrev pub kernels-impl-FfiSpec-for-Kernels-swap_out_fold {𝓁} : kernels-impl-FfiSpec-for-Kernels-swap_out_fold-given {𝓁, _}
+kernels-impl-FfiSpec-for-Kernels-swap_out_fold = record {
+  loop-dx = λ now.
+    (fold now.x now.y now.fee now.acc now.dx-iterator ≡ fold now.x now.y now.fee 0 now.args.inputs.now)
+    × (0 < now.x) × (0 < now.y) × (now.fee ≤ 1000)
+    × (now.x ≡ now.args.x) × (now.y ≡ now.args.y) × (now.fee ≡ now.args.fee);
+}

@@ -1,0 +1,48 @@
+-- Choosing among candidate paths: a scan from the left that keeps the best candidate so far.
+-- The scans are generic in the candidate type `A` and in what a candidate takes (`take`) and
+-- delivers (`give`) for a budget; `best_max` and `best_min` are their instances for paths.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_pathfind.types use Hop
+from Rattle.xrpl_pathfind.specs.Path use path_in, path_out
+
+-- A candidate `(cand_in, cand_out)` beats the best so far if it delivers more, or the same for less.
+abbrev pub better : ℕ → ℕ → ℕ → ℕ → Bool
+better cand_in cand_out best_in best_out = ltb best_out cand_out || (eqb cand_out best_out && ltb cand_in best_in)
+
+-- The scan of `best_path`: `i` is the index of the next candidate, and `(best, best_in, best_out)`
+-- the best candidate so far and what it takes and delivers.
+abbrev pub scan_max :
+  {A : Type 0} → (A → ℕ → ℕ) → (A → ℕ → ℕ) → ℕ → List A → ℕ → Option ℕ → ℕ → ℕ → Option ℕ
+scan_max take give budget [] i best best_in best_out = best
+scan_max take give budget (cand ∷ rest) i best best_in best_out =
+  cond (better (take cand budget) (give cand budget) best_in best_out)
+    (scan_max take give budget rest (i + 1) (Some i) (take cand budget) (give cand budget))
+    (scan_max take give budget rest (i + 1) best best_in best_out)
+
+-- The index of the path that delivers the most for at most `send_max`.
+abbrev pub best_max : ℕ → List (List Hop) → Option ℕ
+best_max send_max paths = scan_max path_in path_out send_max paths 0 None 0 0
+
+-- A candidate is cheaper if it delivers something, and at least `deliver`, and either no
+-- candidate has yet, or it takes less than the best so far.
+abbrev pub cheaper : ℕ → ℕ → ℕ → Bool → ℕ → Bool
+cheaper deliver cand_in cand_out found best_in =
+  ltb 0 cand_out && leb deliver cand_out && (not found || ltb cand_in best_in)
+
+-- The scan of `cheapest_path`.
+abbrev pub scan_min :
+  {A : Type 0} → (A → ℕ → ℕ) → (A → ℕ → ℕ) → ℕ → ℕ → List A → ℕ → Option ℕ → Bool → ℕ → Option ℕ
+scan_min take give budget deliver [] i best found best_in = best
+scan_min take give budget deliver (cand ∷ rest) i best found best_in =
+  cond (cheaper deliver (take cand budget) (give cand budget) found best_in)
+    (scan_min take give budget deliver rest (i + 1) (Some i) true (take cand budget))
+    (scan_min take give budget deliver rest (i + 1) best found best_in)
+
+-- The index of the path that takes the least among those that deliver at least `deliver`.
+abbrev pub best_min : ℕ → ℕ → List (List Hop) → Option ℕ
+best_min send_max deliver paths = scan_min path_in path_out send_max deliver paths 0 None false 0

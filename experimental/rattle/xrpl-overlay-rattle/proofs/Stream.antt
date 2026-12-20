@@ -1,0 +1,108 @@
+-- Theorems about the walk's specification: `step` and `reach`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use drop-append, length-append, length-drop
+from Rattle.xrpl_overlay.types use
+    framing-Decoded, NeedMore, Ready, Oversize, Malformed,
+    stream-Step, Pending, Frame, Compressed, Rejected, Corrupt
+from Rattle.xrpl_overlay.specs use
+    after, decode, encodable, frame_end, header, reach, step, step_of
+from Rattle.xrpl_overlay.crate.proofs.Framing use decode_header_bytes, decode_stable, ready_bounded
+
+-- ---- One step
+
+-- A step that delivers a frame moves the cursor by at least 6 bytes, and not past the bytes
+-- that it was given.
+pub frame_of : (d : framing-Decoded) (at avail e : ℕ) → frame_end (step_of at avail d) ≡ Some e →
+  (at + 6 ≤ e) × (e ≤ at + avail)
+frame_of NeedMore at avail e h = absurd (grind only (h))
+frame_of (Ready c p u t) at avail e h = grind
+frame_of Oversize at avail e h = absurd (grind only (h))
+frame_of Malformed at avail e h = absurd (grind only (h))
+
+-- Progress: from a cursor in the buffer, the next cursor is beyond it and in the buffer.
+pub frame_step : (buf : List ℕ) (at e : ℕ) → at ≤ length buf → frame_end (step buf at) ≡ Some e →
+  (at + 6 ≤ e) × (e ≤ length buf)
+frame_step buf at e inside h =
+  let got : (at + 6 ≤ e) × (e ≤ at + (length buf - at)) = frame_of (decode (drop at buf)) at (length buf - at) e h in
+  (got.0, omega (got.1, inside))
+
+-- With more bytes to look at, a step that did not wait says the same.
+pub step_of_stable : (d : framing-Decoded) (at less more : ℕ) → less ≤ more → step_of at less d ≢ Pending →
+  step_of at more d ≡ step_of at less d
+step_of_stable NeedMore at less more le ne = absurd (ne refl)
+step_of_stable (Ready c p u t) at less more le ne = grind
+step_of_stable Oversize at less more le ne = refl
+step_of_stable Malformed at less more le ne = refl
+
+pub drop_front : (at : ℕ) (buf more : List ℕ) → at ≤ length buf → drop at (buf ++ more) ≡ drop at buf ++ more
+drop_front at buf more inside =
+  let none : at - length buf ≡ 0 = omega in
+  drop-append at buf more ∙ ap (λ k. drop at buf ++ drop k more) none
+
+-- Fragments: a step that did not wait is final, whatever bytes arrive later.
+pub step_stable : (buf more : List ℕ) (at : ℕ) → at ≤ length buf → step buf at ≢ Pending →
+  step (buf ++ more) at ≡ step buf at
+step_stable buf more at inside ne =
+  let whole : decode (drop at buf) ≢ NeedMore = λ e. ne (ap (step_of at (length buf - at)) e) in
+  let same : decode (drop at (buf ++ more)) ≡ decode (drop at buf) =
+    ap decode (drop_front at buf more inside) ∙ decode_stable (drop at buf) more whole in
+  let le : length buf - at ≤ length (buf ++ more) - at = omega (length-append buf more) in
+  ap (step_of at (length (buf ++ more) - at)) same
+    ∙ step_of_stable (decode (drop at buf)) at (length buf - at) (length (buf ++ more) - at) le ne
+
+-- ---- The walk
+
+pub after_some : (buf : List ℕ) (from : Option ℕ) (e : ℕ) → after buf from ≡ Some e →
+  (at : ℕ) × (from ≡ Some at) × (frame_end (step buf at) ≡ Some e)
+after_some buf None e h = absurd (grind only (h))
+after_some buf (Some at) e h = (at, refl, h)
+
+-- No zero-progress walk: `n` frames take at least `6 * n` bytes, and the cursor stays in the
+-- buffer. So a buffer of `len` bytes holds at most `len / 6` frames.
+pub reach_bound : (buf : List ℕ) (n e : ℕ) → reach buf n ≡ Some e → (6 * n ≤ e) × (e ≤ length buf)
+reach_bound buf zero e h = grind
+reach_bound buf (suc n) e h =
+  let was : (at : ℕ) × (reach buf n ≡ Some at) × (frame_end (step buf at) ≡ Some e) =
+    after_some buf (reach buf n) e h in
+  let before : (6 * n ≤ was.0) × (was.0 ≤ length buf) = reach_bound buf n was.0 was.1 in
+  let now : (was.0 + 6 ≤ e) × (e ≤ length buf) = frame_step buf was.0 e before.1 was.2 in
+  (omega (before.0, now.0), now.1)
+
+-- Once the walk has stopped, it has stopped.
+pub reach_none : (buf : List ℕ) (n : ℕ) → reach buf n ≡ None → reach buf (suc n) ≡ None
+reach_none buf n h = ap (after buf) h
+
+-- Fragments: the frames that a buffer holds are still its first frames, at the same cursors,
+-- when more bytes have arrived.
+pub reach_stable : (buf more : List ℕ) (n e : ℕ) → reach buf n ≡ Some e → reach (buf ++ more) n ≡ Some e
+reach_stable buf more zero e h = h
+reach_stable buf more (suc n) e h =
+  let was : (at : ℕ) × (reach buf n ≡ Some at) × (frame_end (step buf at) ≡ Some e) =
+    after_some buf (reach buf n) e h in
+  let before : (6 * n ≤ was.0) × (was.0 ≤ length buf) = reach_bound buf n was.0 was.1 in
+  let moved : step buf was.0 ≢ Pending = λ e2. absurd (grind only (was.2, e2)) in
+  let same : step (buf ++ more) was.0 ≡ step buf was.0 = step_stable buf more was.0 before.1 moved in
+  ap (after (buf ++ more)) (reach_stable buf more n was.0 was.1) ∙ ap frame_end same ∙ was.2
+
+-- ---- An encoded frame is delivered
+
+-- A header, then a payload of the length that it states: the first step delivers that payload,
+-- whatever follows.
+pub encoded_frame_step : (p t : ℕ) (payload rest : List ℕ) → encodable t p ≡ true → length payload ≡ p →
+  step (header p t ++ (payload ++ rest)) 0 ≡ Frame 6 (6 + p) t
+encoded_frame_step p t payload rest ok len =
+  let head : decode (header p t ++ (payload ++ rest)) ≡ Ready false p 0 t =
+    decode_header_bytes p t (payload ++ rest) ok in
+  grind (lengths, head, len)

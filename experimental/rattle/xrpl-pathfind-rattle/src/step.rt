@@ -1,0 +1,96 @@
+//! What one hop delivers for at most `in_max` of its input asset. An exact integer model of the
+//! forward pass of a book step (`Quality::ceil_out`, then `Quality::ceil_in`) and of an AMM
+//! offer (`amm_swap_asset_in`) in `crates/xrpl-tx-engine/src/tx/flow/book.rs`: the output is
+//! always rounded down and the input always rounded up, in the liquidity provider's favour.
+//!
+//! Every function returns `(in_used, out)`.
+
+use crate::Hop;
+
+/// The full 128-bit product of two 64-bit amounts. It can't overflow.
+#[total]
+pub fn wide_mul(a: u64, b: u64) -> u128
+    ensures { result ≡ a * b }
+{
+    (a as u128) * (b as u128)
+}
+
+/// The least `k` with `n <= k * d`: `n / d` rounded up.
+#[total]
+pub fn ceil_div(n: u128, d: u128) -> u128
+    requires { 0 < d }
+    ensures { result ≡ specs.step.ceil_div n d }
+{
+    let q = n / d;
+    if n % d == 0 { q } else { q + 1 }
+}
+
+/// Spends up to `in_max` against one funded offer that takes `offer_in` and delivers `offer_out`.
+///
+/// The whole offer is consumed if `in_max` covers it. Otherwise the output is
+/// `floor(in_max * offer_out / offer_in)`, and the input is what that output costs at the offer's
+/// rate, rounded up. An offer with a zero side delivers nothing.
+#[total]
+pub fn eval_book_step(in_max: u64, offer_in: u64, offer_out: u64) -> (u64, u64)
+    ensures used { result.0 ≡ specs.step.book_in in_max offer_in offer_out }
+    ensures out { result.1 ≡ specs.step.book_out in_max offer_in offer_out }
+    ensures within_budget { result.0 ≤ in_max }
+    ensures within_liquidity { result.1 ≤ offer_out }
+    ensures asked { result.0 ≤ offer_in }
+    ensures no_value_created { result.1 * offer_in ≤ result.0 * offer_out }
+{
+    if offer_in == 0 || offer_out == 0 {
+        return (0, 0);
+    }
+    if offer_in <= in_max {
+        return (offer_in, offer_out);
+    }
+    let wide = wide_mul(in_max, offer_out) / (offer_in as u128);
+    prove! { wide ≤ offer_out };
+    let out = wide as u64;
+    let cost = ceil_div(wide_mul(out, offer_in), offer_out as u128);
+    prove! { cost ≤ in_max };
+    (cost as u64, out)
+}
+
+/// Swaps up to `in_max` into a constant-product pool holding `pool_in` and `pool_out`, with a
+/// trading fee of `fee / 100000`.
+///
+/// The fee is taken from the input first, rounded against the trader:
+/// `net = floor(in_max * (100000 - fee) / 100000)`. The output is
+/// `floor(pool_out * net / (pool_in + net))`. A swap that would deliver nothing takes nothing;
+/// any other swap takes all of `in_max`. An empty pool, or a fee of 100% or more, delivers nothing.
+#[total]
+pub fn eval_amm_step(in_max: u64, pool_in: u64, pool_out: u64, fee: u32) -> (u64, u64)
+    ensures used { result.0 ≡ specs.step.amm_in in_max pool_in pool_out fee }
+    ensures out { result.1 ≡ specs.step.amm_out in_max pool_in pool_out fee }
+    ensures within_budget { result.0 ≤ in_max }
+    ensures within_liquidity { result.1 ≤ pool_out }
+{
+    if pool_in == 0 || pool_out == 0 || fee >= 100000 {
+        return (0, 0);
+    }
+    let keep = (100000 - fee) as u64;
+    let net_wide = wide_mul(in_max, keep) / 100000;
+    prove! { net_wide ≤ in_max };
+    let net = net_wide as u64;
+    let out_wide = wide_mul(pool_out, net) / ((pool_in as u128) + (net as u128));
+    prove! { out_wide ≤ pool_out };
+    let out = out_wide as u64;
+    if out == 0 { (0, 0) } else { (in_max, out) }
+}
+
+/// One hop of either kind.
+#[total]
+pub fn eval_step(hop: Hop, in_max: u64) -> (u64, u64)
+    ensures used { result.0 ≡ specs.step.step_in hop in_max }
+    ensures out { result.1 ≡ specs.step.step_out hop in_max }
+    ensures within_budget { result.0 ≤ in_max }
+    ensures within_liquidity { result.1 ≤ hop.liq_out }
+{
+    if hop.amm {
+        eval_amm_step(in_max, hop.liq_in, hop.liq_out, hop.fee)
+    } else {
+        eval_book_step(in_max, hop.liq_in, hop.liq_out)
+    }
+}

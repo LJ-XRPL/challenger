@@ -1,0 +1,97 @@
+-- Theorems about close-time rounding (`specs/Timing.antt`). `src/kernels.rs` is proved equal to these
+-- functions (`result ≡ specs.timing.round ..`), so each theorem is one about the compiled code.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use div-add-mod', div-mul-le_self, le-div_iff_mul-le, mod-eq_of_lt, mod-lt, mul-le-mul_right, mul-mod_left, add-mod
+from Rattle.xrpl_ffi.specs.Timing use eff, res, round, round_raw
+
+-- Rounding down to a multiple of `m`.
+pub floor_eq : (a m : ℕ) → a - a % m ≡ a / m * m
+floor_eq a m = omega (div-add-mod' a m)
+
+pub floor_mod : (a m : ℕ) → (a - a % m) % m ≡ 0
+floor_mod a m = ap (λ v. v % m) (floor_eq a m) ∙ mul-mod_left (a / m) m
+
+pub floor_mono : (a b m : ℕ) → 0 < m → a ≤ b → a - a % m ≤ b - b % m
+floor_mono a b m positive le =
+  let under : a / m * m ≤ b = omega (div-mul-le_self a m, le) in
+  let quotients : a / m ≤ b / m = (le-div_iff_mul-le {k = m} {x = a / m} {y = b} positive).1 under in
+  let products : a / m * m ≤ b / m * m = mul-le-mul_right m quotients in
+  omega (products, floor_eq a m, floor_eq b m)
+
+-- A multiple of `m` plus less than `m` rounds back down to it.
+pub floor_add : (v h m : ℕ) → v % m ≡ 0 → h < m → (v + h) - (v + h) % m ≡ v
+floor_add v h m multiple small =
+  let split : (v + h) % m ≡ (v % m + h % m) % m = add-mod v h m in
+  let same : h % m ≡ h = mod-eq_of_lt small in
+  let rem : (v + h) % m ≡ h = grind only (split, same, multiple) in
+  omega rem
+
+pub res_pos : (r : ℕ) → 0 < res r
+res_pos r = grind
+
+pub half_small : (r : ℕ) → res r / 2 < res r
+half_small r = grind
+
+-- The disagreement sentinel `0` is preserved.
+pub round_zero : (r : ℕ) → round 0 r ≡ 0
+round_zero r = refl
+
+-- The result always fits a `u32`.
+pub round_fits : (t r : ℕ) → round t r ≤ 4294967295
+round_fits t r = grind
+
+-- Unless it saturated, the result is a multiple of the resolution.
+pub round_multiple : (t r : ℕ) → round t r < 4294967295 → round t r % res r ≡ 0
+round_multiple t r unsaturated =
+  let raw : round_raw t r % res r ≡ 0 = floor_mod (t + res r / 2) (res r) in
+  let zero_case : 0 % res r ≡ 0 = grind in
+  grind only (raw, zero_case, unsaturated)
+
+-- Bounded error: the result is within half a resolution of the input, in both directions.
+pub round_error : (t r : ℕ) → t ≤ 4294967295 → (round t r ≤ t + res r / 2) × (t ≤ round t r + res r / 2)
+round_error t r fits =
+  let rem : (t + res r / 2) % res r < res r = mod-lt (t + res r / 2) {m = res r} (res_pos r) in
+  grind only (rem, fits)
+
+pub raw_mono : (a b r : ℕ) → a ≤ b → round_raw a r ≤ round_raw b r
+raw_mono a b r le = floor_mono (a + res r / 2) (b + res r / 2) (res r) (res_pos r) (omega le)
+
+-- Monotonicity: a later close time never rounds to an earlier one.
+pub round_mono : (a b r : ℕ) → a ≤ b → round a r ≤ round b r
+round_mono a b r le = grind only (raw_mono a b r le, le)
+
+-- Idempotence: rounding an already rounded close time changes nothing.
+pub round_idempotent : (t r : ℕ) → t ≤ 4294967295 → round (round t r) r ≡ round t r
+round_idempotent t r fits =
+  let cases : (round_raw t r ≤ 4294967295) ⊎ (4294967295 < round_raw t r) = omega in
+  elim cases
+    [ inl exact ↦
+        let again : round_raw (round_raw t r) r ≡ round_raw t r =
+          floor_add (round_raw t r) (res r / 2) (res r) (floor_mod (t + res r / 2) (res r)) (half_small r) in
+        grind only (again, exact)
+    | inr saturated ↦
+        let top : round_raw t r ≤ round_raw 4294967295 r = raw_mono t 4294967295 r fits in
+        grind only (top, saturated)
+    ]
+
+-- `eff_close_time` keeps the sentinel, and otherwise moves strictly past the parent's close time.
+pub eff_zero : (r parent : ℕ) → eff 0 r parent ≡ 0
+eff_zero r parent = refl
+
+pub eff_after_parent : (t r parent : ℕ) → 0 < t → parent < 4294967295 → parent < eff t r parent
+eff_after_parent t r parent open_ fits = grind
+
+pub eff_fits : (t r parent : ℕ) → eff t r parent ≤ 4294967295
+eff_fits t r parent = grind

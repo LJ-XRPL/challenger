@@ -1,0 +1,298 @@
+-- Theorems about one hop (`specs/Step.antt`). `eval_book_step`, `eval_amm_step` and `eval_step` are
+-- proved equal to `(book_in, book_out)`, `(amm_in, amm_out)` and `(step_in, step_out)`.
+-- `m` is `in_max`; `oi`, `oo` are an offer's two sides; `pi`, `po` are a pool's two balances.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use
+    div-add-mod', div-le_of_le-mul, div-lt_iff_lt-mul, div-mul-le_self, le-div_iff_mul-le, le_of_mul-le-mul_right,
+    lt-div-mul-add, lt_of_mul-lt-mul_right, mod-lt, mul-le-mul_left, mul-le-mul_right, mul-pos
+from Rattle.xrpl_pathfind.types use Hop
+from Rattle.xrpl_pathfind.specs.Step use
+    amm_dead, amm_in, amm_net, amm_out, book_dead, book_in, book_out, ceil_div, step_in, step_out
+from Rattle.xrpl_pathfind.crate.proofs.StepLemmas use
+    amm_cases, amm_formula, book_cases, ceil_le, ceil_tight, ceil_upper, cond_le, cond_mono, floor_mono, net_le, net_mono,
+    part_le_all, product_core, swap_fits, swap_lt, swap_mono
+
+-- Output bound: an offer never delivers more than its funded output.
+pub book_within_liquidity : (m oi oo : ℕ) → book_out m oi oo ≤ oo
+book_within_liquidity m oi oo =
+  elim (book_cases m oi oo)
+    [ inl dead ↦ omega dead.1
+    | inr live ↦
+        elim live
+          [ inl all ↦ omega all.3
+          | inr part ↦ omega (part.3, part_le_all m oi oo (omega part.2))
+          ]
+    ]
+
+-- Input bound: a book step never takes more than `in_max`.
+pub book_within_budget : (m oi oo : ℕ) → book_in m oi oo ≤ m
+book_within_budget m oi oo =
+  elim (book_cases m oi oo)
+    [ inl dead ↦ omega dead.2
+    | inr live ↦
+        elim live
+          [ inl all ↦ omega (all.2, all.4)
+          | inr part ↦
+              omega (part.4, ceil_le (m * oo / oi * oi) oo m part.1 (div-mul-le_self (m * oo) oi))
+          ]
+    ]
+
+-- Nor more than the offer asks for.
+pub book_asked : (m oi oo : ℕ) → book_in m oi oo ≤ oi
+book_asked m oi oo =
+  elim (book_cases m oi oo)
+    [ inl dead ↦ omega dead.2
+    | inr live ↦
+        elim live
+          [ inl all ↦ omega all.4
+          | inr part ↦ omega (part.2, book_within_budget m oi oo)
+          ]
+    ]
+
+-- Conservative rounding, in the offer owner's favour: the taker pays at least the offer's rate.
+-- As rates: `book_in / book_out ≥ oi / oo`.
+pub book_no_value_created : (m oi oo : ℕ) → book_out m oi oo * oi ≤ book_in m oi oo * oo
+book_no_value_created m oi oo =
+  elim (book_cases m oi oo)
+    [ inl dead ↦
+        let flat : book_out m oi oo * oi ≡ 0 * oi = ap (λ o. o * oi) dead.1 in
+        omega flat
+    | inr live ↦
+        elim live
+          [ inl all ↦
+              let lhs : book_out m oi oo * oi ≡ oo * oi = ap (λ o. o * oi) all.3 in
+              let rhs : book_in m oi oo * oo ≡ oi * oo = ap (λ i. i * oo) all.4 in
+              omega (lhs, rhs)
+          | inr part ↦
+              let lhs : book_out m oi oo * oi ≡ m * oo / oi * oi = ap (λ o. o * oi) part.3 in
+              let rhs : book_in m oi oo * oo ≡ ceil_div (m * oo / oi * oi) oo * oo = ap (λ i. i * oo) part.4 in
+              omega (lhs, rhs, ceil_upper (m * oo / oi * oi) oo part.1)
+          ]
+    ]
+
+-- The rounding is exact: the input is less than one unit of output's worth above the offer's rate.
+pub book_rounding_tight : (m oi oo : ℕ) → 0 < oo → book_in m oi oo * oo < book_out m oi oo * oi + oo
+book_rounding_tight m oi oo some =
+  elim (book_cases m oi oo)
+    [ inl dead ↦
+        let flat : book_in m oi oo * oo ≡ 0 * oo = ap (λ i. i * oo) dead.2 in
+        omega (flat, some)
+    | inr live ↦
+        elim live
+          [ inl all ↦
+              let lhs : book_out m oi oo * oi ≡ oo * oi = ap (λ o. o * oi) all.3 in
+              let rhs : book_in m oi oo * oo ≡ oi * oo = ap (λ i. i * oo) all.4 in
+              omega (lhs, rhs, some)
+          | inr part ↦
+              let lhs : book_out m oi oo * oi ≡ m * oo / oi * oi = ap (λ o. o * oi) part.3 in
+              let rhs : book_in m oi oo * oo ≡ ceil_div (m * oo / oi * oi) oo * oo = ap (λ i. i * oo) part.4 in
+              omega (lhs, rhs, ceil_tight (m * oo / oi * oi) oo part.1)
+          ]
+    ]
+
+-- So the input is the least payment that covers the output at the offer's rate.
+pub book_in_least : (m oi oo k : ℕ) → 0 < oo → book_out m oi oo * oi ≤ k * oo → book_in m oi oo ≤ k
+book_in_least m oi oo k some covers =
+  let below : book_in m oi oo * oo < (k + 1) * oo = omega (book_rounding_tight m oi oo some, covers) in
+  omega (lt_of_mul-lt-mul_right oo below)
+
+-- The output is rounded down by less than one unit: one more unit would cost more than `in_max`.
+pub book_out_maximal : (m oi oo : ℕ) → 0 < oo → m < oi → m * oo < (book_out m oi oo + 1) * oi
+book_out_maximal m oi oo some short =
+  elim (book_cases m oi oo)
+    [ inl dead ↦ absurd (omega (dead.0, some, short))
+    | inr live ↦
+        elim live
+          [ inl all ↦ absurd (omega (all.2, short))
+          | inr part ↦
+              let lhs : (book_out m oi oo + 1) * oi ≡ (m * oo / oi + 1) * oi = ap (λ o. (o + 1) * oi) part.3 in
+              let near : m * oo < m * oo / oi * oi + oi = lt-div-mul-add part.0 in
+              omega (lhs, near)
+          ]
+    ]
+
+-- An input that covers a live offer consumes exactly that offer.
+pub book_full : (m oi oo : ℕ) → 0 < oi → 0 < oo → oi ≤ m → (book_out m oi oo ≡ oo) × (book_in m oi oo ≡ oi)
+book_full m oi oo live_i live_o covers = grind
+
+-- A dead offer moves nothing.
+pub book_dead_in : (m oo : ℕ) → (book_out m 0 oo ≡ 0) × (book_in m 0 oo ≡ 0)
+book_dead_in m oo = grind
+
+pub book_dead_out : (m oi : ℕ) → (book_out m oi 0 ≡ 0) × (book_in m oi 0 ≡ 0)
+book_dead_out m oi = grind
+
+-- Nothing is taken for nothing.
+pub book_no_payment_for_nothing : (m oi oo : ℕ) → book_out m oi oo ≡ 0 → book_in m oi oo ≡ 0
+book_no_payment_for_nothing m oi oo none =
+  elim (book_cases m oi oo)
+    [ inl dead ↦ dead.2
+    | inr live ↦
+        elim live
+          [ inl all ↦ absurd (omega (all.1, all.3, none))
+          | inr part ↦
+              let flat : book_out m oi oo * oi ≡ 0 * oi = ap (λ o. o * oi) none in
+              let least : book_in m oi oo ≤ 0 = book_in_least m oi oo 0 part.1 (omega flat) in
+              omega least
+          ]
+    ]
+
+-- A larger input never delivers less.
+pub book_mono : (a b oi oo : ℕ) → a ≤ b → book_out a oi oo ≤ book_out b oi oo
+book_mono a b oi oo le =
+  elim (book_cases a oi oo)
+    [ inl dead ↦ omega dead.1
+    | inr live ↦
+        elim live
+          [ inl all ↦ omega (all.3, (book_full b oi oo all.0 all.1 (omega (all.2, le))).0)
+          | inr part ↦
+              elim (book_cases b oi oo)
+                [ inl dead_b ↦ absurd (elim dead_b.0 [ inl zi ↦ omega (zi, part.0) | inr zo ↦ omega (zo, part.1) ])
+                | inr live_b ↦
+                    elim live_b
+                      [ inl all_b ↦ omega (part.3, all_b.3, part_le_all a oi oo (omega part.2))
+                      | inr part_b ↦
+                          omega (part.3, part_b.3,
+                            floor_mono (a * oo) (b * oo) oi part.0 (mul-le-mul_right oo le))
+                      ]
+                ]
+          ]
+    ]
+
+-- Output bound: a pool never pays out its whole balance, so it is never drained.
+pub amm_within_liquidity : (m pi po fee : ℕ) → amm_out m pi po fee ≤ po
+amm_within_liquidity m pi po fee =
+  elim (amm_cases m pi po fee)
+    [ inl dead ↦ omega dead.0
+    | inr live ↦ omega (live.3, swap_lt pi po (amm_net m fee) live.0 live.1)
+    ]
+
+pub amm_never_drained : (m pi po fee : ℕ) → 0 < po → amm_out m pi po fee < po
+amm_never_drained m pi po fee some =
+  elim (amm_cases m pi po fee)
+    [ inl dead ↦ omega (dead.0, some)
+    | inr live ↦ omega (live.3, swap_lt pi po (amm_net m fee) live.0 live.1)
+    ]
+
+-- Input bound: an AMM step never takes more than `in_max`.
+pub amm_within_budget : (m pi po fee : ℕ) → amm_in m pi po fee ≤ m
+amm_within_budget m pi po fee =
+  elim (amm_cases m pi po fee)
+    [ inl dead ↦ omega dead.1
+    | inr live ↦ omega live.4
+    ]
+
+-- Nothing is taken for nothing.
+pub amm_no_payment_for_nothing : (m pi po fee : ℕ) → amm_out m pi po fee ≡ 0 → amm_in m pi po fee ≡ 0
+amm_no_payment_for_nothing m pi po fee none =
+  elim (amm_cases m pi po fee)
+    [ inl dead ↦ dead.1
+    | inr live ↦ absurd (omega (live.5, none))
+    ]
+
+-- A dead pool moves nothing.
+pub amm_dead_in : (m po fee : ℕ) → (amm_out m 0 po fee ≡ 0) × (amm_in m 0 po fee ≡ 0)
+amm_dead_in m po fee = grind
+
+pub amm_dead_out : (m pi fee : ℕ) → (amm_out m pi 0 fee ≡ 0) × (amm_in m pi 0 fee ≡ 0)
+amm_dead_out m pi fee = grind
+
+pub amm_dead_fee : (m pi po fee : ℕ) → 100000 ≤ fee → (amm_out m pi po fee ≡ 0) × (amm_in m pi po fee ≡ 0)
+amm_dead_fee m pi po fee high = grind
+
+-- Conservative rounding, in the pool's favour: the constant product never falls.
+pub amm_product_kept : (m pi po fee : ℕ) → pi * po ≤ (pi + amm_in m pi po fee) * (po - amm_out m pi po fee)
+amm_product_kept m pi po fee =
+  elim (amm_cases m pi po fee)
+    [ inl dead ↦
+        let same_o : po - amm_out m pi po fee ≡ po = omega dead.0 in
+        let same_i : pi + amm_in m pi po fee ≡ pi = omega dead.1 in
+        let rhs : (pi + amm_in m pi po fee) * (po - amm_out m pi po fee) ≡ pi * po =
+          ap (λ v. v * (po - amm_out m pi po fee)) same_i ∙ ap (λ v. pi * v) same_o in
+        omega rhs
+    | inr live ↦
+        let e : ℕ = amm_net m fee in
+        let o : ℕ = po * e / (pi + e) in
+        let d : ℕ = po - o in
+        let whole : po ≡ d + o = omega (swap_lt pi po e live.0 live.1) in
+        let fits : o * (pi + e) ≤ (d + o) * e =
+          subst (λ v. o * (pi + e) ≤ v * e) whole (swap_fits pi po e) in
+        let core : pi * (d + o) ≤ (pi + m) * d = product_core pi d o e m fits (net_le m fee) in
+        let back : pi * po ≤ (pi + m) * d = subst (λ v. pi * v ≤ (pi + m) * d) (sym whole) core in
+        let same_o : d ≡ po - amm_out m pi po fee = ap (λ v. po - v) (sym live.3) in
+        let same_i : pi + m ≡ pi + amm_in m pi po fee = ap (λ v. pi + v) (sym live.4) in
+        subst (λ v. pi * po ≤ (pi + amm_in m pi po fee) * v) same_o
+          (subst (λ v. pi * po ≤ v * d) same_i back)
+    ]
+
+-- So the trader never gets better than the pool's spot rate `po / pi`.
+pub amm_no_better_than_spot : (m pi po fee : ℕ) → amm_out m pi po fee * pi ≤ amm_in m pi po fee * po
+amm_no_better_than_spot m pi po fee =
+  elim (amm_cases m pi po fee)
+    [ inl dead ↦
+        let flat : amm_out m pi po fee * pi ≡ 0 * pi = ap (λ o. o * pi) dead.0 in
+        omega flat
+    | inr live ↦
+        let e : ℕ = amm_net m fee in
+        let lhs : amm_out m pi po fee * pi ≡ po * e / (pi + e) * pi = ap (λ o. o * pi) live.3 in
+        let rhs : amm_in m pi po fee * po ≡ m * po = ap (λ i. i * po) live.4 in
+        omega (lhs, rhs, swap_fits pi po e, mul-le-mul_left po (net_le m fee))
+    ]
+
+-- A larger input never delivers less.
+pub amm_mono : (a b pi po fee : ℕ) → a ≤ b → amm_out a pi po fee ≤ amm_out b pi po fee
+amm_mono a b pi po fee le =
+  elim (amm_cases a pi po fee)
+    [ inl dead ↦ omega dead.0
+    | inr live ↦
+        omega (live.3, amm_formula b pi po fee live.0 live.1 live.2,
+          swap_mono pi po (amm_net a fee) (amm_net b fee) live.0 live.1 (net_mono a b fee le))
+    ]
+
+-- The fee is charged in full: the net input is at most the `(100000 - fee) / 100000` share.
+pub amm_fee_charged : (m fee : ℕ) → amm_net m fee * 100000 ≤ m * (100000 - fee)
+amm_fee_charged m fee = div-mul-le_self (m * (100000 - fee)) 100000
+
+-- A higher fee never delivers more.
+pub amm_fee_mono : (m pi po f g : ℕ) → f ≤ g → amm_out m pi po g ≤ amm_out m pi po f
+amm_fee_mono m pi po f g le =
+  elim (amm_cases m pi po g)
+    [ inl dead ↦ omega dead.0
+    | inr live ↦
+        let keep : 100000 - g ≤ 100000 - f = omega le in
+        let net : amm_net m g ≤ amm_net m f =
+          floor_mono (m * (100000 - g)) (m * (100000 - f)) 100000 omega (mul-le-mul_left m keep) in
+        omega (live.3, amm_formula m pi po f live.0 live.1 (omega (live.2, le)),
+          swap_mono pi po (amm_net m g) (amm_net m f) live.0 live.1 net)
+    ]
+
+-- The same bounds for a hop of either kind.
+pub step_within_liquidity : (hop : Hop) (m : ℕ) → step_out hop m ≤ hop.liq_out
+step_within_liquidity hop m =
+  cond_le hop.amm (amm_out m hop.liq_in hop.liq_out hop.fee) (book_out m hop.liq_in hop.liq_out) hop.liq_out
+    (amm_within_liquidity m hop.liq_in hop.liq_out hop.fee) (book_within_liquidity m hop.liq_in hop.liq_out)
+
+pub step_within_budget : (hop : Hop) (m : ℕ) → step_in hop m ≤ m
+step_within_budget hop m =
+  cond_le hop.amm (amm_in m hop.liq_in hop.liq_out hop.fee) (book_in m hop.liq_in hop.liq_out) m
+    (amm_within_budget m hop.liq_in hop.liq_out hop.fee) (book_within_budget m hop.liq_in hop.liq_out)
+
+pub step_mono : (hop : Hop) (a b : ℕ) → a ≤ b → step_out hop a ≤ step_out hop b
+step_mono hop a b le =
+  cond_mono hop.amm (amm_out a hop.liq_in hop.liq_out hop.fee) (book_out a hop.liq_in hop.liq_out)
+    (amm_out b hop.liq_in hop.liq_out hop.fee) (book_out b hop.liq_in hop.liq_out)
+    (amm_mono a b hop.liq_in hop.liq_out hop.fee le) (book_mono a b hop.liq_in hop.liq_out le)
+
+pub step_no_payment_for_nothing : (hop : Hop) (m : ℕ) → step_out hop m ≡ 0 → step_in hop m ≡ 0
+step_no_payment_for_nothing hop m = pick hop.amm
+  where
+    pick : (t : Bool)
+      → cond t (amm_out m hop.liq_in hop.liq_out hop.fee) (book_out m hop.liq_in hop.liq_out) ≡ 0
+      → cond t (amm_in m hop.liq_in hop.liq_out hop.fee) (book_in m hop.liq_in hop.liq_out) ≡ 0
+    pick true none = amm_no_payment_for_nothing m hop.liq_in hop.liq_out hop.fee none
+    pick false none = book_no_payment_for_nothing m hop.liq_in hop.liq_out none

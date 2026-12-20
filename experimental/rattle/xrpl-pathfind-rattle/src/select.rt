@@ -1,0 +1,50 @@
+//! Choosing among candidate paths, as `update_best` does in
+//! `crates/xrpl-validator/src/pathfind_rpc.rs`. Both functions return the index of the chosen
+//! path, and the earliest one on a tie.
+
+use crate::path::eval_path;
+use crate::Hop;
+
+/// The path that delivers the most for at most `send_max`, and among those the one that takes the
+/// least. `None` if no path delivers anything.
+#[total]
+pub fn best_path(paths: &[Vec<Hop>], send_max: u64) -> Option<usize>
+    ensures { result ≡ specs.select.best_max send_max paths.now }
+{
+    let mut best: Option<usize> = None;
+    let mut best_in: u64 = 0;
+    let mut best_out: u64 = 0;
+    let mut i: usize = 0;
+    for path in paths {
+        let got = eval_path(path, send_max);
+        if got.1 > best_out || (got.1 == best_out && got.0 < best_in) {
+            best = Some(i);
+            best_in = got.0;
+            best_out = got.1;
+        }
+        i += 1;
+    }
+    best
+}
+
+/// The path that takes the least from the sender among those that deliver at least `deliver`
+/// (and something) for at most `send_max`. `None` if no path delivers that much.
+#[total]
+pub fn cheapest_path(paths: &[Vec<Hop>], send_max: u64, deliver: u64) -> Option<usize>
+    ensures { result ≡ specs.select.best_min send_max deliver paths.now }
+{
+    let mut best: Option<usize> = None;
+    let mut found = false;
+    let mut best_in: u64 = 0;
+    let mut i: usize = 0;
+    for path in paths {
+        let got = eval_path(path, send_max);
+        if got.1 > 0 && deliver <= got.1 && (!found || got.0 < best_in) {
+            best = Some(i);
+            found = true;
+            best_in = got.0;
+        }
+        i += 1;
+    }
+    best
+}

@@ -1,0 +1,12 @@
+# The rustc build of the modules that Rattle proves (../src/bloom.rs, ../src/pack.rs).
+# A workspace of its own: not a member of the Challenger workspace, and it has no dependencies.
+[package]
+name = "xrpl-archive-rattle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[workspace]

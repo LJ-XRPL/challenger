@@ -1,0 +1,80 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+
+-- Definitions that the contracts of `src/check.rt`, `src/paychan.rt` and `src/sponsor.rt` use.
+-- Arithmetic is on unbounded naturals: `-` stops at 0.
+
+-- 2^64 - 1 and 2^32 - 1.
+abbrev pub u64_max : ℕ
+u64_max = 18446744073709551615
+
+abbrev pub u32_max : ℕ
+u32_max = 4294967295
+
+-- ---------------------------------------------------------------------------
+-- Checks. `now` is the parent ledger's close time.
+-- ---------------------------------------------------------------------------
+
+-- rippled's `hasExpired`: the close time has reached the expiration (an absent one never passes).
+abbrev pub expired : ℕ → Option ℕ → Bool
+expired now None = false
+expired now (Some expiration) = leb expiration now
+
+-- The most an XRP check can deliver: the smaller of SendMax and the writer's liquid balance.
+abbrev pub deliverable : ℕ → ℕ → ℕ
+deliverable send_max src_liquid = cond (ltb send_max src_liquid) send_max src_liquid
+
+-- CheckCash carries exactly one of Amount and DeliverMin.
+abbrev pub one_of : Option ℕ → Option ℕ → Bool
+one_of None None = false
+one_of None (Some deliver_min) = true
+one_of (Some amount) None = true
+one_of (Some amount) (Some deliver_min) = false
+
+-- CheckCancel: anyone may cancel an expired check; before that, only its two parties.
+abbrev pub cancel_allowed : ℕ → Option ℕ → Bool → Bool → Bool
+cancel_allowed now expiration is_source is_destination =
+  expired now expiration || (is_source || is_destination)
+
+-- ---------------------------------------------------------------------------
+-- Payment channels.
+-- ---------------------------------------------------------------------------
+
+-- A channel's CancelAfter or Expiration has passed: strictly with fixCleanup3_2_0.
+abbrev pub channel_expired : ℕ → Option ℕ → Bool → Bool
+channel_expired now None strict = false
+channel_expired now (Some mark) strict = cond strict (ltb mark now) (leb mark now)
+
+-- tfClose closes at once for the destination, or when the channel is drained.
+abbrev pub closes_now : Bool → ℕ → ℕ → Bool
+closes_now by_destination chan_amount chan_balance = by_destination || eqb chan_balance chan_amount
+
+-- The Expiration a close request by the source leaves: now + SettleDelay, saturating at
+-- 2^32 - 1, unless the channel already expires sooner.
+abbrev pub settle_expiration : ℕ → ℕ → Option ℕ → ℕ
+settle_expiration now settle_delay None = min (now + settle_delay) u32_max
+settle_expiration now settle_delay (Some expiration) = min expiration (min (now + settle_delay) u32_max)
+
+-- ---------------------------------------------------------------------------
+-- Reserve sponsorship.
+-- ---------------------------------------------------------------------------
+
+-- Objects the owner itself holds reserve for: OwnerCount - SponsoredOwnerCount.
+abbrev pub owner_reserved : ℕ → ℕ → ℕ
+owner_reserved owner_count sponsored = owner_count - sponsored
+
+-- Objects that anyone holds reserve for: the owner's own, plus the sponsor's SponsoringOwnerCount.
+abbrev pub total_reserved : ℕ → ℕ → ℕ → ℕ
+total_reserved owner_count sponsored sponsoring = owner_reserved owner_count sponsored + sponsoring

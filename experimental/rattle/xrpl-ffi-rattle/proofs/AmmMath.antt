@@ -1,0 +1,56 @@
+-- The arithmetic of the constant-product swap (from xrpl-txengine-rattle). Nothing here cites a goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use div-le_of_le-mul, div-mul-le_self, le-div_iff_mul-le, mul-le-mul_left
+
+-- The arithmetic of the constant-product swap. Nothing here cites a goal.
+--   e  : the input after the fee, at most dx
+--   dy : the output, floor (y * e / (x + e))
+--   k  : what the pool keeps of y, so y = dy + k
+
+swap_core : (x dx e dy k : ℕ) → e ≤ dx → dy * (x + e) ≤ (dy + k) * e → dy * (x + dx) ≤ (dy + k) * dx
+swap_core x dx e dy k small floor = omega (mul-le-mul_left k small)
+
+keep_core : (x dx dy k : ℕ) → dy * (x + dx) ≤ (dy + k) * dx → x * (dy + k) ≤ (x + dx) * k
+keep_core x dx dy k bound = omega
+
+-- The output is at most the whole reserve.
+pub out_le : (x y e : ℕ) → y * e / (x + e) ≤ y
+out_le x y e =
+  let fits : y * e ≤ (x + e) * y = omega in
+  div-le_of_le-mul (x + e) fits
+
+-- The output, priced at the pool's new rate, is covered by the input: dy * (x + dx) ≤ y * dx.
+pub out_covered : (x y dx e : ℕ) → e ≤ dx → y * e / (x + e) * (x + dx) ≤ y * dx
+out_covered x y dx e small = go (y * e / (x + e)) (out_le x y e) (div-mul-le_self (y * e) (x + e))
+  where
+    go : (dy : ℕ) → dy ≤ y → dy * (x + e) ≤ y * e → dy * (x + dx) ≤ y * dx
+    go dy le floor =
+      let split : dy + (y - dy) ≡ y = omega in
+      subst (λ v. dy * (x + e) ≤ v * e → dy * (x + dx) ≤ v * dx) split (swap_core x dx e dy (y - dy) small) floor
+
+-- No value is created: the product of the reserves doesn't fall.
+pub product_kept : (x y dx e : ℕ) → e ≤ dx → x * y ≤ (x + dx) * (y - y * e / (x + e))
+product_kept x y dx e small = go (y * e / (x + e)) (out_le x y e) (out_covered x y dx e small)
+  where
+    go : (dy : ℕ) → dy ≤ y → dy * (x + dx) ≤ y * dx → x * y ≤ (x + dx) * (y - dy)
+    go dy le bound =
+      let split : dy + (y - dy) ≡ y = omega in
+      subst (λ v. dy * (x + dx) ≤ v * dx → x * v ≤ (x + dx) * (y - dy)) split (keep_core x dx dy (y - dy)) bound
+
+-- A fee never raises the output: it is at most the output of the same swap without a fee.
+pub fee_lowers : (x y dx e : ℕ) → 0 < x → e ≤ dx → y * e / (x + e) ≤ y * dx / (x + dx)
+fee_lowers x y dx e some small =
+  let live : 0 < x + dx = omega in
+  (le-div_iff_mul-le live).1 (out_covered x y dx e small)

@@ -1,0 +1,33 @@
+#![targets("x86_64-linux")]
+
+//! Experimental verified XRPL path-finding kernel (Rattle + AnTT).
+//!
+//! Exact integer models of the pure decisions behind `ripple_path_find`
+//! (`crates/xrpl-validator/src/pathfind_rpc.rs`) and the payment engine's strands
+//! (`crates/xrpl-tx-engine/src/tx/flow/`): what one hop of liquidity delivers for a given input,
+//! what a path of hops delivers end to end, the `SendMax` / `DeliverMin` guard, and the choice of
+//! the best candidate path. Research-only; see `STATUS.md`.
+
+pub mod path;
+pub mod select;
+pub mod step;
+
+#[cfg(test)]
+mod tests;
+
+/// One hop of liquidity between two assets.
+///
+/// An order-book hop (`amm == false`) is the funded part of one offer: it takes up to `liq_in` of
+/// the hop's input asset and delivers up to `liq_out` of its output asset, at the rate
+/// `liq_in / liq_out` (the ledger's `TakerPays / TakerGets`). `fee` is ignored.
+///
+/// An AMM hop (`amm == true`) is a constant-product pool holding `liq_in` of the input asset and
+/// `liq_out` of the output asset, with a trading fee of `fee / 100000` (the ledger's `TradingFee`
+/// unit, where `1000` is 1%).
+#[derive(Copy, Clone)]
+pub struct Hop {
+    pub amm: bool,
+    pub liq_in: u64,
+    pub liq_out: u64,
+    pub fee: u32,
+}

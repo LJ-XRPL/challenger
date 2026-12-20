@@ -1,0 +1,111 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.Bits use test_bit
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---------------------------------------------------------------------------------------------
+-- Bloom filter
+-- ---------------------------------------------------------------------------------------------
+
+-- Byte `j` of a filter; 0 past its end.
+abbrev pub at : List ℕ → ℕ → ℕ
+at bits j = get_or bits j 0
+
+-- Probe `i` of a 20-byte key: the little-endian 32-bit word at bytes `4 * i ..`. 0 for `i ≥ 5`.
+abbrev pub probe : List ℕ → ℕ → ℕ
+probe key i =
+  cond (ltb i 5)
+    (at key (i * 4) + at key (i * 4 + 1) * 256 + at key (i * 4 + 2) * 65536 + at key (i * 4 + 3) * 16777216)
+    0
+
+-- The byte of a `len`-byte filter that holds probe `h`.
+abbrev pub slot : ℕ → ℕ → ℕ
+slot len h = cond (eqb len 0) 0 (h / 8 % len)
+
+-- The bit of that byte, as a mask.
+abbrev pub mask : ℕ → ℕ
+mask h = 2 ^ (h % 8)
+
+-- Whether probe `h` is set. A filter of no bytes has every probe set: it rules nothing out.
+abbrev pub has : List ℕ → ℕ → Bool
+has bits h = eqb (length bits) 0 || test_bit (at bits (slot (length bits) h)) (h % 8)
+
+-- The filter with probe `h` set.
+abbrev pub put : List ℕ → ℕ → List ℕ
+put bits h =
+  cond (eqb (length bits) 0) bits
+    (set bits (slot (length bits) h) (bit_or (at bits (slot (length bits) h)) (mask h)))
+
+-- The filter with the first `n` probes of `key` set.
+abbrev pub ins_upto : List ℕ → List ℕ → ℕ → List ℕ
+ins_upto bits key zero = bits
+ins_upto bits key (suc n) = put (ins_upto bits key n) (probe key n)
+
+-- The filter with `key` inserted.
+abbrev pub ins : List ℕ → List ℕ → List ℕ
+ins bits key = ins_upto bits key 5
+
+-- Whether the first `n` probes of `key` are set.
+abbrev pub mem_upto : List ℕ → List ℕ → ℕ → Bool
+mem_upto bits key zero = true
+mem_upto bits key (suc n) = mem_upto bits key n && has bits (probe key n)
+
+-- Whether the filter contains `key`: all five probes are set.
+abbrev pub mem : List ℕ → List ℕ → Bool
+mem bits key = mem_upto bits key 5
+
+-- `u` is the union of `a` and `b`: the same length as both, and each byte the `or` of theirs.
+abbrev pub IsUnion : List ℕ → List ℕ → List ℕ → Type 0
+IsUnion a b u =
+  (length u ≡ length a) × (length b ≡ length a)
+  × ((j : ℕ) → j < length a → at u j ≡ bit_or (at a j) (at b j))
+
+-- ---------------------------------------------------------------------------------------------
+-- Pack header and ranges
+-- ---------------------------------------------------------------------------------------------
+
+-- Byte `k` of a little-endian 32-bit number; the top byte for `k ≥ 3`.
+abbrev pub le_byte : ℕ → ℕ → ℕ
+le_byte v k =
+  cond (eqb k 0) (v % 256) (cond (eqb k 1) (v / 256 % 256) (cond (eqb k 2) (v / 65536 % 256) (v / 16777216 % 256)))
+
+-- The little-endian 32-bit number at bytes `at .. at + 4`; 0 if they are not all there.
+abbrev pub le32_at : List ℕ → ℕ → ℕ
+le32_at bytes i =
+  cond (leb (i + 4) (length bytes))
+    (at bytes i + at bytes (i + 1) * 256 + at bytes (i + 2) * 65536 + at bytes (i + 3) * 16777216)
+    0
+
+-- The 20 bytes of a pack header: `XRPP`, version 1 (little-endian `u16`), two reserved zero
+-- bytes, then the first sequence, the last sequence and the segment count, little-endian.
+abbrev pub header_bytes : ℕ → ℕ → ℕ → List ℕ
+header_bytes f l s =
+  [ 88, 82, 80, 80, 1, 0, 0, 0,
+    f % 256, f / 256 % 256, f / 65536 % 256, f / 16777216 % 256,
+    l % 256, l / 256 % 256, l / 65536 % 256, l / 16777216 % 256,
+    s % 256, s / 256 % 256, s / 65536 % 256, s / 16777216 % 256 ]
+
+-- A well-formed header: `first ≤ last`, at least one segment, and no more segments than
+-- sequences (a segment holds at least one ledger).
+abbrev pub valid : ℕ → ℕ → ℕ → Bool
+valid f l s = leb f l && leb 1 s && leb (s - 1) (l - f)
+
+-- The segments, given by their first sequences and their counts, tile `next .. stop` in order:
+-- the first starts at `next`, each starts where the one before ends, none is empty, and the
+-- last ends at `stop`.
+abbrev pub tiled : ℕ → ℕ → List ℕ → List ℕ → Bool
+tiled next stop [] [] = eqb next stop
+tiled next stop [] (c ∷ cs) = false
+tiled next stop (f ∷ fs) [] = false
+tiled next stop (f ∷ fs) (c ∷ cs) = eqb f next && ltb 0 c && tiled (next + c) stop fs cs
+
+-- Sequence `s` is in segment `i`.
+abbrev pub InSeg : List ℕ → List ℕ → ℕ → ℕ → Type 0
+InSeg firsts counts i s =
+  (length firsts ≡ length counts) × (i < length firsts)
+  × (at firsts i ≤ s) × (s < at firsts i + at counts i)

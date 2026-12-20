@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_archive.crate.given use
+    bloom-impl-BloomSpec-for-Bloom-insert-given,
+    bloom-impl-BloomSpec-for-Bloom-contains-given,
+    bloom-impl-BloomSpec-for-Bloom-union-given,
+    pack-impl-PackSpec-for-Packs-ranges_contiguous-given,
+    pack-impl-PackSpec-for-Packs-segment_of-given
+from Rattle.xrpl_archive.specs use InSeg, at, ins_upto, mem_upto, tiled
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub bloom-impl-BloomSpec-for-Bloom-insert {𝓁} : bloom-impl-BloomSpec-for-Bloom-insert-given {𝓁, _}
+bloom-impl-BloomSpec-for-Bloom-insert = record {
+  loop-i = λ now. (now.i ≤ 5) × (now.bits.old ≡ ins_upto now.args.bits.old now.key.now now.i);
+  loop-i-measure = λ now. 5 - now.i;
+}
+
+abbrev pub bloom-impl-BloomSpec-for-Bloom-contains {𝓁} : bloom-impl-BloomSpec-for-Bloom-contains-given {𝓁, _}
+bloom-impl-BloomSpec-for-Bloom-contains = record {
+  loop-i = λ now. (now.i ≤ 5) × (mem_upto now.bits.now now.key.now now.i ≡ true);
+  loop-i-measure = λ now. 5 - now.i;
+}
+
+abbrev pub bloom-impl-BloomSpec-for-Bloom-union {𝓁} : bloom-impl-BloomSpec-for-Bloom-union-given {𝓁, _}
+bloom-impl-BloomSpec-for-Bloom-union = record {
+  loop-i = λ now.
+    (now.i ≤ now.len) × (now.len ≡ length now.args.dst.old) × (length now.dst.old ≡ now.len)
+    × (length now.src.now ≡ now.len)
+    × ((j : ℕ) → j < now.i → at now.dst.old j ≡ bit_or (at now.args.dst.old j) (at now.src.now j))
+    × ((j : ℕ) → now.i ≤ j → at now.dst.old j ≡ at now.args.dst.old j);
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub pack-impl-PackSpec-for-Packs-ranges_contiguous {𝓁} : pack-impl-PackSpec-for-Packs-ranges_contiguous-given {𝓁, _}
+pack-impl-PackSpec-for-Packs-ranges_contiguous = record {
+  loop-i = λ now.
+    (now.i ≤ now.len) × (now.len ≡ length now.firsts.now) × (now.len ≡ length now.counts.now)
+    × (now.end ≡ now.last + 1) × (now.next ≤ now.end)
+    × (tiled now.first now.end now.firsts.now now.counts.now
+       ≡ tiled now.next now.end (drop now.i now.firsts.now) (drop now.i now.counts.now));
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub pack-impl-PackSpec-for-Packs-segment_of {𝓁} : pack-impl-PackSpec-for-Packs-segment_of-given {𝓁, _}
+pack-impl-PackSpec-for-Packs-segment_of = record {
+  loop-i = λ now.
+    (now.i ≤ now.len) × (now.len ≡ length now.firsts.now) × (now.len ≡ length now.counts.now)
+    × ((j : ℕ) → j < now.i → ¬ InSeg now.firsts.now now.counts.now j now.seq);
+  loop-i-measure = λ now. now.len - now.i;
+}

@@ -1,0 +1,144 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! The C ABI of the sibling dual-compile kernels: SHA-512Half and SHAMap inclusion proofs
+//! (`xrpl-light-rattle`), nibble paths (`xrpl-shamap-rattle`) and Base58 addresses
+//! (`xrpl-base58-rattle`). Research-only.
+//!
+//! Each export calls the function that its own crate proved, and restates that function's
+//! contract in the terms that a C caller sees. `#![total]`: every export is proved to return,
+//! with no panic, on every input. No export has a `requires`.
+//!
+//! The native library is for x86-64 Linux only, which is what `#![targets(..)]` says. Elsewhere
+//! `rustc` compiles the same kernels from the same `.rs` files (`../rust-bridge`).
+
+use xrpl_base58::Base58Spec;
+use xrpl_base58::base58::Base58;
+use xrpl_light::{Kernel, KernelSpec, ProofError};
+use xrpl_shamap::NibbleSpec;
+use xrpl_shamap::nibble::Nibbles;
+
+// The root crate's exports are part of the same library.
+pub use xrpl_ffi::Kernels;
+
+ghost { from Rattle.xrpl_light.specs.Sha512 use sha512_half };
+ghost { from Rattle.xrpl_light.specs.Merkle use Included, leaf_prefix, tx_prefix };
+ghost { from Rattle.xrpl_shamap.specs use nibble_at };
+ghost { from Rattle.xrpl_base58.specs use Encodes, all_lt };
+
+/// The C status of a refusal: 1 to 10, in the order of `ProofError`'s variants. 0 is success.
+#[total]
+fn proof_error_code(error: ProofError) -> u32
+    ensures { (1 ≤ result) × (result ≤ 10) }
+{
+    match error {
+        ProofError::ZeroRoot => 1,
+        ProofError::EmptyLeaf => 2,
+        ProofError::NoInnerNodes => 3,
+        ProofError::TooDeep => 4,
+        ProofError::MalformedFraming => 5,
+        ProofError::MalformedInner => 6,
+        ProofError::BranchMismatch => 7,
+        ProofError::RootMismatch => 8,
+        ProofError::BadHeaderLength => 9,
+        ProofError::HeaderHashMismatch => 10,
+    }
+}
+
+/// `void rattle_sha512_half(const uint8_t prefix[4], const uint8_t *first, size_t first_len,
+/// const uint8_t *second, size_t second_len, uint8_t out[32])`: `SHA512(prefix || first || second)[0..32]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_sha512_half(prefix: &[u8; 4], first: &[u8], second: &[u8], out: &mut [u8; 32])
+    ensures {
+        4 + length first.now + length second.now < 2 ^ 64
+        → out.new ≡ sha512_half (prefix.now ++ first.now ++ second.now)
+    }
+{
+    *out = Kernel::sha512_half(prefix, first, second);
+}
+
+/// `uint32_t rattle_verify_state_proof(const uint8_t root[32], const uint8_t key[32], const uint8_t *leaf,
+/// size_t leaf_len, const uint8_t *proof_nodes, size_t proof_len, size_t *depth)`.
+///
+/// Returns 0 and stores the number of inner nodes in `*depth` exactly if the leaf is committed
+/// under `root` at `key` (leaf prefix `MLN\0`). Otherwise returns 1 to 10 and leaves `*depth`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_verify_state_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8], depth: &mut usize) -> u32
+    ensures status { result ≤ 10 }
+    ensures accept { result ≡ 0 → Included root.now key.now leaf_prefix leaf.now proof_nodes.now depth.new }
+    ensures refuse { 0 < result → (d : ℕ) → ¬ Included root.now key.now leaf_prefix leaf.now proof_nodes.now d }
+    ensures kept { 0 < result → depth.new ≡ depth.old }
+{
+    match Kernel::verify_state_proof(root, key, leaf, proof_nodes) {
+        Ok(inner_nodes) => {
+            *depth = inner_nodes;
+            0
+        }
+        Err(error) => proof_error_code(error),
+    }
+}
+
+/// `uint32_t rattle_verify_tx_proof(..)`: as `rattle_verify_state_proof`, with the leaf prefix `SND\0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_verify_tx_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8], depth: &mut usize) -> u32
+    ensures status { result ≤ 10 }
+    ensures accept { result ≡ 0 → Included root.now key.now tx_prefix leaf.now proof_nodes.now depth.new }
+    ensures refuse { 0 < result → (d : ℕ) → ¬ Included root.now key.now tx_prefix leaf.now proof_nodes.now d }
+    ensures kept { 0 < result → depth.new ≡ depth.old }
+{
+    match Kernel::verify_tx_proof(root, key, leaf, proof_nodes) {
+        Ok(inner_nodes) => {
+            *depth = inner_nodes;
+            0
+        }
+        Err(error) => proof_error_code(error),
+    }
+}
+
+/// `uint8_t rattle_shamap_select_branch(const uint8_t key[32], size_t depth)`: the nibble of `key` at `depth`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_shamap_select_branch(key: &[u8; 32], depth: usize) -> u8
+    ensures bound { result < 16 }
+    ensures value { result ≡ nibble_at key.now depth }
+{
+    Nibbles::select_branch(key, depth)
+}
+
+/// `size_t rattle_shamap_shared_prefix_len(const uint8_t a[32], const uint8_t b[32])`: 0 to 64.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_shamap_shared_prefix_len(a: &[u8; 32], b: &[u8; 32]) -> usize
+    ensures bound { result ≤ 64 }
+    ensures agree { (j : ℕ) → j < result → nibble_at a.now j ≡ nibble_at b.now j }
+    ensures differ { result < 64 → nibble_at a.now result ≢ nibble_at b.now result }
+{
+    Nibbles::shared_prefix_len(a, b)
+}
+
+/// `size_t rattle_base58_encode_address(const uint8_t bytes[25], uint8_t out[35])`: the Base58
+/// form of a classic address's 25 bytes is the first `result` characters of `out`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_base58_encode_address(bytes: &[u8; 25], out: &mut [u8; 35]) -> usize
+    ensures { (result ≤ 35) × Encodes bytes.now (take result out.new) }
+{
+    Base58::encode_address(bytes, out)
+}
+
+/// `bool rattle_base58_decode_address(const uint8_t *text, size_t text_len, uint8_t out[25])`:
+/// stores the 25 bytes that `text` is the Base58 form of, or returns `false` if there are none.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_base58_decode_address(text: &[u8], out: &mut [u8; 25]) -> bool
+    ensures hit { result ≡ true → Encodes out.new text.now }
+    ensures miss {
+        result ≡ false
+        → (b : List ℕ) → length b ≡ 25 → all_lt 256 b ≡ true → ¬ Encodes b text.now
+    }
+    ensures kept { result ≡ false → out.new ≡ out.old }
+{
+    match Base58::decode_address(text) {
+        Some(bytes) => {
+            *out = bytes;
+            true
+        }
+        None => false,
+    }
+}

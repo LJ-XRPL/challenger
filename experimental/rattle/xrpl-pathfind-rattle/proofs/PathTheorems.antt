@@ -1,0 +1,108 @@
+-- Theorems about a path (`specs/Path.antt`). `eval_path` is proved equal to `(path_in, path_out)`,
+-- `check_slippage` to `slippage_ok` and `quote_path` to `quote`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_pathfind.types use Hop
+from Rattle.xrpl_pathfind.specs.Path use first_in, flow, path_in, path_out, quote, slippage_ok
+from Rattle.xrpl_pathfind.specs.Step use step_in, step_out
+from Rattle.xrpl_pathfind.crate.proofs.StepLemmas use cond_le, cond_mono, split
+from Rattle.xrpl_pathfind.crate.proofs.StepTheorems use
+    step_mono, step_no_payment_for_nothing, step_within_budget, step_within_liquidity
+
+-- Passing through two paths in a row is passing through their concatenation.
+pub flow_append : (xs ys : List Hop) (a : ℕ) → flow (xs ++ ys) a ≡ flow ys (flow xs a)
+flow_append [] ys a = refl
+flow_append (hop ∷ xs) ys a = flow_append xs ys (step_out hop a)
+
+-- Output bound: a path never delivers more than its last hop's liquidity.
+pub flow_within_liquidity : (xs : List Hop) (last : Hop) (a : ℕ) → flow (xs ++ [ last ]) a ≤ last.liq_out
+flow_within_liquidity xs last a =
+  let through : flow (xs ++ [ last ]) a ≡ step_out last (flow xs a) = flow_append xs [ last ] a in
+  omega (through, step_within_liquidity last (flow xs a))
+
+pub path_within_liquidity : (xs : List Hop) (last : Hop) (s : ℕ) → path_out (xs ++ [ last ]) s ≤ last.liq_out
+path_within_liquidity xs last s =
+  cond_le (leb (length (xs ++ [ last ])) 6) (flow (xs ++ [ last ]) s) 0 last.liq_out
+    (flow_within_liquidity xs last s) omega
+
+-- The same at every hop: what leaves hop `last` on the way is within its liquidity.
+pub flow_within_each : (xs ys : List Hop) (last : Hop) (a : ℕ) →
+  (mid : ℕ) × (mid ≤ last.liq_out) × (flow (xs ++ (last ∷ ys)) a ≡ flow ys mid)
+flow_within_each xs ys last a =
+  (step_out last (flow xs a), step_within_liquidity last (flow xs a), flow_append xs (last ∷ ys) a)
+
+-- Input bound: the first hop never takes more than the sender offers.
+pub first_within_send_max : (hops : List Hop) (s : ℕ) → first_in hops s ≤ s
+first_within_send_max [] s = omega
+first_within_send_max (hop ∷ _) s = step_within_budget hop s
+
+-- End to end: a path never takes more than `send_max`.
+pub path_within_send_max : (hops : List Hop) (s : ℕ) → path_in hops s ≤ s
+path_within_send_max hops s =
+  cond_le (eqb (path_out hops s) 0) 0 (first_in hops s) s omega (first_within_send_max hops s)
+
+-- A path that delivers nothing takes nothing.
+pub path_no_payment_for_nothing : (hops : List Hop) (s : ℕ) → path_out hops s ≡ 0 → path_in hops s ≡ 0
+path_no_payment_for_nothing hops s none = grind
+
+-- A path of more than 6 hops moves nothing.
+pub path_too_long : (hops : List Hop) (s : ℕ) → 6 < length hops → (path_out hops s ≡ 0) × (path_in hops s ≡ 0)
+path_too_long hops s long = grind
+
+-- The empty path is a direct transfer.
+pub path_direct : (s : ℕ) → (path_out [] s ≡ s) × (path_in [] s ≡ s)
+path_direct s = grind
+
+-- A larger budget never delivers less.
+pub flow_mono : (hops : List Hop) (a b : ℕ) → a ≤ b → flow hops a ≤ flow hops b
+flow_mono [] a b le = le
+flow_mono (hop ∷ rest) a b le = flow_mono rest (step_out hop a) (step_out hop b) (step_mono hop a b le)
+
+pub path_mono : (hops : List Hop) (a b : ℕ) → a ≤ b → path_out hops a ≤ path_out hops b
+path_mono hops a b le =
+  cond_mono (leb (length hops) 6) (flow hops a) 0 (flow hops b) 0 (flow_mono hops a b le) omega
+
+-- The guard holds exactly when both limits do.
+pub slippage_sound : (i s o d : ℕ) → slippage_ok i s o d ≡ true → (i ≤ s) × (d ≤ o)
+slippage_sound i s o d ok = grind
+
+pub slippage_complete : (i s o d : ℕ) → i ≤ s → d ≤ o → slippage_ok i s o d ≡ true
+slippage_complete i s o d spent got = grind
+
+pub slippage_refutes : (i s o d : ℕ) → slippage_ok i s o d ≡ false → (s < i) ⊎ (o < d)
+slippage_refutes i s o d bad = grind
+
+-- A path always passes the `send_max` half of the guard, so the guard is the `deliver_min` test.
+pub path_guard : (hops : List Hop) (s d : ℕ) →
+  slippage_ok (path_in hops s) s (path_out hops s) d ≡ leb d (path_out hops s)
+path_guard hops s d = grind (path_within_send_max hops s)
+
+-- End to end: a quote is what the path takes and delivers, within both limits.
+pub quote_sound : (hops : List Hop) (s d i o : ℕ) → quote hops s d ≡ Some (i, o) →
+  (i ≡ path_in hops s) × (o ≡ path_out hops s) × (i ≤ s) × (d ≤ o)
+quote_sound hops s d i o found =
+  elim (split (slippage_ok (path_in hops s) s (path_out hops s) d))
+    [ inl ok ↦
+        let same : Some (path_in hops s, path_out hops s) ≡ Some (i, o) =
+          sym (ap (λ t. cond t (Some (path_in hops s, path_out hops s)) None) ok) ∙ found in
+        let both : (i ≡ path_in hops s) × (o ≡ path_out hops s) = grind only same in
+        let limits : (path_in hops s ≤ s) × (d ≤ path_out hops s) =
+          slippage_sound (path_in hops s) s (path_out hops s) d ok in
+        (both.0, both.1, omega (both.0, limits.0), omega (both.1, limits.1))
+    | inr bad ↦
+        let none : None ≡ Some (i, o) =
+          sym (ap (λ t. cond t (Some (path_in hops s, path_out hops s)) None) bad) ∙ found in
+        absurd (cc none)
+    ]
+
+-- No quote means the path delivers less than `deliver_min`, and conversely.
+pub quote_none : (hops : List Hop) (s d : ℕ) → quote hops s d ≡ None → path_out hops s < d
+quote_none hops s d none = grind (path_within_send_max hops s)
+
+pub quote_some : (hops : List Hop) (s d : ℕ) → d ≤ path_out hops s →
+  quote hops s d ≡ Some (path_in hops s, path_out hops s)
+quote_some hops s d enough = grind (path_within_send_max hops s)

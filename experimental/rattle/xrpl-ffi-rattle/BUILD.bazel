@@ -1,0 +1,35 @@
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+# The root crate: the kernels of src/kernels.rs, their contracts and their C exports.
+rattle_library(
+    name = "xrpl_ffi",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
+
+# The ELF object that an image links: a stub for each export of //native and the crates below it.
+rattle_exports(
+    name = "exports",
+    crate = "//native:xrpl_ffi_native",
+)
+
+# A C `main` that calls every export. It is an image: it runs only once it is joined.
+cc_binary(
+    name = "c_image",
+    srcs = [
+        "image/main.c",
+        "include/rattle_xrpl_ffi.h",
+    ],
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+# The image with the Rattle code added, compiled at O3 as one program. `bazel run //:c_smoke`.
+rattle_join(
+    name = "c_smoke",
+    crate = "//native:xrpl_ffi_native",
+    image = ":c_image",
+    o3 = True,
+    whole_program = True,
+)

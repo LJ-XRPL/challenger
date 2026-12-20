@@ -1,0 +1,38 @@
+-- XLS-65 vault deposit pricing. Same definitions as xrpl-vault-rattle's specs.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- 2^64 - 1.
+abbrev pub u64_max : ℕ
+u64_max = 18446744073709551615
+
+-- Shares minted for a deposit of `assets` into a funded vault: assets * total_shares / total_assets, rounded down.
+abbrev pub deposit_shares : ℕ → ℕ → ℕ → ℕ
+deposit_shares assets total_assets total_shares = assets * total_shares / total_assets
+
+-- The whole decision as one function: `None` is a refusal.
+--   empty vault  : one share per asset unit, unless shares are stranded or nothing is paid in;
+--   funded vault : the priced shares, unless they round to zero or don't fit 64 bits.
+abbrev pub preview : ℕ → ℕ → ℕ → Option ℕ
+preview assets total_assets total_shares =
+  cond (eqb total_assets 0)
+    (cond (eqb total_shares 0 && ltb 0 assets) (Some assets) None)
+    (cond (ltb 0 (deposit_shares assets total_assets total_shares)
+            && leb (deposit_shares assets total_assets total_shares) u64_max)
+      (Some (deposit_shares assets total_assets total_shares)) None)
+
+-- The C form of an `Option` of a non-zero amount: 0 is the refusal.
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero None = 0
+or_zero (Some shares) = shares

@@ -1,0 +1,137 @@
+-- The specification of the XRPL overlay frame header and of the walk over a receive buffer.
+-- Bytes are natural numbers below 256, and a buffer is a list of them.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_overlay.types use
+    framing-Decoded, NeedMore, Ready, Oversize, Malformed,
+    stream-Step, Pending, Frame, Compressed, Rejected, Corrupt
+
+-- ---- limits
+
+-- The largest payload of a message type. `mtPING` (3) and `mtREPLAY_DELTA_REQ` (59) have 1 KiB,
+-- the ledger data and batch types 16 MiB, six types 1 MiB, and every other code 64 KiB.
+abbrev pub cap : ℕ → ℕ
+cap t =
+  cond (eqb t 3 || eqb t 59) 1024
+    (cond (eqb t 32 || eqb t 64 || eqb t 42 || eqb t 60) 16777216
+      (cond (eqb t 2 || eqb t 56 || eqb t 30 || eqb t 31 || eqb t 58 || eqb t 63) 1048576 65536))
+
+-- What is held against the limit: for `mtPING`, the header counts too.
+abbrev pub effective : ℕ → ℕ → ℕ → ℕ
+effective t n h = cond (eqb t 3) (n + h) n
+
+abbrev pub fits : ℕ → ℕ → ℕ → Bool
+fits t n h = leb (effective t n h) (cap t)
+
+-- ---- big-endian numbers
+
+abbrev pub be16 : ℕ → ℕ → ℕ
+be16 a b = a * 256 + b
+
+abbrev pub be32 : ℕ → ℕ → ℕ → ℕ → ℕ
+be32 a b c d = ((a * 256 + b) * 256 + c) * 256 + d
+
+-- ---- the header
+
+-- Byte `i` of a buffer, and 0 past its end. `decode` asks for a byte only below the length.
+abbrev pub byte : List ℕ → ℕ → ℕ
+byte buf i = get_or buf i 0
+
+-- The 26-bit payload length: the low two bits of byte 0, then bytes 1 to 3.
+abbrev pub plen : List ℕ → ℕ
+plen buf = be32 (byte buf 0 % 4) (byte buf 1) (byte buf 2) (byte buf 3)
+
+abbrev pub mtype : List ℕ → ℕ
+mtype buf = be16 (byte buf 4) (byte buf 5)
+
+abbrev pub ulen : List ℕ → ℕ
+ulen buf = be32 (byte buf 6) (byte buf 7) (byte buf 8) (byte buf 9)
+
+abbrev pub ready : Bool → ℕ → ℕ → ℕ → framing-Decoded
+ready c p u t = Ready c p u t
+
+abbrev pub header_len : Bool → ℕ
+header_len c = cond c 10 6
+
+-- What the front of a buffer holds.
+--   byte 0 is 128 or more: a compressed header. Its top six bits must be 100100 (144 to 147).
+--   byte 0 is below 128: an uncompressed header. Its top six bits must be 0 (0 to 3).
+abbrev pub decode : List ℕ → framing-Decoded
+decode buf =
+  cond (eqb (length buf) 0) NeedMore
+    (cond (leb 128 (byte buf 0))
+      (cond (leb 144 (byte buf 0) && leb (byte buf 0) 147)
+        (cond (ltb (length buf) 10) NeedMore
+          (cond (fits (mtype buf) (plen buf) 10 && fits (mtype buf) (ulen buf) 10)
+            (Ready true (plen buf) (ulen buf) (mtype buf))
+            Oversize))
+        Malformed)
+      (cond (ltb (byte buf 0) 4)
+        (cond (ltb (length buf) 6) NeedMore
+          (cond (fits (mtype buf) (plen buf) 6) (Ready false (plen buf) 0 (mtype buf)) Oversize))
+        Malformed))
+
+-- A length that an uncompressed header can carry for a type.
+abbrev pub encodable : ℕ → ℕ → Bool
+encodable t p = leb p 67108863 && fits t p 6
+
+abbrev pub encodable_compressed : ℕ → ℕ → ℕ → Bool
+encodable_compressed t p u = leb p 67108863 && fits t p 10 && fits t u 10
+
+-- The six bytes of an uncompressed header.
+abbrev pub header : ℕ → ℕ → List ℕ
+header p t = [ p / 16777216, p / 65536 % 256, p / 256 % 256, p % 256, t / 256, t % 256 ]
+
+-- The ten bytes of a compressed header.
+abbrev pub compressed_header : ℕ → ℕ → ℕ → List ℕ
+compressed_header p u t =
+  [ 144 + p / 16777216, p / 65536 % 256, p / 256 % 256, p % 256, t / 256, t % 256,
+    u / 16777216, u / 65536 % 256, u / 256 % 256, u % 256 ]
+
+-- Every element is a byte. A slice of `u8` is such a list.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes buf = (i v : ℕ) → get_elem? buf i ≡ Some v → v < 256
+
+-- ---- the walk
+
+abbrev pub frame : ℕ → ℕ → ℕ → stream-Step
+frame s e t = Frame s e t
+
+-- One step at a cursor, from the header there and the `avail` bytes from the cursor on.
+abbrev pub step_of : ℕ → ℕ → framing-Decoded → stream-Step
+step_of at avail NeedMore = Pending
+step_of at avail (Ready c p u t) =
+  cond c Compressed (cond (leb (6 + p) avail) (Frame (at + 6) (at + 6 + p) t) Pending)
+step_of at avail Oversize = Rejected
+step_of at avail Malformed = Corrupt
+
+abbrev pub step : List ℕ → ℕ → stream-Step
+step buf at = step_of at (length buf - at) (decode (drop at buf))
+
+-- Where a step leaves the cursor, if it delivered a frame.
+abbrev pub frame_end : stream-Step → Option ℕ
+frame_end Pending = None
+frame_end (Frame s e t) = Some e
+frame_end Compressed = None
+frame_end Rejected = None
+frame_end Corrupt = None
+
+abbrev pub after : List ℕ → Option ℕ → Option ℕ
+after buf None = None
+after buf (Some at) = frame_end (step buf at)
+
+-- The cursor after `n` whole frames from the start of the buffer, if it has that many.
+abbrev pub reach : List ℕ → ℕ → Option ℕ
+reach buf zero = Some 0
+reach buf (suc n) = after buf (reach buf n)

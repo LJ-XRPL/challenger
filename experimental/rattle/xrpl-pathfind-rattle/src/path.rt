@@ -1,0 +1,58 @@
+//! A path is a list of hops, each feeding the next. `eval_path` is one forward pass: the first hop
+//! is offered `send_max`, and every later hop is offered what the hop before it delivered.
+
+use crate::step::eval_step;
+use crate::Hop;
+
+/// Evaluates a path of at most 6 hops for a sender who spends at most `send_max`.
+///
+/// Returns `(in_used, out_got)`: what the first hop takes from the sender, and what the last hop
+/// delivers. A path that delivers nothing takes nothing, and so does a path of more than 6 hops.
+/// The empty path is a direct transfer: `(send_max, send_max)`.
+#[total]
+pub fn eval_path(hops: &[Hop], send_max: u64) -> (u64, u64)
+    ensures used { result.0 ≡ specs.path.path_in hops.now send_max }
+    ensures out { result.1 ≡ specs.path.path_out hops.now send_max }
+    ensures within_send_max { result.0 ≤ send_max }
+{
+    if hops.len() > 6 {
+        return (0, 0);
+    }
+    let mut amount = send_max;
+    let mut used = send_max;
+    let mut first = true;
+    for &hop in hops {
+        let moved = eval_step(hop, amount);
+        if first {
+            used = moved.0;
+            first = false;
+        }
+        amount = moved.1;
+    }
+    if amount == 0 { (0, 0) } else { (used, amount) }
+}
+
+/// The slippage guard of a payment: the sender spent at most `send_max`, and the destination
+/// received at least `deliver_min`.
+#[total]
+pub fn check_slippage(in_used: u64, send_max: u64, out_got: u64, deliver_min: u64) -> bool
+    ensures { result ≡ specs.path.slippage_ok in_used send_max out_got deliver_min }
+{
+    in_used <= send_max && deliver_min <= out_got
+}
+
+/// Evaluates a path and applies the slippage guard: `Some((in_used, out_got))` only if the path
+/// stays within `send_max` and delivers at least `deliver_min`.
+#[total]
+pub fn quote_path(hops: &[Hop], send_max: u64, deliver_min: u64) -> Option<(u64, u64)>
+    ensures value { result ≡ specs.path.quote hops.now send_max deliver_min }
+    ensures sent { (i o : ℕ) → result ≡ Some (i, o) → i ≤ send_max }
+    ensures delivered { (i o : ℕ) → result ≡ Some (i, o) → deliver_min ≤ o }
+{
+    let got = eval_path(hops, send_max);
+    if check_slippage(got.0, send_max, got.1, deliver_min) {
+        Some(got)
+    } else {
+        None
+    }
+}

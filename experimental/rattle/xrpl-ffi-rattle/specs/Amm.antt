@@ -1,0 +1,35 @@
+-- XLS-30 constant-product AMM swap as mathematics on ℕ. Same definitions as xrpl-txengine-rattle's specs.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- 2^64 - 1.
+abbrev pub u64_max : ℕ
+u64_max = 18446744073709551615
+
+-- The swap's input after a trading fee in units of 1/100,000.
+abbrev pub after_fee : ℕ → ℕ → ℕ
+after_fee dx fee = dx * (100000 - fee) / 100000
+
+-- XLS-30 swapAssetIn: the output of a constant-product pool (x, y) for the input dx.
+abbrev pub swap_out : ℕ → ℕ → ℕ → ℕ → ℕ
+swap_out x y dx fee = y * after_fee dx fee / (x + after_fee dx fee)
+
+-- A pool that the swap accepts: both reserves are funded and the fee is at most 1%.
+abbrev pub live : ℕ → ℕ → ℕ → Bool
+live x y fee = ltb 0 x && ltb 0 y && leb fee 1000
+
+-- The XOR of the outputs of independent quotes against one pool, folded from the left.
+abbrev pub fold : ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ
+fold x y fee acc [] = acc
+fold x y fee acc (dx ∷ rest) = fold x y fee (bit_xor acc (swap_out x y dx fee)) rest

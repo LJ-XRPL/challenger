@@ -1,0 +1,176 @@
+//! Payment Channel accounting (`rippled`'s `PayChan.cpp`): `PaymentChannelClaim` and the
+//! closing of a channel.
+//!
+//! A channel holds `chan_amount` drops, of which `chan_balance` have been paid to the
+//! destination. A claim raises the balance to `req_balance` and pays the difference; closing
+//! refunds what is left to the source.
+
+use crate::ChannelError;
+
+pub const U64_MAX: u64 = 18446744073709551615;
+pub const U32_MAX: u32 = 4294967295;
+
+/// A channel's `CancelAfter` or `Expiration` has passed. With `fixCleanup3_2_0` (`strict`) the
+/// close time has to be strictly later; before it, reaching the mark was enough.
+#[total]
+pub fn channel_expired(now: u32, mark: Option<u32>, strict: bool) -> bool
+    ensures value { result ≡ specs.channel_expired now mark strict }
+    ensures open { mark ≡ None → result ≡ false }
+    ensures strict_passed { (t : ℕ) → mark ≡ Some t → strict ≡ true → t < now → result ≡ true }
+    ensures strict_live { (t : ℕ) → mark ≡ Some t → strict ≡ true → now ≤ t → result ≡ false }
+    ensures legacy_passed { (t : ℕ) → mark ≡ Some t → strict ≡ false → t ≤ now → result ≡ true }
+    ensures legacy_live { (t : ℕ) → mark ≡ Some t → strict ≡ false → now < t → result ≡ false }
+{
+    match mark {
+        None => false,
+        Some(t) => {
+            if strict {
+                now > t
+            } else {
+                now >= t
+            }
+        }
+    }
+}
+
+/// `PaymentChannelClaim` with a `Balance`: the channel's new balance, the payout and the
+/// destination's new balance.
+#[total]
+pub fn claim(
+    chan_amount: u64,
+    chan_balance: u64,
+    req_balance: u64,
+    dst_balance: u64,
+) -> Result<(u64, u64, u64), ChannelError>
+    ensures monotone {
+        (nb p nd : ℕ) → result ≡ Ok (nb, p, nd) → (chan_balance ≤ nb) × (nb ≤ chan_amount)
+    }
+    ensures progress { (nb p nd : ℕ) → result ≡ Ok (nb, p, nd) → (chan_balance < nb) × (0 < p) }
+    ensures exact_delta {
+        (nb p nd : ℕ) → result ≡ Ok (nb, p, nd) →
+        (p ≡ nb - chan_balance) × (chan_balance + p ≡ nb) × (nb ≡ req_balance)
+    }
+    ensures credited { (nb p nd : ℕ) → result ≡ Ok (nb, p, nd) → nd ≡ dst_balance + p }
+    ensures within_channel {
+        (nb p nd : ℕ) → result ≡ Ok (nb, p, nd) → chan_balance + p ≤ chan_amount
+    }
+    ensures conserved {
+        (nb p nd : ℕ) → result ≡ Ok (nb, p, nd) →
+        (chan_amount - nb) + nd ≡ (chan_amount - chan_balance) + dst_balance
+    }
+    ensures accepts {
+        chan_balance < req_balance → req_balance ≤ chan_amount →
+        dst_balance + (req_balance - chan_balance) ≤ specs.u64_max →
+        result ≡ Ok (req_balance, req_balance - chan_balance, dst_balance + (req_balance - chan_balance))
+    }
+    ensures over_funds { chan_amount < req_balance → result ≡ Err types.ChannelUnfunded }
+    ensures no_rewind { req_balance ≤ chan_balance → result ≡ Err types.ChannelUnfunded }
+{
+    if req_balance > chan_amount {
+        return Err(ChannelError::ChannelUnfunded);
+    }
+    if req_balance <= chan_balance {
+        return Err(ChannelError::ChannelUnfunded);
+    }
+    let payout = req_balance - chan_balance;
+    if dst_balance > U64_MAX - payout {
+        return Err(ChannelError::ChannelOverflow);
+    }
+    Ok((req_balance, payout, dst_balance + payout))
+}
+
+/// `closeChannel`: the refund and the source's new balance.
+#[total]
+pub fn close(chan_amount: u64, chan_balance: u64, src_balance: u64) -> Result<(u64, u64), ChannelError>
+    ensures refund {
+        (r ns : ℕ) → result ≡ Ok (r, ns) → (r + chan_balance ≡ chan_amount) × (ns ≡ src_balance + r)
+    }
+    ensures accepts {
+        chan_balance ≤ chan_amount → src_balance + (chan_amount - chan_balance) ≤ specs.u64_max →
+        result ≡ Ok (chan_amount - chan_balance, src_balance + (chan_amount - chan_balance))
+    }
+    ensures corrupt { chan_amount < chan_balance → result ≡ Err types.ChannelCorrupt }
+{
+    if chan_amount < chan_balance {
+        return Err(ChannelError::ChannelCorrupt);
+    }
+    let refund = chan_amount - chan_balance;
+    if src_balance > U64_MAX - refund {
+        return Err(ChannelError::ChannelOverflow);
+    }
+    Ok((refund, src_balance + refund))
+}
+
+/// A claim followed by the channel's closing: the payout, the refund, and the destination's
+/// and the source's new balances. Every drop that was left in the channel goes to one of them.
+#[total]
+pub fn claim_and_close(
+    chan_amount: u64,
+    chan_balance: u64,
+    req_balance: u64,
+    dst_balance: u64,
+    src_balance: u64,
+) -> Result<(u64, u64, u64, u64), ChannelError>
+    ensures drained {
+        (p r nd ns : ℕ) → result ≡ Ok (p, r, nd, ns) → chan_balance + p + r ≡ chan_amount
+    }
+    ensures conserved {
+        (p r nd ns : ℕ) → result ≡ Ok (p, r, nd, ns) →
+        (nd ≡ dst_balance + p) × (ns ≡ src_balance + r) ×
+        (nd + ns + chan_balance ≡ dst_balance + src_balance + chan_amount)
+    }
+    ensures accepts {
+        chan_balance < req_balance → req_balance ≤ chan_amount →
+        dst_balance + (req_balance - chan_balance) ≤ specs.u64_max →
+        src_balance + (chan_amount - req_balance) ≤ specs.u64_max →
+        result ≡ Ok (req_balance - chan_balance, chan_amount - req_balance,
+                     dst_balance + (req_balance - chan_balance),
+                     src_balance + (chan_amount - req_balance))
+    }
+{
+    match claim(chan_amount, chan_balance, req_balance, dst_balance) {
+        Err(why) => Err(why),
+        Ok((new_balance, payout, new_dst)) => match close(chan_amount, new_balance, src_balance) {
+            Err(why) => Err(why),
+            Ok((refund, new_src)) => Ok((payout, refund, new_dst, new_src)),
+        },
+    }
+}
+
+/// `tfClose`: the channel closes at once if the destination asks or nothing is left in it.
+#[total]
+pub fn closes_now(by_destination: bool, chan_amount: u64, chan_balance: u64) -> bool
+    ensures value { result ≡ specs.closes_now by_destination chan_amount chan_balance }
+    ensures destination { by_destination ≡ true → result ≡ true }
+    ensures drained { chan_balance ≡ chan_amount → result ≡ true }
+    ensures source_waits { by_destination ≡ false → chan_balance ≢ chan_amount → result ≡ false }
+{
+    if by_destination {
+        true
+    } else {
+        chan_balance == chan_amount
+    }
+}
+
+/// `tfClose` by the source while funds remain: the channel's new `Expiration`, which is
+/// `now + SettleDelay` (saturating) unless it already expires sooner.
+#[total]
+pub fn settle_expiration(now: u32, settle_delay: u32, expiration: Option<u32>) -> u32
+    ensures value { result ≡ specs.settle_expiration now settle_delay expiration }
+    ensures never_extends { (e : ℕ) → expiration ≡ Some e → result ≤ e }
+    ensures within_delay { result ≤ now + settle_delay }
+    ensures fresh { expiration ≡ None → result ≡ min (now + settle_delay) specs.u32_max }
+    ensures not_past { (e : ℕ) → expiration ≡ Some e → now ≤ e → now ≤ result }
+{
+    let settle = if settle_delay > U32_MAX - now { U32_MAX } else { now + settle_delay };
+    match expiration {
+        None => settle,
+        Some(e) => {
+            if e > settle {
+                settle
+            } else {
+                e
+            }
+        }
+    }
+}

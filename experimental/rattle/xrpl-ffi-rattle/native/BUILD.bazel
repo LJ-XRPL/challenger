@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The C ABI of the sibling dual-compile crates, on top of the root crate's own exports.
+# `deps/` is filled by `tools/sync-deps.sh`.
+rattle_library(
+    name = "xrpl_ffi_native",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//:xrpl_ffi",
+        "//deps/xrpl-base58-rattle:xrpl_base58",
+        "//deps/xrpl-light-rattle:xrpl_light",
+        "//deps/xrpl-shamap-rattle:xrpl_shamap",
+        "@rattle//library/std",
+    ],
+)
