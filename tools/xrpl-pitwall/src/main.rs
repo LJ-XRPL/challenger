@@ -417,9 +417,9 @@ async fn cmd_parity(args: &[String]) -> Result<ExitCode, PitwallError> {
             }
             "--timeout" => {
                 i += 1;
-                let s = args.get(i).ok_or_else(|| {
-                    PitwallError::InvalidArg("--timeout requires seconds".into())
-                })?;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| PitwallError::InvalidArg("--timeout requires seconds".into()))?;
                 opts.timeout_secs = s
                     .parse::<u64>()
                     .map_err(|_| PitwallError::InvalidArg(format!("bad --timeout: {s}")))?;

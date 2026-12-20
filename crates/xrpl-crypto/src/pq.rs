@@ -312,9 +312,8 @@ impl PqVerifyCache {
         let chunk_size = n.div_ceil(workers);
         let mut results = vec![false; n];
         std::thread::scope(|s| {
-            for (chunk_items, chunk_out) in items
-                .chunks(chunk_size)
-                .zip(results.chunks_mut(chunk_size))
+            for (chunk_items, chunk_out) in
+                items.chunks(chunk_size).zip(results.chunks_mut(chunk_size))
             {
                 s.spawn(move || {
                     for ((pk, prefix, payload, sig), out) in

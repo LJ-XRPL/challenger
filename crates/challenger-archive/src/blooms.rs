@@ -19,10 +19,10 @@ pub const BLOOM_MASK: u32 = (BLOOM_BYTES as u32 * 8) - 1;
 pub fn bloom_hashes(acct_bytes: &[u8; 20]) -> [u32; 5] {
     let d = Sha256::digest(acct_bytes);
     let mut out = [0u32; 5];
-    for i in 0..5 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let p = i * 4;
         let w = u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]);
-        out[i] = w & BLOOM_MASK;
+        *slot = w & BLOOM_MASK;
     }
     out
 }
@@ -79,11 +79,13 @@ pub async fn run_build_blooms(
                     for attempt in 1..=3 {
                         match st.get(&key).await {
                             Ok(Some(comp)) => {
-                                let accts = tokio::task::spawn_blocking(move || extract_accounts_from_roar(&comp))
-                                    .await
-                                    .ok()
-                                    .and_then(|r| r.ok())
-                                    .unwrap_or_default();
+                                let accts = tokio::task::spawn_blocking(move || {
+                                    extract_accounts_from_roar(&comp)
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or_default();
                                 return Some(accts);
                             }
                             Ok(None) => return None,
@@ -91,7 +93,8 @@ pub async fn run_build_blooms(
                                 if attempt == 3 {
                                     warn!(key, err = %e, "failed acct_idx_v3 fetch");
                                 }
-                                tokio::time::sleep(std::time::Duration::from_millis(250 * attempt)).await;
+                                tokio::time::sleep(std::time::Duration::from_millis(250 * attempt))
+                                    .await;
                             }
                         }
                     }
@@ -116,7 +119,9 @@ pub async fn run_build_blooms(
                 .map_err(|e| e.to_string())?
                 .map_err(|e| format!("zstd bloom: {e}"))?;
             let kb = comp.len() / 1024;
-            store.put(&bloom_key, comp, "application/octet-stream").await?;
+            store
+                .put(&bloom_key, comp, "application/octet-stream")
+                .await?;
             built += 1;
             info!(
                 window = win,

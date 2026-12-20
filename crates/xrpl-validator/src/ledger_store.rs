@@ -1653,7 +1653,7 @@ impl LedgerManager {
         let atomic_seq = self
             .store_metrics
             .bonneville_latest_seq
-            .load(Ordering::Relaxed) as u32;
+            .load(Ordering::Relaxed);
         let tip_seq = if atomic_seq > 0 {
             atomic_seq
         } else {
@@ -2885,9 +2885,11 @@ mod h8_tests {
         let mut child_full = parent.clone();
         parent.set_immutable();
 
-        let mut h1 = LedgerHeader::default();
-        h1.ledger_seq = 1;
-        h1.account_hash = parent.root_hash();
+        let mut h1 = LedgerHeader {
+            ledger_seq: 1,
+            account_hash: parent.root_hash(),
+            ..LedgerHeader::default()
+        };
         h1.update_hash();
         flat.apply_ledger(1, &h1.encode_raw(false), &[(k1, Some(v1)), (k2, Some(v2))])
             .unwrap();
@@ -2910,18 +2912,25 @@ mod h8_tests {
         assert!(!parent_pruned.is_complete());
         assert!(parent_pruned.try_diff(&child_full).is_err());
 
-        let mut h2 = LedgerHeader::default();
-        h2.ledger_seq = 2;
-        h2.parent_hash = h1.hash;
-        h2.account_hash = child_full.root_hash();
+        let mut h2 = LedgerHeader {
+            ledger_seq: 2,
+            parent_hash: h1.hash,
+            account_hash: child_full.root_hash(),
+            ..LedgerHeader::default()
+        };
         h2.update_hash();
 
         let flat_lock = Mutex::new(flat);
         let metrics = StorageMetrics::default();
-        assert!(
-            commit_flat_locked(&flat_lock, &h2, Some(&parent_pruned), &child_full, &metrics, false)
-                .unwrap()
-        );
+        assert!(commit_flat_locked(
+            &flat_lock,
+            &h2,
+            Some(&parent_pruned),
+            &child_full,
+            &metrics,
+            false
+        )
+        .unwrap());
         let guard = flat_lock.lock().unwrap();
         assert_eq!(guard.latest_seq(), 2);
         assert_eq!(guard.root_hash(), child_full.root_hash());
@@ -2934,16 +2943,23 @@ mod h8_tests {
                 bad_pruned.add_root_node_wire(bytes).unwrap();
             }
         }
-        let mut h3 = LedgerHeader::default();
-        h3.ledger_seq = 3;
-        h3.parent_hash = h2.hash;
-        h3.account_hash = parent.root_hash();
+        let mut h3 = LedgerHeader {
+            ledger_seq: 3,
+            parent_hash: h2.hash,
+            account_hash: parent.root_hash(),
+            ..LedgerHeader::default()
+        };
         h3.update_hash();
         drop(guard);
-        assert!(
-            commit_flat_locked(&flat_lock, &h3, Some(&child_full), &bad_pruned, &metrics, false)
-                .is_err()
-        );
+        assert!(commit_flat_locked(
+            &flat_lock,
+            &h3,
+            Some(&child_full),
+            &bad_pruned,
+            &metrics,
+            false
+        )
+        .is_err());
 
         drop(flat_lock);
         let _ = fs::remove_dir_all(&dir);

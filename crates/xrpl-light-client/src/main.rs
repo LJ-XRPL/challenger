@@ -414,13 +414,29 @@ OPTIONS:
 
 fn release_asset_info() -> Result<(&'static str, &'static str, bool), String> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Ok(("challenger-light-macos-arm64.tar.gz", "challenger-light", false))
+        Ok((
+            "challenger-light-macos-arm64.tar.gz",
+            "challenger-light",
+            false,
+        ))
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Ok(("challenger-light-macos-x86_64.tar.gz", "challenger-light", false))
+        Ok((
+            "challenger-light-macos-x86_64.tar.gz",
+            "challenger-light",
+            false,
+        ))
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Ok(("challenger-light-linux-x86_64.tar.gz", "challenger-light", false))
+        Ok((
+            "challenger-light-linux-x86_64.tar.gz",
+            "challenger-light",
+            false,
+        ))
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Ok(("challenger-light-windows-x86_64.zip", "challenger-light.exe", true))
+        Ok((
+            "challenger-light-windows-x86_64.zip",
+            "challenger-light.exe",
+            true,
+        ))
     } else {
         Err(format!(
             "no prebuilt binary for {}/{}; build from source or check https://github.com/LJ-XRPL/challenger/releases/latest",
@@ -435,17 +451,16 @@ fn parse_sha256sum_for_asset(sums_txt: &str, asset_name: &str) -> Option<String>
         let mut parts = line.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next()?.trim_start_matches('*');
-        if name == asset_name
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if name == asset_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(hash.to_ascii_lowercase());
         }
     }
     None
 }
 
-fn create_secure_upgrade_temp_dir(base: &std::path::Path) -> Result<(std::path::PathBuf, String), String> {
+fn create_secure_upgrade_temp_dir(
+    base: &std::path::Path,
+) -> Result<(std::path::PathBuf, String), String> {
     let mut rand_bytes = [0u8; 16];
     openssl::rand::rand_bytes(&mut rand_bytes)
         .map_err(|e| format!("CSPRNG failure generating upgrade temp dir: {e}"))?;
@@ -496,7 +511,10 @@ async fn run_self_upgrade() -> Result<(), String> {
     let mut sums_url = None;
     for a in assets {
         let name = a.get("name").and_then(Value::as_str).unwrap_or("");
-        let dl = a.get("browser_download_url").and_then(Value::as_str).unwrap_or("");
+        let dl = a
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if !dl.starts_with("https://github.com/LJ-XRPL/challenger/releases/download/") {
             continue;
         }
@@ -506,7 +524,8 @@ async fn run_self_upgrade() -> Result<(), String> {
             sums_url = Some(dl.to_owned());
         }
     }
-    let asset_url = asset_url.ok_or_else(|| format!("release {tag} is missing asset {asset_name}"))?;
+    let asset_url =
+        asset_url.ok_or_else(|| format!("release {tag} is missing asset {asset_name}"))?;
     let sums_url = sums_url.ok_or_else(|| format!("release {tag} is missing SHA256SUMS.txt"))?;
 
     let (tmp_dir, rand_hex) = create_secure_upgrade_temp_dir(&std::env::temp_dir())?;
@@ -553,7 +572,13 @@ async fn run_self_upgrade() -> Result<(), String> {
 
     if is_zip {
         let st = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Expand-Archive", "-Force", "-Path"])
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Expand-Archive",
+                "-Force",
+                "-Path",
+            ])
             .arg(&archive_path)
             .arg("-DestinationPath")
             .arg(&tmp_dir)
@@ -674,6 +699,7 @@ struct ClientState {
     proposer: Mutex<stateless::StatelessProposer>,
     verify_stats: StatelessVerifyStats,
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
+    #[allow(clippy::type_complexity)]
     cookie_to_proof:
         std::sync::Mutex<HashMap<u32, (PeerId, ProofKey, oneshot::Sender<TMProofPathResponse>)>>,
     pending_raw_ledger_data: Arc<PendingRawLedgerData>,
@@ -744,7 +770,9 @@ async fn main() {
         }
     }
 
-    let use_tui = config.tui.unwrap_or_else(|| std::io::stdout().is_terminal());
+    let use_tui = config
+        .tui
+        .unwrap_or_else(|| std::io::stdout().is_terminal());
     if !use_tui {
         tracing_subscriber::fmt()
             .with_env_filter(
@@ -1389,7 +1417,11 @@ async fn fetch_raw_ledger_data(
     for offset in 0..peers.len() {
         let peer_id = peers[(start_idx + offset) % peers.len()].id;
         let is_last = offset + 1 == peers.len();
-        let timeout = if is_last { PROOF_TIMEOUT } else { PROOF_FIRST_TRY };
+        let timeout = if is_last {
+            PROOF_TIMEOUT
+        } else {
+            PROOF_FIRST_TRY
+        };
 
         let mut rnd_bytes = [0u8; 4];
         openssl::rand::rand_bytes(&mut rnd_bytes)
@@ -1823,7 +1855,11 @@ where
         &peer_ids,
         start_idx,
         |pid, is_last| {
-            let timeout = if is_last { PROOF_TIMEOUT } else { PROOF_FIRST_TRY };
+            let timeout = if is_last {
+                PROOF_TIMEOUT
+            } else {
+                PROOF_FIRST_TRY
+            };
             request_proof_from_single_peer(state, pid, ledger_hash, key, map_type, timeout)
         },
         verify_fn,
@@ -1840,8 +1876,10 @@ async fn fetch_proof_from_peers(
     fetch_verified_proof_from_peers(state, ledger_hash, key, map_type, |v, resp| {
         if map_type == TMLedgerMapType::LmAccountState {
             if let Some(hdr) = v.header_by_hash(&ledger_hash) {
-                let mut sparse =
-                    xrpl_shamap::SparseSHAMap::new(xrpl_shamap::SHAMapKind::State, hdr.account_hash);
+                let mut sparse = xrpl_shamap::SparseSHAMap::new(
+                    xrpl_shamap::SHAMapKind::State,
+                    hdr.account_hash,
+                );
                 sparse
                     .ingest_verified_proof(&key, &resp.path)
                     .map_err(|e| xrpl_light_core::LightError::Verification(e.to_string()))?;
@@ -1975,6 +2013,8 @@ fn is_allowed_origin(origin: &str, allowed_ip: IpAddr) -> bool {
     is_allowed_host_authority(authority, allowed_ip)
 }
 
+// Err is the HTTP `Response` sent straight back to the client; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 fn validate_http_request_headers(
     headers: &HeaderMap,
     rpc_listen: SocketAddr,
@@ -2270,7 +2310,11 @@ async fn handle_verify_witness(state: &Arc<ClientState>, param: &Value) -> Respo
                     "base_account_hash is not anchored to a quorum-validated ledger header",
                 );
             };
-            if is_header_stale(hdr.close_time, unix_now_secs(), state.config.max_tip_age_secs) {
+            if is_header_stale(
+                hdr.close_time,
+                unix_now_secs(),
+                state.config.max_tip_age_secs,
+            ) {
                 return witness_err(
                     "noCurrent",
                     "anchored quorum header is stale; specify ledger_hash explicitly or wait for sync",
@@ -2426,6 +2470,8 @@ enum LedgerSelector {
     Hash([u8; 32]),
 }
 
+// Err is the HTTP `Response` sent straight back to the client; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 fn parse_ledger_selector(param: &Value) -> Result<LedgerSelector, Response> {
     if let Some(lh_val) = param.get("ledger_hash") {
         let Some(lh_hex) = lh_val.as_str() else {
@@ -2448,10 +2494,7 @@ fn parse_ledger_selector(param: &Value) -> Result<LedgerSelector, Response> {
     if let Some(li_val) = param.get("ledger_index") {
         if let Some(raw_seq) = li_val.as_u64() {
             let Ok(seq) = u32::try_from(raw_seq) else {
-                return Err(rpc_err(
-                    "invalidParams",
-                    "'ledger_index' exceeds u32::MAX",
-                ));
+                return Err(rpc_err("invalidParams", "'ledger_index' exceeds u32::MAX"));
             };
             return Ok(LedgerSelector::Seq(seq));
         }
@@ -2460,23 +2503,19 @@ fn parse_ledger_selector(param: &Value) -> Result<LedgerSelector, Response> {
                 "validated" | "current" | "closed" => return Ok(LedgerSelector::Tip),
                 other => {
                     let Ok(seq) = other.parse::<u32>() else {
-                        return Err(rpc_err(
-                            "invalidParams",
-                            "invalid 'ledger_index' string",
-                        ));
+                        return Err(rpc_err("invalidParams", "invalid 'ledger_index' string"));
                     };
                     return Ok(LedgerSelector::Seq(seq));
                 }
             }
         }
-        return Err(rpc_err(
-            "invalidParams",
-            "invalid 'ledger_index' parameter",
-        ));
+        return Err(rpc_err("invalidParams", "invalid 'ledger_index' parameter"));
     }
     Ok(LedgerSelector::Tip)
 }
 
+// Err is the HTTP `Response` sent straight back to the client; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 fn resolve_state_target_ledger(
     v: &LightVerifier,
     selector: LedgerSelector,
@@ -2539,8 +2578,15 @@ async fn handle_ledger(state: &Arc<ClientState>, param: &Value) -> Response {
             let Some(tip) = v.latest_quorum_header() else {
                 return rpc_err("lgrNotFound", "verified ledger header not available yet");
             };
-            if is_header_stale(tip.close_time, unix_now_secs(), state.config.max_tip_age_secs) {
-                return rpc_err("noCurrent", "latest verified quorum header is stale; syncing");
+            if is_header_stale(
+                tip.close_time,
+                unix_now_secs(),
+                state.config.max_tip_age_secs,
+            ) {
+                return rpc_err(
+                    "noCurrent",
+                    "latest verified quorum header is stale; syncing",
+                );
             }
             Some(tip)
         }
@@ -2582,6 +2628,8 @@ const TX_SET_MAX_CONCURRENT: usize = 2;
 /// How long a `tx_set` request waits for a concurrency permit before returning `tooBusy`.
 const TX_SET_SEMAPHORE_WAIT: Duration = Duration::from_secs(2);
 
+// Err is the HTTP `Response` sent straight back to the client; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 async fn acquire_tx_set_permit(
     sem: &tokio::sync::Semaphore,
     wait: Duration,
@@ -2901,10 +2949,9 @@ async fn handle_submit(state: &Arc<ClientState>, param: &Value) -> Response {
             "transaction is unsigned (challenger-light never holds private keys; pass a signed tx_blob)",
         );
     }
-    if let Err(reason) = stateless::validate_user_tx_preflight(
-        &tx_obj,
-        Some(state.config.network.tx_network_id()),
-    ) {
+    if let Err(reason) =
+        stateless::validate_user_tx_preflight(&tx_obj, Some(state.config.network.tx_network_id()))
+    {
         return rpc_err("invalidTransaction", &reason);
     }
 
@@ -3045,8 +3092,15 @@ async fn handle_tx(state: &Arc<ClientState>, param: &Value) -> Response {
                 let Some(tip) = v.latest_quorum_header().cloned() else {
                     return rpc_err("noCurrent", "waiting for first 80% UNL quorum ledger");
                 };
-                if is_header_stale(tip.close_time, unix_now_secs(), state.config.max_tip_age_secs) {
-                    return rpc_err("noCurrent", "latest verified quorum header is stale; syncing");
+                if is_header_stale(
+                    tip.close_time,
+                    unix_now_secs(),
+                    state.config.max_tip_age_secs,
+                ) {
+                    return rpc_err(
+                        "noCurrent",
+                        "latest verified quorum header is stale; syncing",
+                    );
                 }
                 let recent = v.recent_quorum_headers(10);
                 let mut chain: Vec<[u8; 32]> = Vec::with_capacity(recent.len());
@@ -3348,7 +3402,10 @@ mod tests {
     #[test]
     fn stateless_propose_gated_on_mainnet_without_override() {
         let err = parse_args_from(["--stateless-propose"]).unwrap_err();
-        assert!(err.contains("--allow-mainnet-propose"), "unexpected err: {err}");
+        assert!(
+            err.contains("--allow-mainnet-propose"),
+            "unexpected err: {err}"
+        );
         assert!(err.contains("PRP\\0"), "unexpected err: {err}");
 
         let ok_main =
@@ -3375,7 +3432,9 @@ mod tests {
         let acct_hex = "bb".repeat(32);
         let proof = tui::compute_header_proof(node_id, seq, &hash_hex, &acct_hex);
         assert_eq!(proof.len(), 32);
-        assert!(proof.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(proof
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
         let expected_full = hex::encode(openssl::sha::sha256(
             format!("{node_id}:{seq}:{hash_hex}:{acct_hex}").as_bytes(),
@@ -3392,7 +3451,9 @@ mod tests {
 
         let t1 = tui::load_or_create_auth_token_at(&token_path);
         assert_eq!(t1.len(), 64);
-        assert!(t1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(t1
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
 
         let t2 = tui::load_or_create_auth_token_at(&token_path);
         assert_eq!(t1, t2);
@@ -3466,16 +3527,24 @@ mod tests {
         );
         // Missing Host rejected.
         assert_eq!(
-            validate_http_request_headers(&mk_headers(None, None, Some("application/json")), listen, true)
-                .unwrap_err()
-                .status(),
+            validate_http_request_headers(
+                &mk_headers(None, None, Some("application/json")),
+                listen,
+                true
+            )
+            .unwrap_err()
+            .status(),
             StatusCode::FORBIDDEN
         );
         // Cross-origin browser Origin and "null" Origin rejected.
         for bad_origin in ["https://evil.example", "null", "http://127.0.0.1.evil.com"] {
             assert_eq!(
                 validate_http_request_headers(
-                    &mk_headers(Some("127.0.0.1:5005"), Some(bad_origin), Some("application/json")),
+                    &mk_headers(
+                        Some("127.0.0.1:5005"),
+                        Some(bad_origin),
+                        Some("application/json")
+                    ),
                     listen,
                     true
                 )
@@ -3485,7 +3554,11 @@ mod tests {
             );
         }
         // Missing or non-JSON Content-Type on POST rejected with 415.
-        for bad_ct in [None, Some("text/plain"), Some("application/x-www-form-urlencoded")] {
+        for bad_ct in [
+            None,
+            Some("text/plain"),
+            Some("application/x-www-form-urlencoded"),
+        ] {
             assert_eq!(
                 validate_http_request_headers(
                     &mk_headers(Some("127.0.0.1:5005"), None, bad_ct),
@@ -3549,7 +3622,9 @@ mod tests {
 
     #[tokio::test]
     async fn peer_proof_fallback_skips_error_and_corrupt_peers_until_verified() {
-        use xrpl_codec::{serialize, serialize_for_signing, sign_validation, STValue, VF_FULL_VALIDATION};
+        use xrpl_codec::{
+            serialize, serialize_for_signing, sign_validation, STValue, VF_FULL_VALIDATION,
+        };
         use xrpl_crypto::{HashPrefix, SecretKey};
 
         let pub_sk = NodePrivateKey::from_secret_key(SecretKey::from_bytes([11u8; 32]));
@@ -3574,7 +3649,9 @@ mod tests {
         let ssig = eph_sk
             .sign_prefixed(KeyType::Ed25519, HashPrefix::Manifest, &[&payload])
             .unwrap();
-        man_obj.insert(sf::MASTER_SIGNATURE, STValue::Vl(msig.0)).unwrap();
+        man_obj
+            .insert(sf::MASTER_SIGNATURE, STValue::Vl(msig.0))
+            .unwrap();
         man_obj.insert(sf::SIGNATURE, STValue::Vl(ssig.0)).unwrap();
         let manifest_b64 = openssl::base64::encode_block(&serialize(&man_obj).unwrap());
 
@@ -3587,7 +3664,12 @@ mod tests {
             }]
         })
         .to_string();
-        let unl_sig = hex::encode(eph_sk.sign(KeyType::Ed25519, blob_str.as_bytes()).unwrap().0);
+        let unl_sig = hex::encode(
+            eph_sk
+                .sign(KeyType::Ed25519, blob_str.as_bytes())
+                .unwrap()
+                .0,
+        );
         let unl_json = json!({
             "version": 1,
             "manifest": manifest_b64,
@@ -3675,7 +3757,12 @@ mod tests {
                 }
             },
             |v, resp| {
-                v.verify_tx_proof_bytes(&hdr.hash, resp.ledger_header.as_deref(), &tx_hash, &resp.path)
+                v.verify_tx_proof_bytes(
+                    &hdr.hash,
+                    resp.ledger_header.as_deref(),
+                    &tx_hash,
+                    &resp.path,
+                )
             },
         )
         .await
@@ -3818,11 +3905,15 @@ mod tests {
             object_proof_sem: tokio::sync::Semaphore::new(16),
             tx_set_sem: tokio::sync::Semaphore::new(TX_SET_MAX_CONCURRENT),
             recent_submits: Mutex::new(HashMap::new()),
-            mesh_metrics: Arc::new(mesh_relay::MeshMetrics::from_config(&mesh_relay::MeshConfig::default())),
+            mesh_metrics: Arc::new(mesh_relay::MeshMetrics::from_config(
+                &mesh_relay::MeshConfig::default(),
+            )),
             mesh_controller: Arc::new(mesh_relay::MeshRelayController::new(
                 mesh_relay::MeshConfig::default(),
                 "Test-Node".to_owned(),
-                Arc::new(mesh_relay::MeshMetrics::from_config(&mesh_relay::MeshConfig::default())),
+                Arc::new(mesh_relay::MeshMetrics::from_config(
+                    &mesh_relay::MeshConfig::default(),
+                )),
             )),
         });
 
@@ -3835,7 +3926,8 @@ mod tests {
         let stale_lgr = body_json(handle_ledger(&state, &json!({})).await).await;
         assert_eq!(stale_lgr["result"]["error"], "noCurrent");
 
-        let lgr_resp = body_json(handle_ledger(&state, &json!({ "ledger_index": 500 })).await).await;
+        let lgr_resp =
+            body_json(handle_ledger(&state, &json!({ "ledger_index": 500 })).await).await;
         assert_eq!(lgr_resp["result"]["status"], "success");
         assert_eq!(
             lgr_resp["result"]["challenger_proof"]["verified_locally"],
@@ -3861,10 +3953,9 @@ mod tests {
             .unwrap()
             .contains("stale"));
 
-        let stale_le = body_json(
-            handle_ledger_entry(&state, &json!({ "index": "aa".repeat(32) })).await,
-        )
-        .await;
+        let stale_le =
+            body_json(handle_ledger_entry(&state, &json!({ "index": "aa".repeat(32) })).await)
+                .await;
         assert_eq!(stale_le["result"]["error"], "noCurrent");
 
         // 3. handle_verify_witness rejects unanchored base_account_hash with verified: false,
@@ -3955,10 +4046,8 @@ mod tests {
         assert_eq!(good_sig_res["result"]["error"], "noNetwork");
 
         // 5. handle_tx on stale Tip returns noCurrent; with explicit ledger_hash & 0 peers returns proofUnavailable, NEVER txnNotFound!
-        let tx_stale = body_json(
-            handle_tx(&state, &json!({ "transaction": "cc".repeat(32) })).await,
-        )
-        .await;
+        let tx_stale =
+            body_json(handle_tx(&state, &json!({ "transaction": "cc".repeat(32) })).await).await;
         assert_eq!(tx_stale["result"]["error"], "noCurrent");
 
         let tx_unavail = body_json(
@@ -4008,19 +4097,22 @@ mod tests {
             hdr_b.update_hash();
             for h in [&hdr_a, &hdr_b] {
                 let mut vo = STObject::new();
-                vo.insert(sf::FLAGS, STValue::UInt32(VF_FULL_VALIDATION)).unwrap();
-                vo.insert(sf::LEDGER_SEQUENCE, STValue::UInt32(h.ledger_seq)).unwrap();
-                vo.insert(sf::SIGNING_TIME, STValue::UInt32(fresh_now)).unwrap();
-                vo.insert(sf::LEDGER_HASH, STValue::Hash256(Hash256(h.hash))).unwrap();
+                vo.insert(sf::FLAGS, STValue::UInt32(VF_FULL_VALIDATION))
+                    .unwrap();
+                vo.insert(sf::LEDGER_SEQUENCE, STValue::UInt32(h.ledger_seq))
+                    .unwrap();
+                vo.insert(sf::SIGNING_TIME, STValue::UInt32(fresh_now))
+                    .unwrap();
+                vo.insert(sf::LEDGER_HASH, STValue::Hash256(Hash256(h.hash)))
+                    .unwrap();
                 sign_validation(&mut vo, val_pk.as_public_key(), val_sk.as_secret_key()).unwrap();
-                v.verify_validation_bytes_at(&serialize(&vo).unwrap(), fresh_now).unwrap();
+                v.verify_validation_bytes_at(&serialize(&vo).unwrap(), fresh_now)
+                    .unwrap();
                 v.verify_ledger_header_bytes(&h.encode_raw(false)).unwrap();
             }
         }
-        let tx_gap = body_json(
-            handle_tx(&state, &json!({ "transaction": "dd".repeat(32) })).await,
-        )
-        .await;
+        let tx_gap =
+            body_json(handle_tx(&state, &json!({ "transaction": "dd".repeat(32) })).await).await;
         assert_eq!(tx_gap["result"]["error"], "proofUnavailable");
         assert!(tx_gap["result"]["error_message"]
             .as_str()

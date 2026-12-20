@@ -169,8 +169,7 @@ impl CliArgs {
                     parsed.bootstrap_snapshot = Some(val);
                 }
                 s if s.starts_with("--bootstrap-snapshot=") => {
-                    parsed.bootstrap_snapshot =
-                        Some(s["--bootstrap-snapshot=".len()..].to_owned());
+                    parsed.bootstrap_snapshot = Some(s["--bootstrap-snapshot=".len()..].to_owned());
                 }
                 "--help" | "-h" => parsed.help = true,
                 "--version" => parsed.version = true,
@@ -843,9 +842,9 @@ impl ValidatorConfig {
 
         let peers_max = if let Some(lines) = sections.get("peers_max") {
             let val = parse_single_line("peers_max", lines)?;
-            let parsed: usize = val.parse().map_err(|e| {
-                ValidatorError::Config(format!("invalid [peers_max] `{val}`: {e}"))
-            })?;
+            let parsed: usize = val
+                .parse()
+                .map_err(|e| ValidatorError::Config(format!("invalid [peers_max] `{val}`: {e}")))?;
             parsed.clamp(1, 1_000)
         } else {
             64
@@ -1351,10 +1350,10 @@ fn parse_validator_token(lines: &[String]) -> Result<ValidatorKeysConfig, Valida
         ));
     }
     let b64_joined: Zeroizing<String> = Zeroizing::new(lines.iter().map(|s| s.trim()).collect());
-    let decoded = Zeroizing::new(
-        decode_base64(&b64_joined)
-            .map_err(|e| ValidatorError::Config(format!("invalid [validator_token] base64: {e}")))?,
-    );
+    let decoded =
+        Zeroizing::new(decode_base64(&b64_joined).map_err(|e| {
+            ValidatorError::Config(format!("invalid [validator_token] base64: {e}"))
+        })?);
     let mut json_val: Value = serde_json::from_slice(&decoded)
         .map_err(|e| ValidatorError::Config(format!("invalid [validator_token] JSON: {e}")))?;
     let obj = json_val.as_object_mut().ok_or_else(|| {
@@ -1536,9 +1535,7 @@ fn parse_transaction_queue(lines: &[String]) -> Result<TransactionQueueConfig, V
         })?;
         let nz = |name: &str| -> Result<usize, ValidatorError> {
             let v = usize::try_from(n).map_err(|_| {
-                ValidatorError::Config(format!(
-                    "[transaction_queue] `{name}` out of range: {n}"
-                ))
+                ValidatorError::Config(format!("[transaction_queue] `{name}` out of range: {n}"))
             })?;
             if v == 0 {
                 return Err(ValidatorError::Config(format!(
@@ -1836,11 +1833,15 @@ protocol = peer
         assert_eq!(cfg.transaction_queue.maximum_txn_per_account, 25);
         assert_eq!(cfg.transaction_queue.ledgers_in_queue, 10);
 
-        let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../challenger-example.cfg");
+        let example_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../challenger-example.cfg");
         let example_text = fs::read_to_string(&example_path).expect("read challenger-example.cfg");
         let example_cfg = ValidatorConfig::from_ini_str(&example_text, Path::new("."))
             .expect("challenger-example.cfg must parse cleanly");
-        assert_eq!(example_cfg.transaction_queue, TransactionQueueConfig::default());
+        assert_eq!(
+            example_cfg.transaction_queue,
+            TransactionQueueConfig::default()
+        );
     }
 
     #[test]

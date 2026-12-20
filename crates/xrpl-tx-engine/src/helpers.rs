@@ -1792,14 +1792,28 @@ pub fn ticket_delete(
     crate::tx::sponsor::decrease_owner_count_for_object(view, account, &sle_ticket, 1)?;
     // Match `rippled::Transactor::ticketDelete` (`Transactor.cpp:949-956`): under `featureCosign`,
     // deleting a ticket also removes any associated `TransactionProposal` SLE and releases its reserve.
-    if view.rules().enabled(&crate::amendments::feature_ids::COSIGN) {
+    if view
+        .rules()
+        .enabled(&crate::amendments::feature_ids::COSIGN)
+    {
         if let Some(t_seq) = sle_ticket.get_u32(&sf::TICKET_SEQUENCE) {
             let prop_k = Keylet::tx_proposal(account, t_seq);
             if let Some(sle_prop) = view.peek(&prop_k)? {
                 let prop_owner = sle_prop.get_account(&sf::OWNER).unwrap_or(*account);
                 let prop_page = sle_prop.get_u64(&sf::OWNER_NODE).unwrap_or(0);
-                let _ = dir_remove(view, &Keylet::owner_dir(&prop_owner), prop_page, &prop_k.key, true)?;
-                crate::tx::sponsor::decrease_owner_count_for_object(view, &prop_owner, &sle_prop, 1)?;
+                let _ = dir_remove(
+                    view,
+                    &Keylet::owner_dir(&prop_owner),
+                    prop_page,
+                    &prop_k.key,
+                    true,
+                )?;
+                crate::tx::sponsor::decrease_owner_count_for_object(
+                    view,
+                    &prop_owner,
+                    &sle_prop,
+                    1,
+                )?;
                 view.erase(prop_k.key, sle_prop)?;
             }
         }

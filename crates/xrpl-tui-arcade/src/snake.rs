@@ -241,7 +241,12 @@ impl SnakeGame {
         } else {
             self.body.len().saturating_sub(1)
         };
-        if self.body.iter().take(check_len).any(|&seg| seg == next_head) {
+        if self
+            .body
+            .iter()
+            .take(check_len)
+            .any(|&seg| seg == next_head)
+        {
             self.game_over = true;
             return;
         }
@@ -261,7 +266,9 @@ impl SnakeGame {
                 self.game_over = true;
             }
             // Occasionally spawn a timed ★ UNL validation bonus.
-            if self.bonus.is_none() && (self.tx_eaten.is_multiple_of(4) || self.rng.gen_range(5) == 0) {
+            if self.bonus.is_none()
+                && (self.tx_eaten.is_multiple_of(4) || self.rng.gen_range(5) == 0)
+            {
                 if let Some(bcell) = self.spawn_empty_cell() {
                     self.bonus = Some((bcell, BONUS_LIFETIME_TICKS));
                 }
@@ -427,7 +434,15 @@ impl SnakeGame {
         };
         lines.push(format!(
             "{}◆{} {}tx +10{}  {}★{} {}UNL +50{}{}",
-            theme.accent, RESET, theme.muted, RESET, theme.warn, RESET, theme.muted, RESET, bonus_note
+            theme.accent,
+            RESET,
+            theme.muted,
+            RESET,
+            theme.warn,
+            RESET,
+            theme.muted,
+            RESET,
+            bonus_note
         ));
 
         lines

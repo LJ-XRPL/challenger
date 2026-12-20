@@ -868,10 +868,10 @@ impl Transactor for CheckCancel {
 mod tests {
     use super::*;
     use crate::amendments::Rules;
+    use crate::apply_transaction;
     use crate::fees::FeeSettings;
     use crate::flags::ApplyFlags;
     use crate::helpers::create_account_root;
-    use crate::apply_transaction;
     use crate::transactor::SPF_SPONSOR_RESERVE;
     use crate::view::OpenView;
     use xrpl_codec::{sign_transaction, TransactionType};
@@ -923,9 +923,7 @@ mod tests {
         }
         // Enable DefaultRipple on issuer so sender -> issuer -> recip IOU check payment can ripple.
         let mut issuer_sle = read_account(&view, &issuer).unwrap().unwrap();
-        issuer_sle
-            .set_u32(sf::FLAGS, LSF_DEFAULT_RIPPLE)
-            .unwrap();
+        issuer_sle.set_u32(sf::FLAGS, LSF_DEFAULT_RIPPLE).unwrap();
         view.raw_replace(Keylet::account(&issuer).key, &issuer_sle)
             .unwrap();
 
@@ -939,7 +937,10 @@ mod tests {
             STAmount::iou_from_u64(1_000, 0, false, usd, issuer).unwrap(),
         )
         .unwrap();
-        assert_eq!(apply_tx(&mut view, sender, &sender_pk, &sender_sk, ts), TER::TesSuccess);
+        assert_eq!(
+            apply_tx(&mut view, sender, &sender_pk, &sender_sk, ts),
+            TER::TesSuccess
+        );
 
         let mut pay = STObject::new();
         pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
@@ -950,7 +951,10 @@ mod tests {
             STAmount::iou_from_u64(100, 0, false, usd, issuer).unwrap(),
         )
         .unwrap();
-        assert_eq!(apply_tx(&mut view, issuer, &issuer_pk, &issuer_sk, pay), TER::TesSuccess);
+        assert_eq!(
+            apply_tx(&mut view, issuer, &issuer_pk, &issuer_sk, pay),
+            TER::TesSuccess
+        );
 
         // Sender creates a 50 USD Check for recip.
         let sender_seq = read_account(&view, &sender)
@@ -968,7 +972,10 @@ mod tests {
             STAmount::iou_from_u64(50, 0, false, usd, issuer).unwrap(),
         )
         .unwrap();
-        assert_eq!(apply_tx(&mut view, sender, &sender_pk, &sender_sk, chk), TER::TesSuccess);
+        assert_eq!(
+            apply_tx(&mut view, sender, &sender_pk, &sender_sk, chk),
+            TER::TesSuccess
+        );
 
         // Clamp recip to base reserve + 10 drops fee (cannot pay 1-object trustline reserve).
         let base_res = view.fees().reserve_base_drops;
@@ -998,7 +1005,10 @@ mod tests {
         // Grant reserve sponsorship for 1 object; check sponsor reserve check first.
         let mut grant = STObject::new();
         grant
-            .set_u16(sf::TRANSACTION_TYPE, TransactionType::SponsorshipSet.as_u16())
+            .set_u16(
+                sf::TRANSACTION_TYPE,
+                TransactionType::SponsorshipSet.as_u16(),
+            )
             .unwrap();
         grant.set_account(sf::SPONSEE, recip).unwrap();
         grant.set_i32(sf::REMAINING_OWNER_COUNT_DELTA, 1).unwrap();

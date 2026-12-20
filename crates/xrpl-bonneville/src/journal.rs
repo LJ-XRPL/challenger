@@ -81,7 +81,12 @@ impl Entry {
         })?;
         let body_len = 122usize
             .checked_add(self.header.len())
-            .and_then(|n| self.undo.len().checked_mul(40).and_then(|u| n.checked_add(u)))
+            .and_then(|n| {
+                self.undo
+                    .len()
+                    .checked_mul(40)
+                    .and_then(|u| n.checked_add(u))
+            })
             .ok_or_else(|| {
                 FlatStateError::Limit(format!(
                     "journal entry body exceeds maximum size ({MAX_ENTRY_BODY} bytes)"

@@ -2886,9 +2886,7 @@ impl AssetMovementTracker {
         let entry_type = before.or(after).and_then(sle_type);
         match entry_type {
             Some(LedgerEntryType::AccountRoot) => {
-                let acct = before
-                    .or(after)
-                    .and_then(|s| s.get_account(&sf::ACCOUNT));
+                let acct = before.or(after).and_then(|s| s.get_account(&sf::ACCOUNT));
                 let Some(acct) = acct else { return };
                 let xrp_drops = |sle: Option<&STObject>| -> i128 {
                     match sle.and_then(|s| s.get_amount(&sf::BALANCE)) {
@@ -2913,12 +2911,13 @@ impl AssetMovementTracker {
                 let Some(acct) = src.and_then(|s| s.get_account(&sf::ACCOUNT)) else {
                     return;
                 };
-                let Some(iss_id) = src.and_then(|s| s.get_h192(&sf::MPTOKEN_ISSUANCE_ID)).map(|h| h.0) else {
+                let Some(iss_id) = src
+                    .and_then(|s| s.get_h192(&sf::MPTOKEN_ISSUANCE_ID))
+                    .map(|h| h.0)
+                else {
                     return;
                 };
-                let b = before
-                    .and_then(|s| s.get_u64(&sf::MPT_AMOUNT))
-                    .unwrap_or(0) as i128;
+                let b = before.and_then(|s| s.get_u64(&sf::MPT_AMOUNT)).unwrap_or(0) as i128;
                 let a = live_after(is_delete, after)
                     .and_then(|s| s.get_u64(&sf::MPT_AMOUNT))
                     .unwrap_or(0) as i128;
@@ -2999,11 +2998,7 @@ impl AssetMovementTracker {
                 (fa - fb) == bal_delta
             }
             Issue::Mpt { mpt_id } => {
-                let (bal_b, bal_a) = self
-                    .mpt
-                    .get(&(*account, mpt_id))
-                    .copied()
-                    .unwrap_or((0, 0));
+                let (bal_b, bal_a) = self.mpt.get(&(*account, mpt_id)).copied().unwrap_or((0, 0));
                 let bal_delta = bal_a - bal_b;
                 let to_u64 = |n: Number| -> Option<i128> {
                     let amt = n
@@ -3410,10 +3405,8 @@ impl InvariantCheck for ValidLoan {
                                     .and_then(|v| v.get_issue(&sf::ASSET))
                             })
                     });
-                    let integral_asset = matches!(
-                        vault_asset,
-                        Some(Issue::Xrp | Issue::Mpt { .. })
-                    );
+                    let integral_asset =
+                        matches!(vault_asset, Some(Issue::Xrp | Issue::Mpt { .. }));
                     if count != 0 || debt.is_negative() || (integral_asset && !debt.is_zero()) {
                         error!(
                             "Invariant failed: deleted LoanBroker had non-zero debt or owner count"
@@ -3485,9 +3478,7 @@ impl InvariantCheck for ValidLoan {
                 if let Some(b) = before {
                     let principal = sle_number(b, &sf::PRINCIPAL_OUTSTANDING);
                     if !principal.is_zero() {
-                        error!(
-                            "Invariant failed: deleted Loan had non-zero PrincipalOutstanding"
-                        );
+                        error!("Invariant failed: deleted Loan had non-zero PrincipalOutstanding");
                         return false;
                     }
                 }
@@ -3512,9 +3503,7 @@ impl InvariantCheck for ValidLoan {
                 return false;
             }
             if payment_remaining != 0 && is_paid_off {
-                error!(
-                    "Invariant failed: fully paid-off Loan still has PaymentRemaining > 0"
-                );
+                error!("Invariant failed: fully paid-off Loan still has PaymentRemaining > 0");
                 return false;
             }
             let Some(broker_id) = a.get_h256(&sf::LOAN_BROKER_ID) else {
@@ -3587,9 +3576,7 @@ impl InvariantCheck for ValidLoan {
             } else if p_a != p_b {
                 let Some((false, Some(broker_b), Some(broker_a))) = self.brokers.get(&broker_id)
                 else {
-                    error!(
-                        "Invariant failed: Loan principal change did not update its LoanBroker"
-                    );
+                    error!("Invariant failed: Loan principal change did not update its LoanBroker");
                     return false;
                 };
                 let is_integral = broker_is_integral(broker_a);

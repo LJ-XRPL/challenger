@@ -131,10 +131,7 @@ impl ValidatorList {
         }
         // Advance the publisher manifest immediately if the envelope carries a newer one,
         // so an obsolete signing key cannot remain authorized if blob selection fails.
-        if self
-            .publisher
-            .is_none_or(|m| global.sequence > m.sequence)
-        {
+        if self.publisher.is_none_or(|m| global.sequence > m.sequence) {
             self.publisher = Some(global);
         }
         let min_pub_seq = self
@@ -378,9 +375,15 @@ mod tests {
             .derive_node_keypair(KeyType::Secp256k1)
             .unwrap();
 
-        let rev_bytes =
-            crate::ops::keys::build_signed_manifest(KeyType::Ed25519, &pub_master, &sec_master, None, u32::MAX, None)
-                .unwrap();
+        let rev_bytes = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &pub_master,
+            &sec_master,
+            None,
+            u32::MAX,
+            None,
+        )
+        .unwrap();
 
         let mut vl = ValidatorList::new(Some(pub_master));
         vl.listed.insert(val_pk);
@@ -403,6 +406,7 @@ mod tests {
             .unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_v1_envelope(
         pub_master: &NodePublicKey,
         pub_master_sec: &xrpl_crypto::NodePrivateKey,

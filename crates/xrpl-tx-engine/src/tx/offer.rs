@@ -737,9 +737,9 @@ impl Transactor for OfferCreate {
 mod tests {
     use super::*;
     use crate::amendments::Rules;
-    use crate::tx::TransactionEngine;
     use crate::fees::FeeSettings;
     use crate::helpers::create_account_root;
+    use crate::tx::TransactionEngine;
     use crate::view::OpenView;
     use xrpl_codec::TransactionType;
 
@@ -752,11 +752,7 @@ mod tests {
     ) {
         let key = Keylet::ripple_state(&acct, &issuer, &currency).key;
         let low_is_acct = acct < issuer;
-        let signed_bal = if low_is_acct {
-            balance
-        } else {
-            balance.neg()
-        };
+        let signed_bal = if low_is_acct { balance } else { balance.neg() };
         let mut rs = STObject::new();
         rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
             .unwrap();

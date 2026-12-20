@@ -340,7 +340,10 @@ impl BreakoutGame {
                 let text = if y == HEIGHT / 2 - 1 {
                     center_plain("QUORUM LOST", WIDTH)
                 } else if y == HEIGHT / 2 {
-                    center_plain(&format!("FINAL SCORE: {} (WAVE {})", self.score, self.wave), WIDTH)
+                    center_plain(
+                        &format!("FINAL SCORE: {} (WAVE {})", self.score, self.wave),
+                        WIDTH,
+                    )
                 } else {
                     center_plain("Press [r] to restart", WIDTH)
                 };

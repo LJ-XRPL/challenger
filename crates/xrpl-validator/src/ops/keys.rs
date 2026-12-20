@@ -52,7 +52,7 @@ fn scrub_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-fn scrub_string(s: &mut String) {
+fn scrub_string(s: &mut str) {
     // SAFETY: zero-bytes (`0x00`) are valid UTF-8 (`\0`), preserving `String`'s UTF-8 invariant.
     unsafe {
         scrub_bytes(s.as_bytes_mut());
@@ -182,12 +182,10 @@ fn parse_master_keys(
         .map_err(|_| ValidatorError::Config("master_public_key_hex must be 33 bytes".to_owned()))?;
     let pub_key = NodePublicKey::from_bytes(pub_arr)?;
     let sec_bytes = Zeroizing::new(hex::decode(&kf.master_secret_hex)?);
-    let sec_arr: Zeroizing<[u8; 32]> = Zeroizing::new(
-        sec_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| ValidatorError::Config("master_secret_hex must be 32 bytes".to_owned()))?,
-    );
+    let sec_arr: Zeroizing<[u8; 32]> =
+        Zeroizing::new(sec_bytes.as_slice().try_into().map_err(|_| {
+            ValidatorError::Config("master_secret_hex must be 32 bytes".to_owned())
+        })?);
     let kt = match kf.key_type.as_str() {
         "ed25519" => KeyType::Ed25519,
         "secp256k1" => KeyType::Secp256k1,

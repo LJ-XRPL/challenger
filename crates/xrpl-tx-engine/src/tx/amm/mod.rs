@@ -20,11 +20,11 @@ use crate::flags::{
     TF_WITHDRAW_SUB_TX,
 };
 use crate::helpers::{
-    account_funds, account_holds_mpt, account_reserve_apply, can_mpt_trade,
-    can_mpt_transfer, delete_amm_trust_line, direct_send_no_fee, empty_dir_delete, is_deep_frozen,
-    is_frozen, is_global_frozen, is_individual_frozen, is_mpt_authorized, is_mpt_frozen,
-    is_mpt_global_frozen, is_pseudo_account, mpt_send, multiply_rate, read_account, ripple_credit,
-    transfer_rate, trust_delete, xrp_liquid, xrp_liquid_apply, FreezeHandling, SpendableHandling,
+    account_funds, account_holds_mpt, account_reserve_apply, can_mpt_trade, can_mpt_transfer,
+    delete_amm_trust_line, direct_send_no_fee, empty_dir_delete, is_deep_frozen, is_frozen,
+    is_global_frozen, is_individual_frozen, is_mpt_authorized, is_mpt_frozen, is_mpt_global_frozen,
+    is_pseudo_account, mpt_send, multiply_rate, read_account, ripple_credit, transfer_rate,
+    trust_delete, xrp_liquid, xrp_liquid_apply, FreezeHandling, SpendableHandling,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -901,7 +901,10 @@ pub(crate) fn delete_amm_account(
     // Verify AMM pseudo-account has zero XRP balance before deleting AMM & AccountRoot
     let acct_kl = Keylet::account(&amm_acct);
     if let Some(acct_sle) = view.peek(&acct_kl)? {
-        if !acct_sle.get_amount(&sf::BALANCE).is_none_or(|b| b.is_zero()) {
+        if !acct_sle
+            .get_amount(&sf::BALANCE)
+            .is_none_or(|b| b.is_zero())
+        {
             return Ok(TER::TecAmmNotEmpty);
         }
     }

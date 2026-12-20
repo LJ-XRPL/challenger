@@ -6,19 +6,25 @@
 //! raw signed UNL JSON at `/unl` (so mobile browsers avoid CORS while still verifying the
 //! publisher's signature locally in WASM), and optionally serves the static Challenger Light PWA.
 
+// Nested Arc/Mutex/HashMap relay caches; aliases would obscure the lock hierarchy.
+#![allow(clippy::type_complexity)]
+
 mod lakehouse;
 mod peer_model;
 mod peers;
-mod status;
-mod rpc;
 mod requests;
+mod rpc;
+mod status;
 mod vpn;
 
 use peer_model::{PeerContext, PeerDecisionModel};
 use peers::{run_overlay_loop, run_peer_connector};
-use status::{health_handler, metrics_handler, unl_handler};
-use rpc::{handle_rippled_rpc, http_rpc_handler, proxy_rippled_rpc, try_fast_ws_rpc_cache, try_sync_ws_cheap_cache};
 use requests::{handle_proof_request, handle_submit_tx, ledger_data_to_proof_response};
+use rpc::{
+    handle_rippled_rpc, http_rpc_handler, proxy_rippled_rpc, try_fast_ws_rpc_cache,
+    try_sync_ws_cheap_cache,
+};
+use status::{health_handler, metrics_handler, unl_handler};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -45,9 +51,9 @@ use xrpl_codec::sf;
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, SecretKey};
 use xrpl_light_core::LightVerifier;
 use xrpl_overlay::{
-    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId,
-    PeerMessage, TMGetLedger, TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType,
-    TMProofPathResponse, TMTransaction, TransactionStatus, TransportMode,
+    OverlayConfig, OverlayEvent, OverlayHandle, OverlayManager, PeerId, PeerMessage, TMGetLedger,
+    TMLedgerData, TMLedgerInfoType, TMLedgerMapType, TMLedgerType, TMProofPathResponse,
+    TMTransaction, TransactionStatus, TransportMode,
 };
 use xrpl_shamap::{
     DecodedNode, LedgerHeader, SHAMapNodeID, LEDGER_HEADER_HASHED_LEN, LEDGER_HEADER_RAW_LEN,
@@ -762,14 +768,20 @@ impl Default for VerifiedFeeSettings {
 
 fn st_amount_xrp_drops(amt: xrpl_codec::STAmount) -> Option<u64> {
     match amt {
-        xrpl_codec::STAmount::Xrp { drops, negative: false } => Some(drops),
+        xrpl_codec::STAmount::Xrp {
+            drops,
+            negative: false,
+        } => Some(drops),
         _ => None,
     }
 }
 
 fn parse_fee_settings_sle(sle: &xrpl_codec::STObject) -> VerifiedFeeSettings {
     let mut out = VerifiedFeeSettings::default();
-    if let Some(d) = sle.get_amount(&xrpl_codec::sf::BASE_FEE_DROPS).and_then(st_amount_xrp_drops) {
+    if let Some(d) = sle
+        .get_amount(&xrpl_codec::sf::BASE_FEE_DROPS)
+        .and_then(st_amount_xrp_drops)
+    {
         if d > 0 {
             out.fee_base = d;
         }
@@ -783,12 +795,18 @@ fn parse_fee_settings_sle(sle: &xrpl_codec::STObject) -> VerifiedFeeSettings {
             out.fee_ref = u64::from(v);
         }
     }
-    if let Some(d) = sle.get_amount(&xrpl_codec::sf::RESERVE_BASE_DROPS).and_then(st_amount_xrp_drops) {
+    if let Some(d) = sle
+        .get_amount(&xrpl_codec::sf::RESERVE_BASE_DROPS)
+        .and_then(st_amount_xrp_drops)
+    {
         out.reserve_base = d;
     } else if let Some(v) = sle.get_u32(&xrpl_codec::sf::RESERVE_BASE) {
         out.reserve_base = u64::from(v);
     }
-    if let Some(d) = sle.get_amount(&xrpl_codec::sf::RESERVE_INCREMENT_DROPS).and_then(st_amount_xrp_drops) {
+    if let Some(d) = sle
+        .get_amount(&xrpl_codec::sf::RESERVE_INCREMENT_DROPS)
+        .and_then(st_amount_xrp_drops)
+    {
         out.reserve_inc = d;
     } else if let Some(v) = sle.get_u32(&xrpl_codec::sf::RESERVE_INCREMENT) {
         out.reserve_inc = u64::from(v);
@@ -1197,11 +1215,8 @@ impl RpcTelemetry {
     }
 
     fn snapshot(&self) -> serde_json::Value {
-        let methods: HashMap<&'static str, u64> = self
-            .methods
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let methods: HashMap<&'static str, u64> =
+            self.methods.lock().map(|m| m.clone()).unwrap_or_default();
         let mut backends: HashMap<&'static str, (u64, u64)> = HashMap::new();
         if let Ok(mb) = self.by_method_backend.lock() {
             for ((_, b), s) in mb.iter() {
@@ -1212,7 +1227,12 @@ impl RpcTelemetry {
         }
         let backends_json: serde_json::Map<String, serde_json::Value> = backends
             .into_iter()
-            .map(|(k, (tot, err))| (k.to_owned(), serde_json::json!({ "total": tot, "errors": err })))
+            .map(|(k, (tot, err))| {
+                (
+                    k.to_owned(),
+                    serde_json::json!({ "total": tot, "errors": err }),
+                )
+            })
             .collect();
         let mut samples: Vec<u32> = self
             .latencies_ms
@@ -1294,8 +1314,15 @@ impl RpcTelemetry {
             }
             cum += s.buckets[RPC_LATENCY_BUCKETS_MS.len()];
             let _ = writeln!(out, "challenger_rpc_duration_ms_bucket{{method=\"{method}\",backend=\"{b}\",le=\"+Inf\"}} {cum}");
-            let _ = writeln!(out, "challenger_rpc_duration_ms_sum{{method=\"{method}\",backend=\"{b}\"}} {}", s.latency_ms_sum);
-            let _ = writeln!(out, "challenger_rpc_duration_ms_count{{method=\"{method}\",backend=\"{b}\"}} {cum}");
+            let _ = writeln!(
+                out,
+                "challenger_rpc_duration_ms_sum{{method=\"{method}\",backend=\"{b}\"}} {}",
+                s.latency_ms_sum
+            );
+            let _ = writeln!(
+                out,
+                "challenger_rpc_duration_ms_count{{method=\"{method}\",backend=\"{b}\"}} {cum}"
+            );
         }
     }
 }
@@ -1311,7 +1338,8 @@ struct AppState {
     config: CliConfig,
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
-    pending_proofs: std::sync::Mutex<HashMap<ProofKey, (u64, Vec<oneshot::Sender<TMProofPathResponse>>)>>,
+    pending_proofs:
+        std::sync::Mutex<HashMap<ProofKey, (u64, Vec<oneshot::Sender<TMProofPathResponse>>)>>,
     cookie_to_proof: std::sync::Mutex<HashMap<u32, (ProofKey, bool, Instant)>>,
     peer_model: std::sync::Mutex<PeerDecisionModel>,
     next_cookie: AtomicU64,
@@ -1357,7 +1385,8 @@ struct AppState {
     hub_rpc_sem: Arc<Semaphore>,
     heavy_hub_sem: Arc<Semaphore>,
     hub_read_cache: RwLock<HashMap<String, (u32, Instant, RpcBackend, Arc<String>)>>,
-    hub_read_inflight: std::sync::Mutex<HashMap<String, (u64, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>)>>,
+    hub_read_inflight:
+        std::sync::Mutex<HashMap<String, (u64, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>)>>,
     hub_inflight_gen: AtomicU64,
     cheap_rpc_cache: std::sync::RwLock<Option<(u32, Instant, CheapRpcSnapshot)>>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
@@ -1410,10 +1439,7 @@ fn insert_ban_bounded(
     if bans.len() >= MAX_RATE_LIMIT_IPS && !bans.contains_key(&ip) {
         bans.retain(|_, &mut until| until > now);
         while bans.len() >= MAX_RATE_LIMIT_IPS {
-            let Some(earliest_ip) = bans
-                .iter()
-                .min_by_key(|(_, &until)| until)
-                .map(|(&k, _)| k)
+            let Some(earliest_ip) = bans.iter().min_by_key(|(_, &until)| until).map(|(&k, _)| k)
             else {
                 break;
             };
@@ -1524,14 +1550,7 @@ impl AppState {
         } else {
             self.config.max_proofs_per_min
         };
-        if !check_rate_limit(
-            &self.rate_limits,
-            ip,
-            cap,
-            Duration::from_secs(60),
-        )
-        .await
-        {
+        if !check_rate_limit(&self.rate_limits, ip, cap, Duration::from_secs(60)).await {
             self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -1616,13 +1635,7 @@ impl AppState {
         } else {
             self.config.max_connects_per_min
         };
-        check_rate_limit(
-            &self.connect_rate_limits,
-            ip,
-            cap,
-            Duration::from_secs(60),
-        )
-        .await
+        check_rate_limit(&self.connect_rate_limits, ip, cap, Duration::from_secs(60)).await
     }
 
     async fn is_ip_banned(&self, raw_ip: IpAddr) -> bool {
@@ -1673,7 +1686,9 @@ impl AppState {
         let guard = self.recent_tx_hashes.lock().await;
         let now = Instant::now();
         let ttl = Duration::from_secs(60);
-        guard.get(&hash).is_some_and(|ts| now.duration_since(*ts) < ttl)
+        guard
+            .get(&hash)
+            .is_some_and(|ts| now.duration_since(*ts) < ttl)
     }
 
     async fn record_tx_if_new(&self, hash: Hash256) -> bool {
@@ -1686,7 +1701,10 @@ impl AppState {
                 guard.clear();
             }
         }
-        if guard.get(&hash).is_some_and(|ts| now.duration_since(*ts) < ttl) {
+        if guard
+            .get(&hash)
+            .is_some_and(|ts| now.duration_since(*ts) < ttl)
+        {
             return false;
         }
         guard.insert(hash, now);
@@ -1731,7 +1749,7 @@ impl AppState {
                     .filter(|(k, _)| k.as_str() != FEE_SETTINGS_KEYLET_HEX)
                     .map(|(k, (_, c))| (k.clone(), *c))
                     .collect();
-                ranked.sort_by(|a, b| b.1.cmp(&a.1));
+                ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
                 for (k, _) in ranked.into_iter().take(16) {
                     keys_to_warm.push(k);
                 }
@@ -1740,12 +1758,14 @@ impl AppState {
             if self.config.has_own_rpc_hub {
                 if let Ok(mut hot_rpc) = self.hot_hub_rpcs.lock() {
                     let now = Instant::now();
-                    hot_rpc.retain(|_, (ts, _, _, _)| now.duration_since(*ts) <= Duration::from_secs(90));
+                    hot_rpc.retain(|_, (ts, _, _, _)| {
+                        now.duration_since(*ts) <= Duration::from_secs(90)
+                    });
                     let mut ranked: Vec<(u32, String, serde_json::Value)> = hot_rpc
                         .values()
                         .map(|(_, c, cmd, req)| (*c, cmd.clone(), req.clone()))
                         .collect();
-                    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+                    ranked.sort_by_key(|&(count, _, _)| std::cmp::Reverse(count));
                     for (_, cmd, req) in ranked.into_iter().take(16) {
                         hub_rpcs_to_warm.push((cmd, req));
                     }
@@ -1756,7 +1776,11 @@ impl AppState {
                     let st2 = Arc::clone(&st);
                     let lh2 = lh_hex.clone();
                     let is_fee = k == FEE_SETTINGS_KEYLET_HEX;
-                    let raw_hdr_for_fee = if is_fee { Some(Arc::clone(&frame)) } else { None };
+                    let raw_hdr_for_fee = if is_fee {
+                        Some(Arc::clone(&frame))
+                    } else {
+                        None
+                    };
                     tokio::spawn(async move {
                         let pr = handle_proof_request(
                             &st2,
@@ -1768,16 +1792,21 @@ impl AppState {
                         )
                         .await;
                         if is_fee {
-                            if let ServerMsg::ProofRes { path_hex, error: None, .. } = pr {
+                            if let ServerMsg::ProofRes {
+                                path_hex,
+                                error: None,
+                                ..
+                            } = pr
+                            {
                                 let path: Vec<Vec<u8>> = path_hex
                                     .iter()
                                     .filter_map(|p| hex::decode(p).ok())
                                     .collect();
                                 if let Ok(key_bytes) = hex::decode(FEE_SETTINGS_KEYLET_HEX) {
-                                    if let Ok(key_arr) = <[u8; 32]>::try_from(key_bytes.as_slice()) {
-                                        let hdr_slice = raw_hdr_for_fee
-                                            .as_deref()
-                                            .and_then(|f| f.get(1..119));
+                                    if let Ok(key_arr) = <[u8; 32]>::try_from(key_bytes.as_slice())
+                                    {
+                                        let hdr_slice =
+                                            raw_hdr_for_fee.as_deref().and_then(|f| f.get(1..119));
                                         let ev = st2.edge_verifier.read().await;
                                         if let Ok(verified) = ev.verify_state_proof_bytes(
                                             hash.as_bytes(),
@@ -1788,7 +1817,8 @@ impl AppState {
                                             if let Some(sle) = verified.entry {
                                                 let parsed = parse_fee_settings_sle(&sle);
                                                 if let Ok(mut g) = st2.verified_fee_cache.lock() {
-                                                    if g.is_none_or(|(prev_seq, _)| seq >= prev_seq) {
+                                                    if g.is_none_or(|(prev_seq, _)| seq >= prev_seq)
+                                                    {
                                                         *g = Some((seq, parsed));
                                                     }
                                                 }
@@ -2081,7 +2111,10 @@ async fn main() {
                 if let Some(ref lh) = st.lakehouse {
                     let n = lh.prewarm_state_indexes().await;
                     if n > 0 {
-                        info!(checkpoints = n, "pre-warmed CHALSTATE v1 block indexes in RAM");
+                        info!(
+                            checkpoints = n,
+                            "pre-warmed CHALSTATE v1 block indexes in RAM"
+                        );
                     }
                     if !footers_warmed {
                         if lh.prewarm_dict().await {
@@ -2098,7 +2131,10 @@ async fn main() {
                             if tip > 32_000 {
                                 let fw = lh.prewarm_recent_footers(tip, 300).await;
                                 if fw > 0 {
-                                    info!(packs = fw, "pre-warmed recent CHALPACK v3 footers in RAM");
+                                    info!(
+                                        packs = fw,
+                                        "pre-warmed recent CHALPACK v3 footers in RAM"
+                                    );
                                     footers_warmed = true;
                                 }
                                 break;
@@ -2123,7 +2159,8 @@ async fn main() {
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs()
-                            .saturating_sub(946_684_800) as u32;
+                            .saturating_sub(946_684_800)
+                            as u32;
                         match st.edge_verifier.write().await.ingest_unl(&body, now_re) {
                             Ok(sum) => {
                                 info!(
@@ -2200,7 +2237,10 @@ async fn main() {
                 tick.tick().await;
                 let (removed, failed) = st.vpn_exit.reap_expired().await;
                 if removed > 0 || failed > 0 {
-                    info!(removed, failed, "reaped expired Challenger Shield dVPN sessions");
+                    info!(
+                        removed,
+                        failed, "reaped expired Challenger Shield dVPN sessions"
+                    );
                 }
             }
         });
@@ -2221,7 +2261,10 @@ async fn main() {
                 .options(vpn_cors_preflight)
                 .layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
         )
-        .route("/vpn/session/:id", delete(vpn_revoke_session_handler).options(vpn_cors_preflight))
+        .route(
+            "/vpn/session/:id",
+            delete(vpn_revoke_session_handler).options(vpn_cors_preflight),
+        )
         .fallback(get(static_handler))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(Arc::clone(&state));
@@ -2294,7 +2337,12 @@ async fn main() {
     }
 }
 
-fn vpn_cors_origin_for_mutation(state: &AppState, headers: &HeaderMap) -> Result<Option<String>, Response> {
+// `Response` is axum's standard error return type for middleware/guards.
+#[allow(clippy::result_large_err)]
+fn vpn_cors_origin_for_mutation(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<String>, Response> {
     let Some(origin_hdr) = headers.get(header::ORIGIN) else {
         // Non-browser clients (CLI, native app) send no Origin header.
         return Ok(None);
@@ -2338,7 +2386,9 @@ fn vpn_cors_origin_for_mutation(state: &AppState, headers: &HeaderMap) -> Result
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")).map(str::trim)
+    raw.strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(str::trim)
 }
 
 fn vpn_json_response(status: StatusCode, cors_origin: Option<&str>, body: String) -> Response {
@@ -2350,8 +2400,14 @@ fn vpn_json_response(status: StatusCode, cors_origin: Option<&str>, body: String
     if let Some(origin) = cors_origin {
         b = b
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
-            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, DELETE, OPTIONS")
-            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, Authorization");
+            .header(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                "GET, POST, DELETE, OPTIONS",
+            )
+            .header(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "Content-Type, Authorization",
+            );
     }
     b.body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -2426,8 +2482,16 @@ async fn vpn_revoke_session_handler(
     }
     let bearer = extract_bearer_token(&headers);
     match state.vpn_exit.revoke_session(&id, bearer).await {
-        Ok(true) => vpn_json_response(StatusCode::OK, cors_origin.as_deref(), "{\"revoked\":true}".to_string()),
-        Ok(false) => vpn_json_response(StatusCode::NOT_FOUND, cors_origin.as_deref(), "{\"revoked\":false}".to_string()),
+        Ok(true) => vpn_json_response(
+            StatusCode::OK,
+            cors_origin.as_deref(),
+            "{\"revoked\":true}".to_string(),
+        ),
+        Ok(false) => vpn_json_response(
+            StatusCode::NOT_FOUND,
+            cors_origin.as_deref(),
+            "{\"revoked\":false}".to_string(),
+        ),
         Err((code, err_code, msg)) => {
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let body = serde_json::to_string(&vpn::VpnErrorResponse {
@@ -2454,7 +2518,11 @@ struct ClientSlotGuard {
 }
 
 impl ClientSlotGuard {
-    fn try_acquire(state: Arc<AppState>, raw_ip: IpAddr, mesh_routed: bool) -> Result<Self, SlotError> {
+    fn try_acquire(
+        state: Arc<AppState>,
+        raw_ip: IpAddr,
+        mesh_routed: bool,
+    ) -> Result<Self, SlotError> {
         let ip = normalize_client_ip(raw_ip);
         {
             let mut per_ip = state
@@ -2602,12 +2670,18 @@ async fn ws_upgrade_common(
     };
     if !mesh_routed && !is_origin_allowed(&headers, &state.config.allowed_origins) {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-        state.reject_counters.origin_denied.fetch_add(1, Ordering::Relaxed);
+        state
+            .reject_counters
+            .origin_denied
+            .fetch_add(1, Ordering::Relaxed);
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     if state.is_ip_banned(client_ip).await {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-        state.reject_counters.ip_banned.fetch_add(1, Ordering::Relaxed);
+        state
+            .reject_counters
+            .ip_banned
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "temporarily banned due to abusive traffic",
@@ -2616,7 +2690,10 @@ async fn ws_upgrade_common(
     }
     if !state.check_connect_rate_limit(client_ip).await {
         state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-        state.reject_counters.connect_rate_limit.fetch_add(1, Ordering::Relaxed);
+        state
+            .reject_counters
+            .connect_rate_limit
+            .fetch_add(1, Ordering::Relaxed);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "too many WebSocket connection attempts",
@@ -2627,7 +2704,10 @@ async fn ws_upgrade_common(
         Ok(s) => s,
         Err(SlotError::PerIpCap) => {
             state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-            state.reject_counters.per_ip_cap.fetch_add(1, Ordering::Relaxed);
+            state
+                .reject_counters
+                .per_ip_cap
+                .fetch_add(1, Ordering::Relaxed);
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many concurrent connections from this IP",
@@ -2636,7 +2716,10 @@ async fn ws_upgrade_common(
         }
         Err(SlotError::GlobalCap) => {
             state.rejected_connections.fetch_add(1, Ordering::Relaxed);
-            state.reject_counters.global_cap.fetch_add(1, Ordering::Relaxed);
+            state
+                .reject_counters
+                .global_cap
+                .fetch_add(1, Ordering::Relaxed);
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "relay at max client capacity",
@@ -2648,7 +2731,9 @@ async fn ws_upgrade_common(
         .max_write_buffer_size(WS_MAX_WRITE_BUFFER_BYTES)
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_ws_client(socket, client_ip, state, slot, start_in_rpc_mode))
+        .on_upgrade(move |socket| {
+            handle_ws_client(socket, client_ip, state, slot, start_in_rpc_mode)
+        })
 }
 
 /// Returns true if the peer IP is loopback, RFC1918 private, link-local, or IPv6 ULA
@@ -2719,7 +2804,7 @@ fn ct_eq_hmac_key() -> &'static [u8; 32] {
                 .unwrap_or(0);
             k[..16].copy_from_slice(&nanos.to_le_bytes());
             let pid = std::process::id().to_le_bytes();
-            for chunk in k[16..].chunks_exact_mut(4) {
+            for chunk in k[16..].as_chunks_mut::<4>().0 {
                 chunk.copy_from_slice(&pid);
             }
         }
@@ -2782,7 +2867,10 @@ fn extract_client_ip_with_edge(
     edge_secret: Option<&str>,
 ) -> (IpAddr, bool) {
     if let Some(secret) = edge_secret {
-        if let Some(provided) = headers.get("x-challenger-edge-key").and_then(|v| v.to_str().ok()) {
+        if let Some(provided) = headers
+            .get("x-challenger-edge-key")
+            .and_then(|v| v.to_str().ok())
+        {
             if ct_eq(provided.trim().as_bytes(), secret.as_bytes()) {
                 for hdr in ["x-challenger-client-ip", "cf-connecting-ip"] {
                     if let Some(ip) = parse_forwarded_client_ip(headers, hdr) {
@@ -2811,7 +2899,11 @@ fn extract_client_ip_with_edge(
 /// synthetic RFC 3849 documentation IPv6 bucket (`2001:db8:c4a1:0::/64 + 64-bit hash`).
 /// Only honored when authenticated via `CHALLENGER_EDGE_SECRET`.
 fn parse_client_hash_bucket(headers: &HeaderMap) -> Option<IpAddr> {
-    let raw = headers.get("x-challenger-client-hash")?.to_str().ok()?.trim();
+    let raw = headers
+        .get("x-challenger-client-hash")?
+        .to_str()
+        .ok()?
+        .trim();
     if raw.len() != 16 {
         return None;
     }
@@ -2876,7 +2968,10 @@ async fn ws_send_batch_timeout(
         }
         ws_tx.flush().await
     };
-    matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, fut).await, Ok(Ok(())))
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, fut).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn handle_ws_client(
@@ -2980,7 +3075,8 @@ async fn handle_ws_client(
     const MAX_BAD_FRAMES: u32 = 10;
 
     loop {
-        let idle_deadline = tokio::time::Instant::from_std(last_client_activity + WS_CLIENT_IDLE_TIMEOUT);
+        let idle_deadline =
+            tokio::time::Instant::from_std(last_client_activity + WS_CLIENT_IDLE_TIMEOUT);
 
         tokio::select! {
             _ = tokio::time::sleep_until(idle_deadline) => {
@@ -3682,7 +3778,10 @@ mod tests {
         let public_peer: IpAddr = "198.51.100.7".parse().unwrap();
 
         let mut h1 = HeaderMap::new();
-        h1.insert("x-challenger-client-hash", "0123456789abcdef".parse().unwrap());
+        h1.insert(
+            "x-challenger-client-hash",
+            "0123456789abcdef".parse().unwrap(),
+        );
         h1.insert("cf-connecting-ip", "203.0.113.9".parse().unwrap());
 
         // Without edge_secret (community relay), X-Challenger-Client-Hash MUST be ignored
@@ -3704,15 +3803,26 @@ mod tests {
         // With valid X-Challenger-Edge-Key and no IP headers, X-Challenger-Client-Hash IS honored.
         let mut h_auth_1 = HeaderMap::new();
         h_auth_1.insert("x-challenger-edge-key", "s3cr3t".parse().unwrap());
-        h_auth_1.insert("x-challenger-client-hash", "0123456789abcdef".parse().unwrap());
+        h_auth_1.insert(
+            "x-challenger-client-hash",
+            "0123456789abcdef".parse().unwrap(),
+        );
         let mut h_auth_2 = HeaderMap::new();
         h_auth_2.insert("x-challenger-edge-key", "s3cr3t".parse().unwrap());
-        h_auth_2.insert("x-challenger-client-hash", "fedcba9876543210".parse().unwrap());
+        h_auth_2.insert(
+            "x-challenger-client-hash",
+            "fedcba9876543210".parse().unwrap(),
+        );
 
         let (b1, ok1) = extract_client_ip_with_edge(&h_auth_1, public_peer, false, Some("s3cr3t"));
         let (b2, ok2) = extract_client_ip_with_edge(&h_auth_2, public_peer, false, Some("s3cr3t"));
         assert!(ok1 && ok2);
-        assert_eq!(b1, "2001:db8:c4a1:0:123:4567:89ab:cdef".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            b1,
+            "2001:db8:c4a1:0:123:4567:89ab:cdef"
+                .parse::<IpAddr>()
+                .unwrap()
+        );
         assert_ne!(b1, b2);
         // Synthetic client-hash buckets MUST survive normalize_client_ip without collapsing to /48.
         assert_eq!(normalize_client_ip(b1), b1);
@@ -3771,8 +3881,14 @@ mod tests {
         let external: IpAddr = "198.51.100.7".parse().unwrap();
 
         // Direct internal / Tailscale without forwarding headers: allowed.
-        assert!(status::is_metrics_access_allowed(&HeaderMap::new(), internal));
-        assert!(status::is_metrics_access_allowed(&HeaderMap::new(), tailscale));
+        assert!(status::is_metrics_access_allowed(
+            &HeaderMap::new(),
+            internal
+        ));
+        assert!(status::is_metrics_access_allowed(
+            &HeaderMap::new(),
+            tailscale
+        ));
 
         // Direct external IP: denied even with edge key.
         let mut with_edge = HeaderMap::new();
@@ -3854,7 +3970,9 @@ mod tests {
         assert!(has_unsafe_path_component(Path::new("sub/.git/config")));
         assert!(has_unsafe_path_component(Path::new("../etc/passwd")));
         assert!(!has_unsafe_path_component(Path::new("index.html")));
-        assert!(!has_unsafe_path_component(Path::new("pkg/xrpl_light_wasm_bg.wasm")));
+        assert!(!has_unsafe_path_component(Path::new(
+            "pkg/xrpl_light_wasm_bg.wasm"
+        )));
     }
 
     #[test]
@@ -3871,8 +3989,7 @@ mod tests {
 
     #[test]
     fn client_msg_set_mode_deserializes_cleanly() {
-        let msg: ClientMsg =
-            serde_json::from_str(r#"{"type":"set_mode","compact":true}"#).unwrap();
+        let msg: ClientMsg = serde_json::from_str(r#"{"type":"set_mode","compact":true}"#).unwrap();
         assert!(matches!(msg, ClientMsg::SetMode { compact: true }));
 
         let msg_off: ClientMsg =
@@ -3902,15 +4019,15 @@ mod tests {
             proof_cache: RwLock::new(HashMap::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
-        hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
+            hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
             proof_rr: AtomicUsize::new(0),
             discovered_peers: Mutex::new(VecDeque::new()),
             cached_unl: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
-        verified_fee_cache: std::sync::Mutex::new(None),
-        live_fee_cache: RwLock::new(None),
+            verified_fee_cache: std::sync::Mutex::new(None),
+            live_fee_cache: RwLock::new(None),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),
@@ -3990,15 +4107,23 @@ mod tests {
     fn edge_secret_extracts_real_client_ip_and_rejects_spoof() {
         let public_cf_egress: IpAddr = "172.68.10.5".parse().unwrap();
         let mut h = HeaderMap::new();
-        h.insert("x-challenger-client-ip", HeaderValue::from_static("198.51.100.42"));
-        h.insert("x-challenger-edge-key", HeaderValue::from_static("super-secret-edge-key"));
+        h.insert(
+            "x-challenger-client-ip",
+            HeaderValue::from_static("198.51.100.42"),
+        );
+        h.insert(
+            "x-challenger-edge-key",
+            HeaderValue::from_static("super-secret-edge-key"),
+        );
 
-        let (ip, mesh) = extract_client_ip_with_edge(&h, public_cf_egress, false, Some("super-secret-edge-key"));
+        let (ip, mesh) =
+            extract_client_ip_with_edge(&h, public_cf_egress, false, Some("super-secret-edge-key"));
         assert!(mesh);
         assert_eq!(ip, "198.51.100.42".parse::<IpAddr>().unwrap());
 
         // Wrong key must NOT trust X-Challenger-Client-IP.
-        let (ip_bad, mesh_bad) = extract_client_ip_with_edge(&h, public_cf_egress, false, Some("wrong-key"));
+        let (ip_bad, mesh_bad) =
+            extract_client_ip_with_edge(&h, public_cf_egress, false, Some("wrong-key"));
         assert!(!mesh_bad);
         assert_eq!(ip_bad, public_cf_egress);
     }
@@ -4024,7 +4149,9 @@ mod tests {
         t.record_with_backend("ledger", RpcBackend::Lakehouse, true, 120);
         let mut prom = String::new();
         t.write_prometheus(&mut prom);
-        assert!(prom.contains("challenger_rpc_requests_total{method=\"simulate\",backend=\"hub\",status=\"ok\"} 1"));
+        assert!(prom.contains(
+            "challenger_rpc_requests_total{method=\"simulate\",backend=\"hub\",status=\"ok\"} 1"
+        ));
         assert!(prom.contains("challenger_rpc_requests_total{method=\"ledger\",backend=\"lakehouse\",status=\"ok\"} 1"));
         assert!(prom.contains("challenger_rpc_duration_ms_bucket{method=\"ledger\",backend=\"lakehouse\",le=\"250\"} 1"));
     }
@@ -4150,7 +4277,7 @@ mod tests {
             cached_unl: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
             verified_fee_cache: std::sync::Mutex::new(None),
-        live_fee_cache: RwLock::new(None),
+            live_fee_cache: RwLock::new(None),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),
@@ -4331,8 +4458,11 @@ mod tests {
 
         let make_base = |fee_drops: u64| {
             let mut obj = xrpl_codec::STObject::new();
-            obj.set_u16(sf::TRANSACTION_TYPE, xrpl_codec::TransactionType::AccountSet as u16)
-                .unwrap();
+            obj.set_u16(
+                sf::TRANSACTION_TYPE,
+                xrpl_codec::TransactionType::AccountSet as u16,
+            )
+            .unwrap();
             obj.set_account(sf::ACCOUNT, acct).unwrap();
             obj.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(fee_drops).unwrap())
                 .unwrap();
@@ -4345,19 +4475,28 @@ mod tests {
         xrpl_codec::sign::sign_transaction(&mut tx_zero_fee, &pk, &sk).unwrap();
         let blob_zero_fee = hex::encode(xrpl_codec::serialize(&tx_zero_fee).unwrap());
         match handle_submit_tx(&state, "2".into(), blob_zero_fee).await {
-            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("positive XRP drops"), "{e}"),
+            ServerMsg::SubmitRes { error: Some(e), .. } => {
+                assert!(e.contains("positive XRP drops"), "{e}")
+            }
             other => panic!("expected positive fee error, got {other:?}"),
         }
 
         // 3. Empty Signers array rejected
         let mut tx_empty_signers = make_base(12);
-        tx_empty_signers.set_vl(sf::SIGNING_PUB_KEY, Vec::new()).unwrap();
         tx_empty_signers
-            .insert(sf::SIGNERS, xrpl_codec::STValue::Array(xrpl_codec::STArray(Vec::new())))
+            .set_vl(sf::SIGNING_PUB_KEY, Vec::new())
+            .unwrap();
+        tx_empty_signers
+            .insert(
+                sf::SIGNERS,
+                xrpl_codec::STValue::Array(xrpl_codec::STArray(Vec::new())),
+            )
             .unwrap();
         let blob_empty_signers = hex::encode(xrpl_codec::serialize(&tx_empty_signers).unwrap());
         match handle_submit_tx(&state, "3".into(), blob_empty_signers).await {
-            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("empty Signers"), "{e}"),
+            ServerMsg::SubmitRes { error: Some(e), .. } => {
+                assert!(e.contains("empty Signers"), "{e}")
+            }
             other => panic!("expected empty Signers error, got {other:?}"),
         }
 
@@ -4369,7 +4508,9 @@ mod tests {
         tx_forged.set_vl(sf::TXN_SIGNATURE, bad_sig).unwrap();
         let blob_forged = hex::encode(xrpl_codec::serialize(&tx_forged).unwrap());
         match handle_submit_tx(&state, "4".into(), blob_forged).await {
-            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("invalid transaction signature"), "{e}"),
+            ServerMsg::SubmitRes { error: Some(e), .. } => {
+                assert!(e.contains("invalid transaction signature"), "{e}")
+            }
             other => panic!("expected invalid signature error, got {other:?}"),
         }
 
@@ -4378,13 +4519,17 @@ mod tests {
         xrpl_codec::sign::sign_transaction(&mut tx_valid, &pk, &sk).unwrap();
         let blob_valid = hex::encode(xrpl_codec::serialize(&tx_valid).unwrap());
         match handle_submit_tx(&state, "5".into(), blob_valid.clone()).await {
-            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("no connected XRPL peers"), "{e}"),
+            ServerMsg::SubmitRes { error: Some(e), .. } => {
+                assert!(e.contains("no connected XRPL peers"), "{e}")
+            }
             other => panic!("expected no-peers error, got {other:?}"),
         }
         assert!(state.recent_tx_hashes.lock().await.is_empty());
         // Retrying should still hit no-peers rather than duplicate
         match handle_submit_tx(&state, "6".into(), blob_valid).await {
-            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("no connected XRPL peers"), "{e}"),
+            ServerMsg::SubmitRes { error: Some(e), .. } => {
+                assert!(e.contains("no connected XRPL peers"), "{e}")
+            }
             other => panic!("expected no-peers error on retry, got {other:?}"),
         }
     }

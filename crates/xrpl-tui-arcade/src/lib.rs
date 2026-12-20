@@ -309,7 +309,11 @@ impl HighScores {
         if home.is_empty() {
             return None;
         }
-        Some(PathBuf::from(home).join(".challenger").join("arcade_scores.json"))
+        Some(
+            PathBuf::from(home)
+                .join(".challenger")
+                .join("arcade_scores.json"),
+        )
     }
 
     /// Loads high scores from `$HOME/.challenger/arcade_scores.json`.
@@ -769,7 +773,10 @@ fn render_menu_lines(selected: usize, scores: &HighScores, theme: &ArcadeTheme) 
         "{}│{}{}{}{}│{}",
         theme.border,
         theme.muted,
-        center_plain("Pure-Rust Truecolor Mini-Games While Your Node Validates", INNER),
+        center_plain(
+            "Pure-Rust Truecolor Mini-Games While Your Node Validates",
+            INNER
+        ),
         RESET,
         theme.border,
         RESET
@@ -778,10 +785,30 @@ fn render_menu_lines(selected: usize, scores: &HighScores, theme: &ArcadeTheme) 
     lines.push(empty_row.clone());
 
     let entries: [(&str, &str, &str, u32); 4] = [
-        ("1", "CHAIN RUNNER", "Snake — collect ◆ txs & ★ UNL bonuses", scores.snake),
-        ("2", "MEMPOOL DROP", "Tetris — stack & clear XRPL blocks", scores.tetris),
-        ("3", "QUORUM BREAKER", "Breakout — shatter unverified rows", scores.breakout),
-        ("4", "SYBIL INVADERS", "Space Invaders — defend quorum shields", scores.invaders),
+        (
+            "1",
+            "CHAIN RUNNER",
+            "Snake — collect ◆ txs & ★ UNL bonuses",
+            scores.snake,
+        ),
+        (
+            "2",
+            "MEMPOOL DROP",
+            "Tetris — stack & clear XRPL blocks",
+            scores.tetris,
+        ),
+        (
+            "3",
+            "QUORUM BREAKER",
+            "Breakout — shatter unverified rows",
+            scores.breakout,
+        ),
+        (
+            "4",
+            "SYBIL INVADERS",
+            "Space Invaders — defend quorum shields",
+            scores.invaders,
+        ),
     ];
 
     for (idx, (num, title, desc, best)) in entries.iter().enumerate() {
@@ -841,7 +868,10 @@ fn render_menu_lines(selected: usize, scores: &HighScores, theme: &ArcadeTheme) 
         "{}│{}{}{}{}│{}",
         theme.border,
         theme.muted,
-        center_plain("High scores saved to ~/.challenger/arcade_scores.json", INNER),
+        center_plain(
+            "High scores saved to ~/.challenger/arcade_scores.json",
+            INNER
+        ),
         RESET,
         theme.border,
         RESET

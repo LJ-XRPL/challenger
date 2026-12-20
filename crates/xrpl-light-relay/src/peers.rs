@@ -478,7 +478,7 @@ pub(super) async fn run_overlay_loop(
                             continue;
                         }
                         if let Some(cookie64) = data.request_cookie {
-                            let cookie = cookie64 as u32;
+                            let cookie = cookie64;
                             if u64::from(cookie) != u64::from(cookie64) {
                                 continue;
                             }

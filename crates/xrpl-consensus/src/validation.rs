@@ -1901,9 +1901,7 @@ mod tests {
         // 1. Unexpected non-signing field (e.g., sfTxnSignature) injected after signing must be rejected
         //    even though the VAL\0 signature over signing fields still verifies.
         let mut bloated = base.stobject.clone();
-        bloated
-            .set_vl(sf::TXN_SIGNATURE, vec![0xAA; 64])
-            .unwrap();
+        bloated.set_vl(sf::TXN_SIGNATURE, vec![0xAA; 64]).unwrap();
         let bloated_bytes = serialize(&bloated).unwrap();
         assert!(bloated_bytes.len() <= MAX_VALIDATION_WIRE_BYTES);
         let err = SignedValidation::from_bytes(&bloated_bytes, 500).unwrap_err();

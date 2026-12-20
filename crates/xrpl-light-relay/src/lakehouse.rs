@@ -169,10 +169,16 @@ impl LakehouseReader {
     /// 2. Public read-only mode via `LAKEHOUSE_PUBLIC_URL` alone (zero credentials — ideal for community relays).
     pub fn from_env(http: reqwest::Client) -> Option<Self> {
         let s3_creds = (|| {
-            let endpoint = std::env::var("R2_ENDPOINT").ok().filter(|s| !s.is_empty())?;
+            let endpoint = std::env::var("R2_ENDPOINT")
+                .ok()
+                .filter(|s| !s.is_empty())?;
             let bucket = std::env::var("R2_BUCKET").ok().filter(|s| !s.is_empty())?;
-            let access_key = std::env::var("R2_ACCESS_KEY_ID").ok().filter(|s| !s.is_empty())?;
-            let secret_key = std::env::var("R2_SECRET_ACCESS_KEY").ok().filter(|s| !s.is_empty())?;
+            let access_key = std::env::var("R2_ACCESS_KEY_ID")
+                .ok()
+                .filter(|s| !s.is_empty())?;
+            let secret_key = std::env::var("R2_SECRET_ACCESS_KEY")
+                .ok()
+                .filter(|s| !s.is_empty())?;
             let ep = endpoint.trim_end_matches('/').to_owned();
             let host = ep
                 .strip_prefix("https://")
@@ -203,29 +209,35 @@ impl LakehouseReader {
                 if public_base_url.is_none() && local_dir.is_none() {
                     return None;
                 }
-                (String::new(), String::new(), String::new(), String::new(), String::new())
+                (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
             }
         };
 
         let ledger_cap = std::env::var("LAKEHOUSE_LEDGER_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 64 && n <= 16384)
+            .filter(|&n| (64..=16384).contains(&n))
             .unwrap_or(MAX_CACHED_LEDGERS);
         let tx_cap = std::env::var("LAKEHOUSE_TX_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 256 && n <= 131072)
+            .filter(|&n| (256..=131072).contains(&n))
             .unwrap_or(MAX_CACHED_TXS);
         let acct_idx_cap = std::env::var("LAKEHOUSE_ACCT_IDX_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 16 && n <= 4096)
+            .filter(|&n| (16..=4096).contains(&n))
             .unwrap_or(MAX_CACHED_ACCT_IDX_SHARDS);
         let max_ops = std::env::var("LAKEHOUSE_MAX_CONCURRENT_OPS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 4 && n <= 256)
+            .filter(|&n| (4..=256).contains(&n))
             .unwrap_or(DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS);
 
         Some(Self {
@@ -338,56 +350,56 @@ impl LakehouseReader {
                 || key_clean.ends_with(".bloom.zst"));
         if let Some(ref pub_base) = self.public_base_url {
             if public_only || is_small_public_artifact {
-                    let t0 = Instant::now();
-                    let url = format!("{pub_base}/{key_clean}");
-                    let mut req = self
-                        .http
-                        .get(&url)
-                        .header("user-agent", "challenger-relay/0.1");
-                    if let Some(r) = range {
-                        req = req.header("range", r);
-                    }
-                    match req.send().await {
-                        Ok(resp) => {
-                            let status = resp.status();
-                            if status.as_u16() == 404 {
-                                if public_only {
+                let t0 = Instant::now();
+                let url = format!("{pub_base}/{key_clean}");
+                let mut req = self
+                    .http
+                    .get(&url)
+                    .header("user-agent", "challenger-relay/0.1");
+                if let Some(r) = range {
+                    req = req.header("range", r);
+                }
+                match req.send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.as_u16() == 404 {
+                            if public_only {
+                                self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+                                self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                                return Ok(None);
+                            }
+                            // Public CDN (archive.lukejudges.com) may serve a stale cached 404
+                            // for recently flushed shards queried before their 1,000-ledger
+                            // pack closed; fall through to authoritative R2 S3 (issue #12).
+                        } else if status.is_success() {
+                            match read_response_bounded(resp, MAX_R2_BODY_BYTES).await {
+                                Ok(bytes) => {
                                     self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
                                     self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                                    return Ok(None);
+                                    self.stats
+                                        .r2_bytes_read
+                                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                    return Ok(Some(bytes));
                                 }
-                                // Public CDN (archive.lukejudges.com) may serve a stale cached 404
-                                // for recently flushed shards queried before their 1,000-ledger
-                                // pack closed; fall through to authoritative R2 S3 (issue #12).
-                            } else if status.is_success() {
-                                match read_response_bounded(resp, MAX_R2_BODY_BYTES).await {
-                                    Ok(bytes) => {
-                                        self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
-                                        self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                                        self.stats
-                                            .r2_bytes_read
-                                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                                        return Ok(Some(bytes));
-                                    }
-                                    Err(e) if public_only => {
-                                        self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-                                        return Err(format!("public lakehouse body {key_clean}: {e}"));
-                                    }
-                                    Err(_) => {}
+                                Err(e) if public_only => {
+                                    self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                                    return Err(format!("public lakehouse body {key_clean}: {e}"));
                                 }
-                            } else if public_only {
-                                self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-                                return Err(format!("public lakehouse HTTP {status} for {key_clean}"));
+                                Err(_) => {}
                             }
-                        }
-                        Err(e) if public_only => {
+                        } else if public_only {
                             self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
-                            return Err(format!("public lakehouse GET {key_clean}: {e}"));
+                            return Err(format!("public lakehouse HTTP {status} for {key_clean}"));
                         }
-                        Err(_) => {}
                     }
+                    Err(e) if public_only => {
+                        self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                        return Err(format!("public lakehouse GET {key_clean}: {e}"));
+                    }
+                    Err(_) => {}
                 }
             }
+        }
         if public_only {
             return Err("public lakehouse URL not configured".to_owned());
         }
@@ -470,7 +482,9 @@ impl LakehouseReader {
                 return Err(e);
             }
         };
-        self.stats.r2_bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.stats
+            .r2_bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
         Ok(Some(bytes))
     }
@@ -483,7 +497,9 @@ impl LakehouseReader {
                 return Ok(Some(slots.clone()));
             }
         }
-        self.stats.footer_cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .footer_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
         let disk_path = self
             .disk_cache_dir
             .as_ref()
@@ -818,18 +834,22 @@ impl LakehouseReader {
         let mut seqs = Vec::new();
         while lo < count {
             let off = lo * 12;
-            if &slice[off..off + 8] != &p8[..] {
+            if slice[off..off + 8] != p8[..] {
                 break;
             }
-            seqs.push(u32::from_le_bytes(slice[off + 8..off + 12].try_into().unwrap()));
+            seqs.push(u32::from_le_bytes(
+                slice[off + 8..off + 12].try_into().unwrap(),
+            ));
             lo += 1;
         }
         for seq in seqs {
             if let Ok(Some(bl)) = self.get_ledger(seq).await {
-                if let Ok(Some(res)) =
-                    extract_tx_from_ledger(&bl, hash_bytes, binary, api_version)
+                if let Ok(Some(res)) = extract_tx_from_ledger(&bl, hash_bytes, binary, api_version)
                 {
-                    self.tx_cache.write().await.insert(cache_key.clone(), res.clone());
+                    self.tx_cache
+                        .write()
+                        .await
+                        .insert(cache_key.clone(), res.clone());
                     return Some(res);
                 }
             }
@@ -993,7 +1013,11 @@ impl LakehouseReader {
             if result.get("status").and_then(|s| s.as_str()) != Some("success") {
                 continue;
             }
-            if let Some(seq) = result.get("ledger_index").and_then(|n| n.as_u64()).map(|n| n as u32) {
+            if let Some(seq) = result
+                .get("ledger_index")
+                .and_then(|n| n.as_u64())
+                .map(|n| n as u32)
+            {
                 if let Ok(Some(bl)) = self.get_ledger(seq).await {
                     if let Ok(Some(res)) =
                         extract_tx_from_ledger(&bl, &hash_bytes, binary, api_version)
@@ -1003,7 +1027,10 @@ impl LakehouseReader {
                     }
                 }
             }
-            self.tx_cache.write().await.insert(cache_key, result.clone());
+            self.tx_cache
+                .write()
+                .await
+                .insert(cache_key, result.clone());
             return Some(result.clone());
         }
         None
@@ -1046,7 +1073,10 @@ impl LakehouseReader {
         if let Some(rx) = waiter_rx {
             return rx.await.ok().flatten();
         }
-        struct ShardGuard<'a>(&'a std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>, u32);
+        struct ShardGuard<'a>(
+            &'a std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
+            u32,
+        );
         impl Drop for ShardGuard<'_> {
             fn drop(&mut self) {
                 if let Ok(mut m) = self.0.lock() {
@@ -1101,13 +1131,18 @@ impl LakehouseReader {
         decoded
     }
 
-    pub async fn handle_account_tx_rpc(&self, q: AccountTxQuery<'_>) -> Result<Option<Value>, String> {
+    pub async fn handle_account_tx_rpc(
+        &self,
+        q: AccountTxQuery<'_>,
+    ) -> Result<Option<Value>, String> {
         let _op_permit = self
             .op_sem
             .acquire()
             .await
             .map_err(|_| "lakehouse closed".to_owned())?;
-        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .account_tx_lookups
+            .fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(q.account).map_err(|_| "actMalformed".to_owned())?;
         let acct_bytes = *acct.as_bytes();
         let cap = q.limit.clamp(1, 200);
@@ -1235,7 +1270,9 @@ impl LakehouseReader {
             let forward = q.forward;
             let shard_futs = batch_bases.iter().map(|&b| async move {
                 let raw = self.get_acct_idx_shard(b).await?;
-                let bm = find_account_bitmap_in_raw(&raw, acct_bytes).ok().flatten()?;
+                let bm = find_account_bitmap_in_raw(&raw, acct_bytes)
+                    .ok()
+                    .flatten()?;
                 let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo && s <= hi).collect();
                 if forward {
                     seqs.sort_unstable();
@@ -1248,10 +1285,8 @@ impl LakehouseReader {
 
             // Collect candidate ledger seqs in requested order & fetch ledgers in parallel batches
             let mut cand_seqs: Vec<u32> = Vec::new();
-            for seqs_opt in shard_results {
-                if let Some(seqs) = seqs_opt {
-                    cand_seqs.extend(seqs);
-                }
+            for seqs in shard_results.into_iter().flatten() {
+                cand_seqs.extend(seqs);
             }
             for seq_chunk in cand_seqs.chunks(8) {
                 let l_futs = seq_chunk.iter().map(|&s| self.get_ledger(s));
@@ -1342,7 +1377,11 @@ impl LakehouseReader {
                 }
             }
         }
-        let raw = self.r2_get("state_v3/manifest.json", None).await.ok().flatten()?;
+        let raw = self
+            .r2_get("state_v3/manifest.json", None)
+            .await
+            .ok()
+            .flatten()?;
         let val: Value = serde_json::from_slice(&raw).ok()?;
         let mut cps: Vec<u32> = val
             .get("checkpoints")
@@ -1359,7 +1398,10 @@ impl LakehouseReader {
         best
     }
 
-    async fn get_state_index(&self, cp_seq: u32) -> Result<Option<Vec<([u8; 32], u64, u32)>>, String> {
+    async fn get_state_index(
+        &self,
+        cp_seq: u32,
+    ) -> Result<Option<Vec<([u8; 32], u64, u32)>>, String> {
         {
             let guard = self.state_index_cache.read().await;
             if let Some(idx) = guard.get(&cp_seq) {
@@ -1370,7 +1412,10 @@ impl LakehouseReader {
         // Single-hop suffix read (256 KB) fetches BOTH the 36B trailer and the entire sorted
         // block index (~185 KB at 17M objects) in 1 R2 round-trip instead of 2.
         const SUFFIX_BYTES: usize = 262_144;
-        let Some(tail) = self.r2_get(&key, Some(&format!("bytes=-{SUFFIX_BYTES}"))).await? else {
+        let Some(tail) = self
+            .r2_get(&key, Some(&format!("bytes=-{SUFFIX_BYTES}")))
+            .await?
+        else {
             return Ok(None);
         };
         if tail.len() < 36 {
@@ -1389,7 +1434,9 @@ impl LakehouseReader {
         // Cap block_count to prevent unbounded allocation / Range requests on corrupted trailers.
         const MAX_CHALSTATE_BLOCKS: usize = 4_000_000;
         if block_count > MAX_CHALSTATE_BLOCKS {
-            return Err(format!("CHALSTATE block_count {block_count} exceeds maximum"));
+            return Err(format!(
+                "CHALSTATE block_count {block_count} exceeds maximum"
+            ));
         }
         let idx_bytes = block_count
             .checked_mul(44)
@@ -1492,7 +1539,10 @@ impl LakehouseReader {
         .ok()
         .flatten()?;
         let arc = Arc::new(raw);
-        self.bloom_cache.write().await.insert(win_base, Arc::clone(&arc));
+        self.bloom_cache
+            .write()
+            .await
+            .insert(win_base, Arc::clone(&arc));
         Some(arc)
     }
 
@@ -1600,29 +1650,31 @@ impl LakehouseReader {
                     .insert((cp_seq, off), Arc::clone(&arc_b));
                 arc_b
             };
-            let dec_res = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
-                let raw = zstd::bulk::decompress(&comp, 32 * 1024 * 1024)
-                    .map_err(|e| format!("zstd state block: {e}"))?;
-                let mut p = 0usize;
-                while p + 36 <= raw.len() {
-                    let k = &raw[p..p + 32];
-                    let vlen = u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
-                    p += 36;
-                    if p + vlen > raw.len() {
-                        break;
+            let dec_res =
+                tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+                    let raw = zstd::bulk::decompress(&comp, 32 * 1024 * 1024)
+                        .map_err(|e| format!("zstd state block: {e}"))?;
+                    let mut p = 0usize;
+                    while p + 36 <= raw.len() {
+                        let k = &raw[p..p + 32];
+                        let vlen =
+                            u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
+                        p += 36;
+                        if p + vlen > raw.len() {
+                            break;
+                        }
+                        if k == keylet.as_slice() {
+                            return Ok(Some(raw[p..p + vlen].to_vec()));
+                        }
+                        if k > keylet.as_slice() {
+                            break;
+                        }
+                        p += vlen;
                     }
-                    if k == keylet.as_slice() {
-                        return Ok(Some(raw[p..p + vlen].to_vec()));
-                    }
-                    if k > keylet.as_slice() {
-                        break;
-                    }
-                    p += vlen;
-                }
-                Ok(None)
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+                    Ok(None)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
 
             match dec_res {
                 Ok(found) => {
@@ -1663,9 +1715,7 @@ impl LakehouseReader {
             return Ok((Vec::new(), None));
         }
         let mut blk_i = idx.partition_point(|(first_k, _, _)| *first_k <= lo_key);
-        if blk_i > 0 {
-            blk_i -= 1;
-        }
+        blk_i = blk_i.saturating_sub(1);
         let mut out: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         let mut next_marker: Option<[u8; 32]> = None;
         const MAX_BLOCKS_SCAN: usize = 8;
@@ -1711,7 +1761,8 @@ impl LakehouseReader {
                     while p + 36 <= raw.len() {
                         let mut k = [0u8; 32];
                         k.copy_from_slice(&raw[p..p + 32]);
-                        let vlen = u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
+                        let vlen =
+                            u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
                         p += 36;
                         if p + vlen > raw.len() {
                             break;
@@ -1763,7 +1814,8 @@ impl LakehouseReader {
             return Ok(None);
         };
         let idx_hex = hex::encode_upper(keylet);
-        self.handle_ledger_entry_rpc(&idx_hex, target_seq, tip_seq).await
+        self.handle_ledger_entry_rpc(&idx_hex, target_seq, tip_seq)
+            .await
     }
 
     /// Serves a historical XRPL `ledger_entry` lookup from the nearest `CHALSTATE v1` checkpoint `<= target_seq`.
@@ -1785,7 +1837,10 @@ impl LakehouseReader {
         let sle_obj = decode_stobject(&sle_bytes).map_err(|e| format!("decode SLE: {e}"))?;
         let mut node_json = stobject_to_json(&sle_obj).map_err(|e| format!("SLE json: {e}"))?;
         if let Some(obj) = node_json.as_object_mut() {
-            obj.insert("index".to_owned(), json!(index_hex.trim().to_ascii_uppercase()));
+            obj.insert(
+                "index".to_owned(),
+                json!(index_hex.trim().to_ascii_uppercase()),
+            );
         }
         Ok(Some(json!({
             "status": "success",
@@ -1807,7 +1862,9 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
-        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .account_tx_lookups
+            .fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let acct_bytes = *acct.as_bytes();
         let hi = target_seq.min(tip_seq);
@@ -1851,7 +1908,9 @@ impl LakehouseReader {
         // Fast-path: if we have a prior CHALSTATE checkpoint AND the 1M-ledger CHALBLOOM v1
         // filter proves this account had zero activity in [cp+1, hi], skip all acct_idx_v3 scans!
         let skip_delta_scan = cp_seq.is_some()
-            && !self.bloom_might_contain_range(lo_bound, hi, &acct_bytes).await;
+            && !self
+                .bloom_might_contain_range(lo_bound, hi, &acct_bytes)
+                .await;
 
         let mut base = hi_base;
         let mut scanned = 0usize;
@@ -1887,8 +1946,11 @@ impl LakehouseReader {
                 .map(|&b| async move {
                     let key = format!("acct_idx_v3/{b:09}.roar.zst");
                     let comp = self.r2_get(&key, None).await.ok().flatten()?;
-                    let bm = find_account_bitmap_in_shard(&comp, acct_bytes).ok().flatten()?;
-                    let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
+                    let bm = find_account_bitmap_in_shard(&comp, acct_bytes)
+                        .ok()
+                        .flatten()?;
+                    let mut seqs: Vec<u32> =
+                        bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
                     seqs.sort_unstable_by(|a, b| b.cmp(a));
                     Some(seqs)
                 })
@@ -2068,7 +2130,11 @@ impl LakehouseReader {
                     Some((hex_k, j))
                 })
                 .collect();
-            for item in futures_util::future::join_all(futs).await.into_iter().flatten() {
+            for item in futures_util::future::join_all(futs)
+                .await
+                .into_iter()
+                .flatten()
+            {
                 out.push(item);
             }
         }
@@ -2089,7 +2155,9 @@ impl LakehouseReader {
             .op_sem
             .try_acquire()
             .map_err(|_| "lakehouse concurrency limit".to_owned())?;
-        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .account_tx_lookups
+            .fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = target_seq.min(tip_seq);
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
@@ -2150,7 +2218,9 @@ impl LakehouseReader {
         limit: usize,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
-        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .account_tx_lookups
+            .fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = target_seq.min(tip_seq);
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
@@ -2316,7 +2386,10 @@ impl LakehouseReader {
             if obj.get("Account").and_then(|v| v.as_str()) != Some(account_str) {
                 continue;
             }
-            let dst = obj.get("Destination").and_then(|v| v.as_str()).unwrap_or("");
+            let dst = obj
+                .get("Destination")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if let Some(df) = dest_filter {
                 if dst != df {
                     continue;
@@ -2434,8 +2507,12 @@ impl LakehouseReader {
         let (pages, _) = self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 16).await?;
         let mut nfts = Vec::new();
         for (_k, raw) in pages {
-            let Ok(obj) = decode_stobject(&raw) else { continue };
-            let Ok(j) = stobject_to_json(&obj) else { continue };
+            let Ok(obj) = decode_stobject(&raw) else {
+                continue;
+            };
+            let Ok(j) = stobject_to_json(&obj) else {
+                continue;
+            };
             if j.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("NFTokenPage") {
                 continue;
             }
@@ -2599,8 +2676,12 @@ impl LakehouseReader {
         let (dir_pages, _) = self.scan_checkpoint_range(cp_seq, lo_k, hi_k, 16).await?;
         let mut offer_keys: Vec<[u8; 32]> = Vec::new();
         for (_k, raw) in dir_pages {
-            let Ok(obj) = decode_stobject(&raw) else { continue };
-            let Ok(j) = stobject_to_json(&obj) else { continue };
+            let Ok(obj) = decode_stobject(&raw) else {
+                continue;
+            };
+            let Ok(j) = stobject_to_json(&obj) else {
+                continue;
+            };
             if let Some(arr) = j.get("Indexes").and_then(|v| v.as_array()) {
                 for iv in arr {
                     if offer_keys.len() >= cap {
@@ -2657,7 +2738,9 @@ impl LakehouseReader {
             .op_sem
             .try_acquire()
             .map_err(|_| "lakehouse concurrency limit".to_owned())?;
-        self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .account_tx_lookups
+            .fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let acct_bytes = *acct.as_bytes();
         let hi = target_seq.min(tip_seq);
@@ -2679,7 +2762,10 @@ impl LakehouseReader {
             const MAX_LINES_LEDGERS: usize = 32;
             const BATCH: usize = 8;
 
-            while base >= lo_base && scanned_shards < max_shards && scanned_ledgers < MAX_LINES_LEDGERS {
+            while base >= lo_base
+                && scanned_shards < max_shards
+                && scanned_ledgers < MAX_LINES_LEDGERS
+            {
                 let mut batch_bases = Vec::with_capacity(BATCH);
                 for _ in 0..BATCH {
                     if base < lo_base || scanned_shards >= max_shards {
@@ -2702,8 +2788,11 @@ impl LakehouseReader {
                     .map(|&b| async move {
                         let key = format!("acct_idx_v3/{b:09}.roar.zst");
                         let comp = self.r2_get(&key, None).await.ok().flatten()?;
-                        let bm = find_account_bitmap_in_shard(&comp, acct_bytes).ok().flatten()?;
-                        let mut seqs: Vec<u32> = bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
+                        let bm = find_account_bitmap_in_shard(&comp, acct_bytes)
+                            .ok()
+                            .flatten()?;
+                        let mut seqs: Vec<u32> =
+                            bm.iter().filter(|&s| s >= lo_bound && s <= hi).collect();
                         seqs.sort_unstable_by(|a, b| b.cmp(a));
                         Some(seqs)
                     })
@@ -2742,11 +2831,7 @@ impl LakehouseReader {
             }
         }
 
-        let lines: Vec<Value> = lines_map
-            .into_values()
-            .flatten()
-            .take(cap)
-            .collect();
+        let lines: Vec<Value> = lines_map.into_values().flatten().take(cap).collect();
 
         Ok(Some(json!({
             "status": "success",
@@ -2797,7 +2882,15 @@ fn encode_amm_issue_40b(v: &Value) -> Option<[u8; 40]> {
 /// `directory`, `amm`, `check`, `escrow`, `payment_channel`) to its 32-byte XRPL keylet.
 fn resolve_ledger_entry_keylet(req: &Value) -> Option<[u8; 32]> {
     // 1. Direct 64-hex index (or check / payment_channel / ticket / deposit_preauth / directory hex)
-    for field in ["index", "check", "payment_channel", "directory", "escrow", "offer", "ticket"] {
+    for field in [
+        "index",
+        "check",
+        "payment_channel",
+        "directory",
+        "escrow",
+        "offer",
+        "ticket",
+    ] {
         if let Some(hs) = req.get(field).and_then(|v| v.as_str()) {
             if hs.len() == 64 {
                 if let Ok(b) = hex::decode(hs) {
@@ -2909,15 +3002,27 @@ fn insert_ripple_state_fields(
         (
             high_iss.to_owned(),
             bal_val.to_owned(),
-            low.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
-            high.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+            low.get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .to_owned(),
+            high.get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .to_owned(),
         )
     } else if high_iss == account_str {
         (
             low_iss.to_owned(),
             negate_decimal_str(bal_val),
-            high.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
-            low.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+            high.get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .to_owned(),
+            low.get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .to_owned(),
         )
     } else {
         return;
@@ -2965,7 +3070,7 @@ fn extract_account_root_from_ledger(bl: &BinaryLedger, account_str: &str) -> Acc
             .unwrap_or(idx as u64);
         decoded_metas.push((tx_idx, meta_val));
     }
-    decoded_metas.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    decoded_metas.sort_unstable_by_key(|m| std::cmp::Reverse(m.0));
 
     for (_tx_idx, meta_val) in decoded_metas {
         let Some(nodes) = meta_val.get("AffectedNodes").and_then(|v| v.as_array()) else {
@@ -2977,7 +3082,9 @@ fn extract_account_root_from_ledger(bl: &BinaryLedger, account_str: &str) -> Acc
                     if let Some(ff) = m.get("FinalFields") {
                         if ff.get("Account").and_then(|v| v.as_str()) == Some(account_str) {
                             let mut out = ff.clone();
-                            if let (Some(obj), Some(idx)) = (out.as_object_mut(), m.get("LedgerIndex")) {
+                            if let (Some(obj), Some(idx)) =
+                                (out.as_object_mut(), m.get("LedgerIndex"))
+                            {
                                 obj.insert("index".to_owned(), idx.clone());
                             }
                             return AccountRootHit::Found(out);
@@ -2989,7 +3096,9 @@ fn extract_account_root_from_ledger(bl: &BinaryLedger, account_str: &str) -> Acc
                     if let Some(nf) = c.get("NewFields") {
                         if nf.get("Account").and_then(|v| v.as_str()) == Some(account_str) {
                             let mut out = nf.clone();
-                            if let (Some(obj), Some(idx)) = (out.as_object_mut(), c.get("LedgerIndex")) {
+                            if let (Some(obj), Some(idx)) =
+                                (out.as_object_mut(), c.get("LedgerIndex"))
+                            {
                                 obj.insert("index".to_owned(), idx.clone());
                             }
                             return AccountRootHit::Found(out);
@@ -3040,7 +3149,7 @@ fn collect_ripple_states_from_ledger(
             .unwrap_or(idx as u64);
         decoded_metas.push((tx_idx, meta_val));
     }
-    decoded_metas.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    decoded_metas.sort_unstable_by_key(|m| std::cmp::Reverse(m.0));
 
     for (_tx_idx, meta_val) in decoded_metas {
         let Some(nodes) = meta_val.get("AffectedNodes").and_then(|v| v.as_array()) else {
@@ -3088,15 +3197,27 @@ fn collect_ripple_states_from_ledger(
                 (
                     high_iss.to_owned(),
                     bal_val.to_owned(),
-                    low.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
-                    high.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+                    low.get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0")
+                        .to_owned(),
+                    high.get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0")
+                        .to_owned(),
                 )
             } else if high_iss == account_str {
                 (
                     low_iss.to_owned(),
                     negate_decimal_str(bal_val),
-                    high.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
-                    low.get("value").and_then(|v| v.as_str()).unwrap_or("0").to_owned(),
+                    high.get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0")
+                        .to_owned(),
+                    low.get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0")
+                        .to_owned(),
                 )
             } else {
                 continue;
@@ -3188,7 +3309,8 @@ fn lh_format_ctid(ledger_seq: u32, tx_index: u32) -> Option<String> {
     if ledger_seq > 0x0FFF_FFFF || tx_index > 0xFFFF {
         return None;
     }
-    let val: u64 = 0xC000_0000_0000_0000 | (u64::from(ledger_seq) << 32) | (u64::from(tx_index) << 16);
+    let val: u64 =
+        0xC000_0000_0000_0000 | (u64::from(ledger_seq) << 32) | (u64::from(tx_index) << 16);
     Some(format!("{val:016X}"))
 }
 
@@ -3515,10 +3637,10 @@ fn extract_account_txs_from_ledger(
         }
     }
     if forward {
-        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out.sort_unstable_by_key(|a| a.0);
     } else {
         // Standard XRPL descending order within a ledger (highest TransactionIndex first)
-        out.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        out.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
     }
     Ok(out)
 }
@@ -3589,10 +3711,12 @@ fn find_tx_prefix_in_shard(comp: &[u8], target_p8: [u8; 8]) -> Result<Vec<u32>, 
     let mut out = Vec::new();
     while lo < count {
         let off = 12 + lo * 12;
-        if &raw[off..off + 8] != &target_p8[..] {
+        if raw[off..off + 8] != target_p8[..] {
             break;
         }
-        out.push(u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap()));
+        out.push(u32::from_le_bytes(
+            raw[off + 8..off + 12].try_into().unwrap(),
+        ));
         lo += 1;
     }
     Ok(out)
@@ -3690,7 +3814,10 @@ fn format_amz_time(secs: u64) -> (String, String) {
 
 /// Reads an entire local file or an HTTP-style byte range (`bytes=start-end` or `bytes=-suffix`)
 /// from a local NVMe Lakehouse mirror (`LAKEHOUSE_LOCAL_DIR`). Returns `Ok(None)` if not present.
-fn read_local_range(path: &std::path::Path, range: Option<&str>) -> std::io::Result<Option<Vec<u8>>> {
+fn read_local_range(
+    path: &std::path::Path,
+    range: Option<&str>,
+) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -3705,11 +3832,15 @@ fn read_local_range(path: &std::path::Path, range: Option<&str>) -> std::io::Res
     };
     let spec = r.trim().strip_prefix("bytes=").unwrap_or(r.trim());
     let (start, len) = if let Some(suf) = spec.strip_prefix('-') {
-        let n: u64 = suf.parse().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad suffix range"))?;
+        let n: u64 = suf.parse().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad suffix range")
+        })?;
         let take = n.min(file_len);
         (file_len - take, take)
     } else if let Some((a, b)) = spec.split_once('-') {
-        let s: u64 = a.parse().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad start range"))?;
+        let s: u64 = a.parse().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad start range")
+        })?;
         if s >= file_len {
             return Ok(None);
         }
@@ -3717,7 +3848,9 @@ fn read_local_range(path: &std::path::Path, range: Option<&str>) -> std::io::Res
             file_len - 1
         } else {
             b.parse::<u64>()
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad end range"))?
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad end range")
+                })?
                 .min(file_len - 1)
         };
         if e < s {
@@ -3725,7 +3858,10 @@ fn read_local_range(path: &std::path::Path, range: Option<&str>) -> std::io::Res
         }
         (s, e - s + 1)
     } else {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsupported range"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsupported range",
+        ));
     };
     file.seek(SeekFrom::Start(start))?;
     let mut buf = vec![0u8; len as usize];
@@ -3751,10 +3887,22 @@ mod local_tests {
         let p = dir.join("sample.bin");
         std::fs::write(&p, b"0123456789ABCDEF").unwrap();
 
-        assert_eq!(read_local_range(&p, None).unwrap().unwrap(), b"0123456789ABCDEF");
-        assert_eq!(read_local_range(&p, Some("bytes=2-5")).unwrap().unwrap(), b"2345");
-        assert_eq!(read_local_range(&p, Some("bytes=-4")).unwrap().unwrap(), b"CDEF");
-        assert_eq!(read_local_range(&dir.join("missing.bin"), None).unwrap(), None);
+        assert_eq!(
+            read_local_range(&p, None).unwrap().unwrap(),
+            b"0123456789ABCDEF"
+        );
+        assert_eq!(
+            read_local_range(&p, Some("bytes=2-5")).unwrap().unwrap(),
+            b"2345"
+        );
+        assert_eq!(
+            read_local_range(&p, Some("bytes=-4")).unwrap().unwrap(),
+            b"CDEF"
+        );
+        assert_eq!(
+            read_local_range(&dir.join("missing.bin"), None).unwrap(),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

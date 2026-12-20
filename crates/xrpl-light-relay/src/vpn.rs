@@ -36,38 +36,33 @@ const WG_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const CURVE25519_LOW_ORDER_POINTS: &[[u8; 32]] = &[
     [0; 32],
     [
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
     ],
     [
-        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae,
-        0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
-        0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd,
-        0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00,
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
     ],
     [
-        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24,
-        0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b,
-        0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86,
-        0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57,
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
     ],
     [
-        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
     ],
     [
-        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
     ],
     [
-        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
     ],
 ];
 
@@ -97,7 +92,10 @@ impl std::fmt::Debug for VpnExitConfig {
         f.debug_struct("VpnExitConfig")
             .field("enabled", &self.enabled)
             .field("free_preview", &self.free_preview)
-            .field("access_token", &self.access_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("region", &self.region)
             .field("endpoint", &self.endpoint)
             .field("wg_pubkey", &self.wg_pubkey)
@@ -155,6 +153,7 @@ pub struct VpnSession {
     /// SHA-256 digest of the 256-bit Bearer management capability (never store plaintext).
     pub mgmt_token_hash: [u8; 32],
     pub status: SessionStatus,
+    #[allow(dead_code)]
     pub created_at: Instant,
     pub expires_at: Instant,
     pub expires_at_unix: u64,
@@ -199,7 +198,11 @@ impl SessionStore {
                 return Ok(candidate);
             }
         }
-        Err((503, "POOL_EXHAUSTED", "VPN IP address pool exhausted".to_string()))
+        Err((
+            503,
+            "POOL_EXHAUSTED",
+            "VPN IP address pool exhausted".to_string(),
+        ))
     }
 }
 
@@ -235,10 +238,7 @@ impl Drop for ReservationGuard<'_> {
                 st.pubkey_index
                     .insert(prev.client_wg_pubkey.clone(), prev.session_id.clone());
                 st.sessions.insert(prev.session_id.clone(), prev);
-            } else if st
-                .pubkey_index
-                .get(&self.client_pubkey)
-                .map(String::as_str)
+            } else if st.pubkey_index.get(&self.client_pubkey).map(String::as_str)
                 == Some(self.session_id.as_str())
             {
                 st.pubkey_index.remove(&self.client_pubkey);
@@ -286,10 +286,12 @@ pub struct CreateSessionRequest {
     #[serde(default = "default_true")]
     pub dns_adblock: bool,
     #[serde(default = "default_true")]
+    #[allow(dead_code)]
     pub full_tunnel_ipv6: bool,
     #[serde(default = "default_true")]
     pub pq_psk: bool,
     #[serde(default)]
+    #[allow(dead_code)]
     pub split_lan: bool,
 }
 
@@ -325,8 +327,14 @@ impl std::fmt::Debug for CreateSessionResponse {
             .field("management_token", &"<redacted>")
             .field("assigned_ip", &self.assigned_ip)
             .field("endpoint", &self.endpoint)
-            .field("preshared_key", &self.preshared_key.as_ref().map(|_| "<redacted>"))
-            .field("mlkem_ciphertext", &self.mlkem_ciphertext.as_ref().map(|_| "<present>"))
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "mlkem_ciphertext",
+                &self.mlkem_ciphertext.as_ref().map(|_| "<present>"),
+            )
             .field("pq_kem_alg", &self.pq_kem_alg)
             .field("wg_provisioned", &self.wg_provisioned)
             .finish()
@@ -364,7 +372,10 @@ impl VpnExitState {
                     .sessions
                     .values()
                     .filter(|s| {
-                        matches!(s.status, SessionStatus::Revoking | SessionStatus::RemovalFailed)
+                        matches!(
+                            s.status,
+                            SessionStatus::Revoking | SessionStatus::RemovalFailed
+                        )
                     })
                     .count();
                 (a, p)
@@ -436,10 +447,13 @@ impl VpnExitState {
     /// Bounded per-IP rate limiter: max 10 requests per 60s, hard cap on tracked IPs.
     fn check_rate_limit(&self, peer_ip: IpAddr) -> Result<(), (u16, &'static str, String)> {
         let now = Instant::now();
-        let mut map = self
-            .per_ip_recent
-            .lock()
-            .map_err(|_| (500, "INTERNAL_ERROR", "rate limiter unavailable".to_string()))?;
+        let mut map = self.per_ip_recent.lock().map_err(|_| {
+            (
+                500,
+                "INTERNAL_ERROR",
+                "rate limiter unavailable".to_string(),
+            )
+        })?;
         if map.len() >= MAX_RATE_LIMIT_ENTRIES && !map.contains_key(&peer_ip) {
             map.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(60));
             if map.len() >= MAX_RATE_LIMIT_ENTRIES {
@@ -611,7 +625,11 @@ impl VpnExitState {
                     )
                 })?;
             let ek_arr: [u8; ml_kem_1024::EK_LEN] = ek_bytes.try_into().map_err(|_| {
-                (400, "INVALID_MLKEM_EK", "invalid ML-KEM-1024 key length".to_string())
+                (
+                    400,
+                    "INVALID_MLKEM_EK",
+                    "invalid ML-KEM-1024 key length".to_string(),
+                )
             })?;
             let ek = ml_kem_1024::EncapsKey::try_from_bytes(ek_arr).map_err(|_| {
                 (
@@ -622,7 +640,11 @@ impl VpnExitState {
             })?;
             // Encapsulate BEFORE reserving a session slot so failure cannot leak reservations.
             let (ssk, ct) = ek.try_encaps().map_err(|_| {
-                (500, "MLKEM_ENCAPS_FAILED", "ML-KEM-1024 encapsulation failed".to_string())
+                (
+                    500,
+                    "MLKEM_ENCAPS_FAILED",
+                    "ML-KEM-1024 encapsulation failed".to_string(),
+                )
             })?;
             let ssk_raw = Zeroizing::new(ssk.into_bytes());
             let psk_b64 = Zeroizing::new(b64_encode(&ssk_raw[..]));
@@ -646,14 +668,21 @@ impl VpnExitState {
 
         // Phase 1: Reserve slot/IP atomically under a single lock, protected by RAII ReservationGuard.
         let (assigned_ip, replaced_session): (Ipv4Addr, Option<VpnSession>) = {
-            let mut st = self
-                .store
-                .lock()
-                .map_err(|_| (500, "INTERNAL_ERROR", "session store lock error".to_string()))?;
+            let mut st = self.store.lock().map_err(|_| {
+                (
+                    500,
+                    "INTERNAL_ERROR",
+                    "session store lock error".to_string(),
+                )
+            })?;
 
             if let Some(existing_id) = st.pubkey_index.get(&client_pubkey).cloned() {
                 let existing = st.sessions.get(&existing_id).cloned().ok_or_else(|| {
-                    (500, "INTERNAL_ERROR", "inconsistent session index".to_string())
+                    (
+                        500,
+                        "INTERNAL_ERROR",
+                        "inconsistent session index".to_string(),
+                    )
                 })?;
                 if existing.status != SessionStatus::Active {
                     return Err((
@@ -786,10 +815,13 @@ impl VpnExitState {
         }
 
         let target_pubkey = {
-            let mut st = self
-                .store
-                .lock()
-                .map_err(|_| (500, "INTERNAL_ERROR", "session store lock error".to_string()))?;
+            let mut st = self.store.lock().map_err(|_| {
+                (
+                    500,
+                    "INTERNAL_ERROR",
+                    "session store lock error".to_string(),
+                )
+            })?;
             let Some(sess) = st.sessions.get_mut(session_id) else {
                 return Ok(false);
             };
@@ -1030,8 +1062,16 @@ fn b64_encode(input: &[u8]) -> String {
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let b1 = if i + 1 < input.len() {
+            input[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < input.len() {
+            input[i + 2] as u32
+        } else {
+            0
+        };
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
@@ -1148,7 +1188,9 @@ mod tests {
 
         let mut non_canon = valid.into_bytes();
         non_canon[42] = b'B';
-        assert!(!is_valid_wg_pubkey_b64(&String::from_utf8(non_canon).unwrap()));
+        assert!(!is_valid_wg_pubkey_b64(
+            &String::from_utf8(non_canon).unwrap()
+        ));
     }
 
     #[test]
@@ -1217,7 +1259,14 @@ mod tests {
         assert_eq!(hijack.unwrap_err().0, 409);
 
         // Unauthenticated revocation MUST fail with 401; wrong token with 403
-        assert_eq!(state.revoke_session(&resp.session_id, None).await.unwrap_err().0, 401);
+        assert_eq!(
+            state
+                .revoke_session(&resp.session_id, None)
+                .await
+                .unwrap_err()
+                .0,
+            401
+        );
         assert_eq!(
             state
                 .revoke_session(&resp.session_id, Some("deadbeef"))

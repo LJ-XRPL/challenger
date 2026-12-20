@@ -228,7 +228,10 @@ fn is_local_or_bound_host(raw_host: &str, bound_ip: IpAddr) -> bool {
         return true;
     }
     if let Ok(extra) = std::env::var("CHALLENGER_RPC_ALLOWED_HOSTS") {
-        if extra.split(',').any(|h| h.trim().eq_ignore_ascii_case(host)) {
+        if extra
+            .split(',')
+            .any(|h| h.trim().eq_ignore_ascii_case(host))
+        {
             return true;
         }
     }
@@ -691,10 +694,11 @@ async fn handle_http_connection(
             return;
         }
 
-        let is_json_ct = req
-            .content_type
-            .as_deref()
-            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/json"));
+        let is_json_ct = req.content_type.as_deref().is_some_and(|ct| {
+            ct.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        });
         if cross_origin && !is_json_ct {
             let _ = write_http_response(
                 &mut stream,
@@ -1401,7 +1405,10 @@ async fn process_ws_rpc_frame(
             if streams.iter().any(|s| s.as_str() == Some("ledger")) {
                 *subscribed_ledger = true;
             }
-            if streams.iter().any(|s| s.as_str() == Some("transactions_proposed")) {
+            if streams
+                .iter()
+                .any(|s| s.as_str() == Some("transactions_proposed"))
+            {
                 *subscribed_proposed = true;
             }
         }
@@ -1420,7 +1427,10 @@ async fn process_ws_rpc_frame(
             if streams.iter().any(|s| s.as_str() == Some("ledger")) {
                 *subscribed_ledger = false;
             }
-            if streams.iter().any(|s| s.as_str() == Some("transactions_proposed")) {
+            if streams
+                .iter()
+                .any(|s| s.as_str() == Some("transactions_proposed"))
+            {
                 *subscribed_proposed = false;
             }
         }
@@ -2542,7 +2552,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(rebind_head.starts_with("HTTP/1.1 403"), "head={rebind_head}");
+        assert!(
+            rebind_head.starts_with("HTTP/1.1 403"),
+            "head={rebind_head}"
+        );
 
         // 1b. Missing Host header -> 403 Forbidden
         let (nohost_head, _) = raw_http_call(
@@ -2553,7 +2566,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(nohost_head.starts_with("HTTP/1.1 403"), "head={nohost_head}");
+        assert!(
+            nohost_head.starts_with("HTTP/1.1 403"),
+            "head={nohost_head}"
+        );
 
         // 1c. Duplicate Host / Origin / Content-Type headers -> 400 Bad Request
         let (dup_host, _) = raw_http_call(

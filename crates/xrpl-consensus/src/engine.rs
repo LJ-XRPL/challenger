@@ -3169,7 +3169,7 @@ mod tests {
         let untrusted_pk = untrusted_sk.derive_public_key(KeyType::Ed25519).unwrap();
 
         let cfg = ConsensusConfig {
-            trusted_unl: vec![trusted_pk.clone()],
+            trusted_unl: vec![trusted_pk],
             require_trusted_proposals: true,
             ..ConsensusConfig::default()
         };
@@ -3218,13 +3218,21 @@ mod tests {
 
         // 3. Seeded anti-double-sign watermark blocks re-validating <= seeded seq.
         engine.seed_last_validation(100, 1_000);
-        assert!(!engine.validation_tracker_mut().would_allow_validate_seq(1_005, 100));
-        assert!(engine.validation_tracker_mut().would_allow_validate_seq(1_005, 101));
+        assert!(!engine
+            .validation_tracker_mut()
+            .would_allow_validate_seq(1_005, 100));
+        assert!(engine
+            .validation_tracker_mut()
+            .would_allow_validate_seq(1_005, 101));
         // Non-mutating check must not advance the enforcer.
-        assert!(engine.validation_tracker_mut().would_allow_validate_seq(1_005, 101));
+        assert!(engine
+            .validation_tracker_mut()
+            .would_allow_validate_seq(1_005, 101));
         assert!(!engine.validation_tracker_mut().can_validate_seq(1_005, 100));
         assert!(engine.validation_tracker_mut().can_validate_seq(1_005, 101));
-        assert!(!engine.validation_tracker_mut().would_allow_validate_seq(1_005, 101));
+        assert!(!engine
+            .validation_tracker_mut()
+            .would_allow_validate_seq(1_005, 101));
     }
 
     #[test]
@@ -3364,13 +3372,7 @@ mod tests {
         masters.insert(master_pk, eph_pk);
         engine.set_validator_signers(&masters);
 
-        let prop = Proposal::new_initial(
-            eph_pk.node_id(),
-            lcl_hash,
-            Hash256([0x44; 32]),
-            110,
-            102,
-        );
+        let prop = Proposal::new_initial(eph_pk.node_id(), lcl_hash, Hash256([0x44; 32]), 110, 102);
         let signed = PeerProposal::sign_new(prop, &eph_pk, &eph_sk).unwrap();
 
         let actions = engine

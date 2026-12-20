@@ -62,7 +62,10 @@ impl DeciderPlugin {
                     })
                     .unwrap_or_default();
                 if !loaded.is_empty() {
-                    info!(count = loaded.len(), "decider loaded preferred peers from disk");
+                    info!(
+                        count = loaded.len(),
+                        "decider loaded preferred peers from disk"
+                    );
                 }
                 (Some(path), loaded)
             }
@@ -116,7 +119,11 @@ impl DeciderPlugin {
                 pending_syncs: _pending_syncs,
             });
             if d.value {
-                debug!(prob = d.prob, confidence = d.confidence, "decider deferred compaction");
+                debug!(
+                    prob = d.prob,
+                    confidence = d.confidence,
+                    "decider deferred compaction"
+                );
             }
             d.value
         }
@@ -133,7 +140,8 @@ impl DeciderPlugin {
         #[cfg(feature = "decider")]
         {
             let now = Instant::now();
-            self.peer_stats.retain(|id, _| _peers.iter().any(|p| p.id == *id));
+            self.peer_stats
+                .retain(|id, _| _peers.iter().any(|p| p.id == *id));
             for p in _peers {
                 self.peer_stats.entry(p.id).or_insert((now, 0));
             }
@@ -175,7 +183,9 @@ impl DeciderPlugin {
                 };
                 if p.tracking == TrackingState::Converged && rtt_ms < 250.0 && first_seen > 0 {
                     self.model.update_peer_outcome(&features, PeerAction::Keep);
-                } else if p.tracking == TrackingState::Diverged && rtt_ms > 1500.0 && first_seen == 0
+                } else if p.tracking == TrackingState::Diverged
+                    && rtt_ms > 1500.0
+                    && first_seen == 0
                 {
                     self.model.update_peer_outcome(&features, PeerAction::Evict);
                 }
@@ -256,13 +266,22 @@ impl DeciderPlugin {
                 .preferred_peers
                 .iter()
                 .copied()
-                .filter(|addr| !_peers.iter().any(|p| p.addr == *addr || p.addr.ip() == addr.ip()))
+                .filter(|addr| {
+                    !_peers
+                        .iter()
+                        .any(|p| p.addr == *addr || p.addr.ip() == addr.ip())
+                })
                 .take(2)
                 .collect();
 
             let evict = best_evict.map(|(peer_id, confidence, action)| {
                 self.last_eviction = Some(now);
-                info!(?peer_id, ?action, confidence, "decider evicting low-utility peer");
+                info!(
+                    ?peer_id,
+                    ?action,
+                    confidence,
+                    "decider evicting low-utility peer"
+                );
                 peer_id
             });
             (evict, redial)

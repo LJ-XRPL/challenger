@@ -371,18 +371,17 @@ impl TMProposeSet {
     #[must_use]
     pub fn suppression_id(&self) -> Hash256 {
         let normalized_sig;
-        let sig_bytes = if PublicKey::public_key_type(&self.node_pub_key)
-            == Some(KeyType::Secp256k1)
-        {
-            if let Some(norm) = normalize_ecdsa_der(&self.signature) {
-                normalized_sig = norm;
-                normalized_sig.as_slice()
+        let sig_bytes =
+            if PublicKey::public_key_type(&self.node_pub_key) == Some(KeyType::Secp256k1) {
+                if let Some(norm) = normalize_ecdsa_der(&self.signature) {
+                    normalized_sig = norm;
+                    normalized_sig.as_slice()
+                } else {
+                    &self.signature
+                }
             } else {
                 &self.signature
-            }
-        } else {
-            &self.signature
-        };
+            };
         let mut buf = Vec::with_capacity(80 + self.node_pub_key.len() + sig_bytes.len());
         buf.extend_from_slice(self.current_tx_hash.as_bytes());
         buf.extend_from_slice(self.previous_ledger.as_bytes());
@@ -490,7 +489,11 @@ impl ProtoMessage for TMProposeSet {
                 }
                 7 => checked_signature = Some(reader.read_bool(wt)?),
                 10 => {
-                    check_repeated_cap(added_transactions.len(), MAX_PROTO_TXS, "addedTransactions")?;
+                    check_repeated_cap(
+                        added_transactions.len(),
+                        MAX_PROTO_TXS,
+                        "addedTransactions",
+                    )?;
                     added_transactions
                         .push(decode_hash256(reader.read_bytes(wt)?, "addedTransactions")?);
                 }
@@ -1766,11 +1769,7 @@ impl ProtoMessage for TMCluster {
         while let Some((field, wt)) = reader.read_tag()? {
             match field {
                 1 => {
-                    check_repeated_cap(
-                        cluster_nodes.len(),
-                        MAX_PROTO_META_ITEMS,
-                        "clusterNodes",
-                    )?;
+                    check_repeated_cap(cluster_nodes.len(), MAX_PROTO_META_ITEMS, "clusterNodes")?;
                     let sub = reader.read_bytes(wt)?;
                     cluster_nodes.push(TMClusterNode::decode_proto(sub)?);
                 }

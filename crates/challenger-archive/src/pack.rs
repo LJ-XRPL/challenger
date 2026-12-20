@@ -48,7 +48,12 @@ pub struct PackFooter {
 
 /// Encodes up to `count` sequential ledgers starting at `base_seq` into a single `CHALPACK` blob.
 /// Missing slots (if any) are encoded as `(offset=0, len=0)`.
-pub fn encode_pack(base_seq: u32, count: u32, entries: &[PackEntry], zstd_level: i32) -> Result<Vec<u8>, String> {
+pub fn encode_pack(
+    base_seq: u32,
+    count: u32,
+    entries: &[PackEntry],
+    zstd_level: i32,
+) -> Result<Vec<u8>, String> {
     encode_pack_with_codec(base_seq, count, entries, &PackCodec::Zstd(zstd_level))
 }
 
@@ -76,22 +81,27 @@ pub fn encode_pack_with_codec(
             let buf = match codec {
                 PackCodec::Zstd(level) => {
                     let mut b = Vec::with_capacity(e.json_bytes.len() / 2 + 64);
-                    let mut enc = zstd::stream::Encoder::new(&mut b, *level).map_err(|err| err.to_string())?;
-                    enc.write_all(&e.json_bytes).map_err(|err| err.to_string())?;
+                    let mut enc = zstd::stream::Encoder::new(&mut b, *level)
+                        .map_err(|err| err.to_string())?;
+                    enc.write_all(&e.json_bytes)
+                        .map_err(|err| err.to_string())?;
                     enc.finish().map_err(|err| err.to_string())?;
                     b
                 }
                 PackCodec::Gzip => {
                     let mut b = Vec::with_capacity(e.json_bytes.len() / 2 + 64);
-                    let mut enc = flate2::write::GzEncoder::new(&mut b, flate2::Compression::fast());
-                    enc.write_all(&e.json_bytes).map_err(|err| err.to_string())?;
+                    let mut enc =
+                        flate2::write::GzEncoder::new(&mut b, flate2::Compression::fast());
+                    enc.write_all(&e.json_bytes)
+                        .map_err(|err| err.to_string())?;
                     enc.finish().map_err(|err| err.to_string())?;
                     b
                 }
                 PackCodec::ZstdDict(level, dict) => {
                     let mut comp = zstd::bulk::Compressor::with_dictionary(*level, dict)
                         .map_err(|err| err.to_string())?;
-                    comp.compress(&e.json_bytes).map_err(|err| err.to_string())?
+                    comp.compress(&e.json_bytes)
+                        .map_err(|err| err.to_string())?
                 }
             };
             Ok((idx, buf))
@@ -100,7 +110,8 @@ pub fn encode_pack_with_codec(
     let compressed = compressed?;
 
     let total_body: usize = compressed.iter().map(|(_, b)| b.len()).sum();
-    let mut out = Vec::with_capacity(total_body + (count as usize) * DIR_ENTRY_BYTES + TRAILER_BYTES);
+    let mut out =
+        Vec::with_capacity(total_body + (count as usize) * DIR_ENTRY_BYTES + TRAILER_BYTES);
     for (idx, buf) in compressed {
         let offset = out.len() as u64;
         let len = buf.len() as u32;
@@ -133,7 +144,10 @@ pub fn decode_footer(pack_bytes: &[u8]) -> Result<PackFooter, String> {
         return Err("invalid CHALPACK magic".into());
     }
     let version = u32::from_le_bytes(t[8..12].try_into().unwrap());
-    if version != PACK_VERSION_ZSTD && version != PACK_VERSION_GZIP && version != PACK_VERSION_ZSTD_DICT {
+    if version != PACK_VERSION_ZSTD
+        && version != PACK_VERSION_GZIP
+        && version != PACK_VERSION_ZSTD_DICT
+    {
         return Err(format!("unsupported CHALPACK version {version}"));
     }
     let base_seq = u32::from_le_bytes(t[12..16].try_into().unwrap());
@@ -233,8 +247,14 @@ mod tests {
     #[test]
     fn roundtrip_pack_encode_decode() {
         let entries = vec![
-            PackEntry { seq: 1000, json_bytes: br#"{"ledger_index":1000,"txs":[1,2,3]}"#.to_vec() },
-            PackEntry { seq: 1002, json_bytes: br#"{"ledger_index":1002,"txs":[]}"#.to_vec() },
+            PackEntry {
+                seq: 1000,
+                json_bytes: br#"{"ledger_index":1000,"txs":[1,2,3]}"#.to_vec(),
+            },
+            PackEntry {
+                seq: 1002,
+                json_bytes: br#"{"ledger_index":1002,"txs":[]}"#.to_vec(),
+            },
         ];
         let blob = encode_pack(1000, 4, &entries, 3).unwrap();
         let footer = decode_footer(&blob).unwrap();

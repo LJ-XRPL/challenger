@@ -78,8 +78,12 @@ fn write_private_file(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
 
 fn load_wallet() -> Result<LocalPayWallet, String> {
     let p = wallet_path()?;
-    let raw = fs::read_to_string(&p)
-        .map_err(|_| format!("no wallet at {} — run `challenger-light pay init` first", p.display()))?;
+    let raw = fs::read_to_string(&p).map_err(|_| {
+        format!(
+            "no wallet at {} — run `challenger-light pay init` first",
+            p.display()
+        )
+    })?;
     serde_json::from_str(&raw).map_err(|e| format!("corrupt wallet file: {e}"))
 }
 
@@ -203,7 +207,9 @@ async fn local_rpc_call(rpc_url: &str, method: &str, param: Value) -> Result<Val
         .ok_or_else(|| "malformed HTTP response from local light RPC".to_owned())?;
     let status_line = head.lines().next().unwrap_or("");
     if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
-        return Err(format!("local light RPC returned non-200 status: {status_line}"));
+        return Err(format!(
+            "local light RPC returned non-200 status: {status_line}"
+        ));
     }
     serde_json::from_str(body_str).map_err(|e| format!("invalid JSON from local light RPC: {e}"))
 }
@@ -286,8 +292,7 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                 }
             } else {
                 let mut seed = [0u8; 32];
-                openssl::rand::rand_bytes(&mut seed)
-                    .map_err(|e| format!("CSPRNG failed: {e}"))?;
+                openssl::rand::rand_bytes(&mut seed).map_err(|e| format!("CSPRNG failed: {e}"))?;
                 let gen = wallet_from_random_bytes(seed)?;
                 LocalPayWallet {
                     seed_hex: gen.seed_hex,
@@ -392,12 +397,12 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "send" => {
-            let handle = args
-                .get(1)
-                .ok_or_else(|| "usage: challenger-light pay send <@handle> <amount_xrp>".to_owned())?;
-            let amount_str = args
-                .get(2)
-                .ok_or_else(|| "usage: challenger-light pay send <@handle> <amount_xrp>".to_owned())?;
+            let handle = args.get(1).ok_or_else(|| {
+                "usage: challenger-light pay send <@handle> <amount_xrp>".to_owned()
+            })?;
+            let amount_str = args.get(2).ok_or_else(|| {
+                "usage: challenger-light pay send <@handle> <amount_xrp>".to_owned()
+            })?;
             let mut memo: Option<String> = None;
             let mut rpc_url = "http://127.0.0.1:5005".to_owned();
             let mut i = 3;
@@ -420,8 +425,16 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
             // 1-3. Run recipient resolve + sender account_info + FeeSettings + validated tip in parallel!
             let (rec_res, sender_res, fee_res, tip_res) = tokio::join!(
                 resolve_verified_recipient(handle),
-                local_rpc_call(&rpc_url, "account_info", json!({ "account": wallet.address })),
-                local_rpc_call(&rpc_url, "ledger_entry", json!({ "index": FEE_SETTINGS_KEYLET })),
+                local_rpc_call(
+                    &rpc_url,
+                    "account_info",
+                    json!({ "account": wallet.address })
+                ),
+                local_rpc_call(
+                    &rpc_url,
+                    "ledger_entry",
+                    json!({ "index": FEE_SETTINGS_KEYLET })
+                ),
                 local_rpc_call(&rpc_url, "ledger", json!({ "ledger_index": "validated" })),
             );
             let recipient = rec_res?;
@@ -434,7 +447,10 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                 .and_then(Value::as_bool)
                 != Some(true)
             {
-                return Err("sender account_info was not cryptographically verified by challenger-light".to_owned());
+                return Err(
+                    "sender account_info was not cryptographically verified by challenger-light"
+                        .to_owned(),
+                );
             }
             let acct_data = sender_info
                 .pointer("/result/account_data")
@@ -462,12 +478,17 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                         .and_then(Value::as_str)
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(15);
-                    ((base.saturating_mul(12) + 9) / 10).clamp(10, MAX_PAY_FEE_DROPS)
+                    base.saturating_mul(12)
+                        .div_ceil(10)
+                        .clamp(10, MAX_PAY_FEE_DROPS)
                 }
                 Err(_) => 15,
             };
 
-            if balance_drops < amount_drops.saturating_add(fee_drops).saturating_add(reserve_drops)
+            if balance_drops
+                < amount_drops
+                    .saturating_add(fee_drops)
+                    .saturating_add(reserve_drops)
             {
                 return Err(format!(
                     "insufficient spendable XRP (balance {} XRP, reserve {} XRP)",
@@ -496,13 +517,13 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
             )?;
 
             // 5. Broadcast via local light RPC
-            let sub_res = local_rpc_call(
-                &rpc_url,
-                "submit",
-                json!({ "tx_blob": signed.tx_blob }),
-            )
-            .await?;
-            if sub_res.pointer("/result/broadcast").and_then(Value::as_bool) != Some(true) {
+            let sub_res =
+                local_rpc_call(&rpc_url, "submit", json!({ "tx_blob": signed.tx_blob })).await?;
+            if sub_res
+                .pointer("/result/broadcast")
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
                 return Err(format!("broadcast failed: {sub_res}"));
             }
 
@@ -510,12 +531,8 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
             let poll_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Ok(tx_res) = local_rpc_call(
-                    &rpc_url,
-                    "tx",
-                    json!({ "transaction": signed.tx_hash }),
-                )
-                .await
+                if let Ok(tx_res) =
+                    local_rpc_call(&rpc_url, "tx", json!({ "transaction": signed.tx_hash })).await
                 {
                     if tx_res.pointer("/result/validated").and_then(Value::as_bool) == Some(true)
                         && tx_res
@@ -538,11 +555,12 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                         return Ok(());
                     }
                 }
-                let tip_now = local_rpc_call(&rpc_url, "ledger", json!({ "ledger_index": "validated" }))
-                    .await
-                    .ok()
-                    .and_then(|v| v.pointer("/result/ledger_index").and_then(Value::as_u64))
-                    .unwrap_or(0) as u32;
+                let tip_now =
+                    local_rpc_call(&rpc_url, "ledger", json!({ "ledger_index": "validated" }))
+                        .await
+                        .ok()
+                        .and_then(|v| v.pointer("/result/ledger_index").and_then(Value::as_u64))
+                        .unwrap_or(0) as u32;
                 if tip_now > last_ledger_seq || tokio::time::Instant::now() >= poll_deadline {
                     let post_info = local_rpc_call(
                         &rpc_url,
@@ -566,7 +584,11 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                         .and_then(|v| v.pointer("/result/account_data/Sequence"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0) as u32;
-                    if verified_acct && post_lgr > last_ledger_seq && post_seq > 0 && post_seq <= seq {
+                    if verified_acct
+                        && post_lgr > last_ledger_seq
+                        && post_seq > 0
+                        && post_seq <= seq
+                    {
                         return Err(format!(
                             "payment expired before ledger #{last_ledger_seq} (verified Sequence {post_seq} unchanged — safe to retry)"
                         ));
@@ -578,6 +600,8 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        other => Err(format!("unknown pay subcommand '{other}' (run `challenger-light pay --help`)")),
+        other => Err(format!(
+            "unknown pay subcommand '{other}' (run `challenger-light pay --help`)"
+        )),
     }
 }

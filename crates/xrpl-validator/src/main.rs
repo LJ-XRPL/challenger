@@ -187,7 +187,10 @@ async fn main() -> ExitCode {
             name: cli.telemetry_name.clone(),
             ..FleetBeaconConfig::default()
         };
-        eprintln!("xrpl-validator fleet telemetry: opt-in enabled -> {}", beacon_cfg.url);
+        eprintln!(
+            "xrpl-validator fleet telemetry: opt-in enabled -> {}",
+            beacon_cfg.url
+        );
         Some(spawn_fleet_beacon(running.handle().clone(), beacon_cfg))
     } else {
         None

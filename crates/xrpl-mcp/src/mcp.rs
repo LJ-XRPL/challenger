@@ -42,7 +42,9 @@ impl McpServer {
     /// Configures an optional Bearer token required on HTTP tool endpoints (`POST /mcp`, `POST /tools/*`).
     #[must_use]
     pub fn with_auth_token(mut self, auth_token: Option<String>) -> Self {
-        self.auth_token = auth_token.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        self.auth_token = auth_token
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self
     }
 
@@ -374,7 +376,10 @@ impl McpServer {
         if mode == "rpc" || (mode == "auto" && self.rpc.is_some()) {
             if let Some(rpc) = self.rpc.as_ref() {
                 match rpc
-                    .call("simulate", json!({ "tx_json": tx_json, "ledger_index": "validated" }))
+                    .call(
+                        "simulate",
+                        json!({ "tx_json": tx_json, "ledger_index": "validated" }),
+                    )
                     .await
                 {
                     Ok(res) => {
@@ -436,9 +441,7 @@ impl McpServer {
                                 )
                             })?;
                             if amount < 1 {
-                                return Err(format!(
-                                    "fund_accounts[{idx}].xrp must be at least 1"
-                                ));
+                                return Err(format!("fund_accounts[{idx}].xrp must be at least 1"));
                             }
                             amount
                         }
@@ -560,7 +563,9 @@ impl McpServer {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(|| "parameter `index` must be a 64-char hex SHAMap state keylet".to_owned())?;
+            .ok_or_else(|| {
+                "parameter `index` must be a 64-char hex SHAMap state keylet".to_owned()
+            })?;
         let mut req = json!({
             "index": index.to_ascii_uppercase(),
             "ledger_index": args.get("ledger_index").cloned().unwrap_or_else(|| json!("validated")),
@@ -586,7 +591,9 @@ impl McpServer {
         let raw_hp = stripped.split('/').next().unwrap_or(stripped).trim();
         let host_port = if let Ok(sock) = raw_hp.parse::<std::net::SocketAddr>() {
             if !sock.ip().is_loopback() {
-                return Err(format!("refusing non-loopback CHALLENGER_PAY_API_BASE '{raw_hp}'"));
+                return Err(format!(
+                    "refusing non-loopback CHALLENGER_PAY_API_BASE '{raw_hp}'"
+                ));
             }
             raw_hp.to_owned()
         } else if let Some((h, p)) = raw_hp.rsplit_once(':') {
@@ -596,7 +603,9 @@ impl McpServer {
             {
                 format!("127.0.0.1:{p}")
             } else {
-                return Err(format!("refusing non-loopback CHALLENGER_PAY_API_BASE '{raw_hp}'"));
+                return Err(format!(
+                    "refusing non-loopback CHALLENGER_PAY_API_BASE '{raw_hp}'"
+                ));
             }
         } else {
             return Err(format!("invalid CHALLENGER_PAY_API_BASE '{raw_hp}'"));
@@ -605,9 +614,9 @@ impl McpServer {
             "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
         );
         let raw = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut stream = TcpStream::connect(&host_port)
-                .await
-                .map_err(|e| format!("failed to connect to Challenger Pay directory {host_port}: {e}"))?;
+            let mut stream = TcpStream::connect(&host_port).await.map_err(|e| {
+                format!("failed to connect to Challenger Pay directory {host_port}: {e}")
+            })?;
             stream
                 .write_all(req.as_bytes())
                 .await
@@ -673,7 +682,10 @@ impl McpServer {
             .ok_or_else(|| "missing account in directory response".to_owned())?;
         let handle = acct.get("handle").and_then(Value::as_str).unwrap_or("");
         let address = acct.get("address").and_then(Value::as_str).unwrap_or("");
-        let pub_key_hex = acct.get("pub_key_hex").and_then(Value::as_str).unwrap_or("");
+        let pub_key_hex = acct
+            .get("pub_key_hex")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let sig_hex = acct.get("sig_hex").and_then(Value::as_str).unwrap_or("");
         let ts = acct.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
         if let Some(exp) = expected_handle.as_deref() {
@@ -691,15 +703,12 @@ impl McpServer {
                 ));
             }
         }
-        let sig_ok = xrpl_light_core::pay::verify_handle_claim(
-            pub_key_hex,
-            address,
-            handle,
-            ts,
-            sig_hex,
-        )?;
+        let sig_ok =
+            xrpl_light_core::pay::verify_handle_claim(pub_key_hex, address, handle, ts, sig_hex)?;
         if !sig_ok {
-            return Err(format!("SECURITY ALERT: invalid Ed25519 claim signature for @{handle}"));
+            return Err(format!(
+                "SECURITY ALERT: invalid Ed25519 claim signature for @{handle}"
+            ));
         }
         let funded = if check_funded {
             if let Ok(rpc) = self.require_rpc() {
@@ -789,7 +798,9 @@ impl McpServer {
             .get("amount_xrp")
             .and_then(Value::as_str)
             .map(str::trim)
-            .ok_or_else(|| "missing required parameter `amount_xrp` (string, e.g. \"5\")".to_owned())?;
+            .ok_or_else(|| {
+                "missing required parameter `amount_xrp` (string, e.g. \"5\")".to_owned()
+            })?;
         // Parse XRP to drops strictly (max 6 decimals, > 0)
         let mut parts = amount_xrp.split('.');
         let w_str = parts.next().unwrap_or("");
@@ -800,9 +811,14 @@ impl McpServer {
             || !f_str.bytes().all(|b| b.is_ascii_digit())
             || f_str.len() > 6
         {
-            return Err("invalid `amount_xrp` (expected positive decimal with up to 6 fractional digits)".to_owned());
+            return Err(
+                "invalid `amount_xrp` (expected positive decimal with up to 6 fractional digits)"
+                    .to_owned(),
+            );
         }
-        let whole: u64 = w_str.parse().map_err(|_| "amount_xrp overflow".to_owned())?;
+        let whole: u64 = w_str
+            .parse()
+            .map_err(|_| "amount_xrp overflow".to_owned())?;
         let mut padded = f_str.to_owned();
         while padded.len() < 6 {
             padded.push('0');
@@ -818,7 +834,9 @@ impl McpServer {
             .resolve_pay_handle_internal(&json!({ "handle": to_handle }), false)
             .await?;
         if resolved.get("found").and_then(Value::as_bool) != Some(true) {
-            return Err(format!("recipient @{to_handle} is not registered on Challenger Pay"));
+            return Err(format!(
+                "recipient @{to_handle} is not registered on Challenger Pay"
+            ));
         }
         let dest = resolved
             .pointer("/account/address")
@@ -863,9 +881,8 @@ impl McpServer {
                 prepare_tx_sync(rpc, &tip, &tx_json, None)
             })
             .await?;
-        let mut handoff_url = format!(
-            "https://light.lukejudges.com/?pay=%40{clean_handle}&amount={amount_xrp}"
-        );
+        let mut handoff_url =
+            format!("https://light.lukejudges.com/?pay=%40{clean_handle}&amount={amount_xrp}");
         if let Some(m) = memo {
             let encoded_m: String = m
                 .bytes()
@@ -1065,7 +1082,11 @@ impl McpServer {
             if let Some(sc) = args.get("source_currencies").filter(|v| v.is_array()) {
                 obj.insert("source_currencies".to_owned(), sc.clone());
             }
-            if let Some(dom) = args.get("domain").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(dom) = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 obj.insert("domain".to_owned(), json!(dom));
             }
         }
@@ -1116,7 +1137,10 @@ impl McpServer {
             .call("account_nfts", params)
             .await
             .map_err(|e| e.to_string())?;
-        let nfts = res.get("account_nfts").cloned().unwrap_or_else(|| json!([]));
+        let nfts = res
+            .get("account_nfts")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
         Ok(json!({
             "account": account,
             "count": nfts.as_array().map_or(0, Vec::len),
@@ -1255,7 +1279,11 @@ impl McpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "missing required parameter `account`".to_owned())?;
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 400);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50)
+                    .clamp(1, 400);
                 (
                     "account_offers",
                     json!({ "account": account, "ledger_index": "validated", "limit": limit }),
@@ -2179,10 +2207,7 @@ fn handle_prompt_get(params: &Value) -> Result<Value, (i32, String)> {
                 .get("platform")
                 .and_then(Value::as_str)
                 .unwrap_or("auto-detect");
-            let mode = args
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("auto");
+            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("auto");
             let region = args
                 .get("region")
                 .and_then(Value::as_str)
@@ -2252,9 +2277,7 @@ pub fn build_explain_tx_output(hash: &str, res: Value) -> Value {
             {
                 da
             } else if let Some(amt) = amount.filter(|_| {
-                ledger_seq >= 4_594_095
-                    || close_time > 446_000_000
-                    || (flags & 0x0002_0000) == 0
+                ledger_seq >= 4_594_095 || close_time > 446_000_000 || (flags & 0x0002_0000) == 0
             }) {
                 amt.clone()
             } else {

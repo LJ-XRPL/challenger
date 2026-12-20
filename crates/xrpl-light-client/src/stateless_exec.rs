@@ -562,23 +562,18 @@ mod tests {
         let engine = TransactionEngine::new().with_network_id(0);
         for raw in &txs {
             let obj = STObject::from_bytes(raw).unwrap();
-            let res = engine.apply(&mut full_child, &obj, ApplyFlags::NONE).unwrap();
+            let res = engine
+                .apply(&mut full_child, &obj, ApplyFlags::NONE)
+                .unwrap();
             assert!(res.applied);
         }
         let expected_header = full_child.close(820_000_010, 10, 0);
 
         // 4. Execute STATELESSLY from ZERO DB (only 32-byte parent_header.account_hash + lazy LiAsNode proofs).
         let fetcher = InMemoryPeerFetcher::from_shamap(&parent_state_map);
-        let report = execute_stateless_ledger(
-            &parent_header,
-            820_000_010,
-            10,
-            0,
-            Some(0),
-            &txs,
-            fetcher,
-        )
-        .expect("stateless execution should succeed");
+        let report =
+            execute_stateless_ledger(&parent_header, 820_000_010, 10, 0, Some(0), &txs, fetcher)
+                .expect("stateless execution should succeed");
 
         assert_eq!(report.tx_applied, 2);
         assert_eq!(report.tx_failed, 0);
@@ -615,7 +610,9 @@ mod tests {
         nunl.set_u32(sf::FLAGS, 0).unwrap();
         nunl.set_vl(sf::VALIDATOR_TO_DISABLE, vec![0xED; 33])
             .unwrap();
-        parent.raw_insert(Keylet::negative_unl().key, &nunl).unwrap();
+        parent
+            .raw_insert(Keylet::negative_unl().key, &nunl)
+            .unwrap();
 
         let mut parent_header = parent.close(820_000_255, 10, 0);
         parent_header.ledger_seq = 255; // child seq will be 256 (flag ledger)

@@ -68,15 +68,20 @@ impl LineCache {
                 if out.len() >= MAX_LINES_PER_ACCOUNT {
                     return Ok(false);
                 }
-                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
+                if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16)
+                {
                     if let (Some(low_lim), Some(high_lim), Some(bal)) = (
                         sle.get_amount(&sf::LOW_LIMIT),
                         sle.get_amount(&sf::HIGH_LIMIT),
                         sle.get_amount(&sf::BALANCE),
                     ) {
                         if let (
-                            Issue::Iou { issuer: low_acct, .. },
-                            Issue::Iou { issuer: high_acct, .. },
+                            Issue::Iou {
+                                issuer: low_acct, ..
+                            },
+                            Issue::Iou {
+                                issuer: high_acct, ..
+                            },
                             Some(currency),
                         ) = (low_lim.issue(), high_lim.issue(), bal.currency())
                         {
@@ -198,12 +203,7 @@ pub(crate) fn ripple_path_find_on_view(
     };
 
     // Verify source account exists.
-    if view
-        .read(&Keylet::account(&src))
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    if view.read(&Keylet::account(&src)).ok().flatten().is_none() {
         return Err(RpcError::act_not_found("Source account not found."));
     }
 
@@ -303,10 +303,7 @@ pub(crate) fn ripple_path_find_on_view(
     res.insert("full_reply".to_owned(), Value::Bool(true));
 
     if is_open {
-        res.insert(
-            "ledger_current_index".to_owned(),
-            json!(header.ledger_seq),
-        );
+        res.insert("ledger_current_index".to_owned(), json!(header.ledger_seq));
     } else {
         res.insert("ledger_index".to_owned(), json!(header.ledger_seq));
         res.insert(
@@ -532,9 +529,13 @@ fn parse_destination_amount(val: &Value) -> Result<(STAmount, bool), RpcError> {
     if let Some(obj) = val.as_object() {
         if obj.get("value").and_then(Value::as_str) == Some("-1") {
             let mut max_obj = obj.clone();
-            max_obj.insert("value".to_owned(), Value::String("9999999999999999e80".to_owned()));
-            let amt = amount_from_json(&Value::Object(max_obj))
-                .map_err(|e| RpcError::invalid_params(format!("Invalid 'destination_amount': {e}")))?;
+            max_obj.insert(
+                "value".to_owned(),
+                Value::String("9999999999999999e80".to_owned()),
+            );
+            let amt = amount_from_json(&Value::Object(max_obj)).map_err(|e| {
+                RpcError::invalid_params(format!("Invalid 'destination_amount': {e}"))
+            })?;
             return Ok((amt, true));
         }
     }
@@ -581,9 +582,9 @@ fn resolve_source_issues(
     }
 
     if let Some(sc_val) = params.get("source_currencies") {
-        let arr = sc_val
-            .as_array()
-            .ok_or_else(|| RpcError::invalid_params("Field 'source_currencies' must be an array."))?;
+        let arr = sc_val.as_array().ok_or_else(|| {
+            RpcError::invalid_params("Field 'source_currencies' must be an array.")
+        })?;
         if arr.len() > MAX_SOURCE_CURRENCIES {
             return Err(RpcError::invalid_params(
                 "Field 'source_currencies' cannot exceed 18 entries.",
@@ -602,8 +603,9 @@ fn resolve_source_issues(
                 out.push(Issue::Xrp);
             } else {
                 let issuer = match entry.get("issuer").and_then(Value::as_str) {
-                    Some(iss_str) => AccountId::from_base58(iss_str)
-                        .map_err(|_| RpcError::invalid_params(format!("Invalid issuer: {iss_str}")))?,
+                    Some(iss_str) => AccountId::from_base58(iss_str).map_err(|_| {
+                        RpcError::invalid_params(format!("Invalid issuer: {iss_str}"))
+                    })?,
                     None => src,
                 };
                 if let Ok(issue) = Issue::iou(currency, issuer) {
@@ -707,7 +709,14 @@ mod tests {
         .unwrap()
     }
 
-    fn setup_dex_view() -> (OpenView, LedgerHeader, AccountId, AccountId, AccountId, AccountId) {
+    fn setup_dex_view() -> (
+        OpenView,
+        LedgerHeader,
+        AccountId,
+        AccountId,
+        AccountId,
+        AccountId,
+    ) {
         use xrpl_crypto::{KeyType, Seed};
 
         let make_acct = |b: u8| {
@@ -731,7 +740,10 @@ mod tests {
         ] {
             let sle = create_account_root(acct, bal, 1).unwrap();
             state_map
-                .put(*Keylet::account(&acct).key.as_bytes(), serialize(&sle).unwrap())
+                .put(
+                    *Keylet::account(&acct).key.as_bytes(),
+                    serialize(&sle).unwrap(),
+                )
                 .unwrap();
         }
         let header = LedgerHeader {
@@ -754,10 +766,14 @@ mod tests {
 
         // Enable DefaultRipple on gateway so IOUs can ripple through gw.
         let mut gw_set = STObject::new();
-        gw_set.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16).unwrap();
+        gw_set
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
         gw_set.set_account(sf::ACCOUNT, gw).unwrap();
         gw_set.set_u32(sf::SEQUENCE, 1).unwrap();
-        gw_set.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        gw_set
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
         gw_set.set_vl(sf::SIGNING_PUB_KEY, gw_pk.clone()).unwrap();
         gw_set.set_u32(sf::SET_FLAG, 8).unwrap(); // asfDefaultRipple
         apply_setup(gw_set);
@@ -770,7 +786,8 @@ mod tests {
             (bob, &bob_pk, 1, eur()),
         ] {
             let mut ts = STObject::new();
-            ts.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16).unwrap();
+            ts.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+                .unwrap();
             ts.set_account(sf::ACCOUNT, acct).unwrap();
             ts.set_u32(sf::SEQUENCE, seq).unwrap();
             ts.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
@@ -781,12 +798,10 @@ mod tests {
         }
 
         // Fund alice with 100 USD and mm with 100 EUR.
-        for (seq, dst, cur, val) in [
-            (2, alice, usd(), "100"),
-            (3, mm, eur(), "100"),
-        ] {
+        for (seq, dst, cur, val) in [(2, alice, usd(), "100"), (3, mm, eur(), "100")] {
             let mut pay = STObject::new();
-            pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16).unwrap();
+            pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
             pay.set_account(sf::ACCOUNT, gw).unwrap();
             pay.set_account(sf::DESTINATION, dst).unwrap();
             pay.set_u32(sf::SEQUENCE, seq).unwrap();
@@ -799,24 +814,28 @@ mod tests {
         // Market maker posts 2 offers:
         // 1) Sells 50 XRP for 50 USD (USD -> XRP book)
         let mut o1 = STObject::new();
-        o1.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16).unwrap();
+        o1.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
         o1.set_account(sf::ACCOUNT, mm).unwrap();
         o1.set_u32(sf::SEQUENCE, 3).unwrap();
         o1.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
         o1.set_vl(sf::SIGNING_PUB_KEY, mm_pk.clone()).unwrap();
-        o1.set_amount(sf::TAKER_GETS, STAmount::xrp(50_000_000).unwrap()).unwrap();
+        o1.set_amount(sf::TAKER_GETS, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
         o1.set_amount(sf::TAKER_PAYS, iou(usd(), gw, "50")).unwrap();
         apply_setup(o1);
 
         // 2) Sells 50 EUR for 50 XRP (XRP -> EUR book)
         let mut o2 = STObject::new();
-        o2.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16).unwrap();
+        o2.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
         o2.set_account(sf::ACCOUNT, mm).unwrap();
         o2.set_u32(sf::SEQUENCE, 4).unwrap();
         o2.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
         o2.set_vl(sf::SIGNING_PUB_KEY, mm_pk).unwrap();
         o2.set_amount(sf::TAKER_GETS, iou(eur(), gw, "50")).unwrap();
-        o2.set_amount(sf::TAKER_PAYS, STAmount::xrp(50_000_000).unwrap()).unwrap();
+        o2.set_amount(sf::TAKER_PAYS, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
         apply_setup(o2);
 
         (view, header, alice, bob, gw, mm)

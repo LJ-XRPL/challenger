@@ -190,9 +190,11 @@ fn pq_performance_benchmark_vs_classical() {
         .unwrap();
     let t_ed = Instant::now();
     for _ in 0..N {
-        assert!(ed_pk
-            .as_public_key()
-            .verify_prefixed(HashPrefix::TxSign, &[&payload], ed_sig.as_bytes()));
+        assert!(ed_pk.as_public_key().verify_prefixed(
+            HashPrefix::TxSign,
+            &[&payload],
+            ed_sig.as_bytes()
+        ));
     }
     let ed_verify_us = t_ed.elapsed().as_micros() as f64 / N as f64;
 
@@ -203,9 +205,11 @@ fn pq_performance_benchmark_vs_classical() {
         .unwrap();
     let t_secp = Instant::now();
     for _ in 0..N {
-        assert!(secp_pk
-            .as_public_key()
-            .verify_prefixed(HashPrefix::TxSign, &[&payload], secp_sig.as_bytes()));
+        assert!(secp_pk.as_public_key().verify_prefixed(
+            HashPrefix::TxSign,
+            &[&payload],
+            secp_sig.as_bytes()
+        ));
     }
     let secp_verify_us = t_secp.elapsed().as_micros() as f64 / N as f64;
 
@@ -214,10 +218,22 @@ fn pq_performance_benchmark_vs_classical() {
     println!("  ML-DSA-44 sign (avg):         {pq_sign_us:.1} us");
     println!("  ML-DSA-44 verify 1t uncached: {pq_verify_1t_us:.1} us");
     println!("  ML-DSA-44 verify 1t cached:   {pq_verify_cached_us:.1} us");
-    println!("  ML-DSA-44 1,000 txs (8t par): {pq_1000_par_ms:.2} ms ({:.0} sigs/s)", 1000.0 / (pq_1000_par_ms / 1000.0));
+    println!(
+        "  ML-DSA-44 1,000 txs (8t par): {pq_1000_par_ms:.2} ms ({:.0} sigs/s)",
+        1000.0 / (pq_1000_par_ms / 1000.0)
+    );
     println!("  Ed25519   verify 1t:          {ed_verify_us:.1} us");
     println!("  Secp256k1 verify 1t:          {secp_verify_us:.1} us");
-    println!("  size_of::<PublicKey>():       {} B", size_of::<PublicKey>());
-    println!("  size_of::<PqPublicKey>():     {} B", size_of::<PqPublicKey>());
-    println!("  size_of::<AnyPublicKey>():    {} B", size_of::<AnyPublicKey>());
+    println!(
+        "  size_of::<PublicKey>():       {} B",
+        size_of::<PublicKey>()
+    );
+    println!(
+        "  size_of::<PqPublicKey>():     {} B",
+        size_of::<PqPublicKey>()
+    );
+    println!(
+        "  size_of::<AnyPublicKey>():    {} B",
+        size_of::<AnyPublicKey>()
+    );
 }

@@ -65,7 +65,11 @@ pub(crate) fn detect_total_ram_gib() -> u64 {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
             for line in meminfo.lines() {
                 if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
                         return kb / (1024 * 1024);
                     }
                 }
@@ -1764,7 +1768,10 @@ mod tests {
                     }
                 }
                 FetchEvent::ReplyAcked { .. } => {}
-                other => panic!("unexpected event during setup: {:?}", std::mem::discriminant(&other)),
+                other => panic!(
+                    "unexpected event during setup: {:?}",
+                    std::mem::discriminant(&other)
+                ),
             }
         }
 
@@ -1797,9 +1804,7 @@ mod tests {
         assert_eq!(inflight.len(), window);
 
         // Step 3: Sending Want while window is full must NOT emit extra batches.
-        assert!(fetch
-            .try_submit(Command::Want { acq: 1, window })
-            .is_ok());
+        assert!(fetch.try_submit(Command::Want { acq: 1, window }).is_ok());
         let extra = tokio::time::timeout(Duration::from_millis(120), fetch.next_event()).await;
         assert!(
             extra.is_err(),
@@ -1949,7 +1954,13 @@ mod tests {
                 .await
                 .expect("timed out waiting for valid root ack")
                 .expect("coordinator closed");
-            if let FetchEvent::ReplyAcked { request: 2, applied, bad_peer, .. } = ev {
+            if let FetchEvent::ReplyAcked {
+                request: 2,
+                applied,
+                bad_peer,
+                ..
+            } = ev
+            {
                 assert_eq!(applied, 1);
                 assert!(!bad_peer);
                 break;
@@ -2010,8 +2021,11 @@ mod tests {
         // Abort acquisition -> CancelRegistry immediately records abort, stale commands ignored.
         fetch.submit_control(Command::Abort { acq: 7 });
         assert!(fetch.cancel.is_aborted(7));
-        assert!(fetch.try_submit(Command::Want { acq: 7, window: 4 }).is_ok());
-        let after_abort = tokio::time::timeout(Duration::from_millis(120), fetch.next_event()).await;
+        assert!(fetch
+            .try_submit(Command::Want { acq: 7, window: 4 })
+            .is_ok());
+        let after_abort =
+            tokio::time::timeout(Duration::from_millis(120), fetch.next_event()).await;
         if let Ok(Some(FetchEvent::Finished(_))) = after_abort {
             panic!("aborted acquisition must never finish");
         }
@@ -2053,7 +2067,10 @@ mod tests {
             match ev {
                 FetchEvent::Asks { acq, batches } => {
                     assert_eq!(acq, 42);
-                    assert!(batches.len() <= 1, "clamped window=1 must emit at most 1 batch");
+                    assert!(
+                        batches.len() <= 1,
+                        "clamped window=1 must emit at most 1 batch"
+                    );
                     for batch in batches {
                         let ids: Vec<SHAMapNodeID> = batch
                             .ids
@@ -2122,7 +2139,10 @@ mod tests {
             for map in [MapKind::State, MapKind::Tx] {
                 for branch in 0..BRANCH_FACTOR as u8 {
                     let w = worker_for(map, branch, workers);
-                    assert!(w < workers, "worker_for({map:?}, {branch}, {workers}) = {w}");
+                    assert!(
+                        w < workers,
+                        "worker_for({map:?}, {branch}, {workers}) = {w}"
+                    );
                 }
             }
         }

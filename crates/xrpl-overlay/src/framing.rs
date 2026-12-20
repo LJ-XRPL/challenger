@@ -463,10 +463,7 @@ mod tests {
         assert_eq!(max_payload_len(MessageType::MtReplayDeltaReq), 1_024);
         assert_eq!(max_payload_len(MessageType::MtValidation), 64 * 1024);
         assert_eq!(max_payload_len(MessageType::MtTransaction), 1024 * 1024);
-        assert_eq!(
-            max_payload_len(MessageType::MtLedgerData),
-            16 * 1024 * 1024
-        );
+        assert_eq!(max_payload_len(MessageType::MtLedgerData), 16 * 1024 * 1024);
         assert_eq!(max_payload_len(MessageType::Unknown(999)), 64 * 1024);
 
         // Header claiming 64 KiB + 1 for MtValidation rejected before buffering body

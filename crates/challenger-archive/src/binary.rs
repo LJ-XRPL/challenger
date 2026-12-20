@@ -89,7 +89,9 @@ pub fn decode_binary_ledger(buf: &[u8]) -> Result<BinaryLedger, String> {
 ///   [8B magic "CHALROAR"][u32 le count]
 ///   for each account (sorted by 20-byte AccountID):
 ///     [20B account_id][u32 le bitmap_len][serialized RoaringBitmap]
-pub fn encode_roaring_account_index(map: &BTreeMap<[u8; 20], RoaringBitmap>) -> Result<Vec<u8>, String> {
+pub fn encode_roaring_account_index(
+    map: &BTreeMap<[u8; 20], RoaringBitmap>,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(12 + map.len() * 40);
     out.extend_from_slice(b"CHALROAR");
     out.extend_from_slice(&(map.len() as u32).to_le_bytes());

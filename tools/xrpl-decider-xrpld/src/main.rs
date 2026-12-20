@@ -62,7 +62,8 @@ impl Config {
                 }
                 "--interval" => {
                     let v = it.next().ok_or("--interval requires seconds")?;
-                    cfg.interval_secs = v.parse().map_err(|_| format!("invalid --interval: {v}"))?;
+                    cfg.interval_secs =
+                        v.parse().map_err(|_| format!("invalid --interval: {v}"))?;
                 }
                 "--state" => {
                     cfg.state_path = PathBuf::from(it.next().ok_or("--state requires a path")?);
@@ -149,12 +150,7 @@ impl SidecarState {
         }
     }
 
-    fn evaluate(
-        &mut self,
-        peers: &[XrpldPeer],
-        fixed_ips: &[IpAddr],
-        now: Instant,
-    ) -> TickOutcome {
+    fn evaluate(&mut self, peers: &[XrpldPeer], fixed_ips: &[IpAddr], now: Instant) -> TickOutcome {
         self.first_seen_at
             .retain(|a, _| peers.iter().any(|p| p.addr == *a));
         self.prev_recv
@@ -180,9 +176,10 @@ impl SidecarState {
         let mut scored = 0usize;
 
         for (p, &d_recv) in peers.iter().zip(&delta_recv) {
-            let tenure_secs = p
-                .uptime_secs
-                .unwrap_or_else(|| now.duration_since(self.first_seen_at[&p.addr]).as_secs_f32());
+            let tenure_secs = p.uptime_secs.unwrap_or_else(|| {
+                now.duration_since(self.first_seen_at[&p.addr])
+                    .as_secs_f32()
+            });
             if tenure_secs < MIN_TENURE_SECS {
                 continue;
             }
@@ -269,7 +266,11 @@ impl SidecarState {
             .preferred
             .iter()
             .map(|p| p.addr)
-            .filter(|addr| !peers.iter().any(|p| p.addr == *addr || p.addr.ip() == addr.ip()))
+            .filter(|addr| {
+                !peers
+                    .iter()
+                    .any(|p| p.addr == *addr || p.addr.ip() == addr.ip())
+            })
             .take(2)
             .collect();
 
@@ -332,10 +333,7 @@ fn parse_peers_response(v: &Value) -> Result<Vec<XrpldPeer>, String> {
             .get("inbound")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let uptime_secs = item
-            .get("uptime")
-            .and_then(Value::as_f64)
-            .map(|x| x as f32);
+        let uptime_secs = item.get("uptime").and_then(Value::as_f64).map(|x| x as f32);
         let insane = item
             .get("sanity")
             .and_then(Value::as_str)
@@ -372,8 +370,8 @@ fn parse_peers_response(v: &Value) -> Result<Vec<XrpldPeer>, String> {
 
 fn rpc_call(host: &str, port: u16, body: &Value) -> Result<Value, String> {
     let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect((host, port))
-        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    let mut stream =
+        TcpStream::connect((host, port)).map_err(|e| format!("connect {host}:{port}: {e}"))?;
     let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
 
@@ -489,7 +487,9 @@ fn run_tick(cfg: &Config, state: &mut SidecarState) -> Result<(), String> {
         outcome.scored,
         outcome.promoted.len(),
         outcome.redial.len(),
-        outcome.evict.map_or_else(|| "none".into(), |(a, _, _)| a.to_string())
+        outcome
+            .evict
+            .map_or_else(|| "none".into(), |(a, _, _)| a.to_string())
     );
 
     if !outcome.promoted.is_empty() {
@@ -635,7 +635,10 @@ mod tests {
         let mut state = SidecarState::new(Vec::new());
         let t0 = Instant::now();
         let out = state.evaluate(&peers, &[], t0);
-        assert!(!out.promoted.is_empty(), "should promote fast sane outbound peers");
+        assert!(
+            !out.promoted.is_empty(),
+            "should promote fast sane outbound peers"
+        );
         assert_eq!(out.evict.map(|(a, _, _)| a), Some(bad.addr));
 
         // Fixed IP protection blocks eviction even after cooldown.

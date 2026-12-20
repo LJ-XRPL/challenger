@@ -209,9 +209,7 @@ async fn handle_rippled_rpc_inner(
                                 read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await
                             {
                                 if let Some(result) = v.get("result") {
-                                    let is_err = result
-                                        .get("status")
-                                        .and_then(|s| s.as_str())
+                                    let is_err = result.get("status").and_then(|s| s.as_str())
                                         == Some("error");
                                     if !is_err && result.get("drops").is_some() {
                                         let mut res = result.clone();
@@ -322,14 +320,8 @@ async fn handle_rippled_rpc_inner(
             let is_historical = req.get("ledger_hash").is_some()
                 || req.get("ledger_index").is_some_and(|v| v.is_u64());
             if is_historical {
-                return proxy_rippled_rpc_inner(
-                    state,
-                    cmd,
-                    &req,
-                    &id,
-                    already_holds_hub_permit,
-                )
-                .await;
+                return proxy_rippled_rpc_inner(state, cmd, &req, &id, already_holds_hub_permit)
+                    .await;
             }
             let Some(account) = req.get("account").and_then(|a| a.as_str()) else {
                 return err("invalidParams", "missing 'account' field");
@@ -1618,19 +1610,19 @@ async fn proxy_rippled_rpc_inner(
                     .and_then(|v| v.as_u64())
                     .and_then(|n| u32::try_from(n).ok());
                 let mut hub_saturated = false;
-                let hub_permit = if already_holds_hub_permit || state.config.rpc_fallbacks.is_empty()
-                {
-                    None
-                } else {
-                    match state.hub_rpc_sem.try_acquire() {
-                        Ok(p) => Some(p),
-                        Err(_) => {
-                            hub_saturated = true;
-                            state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-                            None
+                let hub_permit =
+                    if already_holds_hub_permit || state.config.rpc_fallbacks.is_empty() {
+                        None
+                    } else {
+                        match state.hub_rpc_sem.try_acquire() {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                hub_saturated = true;
+                                state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                                None
+                            }
                         }
-                    }
-                };
+                    };
                 let hub_fut = async {
                     let _permit = hub_permit;
                     if hub_saturated {
@@ -2375,17 +2367,29 @@ mod tests {
     #[test]
     fn hub_read_cache_key_excludes_current_and_caps_length() {
         let mut p_current = serde_json::Map::new();
-        p_current.insert("account".to_owned(), serde_json::json!("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"));
+        p_current.insert(
+            "account".to_owned(),
+            serde_json::json!("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"),
+        );
         p_current.insert("ledger_index".to_owned(), serde_json::json!("current"));
-        assert_eq!(hub_read_cache_key("account_info", &p_current, 90_000_000), None);
+        assert_eq!(
+            hub_read_cache_key("account_info", &p_current, 90_000_000),
+            None
+        );
 
         let mut p_val = serde_json::Map::new();
-        p_val.insert("account".to_owned(), serde_json::json!("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"));
+        p_val.insert(
+            "account".to_owned(),
+            serde_json::json!("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"),
+        );
         p_val.insert("ledger_index".to_owned(), serde_json::json!("validated"));
         assert!(hub_read_cache_key("account_info", &p_val, 90_000_000).is_some());
 
         let mut p_giant = serde_json::Map::new();
         p_giant.insert("junk".to_owned(), serde_json::json!("A".repeat(600)));
-        assert_eq!(hub_read_cache_key("account_info", &p_giant, 90_000_000), None);
+        assert_eq!(
+            hub_read_cache_key("account_info", &p_giant, 90_000_000),
+            None
+        );
     }
 }

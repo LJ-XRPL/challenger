@@ -17,9 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::error::ValidatorError;
-use xrpl_tui_arcade::{
-    ArcadeState, ArcadeTheme, NodeHud, parse_key as parse_arcade_key,
-};
+use xrpl_tui_arcade::{parse_key as parse_arcade_key, ArcadeState, ArcadeTheme, NodeHud};
 
 // ---------------------------------------------------------------------------
 // ANSI Truecolor Palette & Live Color Themes
@@ -1337,15 +1335,22 @@ async fn fetch_latest_main_sha(repo: &str) -> Result<String, String> {
     parse_github_sha_response(&body).ok_or_else(|| "invalid SHA from GitHub API".to_owned())
 }
 
-async fn execute_boundary_upgrade(rpc_url: &str, upgrade_cmd: Option<&str>) -> Result<(), ValidatorError> {
+async fn execute_boundary_upgrade(
+    rpc_url: &str,
+    upgrade_cmd: Option<&str>,
+) -> Result<(), ValidatorError> {
     println!("Challenger TUI upgrade triggered (local={LOCAL_GIT_SHA}).");
-    if let Ok(res) = crate::ops::json_rpc_call(rpc_url, "ledger_closed", serde_json::json!({})).await {
+    if let Ok(res) =
+        crate::ops::json_rpc_call(rpc_url, "ledger_closed", serde_json::json!({})).await
+    {
         let start_seq = res["ledger_index"].as_u64().unwrap_or(0);
         if start_seq > 0 {
             println!("Waiting for clean ledger close boundary after #{start_seq}...");
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Ok(next) = crate::ops::json_rpc_call(rpc_url, "ledger_closed", serde_json::json!({})).await {
+                if let Ok(next) =
+                    crate::ops::json_rpc_call(rpc_url, "ledger_closed", serde_json::json!({})).await
+                {
                     let seq = next["ledger_index"].as_u64().unwrap_or(0);
                     if seq > start_seq {
                         println!("Clean ledger close boundary reached at #{seq}.");
@@ -2154,21 +2159,19 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
         if let Some(ref mut arc) = arcade {
             arc.tick(Instant::now());
 
-            let render_arcade_frame = |arc: &ArcadeState,
-                                       nodes: &[NodeState],
-                                       active_idx: usize,
-                                       theme: TuiTheme| {
-                let (cols, rows) = query_terminal_size();
-                let hud = build_arcade_hud(
-                    nodes.get(active_idx).or_else(|| nodes.first()),
-                    nodes.len() > 1,
-                );
-                let arcade_theme = to_arcade_theme(theme.palette());
-                let frame = arc.render(&hud, &arcade_theme, cols, rows);
-                let mut stdout = io::stdout().lock();
-                let _ = stdout.write_all(frame.as_bytes());
-                let _ = stdout.flush();
-            };
+            let render_arcade_frame =
+                |arc: &ArcadeState, nodes: &[NodeState], active_idx: usize, theme: TuiTheme| {
+                    let (cols, rows) = query_terminal_size();
+                    let hud = build_arcade_hud(
+                        nodes.get(active_idx).or_else(|| nodes.first()),
+                        nodes.len() > 1,
+                    );
+                    let arcade_theme = to_arcade_theme(theme.palette());
+                    let frame = arc.render(&hud, &arcade_theme, cols, rows);
+                    let mut stdout = io::stdout().lock();
+                    let _ = stdout.write_all(frame.as_bytes());
+                    let _ = stdout.flush();
+                };
 
             render_arcade_frame(arc, &nodes, active_idx, view.theme);
             need_redraw = false;
@@ -2313,8 +2316,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                                 ));
                             } else {
                                 view.update_status = UpdateStatus::Checking;
-                                view.toast =
-                                    Some("Checking GitHub main for updates...".to_owned());
+                                view.toast = Some("Checking GitHub main for updates...".to_owned());
                                 update_notify.notify_one();
                             }
                             need_redraw = true;
@@ -3833,7 +3835,9 @@ fn render_mesh_fleet_summary_line(
 
     let total = relays.len();
     let live = relays.iter().filter(|r| r.healthy).count();
-    let total_clients: u64 = relays.iter().fold(0u64, |acc, r| acc.saturating_add(r.clients));
+    let total_clients: u64 = relays
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.clients));
     let total_hedged: u64 = relays
         .iter()
         .fold(0u64, |acc, r| acc.saturating_add(r.proof_hedged));
@@ -3850,7 +3854,10 @@ fn render_mesh_fleet_summary_line(
         palette.danger
     };
     let stale_badge = if stale.is_some() {
-        format!(" {}·{RESET} {BOLD}{}⚠ STALE{RESET}", palette.muted, palette.warn)
+        format!(
+            " {}·{RESET} {BOLD}{}⚠ STALE{RESET}",
+            palette.muted, palette.warn
+        )
     } else {
         String::new()
     };
@@ -3901,7 +3908,9 @@ fn render_mesh_fleet_card(
 
     let total = relays.len();
     let live = relays.iter().filter(|r| r.healthy).count();
-    let total_clients: u64 = relays.iter().fold(0u64, |acc, r| acc.saturating_add(r.clients));
+    let total_clients: u64 = relays
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.clients));
     let total_proofs: u64 = relays
         .iter()
         .fold(0u64, |acc, r| acc.saturating_add(r.proofs_served));
@@ -4253,13 +4262,19 @@ fn render_bottom_bar(
     };
     let upgrade_hint_compact = match &view.update_status {
         UpdateStatus::Available { remote_sha, .. } => {
-            format!("{BOLD}{}U{RESET}{} update {remote_sha} · {RESET}", palette.warn, palette.warn)
+            format!(
+                "{BOLD}{}U{RESET}{} update {remote_sha} · {RESET}",
+                palette.warn, palette.warn
+            )
         }
         _ => String::new(),
     };
     let upgrade_hint_wide = match &view.update_status {
         UpdateStatus::Available { remote_sha, .. } => {
-            format!("{BOLD}{}U{RESET}{} update {remote_sha} · {RESET}", palette.warn, palette.warn)
+            format!(
+                "{BOLD}{}U{RESET}{} update {remote_sha} · {RESET}",
+                palette.warn, palette.warn
+            )
         }
         _ => format!("{BOLD}{b}U{RESET}{m} upgrade · {RESET}"),
     };
@@ -4786,7 +4801,7 @@ fn format_commas(n: u64) -> String {
     let len = s.len();
     let mut out = String::with_capacity(len + len / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -5905,11 +5920,9 @@ mod tests {
         let def = TuiArgs::parse_from(Vec::<String>::new()).unwrap();
         assert_eq!(def.mesh_manifest, DEFAULT_MESH_MANIFEST_URL);
 
-        let custom = TuiArgs::parse_from([
-            "--mesh-manifest",
-            "https://mesh.example.org/network.json",
-        ])
-        .unwrap();
+        let custom =
+            TuiArgs::parse_from(["--mesh-manifest", "https://mesh.example.org/network.json"])
+                .unwrap();
         assert_eq!(
             custom.mesh_manifest,
             "https://mesh.example.org/network.json"
@@ -5917,10 +5930,7 @@ mod tests {
 
         let eq_flag =
             TuiArgs::parse_from(["--mesh-manifest=http://127.0.0.1:8090/network.json"]).unwrap();
-        assert_eq!(
-            eq_flag.mesh_manifest,
-            "http://127.0.0.1:8090/network.json"
-        );
+        assert_eq!(eq_flag.mesh_manifest, "http://127.0.0.1:8090/network.json");
 
         assert!(TuiArgs::parse_from(["--mesh-manifest"]).is_err());
         assert!(TuiArgs::parse_from(["--mesh-manifest", "not-a-url"]).is_err());
@@ -6909,7 +6919,10 @@ mod tests {
         let Some(MeshStaleness::PollFailed(clean)) = mesh_staleness(&raw_st, 1_000) else {
             panic!("expected PollFailed");
         };
-        assert!(!clean.contains('\x1b') && !clean.contains('\n'), "{clean:?}");
+        assert!(
+            !clean.contains('\x1b') && !clean.contains('\n'),
+            "{clean:?}"
+        );
 
         // Overlong error strings are capped.
         st.record_err("e".repeat(MESH_ERROR_MAX_CHARS + 50));
@@ -6974,10 +6987,7 @@ mod tests {
             ..RelayNodeTelemetry::default()
         };
         assert_eq!(maxed.cache_hit_pct(), Some(100));
-        assert_eq!(
-            mesh_aggregate_cache_pct(&[maxed.clone(), maxed]),
-            Some(100)
-        );
+        assert_eq!(mesh_aggregate_cache_pct(&[maxed.clone(), maxed]), Some(100));
     }
 
     #[test]

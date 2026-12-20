@@ -3293,10 +3293,7 @@ fn amm_withdraw_limit_lp_token_rejects_full_burn_when_other_asset_nonzero() {
     let (gw_pk, gw_sk, gw) = keypair(81);
     let (alice_pk, alice_sk, alice) = keypair(82);
     let usd = Currency::from_iso("USD").unwrap();
-    let mut view = setup_ledger(
-        &[(gw, 1000 * XRP, 1), (alice, 5000 * XRP, 1)],
-        amm_rules(),
-    );
+    let mut view = setup_ledger(&[(gw, 1000 * XRP, 1), (alice, 5000 * XRP, 1)], amm_rules());
     set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
     trust_and_fund(
         &mut view, alice, &alice_pk, &alice_sk, 1, gw, &gw_pk, &gw_sk, 2, usd, 10_000_000, 100_000,
@@ -3332,15 +3329,23 @@ fn amm_withdraw_limit_lp_token_rejects_full_burn_when_other_asset_nonzero() {
     // With tfee=0, bal=10_000 USD, LPT=1_000_000, EPrice=100 LP/USD yields tok_calc == lpt_bal (100% burn).
     // Because Asset 1 (100 XRP) is still non-zero, tfLimitLPToken must return tecAMM_BALANCE
     // and preserve both the AMM and its pool balances.
-    let mut wd = base_tx(TransactionType::AMMWithdraw, alice, next_seq(&view, &alice), 10);
+    let mut wd = base_tx(
+        TransactionType::AMMWithdraw,
+        alice,
+        next_seq(&view, &alice),
+        10,
+    );
     wd.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LIMIT_LP_TOKEN)
         .unwrap();
     wd.set_issue(sf::ASSET, Issue::Xrp).unwrap();
     wd.set_issue(sf::ASSET2, usd_issue).unwrap();
     wd.set_amount(sf::AMOUNT, STAmount::iou(1, 0, usd, gw).unwrap())
         .unwrap();
-    wd.set_amount(sf::E_PRICE, STAmount::iou(100, 0, lp_cur, amm_acct).unwrap())
-        .unwrap();
+    wd.set_amount(
+        sf::E_PRICE,
+        STAmount::iou(100, 0, lp_cur, amm_acct).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         apply(&mut view, &sign_tx(wd, &alice_pk, &alice_sk)).ter,
         TER::TecAmmBalance

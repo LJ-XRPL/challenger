@@ -667,8 +667,7 @@ impl FlatState {
         seqs.iter()
             .map(|&seq| {
                 let v = self.version(seq)?;
-                let (arena, segments) =
-                    shared.get_or_insert_with(|| self.snapshot_components());
+                let (arena, segments) = shared.get_or_insert_with(|| self.snapshot_components());
                 Some(Arc::new(StateSnapshot {
                     seq: v.seq,
                     root: v.root,
@@ -2024,7 +2023,9 @@ impl FlatState {
             &self
                 .cfg
                 .dir
-                .join(crate::checkpoint::state_checkpoint_tmp_name(self.compaction_gen)),
+                .join(crate::checkpoint::state_checkpoint_tmp_name(
+                    self.compaction_gen,
+                )),
         );
         for id in self.log.ids() {
             self.log.remove_segment(id)?;
@@ -2770,7 +2771,10 @@ mod tests {
 
         // Bad header root must roll back cleanly without advancing latest_seq.
         let bad = st.apply_ledger_with_header(2, &changes, |_| make_header(2, [0xFF; 32]));
-        assert!(matches!(bad, Err(FlatStateError::RootMismatch { seq: 2, .. })));
+        assert!(matches!(
+            bad,
+            Err(FlatStateError::RootMismatch { seq: 2, .. })
+        ));
         assert_eq!(st.latest_seq(), 1);
         assert_eq!(st.get(&k1).unwrap().as_deref(), Some(&[0xAA; 32][..]));
         assert_eq!(st.get(&k2).unwrap(), None);
@@ -2833,10 +2837,8 @@ mod tests {
 
     #[test]
     fn checkpoint_guarded_during_inflight_compaction_and_reseed_isolated() {
-        let dir = std::env::temp_dir().join(format!(
-            "bonneville-h9-inflight-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("bonneville-h9-inflight-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut cfg = FlatStateConfig::new(&dir);
         cfg.sync = SyncMode::Never;
@@ -2889,7 +2891,9 @@ mod tests {
         st.checkpoint().unwrap();
         assert!(dir.join(CHECKPOINT_FILE).exists());
         assert!(!dir
-            .join(crate::checkpoint::state_checkpoint_tmp_name(st.compaction_generation()))
+            .join(crate::checkpoint::state_checkpoint_tmp_name(
+                st.compaction_generation()
+            ))
             .exists());
         drop(st);
 

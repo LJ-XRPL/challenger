@@ -23,15 +23,15 @@ const LB_BASE_URL: &str = "https://challenger.lukejudges.com";
 const MAX_LB_RESPONSE_BYTES: usize = 512 * 1024;
 
 const ADJS: &[&str] = &[
-    "Quorum", "Merkle", "ShaMap", "Ledger", "Apex", "Turbo", "Salt", "Zero",
-    "Pulse", "Beacon", "Proof", "Delta", "Vortex", "Vector", "Prism", "Cipher",
-    "Flux", "Orbit", "Nova", "Cobalt", "Nitro", "Mach", "Kinetic", "Verify",
+    "Quorum", "Merkle", "ShaMap", "Ledger", "Apex", "Turbo", "Salt", "Zero", "Pulse", "Beacon",
+    "Proof", "Delta", "Vortex", "Vector", "Prism", "Cipher", "Flux", "Orbit", "Nova", "Cobalt",
+    "Nitro", "Mach", "Kinetic", "Verify",
 ];
 
 const NOUNS: &[&str] = &[
-    "Falcon", "Kestrel", "Sentinel", "Racer", "Watch", "Node", "Runner", "Relay",
-    "Scout", "Spark", "Arrow", "Comet", "Anchor", "Forge", "Vanguard", "Pilot",
-    "Drifter", "Specter", "Striker", "Harrier", "Sabre", "Mirage", "Viper", "Hornet",
+    "Falcon", "Kestrel", "Sentinel", "Racer", "Watch", "Node", "Runner", "Relay", "Scout", "Spark",
+    "Arrow", "Comet", "Anchor", "Forge", "Vanguard", "Pilot", "Drifter", "Specter", "Striker",
+    "Harrier", "Sabre", "Mirage", "Viper", "Hornet",
 ];
 
 const PALETTE: &[(u8, u8, u8)] = &[
@@ -93,13 +93,22 @@ pub fn generate_callsign(seed: &str) -> String {
     let h1 = fnv1a(&format!("{seed}:adj")) as usize;
     let h2 = fnv1a(&format!("{seed}:noun")) as usize;
     let tag = seed.get(..2).unwrap_or("00").to_ascii_uppercase();
-    format!("{}-{}-{}", ADJS[h1 % ADJS.len()], NOUNS[h2 % NOUNS.len()], tag)
+    format!(
+        "{}-{}-{}",
+        ADJS[h1 % ADJS.len()],
+        NOUNS[h2 % NOUNS.len()],
+        tag
+    )
 }
 
 fn identity_path() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join(".challenger-light").join("identity.json"))
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".challenger-light")
+                .join("identity.json")
+        })
 }
 
 fn data_share_dir() -> Option<PathBuf> {
@@ -155,8 +164,7 @@ pub fn load_or_create_auth_token_at(path: &Path) -> String {
         }
     }
     let mut raw = [0u8; 32];
-    openssl::rand::rand_bytes(&mut raw)
-        .expect("CSPRNG failure generating light-client auth_token");
+    openssl::rand::rand_bytes(&mut raw).expect("CSPRNG failure generating light-client auth_token");
     let token = hex::encode(raw);
     write_secret_file(path, &token);
     token
@@ -241,7 +249,10 @@ pub async fn claim_pair_code_and_save(raw_code: &str) -> Result<NodeIdentity, St
     let body = json!({ "code": cleaned }).to_string();
     let v = https_json_request("POST", "/api/light/pair/claim", Some(&body)).await?;
     if v.get("ok").and_then(Value::as_bool) != Some(true) {
-        let msg = v.get("error").and_then(Value::as_str).unwrap_or("pair claim failed");
+        let msg = v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("pair claim failed");
         return Err(msg.to_owned());
     }
     let node_id = v
@@ -322,9 +333,7 @@ fn render_pfp_rows(node_id: &str) -> Vec<String> {
             let bit = (bits >> (row * 3 + mcol)) & 1;
             let alt = ((h1 >> (row * 3 + mcol)) & 1) == 1;
             if bit == 1 || (row == 2 && mcol == 2) {
-                let (r, g, b) = if row == 2 && mcol == 2 {
-                    c2
-                } else if alt {
+                let (r, g, b) = if (row == 2 && mcol == 2) || alt {
                     c2
                 } else {
                     c1
@@ -339,7 +348,11 @@ fn render_pfp_rows(node_id: &str) -> Vec<String> {
     rows
 }
 
-pub(crate) async fn https_json_request(method: &str, path: &str, body: Option<&str>) -> Result<Value, String> {
+pub(crate) async fn https_json_request(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Value, String> {
     let url = format!("{LB_BASE_URL}{path}");
     let headers: &[(&str, &str)] = if body.is_some() {
         &[
@@ -358,21 +371,15 @@ pub(crate) async fn https_json_request(method: &str, path: &str, body: Option<&s
         MAX_LB_RESPONSE_BYTES,
     )
     .await?;
-    if status < 200 || status >= 300 {
+    if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
     serde_json::from_str(&resp_body).map_err(|e| format!("json: {e}"))
 }
 
-pub fn compute_header_proof(
-    node_id: &str,
-    cur_seq: u32,
-    hash_hex: &str,
-    acct_hex: &str,
-) -> String {
-    let digest = openssl::sha::sha256(
-        format!("{node_id}:{cur_seq}:{hash_hex}:{acct_hex}").as_bytes(),
-    );
+pub fn compute_header_proof(node_id: &str, cur_seq: u32, hash_hex: &str, acct_hex: &str) -> String {
+    let digest =
+        openssl::sha::sha256(format!("{node_id}:{cur_seq}:{hash_hex}:{acct_hex}").as_bytes());
     hex::encode(digest)[..32].to_owned()
 }
 
@@ -431,15 +438,31 @@ pub fn spawn_leaderboard_loop(
                     Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
                         let mut s = snap.write().await;
                         s.rank = v.get("rank").and_then(Value::as_u64);
-                        s.tier = v.get("tier").and_then(Value::as_str).unwrap_or("Spark").to_owned();
-                        s.uptime_s = v.get("uptime_s").and_then(Value::as_u64).unwrap_or(s.uptime_s);
-                        s.streak_s = v.get("streak_s").and_then(Value::as_u64).unwrap_or(s.streak_s);
+                        s.tier = v
+                            .get("tier")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Spark")
+                            .to_owned();
+                        s.uptime_s = v
+                            .get("uptime_s")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(s.uptime_s);
+                        s.streak_s = v
+                            .get("streak_s")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(s.streak_s);
                         s.ledgers_verified = v
                             .get("ledgers_verified")
                             .and_then(Value::as_u64)
                             .unwrap_or(s.ledgers_verified);
-                        s.live_count = v.get("live_nodes").and_then(Value::as_u64).unwrap_or(s.live_count);
-                        s.total_count = v.get("total_nodes").and_then(Value::as_u64).unwrap_or(s.total_count);
+                        s.live_count = v
+                            .get("live_nodes")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(s.live_count);
+                        s.total_count = v
+                            .get("total_nodes")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(s.total_count);
                         s.last_error = None;
                     }
                     Ok(_) => {}
@@ -451,7 +474,10 @@ pub fn spawn_leaderboard_loop(
 
             if last_fetch.elapsed() >= Duration::from_secs(20) {
                 last_fetch = std::time::Instant::now();
-                let path = format!("/api/light/leaderboard?window=all&node_id={}", identity.node_id);
+                let path = format!(
+                    "/api/light/leaderboard?window=all&node_id={}",
+                    identity.node_id
+                );
                 match https_json_request("GET", &path, None).await {
                     Ok(v) => {
                         let mut s = snap.write().await;
@@ -464,10 +490,17 @@ pub fn spawn_leaderboard_loop(
                             .unwrap_or(0);
                         if let Some(me) = v.get("me").and_then(Value::as_object) {
                             s.rank = me.get("rank").and_then(Value::as_u64);
-                            s.tier = me.get("tier").and_then(Value::as_str).unwrap_or("Spark").to_owned();
+                            s.tier = me
+                                .get("tier")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Spark")
+                                .to_owned();
                             s.uptime_s = me.get("uptime_s").and_then(Value::as_u64).unwrap_or(0);
                             s.streak_s = me.get("streak_s").and_then(Value::as_u64).unwrap_or(0);
-                            s.ledgers_verified = me.get("ledgers_verified").and_then(Value::as_u64).unwrap_or(0);
+                            s.ledgers_verified = me
+                                .get("ledgers_verified")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
                         }
                         if let Some(arr) = v.get("entries").and_then(Value::as_array) {
                             s.entries = arr
@@ -482,12 +515,33 @@ pub fn spawn_leaderboard_loop(
                                         .unwrap_or("")
                                         .to_owned(),
                                     is_me: e.get("is_me").and_then(Value::as_bool).unwrap_or(false),
-                                    callsign: e.get("callsign").and_then(Value::as_str).unwrap_or("?").to_owned(),
-                                    tier: e.get("tier").and_then(Value::as_str).unwrap_or("Spark").to_owned(),
-                                    uptime_s: e.get("uptime_s").and_then(Value::as_u64).unwrap_or(0),
-                                    streak_s: e.get("streak_s").and_then(Value::as_u64).unwrap_or(0),
-                                    ledgers_verified: e.get("ledgers_verified").and_then(Value::as_u64).unwrap_or(0),
-                                    platform: e.get("platform").and_then(Value::as_str).unwrap_or("web").to_owned(),
+                                    callsign: e
+                                        .get("callsign")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("?")
+                                        .to_owned(),
+                                    tier: e
+                                        .get("tier")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Spark")
+                                        .to_owned(),
+                                    uptime_s: e
+                                        .get("uptime_s")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0),
+                                    streak_s: e
+                                        .get("streak_s")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0),
+                                    ledgers_verified: e
+                                        .get("ledgers_verified")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0),
+                                    platform: e
+                                        .get("platform")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("web")
+                                        .to_owned(),
                                     live: e.get("live").and_then(Value::as_bool).unwrap_or(false),
                                 })
                                 .collect();
@@ -810,7 +864,10 @@ fn parse_df_pk_bytes(df_out: &str) -> Option<(u64, u64)> {
     if total_kib == 0 {
         return None;
     }
-    Some((used_kib.saturating_mul(1024), total_kib.saturating_mul(1024)))
+    Some((
+        used_kib.saturating_mul(1024),
+        total_kib.saturating_mul(1024),
+    ))
 }
 
 fn sample_disk_df_bytes() -> (u64, u64) {
@@ -895,7 +952,9 @@ fn sample_macos_metrics(cores: usize) -> (f64, f64, u64, u64, u64, f64, u64) {
     } else {
         0
     };
-    (proc_cpu, host_cpu, rss_bytes, used_mem, total_mem, load_1m, 1)
+    (
+        proc_cpu, host_cpu, rss_bytes, used_mem, total_mem, load_1m, 1,
+    )
 }
 
 fn next_tier_progress(uptime_s: u64) -> (&'static str, f64, &'static str) {
@@ -1001,34 +1060,34 @@ impl TuiTheme {
     pub const fn palette(self) -> ThemePalette {
         match self {
             Self::PitwallEmerald => ThemePalette {
-                primary: "\x1b[38;2;46;232;152m",  // #2ee898 emerald
-                accent: "\x1b[38;2;56;189;248m",   // #38bdf8 sky cyan
-                warn: "\x1b[38;2;255;178;62m",     // #ffb23e amber
-                danger: "\x1b[38;2;255;82;64m",    // #ff5240 signal red
-                muted: "\x1b[38;2;156;148;138m",   // warm slate
-                border: "\x1b[38;2;74;70;65m",     // dim divider
-                bright: "\x1b[38;2;243;239;230m",  // salt ink
-                soft: "\x1b[38;2;203;213;225m",    // soft foreground
+                primary: "\x1b[38;2;46;232;152m", // #2ee898 emerald
+                accent: "\x1b[38;2;56;189;248m",  // #38bdf8 sky cyan
+                warn: "\x1b[38;2;255;178;62m",    // #ffb23e amber
+                danger: "\x1b[38;2;255;82;64m",   // #ff5240 signal red
+                muted: "\x1b[38;2;156;148;138m",  // warm slate
+                border: "\x1b[38;2;74;70;65m",    // dim divider
+                bright: "\x1b[38;2;243;239;230m", // salt ink
+                soft: "\x1b[38;2;203;213;225m",   // soft foreground
             },
             Self::AmberCrt => ThemePalette {
-                primary: "\x1b[38;2;255;176;0m",   // phosphor amber
-                accent: "\x1b[38;2;255;215;64m",   // bright gold
-                warn: "\x1b[38;2;255;238;88m",     // CRT yellow
-                danger: "\x1b[38;2;255;82;82m",    // CRT crimson
-                muted: "\x1b[38;2;168;124;50m",    // dim ochre
-                border: "\x1b[38;2;110;76;24m",    // dark ochre border
-                bright: "\x1b[38;2;255;243;196m",  // warm phosphor white
-                soft: "\x1b[38;2;245;208;122m",    // soft amber
+                primary: "\x1b[38;2;255;176;0m",  // phosphor amber
+                accent: "\x1b[38;2;255;215;64m",  // bright gold
+                warn: "\x1b[38;2;255;238;88m",    // CRT yellow
+                danger: "\x1b[38;2;255;82;82m",   // CRT crimson
+                muted: "\x1b[38;2;168;124;50m",   // dim ochre
+                border: "\x1b[38;2;110;76;24m",   // dark ochre border
+                bright: "\x1b[38;2;255;243;196m", // warm phosphor white
+                soft: "\x1b[38;2;245;208;122m",   // soft amber
             },
             Self::SynthwaveNeon => ThemePalette {
-                primary: "\x1b[38;2;244;63;212m",  // hot magenta
-                accent: "\x1b[38;2;34;211;238m",   // electric cyan
-                warn: "\x1b[38;2;250;204;21m",     // neon yellow
-                danger: "\x1b[38;2;251;113;133m",  // neon rose
-                muted: "\x1b[38;2;167;139;250m",   // lavender slate
-                border: "\x1b[38;2;109;40;217m",   // violet border
-                bright: "\x1b[38;2;248;250;252m",  // pure white
-                soft: "\x1b[38;2;196;241;249m",    // icy cyan
+                primary: "\x1b[38;2;244;63;212m", // hot magenta
+                accent: "\x1b[38;2;34;211;238m",  // electric cyan
+                warn: "\x1b[38;2;250;204;21m",    // neon yellow
+                danger: "\x1b[38;2;251;113;133m", // neon rose
+                muted: "\x1b[38;2;167;139;250m",  // lavender slate
+                border: "\x1b[38;2;109;40;217m",  // violet border
+                bright: "\x1b[38;2;248;250;252m", // pure white
+                soft: "\x1b[38;2;196;241;249m",   // icy cyan
             },
             Self::PaperProMono => ThemePalette {
                 primary: "\x1b[38;2;248;250;252m", // crisp bright white
@@ -1516,7 +1575,12 @@ fn format_mesh_relay_card(
     out
 }
 
-fn format_footer_line(pal: &ThemePalette, view: &TuiViewState, mesh_serving: bool, mesh_clients: usize) -> String {
+fn format_footer_line(
+    pal: &ThemePalette,
+    view: &TuiViewState,
+    mesh_serving: bool,
+    mesh_clients: usize,
+) -> String {
     let mut footer = format!(
         " {}g{} Arcade · {}r{} Relay · {}t{} Theme · {}s{} Stats · {}u{} UNL · {}n{} Peers · {}l{} Board · {}p{} Pause · {}?{} Help · {}q{} Quit",
         pal.accent, pal.muted,
@@ -1537,10 +1601,16 @@ fn format_footer_line(pal: &ThemePalette, view: &TuiViewState, mesh_serving: boo
         ));
     }
     if view.paused {
-        footer.push_str(&format!("  {}│{} {}{BOLD}PAUSED{RESET}", pal.border, RESET, pal.warn));
+        footer.push_str(&format!(
+            "  {}│{} {}{BOLD}PAUSED{RESET}",
+            pal.border, RESET, pal.warn
+        ));
     }
     if let Some(ref toast) = view.toast {
-        footer.push_str(&format!("  {}│{} {}{toast}{RESET}", pal.border, RESET, pal.accent));
+        footer.push_str(&format!(
+            "  {}│{} {}{toast}{RESET}",
+            pal.border, RESET, pal.accent
+        ));
     }
     footer.push_str(RESET);
     footer
@@ -1585,7 +1655,10 @@ async fn render_frame(
     let mesh_clients = mesh_snap.clients;
 
     let (tier_name, tier_prog, next_tier) = next_tier_progress(lb.uptime_s.max(session_up));
-    let rank_str = lb.rank.map(|r| format!("#{r}")).unwrap_or_else(|| "—".to_owned());
+    let rank_str = lb
+        .rank
+        .map(|r| format!("#{r}"))
+        .unwrap_or_else(|| "—".to_owned());
     let live_dot = if tip_seq > 0 {
         format!("{}● LIVE{RESET}", pal.primary)
     } else {
@@ -1711,7 +1784,10 @@ async fn render_frame(
                 ));
                 f.push_str(&format!(
                     "   {c_mut}PUBLIC URL:{r}    {c_ink}{}{r}  {c_mut}REGION:{r} {c_acc}{}{r}\n",
-                    mesh_snap.public_url.as_deref().unwrap_or("(local / unregistered)"),
+                    mesh_snap
+                        .public_url
+                        .as_deref()
+                        .unwrap_or("(local / unregistered)"),
                     mesh_snap.region.as_deref().unwrap_or("auto")
                 ));
                 f.push_str(&format!(
@@ -1727,9 +1803,7 @@ async fn render_frame(
                     mesh_snap.p50_ms,
                     mesh_snap.p95_ms
                 ));
-                f.push_str(&format!(
-                    "   {c_mut}HEARTBEAT:{r}     {hb_str}\n\n"
-                ));
+                f.push_str(&format!("   {c_mut}HEARTBEAT:{r}     {hb_str}\n\n"));
             } else {
                 f.push_str(&format!(
                     "   {c_mut}○ OFF — press {c_acc}[r]{r}{c_mut} to start relay on {c_ink}{}{r}{c_mut} & share bandwidth (or pass {c_acc}--join-mesh{r}{c_mut}).{r}\n\n",
@@ -1942,9 +2016,7 @@ fn render_leaderboard_table(
 
     if lb.entries.is_empty() {
         if let Some(err) = lb.last_error.as_deref() {
-            f.push_str(&format!(
-                " {c_warn}Leaderboard sync retrying ({err})…{r}\n"
-            ));
+            f.push_str(&format!(" {c_warn}Leaderboard sync retrying ({err})…{r}\n"));
         } else {
             f.push_str(&format!(
                 " {c_mut}Waiting for first leaderboard sync from challenger.lukejudges.com…{r}\n"

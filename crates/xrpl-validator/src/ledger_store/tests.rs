@@ -2153,7 +2153,7 @@ fn genesis_account_id_is_deterministic_and_canonical_root() {
         .try_get(Keylet::account(&first).key.as_bytes())
         .expect("lookup genesis account")
         .expect("genesis account root must exist");
-    let sle = STObject::from_bytes(&raw).expect("decode genesis account SLE");
+    let sle = STObject::from_bytes(raw).expect("decode genesis account SLE");
     assert_eq!(sle.get_account(&sf::ACCOUNT), Some(first));
     assert_eq!(
         sle.get_amount(&sf::BALANCE),

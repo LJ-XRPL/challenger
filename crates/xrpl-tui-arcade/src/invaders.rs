@@ -546,8 +546,7 @@ impl InvadersGame {
         lines.push(format!("{}┌{}┐{}", theme.border, "─".repeat(w), RESET));
 
         // Build character + color grid for clean 1-column rendering
-        let mut grid: Vec<Vec<(char, &'static str, bool)>> =
-            vec![vec![(' ', "", false); w]; h];
+        let mut grid: Vec<Vec<(char, &'static str, bool)>> = vec![vec![(' ', "", false); w]; h];
 
         // 1. Shields
         for (idx, &sx0) in SHIELD_XS.iter().enumerate() {
@@ -621,7 +620,10 @@ impl InvadersGame {
                 let text = if y == h / 2 - 1 {
                     center_plain("SYBIL BREACH", w)
                 } else if y == h / 2 {
-                    center_plain(&format!("FINAL SCORE: {} (WAVE {})", self.score, self.wave), w)
+                    center_plain(
+                        &format!("FINAL SCORE: {} (WAVE {})", self.score, self.wave),
+                        w,
+                    )
                 } else {
                     center_plain("Press [r] to restart", w)
                 };

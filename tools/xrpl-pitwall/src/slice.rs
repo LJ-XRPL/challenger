@@ -124,7 +124,10 @@ impl PitwallReplayer {
             self.cached_state.clear();
             HashMap::new()
         };
-        let cached_parent = self.cached_header.take().filter(|h| h.ledger_seq == parent_seq);
+        let cached_parent = self
+            .cached_header
+            .take()
+            .filter(|h| h.ledger_seq == parent_seq);
         let cached_am = ledger_state.get(&amendments_key).cloned();
         let cached_fee = ledger_state.get(&fees_key).cloned();
         let amendments_key_hex = hex::encode_upper(amendments_key.as_bytes());
@@ -632,8 +635,7 @@ impl PitwallReplayer {
                                     .await
                             }
                         };
-                        if let Ok(offers) = offers_res
-                        {
+                        if let Ok(offers) = offers_res {
                             let live_offers: Vec<_> = offers
                                 .into_iter()
                                 .filter(|(idx, _)| {
@@ -1002,7 +1004,11 @@ fn extract_book_hops(
 
     let mut hops: Vec<(serde_json::Value, serde_json::Value, Option<Hash256>)> = Vec::new();
     let mut push_hop = |a: &serde_json::Value, b: &serde_json::Value| {
-        if a != b && !hops.iter().any(|(x, y, d)| x == a && y == b && *d == domain_id) {
+        if a != b
+            && !hops
+                .iter()
+                .any(|(x, y, d)| x == a && y == b && *d == domain_id)
+        {
             hops.push((a.clone(), b.clone(), domain_id));
         }
     };

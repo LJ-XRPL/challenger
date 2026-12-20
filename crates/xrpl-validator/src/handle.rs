@@ -98,12 +98,8 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
 
     // Capture the validated tip snapshot and up to 64 recent snapshots in a single
     // Bonneville lock acquisition sharing one ArenaSnapshot.
-    let mut batch_entries: Vec<(u32, Hash256)> = recent_validated
-        .iter()
-        .rev()
-        .take(64)
-        .copied()
-        .collect();
+    let mut batch_entries: Vec<(u32, Hash256)> =
+        recent_validated.iter().rev().take(64).copied().collect();
     let tip_in_recent = batch_entries
         .first()
         .is_some_and(|&(s, h)| s == validated_seq && h == validated_hash);
