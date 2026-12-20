@@ -50,31 +50,19 @@ All 14 consensus-, crypto-, network-, storage-, and DeFi-critical kernels of Cha
 
 **Takeaway**: On byte-heavy kernels (`sha512_half`, Merkle proof verification, SHAMap prefix comparison), Rattle's O3 backend outperforms `rustc -O` by **1.18×–1.45×**. On tiny scalar functions, the ~10 ns C-ABI call overhead dominates vs `rustc` inlining, so those are better kept inlined via dual-compile `.rs` or batched over slices.
 
-### Building `challenger` (`xrpl-validator`) with `--features rattle-native`
+### Running `challenger` (`xrpl-validator`) with `--rattle-native`
 
-The main workspace exposes an opt-in `rattle-native` Cargo feature on `xrpl-validator`, `xrpl-light-core`, `xrpl-shamap`, and `xrpl-crypto` that routes prefixed `SHA-512Half` (`MIN\0`, `MLN\0`, `SND\0`, `LWR\0`) through `xrpl-ffi-rattle-bridge`:
+The main workspace exposes an opt-in `rattle-native` Cargo feature across `xrpl-crypto` (`sha512_half`, `base58_encode/decode`), `xrpl-codec` (`encode_vl`, `decode_vl`), `xrpl-consensus` (`round_close_time`, `eff_close_time`), `xrpl-shamap` (`shared_prefix_len`), `xrpl-light-core` (`verify_state_proof`, `verify_tx_proof`), and `xrpl-validator`:
 
 ```sh
-# 1. Build the native Rattle O3 artifacts into a private directory (x86-64 Linux with Bazel + Rattle)
+# One-click (x86-64 Linux): downloads the SHA-256-verified pre-joined experimental O3 binary
+# (on macOS/ARM64/other targets, builds --features rattle-native with portable rustc fallback):
+./scripts/one-click-validator.sh --mainnet --rattle-native
+
+# Or build from source on x86-64 Linux with Bazel + Rattle:
 export RATTLE_FFI_DIR="$(mktemp -d)"
 experimental/rattle/xrpl-ffi-rattle/tools/build-native.sh "$RATTLE_FFI_DIR"
-
-# 2. Build Challenger with --features rattle-native and join the Rattle O3 program
-cargo build --release -p xrpl-validator --features rattle-native
-experimental/rattle/xrpl-ffi-rattle/tools/join-challenger.sh \
-  target/release/challenger target/release/challenger-rattle
-
-# 3. Verify the joined binary reports the active native backend
-./target/release/challenger-rattle --version
-
-# Note: every x86-64 Linux executable linking `rattle-native` (including test binaries) must be
-# joined before execution; for `cargo test`, set:
-#   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/experimental/rattle/xrpl-ffi-rattle/rust-bridge/tools/rattle-run.sh"
-
-# Cross-compile builds (wasm32-wasip1, aarch64, macOS, iOS, Android) work with --features rattle-native
-# with no RATTLE_FFI_DIR required (automatic portable `rustc` fallback):
-cargo check -p xrpl-light-core --target wasm32-wasip1 --features rattle-native
-cargo check -p xrpl-light-core --target aarch64-unknown-linux-gnu --features rattle-native
+./scripts/one-click-validator.sh --mainnet --rattle-native
 ```
 
 See also the standalone `-O3` whole-program SHAMap Merkle proof & SHA-512-Half benchmark prototype in [`rattle-shamap/`](rattle-shamap/README.md) (`4.96 µs/proof`, ~201,500 verified proofs/sec on 1 core).

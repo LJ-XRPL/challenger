@@ -11,7 +11,13 @@ description = "Pure-Rust, zero-trust XRPL light-client verifier shared by WASM, 
 
 [features]
 default = []
-rattle-native = ["xrpl-crypto/rattle-native", "xrpl-shamap/rattle-native"]
+rattle-native = [
+    "xrpl-crypto/rattle-native",
+    "xrpl-codec/rattle-native",
+    "xrpl-shamap/rattle-native",
+    "dep:xrpl-ffi-rattle-bridge",
+    "xrpl-ffi-rattle-bridge/rattle-native",
+]
 
 [dependencies]
 base64 = "0.22"
@@ -22,6 +28,7 @@ thiserror.workspace = true
 xrpl-codec.workspace = true
 xrpl-crypto.workspace = true
 xrpl-shamap.workspace = true
+xrpl-ffi-rattle-bridge = { path = "../../experimental/rattle/xrpl-ffi-rattle/rust-bridge", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

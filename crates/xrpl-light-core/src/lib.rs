@@ -1801,7 +1801,50 @@ fn verify_shamap_path(
         .map_err(|e| LightError::Verification(format!("invalid SHAMap terminal node: {e}")))?
     {
         xrpl_shamap::DecodedNode::Inner { .. } => SHAMapProofOutcome::ExcludedEmptyBranch,
-        xrpl_shamap::DecodedNode::Leaf { key: found_key, .. } if found_key == *key => {
+        xrpl_shamap::DecodedNode::Leaf {
+            kind: found_kind,
+            key: found_key,
+            data,
+            ..
+        } if found_key == *key => {
+            #[cfg(feature = "rattle-native")]
+            if found_kind == kind
+                && path.len() >= 2
+                && path.len() <= 65
+                && matches!(
+                    kind,
+                    SHAMapKind::State | SHAMapKind::TransactionWithMeta
+                )
+            {
+                let mut framed = Vec::new();
+                let mut all_fit = true;
+                for node in &path[1..] {
+                    let Ok(node_len) = u16::try_from(node.len()) else {
+                        all_fit = false;
+                        break;
+                    };
+                    framed.extend_from_slice(&node_len.to_be_bytes());
+                    framed.extend_from_slice(node);
+                }
+                if all_fit {
+                    let verified = match kind {
+                        SHAMapKind::State => {
+                            xrpl_ffi_rattle_bridge::verify_state_proof(root, key, &data, &framed)
+                        }
+                        SHAMapKind::TransactionWithMeta => {
+                            xrpl_ffi_rattle_bridge::verify_tx_proof(root, key, &data, &framed)
+                        }
+                        SHAMapKind::TransactionNoMeta => unreachable!(),
+                    };
+                    verified.map_err(|e| {
+                        LightError::Verification(format!(
+                            "Rattle SHAMap Merkle proof verification failed: {e:?}"
+                        ))
+                    })?;
+                    return Ok(Some(data));
+                }
+            }
+            let _ = data;
             SHAMapProofOutcome::Included
         }
         xrpl_shamap::DecodedNode::Leaf { key: found_key, .. } => {

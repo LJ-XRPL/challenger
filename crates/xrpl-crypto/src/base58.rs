@@ -127,6 +127,16 @@ fn encode_base58_unchecked_bounds(token_type: TokenType, payload: &[u8]) -> Stri
     let checksum = double_sha256_checksum(&raw);
     raw.extend_from_slice(&checksum);
 
+    #[cfg(feature = "rattle-native")]
+    if token_type == TokenType::AccountId {
+        if let Ok(raw25) = <[u8; 25]>::try_from(raw.as_slice()) {
+            let (buf, count) = xrpl_ffi_rattle_bridge::base58_encode_address(&raw25);
+            // `base58_encode_address` is proved to emit only ASCII bytes in `XRPL_ALPHABET`.
+            return String::from_utf8(buf[..count].to_vec())
+                .expect("XRPL Base58 alphabet is pure ASCII");
+        }
+    }
+
     let leading_zeros = raw.iter().take_while(|&&b| b == 0).count();
 
     // ceil(len * log(256) / log(58)) <= len * 138 / 100 + 1
@@ -169,6 +179,23 @@ pub fn decode_base58_token(
     }
     if encoded.len() > MAX_ENCODED_LEN {
         return Err(CryptoError::InputTooLarge);
+    }
+
+    #[cfg(feature = "rattle-native")]
+    if expected_type == TokenType::AccountId {
+        if let Some(raw25) = xrpl_ffi_rattle_bridge::base58_decode_address(encoded.as_bytes()) {
+            let expected_checksum = double_sha256_checksum(&raw25[..21]);
+            if raw25[21..25] != expected_checksum {
+                return Err(CryptoError::InvalidBase58Checksum);
+            }
+            if raw25[0] != expected_type.as_u8() {
+                return Err(CryptoError::InvalidTokenPrefix {
+                    expected: expected_type.as_u8(),
+                    actual: raw25[0],
+                });
+            }
+            return Ok(raw25[1..21].to_vec());
+        }
     }
 
     let bytes = encoded.as_bytes();

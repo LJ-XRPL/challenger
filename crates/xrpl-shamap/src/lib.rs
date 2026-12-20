@@ -26,7 +26,8 @@ pub use node::{
     WIRE_TYPE_TRANSACTION_WITH_META,
 };
 pub use node_id::{
-    mask_id, select_branch, try_select_branch, SHAMapNodeID, BRANCH_FACTOR, MAX_DEPTH,
+    mask_id, select_branch, shared_prefix_len, try_select_branch, SHAMapNodeID, BRANCH_FACTOR,
+    MAX_DEPTH,
 };
 pub use proof::{verify_proof, verify_proof_extract, SHAMapProof, SHAMapProofOutcome};
 pub use sparse::SparseSHAMap;

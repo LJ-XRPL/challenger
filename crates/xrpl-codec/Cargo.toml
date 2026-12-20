@@ -12,6 +12,7 @@ description = "Canonical XRP Ledger binary codec: field IDs, serialized types, S
 [features]
 default = []
 pq = ["xrpl-crypto/pq"]
+rattle-native = ["xrpl-crypto/rattle-native", "dep:xrpl-ffi-rattle-bridge", "xrpl-ffi-rattle-bridge/rattle-native"]
 
 [dependencies]
 xrpl-crypto.workspace = true
@@ -19,6 +20,7 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+xrpl-ffi-rattle-bridge = { path = "../../experimental/rattle/xrpl-ffi-rattle/rust-bridge", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

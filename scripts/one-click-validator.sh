@@ -26,6 +26,11 @@ RELEASE_MODE=""
 NO_BUILD=0
 FORCE_INIT=0
 NO_TUI=0
+RATTLE_NATIVE=0
+RATTLE_RELEASE_TAG="${RATTLE_RELEASE_TAG:-experimental-rattle-v0.1.0}"
+RATTLE_RELEASE_BASE="${RATTLE_RELEASE_BASE:-https://github.com/LJ-XRPL/challenger/releases/download/${RATTLE_RELEASE_TAG}}"
+# Repo-pinned SHA-256 for the pre-joined x86-64 Linux experimental Rattle O3 binary.
+RATTLE_LINUX_X86_64_SHA256="${RATTLE_LINUX_X86_64_SHA256:-d51a8aeb417b58f9e916e47702db11cc26c0ecdc83f74f1441604f11e72c30ab}"
 
 usage() {
   cat <<EOF
@@ -52,6 +57,8 @@ Options:
   --release               Build release binary (default for mainnet/testnet/devnet)
   --debug                 Build debug binary (default for local)
   --no-build              Skip cargo build (use existing binary)
+  --rattle-native         Experimental: run with Rattle-verified kernels (downloads pre-joined
+                          x86-64 Linux O3 binary if RATTLE_FFI_DIR is unset; portable rustc fallback elsewhere)
   --no-tui                Disable interactive terminal TUI (print URLs and wait)
   -f, --force             Re-initialize xrpld.cfg and fresh state
   -h, --help              Show this help and exit
@@ -177,6 +184,10 @@ while [[ $# -gt 0 ]]; do
       NO_BUILD=1
       shift
       ;;
+    --rattle-native|--rattle)
+      RATTLE_NATIVE=1
+      shift
+      ;;
     --no-tui)
       NO_TUI=1
       shift
@@ -237,6 +248,59 @@ fi
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 BIN_PATH="${TARGET_DIR}/${PROFILE_DIR}/challenger"
 
+if [[ "${RATTLE_NATIVE}" -eq 1 ]]; then
+  echo "WARNING: --rattle-native enables experimental Rattle-verified kernels (research-only)." >&2
+  HOST_OS="$(uname -s)"
+  HOST_ARCH="$(uname -m)"
+  if [[ "${HOST_OS}" == "Linux" && "${HOST_ARCH}" == "x86_64" ]]; then
+    BIN_PATH="${TARGET_DIR}/${PROFILE_DIR}/challenger-rattle"
+    if [[ "${NO_BUILD}" -eq 0 && -z "${RATTLE_FFI_DIR:-}" ]]; then
+      if ! command -v curl >/dev/null 2>&1; then
+        echo "Error: curl is required to download the pre-joined experimental rattle-native binary (or set RATTLE_FFI_DIR to build locally)." >&2
+        exit 1
+      fi
+      if ! command -v sha256sum >/dev/null 2>&1; then
+        echo "Error: sha256sum is required to verify the pre-joined experimental rattle-native binary." >&2
+        exit 1
+      fi
+      if ! [[ "${RATTLE_LINUX_X86_64_SHA256}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        echo "Error: RATTLE_LINUX_X86_64_SHA256 must be a 64-character hex SHA-256 digest." >&2
+        exit 1
+      fi
+      out_dir="${TARGET_DIR}/${PROFILE_DIR}"
+      if [[ -L "${TARGET_DIR}" || -L "${out_dir}" ]]; then
+        echo "Error: target directory must not be a symlink (${out_dir})." >&2
+        exit 1
+      fi
+      mkdir -p -- "${out_dir}"
+      if [[ ! -O "${out_dir}" ]]; then
+        echo "Error: target directory is not owned by the current user (${out_dir})." >&2
+        exit 1
+      fi
+      if [[ "$(stat -c '%a' -- "${out_dir}" 2>/dev/null || echo 777)" =~ [2367]$ ]]; then
+        echo "Error: target directory must not be world-writable (${out_dir})." >&2
+        exit 1
+      fi
+      stage="$(mktemp -d -- "${out_dir}/.rattle-dl.XXXXXX")"
+      trap 'rm -rf -- "${stage}"' EXIT
+      asset="challenger-rattle-linux-x86_64"
+      echo "Downloading pre-joined experimental Rattle O3 binary (${RATTLE_RELEASE_TAG})..."
+      curl --proto '=https' --tlsv1.2 -fsSL "${RATTLE_RELEASE_BASE}/${asset}" -o "${stage}/${asset}"
+      printf '%s  %s\n' "${RATTLE_LINUX_X86_64_SHA256}" "${stage}/${asset}" | sha256sum -c -
+      chmod 0755 -- "${stage}/${asset}"
+      mv -fT -- "${stage}/${asset}" "${BIN_PATH}"
+      rm -rf -- "${stage}"
+      trap - EXIT
+      NO_BUILD=1
+    elif [[ "${NO_BUILD}" -eq 0 ]]; then
+      CARGO_FLAGS+=(--features rattle-native)
+    fi
+  else
+    echo "Non-x86_64-Linux host (${HOST_OS}/${HOST_ARCH}): building --features rattle-native with portable rustc fallback..."
+    CARGO_FLAGS+=(--features rattle-native)
+  fi
+fi
+
 if [[ "${NO_BUILD}" -eq 0 ]]; then
   if [[ -z "${CARGO_BIN}" && -f "${HOME}/.cargo/env" ]]; then
     # shellcheck source=/dev/null
@@ -263,6 +327,10 @@ if [[ "${NO_BUILD}" -eq 0 ]]; then
   fi
   echo "Building xrpl-validator (${PROFILE_DIR})..."
   "${CARGO_BIN}" build --manifest-path "${REPO_ROOT}/Cargo.toml" -p xrpl-validator ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
+  if [[ "${RATTLE_NATIVE}" -eq 1 && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+    "${REPO_ROOT}/experimental/rattle/xrpl-ffi-rattle/tools/join-challenger.sh" \
+      "${TARGET_DIR}/${PROFILE_DIR}/challenger" "${BIN_PATH}"
+  fi
 fi
 
 if [[ ! -x "${BIN_PATH}" ]]; then

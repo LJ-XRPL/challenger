@@ -16,21 +16,34 @@ pub const MAX_VL_LEN_EXTENDED: usize = 16_777_215;
 /// - `193..=12_480`: 2 bytes `[193 + ((len - 193) >> 8), (len - 193) & 0xFF]`
 /// - `12_481..=918_744`: 3 bytes `[241 + ((len - 12481) >> 16), ((len - 12481) >> 8) & 0xFF, (len - 12481) & 0xFF]`
 pub fn encode_vl_len(len: usize, out: &mut Vec<u8>) -> Result<(), CodecError> {
-    if len <= 192 {
-        out.push(len as u8);
-    } else if len <= 12_480 {
-        let adjusted = len - 193;
-        out.push(193 + (adjusted >> 8) as u8);
-        out.push((adjusted & 0xFF) as u8);
-    } else if len <= MAX_VL_LEN {
-        let adjusted = len - 12_481;
-        out.push(241 + (adjusted >> 16) as u8);
-        out.push(((adjusted >> 8) & 0xFF) as u8);
-        out.push((adjusted & 0xFF) as u8);
-    } else {
-        return Err(CodecError::VlLengthTooLarge(len));
+    #[cfg(feature = "rattle-native")]
+    {
+        return match xrpl_ffi_rattle_bridge::encode_vl(len) {
+            Some((buf, count)) => {
+                out.extend_from_slice(&buf[..count]);
+                Ok(())
+            }
+            None => Err(CodecError::VlLengthTooLarge(len)),
+        };
     }
-    Ok(())
+    #[cfg(not(feature = "rattle-native"))]
+    {
+        if len <= 192 {
+            out.push(len as u8);
+        } else if len <= 12_480 {
+            let adjusted = len - 193;
+            out.push(193 + (adjusted >> 8) as u8);
+            out.push((adjusted & 0xFF) as u8);
+        } else if len <= MAX_VL_LEN {
+            let adjusted = len - 12_481;
+            out.push(241 + (adjusted >> 16) as u8);
+            out.push(((adjusted >> 8) & 0xFF) as u8);
+            out.push((adjusted & 0xFF) as u8);
+        } else {
+            return Err(CodecError::VlLengthTooLarge(len));
+        }
+        Ok(())
+    }
 }
 
 /// Decodes a VL length prefix from `input`, advancing the slice past the prefix bytes.
@@ -38,32 +51,63 @@ pub fn encode_vl_len(len: usize, out: &mut Vec<u8>) -> Result<(), CodecError> {
 /// Rejects `0xFF` as an invalid prefix byte, decoded lengths exceeding `918_744`,
 /// and truncated inputs.
 pub fn decode_vl_len(input: &mut &[u8]) -> Result<usize, CodecError> {
-    let b0 = *input.first().ok_or(CodecError::UnexpectedEof)?;
-    if b0 <= 192 {
-        *input = &input[1..];
-        Ok(usize::from(b0))
-    } else if b0 <= 240 {
-        if input.len() < 2 {
-            return Err(CodecError::UnexpectedEof);
+    #[cfg(feature = "rattle-native")]
+    {
+        return match xrpl_ffi_rattle_bridge::decode_vl(input, 0) {
+            Ok((len, prefix_len)) => {
+                *input = &input[prefix_len..];
+                Ok(len)
+            }
+            Err(xrpl_ffi_rattle_bridge::VlError::UnexpectedEof) => Err(CodecError::UnexpectedEof),
+            Err(xrpl_ffi_rattle_bridge::VlError::InvalidVlLength) => {
+                Err(CodecError::InvalidVlLength)
+            }
+            Err(xrpl_ffi_rattle_bridge::VlError::VlLengthTooLarge) => {
+                // Preserve exact decoded length in the error payload and advance past the 3-byte prefix
+                // to match the non-Rattle path.
+                let b0 = input[0];
+                let b1 = input[1];
+                let b2 = input[2];
+                *input = &input[3..];
+                let len = 12_481
+                    + (usize::from(b0) - 241) * 65_536
+                    + usize::from(b1) * 256
+                    + usize::from(b2);
+                Err(CodecError::VlLengthTooLarge(len))
+            }
+        };
+    }
+    #[cfg(not(feature = "rattle-native"))]
+    {
+        let b0 = *input.first().ok_or(CodecError::UnexpectedEof)?;
+        if b0 <= 192 {
+            *input = &input[1..];
+            Ok(usize::from(b0))
+        } else if b0 <= 240 {
+            if input.len() < 2 {
+                return Err(CodecError::UnexpectedEof);
+            }
+            let b1 = input[1];
+            *input = &input[2..];
+            Ok(193 + (usize::from(b0) - 193) * 256 + usize::from(b1))
+        } else if b0 <= 254 {
+            if input.len() < 3 {
+                return Err(CodecError::UnexpectedEof);
+            }
+            let b1 = input[1];
+            let b2 = input[2];
+            *input = &input[3..];
+            let len = 12_481
+                + (usize::from(b0) - 241) * 65_536
+                + usize::from(b1) * 256
+                + usize::from(b2);
+            if len > MAX_VL_LEN {
+                return Err(CodecError::VlLengthTooLarge(len));
+            }
+            Ok(len)
+        } else {
+            Err(CodecError::InvalidVlLength)
         }
-        let b1 = input[1];
-        *input = &input[2..];
-        Ok(193 + (usize::from(b0) - 193) * 256 + usize::from(b1))
-    } else if b0 <= 254 {
-        if input.len() < 3 {
-            return Err(CodecError::UnexpectedEof);
-        }
-        let b1 = input[1];
-        let b2 = input[2];
-        *input = &input[3..];
-        let len =
-            12_481 + (usize::from(b0) - 241) * 65_536 + usize::from(b1) * 256 + usize::from(b2);
-        if len > MAX_VL_LEN {
-            return Err(CodecError::VlLengthTooLarge(len));
-        }
-        Ok(len)
-    } else {
-        Err(CodecError::InvalidVlLength)
     }
 }
 

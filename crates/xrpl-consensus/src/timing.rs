@@ -28,13 +28,20 @@ pub const DECREASE_LEDGER_TIME_RESOLUTION_EVERY: u32 = 1;
 /// Preserves `0` as the sentinel indicating close-time disagreement.
 #[must_use]
 pub fn round_close_time(close_time: u32, resolution: u8) -> u32 {
-    if close_time == 0 {
-        return 0;
+    #[cfg(feature = "rattle-native")]
+    {
+        xrpl_ffi_rattle_bridge::round_close_time(close_time, resolution)
     }
-    let res = u64::from(resolution.max(1));
-    let t = u64::from(close_time) + (res / 2);
-    let rounded = t - (t % res);
-    u32::try_from(rounded).unwrap_or(u32::MAX)
+    #[cfg(not(feature = "rattle-native"))]
+    {
+        if close_time == 0 {
+            return 0;
+        }
+        let res = u64::from(resolution.max(1));
+        let t = u64::from(close_time) + (res / 2);
+        let rounded = t - (t % res);
+        u32::try_from(rounded).unwrap_or(u32::MAX)
+    }
 }
 
 /// Computes the effective ledger close time (`rippled::effCloseTime`).
@@ -44,10 +51,17 @@ pub fn round_close_time(close_time: u32, resolution: u8) -> u32 {
 /// times are strictly monotonic.
 #[must_use]
 pub fn eff_close_time(close_time: u32, resolution: u8, parent_close_time: u32) -> u32 {
-    if close_time == 0 {
-        return 0;
+    #[cfg(feature = "rattle-native")]
+    {
+        xrpl_ffi_rattle_bridge::eff_close_time(close_time, resolution, parent_close_time)
     }
-    round_close_time(close_time, resolution).max(parent_close_time.saturating_add(1))
+    #[cfg(not(feature = "rattle-native"))]
+    {
+        if close_time == 0 {
+            return 0;
+        }
+        round_close_time(close_time, resolution).max(parent_close_time.saturating_add(1))
+    }
 }
 
 /// Computes the next ledger's close-time resolution (`rippled::getNextLedgerTimeResolution`).

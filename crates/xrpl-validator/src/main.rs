@@ -124,7 +124,7 @@ async fn main() -> ExitCode {
         let sha_backend = xrpl_crypto::sha512_backend();
         if sha_backend != "sha2" {
             println!(
-                "xrpl-validator {} (rattle-native: {sha_backend})",
+                "xrpl-validator {} (rattle-native: {sha_backend}; kernels: sha512_half, base58, vl, timing, shamap)",
                 env!("CARGO_PKG_VERSION"),
             );
         } else {
@@ -147,6 +147,7 @@ async fn main() -> ExitCode {
     if sha_backend != "sha2" {
         tracing::info!(
             backend = sha_backend,
+            kernels = "sha512_half,base58,vl,timing,shamap",
             "experimental rattle-native kernel backend enabled"
         );
     }

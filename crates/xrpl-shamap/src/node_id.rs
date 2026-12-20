@@ -169,6 +169,24 @@ pub const fn try_select_branch(depth: u8, key: &[u8; 32]) -> Result<u8, SHAMapEr
     Ok(select_branch(depth, key))
 }
 
+/// Returns the number of leading 4-bit nibbles shared by `a` and `b` (`0..=64`).
+#[must_use]
+pub fn shared_prefix_len(a: &[u8; 32], b: &[u8; 32]) -> usize {
+    #[cfg(feature = "rattle-native")]
+    {
+        xrpl_ffi_rattle_bridge::shamap_shared_prefix_len(a, b)
+    }
+    #[cfg(not(feature = "rattle-native"))]
+    {
+        for (i, (&ba, &bb)) in a.iter().zip(b.iter()).enumerate() {
+            if ba != bb {
+                return if (ba >> 4) == (bb >> 4) { i * 2 + 1 } else { i * 2 };
+            }
+        }
+        64
+    }
+}
+
 /// Masks `key` so that only the top `depth` (`0..=64`) nibbles are retained and all
 /// trailing nibbles are zeroed.
 #[must_use]

@@ -11,7 +11,7 @@ description = "XRP Ledger SHAMap: 16-way Merkle radix tree, copy-on-write snapsh
 
 [features]
 default = []
-rattle-native = ["xrpl-crypto/rattle-native"]
+rattle-native = ["xrpl-crypto/rattle-native", "dep:xrpl-ffi-rattle-bridge", "xrpl-ffi-rattle-bridge/rattle-native"]
 
 [dependencies]
 xrpl-crypto.workspace = true
@@ -19,6 +19,7 @@ hex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
+xrpl-ffi-rattle-bridge = { path = "../../experimental/rattle/xrpl-ffi-rattle/rust-bridge", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"
