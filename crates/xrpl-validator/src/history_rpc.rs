@@ -536,6 +536,14 @@ fn format_account_info(sle: &STObject, key: &Hash256) -> Result<(Value, Value), 
     Ok((acct_data, account_flags))
 }
 
+fn format_trustline_balance(amt: Option<STAmount>, is_low: bool) -> String {
+    match amt {
+        Some(a) if is_low => a.value_text(),
+        Some(a) => a.neg().value_text(),
+        None => "0".to_owned(),
+    }
+}
+
 fn format_ripple_state(
     sle: &STObject,
     account: AccountId,
@@ -564,19 +572,7 @@ fn format_ripple_state(
         return None;
     }
     let flags = sle.get_u32(&sf::FLAGS).unwrap_or(0);
-    let balance_str = match sle.get_amount(&sf::BALANCE) {
-        Some(amt) => {
-            let raw = amt.to_string();
-            if is_low || raw == "0" {
-                raw
-            } else if let Some(stripped) = raw.strip_prefix('-') {
-                stripped.to_owned()
-            } else {
-                format!("-{raw}")
-            }
-        }
-        None => "0".to_owned(),
-    };
+    let balance_str = format_trustline_balance(sle.get_amount(&sf::BALANCE), is_low);
     let (limit_field, peer_limit_field, qin_field, qout_field) = if is_low {
         (
             &sf::LOW_LIMIT,
@@ -594,10 +590,10 @@ fn format_ripple_state(
     };
     let limit_str = sle
         .get_amount(limit_field)
-        .map_or_else(|| "0".to_owned(), |a| a.to_string());
+        .map_or_else(|| "0".to_owned(), |a| a.value_text());
     let limit_peer_str = sle
         .get_amount(peer_limit_field)
-        .map_or_else(|| "0".to_owned(), |a| a.to_string());
+        .map_or_else(|| "0".to_owned(), |a| a.value_text());
     let no_ripple = (flags & if is_low { 0x0010_0000 } else { 0x0020_0000 }) != 0;
     let no_ripple_peer = (flags & if is_low { 0x0020_0000 } else { 0x0010_0000 }) != 0;
     let freeze = (flags & if is_low { 0x0040_0000 } else { 0x0080_0000 }) != 0;
@@ -756,25 +752,18 @@ fn fast_format_ripple_state(
     if peer_filter.is_some_and(|p| p != peer) {
         return Some(None);
     }
-    let balance_str = match balance {
-        Some(amt) => {
-            let raw_str = amt.to_string();
-            if is_low || raw_str == "0" {
-                raw_str
-            } else if let Some(stripped) = raw_str.strip_prefix('-') {
-                stripped.to_owned()
-            } else {
-                format!("-{raw_str}")
-            }
-        }
-        None => "0".to_owned(),
-    };
+    let balance_str = format_trustline_balance(balance, is_low);
     let (limit_str, limit_peer_str, qin, qout) = if is_low {
-        (low_lim.to_string(), high_lim.to_string(), low_qin, low_qout)
+        (
+            low_lim.value_text(),
+            high_lim.value_text(),
+            low_qin,
+            low_qout,
+        )
     } else {
         (
-            high_lim.to_string(),
-            low_lim.to_string(),
+            high_lim.value_text(),
+            low_lim.value_text(),
             high_qin,
             high_qout,
         )
@@ -4801,19 +4790,105 @@ mod tests {
         let raw = serialize(&rs).unwrap();
         let decoded = deserialize(&raw).unwrap();
 
+        let low_line = format_ripple_state(&decoded, low, None).unwrap();
+        let high_line = format_ripple_state(&decoded, high, None).unwrap();
+        assert_eq!(low_line["balance"], "123.45");
+        assert_eq!(low_line["limit"], "5000");
+        assert_eq!(low_line["limit_peer"], "2500");
+        assert_eq!(high_line["balance"], "-123.45");
+        assert_eq!(high_line["limit"], "2500");
+        assert_eq!(high_line["limit_peer"], "5000");
+
         assert_eq!(
             fast_format_ripple_state(&raw, low, None),
-            Some(format_ripple_state(&decoded, low, None))
+            Some(Some(low_line))
         );
         assert_eq!(
             fast_format_ripple_state(&raw, high, None),
-            Some(format_ripple_state(&decoded, high, None))
+            Some(Some(high_line))
         );
         assert_eq!(
             fast_format_ripple_state(&raw, low, Some(high)),
             Some(format_ripple_state(&decoded, low, Some(high)))
         );
         assert_eq!(fast_format_ripple_state(&raw, low, Some(other)), Some(None));
+
+        // Zero balance must format as "0" (never "-0" or "0/USD/...") from both perspectives.
+        let mut rs_zero = rs.clone();
+        rs_zero
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(0, 0, false, usd, AccountId(acct_one)).unwrap(),
+            )
+            .unwrap();
+        let raw_zero = serialize(&rs_zero).unwrap();
+        let decoded_zero = deserialize(&raw_zero).unwrap();
+        let zero_low = format_ripple_state(&decoded_zero, low, None).unwrap();
+        let zero_high = format_ripple_state(&decoded_zero, high, None).unwrap();
+        assert_eq!(zero_low["balance"], "0");
+        assert_eq!(zero_high["balance"], "0");
+        assert_eq!(
+            fast_format_ripple_state(&raw_zero, low, None),
+            Some(Some(zero_low))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw_zero, high, None),
+            Some(Some(zero_high))
+        );
+
+        // Negative stored balance flips sign cleanly for the high account.
+        let mut rs_neg = rs.clone();
+        rs_neg
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(12345, -2, true, usd, AccountId(acct_one)).unwrap(),
+            )
+            .unwrap();
+        let raw_neg = serialize(&rs_neg).unwrap();
+        let decoded_neg = deserialize(&raw_neg).unwrap();
+        let neg_low = format_ripple_state(&decoded_neg, low, None).unwrap();
+        let neg_high = format_ripple_state(&decoded_neg, high, None).unwrap();
+        assert_eq!(neg_low["balance"], "-123.45");
+        assert_eq!(neg_high["balance"], "123.45");
+        assert_eq!(
+            fast_format_ripple_state(&raw_neg, low, None),
+            Some(Some(neg_low))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw_neg, high, None),
+            Some(Some(neg_high))
+        );
+
+        // Extreme scientific-notation exponents and zero limits must format numerically.
+        let mut rs_sci = rs.clone();
+        rs_sci
+            .set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(0, 0, false, usd, low).unwrap(),
+            )
+            .unwrap();
+        rs_sci
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(1_000_000_000_000_000, -96, false, usd, AccountId(acct_one))
+                    .unwrap(),
+            )
+            .unwrap();
+        let raw_sci = serialize(&rs_sci).unwrap();
+        let decoded_sci = deserialize(&raw_sci).unwrap();
+        let sci_low = format_ripple_state(&decoded_sci, low, None).unwrap();
+        let sci_high = format_ripple_state(&decoded_sci, high, None).unwrap();
+        assert_eq!(sci_low["limit"], "0");
+        assert_eq!(sci_low["balance"], "1000000000000000e-96");
+        assert_eq!(sci_high["balance"], "-1000000000000000e-96");
+        assert_eq!(
+            fast_format_ripple_state(&raw_sci, low, None),
+            Some(Some(sci_low))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw_sci, high, None),
+            Some(Some(sci_high))
+        );
 
         // Non-RippleState entry must return Some(None) without fallback.
         let mut acct_root = STObject::new();
