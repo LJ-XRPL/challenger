@@ -21,6 +21,8 @@ All 9 consensus-, crypto-, storage-, and DeFi-critical kernels of Challenger (`x
 
 **Totals**: **9 proved crates** · **99+ unit tests** · **4.06M+ differential test cases (`0` mismatches)** · **106+ planted bugs rejected by the prover**.
 
+See also the standalone `-O3` whole-program SHAMap Merkle proof & SHA-512-Half benchmark prototype in [`rattle-shamap/`](rattle-shamap/README.md) (`4.96 µs/proof`, ~201,500 verified proofs/sec on 1 core).
+
 ---
 
 ## Dual-Compile Architecture (Multi-Platform Portability)

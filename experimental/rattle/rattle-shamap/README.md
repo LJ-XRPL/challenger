@@ -1,12 +1,12 @@
 # Experimental: XRPL SHAMap Merkle Proof Verifier in Rattle & AnTT
 
-> **Experimental R&D (`x86_64-linux` only):** This folder is a research proof-of-concept using Anthropic's [Rattle](https://github.com/anthropics/rattle) research-preview language and AnTT proof assistant. Challenger's production validator, relay, and light-client binaries remain **100% pure Rust** ([`crates/xrpl-shamap`](../../crates/xrpl-shamap)) across Linux, macOS (Apple Silicon & Intel), Windows, ARM64, RISC-V, and WASM.
+> **Experimental R&D (`x86_64-linux` only):** This folder is a research proof-of-concept using Anthropic's [Rattle](https://github.com/anthropics/rattle) research-preview language and AnTT proof assistant. Challenger's production validator, relay, and light-client binaries remain **100% pure Rust** ([`crates/xrpl-shamap`](../../../crates/xrpl-shamap)) across Linux, macOS (Apple Silicon & Intel), Windows, ARM64, RISC-V, and WASM.
 
 ## What This Proves
 
 In traditional formal verification (such as Lean 4 or TLA+), proofs cover a mathematical model rather than the compiled executable. Rattle lifts `requires` / `ensures` contracts into AnTT proof obligations over MIR, and its verified self-hosted `-O3` backend proves that lowering MIR to x86-64 Linux machine bytes preserves those semantics.
 
-This prototype ports Challenger's XRPL SHAMap Merkle proof verifier ([`crates/xrpl-shamap/src/proof.rs`](../../crates/xrpl-shamap/src/proof.rs)) and a zero-`unsafe` FIPS 180-4 SHA-512-Half implementation into Rattle, proving memory safety, panic freedom, bounds safety, and XRPL SHAMap proof invariants down to the emitted x86-64 binary.
+This prototype ports Challenger's XRPL SHAMap Merkle proof verifier ([`crates/xrpl-shamap/src/proof.rs`](../../../crates/xrpl-shamap/src/proof.rs)) and a zero-`unsafe` FIPS 180-4 SHA-512-Half implementation into Rattle, proving memory safety, panic freedom, bounds safety, and XRPL SHAMap proof invariants down to the emitted x86-64 binary.
 
 ## Layout
 

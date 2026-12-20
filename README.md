@@ -1,186 +1,32 @@
 # Challenger
 
-A Rust implementation of the XRP Ledger validator server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, the Bonneville flat-state engine, the Pitwall differential execution oracle, and the `challenger` validator binary that ties them together.
+![Challenger](docs/assets/challenger-hero.jpg)
 
-> **Status: public beta (not yet externally audited).**
-> Continuously verified in live operation: shadowing XRPL Mainnet (154k+ consecutive validated ledgers) with Pitwall differential replay, serving the 5-region global Mainnet Light Mesh (`wss://mesh.challenger.sh`, 131k+ RPC/s), and operating dedicated non-AWS Mainnet P2P mega-hubs (`hub.challenger.sh:51235`), alongside 136 E2E tests, 62 [`xrpl-pitwall`](tools/xrpl-pitwall/README.md) golden fixtures, and the **[`xrpl-formal`](crates/xrpl-formal/README.md)** formal verification suite (Kani symbolic proofs, TLA+ consensus models, and Miri UB checks). *(Note: Challenger Alphanet is currently paused in replacement of dedicated Mainnet hubs to strengthen the core network.)* See [SECURITY.md](SECURITY.md), [docs/STATUS.md](docs/STATUS.md), and [`challenger-example.cfg`](challenger-example.cfg).
+Challenger is a Rust implementation of the XRP Ledger validator, built against [`rippled`](https://github.com/XRPLF/rippled) as the reference. Run a node, verify balances and transaction finality on your phone, or replay a ledger and compare the results byte for byte.
 
-## Try it
+**Public beta** · No external security audit yet · [Security](SECURITY.md) · [Verification status](docs/STATUS.md)
 
-You only need `bash` and `curl` (the script automatically installs stable Rust via `rustup` if not present).
-
-```bash
-git clone https://github.com/LJ-XRPL/challenger
-cd challenger
-./scripts/one-click-validator.sh --mainnet --telemetry
-```
-
-That builds the validator, generates keys and config, starts it with the live terminal TUI, and serves its web dashboard at `http://127.0.0.1:5005/dashboard`. Pass `--mainnet`, `--testnet`, or `--devnet` (or `--network <name>`) to connect to a live XRPL network, or `--cluster 5` to spin up a five-node local TLS 1.3 mesh. Press `q` or `Ctrl-C` to stop cleanly.
-
-* **Opt-in Fleet Telemetry (`--telemetry`):** Off by default. When enabled, sends anonymous 60s performance beacons (OS/arch, CPU cores, `git_sha`, close/apply/persist ms, RSS/disk MB, tip lag, top stall handler — zero keys, zero IP storage, zero RPC queries) to the live timing sheet at **[challenger.lukejudges.com/fleet](https://challenger.lukejudges.com/fleet)**.
-
-Then talk to it:
-
-```bash
-curl -s http://127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}'
-```
-
-The HTTP port has no password. `submit`, `feature`, and `consensus_info` require the caller to be on the admin allowlist. Generated configs allow loopback only and bind the listener to loopback. Read the [security section](docs/OPERATING.md#security) before running this on a machine other people can reach.
-
-## Challenger Alphanet (Currently Paused — Reallocated to Mainnet Hubs)
-
-> **Status:** Challenger Alphanet (`NetworkID: 21339`) is currently paused in replacement of dedicated hubs on XRPL Mainnet (`hub.challenger.sh:51235`) to help strengthen the core network.
-
-Prior to pausing, Alphanet operated as a 5-city XRPL test network (4/5 BFT quorum) running **4 Challenger Rust validators** (Falkenstein, Helsinki, Ashburn, Hillsboro) alongside **1 C++ `rippled 3.3.0` parity validator** (Singapore) with bit-identical validated ledger hashes. Historical setup and observer instructions remain archived in [docs/ALPHANET.md](docs/ALPHANET.md).
-
-## Challenger Light — Zero-Trust XRPL on Your Phone or Laptop
-
-![Challenger Light](docs/assets/challenger-light-hero.jpg)
-
-Verify live **XRPL Mainnet** UNL manifests (`MNF\0`), validator signatures (`VAL\0`), live consensus proposals (`PRP\0`), 80% quorum, `LWR\0` ledger headers, and 16-way SHAMap Merkle proofs (`AccountRoot` & `tx` finality) locally with **zero database and zero trust in any server**—either as an **installable phone/tablet/desktop PWA** (295 KB of Rust compiled to WebAssembly, with multi-relay failover & anti-censorship broadcast fan-out), via the drop-in **`xrpl.js` adapter** ([`sdk/challenger-light-xrpl`](sdk/challenger-light-xrpl)), or as a **standalone laptop local JSON-RPC server (`127.0.0.1:5005`)** that peers directly with `rippled` hubs via 1-RTT `TMGetLedger(LiAsNode)` and supports on-device stateless proposing (`--stateless-propose`, zero third-party hub).
-
-```bash
-# Laptop / Desktop: install & run zero-trust local JSON-RPC on 127.0.0.1:5005 (no relay, no DB)
-cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
-challenger-light
-# Or enable on-device stateless proposing / 0-DB shadow validation (zero third-party hub):
-challenger-light --stateless-propose --stateless-verify
-# Or share bandwidth with the global mesh (wss://mesh.lukejudges.com/) directly from your light node:
-challenger-light --join-mesh --mesh-url https://relay.yourdomain.com
-curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'
-
-# Phone PWA + 1-Command Self-Hosted Relay (deploy/relay/)
-cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-relay
-xrpl-light-relay --network mainnet --listen 0.0.0.0:8080
-```
-
-Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, on-device `--stateless-propose` & `SparseSHAMap` witness verification, Live Consensus Observer (`PRP\0`), multi-relay failover, the 1-command [`deploy/relay/`](deploy/relay/README.md) bundle, the drop-in [`sdk/challenger-light-xrpl`](sdk/challenger-light-xrpl/README.md) package, and iOS/Android UniFFI bindings.
-
-## AI-Native XRPL Node (`challenger-mcp`)
-
-Connect **Claude.ai**, **Claude Desktop**, **ChatGPT Connectors / Custom GPTs**, **Claude Code**, or **Cursor** directly to XRPL Mainnet via Challenger's native `6.2 MB` Rust **Model Context Protocol (MCP `2025-03-26`)** server:
-
-* **Hosted MCP (zero install):** `https://challenger.lukejudges.com/mcp`
-* **OpenAPI 3.1 (ChatGPT Custom GPT Actions):** `https://challenger.lukejudges.com/openapi.json`
-* **Local stdio (`challenger-mcp`):**
-  ```bash
-  cargo install --git https://github.com/LJ-XRPL/challenger xrpl-mcp
-  challenger-mcp --stdio --rpc http://127.0.0.1:5005
-  ```
-* **31 AI-native tools + `setup_relay` agent runbook:** verified reads, Bonneville DeFi/NFT/pathfinding RPCs & zero-trust proofs (`xrpl_network_status`, `xrpl_account_summary`, `xrpl_account_history`, `xrpl_account_query`, `xrpl_orderbook`, `xrpl_path_find`, `xrpl_amm_info`, `xrpl_account_nfts`, `xrpl_nft_offers`, `xrpl_vault_info`, `xrpl_oracle_get`, `xrpl_explain_tx`, `xrpl_ledger`, `xrpl_ledger_entry`, `xrpl_verify_proof`), Challenger Lakehouse full-history reads (`xrpl_lakehouse_status`, `xrpl_lakehouse_ledger`), in-process & native XLS-69 RPC dry-run simulation (`xrpl_simulate_tx`), ephemeral live-Mainnet-fork sandboxes (`xrpl_sandbox_create` / `exec` / `inspect` / `drop`), key-free signing handoff & pre-flight validation (`xrpl_prepare_tx`, `xrpl_submit_preflight`), Challenger Pay (`xrpl_pay_resolve`, `xrpl_pay_directory`, `xrpl_pay_prepare`), and live Challenger Mesh, zero-port AI relay setup & validator telemetry (`xrpl_mesh_status`, `xrpl_mesh_relay_health`, `xrpl_mesh_join_guide`, `xrpl_validator_perf`). See **[docs/AI_MCP.md](docs/AI_MCP.md)** and [`deploy/mcp/`](deploy/mcp).
-
-## Matched 8-Core Benchmarks (Challenger vs `xrpld` vs `xahaud` vs `Clio`)
-
-Measured on an 8 vCPU AMD EPYC-Genoa host (`Linux 6.8.0`) with matched 8-thread configs (`JobQueue: Using 8 threads` on C++ nodes, `warning` log level) and a GIL-free 8-process async HTTP/1.1 keep-alive load generator (`account_info`, `ledger_data`, `book_offers`, `ledger_closed`, 0 errors):
-
-| Concurrency / Metric | **Challenger** (`bonneville`, 8t) | **`xrpld 3.4.1`** (`NuDB`, 8t) | **`xahaud`** (`NuDB`, 8t) | **`xahaud`** (`rwdb` RAM, 8t) | **Clio `2.8.0`** (`Cassandra 5.0`, 8t) |
-|---|---:|---:|---:|---:|---:|
-| **1 client** | **4,714 req/s** (`0.21 ms` p50) | 2,275 req/s (`0.43 ms`) | 2,311 req/s (`0.41 ms`) | 2,522 req/s (`0.38 ms`) | 1,415 req/s (`0.54 ms`) |
-| **8 clients** | **33,499 req/s** (`0.18 ms` p50) | 13,230 req/s (`0.53 ms`) | 14,934 req/s (`0.42 ms`) | 18,366 req/s (`0.35 ms`) | 4,943 req/s (`1.07 ms`) |
-| **32 clients** | **79,746 req/s** (`0.28 ms` p50) | 14,151 req/s (`2.07 ms`) | 20,283 req/s (`1.45 ms`) | 22,254 req/s (`1.31 ms`) | 8,175 req/s (`2.30 ms`) |
-| **64 clients** | **109,799 req/s** (`0.42 ms` p50 / `1.47 ms` p99) | 13,739 req/s (`4.20 ms`) | 22,835 req/s (`2.48 ms`) | 23,580 req/s (`2.43 ms`) | 8,602 req/s (`3.72 ms`) |
-| **Peak RSS** | **25.2 MB** | 145.8 MB | ~298 MB | ~300 MB | 1,548 MB (total stack) |
-
-Full timing details: [challenger.lukejudges.com/benchmarks](https://challenger.lukejudges.com/benchmarks).
-
-## What is in the box
-
-| Crate | What it does |
-|---|---|
-| [`xrpl-crypto`](crates/xrpl-crypto) | SHA-512Half, hash prefixes, Base58Check, secp256k1 and Ed25519 keys and signatures |
-| [`xrpl-codec`](crates/xrpl-codec) | Canonical binary serialization, field registry, `STAmount` arithmetic, signing digests |
-| [`xrpl-shamap`](crates/xrpl-shamap) | The 16-way Merkle radix tree, snapshots, diffs, proofs, `SparseSHAMap` witness tree, ledger header hashing |
-| [`xrpl-nodestore`](crates/xrpl-nodestore) | Content-addressed object store (memory and append-only file) and ledger persistence |
-| [`xrpl-overlay`](crates/xrpl-overlay) | Peer framing, protobuf wire codec, `XRPL/2.2` and `XRPL/2.3` handshake, TLS 1.2/1.3 transport, peer manager |
-| [`xrpl-consensus`](crates/xrpl-consensus) | Consensus as a pure state machine: proposals, disputes, close time, validations |
-| [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 78 transaction types, invariant checks, the amendment table |
-| [`xrpl-validator`](crates/xrpl-validator) | The `challenger` node binary: config, ledger manager, sync, JSON-RPC, dashboard, `init` |
-| [`xrpl-bonneville`](crates/xrpl-bonneville) | State objects, written once. The node opens this for a new database |
-| [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution oracle & auto-minimized reproducer harness against `rippled` |
-| [`xrpl-light-core`](crates/xrpl-light-core) | Pure-Rust zero-trust verifier shared by WASM, laptop local RPC, and mobile UniFFI |
-| [`xrpl-light-relay`](crates/xrpl-light-relay) | Stateless, untrusted `XRPL/2.3` peer-to-WebSocket relay with hedged proof routing & edge `submit` pre-flight |
-| [`xrpl-light-client`](crates/xrpl-light-client) | `challenger-light` zero-trust local JSON-RPC (`127.0.0.1:5005`), `--join-mesh` relay serving, & `--stateless-propose` |
-| [`xrpl-tui-arcade`](crates/xrpl-tui-arcade) | Zero-dependency pure-Rust 24-bit ANSI TUI Arcade (`g` hotkey in `challenger tui` & `challenger-light`: Snake, Tetris, Breakout, Space Invaders) |
-| [`xrpl-light-wasm`](crates/xrpl-light-wasm) | 290 KB WebAssembly verifier + drop-in JS SDK (`light/challenger-light.js`) |
-| [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI Swift (iOS) and Kotlin (Android) bindings around `xrpl-light-core` |
-| [`xrpl-mcp`](crates/xrpl-mcp) | Native Rust MCP (`2025-03-26`) & OpenAPI 3.1 server with in-process simulation and Mainnet-fork sandboxes |
-| [`challenger-archive`](crates/challenger-archive) | **Challenger Lakehouse**: zero-trust full-history XRPL R2 packer (`CHALPACK v3`, `zstd` + dict, 20 KB HTTP Range reads, tx & account indexes) |
-| [`xrpl-formal`](crates/xrpl-formal) | **Formal Verification Suite**: Kani symbolic proofs (codec, consensus, SHAMap, fees, keylets), Lean 4 proofs ([45 theorems](crates/xrpl-formal/lean/README.md) across Consensus & TxEngine), TLA+ / TLC consensus models (4.58M+ states), and Miri UB verification ([`PROOFS.md`](crates/xrpl-formal/PROOFS.md)) |
-| [`experimental/rattle-shamap`](experimental/rattle-shamap/README.md) | **Experimental R&D (`x86_64-linux`):** XRPL SHAMap Merkle proof verifier & FIPS 180-4 SHA-512-Half proved down to x86-64 machine bytes in [Rattle](https://github.com/anthropics/rattle) & AnTT (`4.96 us/proof`, ~201.5k proofs/s single-core at `-O3`; production stays 100% pure Rust across Linux, macOS, and Windows) |
-
-```text
-                    xrpl-validator
-   ┌───────────┬──────────┴──┬──────────────┐
-nodestore   overlay      consensus      tx-engine
-   └───────────┴──────┬──────┴──────────────┘
-              codec       shamap
-                 └── crypto ──┘
-```
-
-The four middle crates do not depend on each other. In particular consensus knows nothing about transactions: it asks the validator to close a ledger and gets a header back. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) walks through the design, the life of a transaction, and the state machines.
-
-## What is verified vs. what is not there yet
-
-[docs/STATUS.md](docs/STATUS.md) is the single source of truth for verification scope and known gaps. In short:
-
-- **Offline reproducible verification:** Workspace unit & integration tests, `rippled` crypto/codec/SHAMap vectors, 136 black-box E2E tests (`e2e/run_e2e.py --tier all`), and the committed `xrpl-pitwall` golden fixture corpus (62 fixtures, 10 Mainnet) verified offline via `cargo run -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures`.
-- **Measured local throughput:** `29.5 ms` hot-path close (`33,921 TPS`) / `32.1 ms` with NodeStore persist (`31,202 TPS`) on 1,000 Ed25519 Payment transactions (8 vCPU AMD EPYC, bit-for-bit identical ledger/state/tx hashes).
-- **34 JSON-RPC methods + RFC 6455 WebSocket RPC server** (`ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `ledger`, `ledger_closed`, `ledger_current`, `ledger_data`, `ledger_entry`, `tx`, `transaction_entry`, `account_info`, `account_tx`, `account_objects`, `account_lines`, `account_offers`, `account_channels`, `account_currencies`, `account_nfts`, `book_offers`, `ripple_path_find`, `simulate`, `amm_info`, `vault_info`, `oracle_get`, `gateway_balances`, `deposit_authorized`, `noripple_check`, `nft_buy_offers`, `nft_sell_offers`, `submit`, `submit_multisigned`, `feature`, plus `GET /ws` with `subscribe` `ledgerClosed` events), real-time SSE telemetry (`GET /api/events`), interactive dashboard (`GET /dashboard`), and Prometheus metrics (`GET /metrics`). Streaming WebSocket `path_find` and server-side `sign` RPC are not implemented.
-- **Bonneville + FileNodeStore:** State objects go to `xrpl-bonneville`; the transaction tree uses the local append-only log (`nodes.log`). A `rippled` NuDB or RocksDB directory is not opened.
-- **Security:** Read/write timeouts and a 64-connection cap are enforced; no password on the HTTP port. Admin methods require the client IP to be on the allowlist (loopback-only by default; empty list denies all). No external security audit yet; see [SECURITY.md](SECURITY.md).
-
-## Verify it yourself
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked
-cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures
-cargo build --locked -p xrpl-validator
-python3 e2e/run_e2e.py --tier all --bin target/debug/challenger -v
-```
-
-The end-to-end suite drives the compiled binary only through its config file, HTTP port and peer port, using an independent Python implementation of the codec and crypto. It needs `python3` with the `cryptography` package. [docs/TESTING.md](docs/TESTING.md) explains what each layer covers and what is not tested.
-
-## Documentation
-
-| | |
-|---|---|
-| [Challenger Light](docs/LIGHT.md) | Trustless phone PWA (Rust/WASM), open-source relay, Docker & wire protocol |
-| [Operating guide](docs/OPERATING.md) | Build, run, the dashboard, restarts, troubleshooting, security |
-| [Configuration](docs/CONFIGURATION.md) | Every config section, CLI flag and environment variable |
-| [Pitwall](tools/xrpl-pitwall/README.md) | Differential execution oracle, lazy state-slicing, and offline golden corpus |
-| [HTTP and JSON-RPC](docs/API.md) | Methods, telemetry schema, Prometheus metrics |
-| [Architecture](docs/ARCHITECTURE.md) | Crates, data flow, state machines |
-| [Transactions](docs/TRANSACTIONS.md) | Every supported transaction type and ledger invariant |
-| [Testing](docs/TESTING.md) | Test layers, the end-to-end suite, how to add tests |
-| [Status](docs/STATUS.md) | What is implemented, verified, and missing |
-| [Challenger Lakehouse](crates/challenger-archive/README.md) | Random-access full-history R2 archive (`CHALPACK v3`) vs. `xrpla` ([blog deep dive](https://challenger.lukejudges.com/blog/challenger-lakehouse-vs-xrpla/)) |
-| [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | How to change it and how to report a vulnerability |
-
-Each crate's README is also its rustdoc front page: `cargo doc --workspace --no-deps --open`.
+[Contributors](#contributors) · [Get started](#how-to-get-started) · [What's in the box](#whats-in-the-box) · [Components](#component-breakdown) · [Verify](#verify-it-yourself) · [Docs](#documentation) · [Licence](#licence)
 
 ## Contributors
 
-Huge thanks to everyone contributing code, reviews, testing, and XRPL ecosystem feedback to Challenger:
-
 <table>
   <tr>
-    <td align="center" width="160">
+    <td align="center" width="33%" valign="top">
       <a href="https://github.com/naory">
         <img src="https://avatars.githubusercontent.com/u/651240?s=128&v=4" width="64" height="64" alt="@naory" /><br />
         <sub><b>@naory</b></sub>
       </a><br />
       <sub>Light <code>tx_set</code> RPC, Mesh Fleet TUI staleness &amp; identity, MCP sandbox Ed25519</sub>
     </td>
-    <td align="center" width="160">
+    <td align="center" width="33%" valign="top">
       <a href="https://github.com/BWCoast">
         <img src="https://avatars.githubusercontent.com/u/199845930?s=128&v=4" width="64" height="64" alt="@BWCoast" /><br />
         <sub><b>@BWCoast</b></sub>
       </a><br />
       <sub>Light-client TUI flicker fix, workspace <code>fmt</code> &amp; <code>clippy -D warnings</code> gate</sub>
     </td>
-    <td align="center" width="160">
+    <td align="center" width="33%" valign="top">
       <a href="https://github.com/FaGuoMa">
         <img src="https://avatars.githubusercontent.com/u/15962671?s=128&v=4" width="64" height="64" alt="@FaGuoMa" /><br />
         <sub><b>@FaGuoMa</b></sub>
@@ -189,21 +35,21 @@ Huge thanks to everyone contributing code, reviews, testing, and XRPL ecosystem 
     </td>
   </tr>
   <tr>
-    <td align="center" width="160">
+    <td align="center" width="33%" valign="top">
       <a href="https://github.com/maxthefrenchguy">
         <img src="https://avatars.githubusercontent.com/u/123536709?s=128&v=4" width="64" height="64" alt="@maxthefrenchguy" /><br />
         <sub><b>@maxthefrenchguy</b></sub>
       </a><br />
       <sub>Challenger Mesh community relay &amp; repo contributions</sub>
     </td>
-    <td align="center" width="160">
+    <td align="center" width="33%" valign="top">
       <a href="https://github.com/ajkagy">
         <img src="https://avatars.githubusercontent.com/u/6597970?s=128&v=4" width="64" height="64" alt="@ajkagy" /><br />
         <sub><b>Adam Kagy</b> (<code>@ajkagy</code>)</sub>
       </a><br />
       <sub>XRPL community testing, feedback &amp; ecosystem support</sub>
     </td>
-    <td align="center" width="160">
+    <td align="center" width="33%" valign="top">
       <a href="https://github.com/danielwwf">
         <img src="https://avatars.githubusercontent.com/u/30388756?s=128&v=4" width="64" height="64" alt="@danielwwf" /><br />
         <sub><b>Daniel Keller</b> (<code>@danielwwf</code>)</sub>
@@ -217,8 +63,377 @@ Huge thanks to everyone contributing code, reviews, testing, and XRPL ecosystem 
   <img src="https://contrib.rocks/image?repo=LJ-XRPL/challenger" alt="Challenger contributors" />
 </a>
 
-Want to contribute? See [CONTRIBUTING.md](CONTRIBUTING.md).
+[Join the contributors](CONTRIBUTING.md) to submit code, review changes, or share test results.
+
+## How to Get Started
+
+Clone once and run the examples from the repository root. Builds use stable Rust **1.89+**, a C toolchain, Make, and Perl for vendored OpenSSL. The Bash launcher can install stable Rust through `rustup` using `curl`.
+
+```bash
+git clone https://github.com/LJ-XRPL/challenger
+cd challenger
+```
+
+### Run the validator and Pitwall TUI
+
+```bash
+./scripts/one-click-validator.sh --mainnet
+```
+
+The launcher builds `challenger`, prepares the node configuration, starts a Mainnet observer, and opens the terminal dashboard. Visit `http://127.0.0.1:5005/dashboard` locally. Press **q** or **Ctrl-C** to stop. Use `--testnet`, `--devnet`, or `--network <name>` to change networks. For five local validators with generated keys and TLS 1.3, run `./scripts/one-click-validator.sh --cluster 5`.
+
+In a second terminal, query the node or attach another TUI to the Mainnet release build.
+
+```bash
+curl -s http://127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}'
+target/release/challenger tui --rpc http://127.0.0.1:5005
+```
+
+> **Keep RPC on loopback.** The HTTP listener has no password. Generated configs restrict access to loopback. The admin IP/CIDR allowlist gates `submit`, `submit_multisigned`, `feature`, and `consensus_info`. An empty list denies all. Read the [security guide](docs/OPERATING.md#security) before exposing the listener.
+
+**Fleet telemetry is opt-in.** Running `./scripts/one-click-validator.sh --mainnet --telemetry` sends anonymous performance reports every 60 seconds to the [Fleet timing sheet](https://challenger.lukejudges.com/fleet). Reports include OS, architecture, core count, Git SHA, close/apply/persist times, RSS, disk usage, tip lag, and the top stall handler. They exclude keys and RPC queries. Fleet does not store IP addresses.
+
+### Run Challenger Light or a Mesh relay
+
+Light and the validator both default to `127.0.0.1:5005`. Stop the validator first or give Light a different address with `--rpc 127.0.0.1:5006`.
+
+```bash
+cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
+challenger-light
+```
+
+Query Light from another terminal on its default port.
+
+```bash
+curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'
+```
+
+For a standalone relay, the following binds **all interfaces** on port 8080. See the [relay deployment guide](deploy/relay/README.md) for public HTTPS and WebSocket setup.
+
+```bash
+cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-relay
+xrpl-light-relay --network mainnet --listen 0.0.0.0:8080
+```
+
+### Start the MCP server
+
+With a node running on port 5005, use this command as the stdio entry point for your MCP client.
+
+```bash
+cargo install --git https://github.com/LJ-XRPL/challenger xrpl-mcp
+challenger-mcp --stdio --rpc http://127.0.0.1:5005
+```
+
+### Replay the offline fixtures
+
+Once Cargo dependencies are cached, this check needs no network, running node, or ledger database. The [full verification suite](#verify-it-yourself) also exercises local clusters.
+
+```bash
+cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures
+```
+
+## What's in the Box
+
+| Goal | Component | What you can check |
+|---|---|---|
+| Follow the network | Validator, consensus, TxEngine, Bonneville | Peer traffic, agreement, transaction results, and persisted ledger roots |
+| Verify a balance or payment | Light and Mesh | Signatures, quorum, ledger headers, and Merkle paths on the device |
+| Query history | Lakehouse | Archived ledgers, transactions, and account history using R2 byte ranges |
+| Try a sequence of transactions | MCP | Cumulative changes in a temporary Mainnet fork |
+| Investigate differences | Pitwall and formal verification | Byte-level replay, minimized fixtures, and specific protocol invariants |
+
+### What has been verified
+
+The [status report](docs/STATUS.md) distinguishes reproducible tests from live observations. The live figures below describe recorded runs.
+
+| Environment | Evidence |
+|---|---|
+| Clean checkout | Workspace tests and `rippled` crypto, codec, and SHAMap vectors. **136** E2E suite tests and **62** Pitwall fixtures, including **10** from Mainnet. |
+| Mainnet shadow node | **154,701+ consecutive validated ledgers**, 32 peers, 6.8+ days of uptime. Regional hubs in Europe, US East, and the Gulf followed signed validator lists and checked 80% quorum. Pitwall replayed **100,000+ transactions** byte for byte over multi-week monitoring. |
+| Five-region Mainnet Light Mesh | **131,000+ lightweight RPC/s** per relay path with zero errors across 4.1 million requests. Heavy RPCs sustained **3,420/s** and peaked at **4,500/s**. Cold-state replay succeeded **100,000/100,000** times. |
+| Testnet and Devnet | Two 200-second outbound probes against `xrpld-3.5.0-rc6` negotiated XRPL/2.3 over TLS 1.3. They decoded 1,614 and 4,415 messages respectively with zero decode errors. [Probe details and signature coverage](docs/STATUS.md#live-evidence) |
+| [Alphanet](docs/ALPHANET.md) · **paused** | Network ID `21339` ran four Rust validators in Falkenstein, Helsinki, Ashburn, and Hillsboro alongside C++ `rippled 3.3.0` in Singapore. Bidirectional TLS and 4/5 BFT quorum produced **100% state-hash parity** across payments, flag ledgers, and write bursts. Capacity moved to dedicated non-AWS Mainnet P2P hubs at `hub.challenger.sh:51235`. |
+
+**Open questions.** Shadowing leaves long-term Mainnet validator behavior, partitions, disputes, and extreme fee-queue congestion unverified. The repository includes selected fixtures only. Live peers negotiated TLS 1.3, so interoperability with `rippled` over TLS 1.2 remains open. The overlay rejects LZ4 frames. Amendment and RPC gaps are detailed below.
+
+### Measured performance
+
+**Local ledger close.** A release build on 8 AMD EPYC Genoa vCPUs processed 1,000 Ed25519 Payments. Ledger, state, and transaction hashes matched serial execution bit for bit.
+
+| Work included | Elapsed | Transactions/s |
+|---|---:|---:|
+| Close only | 29.48 ms | 33,921 |
+| Close and persist to NodeStore | 32.05 ms | 31,202 |
+
+**Matched RPC benchmark.** The [benchmark report](https://challenger.lukejudges.com/benchmarks) compares eight-thread configurations on an 8-vCPU AMD EPYC Genoa host running Linux 6.8.0. The C++ nodes used eight JobQueue threads and warning-level logging. Eight asynchronous load-generator processes avoided GIL contention and reused HTTP/1.1 connections for `account_info`, `ledger_data`, `book_offers`, and `ledger_closed`. The run recorded zero errors.
+
+Cells show **requests/s (p50 latency in ms)**. At 64 clients, Challenger's p99 was **1.47 ms**.
+
+| Clients | Challenger · Bonneville | xrpld 3.4.1 · NuDB | xahaud · NuDB | xahaud · rwdb RAM | Clio 2.8.0 · Cassandra 5.0 |
+|---|---:|---:|---:|---:|---:|
+| 1 | **4,714** (0.21) | 2,275 (0.43) | 2,311 (0.41) | 2,522 (0.38) | 1,415 (0.54) |
+| 8 | **33,499** (0.18) | 13,230 (0.53) | 14,934 (0.42) | 18,366 (0.35) | 4,943 (1.07) |
+| 32 | **79,746** (0.28) | 14,151 (2.07) | 20,283 (1.45) | 22,254 (1.31) | 8,175 (2.30) |
+| 64 | **109,799** (0.42) | 13,739 (4.20) | 22,835 (2.48) | 23,580 (2.43) | 8,602 (3.72) |
+| Peak RSS | **25.2 MB** | 145.8 MB | ~298 MB | ~300 MB | 1,548 MB (stack) |
+
+### Crate architecture
+
+```mermaid
+flowchart TB
+  subgraph Apps["Binaries, Clients & Services"]
+    VAL["xrpl-validator<br/>(challenger node, RPC, TUI)"]
+    LC["xrpl-light-client / wasm / ffi<br/>(PWA, CLI, iOS, Android)"]
+    LR["xrpl-light-relay &amp; challenger-mesh<br/>(XRPL/2.3 ↔ WS, hedged proofs)"]
+    ARC["challenger-archive<br/>(CHALPACK v3 Lakehouse)"]
+    MCP["xrpl-mcp<br/>(31 tools + Mainnet-fork sandbox)"]
+    PW["xrpl-pitwall &amp; xrpl-formal<br/>(diff oracle, Kani, Lean 4, TLA+)"]
+  end
+
+  subgraph Core["Independent Core Subsystems"]
+    OV["xrpl-overlay<br/>(TLS 1.2/1.3, XRPL/2.3)"]
+    CON["xrpl-consensus<br/>(UNL, disputes, validations)"]
+    TX["xrpl-tx-engine<br/>(78 tx types, invariants)"]
+    ST["xrpl-bonneville &amp; xrpl-nodestore<br/>(flat state + tx log)"]
+    LCORE["xrpl-light-core<br/>(shared trustless verifier)"]
+  end
+
+  subgraph Prim["Shared Primitives"]
+    CODEC["xrpl-codec<br/>(binary codec, STAmount)"]
+    SHA["xrpl-shamap<br/>(16-way Merkle radix tree)"]
+    CRY["xrpl-crypto<br/>(SHA-512Half, Base58, secp256k1, Ed25519)"]
+  end
+
+  VAL --> OV & CON & TX & ST
+  LC --> LCORE
+  LR --> OV & LCORE
+  MCP --> TX & CODEC
+  ARC --> CODEC & CRY
+  PW --> TX & CON & SHA
+
+  OV & CON & TX & LCORE --> CODEC & SHA
+  ST --> SHA & CRY
+  CODEC & SHA --> CRY
+```
+
+The four middle validator crates (`xrpl-overlay`, `xrpl-consensus`, `xrpl-tx-engine`, `xrpl-nodestore`/`xrpl-bonneville`) are independent of one another. Consensus knows nothing about transaction execution: it asks the validator to close a ledger and receives a header back. The validator coordinates execution and persists state through Bonneville alongside the transaction store. Native, browser WASM, and mobile FFI light clients all share `xrpl-light-core` so cryptographic verification is never duplicated. Follow a transaction end-to-end in the [architecture guide](docs/ARCHITECTURE.md).
+
+### Crate directory
+
+The [Cargo workspace](Cargo.toml) has 18 members, version `0.1.0`, Rust edition 2021. The table also includes the separately built clients, verification tools, and experiments.
+
+| Crate | Responsibility |
+|---|---|
+| [`xrpl-validator`](crates/xrpl-validator) | `challenger` binary, config, initialization, sync, ledger management, RPC, and dashboards |
+| [`xrpl-consensus`](crates/xrpl-consensus) | Proposals, disputes, close times, ledger ancestry, and validations |
+| [`xrpl-tx-engine`](crates/xrpl-tx-engine) | Ledger views, keylets, 78 transaction types, fees, amendments, and invariants |
+| [`xrpl-bonneville`](crates/xrpl-bonneville) | Append-only flat state and in-memory SHAMap index |
+| [`xrpl-nodestore`](crates/xrpl-nodestore) | Content-addressed memory and file stores, ledger snapshots, and transaction trees |
+| [`xrpl-overlay`](crates/xrpl-overlay) | Peer management, framing, Protobuf, XRPL/2.2 and 2.3 handshakes, TLS 1.2 and 1.3 |
+| [`xrpl-codec`](crates/xrpl-codec) | Canonical serialization, field registry, `STAmount` arithmetic, and signing digests |
+| [`xrpl-shamap`](crates/xrpl-shamap) | 16-way Merkle radix tree, snapshots, diffs, proofs, sparse witnesses, and header hashes |
+| [`xrpl-crypto`](crates/xrpl-crypto) | SHA-512Half, domain prefixes, Base58Check, secp256k1, and Ed25519 |
+| [`xrpl-decider`](crates/xrpl-decider) | Optional peer selection and background compaction model |
+| [`xrpl-decider-xrpld`](tools/xrpl-decider-xrpld) | Peer scoring sidecar for stock `xrpld` nodes |
+| [`xrpl-tui-arcade`](crates/xrpl-tui-arcade) | Dependency-free 24-bit ANSI arcade shared by both terminal dashboards |
+| [`xrpl-light-core`](crates/xrpl-light-core) | Rust verifier shared by native, browser, and mobile clients |
+| [`xrpl-light-client`](crates/xrpl-light-client) | `challenger-light` local RPC, direct peering, Mesh serving, and stateless proposals |
+| [`xrpl-light-relay`](crates/xrpl-light-relay) | XRPL/2.3 to WebSocket relay, hedged proof requests, and edge submission checks |
+| [`xrpl-light-wasm`](crates/xrpl-light-wasm) | Browser verifier and [JavaScript SDK](light/challenger-light.js) |
+| [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI bindings for Swift on iOS and Kotlin on Android |
+| [`challenger-mesh`](crates/challenger-mesh) | Relay directory, signed registration, and health probes |
+| [`challenger-archive`](crates/challenger-archive) | Lakehouse packer, checkpoints, and transaction and account indexes |
+| [`xrpl-mcp`](crates/xrpl-mcp) | `challenger-mcp` server, OpenAPI, simulation, and sandbox sessions |
+| [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution, minimized reproducers, and offline verification |
+| [`xrpl-formal`](crates/xrpl-formal) · [fuzz targets](crates/xrpl-formal/fuzz) | Symbolic checks, theorem proofs, model checking, and memory safety tests |
+| [`storebench`](bench/storebench) · [native bindings](bench/storebench/native) | Bonneville storage comparisons with NuDB and RocksDB |
+| [`experimental/rattle`](experimental/rattle/README.md) · [`rattle-shamap`](experimental/rattle/rattle-shamap/README.md) | 9 Rattle + AnTT verified kernels and standalone `-O3` SHAMap benchmark outside the production build |
+
+## Component Breakdown
+
+### Validator Node, Consensus, TxEngine & Bonneville
+
+![Bonneville flat-state engine](docs/assets/bonneville-hero.jpg)
+
+**From a peer message to a validated ledger**
+
+```mermaid
+flowchart LR
+  P["XRPL Peers<br/>(TLS 1.2/1.3 · XRPL/2.3)"] --> OV["xrpl-overlay<br/>(signed TLS cookie, framing)"]
+  OV --> CON["xrpl-consensus<br/>(UNL, disputes, close time)"]
+  CON -->|"close ledger"| TX["xrpl-tx-engine<br/>(preflight → preclaim → apply → invariants)"]
+  TX --> SHA["xrpl-shamap<br/>(state &amp; tx Merkle roots)"]
+  SHA --> BON["xrpl-bonneville<br/>(append-only flat state + RAM index)"]
+  SHA --> NS["xrpl-nodestore<br/>(nodes.log + CRC-32 tx tree)"]
+  BON --> RPC["JSON-RPC / WS / TUI<br/>(34 methods · 109k req/s)"]
+```
+
+1. **Connect and sync.** The overlay upgrades HTTP to XRPL/2.2 or XRPL/2.3. On TLS connections, peers sign a cookie derived from both TLS Finished messages. The validator fetches ledgers and transaction sets by hash and backfills missing ancestors. It can learn up to 32 addresses per v2 `mtENDPOINTS` message. It has no full peerfinder or outbound endpoint advertisement.
+2. **Agree on a set.** The validator supplies trusted keys from the Unique Node List (UNL). Consensus tracks proposals, avalanche votes on disputed transactions, rounded close times, and signed validations. A ledger ancestry trie helps detect a wrong branch and request the preferred ledger.
+3. **Execute.** TxEngine runs preflight, preclaim, application, and invariant checks against ledger views. It handles payments and paths, AMMs, NFTs, vaults, lending, credentials, MPTs, and batches. The codec serializes XRP, IOU, and MPT amounts. SHAMap commits the resulting state and transactions to separate roots.
+4. **Persist.** Bonneville writes changed objects once to an append-only log. Its compact in-memory SHAMap doubles as the index. The transaction tree uses `FileNodeStore` with `nodes.log`, `nodes.idx`, and per-record CRC-32. Only `[node_db]` with `type=bonneville` opens, even for a directory named `db/nudb`. Existing `rippled` NuDB and RocksDB directories are incompatible. `online_delete` and `[ledger_history]` control retention.
+
+**Protocol limits.** The [amendment table](crates/xrpl-tx-engine/src/amendments.rs) marks all 96 baseline amendments supported. Of 18 additional names, five are disabled: `ConfidentialMPTKeyRotation`, `Cosign`, `LendingProtocolV1_2`, `MPTokensV2`, and `SmartEscrow`. Check [transaction dispatch](crates/xrpl-tx-engine/src/tx/mod.rs) separately. XChain coverage, confidential MPT lifecycle parity, and escrow conditions beyond preimage SHA-256 remain limited. A support flag alone cannot establish that a node will follow a network after activation.
+
+**Queue and fees.** The configurable transaction queue escalates fees and holds up to 1,024 retryable transactions for up to six attempts. Agreed sets replay without fee scaling. The fee snapshots in the status report use `reference_level=256` and `median_level=128000`. The validator does not yet use the engine’s `LoadFeeTrack` for server-load scaling.
+
+**RPC and monitoring.** HTTP `POST /` and RFC 6455 WebSocket upgrades on `/ws` or `/` share the RPC listener. Subscribe to the `ledger` stream for `ledgerClosed` events. The separate `[port_ws_admin_local]` listener, streaming `path_find`, and server-side `sign` are unavailable.
+
+<details>
+<summary>All 34 validator RPC methods and HTTP endpoints</summary>
+
+| Group | Methods |
+|---|---|
+| Node | `ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `feature` |
+| Ledgers and transactions | `ledger`, `ledger_closed`, `ledger_current`, `ledger_data` (closed ledgers only), `ledger_entry`, `tx`, `transaction_entry` |
+| Accounts | `account_info`, `account_tx`, `account_objects`, `account_lines`, `account_offers`, `account_channels`, `account_currencies`, `account_nfts` |
+| Markets and payments | `book_offers`, one-shot `ripple_path_find`, `amm_info`, `vault_info`, `oracle_get`, `gateway_balances`, `deposit_authorized`, `noripple_check`, `nft_buy_offers`, `nft_sell_offers` |
+| Execution | XLS-69 `simulate`, `submit`, `submit_multisigned` |
+
+Use `GET /dashboard` for the interactive UI, `/api/telemetry` for a snapshot, `/api/events` for live SSE, and `/metrics` for Prometheus. WebSocket clients can use `subscribe` and `unsubscribe`.
+
+The [HTTP server](crates/xrpl-validator/src/rpc.rs) enforces read/write deadlines, 64 KiB headers, 8 MiB bodies, and 512 connections. The [RPC handler](crates/xrpl-validator/src/handle.rs) limits concurrent reads to 256 and writes to 32. Host checks and the dashboard content security policy supplement the IP allowlist. There is no HTTP Basic or Bearer authentication.
+
+</details>
+
+Press **g** in `challenger tui` or `challenger-light` to open Snake, Tetris, Breakout, or Space Invaders.
+
+### Challenger Light & Mesh Relay
+
+![Challenger Light](docs/assets/challenger-light-hero.jpg)
+
+Light verifies a balance or transaction locally without maintaining a ledger database. The device pins the publisher key, checks signed UNL manifests ([`MAN\0`](crates/xrpl-crypto/src/hash.rs)), and counts distinct validator signatures (`VAL\0`) for the same ledger hash. At **80% quorum** it recomputes the header hash (`LWR\0`) and checks the 16-way SHAMap path for an `AccountRoot` or transaction. The consensus observer also verifies proposals (`PRP\0`).
+
+```mermaid
+flowchart LR
+  HUBS["Untrusted XRPL Hubs<br/>(XRPL/2.3 P2P)"] -->|"TMValidation / TMManifest<br/>TMProofPathResponse"| RELAY["Stateless Mesh Relay<br/>(hedged proof requests · /ws)"]
+  RELAY -->|"raw signed bytes"| CORE["xrpl-light-core on Device<br/>(WASM PWA · Native CLI · iOS/Android FFI)"]
+  CORE --> CHECK1["1. Pin UNL publisher key<br/>&amp; verify MAN\\0 manifests"]
+  CHECK1 --> CHECK2["2. Count 80% unique<br/>VAL\\0 quorum signatures"]
+  CHECK2 --> CHECK3["3. Recompute LWR\\0 header<br/>&amp; verify 16-way SHAMap proof"]
+```
+
+| Interface | How it gets data |
+|---|---|
+| [Installable PWA](light/) | A Web Worker runs the Rust/WASM verifier on phones, tablets, and desktops. Relays forward frames, with multi-relay failover and broadcast fan-out to resist censorship. |
+| [Native client](crates/xrpl-light-client) | Peers directly with `rippled` hubs. One `TMGetLedger(LiAsNode)` request retrieves a proof path in one round trip. |
+| [`xrpl.js` adapter](sdk/challenger-light-xrpl/README.md) and [mobile bindings](crates/xrpl-light-ffi) | Integrate the verifier into JavaScript, Swift, or Kotlin applications. |
+
+The [core README](crates/xrpl-light-core/README.md) and [Light guide](docs/LIGHT.md) report 290 KB and 295 KB WASM builds respectively. The [checked-in module](light/pkg/xrpl_light_wasm_bg.wasm) is 517,021 bytes before compression.
+
+To shadow closed ledgers, `--stateless-verify` executes transactions against a `SparseSHAMap` witness and checks the resulting header against quorum. The second command below also broadcasts candidate proposals directly from the device. Run one mode at a time. Mainnet proposing is disabled by default.
+
+```bash
+challenger-light --stateless-verify
+challenger-light --network testnet --stateless-propose --stateless-verify
+```
+
+![Challenger Mesh relay](docs/assets/challenger-relay-hero.jpg)
+
+**Mesh access.** The documented Mainnet WebSocket endpoints are `wss://mesh.challenger.sh` and `wss://mesh.lukejudges.com/`. The stateless relay races proof requests across peers and performs submission preflight at the edge. The verifier checks the responses locally.
+
+To share bandwidth from Light, replace the example origin with your own reachable HTTPS endpoint. See the [one-command relay bundle](deploy/relay/README.md) for deployment.
+
+```bash
+challenger-light --join-mesh --mesh-url https://relay.yourdomain.com
+```
+
+### Challenger Lakehouse Archive
+
+[`challenger-archive`](crates/challenger-archive/README.md) stores 13+ years of Mainnet history in immutable Cloudflare R2 objects. The documented snapshot spans ledger **32,570** through **108.8 million+**, with **5.34 billion+ transactions** in roughly **2.08 TB**.
+
+```mermaid
+flowchart LR
+  Q["Historical Query<br/>(ledger / tx / account)"] --> IDX["256-Shard Tx Index or<br/>CHALSTATE Checkpoint + Bloom Filter"]
+  IDX -->|"Range 1: 12,020 B footer"| PACK["CHALPACK v3 on R2<br/>(1,000 ledgers · zstd + 112 KB dict)"]
+  PACK -->|"Range 2: ~20 KB slice"| DEC["Local Zstd Decode &amp;<br/>Header / Hash Verification"]
+```
+
+- **Read a ledger.** Each `CHALPACK v3` holds 1,000 ledgers compressed with Zstandard and a 112 KB dictionary. The reader fetches the 12,020-byte footer, then requests just the selected ledger's byte range, typically around 20 KB.
+- **Find a transaction or account.** A 256-shard global hash-prefix index locates transactions. Per-pack fingerprints and account posting lists narrow history scans.
+- **Reconstruct state.** `CHALSTATE` checkpoints anchor historical reads. Bloom filters let the reader skip delta scans for accounts untouched since the checkpoint.
+
+Explore the [archive guide](https://archive.lukejudges.com), [Rust range reader](crates/xrpl-light-relay/src/lakehouse.rs), and [Lakehouse comparison with xrpla](https://challenger.lukejudges.com/blog/challenger-lakehouse-vs-xrpla/).
+
+### Challenger MCP & Ephemeral Mainnet-Fork Sandboxes
+
+The 6.2 MB Rust `challenger-mcp` server exposes **31 tools** over MCP `2025-03-26` and OpenAPI 3.1. Use [hosted MCP](https://challenger.lukejudges.com/mcp) with Claude.ai or ChatGPT Connectors, the [OpenAPI schema](https://challenger.lukejudges.com/openapi.json) for Custom GPT Actions, or local stdio with Claude Desktop, Claude Code, or Cursor.
+
+**Try a transaction sequence without broadcasting it.** Create an in-memory fork, load Mainnet state as needed, execute transactions in order, and inspect cumulative changes against the live baseline. Drop the fork explicitly or let it expire after 30 minutes of inactivity. Signing stays with the user's wallet.
+
+<details>
+<summary>Browse all 31 tools and the relay setup prompt</summary>
+
+| Task | Tools |
+|---|---|
+| Read accounts and network state | `xrpl_network_status`, `xrpl_account_summary`, `xrpl_account_history`, `xrpl_account_query` |
+| Query Bonneville markets, paths, and NFTs | `xrpl_orderbook`, `xrpl_path_find`, `xrpl_amm_info`, `xrpl_account_nfts`, `xrpl_nft_offers`, `xrpl_vault_info`, `xrpl_oracle_get` |
+| Inspect transactions and verify proofs | `xrpl_explain_tx`, `xrpl_ledger`, `xrpl_ledger_entry`, `xrpl_verify_proof` |
+| Read Lakehouse history | `xrpl_lakehouse_status`, `xrpl_lakehouse_ledger` |
+| Simulate in-process or via XLS-69 | `xrpl_simulate_tx` |
+| Manage a fork | `xrpl_sandbox_create`, `xrpl_sandbox_exec`, `xrpl_sandbox_inspect`, `xrpl_sandbox_drop` |
+| Prepare signing and check submission | `xrpl_prepare_tx`, `xrpl_submit_preflight` |
+| Use Challenger Pay | `xrpl_pay_resolve`, `xrpl_pay_directory`, `xrpl_pay_prepare` |
+| Monitor Mesh and validators | `xrpl_mesh_status`, `xrpl_mesh_relay_health`, `xrpl_mesh_join_guide`, `xrpl_validator_perf` |
+
+The `setup_relay` prompt guides an agent through relay setup without opening inbound ports. See [MCP configuration](docs/AI_MCP.md) and [deployment files](deploy/mcp).
+
+</details>
+
+### Formal Verification & Pitwall Differential Oracle
+
+![Pitwall differential execution oracle](docs/assets/pitwall-hero.jpg)
+
+**[Pitwall](tools/xrpl-pitwall/README.md)** fetches only the state a transaction touches, executes it through TxEngine, and compares the result code, canonical binary metadata, and final ledger entries against `rippled`. A mismatch produces a field-level diff and a minimized, self-contained JSON reproducer, typically 2–10 KB. Replay it offline with the same `verify` command used for the golden corpus.
+
+**[`xrpl-formal`](crates/xrpl-formal/README.md)** builds separately from the validator. Its [proof ledger](crates/xrpl-formal/PROOFS.md) records the properties, models, and bounds each check covers.
+
+| Method | Scope |
+|---|---|
+| Kani / CBMC | Symbolic checks over Rust code for codec arithmetic, consensus, SHAMap, fees, and keylets |
+| [Lean 4](crates/xrpl-formal/lean/README.md) | 45 theorems about consensus and transaction execution, including quorum, XRP conservation, and replay protection |
+| TLA+ / TLC | Over 4.58 million generated model states across consensus safety, preferred branches, and Negative UNL quorum |
+| Miri | Undefined behavior and aliasing checks on exercised paths, including secret-key zeroization |
+
+**[Experimental Rattle and AnTT suite](experimental/rattle/README.md).** Everything under `experimental/rattle/` is isolated from the production Cargo workspace: 9 verified consensus, crypto, storage, and DeFi kernels (99+ tests, 4.06M+ differential cases, 0 mismatches) plus the standalone [`rattle-shamap`](experimental/rattle/rattle-shamap/README.md) `x86_64-linux` prototype proving SHAMap proof verification and FIPS 180-4 SHA-512Half down to emitted machine bytes (**4.96 µs/proof**, ~201,500 proofs/s on 1 core at `-O3`). Production SHAMap verification remains pure Rust on Linux, macOS, and Windows.
+
+## Verify It Yourself
+
+Run from the repository root with Rustfmt, Clippy, and Python 3 with `cryptography` installed. Cargo may need network access on the first build to download dependencies.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo run --locked -p xrpl-pitwall -- verify tools/xrpl-pitwall/fixtures
+cargo build --locked -p xrpl-validator
+python3 e2e/run_e2e.py --tier all --bin target/debug/challenger -v
+cargo doc --workspace --no-deps
+```
+
+The [E2E suite](docs/TESTING.md) runs **22 harness self-tests** and **114 local-cluster tests** across four tiers in roughly 12 minutes. It drives the compiled binary through config files, HTTP, and peer ports using independent Python codec and crypto implementations. Formal checks have [separate toolchain requirements](crates/xrpl-formal/README.md).
+
+## Documentation
+
+| Guide | What it covers |
+|---|---|
+| [Operating guide](docs/OPERATING.md) | Builds, startup, dashboard, restarts, troubleshooting, and security |
+| [Configuration](docs/CONFIGURATION.md) · [Example config](challenger-example.cfg) | Config sections, CLI flags, and environment variables |
+| [HTTP and JSON-RPC](docs/API.md) | Methods, telemetry schema, and Prometheus metrics |
+| [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, transaction flow, and state machines |
+| [Transactions](docs/TRANSACTIONS.md) | Transaction types and ledger invariants |
+| [Challenger Light](docs/LIGHT.md) · [Relay deployment](deploy/relay/README.md) | PWA, Rust/WASM, [JavaScript adapter](sdk/challenger-light-xrpl), Docker, wire protocol, and verification receipts |
+| [Challenger Lakehouse](crates/challenger-archive/README.md) | Archive format, historical RPCs, and [comparison with xrpla](https://challenger.lukejudges.com/blog/challenger-lakehouse-vs-xrpla/) |
+| [Challenger MCP](docs/AI_MCP.md) | Hosted and local clients, tool catalog, sandboxes, and signing handoff |
+| [Pitwall](tools/xrpl-pitwall/README.md) | Differential execution, lazy state slicing, and golden fixtures |
+| [Formal verification](crates/xrpl-formal/README.md) · [Proof ledger](crates/xrpl-formal/PROOFS.md) | Toolchains, proof scope, and results |
+| [Testing](docs/TESTING.md) | Test layers, E2E coverage, and adding tests |
+| [Status](docs/STATUS.md) | Implementation, live evidence, and known gaps |
+| [Alphanet archive](docs/ALPHANET.md) | Historical setup and observer guide for the paused network |
+| [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | Change guidelines and vulnerability reporting |
+
+Open the workspace API reference locally with `cargo doc --workspace --no-deps --open`.
 
 ## Licence
 
-[MIT](LICENSE). This is an independent project and is not affiliated with or endorsed by Ripple or the XRP Ledger Foundation.
+[MIT](LICENSE). Challenger is an independent project. It is not affiliated with or endorsed by Ripple or the XRP Ledger Foundation.
