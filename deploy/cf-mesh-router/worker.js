@@ -3,7 +3,7 @@
 // core + verified community light relays from /network.json using an online
 // contextual-bandit (Mini-Jev linear UCB + EWMA RTT/error tracker + Haversine geo).
 
-const MANIFEST_URL = "https://challenger.lukejudges.com/network.json";
+const MANIFEST_URL = "https://challenger.sh/network.json";
 const MANIFEST_TTL_MS = 15_000;
 
 // Mini-Jev contextual-bandit hyperparameters (ported from xrpl-light-relay/src/peer_model.rs)
@@ -798,12 +798,33 @@ export default {
       return new Response("All Challenger Mesh relays unreachable", { status: 503 });
     }
 
-    // Standard HTTP (/health, /ready, /unl, JSON-RPC POST / and POST /rpc) with bandit geo-failover.
-    // Standard XRPL JSON-RPC clients POST to `/` or `/rpc`; GET `/` serves `/health`.
+    // Standard HTTP (/health, /ready, /unl, etc.) with bandit geo-failover.
+    // Enforce WebSocket-only RPC on mesh.challenger.sh so Worker invocations stay at 1 per WS connection (0 per RPC message).
     const httpPath =
       normPath === "/"
         ? (request.method === "POST" ? "/rpc" : "/health")
         : (normPath === "/rpc/" ? "/rpc" : normPath);
+    if (request.method === "POST" && (httpPath === "/rpc" || httpPath === "/rpc/")) {
+      return new Response(
+        JSON.stringify({
+          result: {
+            status: "error",
+            error: "websocketRequired",
+            error_message:
+              "mesh.challenger.sh is WebSocket-only. Connect via wss://mesh.challenger.sh/.",
+          },
+        }),
+        {
+          status: 426,
+          headers: {
+            "Content-Type": "application/json",
+            "Upgrade": "websocket",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+          },
+        },
+      );
+    }
     const isCoreOnlyHttp =
       httpPath === "/rpc" ||
       httpPath.startsWith("/rpc/") ||
@@ -937,7 +958,7 @@ export default {
         const resp = await fetch(`${base}${httpPath}${url.search}`, {
           method: request.method,
           headers: await buildForwardHeaders(request, env, base),
-          redirect: "error",
+          redirect: "manual",
           body:
             request.method === "GET" || request.method === "HEAD"
               ? undefined
@@ -947,6 +968,11 @@ export default {
           signal: AbortSignal.timeout(8000),
         });
         const rtt = Date.now() - t0;
+        if (resp.status >= 300 && resp.status < 400) {
+          try { await resp.body?.cancel(); } catch {}
+          updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+          continue;
+        }
         if (resp.ok || resp.status < 500) {
           if (resp.ok) {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
