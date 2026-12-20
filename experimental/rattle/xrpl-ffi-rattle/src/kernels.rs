@@ -91,7 +91,11 @@ impl FfiSpec for Kernels {
         if close_time == 0 {
             return 0;
         }
-        let res: u64 = if resolution == 0 { 1 } else { resolution as u64 };
+        let res: u64 = if resolution == 0 {
+            1
+        } else {
+            resolution as u64
+        };
         let t: u64 = close_time as u64 + res / 2;
         let rounded: u64 = t - t % res;
         if rounded > 4_294_967_295 {
@@ -148,7 +152,13 @@ impl FfiSpec for Kernels {
         (a as u128) * (b as u128)
     }
 
-    fn offers_cross(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> bool {
+    fn offers_cross(
+        taker_gets: u64,
+        taker_pays: u64,
+        maker_gets: u64,
+        maker_pays: u64,
+        is_passive: bool,
+    ) -> bool {
         if taker_gets == 0 || taker_pays == 0 || maker_gets == 0 || maker_pays == 0 {
             return false;
         }

@@ -28,21 +28,33 @@ fn main() {
         ),
     };
     let dir = raw_dir.canonicalize().unwrap_or_else(|err| {
-        panic!("RATTLE_FFI_DIR ({}) could not be canonicalized: {}", raw_dir.display(), err)
+        panic!(
+            "RATTLE_FFI_DIR ({}) could not be canonicalized: {}",
+            raw_dir.display(),
+            err
+        )
     });
-    let dir_str = dir.to_str().unwrap_or_else(|| {
-        panic!("RATTLE_FFI_DIR ({}) must be valid UTF-8", dir.display())
-    });
+    let dir_str = dir
+        .to_str()
+        .unwrap_or_else(|| panic!("RATTLE_FFI_DIR ({}) must be valid UTF-8", dir.display()));
     if dir_str.contains('\n') || dir_str.contains('\r') {
         panic!("RATTLE_FFI_DIR must not contain newline characters");
     }
     let archive = dir.join("librattle_xrpl_ffi.a");
     if !archive.is_file() {
-        panic!("{} is missing: run `tools/build-native.sh {}`", archive.display(), dir.display());
+        panic!(
+            "{} is missing: run `tools/build-native.sh {}`",
+            archive.display(),
+            dir.display()
+        );
     }
     let program = dir.join("xrpl_ffi_native.program.rts");
     if !program.is_file() {
-        panic!("{} is missing: run `tools/build-native.sh {}`", program.display(), dir.display());
+        panic!(
+            "{} is missing: run `tools/build-native.sh {}`",
+            program.display(),
+            dir.display()
+        );
     }
     println!("cargo::rerun-if-changed={}", archive.display());
     println!("cargo::rerun-if-changed={}", program.display());

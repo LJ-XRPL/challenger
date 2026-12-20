@@ -21,7 +21,11 @@ impl NibbleSpec for Nibbles {
             return 0;
         }
         let byte = key[depth / 2];
-        if depth % 2 == 0 { byte >> 4 } else { byte & 0x0F }
+        if depth % 2 == 0 {
+            byte >> 4
+        } else {
+            byte & 0x0F
+        }
     }
 
     fn shared_prefix_len(a: &[u8; 32], b: &[u8; 32]) -> usize {
@@ -36,7 +40,11 @@ impl NibbleSpec for Nibbles {
     }
 
     fn branch_bit(branch: u8) -> u16 {
-        if branch < BRANCH_FACTOR { 1u16 << branch } else { 0 }
+        if branch < BRANCH_FACTOR {
+            1u16 << branch
+        } else {
+            0
+        }
     }
 
     fn has_branch(mask: u16, branch: u8) -> bool {
@@ -44,7 +52,11 @@ impl NibbleSpec for Nibbles {
     }
 
     fn slot_index(mask: u16, branch: u8) -> u8 {
-        let limit = if branch < BRANCH_FACTOR { branch } else { BRANCH_FACTOR };
+        let limit = if branch < BRANCH_FACTOR {
+            branch
+        } else {
+            BRANCH_FACTOR
+        };
         let mut count: u8 = 0;
         let mut i: u8 = 0;
         while i < limit {

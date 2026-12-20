@@ -71,13 +71,25 @@ fn sample(prefix: &[u8; 4]) -> Sample {
     frame(&mut nodes, &compressed);
     frame(&mut nodes, &mid_wire);
     frame(&mut nodes, &top_wire);
-    Sample { root, key, leaf, nodes }
+    Sample {
+        root,
+        key,
+        leaf,
+        nodes,
+    }
 }
 
 #[test]
 fn backend_is_the_one_that_was_asked_for() {
-    let native = cfg!(all(feature = "rattle-native", target_arch = "x86_64", target_os = "linux"));
-    assert_eq!(bridge::BACKEND, if native { "rattle-native" } else { "rustc" });
+    let native = cfg!(all(
+        feature = "rattle-native",
+        target_arch = "x86_64",
+        target_os = "linux"
+    ));
+    assert_eq!(
+        bridge::BACKEND,
+        if native { "rattle-native" } else { "rustc" }
+    );
 }
 
 #[test]
@@ -92,18 +104,31 @@ fn vl_known_answers() {
     assert_eq!(bridge::encode_vl(usize::MAX), None);
 
     assert_eq!(bridge::decode_vl(&[9, 254, 212, 23], 1), Ok((918_744, 3)));
-    assert_eq!(bridge::decode_vl(&[254, 212, 24], 0), Err(VlError::VlLengthTooLarge));
-    assert_eq!(bridge::decode_vl(&[254, 212], 0), Err(VlError::UnexpectedEof));
+    assert_eq!(
+        bridge::decode_vl(&[254, 212, 24], 0),
+        Err(VlError::VlLengthTooLarge)
+    );
+    assert_eq!(
+        bridge::decode_vl(&[254, 212], 0),
+        Err(VlError::UnexpectedEof)
+    );
     assert_eq!(bridge::decode_vl(&[255], 0), Err(VlError::InvalidVlLength));
     assert_eq!(bridge::decode_vl(&[], 0), Err(VlError::UnexpectedEof));
-    assert_eq!(bridge::decode_vl(&[1], usize::MAX), Err(VlError::UnexpectedEof));
+    assert_eq!(
+        bridge::decode_vl(&[1], usize::MAX),
+        Err(VlError::UnexpectedEof)
+    );
 }
 
 #[test]
 fn vl_round_trips_every_length() {
     for len in 0..=918_744usize {
         let (prefix, count) = bridge::encode_vl(len).expect("representable");
-        assert_eq!(bridge::decode_vl(&prefix[..count], 0), Ok((len, count)), "len {len}");
+        assert_eq!(
+            bridge::decode_vl(&prefix[..count], 0),
+            Ok((len, count)),
+            "len {len}"
+        );
     }
 }
 
@@ -124,13 +149,28 @@ fn close_time_known_answers() {
 
 #[test]
 fn amm_known_answers() {
-    assert_eq!(bridge::amm_swap_out(1_000_000, 1_000_000, 1_000, 0), Some(999));
-    assert_eq!(bridge::amm_swap_out(1_000_000, 1_000_000, 1_000, 1_000), Some(989));
+    assert_eq!(
+        bridge::amm_swap_out(1_000_000, 1_000_000, 1_000, 0),
+        Some(999)
+    );
+    assert_eq!(
+        bridge::amm_swap_out(1_000_000, 1_000_000, 1_000, 1_000),
+        Some(989)
+    );
     assert_eq!(bridge::amm_swap_out(0, 1_000_000, 1_000, 0), None);
     assert_eq!(bridge::amm_swap_out(1_000_000, 0, 1_000, 0), None);
-    assert_eq!(bridge::amm_swap_out(1_000_000, 1_000_000, 1_000, 1_001), None);
-    assert_eq!(bridge::amm_swap_out(1, u64::MAX, u64::MAX, 0), Some(u64::MAX - 1));
-    assert_eq!(bridge::amm_swap_out_fold(1_000_000, 1_000_000, 0, &[1_000, 2_000]), 999 ^ 1_996);
+    assert_eq!(
+        bridge::amm_swap_out(1_000_000, 1_000_000, 1_000, 1_001),
+        None
+    );
+    assert_eq!(
+        bridge::amm_swap_out(1, u64::MAX, u64::MAX, 0),
+        Some(u64::MAX - 1)
+    );
+    assert_eq!(
+        bridge::amm_swap_out_fold(1_000_000, 1_000_000, 0, &[1_000, 2_000]),
+        999 ^ 1_996
+    );
     assert_eq!(bridge::amm_swap_out_fold(1_000_000, 1_000_000, 0, &[]), 0);
     assert_eq!(bridge::amm_swap_out_fold(0, 1_000_000, 0, &[1_000]), 0);
 }
@@ -142,7 +182,13 @@ fn crossing_and_vault_known_answers() {
     assert!(bridge::offers_cross(100, 50, 51, 100, true));
     assert!(!bridge::offers_cross(100, 50, 49, 100, false));
     assert!(!bridge::offers_cross(0, 50, 50, 100, false));
-    assert!(bridge::offers_cross(u64::MAX, u64::MAX, u64::MAX, u64::MAX, false));
+    assert!(bridge::offers_cross(
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        false
+    ));
 
     assert_eq!(bridge::vault_preview_deposit(100, 0, 0), Some(100));
     assert_eq!(bridge::vault_preview_deposit(0, 0, 0), None);
@@ -156,32 +202,64 @@ fn crossing_and_vault_known_answers() {
 fn sha512_half_known_answers() {
     // The first 32 bytes of SHA-512("abcd"), as `sha512sum` gives them.
     let abcd = bridge::sha512_half(b"abcd", &[], &[]);
-    assert_eq!(hex(&abcd), "d8022f2060ad6efd297ab73dcc5355c9b214054b0d1776a136a669d26a7d3b14");
+    assert_eq!(
+        hex(&abcd),
+        "d8022f2060ad6efd297ab73dcc5355c9b214054b0d1776a136a669d26a7d3b14"
+    );
     // The same message, split differently between the three parts.
-    assert_eq!(bridge::sha512_half(b"abcd", b"efgh", b"ijkl"), bridge::sha512_half(b"abcd", b"efghijkl", &[]));
-    assert_eq!(bridge::sha512_half(b"abcd", b"efgh", b"ijkl"), bridge::sha512_half(b"abcd", &[], b"efghijkl"));
+    assert_eq!(
+        bridge::sha512_half(b"abcd", b"efgh", b"ijkl"),
+        bridge::sha512_half(b"abcd", b"efghijkl", &[])
+    );
+    assert_eq!(
+        bridge::sha512_half(b"abcd", b"efgh", b"ijkl"),
+        bridge::sha512_half(b"abcd", &[], b"efghijkl")
+    );
 }
 
 #[test]
 fn proofs_are_accepted_and_refused() {
     let state = sample(b"MLN\0");
-    assert_eq!(bridge::verify_state_proof(&state.root, &state.key, &state.leaf, &state.nodes), Ok(3));
+    assert_eq!(
+        bridge::verify_state_proof(&state.root, &state.key, &state.leaf, &state.nodes),
+        Ok(3)
+    );
     // The trees are domain separated: a state proof is no transaction proof.
     assert_eq!(
         bridge::verify_tx_proof(&state.root, &state.key, &state.leaf, &state.nodes),
         Err(ProofError::BranchMismatch)
     );
     let tx = sample(b"SND\0");
-    assert_eq!(bridge::verify_tx_proof(&tx.root, &tx.key, &tx.leaf, &tx.nodes), Ok(3));
+    assert_eq!(
+        bridge::verify_tx_proof(&tx.root, &tx.key, &tx.leaf, &tx.nodes),
+        Ok(3)
+    );
 
     let mut root = state.root;
     root[31] ^= 1;
-    assert_eq!(bridge::verify_state_proof(&root, &state.key, &state.leaf, &state.nodes), Err(ProofError::RootMismatch));
-    assert_eq!(bridge::verify_state_proof(&[0; 32], &state.key, &state.leaf, &state.nodes), Err(ProofError::ZeroRoot));
-    assert_eq!(bridge::verify_state_proof(&state.root, &state.key, &[], &state.nodes), Err(ProofError::EmptyLeaf));
-    assert_eq!(bridge::verify_state_proof(&state.root, &state.key, &state.leaf, &[]), Err(ProofError::NoInnerNodes));
     assert_eq!(
-        bridge::verify_state_proof(&state.root, &state.key, &state.leaf, &state.nodes[..state.nodes.len() - 1]),
+        bridge::verify_state_proof(&root, &state.key, &state.leaf, &state.nodes),
+        Err(ProofError::RootMismatch)
+    );
+    assert_eq!(
+        bridge::verify_state_proof(&[0; 32], &state.key, &state.leaf, &state.nodes),
+        Err(ProofError::ZeroRoot)
+    );
+    assert_eq!(
+        bridge::verify_state_proof(&state.root, &state.key, &[], &state.nodes),
+        Err(ProofError::EmptyLeaf)
+    );
+    assert_eq!(
+        bridge::verify_state_proof(&state.root, &state.key, &state.leaf, &[]),
+        Err(ProofError::NoInnerNodes)
+    );
+    assert_eq!(
+        bridge::verify_state_proof(
+            &state.root,
+            &state.key,
+            &state.leaf,
+            &state.nodes[..state.nodes.len() - 1]
+        ),
         Err(ProofError::MalformedFraming)
     );
     // Every single-bit change to the leaf is refused.
@@ -210,8 +288,14 @@ fn nibbles_and_base58_known_answers() {
     let zero = bridge::base58_decode_address(b"rrrrrrrrrrrrrrrrrrrrrhoLvTp").expect("an address");
     assert_eq!(zero[..21], [0u8; 21]);
     let (text, count) = bridge::base58_encode_address(&zero);
-    assert_eq!(std::str::from_utf8(&text[..count]).unwrap(), "rrrrrrrrrrrrrrrrrrrrrhoLvTp");
-    assert_eq!(bridge::base58_decode_address(b"rrrrrrrrrrrrrrrrrrrrrhoLvT0"), None);
+    assert_eq!(
+        std::str::from_utf8(&text[..count]).unwrap(),
+        "rrrrrrrrrrrrrrrrrrrrrhoLvTp"
+    );
+    assert_eq!(
+        bridge::base58_decode_address(b"rrrrrrrrrrrrrrrrrrrrrhoLvT0"),
+        None
+    );
     assert_eq!(bridge::base58_decode_address(b""), None);
 }
 
@@ -226,13 +310,17 @@ fn threads_agree() {
                 for _ in 0..20_000 {
                     let (x, y, dx) = (random.amount(), random.amount(), random.amount());
                     acc ^= bridge::amm_swap_out(x, y, dx, 30).unwrap_or(7);
-                    acc ^= bridge::sha512_half(b"MLN\0", &x.to_be_bytes(), &y.to_be_bytes())[0] as u64;
+                    acc ^=
+                        bridge::sha512_half(b"MLN\0", &x.to_be_bytes(), &y.to_be_bytes())[0] as u64;
                 }
                 acc
             })
         })
         .collect();
-    let got: Vec<u64> = workers.into_iter().map(|worker| worker.join().unwrap()).collect();
+    let got: Vec<u64> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
     let expected: Vec<u64> = (0..8u64)
         .map(|seed| {
             let mut random = Random(seed);
@@ -240,7 +328,8 @@ fn threads_agree() {
             for _ in 0..20_000 {
                 let (x, y, dx) = (random.amount(), random.amount(), random.amount());
                 acc ^= bridge::portable::amm_swap_out(x, y, dx, 30).unwrap_or(7);
-                acc ^= bridge::portable::sha512_half(b"MLN\0", &x.to_be_bytes(), &y.to_be_bytes())[0] as u64;
+                acc ^= bridge::portable::sha512_half(b"MLN\0", &x.to_be_bytes(), &y.to_be_bytes())
+                    [0] as u64;
             }
             acc
         })
@@ -268,15 +357,35 @@ mod native_against_rustc {
     fn scalar_kernels() {
         let mut random = Random(1);
         for _ in 0..200_000 {
-            let (a, b, c, d) = (random.amount(), random.amount(), random.amount(), random.amount());
+            let (a, b, c, d) = (
+                random.amount(),
+                random.amount(),
+                random.amount(),
+                random.amount(),
+            );
             let fee = (random.next() % 1_100) as u32;
             let flag = random.next() % 2 == 0;
-            assert_eq!(native::amm_swap_out(a, b, c, fee), portable::amm_swap_out(a, b, c, fee));
-            assert_eq!(native::offers_cross(a, b, c, d, flag), portable::offers_cross(a, b, c, d, flag));
-            assert_eq!(native::vault_preview_deposit(a, b, c), portable::vault_preview_deposit(a, b, c));
+            assert_eq!(
+                native::amm_swap_out(a, b, c, fee),
+                portable::amm_swap_out(a, b, c, fee)
+            );
+            assert_eq!(
+                native::offers_cross(a, b, c, d, flag),
+                portable::offers_cross(a, b, c, d, flag)
+            );
+            assert_eq!(
+                native::vault_preview_deposit(a, b, c),
+                portable::vault_preview_deposit(a, b, c)
+            );
             let (t, r, p) = (a as u32, b as u8, c as u32);
-            assert_eq!(native::round_close_time(t, r), portable::round_close_time(t, r));
-            assert_eq!(native::eff_close_time(t, r, p), portable::eff_close_time(t, r, p));
+            assert_eq!(
+                native::round_close_time(t, r),
+                portable::round_close_time(t, r)
+            );
+            assert_eq!(
+                native::eff_close_time(t, r, p),
+                portable::eff_close_time(t, r, p)
+            );
             let len = (a % 1_000_000) as usize;
             assert_eq!(native::encode_vl(len), portable::encode_vl(len));
         }
@@ -293,7 +402,10 @@ mod native_against_rustc {
             let first = bytes_below(&mut random, 300);
             let second = bytes_below(&mut random, 300);
             let prefix = [round as u8, 1, 2, 3];
-            assert_eq!(native::sha512_half(&prefix, &first, &second), portable::sha512_half(&prefix, &first, &second));
+            assert_eq!(
+                native::sha512_half(&prefix, &first, &second),
+                portable::sha512_half(&prefix, &first, &second)
+            );
 
             let a: [u8; 32] = array(&mut random);
             let mut b = a;
@@ -302,8 +414,14 @@ mod native_against_rustc {
                 b[at] ^= 1 << (random.next() % 8);
             }
             let depth = (random.next() % 70) as usize;
-            assert_eq!(native::shamap_select_branch(&a, depth), portable::shamap_select_branch(&a, depth));
-            assert_eq!(native::shamap_shared_prefix_len(&a, &b), portable::shamap_shared_prefix_len(&a, &b));
+            assert_eq!(
+                native::shamap_select_branch(&a, depth),
+                portable::shamap_select_branch(&a, depth)
+            );
+            assert_eq!(
+                native::shamap_shared_prefix_len(&a, &b),
+                portable::shamap_shared_prefix_len(&a, &b)
+            );
 
             let mut address: [u8; 25] = array(&mut random);
             if round % 3 == 0 {
@@ -313,7 +431,10 @@ mod native_against_rustc {
             assert_eq!((text, count), portable::base58_encode_address(&address));
             assert_eq!(native::base58_decode_address(&text[..count]), Some(address));
             let noise = bytes_below(&mut random, 40);
-            assert_eq!(native::base58_decode_address(&noise), portable::base58_decode_address(&noise));
+            assert_eq!(
+                native::base58_decode_address(&noise),
+                portable::base58_decode_address(&noise)
+            );
         }
         let inputs: Vec<u64> = (0..10_000).map(|_| random.amount()).collect();
         assert_eq!(
@@ -326,7 +447,10 @@ mod native_against_rustc {
     #[test]
     fn corrupted_proofs() {
         let good = sample(b"MLN\0");
-        assert_eq!(native::verify_state_proof(&good.root, &good.key, &good.leaf, &good.nodes), Ok(3));
+        assert_eq!(
+            native::verify_state_proof(&good.root, &good.key, &good.leaf, &good.nodes),
+            Ok(3)
+        );
         for at in 0..good.nodes.len() {
             let mut nodes = good.nodes.clone();
             nodes[at] ^= 0x40;

@@ -803,11 +803,27 @@ pub fn run_preflight<T: Transactor + ?Sized>(transactor: &T, ctx: &PreflightCont
 
 /// Verifies `Sequence` or `TicketSequence` against the sender's `AccountRoot` (`checkSeqProxy`).
 pub fn check_seq_proxy(view: &dyn ReadView, tx: &STObject) -> Result<TER, TxEngineError> {
+    check_seq_proxy_with_sle(view, tx, None)
+}
+
+fn check_seq_proxy_with_sle(
+    view: &dyn ReadView,
+    tx: &STObject,
+    cached_sender: Option<(AccountId, &STObject)>,
+) -> Result<TER, TxEngineError> {
     let Some(acct) = tx.get_account(&sf::ACCOUNT) else {
         return Ok(TER::TemBadSrcAccount);
     };
-    let Some(sle) = view.read(&Keylet::account(&acct))? else {
-        return Ok(TER::TerNoAccount);
+    let owned_sle;
+    let sle = match cached_sender {
+        Some((cached_acct, cached_sle)) if cached_acct == acct => cached_sle,
+        _ => match view.read(&Keylet::account(&acct))? {
+            Some(s) => {
+                owned_sle = s;
+                &owned_sle
+            }
+            None => return Ok(TER::TerNoAccount),
+        },
     };
     let a_seq = sle.get_u32(&sf::SEQUENCE).unwrap_or(0);
     let Some(t_seq) = tx.get_u32(&sf::SEQUENCE) else {
@@ -847,11 +863,28 @@ pub fn check_prior_tx_and_last_ledger(
     tx: &STObject,
     tx_id: &Hash256,
 ) -> Result<TER, TxEngineError> {
+    check_prior_tx_and_last_ledger_with_sle(view, tx, tx_id, None)
+}
+
+fn check_prior_tx_and_last_ledger_with_sle(
+    view: &dyn ReadView,
+    tx: &STObject,
+    tx_id: &Hash256,
+    cached_sender: Option<(AccountId, &STObject)>,
+) -> Result<TER, TxEngineError> {
     let Some(acct) = tx.get_account(&sf::ACCOUNT) else {
         return Ok(TER::TemBadSrcAccount);
     };
-    let Some(sle) = view.read(&Keylet::account(&acct))? else {
-        return Ok(TER::TerNoAccount);
+    let owned_sle;
+    let sle = match cached_sender {
+        Some((cached_acct, cached_sle)) if cached_acct == acct => cached_sle,
+        _ => match view.read(&Keylet::account(&acct))? {
+            Some(s) => {
+                owned_sle = s;
+                &owned_sle
+            }
+            None => return Ok(TER::TerNoAccount),
+        },
     };
 
     if let Some(tx_prior) = tx.get_h256(&sf::ACCOUNT_TXN_ID) {
@@ -877,6 +910,15 @@ pub fn check_sign(
     tx: &STObject,
     flags: ApplyFlags,
 ) -> Result<TER, TxEngineError> {
+    check_sign_with_sle(view, tx, flags, None)
+}
+
+fn check_sign_with_sle(
+    view: &dyn ReadView,
+    tx: &STObject,
+    flags: ApplyFlags,
+    cached_sender: Option<(AccountId, &STObject)>,
+) -> Result<TER, TxEngineError> {
     let spk = tx.get_vl(&sf::SIGNING_PUB_KEY).unwrap_or(&[]);
     if flags.contains(ApplyFlags::BATCH)
         && (tx.flags() & TF_INNER_BATCH_TXN) != 0
@@ -891,10 +933,18 @@ pub fn check_sign(
     let Some(acct) = get_initiator(tx) else {
         return Ok(TER::TemBadSrcAccount);
     };
-    let Some(sle) = view.read(&Keylet::account(&acct))? else {
-        return Ok(TER::TerNoAccount);
+    let owned_sle;
+    let sle = match cached_sender {
+        Some((cached_acct, cached_sle)) if cached_acct == acct => cached_sle,
+        _ => match view.read(&Keylet::account(&acct))? {
+            Some(s) => {
+                owned_sle = s;
+                &owned_sle
+            }
+            None => return Ok(TER::TerNoAccount),
+        },
     };
-    if is_pseudo_account(&sle) {
+    if is_pseudo_account(sle) {
         return Ok(TER::TefBadAuth);
     }
 
@@ -917,7 +967,7 @@ pub fn check_sign(
             }
         }
     }
-    check_signing_key(view, tx, flags, acct, &sle)
+    check_signing_key(view, tx, flags, acct, sle)
 }
 
 fn check_signing_key(
@@ -1145,6 +1195,17 @@ pub fn check_fee(
     flags: ApplyFlags,
     load_fee_track: Option<&LoadFeeTrack>,
 ) -> Result<TER, TxEngineError> {
+    check_fee_with_sle(view, tx, base_fee, flags, load_fee_track, None)
+}
+
+fn check_fee_with_sle(
+    view: &dyn ReadView,
+    tx: &STObject,
+    base_fee: u64,
+    flags: ApplyFlags,
+    load_fee_track: Option<&LoadFeeTrack>,
+    cached_sender: Option<(AccountId, &STObject)>,
+) -> Result<TER, TxEngineError> {
     let fee_paid = match tx.get_amount(&sf::FEE) {
         Some(STAmount::Xrp { drops, negative }) if !negative => drops,
         _ => return Ok(TER::TemBadFee),
@@ -1177,14 +1238,26 @@ pub fn check_fee(
         return Ok(TER::TemBadSrcAccount);
     };
     let payer = get_fee_payer(view, tx, &initiator)?;
-    let Some(sle) = view.read(&payer.keylet())? else {
-        return Ok(if matches!(payer, FeePayer::SponsorPrefunded(_)) {
-            TER::TefInternal
-        } else {
-            TER::TerNoAccount
-        });
+    let owned_sle;
+    let sle = match (payer, cached_sender) {
+        (FeePayer::Initiator(_), Some((cached_acct, cached_sle))) if cached_acct == initiator => {
+            cached_sle
+        }
+        _ => match view.read(&payer.keylet())? {
+            Some(s) => {
+                owned_sle = s;
+                &owned_sle
+            }
+            None => {
+                return Ok(if matches!(payer, FeePayer::SponsorPrefunded(_)) {
+                    TER::TefInternal
+                } else {
+                    TER::TerNoAccount
+                });
+            }
+        },
     };
-    let spendable = payer.spendable(view, &sle);
+    let spendable = payer.spendable(view, sle);
 
     if spendable < fee_paid {
         if spendable > 0 && !view.is_open() {
@@ -1524,6 +1597,18 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         parent_batch_id,
     };
 
+    // Read sender AccountRoot once for Stage 2 preclaim checks and Stage 3 Sandbox seeding.
+    let cached_sender_owned: Option<(AccountId, STObject)> = if pseudo {
+        None
+    } else if let Some(acct) = tx.get_account(&sf::ACCOUNT) {
+        open_view
+            .read(&Keylet::account(&acct))?
+            .map(|sle| (acct, sle))
+    } else {
+        None
+    };
+    let cached_sender = cached_sender_owned.as_ref().map(|(acct, sle)| (*acct, sle));
+
     let mut preclaim_ter = if pseudo {
         if open_view.tx_exists(&tx_id) {
             TER::TefAlready
@@ -1531,9 +1616,9 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
             TER::TesSuccess
         }
     } else {
-        let mut ter = check_seq_proxy(open_view, tx)?;
+        let mut ter = check_seq_proxy_with_sle(open_view, tx, cached_sender)?;
         if ter.is_tes_success() {
-            ter = check_prior_tx_and_last_ledger(open_view, tx, &tx_id)?;
+            ter = check_prior_tx_and_last_ledger_with_sle(open_view, tx, &tx_id, cached_sender)?;
         }
         if ter.is_tes_success() {
             ter = check_sponsor(open_view, tx)?;
@@ -1542,14 +1627,21 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
             ter = check_permission(open_view, tx)?;
         }
         if ter.is_tes_success() {
-            ter = check_sign(open_view, tx, flags)?;
+            ter = check_sign_with_sle(open_view, tx, flags, cached_sender)?;
         }
         ter
     };
 
     let base_fee = transactor.calculate_base_fee(&pc_ctx);
     if !pseudo && preclaim_ter.is_tes_success() {
-        preclaim_ter = check_fee(open_view, tx, base_fee, flags, load_fee_track)?;
+        preclaim_ter = check_fee_with_sle(
+            open_view,
+            tx,
+            base_fee,
+            flags,
+            load_fee_track,
+            cached_sender,
+        )?;
     }
     if preclaim_ter.is_tes_success() {
         preclaim_ter = transactor.preclaim(&pc_ctx);
@@ -1581,6 +1673,9 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     };
 
     let mut sandbox = Sandbox::new(open_view, flags);
+    if let Some((cached_acct, cached_sle)) = cached_sender_owned {
+        sandbox.seed_cached(Keylet::account(&cached_acct).key, cached_sle);
+    }
     let (pre_fee_balance, mut fee_charged) = if pseudo {
         (0, 0)
     } else {

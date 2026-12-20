@@ -128,7 +128,11 @@ impl Base58Spec for Base58 {
             return None;
         }
         let mut out = [0u8; 25];
-        if Self::decode_into(text, &mut out) { Some(out) } else { None }
+        if Self::decode_into(text, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
     }
 
     fn encode_seed(bytes: &[u8; 23], out: &mut [u8; 32]) -> usize {
@@ -144,6 +148,10 @@ impl Base58Spec for Base58 {
             return None;
         }
         let mut out = [0u8; 23];
-        if Self::decode_into(text, &mut out) { Some(out) } else { None }
+        if Self::decode_into(text, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
     }
 }

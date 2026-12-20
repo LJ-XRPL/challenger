@@ -15,7 +15,13 @@ unsafe extern "C" {
     safe fn rattle_eff_close_time(close_time: u32, resolution: u8, parent_close_time: u32) -> u32;
     fn rattle_amm_swap_out(x: u64, y: u64, dx: u64, fee: u32, out: *mut u64) -> bool;
     fn rattle_amm_swap_out_fold(x: u64, y: u64, fee: u32, inputs: *const u64, count: usize) -> u64;
-    safe fn rattle_offers_cross(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> bool;
+    safe fn rattle_offers_cross(
+        taker_gets: u64,
+        taker_pays: u64,
+        maker_gets: u64,
+        maker_pays: u64,
+        is_passive: bool,
+    ) -> bool;
     safe fn rattle_vault_preview_deposit(assets: u64, total_assets: u64, total_shares: u64) -> u64;
     fn rattle_sha512_half(
         prefix: *const [u8; 4],
@@ -87,7 +93,11 @@ pub fn eff_close_time(close_time: u32, resolution: u8, parent_close_time: u32) -
 pub fn amm_swap_out(x: u64, y: u64, dx: u64, fee: u32) -> Option<u64> {
     let mut out = 0u64;
     // SAFETY: `out` is writable.
-    if unsafe { rattle_amm_swap_out(x, y, dx, fee, &mut out) } { Some(out) } else { None }
+    if unsafe { rattle_amm_swap_out(x, y, dx, fee, &mut out) } {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// The XOR of the outputs of each input swapped alone into the pool; 0 if the pool isn't live.
@@ -97,7 +107,13 @@ pub fn amm_swap_out_fold(x: u64, y: u64, fee: u32, inputs: &[u64]) -> u64 {
 }
 
 /// Whether an incoming offer crosses a resting one.
-pub fn offers_cross(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> bool {
+pub fn offers_cross(
+    taker_gets: u64,
+    taker_pays: u64,
+    maker_gets: u64,
+    maker_pays: u64,
+    is_passive: bool,
+) -> bool {
     rattle_offers_cross(taker_gets, taker_pays, maker_gets, maker_pays, is_passive)
 }
 
@@ -114,7 +130,16 @@ pub fn vault_preview_deposit(assets: u64, total_assets: u64, total_shares: u64) 
 pub fn sha512_half(prefix: &[u8; 4], first: &[u8], second: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     // SAFETY: each slice is readable for its length, and `out` is 32 writable bytes.
-    unsafe { rattle_sha512_half(prefix, first.as_ptr(), first.len(), second.as_ptr(), second.len(), &mut out) };
+    unsafe {
+        rattle_sha512_half(
+            prefix,
+            first.as_ptr(),
+            first.len(),
+            second.as_ptr(),
+            second.len(),
+            &mut out,
+        )
+    };
     out
 }
 
@@ -136,23 +161,57 @@ fn proof_error(status: u32) -> ProofError {
 }
 
 /// Verifies an account-state Merkle proof: `Ok(depth)` exactly if the leaf is under `root` at `key`.
-pub fn verify_state_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError> {
+pub fn verify_state_proof(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    leaf: &[u8],
+    proof_nodes: &[u8],
+) -> Result<usize, ProofError> {
     let mut depth = 0usize;
     // SAFETY: each slice is readable for its length, and `depth` is writable.
     let status = unsafe {
-        rattle_verify_state_proof(root, key, leaf.as_ptr(), leaf.len(), proof_nodes.as_ptr(), proof_nodes.len(), &mut depth)
+        rattle_verify_state_proof(
+            root,
+            key,
+            leaf.as_ptr(),
+            leaf.len(),
+            proof_nodes.as_ptr(),
+            proof_nodes.len(),
+            &mut depth,
+        )
     };
-    if status == 0 { Ok(depth) } else { Err(proof_error(status)) }
+    if status == 0 {
+        Ok(depth)
+    } else {
+        Err(proof_error(status))
+    }
 }
 
 /// Verifies a transaction Merkle proof: `Ok(depth)` exactly if the leaf is under `root` at `key`.
-pub fn verify_tx_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError> {
+pub fn verify_tx_proof(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    leaf: &[u8],
+    proof_nodes: &[u8],
+) -> Result<usize, ProofError> {
     let mut depth = 0usize;
     // SAFETY: each slice is readable for its length, and `depth` is writable.
     let status = unsafe {
-        rattle_verify_tx_proof(root, key, leaf.as_ptr(), leaf.len(), proof_nodes.as_ptr(), proof_nodes.len(), &mut depth)
+        rattle_verify_tx_proof(
+            root,
+            key,
+            leaf.as_ptr(),
+            leaf.len(),
+            proof_nodes.as_ptr(),
+            proof_nodes.len(),
+            &mut depth,
+        )
     };
-    if status == 0 { Ok(depth) } else { Err(proof_error(status)) }
+    if status == 0 {
+        Ok(depth)
+    } else {
+        Err(proof_error(status))
+    }
 }
 
 /// The nibble of `key` at `depth`; 0 for `depth >= 64`.
@@ -179,5 +238,9 @@ pub fn base58_encode_address(bytes: &[u8; 25]) -> ([u8; 35], usize) {
 pub fn base58_decode_address(text: &[u8]) -> Option<[u8; 25]> {
     let mut out = [0u8; 25];
     // SAFETY: `text` is readable for `text.len()` bytes, and `out` is 25 writable ones.
-    if unsafe { rattle_base58_decode_address(text.as_ptr(), text.len(), &mut out) } { Some(out) } else { None }
+    if unsafe { rattle_base58_decode_address(text.as_ptr(), text.len(), &mut out) } {
+        Some(out)
+    } else {
+        None
+    }
 }

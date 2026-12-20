@@ -42,7 +42,13 @@ pub fn amm_swap_out_fold(x: u64, y: u64, fee: u32, inputs: &[u64]) -> u64 {
 }
 
 /// Whether an incoming offer crosses a resting one.
-pub fn offers_cross(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> bool {
+pub fn offers_cross(
+    taker_gets: u64,
+    taker_pays: u64,
+    maker_gets: u64,
+    maker_pays: u64,
+    is_passive: bool,
+) -> bool {
     Kernels::offers_cross(taker_gets, taker_pays, maker_gets, maker_pays, is_passive)
 }
 
@@ -57,12 +63,22 @@ pub fn sha512_half(prefix: &[u8; 4], first: &[u8], second: &[u8]) -> [u8; 32] {
 }
 
 /// Verifies an account-state Merkle proof: `Ok(depth)` exactly if the leaf is under `root` at `key`.
-pub fn verify_state_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError> {
+pub fn verify_state_proof(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    leaf: &[u8],
+    proof_nodes: &[u8],
+) -> Result<usize, ProofError> {
     Kernel::verify_state_proof(root, key, leaf, proof_nodes)
 }
 
 /// Verifies a transaction Merkle proof: `Ok(depth)` exactly if the leaf is under `root` at `key`.
-pub fn verify_tx_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError> {
+pub fn verify_tx_proof(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    leaf: &[u8],
+    proof_nodes: &[u8],
+) -> Result<usize, ProofError> {
     Kernel::verify_tx_proof(root, key, leaf, proof_nodes)
 }
 

@@ -823,14 +823,23 @@ fn bench_decomposed_ledger_close(out: &mut Vec<BenchRow>) {
         format!("{} threads parallel verification", rayon::current_num_threads()),
     );
 
-    // Phase 3: TxEngine apply + metadata + invariants (in canonical order!)
+    // Phase 3: TxEngine apply + metadata + invariants (in canonical order, deferred SHAMap flush!)
     let engine = TransactionEngine::new();
     let mut view = OpenView::new_open(&header, &base_state, Rules::mainnet_defaults(), FeeSettings::default());
+    view.set_deferred_flush(true).unwrap();
     let t0 = Instant::now();
     let mut applied_blobs = Vec::with_capacity(n_txs);
     for item in &ordered {
         let tx = deserialize(&item.raw_tx).unwrap();
-        let res = engine.apply(&mut view, &tx, ApplyFlags::PREVERIFIED_SIG).unwrap();
+        let res = engine
+            .apply_precomputed(
+                &mut view,
+                &tx,
+                item.tx_id,
+                Some(&item.raw_tx),
+                ApplyFlags::PREVERIFIED_SIG,
+            )
+            .unwrap();
         assert!(res.ter.is_tes_success());
         let meta_bytes = res.meta.as_ref().and_then(|m| m.to_bytes().ok()).unwrap_or_default();
         let mut leaf = Vec::with_capacity(item.raw_tx.len() + meta_bytes.len() + 8);
@@ -847,11 +856,12 @@ fn bench_decomposed_ledger_close(out: &mut Vec<BenchRow>) {
         1,
         t0.elapsed().as_secs_f64(),
         None,
-        "canonical-order decode, apply, metadata, invariants",
+        "canonical-order decode, precomputed apply, deferred flush",
     );
 
-    // Phase 4: SHAMap state + tx-with-meta (SND\0) root_hash recomputation + state diff extraction
+    // Phase 4: Flush deferred state + SHAMap state & tx-with-meta (SND\0) root_hash
     let t0 = Instant::now();
+    view.flush_state().unwrap();
     let state_root = view.state_map().root_hash();
     let mut changed_entries = Vec::new();
     for item in base_state.diff(view.state_map()) {

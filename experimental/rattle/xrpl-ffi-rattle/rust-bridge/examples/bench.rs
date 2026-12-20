@@ -36,7 +36,10 @@ struct Row {
 }
 
 fn print(rows: &[Row]) {
-    println!("{:<34} {:>14} {:>14} {:>9}  unit", "kernel", "rustc -O", "Rattle O3", "ratio");
+    println!(
+        "{:<34} {:>14} {:>14} {:>9}  unit",
+        "kernel", "rustc -O", "Rattle O3", "ratio"
+    );
     for row in rows {
         let rate = |nanos: f64| row.amount / (nanos / 1e9);
         let rustc = rate(row.rustc.0);
@@ -44,9 +47,19 @@ fn print(rows: &[Row]) {
             Some((nanos, check)) => {
                 assert_eq!(check, row.rustc.1, "{}: the backends disagree", row.name);
                 let native = rate(nanos);
-                println!("{:<34} {:>14.2} {:>14.2} {:>8.2}x  {}", row.name, rustc, native, native / rustc, row.unit);
+                println!(
+                    "{:<34} {:>14.2} {:>14.2} {:>8.2}x  {}",
+                    row.name,
+                    rustc,
+                    native,
+                    native / rustc,
+                    row.unit
+                );
             }
-            None => println!("{:<34} {:>14.2} {:>14} {:>9}  {}", row.name, rustc, "-", "-", row.unit),
+            None => println!(
+                "{:<34} {:>14.2} {:>14} {:>9}  {}",
+                row.name, rustc, "-", "-", row.unit
+            ),
         }
     }
 }
@@ -65,7 +78,13 @@ macro_rules! row {
         };
         #[cfg(not(rattle_native))]
         let native = None;
-        $rows.push(Row { name: $name, unit: $unit, amount: $amount, rustc, native });
+        $rows.push(Row {
+            name: $name,
+            unit: $unit,
+            amount: $amount,
+            rustc,
+            native,
+        });
     }};
 }
 
@@ -83,10 +102,18 @@ fn main() {
     let node: Vec<u8> = (0..512).map(|_| next() as u8).collect();
     let large: Vec<u8> = (0..1 << 20).map(|_| next() as u8).collect();
     let inputs: Vec<u64> = (0..1_000_000).map(|_| next() % 1_000_000_000).collect();
-    let amounts: Vec<[u64; 4]> = (0..100_000).map(|_| [next() | 1, next() | 1, next(), next()]).collect();
-    let keys: Vec<[u8; 32]> = (0..10_000).map(|_| std::array::from_fn(|_| next() as u8)).collect();
-    let addresses: Vec<[u8; 25]> = (0..2_000).map(|_| std::array::from_fn(|_| next() as u8)).collect();
-    let prefixes: Vec<[u8; 3]> = (0..100_000).map(|_| [(next() % 255) as u8, next() as u8, next() as u8]).collect();
+    let amounts: Vec<[u64; 4]> = (0..100_000)
+        .map(|_| [next() | 1, next() | 1, next(), next()])
+        .collect();
+    let keys: Vec<[u8; 32]> = (0..10_000)
+        .map(|_| std::array::from_fn(|_| next() as u8))
+        .collect();
+    let addresses: Vec<[u8; 25]> = (0..2_000)
+        .map(|_| std::array::from_fn(|_| next() as u8))
+        .collect();
+    let prefixes: Vec<[u8; 3]> = (0..100_000)
+        .map(|_| [(next() % 255) as u8, next() as u8, next() as u8])
+        .collect();
 
     // A leaf three inner nodes below the root.
     let key = keys[0];
@@ -104,85 +131,167 @@ fn main() {
         hash = portable::sha512_half(b"MIN\0", &body, &[]);
     }
     let root = hash;
-    assert_eq!(portable::verify_state_proof(&root, &key, leaf, &proof), Ok(3));
+    assert_eq!(
+        portable::verify_state_proof(&root, &key, leaf, &proof),
+        Ok(3)
+    );
 
     let mut rows = Vec::new();
     row!(rows, "sha512_half, 1 MiB", "MiB/s", 1.0, 20, |api| {
         api::sha512_half(b"MLN\0", black_box(&large), &[])[0] as u64
     });
-    row!(rows, "sha512_half, 516-byte inner node", "MiB/s", 20_000.0 * 516.0 / 1_048_576.0, 10, |api| {
-        let mut acc = 0u64;
-        for _ in 0..20_000 {
-            acc ^= api::sha512_half(b"MIN\0", black_box(&node), &[])[0] as u64;
+    row!(
+        rows,
+        "sha512_half, 516-byte inner node",
+        "MiB/s",
+        20_000.0 * 516.0 / 1_048_576.0,
+        10,
+        |api| {
+            let mut acc = 0u64;
+            for _ in 0..20_000 {
+                acc ^= api::sha512_half(b"MIN\0", black_box(&node), &[])[0] as u64;
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "sha512_half, 68-byte message", "M hashes/s", 0.2, 10, |api| {
-        let mut acc = 0u64;
-        for _ in 0..200_000 {
-            acc ^= api::sha512_half(b"MLN\0", black_box(&small), &[])[0] as u64;
+    );
+    row!(
+        rows,
+        "sha512_half, 68-byte message",
+        "M hashes/s",
+        0.2,
+        10,
+        |api| {
+            let mut acc = 0u64;
+            for _ in 0..200_000 {
+                acc ^= api::sha512_half(b"MLN\0", black_box(&small), &[])[0] as u64;
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "verify_state_proof, depth 3", "K proofs/s", 20.0, 10, |api| {
-        let mut acc = 0u64;
-        for _ in 0..20_000 {
-            acc += api::verify_state_proof(black_box(&root), &key, leaf, &proof).unwrap_or(0) as u64;
+    );
+    row!(
+        rows,
+        "verify_state_proof, depth 3",
+        "K proofs/s",
+        20.0,
+        10,
+        |api| {
+            let mut acc = 0u64;
+            for _ in 0..20_000 {
+                acc += api::verify_state_proof(black_box(&root), &key, leaf, &proof).unwrap_or(0)
+                    as u64;
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "amm_swap_out_fold, 1M quotes", "M swaps/s", 1.0, 20, |api| {
-        api::amm_swap_out_fold(black_box(123_456_789_012), 987_654_321_098, 30, &inputs)
-    });
-    row!(rows, "base58_encode_address", "M addresses/s", 0.002, 20, |api| {
-        let mut acc = 0u64;
-        for address in &addresses {
-            acc += api::base58_encode_address(black_box(address)).1 as u64;
+    );
+    row!(
+        rows,
+        "amm_swap_out_fold, 1M quotes",
+        "M swaps/s",
+        1.0,
+        20,
+        |api| { api::amm_swap_out_fold(black_box(123_456_789_012), 987_654_321_098, 30, &inputs) }
+    );
+    row!(
+        rows,
+        "base58_encode_address",
+        "M addresses/s",
+        0.002,
+        20,
+        |api| {
+            let mut acc = 0u64;
+            for address in &addresses {
+                acc += api::base58_encode_address(black_box(address)).1 as u64;
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "shamap_shared_prefix_len", "M calls/s", 0.01, 20, |api| {
-        let mut acc = 0u64;
-        for pair in keys.windows(2) {
-            acc += api::shamap_shared_prefix_len(black_box(&pair[0]), &pair[0]) as u64;
-            acc += api::shamap_shared_prefix_len(&pair[0], &pair[1]) as u64;
+    );
+    row!(
+        rows,
+        "shamap_shared_prefix_len",
+        "M calls/s",
+        0.01,
+        20,
+        |api| {
+            let mut acc = 0u64;
+            for pair in keys.windows(2) {
+                acc += api::shamap_shared_prefix_len(black_box(&pair[0]), &pair[0]) as u64;
+                acc += api::shamap_shared_prefix_len(&pair[0], &pair[1]) as u64;
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "amm_swap_out (one call each)", "M calls/s", 0.1, 20, |api| {
-        let mut acc = 0u64;
-        for [x, y, dx, _] in &amounts {
-            acc ^= api::amm_swap_out(black_box(*x), *y, *dx, 30).unwrap_or(0);
+    );
+    row!(
+        rows,
+        "amm_swap_out (one call each)",
+        "M calls/s",
+        0.1,
+        20,
+        |api| {
+            let mut acc = 0u64;
+            for [x, y, dx, _] in &amounts {
+                acc ^= api::amm_swap_out(black_box(*x), *y, *dx, 30).unwrap_or(0);
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "offers_cross (one call each)", "M calls/s", 0.1, 20, |api| {
-        let mut acc = 0u64;
-        for [a, b, c, d] in &amounts {
-            acc += api::offers_cross(black_box(*a), *b, *c, *d, false) as u64;
+    );
+    row!(
+        rows,
+        "offers_cross (one call each)",
+        "M calls/s",
+        0.1,
+        20,
+        |api| {
+            let mut acc = 0u64;
+            for [a, b, c, d] in &amounts {
+                acc += api::offers_cross(black_box(*a), *b, *c, *d, false) as u64;
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "vault_preview_deposit (one call)", "M calls/s", 0.1, 20, |api| {
-        let mut acc = 0u64;
-        for [a, b, c, _] in &amounts {
-            acc ^= api::vault_preview_deposit(black_box(*a >> 20), *b >> 10, *c >> 10).unwrap_or(0);
+    );
+    row!(
+        rows,
+        "vault_preview_deposit (one call)",
+        "M calls/s",
+        0.1,
+        20,
+        |api| {
+            let mut acc = 0u64;
+            for [a, b, c, _] in &amounts {
+                acc ^= api::vault_preview_deposit(black_box(*a >> 20), *b >> 10, *c >> 10)
+                    .unwrap_or(0);
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "round_close_time (one call each)", "M calls/s", 0.1, 20, |api| {
-        let mut acc = 0u64;
-        for [a, b, _, _] in &amounts {
-            acc += api::round_close_time(black_box(*a as u32), *b as u8) as u64;
+    );
+    row!(
+        rows,
+        "round_close_time (one call each)",
+        "M calls/s",
+        0.1,
+        20,
+        |api| {
+            let mut acc = 0u64;
+            for [a, b, _, _] in &amounts {
+                acc += api::round_close_time(black_box(*a as u32), *b as u8) as u64;
+            }
+            acc
         }
-        acc
-    });
-    row!(rows, "decode_vl (one call each)", "M calls/s", 0.1, 20, |api| {
-        let mut acc = 0u64;
-        for prefix in &prefixes {
-            acc += api::decode_vl(black_box(prefix), 0).map(|(len, _)| len as u64).unwrap_or(0);
+    );
+    row!(
+        rows,
+        "decode_vl (one call each)",
+        "M calls/s",
+        0.1,
+        20,
+        |api| {
+            let mut acc = 0u64;
+            for prefix in &prefixes {
+                acc += api::decode_vl(black_box(prefix), 0)
+                    .map(|(len, _)| len as u64)
+                    .unwrap_or(0);
+            }
+            acc
         }
-        acc
-    });
+    );
     print(&rows);
 }

@@ -2092,6 +2092,15 @@ impl<'a> Sandbox<'a> {
         }
     }
 
+    /// Pre-seeds an unmodified base SLE into the sandbox cache so subsequent `peek`/`read`
+    /// calls on the same key avoid a redundant `base.read()` lookup and clone.
+    pub(crate) fn seed_cached(&mut self, key: Hash256, sle: STObject) {
+        self.table
+            .entries
+            .entry(key)
+            .or_insert(OverlayAction::Cache(sle));
+    }
+
     /// Consumes this sandbox and releases its borrow of `base`, returning an owned [`SandboxCommit`].
     #[must_use]
     pub fn into_commit(self) -> SandboxCommit {

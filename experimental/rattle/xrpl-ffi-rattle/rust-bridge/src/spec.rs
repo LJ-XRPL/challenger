@@ -44,7 +44,13 @@ pub trait FfiSpec {
     /// Whether an incoming offer crosses a resting one: every amount is non-zero and the maker's
     /// rate `maker_pays / maker_gets` is no worse than the taker's limit `taker_gets / taker_pays`.
     /// A passive taker needs a strictly better rate.
-    fn offers_cross(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> bool;
+    fn offers_cross(
+        taker_gets: u64,
+        taker_pays: u64,
+        maker_gets: u64,
+        maker_pays: u64,
+        is_passive: bool,
+    ) -> bool;
 
     /// Shares minted for depositing `assets`: `assets * total_shares / total_assets`, rounded down.
     ///
@@ -127,10 +133,22 @@ pub trait KernelSpec {
 
     /// Feeds `data[from..from + count]` into the hash. `filled` is how much of `block` is in use,
     /// and the result is the new value of that. A range outside `data` feeds nothing.
-    fn absorb(state: &mut [u64; 8], block: &mut [u8; 128], filled: usize, data: &[u8], from: usize, count: usize) -> usize;
+    fn absorb(
+        state: &mut [u64; 8],
+        block: &mut [u8; 128],
+        filled: usize,
+        data: &[u8],
+        from: usize,
+        count: usize,
+    ) -> usize;
 
     /// Pads, and returns the first 32 bytes of the digest. `total` is the message's length in bytes.
-    fn finish_half(state: &mut [u64; 8], block: &mut [u8; 128], filled: usize, total: u64) -> [u8; 32];
+    fn finish_half(
+        state: &mut [u64; 8],
+        block: &mut [u8; 128],
+        filled: usize,
+        total: u64,
+    ) -> [u8; 32];
 
     /// `SHA512(prefix || first || second)[0..32]`.
     fn sha512_half(prefix: &[u8; 4], first: &[u8], second: &[u8]) -> [u8; 32];
@@ -158,7 +176,12 @@ pub trait KernelSpec {
     fn decode_full(data: &[u8], from: usize, children: &mut [u8; 512]) -> bool;
 
     /// Decodes the body of a compressed inner node, `data[from..from + body_len]`.
-    fn decode_compressed(data: &[u8], from: usize, body_len: usize, children: &mut [u8; 512]) -> bool;
+    fn decode_compressed(
+        data: &[u8],
+        from: usize,
+        body_len: usize,
+        children: &mut [u8; 512],
+    ) -> bool;
 
     /// Decodes the wire inner node `data[from..from + len]` (body, then type byte) into its 16
     /// child hashes. `false` if it is not a well-formed inner node.
@@ -170,21 +193,42 @@ pub trait KernelSpec {
 
     /// Climbs from the hash `leaf_hash` through `count` inner nodes, which have to be all of
     /// `proof_nodes`, and returns the hash of the topmost one.
-    fn climb(key: &[u8; 32], leaf_hash: &[u8; 32], proof_nodes: &[u8], count: usize) -> Result<[u8; 32], ProofError>;
+    fn climb(
+        key: &[u8; 32],
+        leaf_hash: &[u8; 32],
+        proof_nodes: &[u8],
+        count: usize,
+    ) -> Result<[u8; 32], ProofError>;
 
     /// Verifies that a leaf with hash `SHA512Half(leaf_prefix || leaf || key)` lies under `root` at
     /// `key`. It accepts exactly the commitments of `specs.merkle.Included`, and returns the number
     /// of inner nodes.
-    fn verify_inclusion(root: &[u8; 32], key: &[u8; 32], leaf_prefix: &[u8; 4], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>;
+    fn verify_inclusion(
+        root: &[u8; 32],
+        key: &[u8; 32],
+        leaf_prefix: &[u8; 4],
+        leaf: &[u8],
+        proof_nodes: &[u8],
+    ) -> Result<usize, ProofError>;
 
     /// Whether `nodes` is a sequence of length-prefixed nodes, however many. It only picks an error.
     fn framing_is_sound(nodes: &[u8]) -> bool;
 
     /// Verifies an account-state proof (leaf prefix `MLN\0`).
-    fn verify_state_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>;
+    fn verify_state_proof(
+        root: &[u8; 32],
+        key: &[u8; 32],
+        leaf: &[u8],
+        proof_nodes: &[u8],
+    ) -> Result<usize, ProofError>;
 
     /// Verifies a transaction proof (leaf prefix `SND\0`).
-    fn verify_tx_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>;
+    fn verify_tx_proof(
+        root: &[u8; 32],
+        key: &[u8; 32],
+        leaf: &[u8],
+        proof_nodes: &[u8],
+    ) -> Result<usize, ProofError>;
 
     /// Big-endian `u32` at `data[at..at + 4]`, or 0 if that is out of range.
     fn be32(data: &[u8], at: usize) -> u32;
@@ -197,7 +241,10 @@ pub trait KernelSpec {
 
     /// Decodes a 118-byte ledger header and checks that it hashes to `trusted_hash`. It accepts
     /// exactly `specs.header.Trusted`, and what it returns is what the bytes decode to.
-    fn verify_ledger_header(bytes: &[u8], trusted_hash: &[u8; 32]) -> Result<LedgerHeader, ProofError>;
+    fn verify_ledger_header(
+        bytes: &[u8],
+        trusted_hash: &[u8; 32],
+    ) -> Result<LedgerHeader, ProofError>;
 }
 
 /// Contracts of `alphabet.rs`: the two digit maps of the XRPL alphabet.
