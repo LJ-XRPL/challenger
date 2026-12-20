@@ -2188,7 +2188,17 @@ async fn main() {
                             .as_secs()
                             .saturating_sub(946_684_800)
                             as u32;
-                        match st.edge_verifier.write().await.ingest_unl(&body, now_re) {
+                        let unl_res = {
+                            let mut ev = st.edge_verifier.write().await;
+                            let res = ev.ingest_unl(&body, now_re);
+                            // Always sync trusted signers (including empty set on publisher revocation).
+                            let keys = ev.trusted_signer_keys();
+                            if res.is_ok() || ev.unl_count() == 0 {
+                                st.overlay.set_trusted_signers(Some(keys));
+                            }
+                            res
+                        };
+                        match unl_res {
                             Ok(sum) => {
                                 info!(
                                     seq = sum.sequence,

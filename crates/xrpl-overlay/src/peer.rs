@@ -731,9 +731,19 @@ async fn run_peer_session<S>(
                         break;
                     };
                     let write_res = tokio::time::timeout(WRITE_TIMEOUT, async {
+                        const MAX_COALESCED_FRAMES: usize = 64;
+                        const MAX_COALESCED_BYTES: usize = 512 * 1024;
                         writer.write_all(&frame).await?;
-                        // Coalesce immediately available frames before flushing.
-                        while let Ok(next) = write_rx.try_recv() {
+                        let mut frames = 1usize;
+                        let mut bytes = frame.len();
+                        // Coalesce immediately available frames up to a bounded batch before flushing
+                        // so sustained traffic cannot trigger spurious WRITE_TIMEOUT disconnects.
+                        while frames < MAX_COALESCED_FRAMES && bytes < MAX_COALESCED_BYTES {
+                            let Ok(next) = write_rx.try_recv() else {
+                                break;
+                            };
+                            bytes = bytes.saturating_add(next.len());
+                            frames += 1;
                             writer.write_all(&next).await?;
                         }
                         writer.flush().await
@@ -1040,15 +1050,19 @@ async fn process_buffered_frames(
     tx_dedup: Option<&TxDedupFilter>,
     trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
 ) -> Result<(), String> {
+    let mut saw_oversized_buf = read_buf.capacity() > 1024 * 1024;
     loop {
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
             return Err("local shutdown".to_owned());
         }
+        saw_oversized_buf |= read_buf.capacity() > 1024 * 1024;
         let decoded = match try_decode_frame(read_buf) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                if read_buf.is_empty() && read_buf.capacity() > 1024 * 1024 {
-                    *read_buf = BytesMut::with_capacity(64 * 1024);
+                if saw_oversized_buf && read_buf.len() <= 64 * 1024 {
+                    let mut fresh = BytesMut::with_capacity(64 * 1024);
+                    fresh.extend_from_slice(read_buf);
+                    *read_buf = fresh;
                 }
                 return Ok(());
             }

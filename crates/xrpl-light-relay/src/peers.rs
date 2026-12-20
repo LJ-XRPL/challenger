@@ -431,19 +431,34 @@ pub(super) async fn run_overlay_loop(
                     }
                 }
                 PeerMessage::Manifests(manifests) => {
-                    for m in manifests.list.into_iter().take(32) {
-                        let accepted = {
-                            let mut ev = state.edge_verifier.write().await;
-                            ev.unl_count() > 0 && ev.ingest_manifest_bytes(&m.stobject)
-                        };
-                        if accepted {
-                            let frame = pack_binary_frame(BIN_TAG_MANIFEST, &m.stobject);
-                            let _ = state
-                                .broadcast_tx
-                                .send(BroadcastItem::HeaderOrManifest(frame));
-                        } else {
-                            state.non_unl_filtered.fetch_add(1, Ordering::Relaxed);
+                    let mut accepted_frames = Vec::new();
+                    let mut rejected_count = 0u64;
+                    {
+                        let mut ev = state.edge_verifier.write().await;
+                        let has_unl = ev.unl_count() > 0;
+                        for m in manifests.list.into_iter().take(32) {
+                            if has_unl && ev.ingest_manifest_bytes(&m.stobject) {
+                                accepted_frames
+                                    .push(pack_binary_frame(BIN_TAG_MANIFEST, &m.stobject));
+                            } else {
+                                rejected_count += 1;
+                            }
                         }
+                        if !accepted_frames.is_empty() {
+                            state
+                                .overlay
+                                .set_trusted_signers(Some(ev.trusted_signer_keys()));
+                        }
+                    }
+                    if rejected_count > 0 {
+                        state
+                            .non_unl_filtered
+                            .fetch_add(rejected_count, Ordering::Relaxed);
+                    }
+                    for frame in accepted_frames {
+                        let _ = state
+                            .broadcast_tx
+                            .send(BroadcastItem::HeaderOrManifest(frame));
                     }
                 }
                 PeerMessage::Endpoints(eps) => {
@@ -551,6 +566,15 @@ pub(super) async fn run_overlay_loop(
                                 .get(&cookie)
                                 .copied();
                             if let Some((proof_key, has_fallback, sent_at)) = entry {
+                                let expected_info_type = match proof_key.2 {
+                                    TMLedgerMapType::LmAccountState => TMLedgerInfoType::LiAsNode,
+                                    TMLedgerMapType::LmTransaction => TMLedgerInfoType::LiTxNode,
+                                };
+                                if data.info_type != expected_info_type
+                                    || data.ledger_hash != proof_key.0
+                                {
+                                    continue;
+                                }
                                 if !state
                                     .pending_proofs
                                     .lock()
@@ -572,13 +596,17 @@ pub(super) async fn run_overlay_loop(
                                 if !check_proof_response_bounds(&resp) {
                                     continue;
                                 }
-                                let cache_verdict = verify_proof_for_cache(&state, &resp).await;
-                                let is_corrupt = cache_verdict == Some(false);
-                                let is_usable =
-                                    resp.error.is_none() && !resp.path.is_empty() && !is_corrupt;
-                                if !is_usable && has_fallback {
-                                    continue;
-                                }
+                                let has_proof_payload =
+                                    resp.error.is_none() && !resp.path.is_empty();
+                                let cache_verdict = if has_proof_payload {
+                                    verify_proof_for_cache(&state, &resp).await
+                                } else {
+                                    None
+                                };
+                                let is_corrupt = has_proof_payload && cache_verdict == Some(false);
+                                // Always penalize genuinely corrupt proof payloads BEFORE the
+                                // fallback continue, while preserving the shared cookie so
+                                // hedged/fallback peers can still fulfill the request.
                                 if is_corrupt {
                                     if let Ok(mut pm) = state.peer_model.lock() {
                                         pm.record_reply(
@@ -588,6 +616,10 @@ pub(super) async fn run_overlay_loop(
                                             true,
                                         );
                                     }
+                                    continue;
+                                }
+                                let is_usable = has_proof_payload;
+                                if !is_usable && has_fallback {
                                     continue;
                                 }
                                 state

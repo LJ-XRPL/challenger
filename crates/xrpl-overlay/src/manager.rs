@@ -853,11 +853,38 @@ fn try_acquire_pending_ip(inner: &OverlayInner, peer_ip: IpAddr) -> Option<Pendi
     })
 }
 
+fn is_public_redirect_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_documentation()
+                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 0x40) // CGNAT / Tailscale
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (s[0] & 0xfe00) != 0xfc00 // ULA
+                && (s[0] & 0xffc0) != 0xfe80 // link-local
+        }
+    }
+}
+
 fn redirect_addrs(table: &Arc<RwLock<PeerTable>>) -> Vec<SocketAddr> {
     let tbl = table.read().expect("peer table lock poisoned");
     tbl.by_id
         .values()
-        .map(|h| h.snapshot().addr)
+        .filter_map(|h| {
+            let snap = h.snapshot();
+            (snap.direction == PeerDirection::Outbound && is_public_redirect_ip(snap.addr.ip()))
+                .then_some(snap.addr)
+        })
         .take(8)
         .collect()
 }
@@ -878,7 +905,7 @@ async fn handle_inbound_owned(
     }
 
     let max_inbound = inner.config.effective_max_inbound_peers();
-    let is_full = {
+    let (slot_full, ip_full) = {
         let tbl = inner.table.read().expect("peer table lock poisoned");
         let inbound_count = tbl
             .by_id
@@ -905,9 +932,17 @@ async fn handle_inbound_owned(
                         .unwrap_or(0)
                     >= inner.config.max_inbound_per_ip
         };
-        tbl.by_id.len() >= inner.config.max_peers || inbound_count >= max_inbound || ip_full
+        (
+            tbl.by_id.len() >= inner.config.max_peers || inbound_count >= max_inbound,
+            ip_full,
+        )
     };
-    if is_full {
+    // Drop per-IP-capped connections immediately at TCP accept without performing an
+    // asymmetric TLS handshake or burning an inbound_sem permit on 503 redirects.
+    if ip_full {
+        return;
+    }
+    if slot_full {
         let addrs = redirect_addrs(&inner.table);
         let reject_timeout = inner.config.handshake_timeout.min(Duration::from_secs(5));
         tokio::select! {

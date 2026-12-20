@@ -1553,6 +1553,23 @@ impl LightVerifier {
         self.unl_validators.len()
     }
 
+    /// Returns the set of raw 33-byte public keys (UNL master keys plus all active ephemeral
+    /// signing keys mapped to UNL masters) trusted to sign proposals and validations.
+    #[must_use]
+    pub fn trusted_signer_keys(&self) -> HashSet<Vec<u8>> {
+        let mut out =
+            HashSet::with_capacity(self.unl_validators.len() + self.ephemeral_to_master.len());
+        for master in &self.unl_validators {
+            out.insert(master.as_bytes().to_vec());
+        }
+        for (ephemeral, master) in &self.ephemeral_to_master {
+            if self.unl_validators.contains(master) {
+                out.insert(ephemeral.as_bytes().to_vec());
+            }
+        }
+        out
+    }
+
     /// Returns the verified UNL sequence number, if loaded.
     #[must_use]
     pub fn unl_sequence(&self) -> Option<u32> {
