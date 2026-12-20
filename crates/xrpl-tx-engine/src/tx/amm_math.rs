@@ -1702,6 +1702,9 @@ pub fn adjust_asset_in_by_tokens(
     let mut tokens_adj = *tokens;
     if asset_adj > *amount {
         let diff = asset_adj.sub(amount)?;
+        if diff >= *amount {
+            return Ok((STAmount::zero_for_issue(tokens.issue()), *amount));
+        }
         let adj_amount = amount.sub(&diff)?;
         let t = lp_tokens_out(balance, &adj_amount, lpt_amm_balance, tfee, rules)?;
         tokens_adj = adjust_lp_tokens(lpt_amm_balance, &t, IsDeposit::Yes)?;
@@ -1733,6 +1736,9 @@ pub fn adjust_asset_out_by_tokens(
     let mut tokens_adj = *tokens;
     if asset_adj > *amount {
         let diff = asset_adj.sub(amount)?;
+        if diff >= *amount {
+            return Ok((STAmount::zero_for_issue(tokens.issue()), *amount));
+        }
         let adj_amount = amount.sub(&diff)?;
         let t = lp_tokens_in(balance, &adj_amount, lpt_amm_balance, tfee, rules)?;
         tokens_adj = adjust_lp_tokens(lpt_amm_balance, &t, IsDeposit::No)?;

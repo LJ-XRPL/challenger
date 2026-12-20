@@ -692,7 +692,10 @@ impl LakehouseReader {
             let futs = chunk.iter().map(|&b| async move {
                 let key = format!("tx_idx_v3/{b:09}.txfp.zst");
                 let comp = self.r2_get(&key, None).await.ok().flatten()?;
-                let seqs = find_tx_prefix_in_shard(&comp, p8).ok()?;
+                let seqs = tokio::task::spawn_blocking(move || find_tx_prefix_in_shard(&comp, p8))
+                    .await
+                    .ok()?
+                    .ok()?;
                 if seqs.is_empty() {
                     None
                 } else {

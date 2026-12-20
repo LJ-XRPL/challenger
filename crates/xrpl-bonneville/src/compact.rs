@@ -233,7 +233,7 @@ impl FlatState {
         }
         let source_set: HashSet<u32> = sources.iter().copied().collect();
 
-        // Tombstones at or below this ledger shadow nothing that stays on disk.
+        // Tombstones strictly below this ledger shadow nothing that stays on disk.
         let drop_tombstones_upto = self
             .log
             .iter()
@@ -277,7 +277,7 @@ impl FlatState {
             };
             let end = scan_records(&file, SEG_HEADER_LEN, len, |off, r| {
                 if r.is_tombstone() {
-                    if r.seq <= drop_tombstones_upto {
+                    if r.seq < drop_tombstones_upto {
                         stats.tombstones_dropped += 1;
                     } else {
                         out.put(self, r.flags, &r.key, r.seq, r.blob)?;
@@ -807,7 +807,7 @@ impl CompactionJob {
                     };
 
                     if r.is_tombstone() {
-                        if r.seq <= self.drop_tombstones_upto {
+                        if r.seq < self.drop_tombstones_upto {
                             stats.tombstones_dropped += 1;
                         } else {
                             append(r.flags, &r.key, r.seq, r.blob, true)?;

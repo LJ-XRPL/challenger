@@ -454,7 +454,7 @@ impl Transactor for AMMDeposit {
                 }
                 let (tokens_adj, amt_adj) =
                     adjust_asset_in_by_tokens(&rules, &bal, &amt, &lpt_bal, &tokens, tfee)?;
-                if tokens_adj.is_zero() {
+                if tokens_adj.is_zero() || tokens_adj.is_negative() {
                     return Ok(TER::TecAmmInvalidTokens);
                 }
                 if lp_min.is_some_and(|min| tokens_adj < min) {
@@ -495,7 +495,7 @@ impl Transactor for AMMDeposit {
                     }
                     let (tokens_adj, amt_adj) =
                         adjust_asset_in_by_tokens(&rules, &bal, &amt, &lpt_bal, &lp_out, tfee)?;
-                    if tokens_adj.is_zero() || amt_adj > amt {
+                    if tokens_adj.is_zero() || tokens_adj.is_negative() || amt_adj > amt {
                         return Ok(TER::TecAmmFailed);
                     }
                     (amt_adj, None, tokens_adj, false)
@@ -535,7 +535,7 @@ impl Transactor for AMMDeposit {
                     }
                     let (tokens_adj, amt_adj) =
                         adjust_asset_in_by_tokens(&rules, &bal, &amt, &lpt_bal, &tokens, tfee)?;
-                    if tokens_adj.is_zero() {
+                    if tokens_adj.is_zero() || tokens_adj.is_negative() {
                         return Ok(TER::TecAmmInvalidTokens);
                     }
                     let ep = Number::from_amount(&amt_adj) / Number::from_amount(&tokens_adj);
@@ -690,7 +690,7 @@ fn solve_deposit_eprice(
     }
     let (tokens_adj, amt_adj) =
         adjust_asset_in_by_tokens(rules, bal, &amt_dep, lpt_bal, &tokens, tfee)?;
-    if tokens_adj.is_zero() {
+    if tokens_adj.is_zero() || tokens_adj.is_negative() {
         return Ok(None);
     }
     Ok(Some((amt_adj, tokens_adj)))

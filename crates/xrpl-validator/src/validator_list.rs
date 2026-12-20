@@ -22,12 +22,19 @@ struct Manifest {
 
 impl Manifest {
     fn decode(raw: &[u8]) -> Option<Self> {
+        Self::decode_if(raw, |_, _| true)
+    }
+
+    fn decode_if(raw: &[u8], accept: impl FnOnce(NodePublicKey, u32) -> bool) -> Option<Self> {
         if raw.len() > MAX_MANIFEST {
             return None;
         }
         let obj = deserialize_with_options(raw, false).ok()?;
         let master = NodePublicKey::from_slice(obj.get_vl(&sf::PUBLIC_KEY)?).ok()?;
         let sequence = obj.get_u32(&sf::SEQUENCE)?;
+        if !accept(master, sequence) {
+            return None;
+        }
         let payload = serialize_for_signing(&obj).ok()?;
         if !master.verify_prefixed(
             HashPrefix::Manifest,
@@ -181,6 +188,7 @@ impl ValidatorList {
                 .is_none_or(|m| manifest.sequence > m.sequence)
             {
                 self.publisher = Some(manifest);
+                best = None;
             }
             let Ok(raw) = decode_base64(&entry.blob) else {
                 if multi {
@@ -219,6 +227,11 @@ impl ValidatorList {
         let Some((list, manifest)) = best else {
             return Ok(());
         };
+        // Reject a list signed by a publisher manifest that was superseded by a later
+        // higher-sequence manifest in the same v2 envelope.
+        if self.publisher.is_some_and(|p| p != manifest) {
+            return Ok(());
+        }
         let mut listed = HashSet::new();
         let mut manifests = Vec::new();
         for entry in list.validators {
@@ -238,7 +251,6 @@ impl ValidatorList {
             }
         }
         self.listed = listed;
-        self.publisher = Some(manifest);
         self.sequence = Some(list.sequence);
         self.expires = list.expiration;
         for manifest in manifests {
@@ -260,12 +272,32 @@ impl ValidatorList {
         }
     }
 
+    /// Ingests the node's own configured `[validator_token]` manifest on startup so ephemeral
+    /// signing keys map to their UNL master key immediately, even before the first VL fetch.
+    pub(crate) fn ingest_own_manifest(&mut self, raw: &[u8]) -> bool {
+        Manifest::decode(raw).is_some_and(|m| self.apply_manifest(m))
+    }
+
     pub(crate) fn ingest_peer_manifest(
         &mut self,
         raw: &[u8],
         static_keys: &[NodePublicKey],
     ) -> bool {
-        let Some(m) = Manifest::decode(raw) else {
+        let pinned = self.pinned;
+        let publisher = self.publisher;
+        let listed = &self.listed;
+        let manifests = &self.manifests;
+        // Pre-filter unknown master keys and non-advancing sequences BEFORE running any
+        // expensive ECDSA/Ed25519 signature verifications on the consensus event loop.
+        let Some(m) = Manifest::decode_if(raw, |master, seq| {
+            if Some(master) == pinned && seq == u32::MAX {
+                return publisher.is_none_or(|pub_m| seq > pub_m.sequence);
+            }
+            if !static_keys.contains(&master) && !listed.contains(&master) {
+                return false;
+            }
+            manifests.get(&master).is_none_or(|cur| seq > cur.sequence)
+        }) else {
             return false;
         };
         if Some(m.master) == self.pinned && m.signing.is_none() {

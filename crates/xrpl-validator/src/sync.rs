@@ -1098,7 +1098,26 @@ impl SyncEngine {
             return;
         }
         if self.pending_ledgers.len() >= MAX_PENDING_SYNCS {
-            return;
+            if is_backfill {
+                return;
+            }
+            // Evict the lowest-priority non-active entry (preferring backfill, then lowest seq)
+            // so live tip headers are never dropped during a long catchup.
+            let victim = self
+                .pending_ledgers
+                .iter()
+                .filter(|(_, e)| {
+                    matches!(
+                        e.stage,
+                        LedgerSyncStage::HeaderOnly { .. } | LedgerSyncStage::AwaitingBase
+                    )
+                })
+                .min_by_key(|(_, e)| (!e.is_backfill, e.ledger_seq))
+                .map(|(h, _)| *h);
+            let Some(v) = victim else {
+                return;
+            };
+            self.pending_ledgers.remove(&v);
         }
         self.pending_ledgers.insert(
             ledger_hash,
@@ -1844,11 +1863,11 @@ impl SyncEngine {
         let Some(entry) = self.pending_tx_sets.get_mut(&hash) else {
             return Ok(None);
         };
+        let Some(sent_ms) = entry.sent_by_peer.remove(&peer_id) else {
+            debug!(%hash, ?peer_id, "ignoring unsolicited TxSet reply from unqueried peer");
+            return Ok(None);
+        };
         if ldata.error.is_some() {
-            if entry.sent_by_peer.remove(&peer_id).is_none() {
-                debug!(%hash, ?peer_id, "ignoring unsolicited TxSet error from unqueried peer");
-                return Ok(None);
-            }
             // Immediate failover: mark this peer as lacking the TxSet and ask another
             // peer right away (0 ms) without resetting `attempts`.
             entry.failed_peers.insert(peer_id);
@@ -1864,10 +1883,7 @@ impl SyncEngine {
         };
         let (is_complete, rtt_sample) = if applied > 0 || grafted > 0 {
             let rtt_sample = if applied > 0 {
-                entry
-                    .sent_by_peer
-                    .remove(&peer_id)
-                    .map(|sent_ms| now_ms.saturating_sub(sent_ms))
+                Some(now_ms.saturating_sub(sent_ms))
             } else {
                 None
             };
@@ -1881,7 +1897,6 @@ impl SyncEngine {
             }
             (entry.map.is_complete(), rtt_sample)
         } else {
-            entry.sent_by_peer.remove(&peer_id);
             entry.failed_peers.insert(peer_id);
             entry.asked_peers.insert(peer_id);
             (entry.map.is_complete(), None)

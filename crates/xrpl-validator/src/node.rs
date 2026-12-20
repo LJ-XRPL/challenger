@@ -327,7 +327,17 @@ impl ValidatorNode {
             None
         };
 
-        let validator_list = ValidatorList::new(cfg.validator_list.as_ref().map(|(_, key)| *key));
+        let mut validator_list =
+            ValidatorList::new(cfg.validator_list.as_ref().map(|(_, key)| *key));
+        if let Some(raw) = cfg
+            .validator_keys
+            .as_ref()
+            .and_then(|k| k.manifest.as_deref())
+        {
+            validator_list.ingest_own_manifest(raw);
+            let keys = validator_list.keys(&trusted_unl, 0);
+            engine.set_validator_signers(&keys);
+        }
         let mut tx_queue = TxQueue::with_config(cfg.standalone, &cfg.transaction_queue);
         if let Some(tx_map) = ledger_mgr.get_resident_tx_map(&lcl_hash) {
             let (count, levels) = closed_ledger_fee_levels(&tx_map, &open_view);
@@ -610,7 +620,6 @@ fn is_consensus_priority_event(ev: &OverlayEvent) -> bool {
                 | PeerMessage::Validation(_)
                 | PeerMessage::HaveTransactionSet(_)
                 | PeerMessage::StatusChange(_)
-                | PeerMessage::Manifests(_)
         ),
     }
 }
@@ -1484,7 +1493,7 @@ impl NodeRuntime {
                     signature: tm_prop.signature,
                 };
                 let sup_id = peer_prop.suppression_id();
-                if !self.seen_proposals.insert(sup_id) {
+                if self.seen_proposals.contains(&sup_id) {
                     return;
                 }
                 self.decider.record_first_seen(peer_id);
@@ -1496,7 +1505,10 @@ impl NodeRuntime {
                     .engine
                     .peer_proposal_with_preverified(now_s, peer_prop, sig_preverified)
                 {
-                    Ok(actions) => self.process_actions_from(actions, Some(peer_id)).await,
+                    Ok(actions) => {
+                        self.seen_proposals.insert(sup_id);
+                        self.process_actions_from(actions, Some(peer_id)).await;
+                    }
                     Err(e) => debug!(?peer_id, error = %e, "ignoring invalid/untrusted proposal"),
                 }
             }
@@ -1997,7 +2009,7 @@ impl NodeRuntime {
                             .await;
                     }
                 }
-                ConsensusAction::BroadcastProposal(pp) | ConsensusAction::RelayProposal(pp) => {
+                ConsensusAction::BroadcastProposal(pp) => {
                     let sup_id = pp.suppression_id();
                     if !self.seen_proposals.insert(sup_id) {
                         continue;
@@ -2016,6 +2028,29 @@ impl NodeRuntime {
                         sig_preverified: false,
                     };
                     let sent = self.overlay.broadcast_proposal(tm_prop).await;
+                    self.inc_tx("mtPROPOSE_LEDGER", sent as u64);
+                }
+                ConsensusAction::RelayProposal(pp) => {
+                    let tm_prop = TMProposeSet {
+                        propose_seq: pp.proposal.propose_seq,
+                        current_tx_hash: pp.proposal.position,
+                        node_pub_key: pp.public_key.as_bytes().to_vec(),
+                        close_time: pp.proposal.close_time,
+                        signature: pp.signature,
+                        previous_ledger: pp.proposal.prev_ledger,
+                        checked_signature: Some(true),
+                        added_transactions: Vec::new(),
+                        removed_transactions: Vec::new(),
+                        hops: Some(0),
+                        sig_preverified: false,
+                    };
+                    let sent = if let Some(pid) = origin_peer {
+                        self.overlay
+                            .broadcast_except(pid, &PeerMessage::ProposeSet(tm_prop))
+                            .await
+                    } else {
+                        self.overlay.broadcast_proposal(tm_prop).await
+                    };
                     self.inc_tx("mtPROPOSE_LEDGER", sent as u64);
                 }
                 ConsensusAction::ShareDisputedTx { tx_id, raw_tx } => {
@@ -2101,6 +2136,7 @@ impl NodeRuntime {
                             "CRITICAL: failed to persist last_validation.dat before broadcast; aborting validation broadcast and disabling proposing"
                         );
                         self.proposing = false;
+                        queue.extend(self.engine.disable_proposing());
                         continue;
                     }
                     let tm_val = TMValidation {

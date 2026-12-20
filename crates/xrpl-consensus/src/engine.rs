@@ -1131,7 +1131,13 @@ impl ConsensusEngine {
                 if self.validation_tracker.can_validate_seq(now_s, ledger_seq) {
                     self.last_validation_time_s = sign_time;
                     signed_val.seen_time = now_s;
-                    let _ = self.validation_tracker.add(now_s, signed_val.clone());
+                    // Attribute our own ephemeral-signed validation to our canonical UNL master key
+                    // so local quorum, LedgerTrie, laggards(), and flag-ledger voting include us.
+                    let mut tracker_val = signed_val.clone();
+                    if let Some(master) = self.canonical_self_key() {
+                        tracker_val.node_id = master.node_id();
+                    }
+                    let _ = self.validation_tracker.add(now_s, tracker_val);
                     actions.push(ConsensusAction::BroadcastValidation(signed_val));
                     self.maybe_emit_ledger_validated(ledger_hash, &mut actions);
                 }
@@ -1455,11 +1461,7 @@ impl ConsensusEngine {
     fn phase_open(&mut self, now_s: u32, now_mono_ms: u64, actions: &mut Vec<ConsensusAction>) {
         let any_txs = !self.open_txs.is_empty();
         let proposers_closed = self.curr_peer_positions.len();
-        let self_id = self
-            .config
-            .validator_keys
-            .as_ref()
-            .map(|(pk, _)| pk.node_id());
+        let self_id = self.canonical_self_key().map(|pk| pk.node_id());
         let proposers_validated = self
             .validation_tracker
             .trusted_peer_full_count(&self.prev_ledger_id, self_id.as_ref());
@@ -1853,12 +1855,34 @@ impl ConsensusEngine {
         }
     }
 
+    /// Resolves our own configured validator signing key through `validator_signers` to its
+    /// canonical UNL master key (falling back to the raw configured key when unmapped).
+    fn canonical_self_key(&self) -> Option<NodePublicKey> {
+        let (pk, _) = self.config.validator_keys.as_ref()?;
+        Some(
+            self.validator_signers
+                .as_ref()
+                .and_then(|m| m.get(pk))
+                .copied()
+                .unwrap_or(*pk),
+        )
+    }
+
+    /// Halts proposing immediately (e.g., if `last_validation.dat` persistence fails) so any
+    /// already-started round cannot continue proposing or signing.
+    pub fn disable_proposing(&mut self) -> Vec<ConsensusAction> {
+        self.config.proposing = false;
+        let mut actions = Vec::new();
+        self.leave_consensus(&mut actions);
+        actions
+    }
+
     fn is_solo_self_unl(&self) -> bool {
         self.mode == ConsensusMode::Proposing
             && self.config.proposing
             && self.validation_tracker.quorum() <= 1
-            && self.config.validator_keys.as_ref().is_some_and(|(pk, _)| {
-                self.config.trusted_unl.len() == 1 && self.config.trusted_unl[0] == *pk
+            && self.canonical_self_key().is_some_and(|master| {
+                self.config.trusted_unl.len() == 1 && self.config.trusted_unl[0] == master
             })
     }
 

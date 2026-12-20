@@ -976,7 +976,10 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
                     break;
                 }
                 scanned += 1;
-                if let Ok(Some(sle)) = view.read(&Keylet::unchecked(key)) {
+                if let Some(sle) = view
+                    .read(&Keylet::unchecked(key))
+                    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+                {
                     if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::Offer as u16) {
                         let mut o = serde_json::Map::new();
                         o.insert(

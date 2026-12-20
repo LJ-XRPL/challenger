@@ -494,7 +494,7 @@ impl Transactor for AMMWithdraw {
                 }
                 let (tokens_adj, amt_adj) =
                     adjust_asset_out_by_tokens(&rules, &bal, &amt, &lpt_bal, &tokens, tfee)?;
-                if tokens_adj.is_zero() || tokens_adj > lp_holds {
+                if tokens_adj.is_zero() || tokens_adj.is_negative() || tokens_adj > lp_holds {
                     return Ok(TER::TecAmmInvalidTokens);
                 }
                 if tokens_adj == lpt_bal {

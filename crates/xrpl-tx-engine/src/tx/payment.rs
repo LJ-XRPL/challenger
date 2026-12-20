@@ -215,6 +215,41 @@ impl Transactor for Payment {
             return TER::TefInternal;
         };
 
+        // Enforce granular PaymentMint (65545) / PaymentBurn (65546) delegation semantics
+        // when `Delegate` is present without full tx-level `Payment` permission.
+        if let Some(delegate) = ctx.tx.get_account(&sf::DELEGATE) {
+            let tx_perm = u32::from(xrpl_codec::TransactionType::Payment.as_u16()) + 1;
+            let perms = ctx
+                .view
+                .read(&Keylet::delegate(&acct, &delegate))
+                .ok()
+                .flatten()
+                .and_then(|d| d.get_array(&sf::PERMISSIONS).cloned())
+                .unwrap_or_default();
+            let has_perm = |p: u32| {
+                perms
+                    .iter()
+                    .any(|(_, entry)| entry.get_u32(&sf::PERMISSION_VALUE) == Some(p))
+            };
+            if !has_perm(tx_perm) {
+                let dst_issuer = match dst_amount {
+                    STAmount::Iou { issuer, .. } => Some(issuer),
+                    STAmount::Mpt { mpt_id, .. } => AccountId::from_slice(&mpt_id[4..24]).ok(),
+                    STAmount::Xrp { .. } => None,
+                };
+                let send_max_ok = ctx
+                    .tx
+                    .get_amount(&sf::SEND_MAX)
+                    .is_none_or(|sm| sm.issue() == dst_amount.issue());
+                let mint_ok =
+                    has_perm(65545) && dst_issuer == Some(acct) && dst_acct != acct && send_max_ok;
+                let burn_ok = has_perm(65546) && dst_issuer == Some(dst_acct) && send_max_ok;
+                if !mint_ok && !burn_ok {
+                    return TER::TerNoDelegatePermission;
+                }
+            }
+        }
+
         let sponsor_created_account = ctx.tx.is_flag(TF_SPONSOR_CREATED_ACCOUNT);
         match sle_dst_opt {
             None => {
@@ -311,10 +346,10 @@ impl Transactor for Payment {
         let domain_id = ctx.tx.get_h256(&sf::DOMAIN_ID);
 
         let dst_k = Keylet::account(&dst_acct);
-        let mut sle_dst = match ctx.view.peek(&dst_k)? {
+        let (mut sle_dst, dst_created) = match ctx.view.peek(&dst_k)? {
             Some(sle) => {
                 ctx.view.update(dst_k.key, sle.clone())?;
-                sle
+                (sle, false)
             }
             None => {
                 if !dst_amount.is_native() {
@@ -337,7 +372,7 @@ impl Transactor for Payment {
                     sle.set_account(sf::SPONSOR, acct)?;
                 }
                 ctx.view.insert(dst_k.key, sle.clone())?;
-                sle
+                (sle, true)
             }
         };
 
@@ -411,6 +446,14 @@ impl Transactor for Payment {
             if !rc.ter.is_tes_success() && !rc.ter.is_tec_claim() && !rc.ter.is_ter_retry() {
                 drop(psb);
                 return Ok(rc.ter);
+            }
+            if rc.ter.is_tes_success()
+                && dst_created
+                && !ctx.tx.is_flag(TF_SPONSOR_CREATED_ACCOUNT)
+                && rc.actual_out < STAmount::xrp(ctx.view.fees().reserve_base_drops)?
+            {
+                drop(psb);
+                return Ok(TER::TecNoDstInsufXrp);
             }
             psb.into_commit().apply_to_parent(ctx.view)?;
 

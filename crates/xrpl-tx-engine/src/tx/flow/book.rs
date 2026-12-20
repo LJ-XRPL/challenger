@@ -1514,30 +1514,30 @@ impl BookStep {
         consumed_in: STAmount,
         consumed_out: STAmount,
         owner_gives: STAmount,
-    ) -> Result<bool, TxEngineError> {
+    ) -> Result<Option<bool>, TxEngineError> {
         let owner = offer.owner();
         let issuer_in = self.book_in.issuer_or_zero();
         let issuer_out = self.book_out.issuer_or_zero();
 
         if let ActiveOffer::Amm(ref amm) = offer {
             if !amm.check_invariant(&consumed_in, &consumed_out)? {
-                return Ok(false);
+                return Ok(None);
             }
         }
 
         let dr = self.send_asset(sb, &issuer_in, &owner, &self.book_in, &consumed_in)?;
         if !dr.is_tes_success() {
-            return Ok(false);
+            return Ok(None);
         }
         let cr = self.send_asset(sb, &owner, &issuer_out, &self.book_out, &owner_gives)?;
         if !cr.is_tes_success() {
-            return Ok(false);
+            return Ok(None);
         }
 
         match offer {
             ActiveOffer::Amm(amm) => {
                 amm.amm_ctx.set_amm_used();
-                Ok(true)
+                Ok(Some(true))
             }
             ActiveOffer::Clob {
                 offer_key,
@@ -1568,7 +1568,7 @@ impl BookStep {
                 offer_sle.set_amount(sf::TAKER_GETS, clamped_out)?;
                 sb.update(*offer_key, offer_sle.clone())?;
 
-                Ok(clamped_in.is_zero() || clamped_out.is_zero())
+                Ok(Some(clamped_in.is_zero() || clamped_out.is_zero()))
             }
         }
     }
@@ -1636,6 +1636,7 @@ impl BookStep {
         let mut saved_outs = Vec::new();
         let mut total_in = zero_in;
         let mut total_out = zero_out;
+        let mut failed = false;
 
         let step_copy = self.clone();
         self.for_each_offer(
@@ -1659,12 +1660,17 @@ impl BookStep {
                     return Ok((false, false));
                 }
                 if stp_out <= remaining_out {
+                    let Some(fully) =
+                        step_copy.consume_offer(sb, offer, ofr_in, ofr_out, owner_gives)?
+                    else {
+                        failed = true;
+                        return Ok((false, false));
+                    };
                     saved_ins.push(stp_in);
                     saved_outs.push(stp_out);
                     total_in = sum_amounts(&saved_ins, zero_in)?;
                     total_out = sum_amounts(&saved_outs, zero_out)?;
                     remaining_out = out.sub(&total_out)?;
-                    let fully = step_copy.consume_offer(sb, offer, ofr_in, ofr_out, owner_gives)?;
                     Ok((true, fully))
                 } else {
                     let (adj_in, adj_out, adj_stp_in, _adj_stp_out, adj_owner_gives) =
@@ -1677,19 +1683,23 @@ impl BookStep {
                             remaining_out,
                             is_mpt_out,
                         )?;
+                    let Some(fully) =
+                        step_copy.consume_offer(sb, offer, adj_in, adj_out, adj_owner_gives)?
+                    else {
+                        failed = true;
+                        return Ok((false, false));
+                    };
                     saved_ins.push(adj_stp_in);
                     saved_outs.push(remaining_out);
                     total_in = sum_amounts(&saved_ins, zero_in)?;
                     total_out = out;
                     remaining_out = zero_out;
-                    let fully =
-                        step_copy.consume_offer(sb, offer, adj_in, adj_out, adj_owner_gives)?;
                     Ok((fully, fully))
                 }
             },
         )?;
 
-        if remaining_out.is_negative() {
+        if failed || remaining_out.is_negative() {
             self.cache_in = Some(zero_in);
             self.cache_out = Some(zero_out);
             return Ok((zero_in, zero_out));
@@ -1730,6 +1740,7 @@ impl BookStep {
         let mut saved_outs = Vec::new();
         let mut total_in = zero_in;
         let mut total_out = zero_out;
+        let mut failed = false;
 
         let step_copy = self.clone();
         self.for_each_offer(
@@ -1818,16 +1829,20 @@ impl BookStep {
                     }
                 }
 
+                let Some(fully) =
+                    step_copy.consume_offer(sb, offer, adj_in, adj_out, adj_owner_gives)?
+                else {
+                    failed = true;
+                    return Ok((false, false));
+                };
                 total_in = res_adj_in;
                 total_out = res_adj_out;
                 remaining_in = in_amt.sub(&total_in)?;
-
-                let fully = step_copy.consume_offer(sb, offer, adj_in, adj_out, adj_owner_gives)?;
                 Ok((process_more || fully, fully))
             },
         )?;
 
-        if remaining_in.is_negative() {
+        if failed || remaining_in.is_negative() {
             self.cache_in = Some(zero_in);
             self.cache_out = Some(zero_out);
             return Ok((zero_in, zero_out));

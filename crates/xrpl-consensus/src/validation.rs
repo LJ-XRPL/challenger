@@ -751,6 +751,11 @@ impl ValidationTracker {
         if let Some((old_seq, old_hash)) = old {
             self.remove_trie_for(node_id, old_seq, old_hash);
         }
+        // Always clear any prior LedgerTrie support for `node_id` before re-inserting so
+        // repeated `trust_changed` transitions can never leak phantom vote weight.
+        if let Some(prev_history) = self.last_ledger.remove(&node_id) {
+            self.trie.remove(&prev_history, 1);
+        }
 
         let eligible = !self.negative_unl.contains(&node_id)
             && self.current.get(&node_id).is_some_and(|v| {
@@ -834,6 +839,11 @@ impl ValidationTracker {
             self.by_ledger.remove(&hash);
             self.by_ledger_last_access.remove(&hash);
             self.known_ledgers.remove(&hash);
+        }
+        if let Some(low) = keep_low {
+            let known_floor = low.saturating_sub(256);
+            self.known_ledgers
+                .retain(|h, hdr| hdr.ledger_seq >= known_floor || self.by_ledger.contains_key(h));
         }
 
         let expired_seqs: Vec<u32> = self
