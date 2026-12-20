@@ -63,7 +63,7 @@ enum CachedGatewayItem {
     Locked { currency: Currency, amount: STAmount },
 }
 
-fn add_clamped_iou(map: &mut BTreeMap<Currency, STAmount>, currency: Currency, delta: STAmount) {
+fn add_clamped_amount(map: &mut BTreeMap<Currency, STAmount>, currency: Currency, delta: STAmount) {
     use std::collections::btree_map::Entry;
     match map.entry(currency) {
         Entry::Vacant(v) => {
@@ -73,21 +73,25 @@ fn add_clamped_iou(map: &mut BTreeMap<Currency, STAmount>, currency: Currency, d
             let cur = *o.get();
             match cur.add(&delta) {
                 Ok(sum) => *o.get_mut() = sum,
-                Err(_) => {
-                    let issuer = match cur.issue() {
-                        Issue::Iou { issuer, .. } => issuer,
-                        _ => AccountId::ZERO,
-                    };
-                    if let Ok(clamped) = STAmount::iou_from_u64(
-                        xrpl_codec::MAX_IOU_MANTISSA,
-                        i32::from(xrpl_codec::MAX_IOU_EXP),
-                        false,
-                        currency,
-                        issuer,
-                    ) {
-                        *o.get_mut() = clamped;
+                Err(_) => match cur.issue() {
+                    Issue::Xrp => {
+                        if let Ok(clamped) = STAmount::xrp(xrpl_codec::K_MP_TOKEN - 1) {
+                            *o.get_mut() = clamped;
+                        }
                     }
-                }
+                    Issue::Iou { issuer, .. } => {
+                        if let Ok(clamped) = STAmount::iou_from_u64(
+                            xrpl_codec::MAX_IOU_MANTISSA,
+                            i32::from(xrpl_codec::MAX_IOU_EXP),
+                            false,
+                            currency,
+                            issuer,
+                        ) {
+                            *o.get_mut() = clamped;
+                        }
+                    }
+                    Issue::Mpt { .. } => {}
+                },
             }
         }
     }
@@ -175,7 +179,7 @@ fn apply_exact_gateway_contribution(
                 "value": c.acct_bal.neg().value_text(),
             }));
     } else if c.acct_bal.is_negative() {
-        add_clamped_iou(&mut acc.obligations, c.currency, c.acct_bal.neg());
+        add_clamped_amount(&mut acc.obligations, c.currency, c.acct_bal.neg());
     }
 }
 
@@ -187,7 +191,7 @@ fn apply_gateway_item(
     match item {
         CachedGatewayItem::Line(c) => apply_exact_gateway_contribution(c, hotwallets, acc),
         CachedGatewayItem::Locked { currency, amount } => {
-            add_clamped_iou(&mut acc.locked, currency, amount);
+            add_clamped_amount(&mut acc.locked, currency, amount);
         }
     }
 }
@@ -236,8 +240,10 @@ fn extract_gateway_escrow_locked(sle: &STObject) -> Option<(Currency, STAmount)>
         return None;
     }
     let amt = sle.get_amount(&sf::AMOUNT)?;
-    let Issue::Iou { currency, .. } = amt.issue() else {
-        return None;
+    let currency = match amt.issue() {
+        Issue::Xrp => Currency::XRP,
+        Issue::Iou { currency, .. } => currency,
+        Issue::Mpt { .. } => return None,
     };
     if amt.is_zero() || amt.is_negative() {
         return None;
@@ -363,7 +369,7 @@ impl ParsedRippleLine {
 struct ParsedEscrowLock {
     account: AccountId,
     destination: AccountId,
-    issuer: AccountId,
+    issuer: Option<AccountId>,
     currency: Currency,
     amount: STAmount,
 }
@@ -601,8 +607,10 @@ fn parse_delta_entry_strict(raw: &[u8]) -> Result<Option<ParsedDeltaEntry>, RpcE
             let Some(amt) = sle.get_amount(&sf::AMOUNT) else {
                 return Err(RpcError::internal("Escrow missing sfAmount"));
             };
-            let Issue::Iou { currency, issuer } = amt.issue() else {
-                return Ok(None);
+            let (currency, issuer) = match amt.issue() {
+                Issue::Xrp => (Currency::XRP, None),
+                Issue::Iou { currency, issuer } => (currency, Some(issuer)),
+                Issue::Mpt { .. } => return Ok(None),
             };
             if amt.is_zero() || amt.is_negative() {
                 return Ok(None);
@@ -651,7 +659,11 @@ pub(crate) fn record_gateway_ledger_delta(
             },
         }
     }
-    if let Ok(mut ring) = gateway_delta_ring().try_write() {
+    #[cfg(test)]
+    let ring_lock = gateway_delta_ring().write();
+    #[cfg(not(test))]
+    let ring_lock = gateway_delta_ring().try_write();
+    if let Ok(mut ring) = ring_lock {
         if ring
             .iter()
             .any(|d| d.ledger_hash == ledger_hash && d.parent_hash == parent_hash)
@@ -760,7 +772,7 @@ pub(super) fn try_incremental_gateway_balances(
                             }
                         }
                         Some(ParsedDeltaEntry::EscrowLock(esc)) => {
-                            if esc.issuer == account
+                            if esc.issuer == Some(account)
                                 || esc.account == account
                                 || esc.destination == account
                             {
@@ -1491,6 +1503,72 @@ mod tests {
         let res_h2 = try_incremental_gateway_balances(issuer, h2, &hw)
             .expect("incremental cache should remove finished/cancelled escrows");
         assert!(res_h2.get("locked").is_none());
+    }
+
+    fn make_xrp_escrow(sender: AccountId, dest: AccountId, drops: u64) -> STObject {
+        let mut esc = STObject::new();
+        esc.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Escrow.as_u16())
+            .unwrap();
+        esc.set_account(sf::ACCOUNT, sender).unwrap();
+        esc.set_account(sf::DESTINATION, dest).unwrap();
+        esc.set_amount(sf::AMOUNT, STAmount::xrp(drops).unwrap())
+            .unwrap();
+        esc
+    }
+
+    #[test]
+    fn locked_mixed_xrp_and_iou_escrows_in_snapshot_and_incremental_cache() {
+        let gateway = AccountId::from_bytes([0x91; 20]);
+        let dest = AccountId::from_bytes([0x92; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let xrp1 = make_xrp_escrow(gateway, dest, 1_500_000);
+        let xrp2 = make_xrp_escrow(gateway, dest, 2_500_000);
+        let iou1 = make_iou_escrow(gateway, dest, usd, gateway, "42.5");
+        let raw_xrp1 = serialize(&xrp1).unwrap();
+        let raw_xrp2 = serialize(&xrp2).unwrap();
+        let raw_iou1 = serialize(&iou1).unwrap();
+
+        // Snapshot/OpenView extraction path
+        assert!(fast_extract_gateway_snapshot_item(&raw_xrp1, gateway).is_none());
+        let item_xrp1 = extract_gateway_snapshot_item(&xrp1, gateway).unwrap();
+        let item_xrp2 = extract_gateway_snapshot_item(&xrp2, gateway).unwrap();
+        let item_iou1 = extract_gateway_snapshot_item(&iou1, gateway).unwrap();
+
+        let mut acc = GatewayBalancesAcc::default();
+        let hw = HashSet::new();
+        for item in [item_xrp1, item_xrp2, item_iou1] {
+            apply_gateway_item(item, &hw, &mut acc);
+        }
+        let res = finish_gateway_balances(gateway, acc);
+        assert_eq!(res["locked"]["XRP"], "4000000");
+        assert_eq!(res["locked"]["USD"], "42.5");
+
+        // Incremental cache path: seed with xrp1, then add xrp2 + iou1 in delta
+        let h0 = [0x40; 32];
+        let h1 = [0x41; 32];
+        let k_xrp1 = Hash256::from_bytes([0xF1; 32]);
+        let k_xrp2 = Hash256::from_bytes([0xF2; 32]);
+        let k_iou1 = Hash256::from_bytes([0xF3; 32]);
+        let mut initial = BTreeMap::new();
+        initial.insert(k_xrp1, item_xrp1);
+        gateway_incremental_cache()
+            .write()
+            .unwrap()
+            .upsert_exact(gateway, h0, initial);
+
+        record_gateway_ledger_delta(
+            h0,
+            h1,
+            &[
+                (*k_xrp2.as_bytes(), Some(raw_xrp2)),
+                (*k_iou1.as_bytes(), Some(raw_iou1)),
+            ],
+        );
+        let res_h1 = try_incremental_gateway_balances(gateway, h1, &hw)
+            .expect("incremental cache should include mixed XRP + IOU escrows");
+        assert_eq!(res_h1["locked"]["XRP"], "4000000");
+        assert_eq!(res_h1["locked"]["USD"], "42.5");
     }
 }
 

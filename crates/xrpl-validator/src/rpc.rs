@@ -158,7 +158,12 @@ fn parse_admin_network(entry: &str) -> Result<(IpAddr, u8), ValidatorError> {
 fn requires_admin(method: &str, params: &Value) -> bool {
     if matches!(
         method,
-        "submit" | "submit_multisigned" | "sign" | "feature" | "consensus_info"
+        "submit"
+            | "submit_multisigned"
+            | "sign"
+            | "feature"
+            | "consensus_info"
+            | "channel_authorize"
     ) {
         return true;
     }
@@ -1314,6 +1319,9 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     let mut proposed_rx = handle.subscribe_proposed_txs();
     let mut subscribed_ledger = false;
     let mut subscribed_proposed = false;
+    let mut active_path_find: Option<Value> = None;
+    let path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (pf_tx, mut pf_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let mut last_pushed_seq: u32 = tip_rx.borrow().validated_seq;
 
     loop {
@@ -1330,6 +1338,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             is_admin,
                             &mut subscribed_ledger,
                             &mut subscribed_proposed,
+                            &mut active_path_find,
                         )
                         .await;
                         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
@@ -1352,7 +1361,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     _ => {}
                 }
             }
-            changed = tip_rx.changed(), if subscribed_ledger => {
+            changed = tip_rx.changed(), if subscribed_ledger || active_path_find.is_some() => {
                 if changed.is_err() {
                     break;
                 }
@@ -1360,24 +1369,64 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 let seq = tip.validated_seq;
                 if seq > last_pushed_seq {
                     last_pushed_seq = seq;
-                    let close_time = tip
-                        .validated_header
-                        .as_ref()
-                        .map(|h| h.close_time)
-                        .unwrap_or(0);
-                    let event = json!({
-                        "type": "ledgerClosed",
-                        "ledger_index": seq,
-                        "ledger_hash": hex::encode_upper(tip.validated_hash.0),
-                        "ledger_time": close_time,
-                        "fee_base": tip.fees.base_drops,
-                        "reserve_base": tip.fees.reserve_base_drops,
-                        "reserve_inc": tip.fees.reserve_increment_drops,
-                    });
-                    let bytes = serde_json::to_vec(&event).unwrap_or_default();
-                    if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
-                        break;
+                    if subscribed_ledger {
+                        let close_time = tip
+                            .validated_header
+                            .as_ref()
+                            .map(|h| h.close_time)
+                            .unwrap_or(0);
+                        let event = json!({
+                            "type": "ledgerClosed",
+                            "ledger_index": seq,
+                            "ledger_hash": hex::encode_upper(tip.validated_hash.0),
+                            "ledger_time": close_time,
+                            "fee_base": tip.fees.base_drops,
+                            "reserve_base": tip.fees.reserve_base_drops,
+                            "reserve_inc": tip.fees.reserve_increment_drops,
+                        });
+                        let bytes = serde_json::to_vec(&event).unwrap_or_default();
+                        if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
+                            break;
+                        }
                     }
+                    if let Some(pf_params) = active_path_find.clone() {
+                        if path_find_busy
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            let pf_handle = handle.clone();
+                            let pf_busy = Arc::clone(&path_find_busy);
+                            let pf_reply = pf_tx.clone();
+                            tokio::spawn(async move {
+                                struct ResetBusy(Arc<std::sync::atomic::AtomicBool>);
+                                impl Drop for ResetBusy {
+                                    fn drop(&mut self) {
+                                        self.0.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _guard = ResetBusy(pf_busy);
+                                if let Ok(mut result) =
+                                    pf_handle.call_rpc("ripple_path_find", pf_params).await
+                                {
+                                    if let Some(map) = result.as_object_mut() {
+                                        map.remove("status");
+                                        map.insert("type".to_owned(), json!("path_find"));
+                                        map.insert("full_reply".to_owned(), json!(true));
+                                    }
+                                    if let Ok(bytes) = serde_json::to_vec(&result) {
+                                        let _ = pf_reply.try_send(bytes);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            Some(pf_bytes) = pf_rx.recv() => {
+                if active_path_find.is_some()
+                    && write_ws_frame(stream, 0x01, &pf_bytes).await.is_err()
+                {
+                    break;
                 }
             }
             tx_ev = proposed_rx.recv(), if subscribed_proposed => {
@@ -1401,6 +1450,7 @@ async fn process_ws_rpc_frame(
     is_admin: bool,
     subscribed_ledger: &mut bool,
     subscribed_proposed: &mut bool,
+    active_path_find: &mut Option<Value>,
 ) -> Value {
     let parsed: Value = match serde_json::from_slice(payload) {
         Ok(v) => v,
@@ -1480,6 +1530,111 @@ async fn process_ws_rpc_frame(
             resp["id"] = id_val;
         }
         return resp;
+    }
+
+    if cmd == "path_find" {
+        let wrap_err = |error: &str, code: Option<i32>, message: &str| {
+            let mut resp = json!({
+                "status": "error",
+                "type": "response",
+                "error": error,
+                "error_message": message,
+            });
+            if let Some(c) = code {
+                resp["error_code"] = json!(c);
+            }
+            if let Some(ref id_val) = id {
+                resp["id"] = id_val.clone();
+            }
+            resp
+        };
+        let wrap_ok = |result: Value| {
+            let mut resp = json!({
+                "status": "success",
+                "type": "response",
+                "result": result,
+            });
+            if let Some(ref id_val) = id {
+                resp["id"] = id_val.clone();
+            }
+            resp
+        };
+        match obj.get("subcommand").and_then(Value::as_str) {
+            Some("create") => {
+                let valid_src = obj
+                    .get("source_account")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if !valid_src {
+                    return wrap_err("invalidParams", Some(31), "Missing field 'source_account'.");
+                }
+                if obj.get("destination_amount").is_none() {
+                    return wrap_err(
+                        "invalidParams",
+                        Some(31),
+                        "Missing field 'destination_amount'.",
+                    );
+                }
+                let mut pf_params = obj.clone();
+                pf_params.remove("command");
+                pf_params.remove("id");
+                pf_params.remove("subcommand");
+                let pf_val = Value::Object(pf_params);
+                return match handle.call_rpc("ripple_path_find", pf_val.clone()).await {
+                    Ok(mut result) => {
+                        *active_path_find = Some(pf_val);
+                        if let Some(res_obj) = result.as_object_mut() {
+                            res_obj.remove("status");
+                            res_obj.insert("full_reply".to_owned(), json!(true));
+                        }
+                        wrap_ok(result)
+                    }
+                    Err(err) => wrap_err(err.error, err.code, &err.message),
+                };
+            }
+            Some("status") => {
+                let Some(pf_val) = active_path_find.clone() else {
+                    return wrap_err(
+                        "noCurrent",
+                        Some(18),
+                        "No path_find request is currently active.",
+                    );
+                };
+                return match handle.call_rpc("ripple_path_find", pf_val).await {
+                    Ok(mut result) => {
+                        if let Some(res_obj) = result.as_object_mut() {
+                            res_obj.remove("status");
+                            res_obj.insert("full_reply".to_owned(), json!(true));
+                        }
+                        wrap_ok(result)
+                    }
+                    Err(err) => wrap_err(err.error, err.code, &err.message),
+                };
+            }
+            Some("close") => {
+                if active_path_find.take().is_some() {
+                    return wrap_ok(json!({
+                        "closed": true,
+                        "status": "success",
+                    }));
+                }
+                return wrap_err(
+                    "noCurrent",
+                    Some(18),
+                    "No path_find request is currently active.",
+                );
+            }
+            Some(other) => {
+                return wrap_err(
+                    "invalidParams",
+                    Some(31),
+                    &format!("Invalid subcommand '{other}'."),
+                );
+            }
+            None => {
+                return wrap_err("invalidParams", Some(31), "Missing field 'subcommand'.");
+            }
+        }
     }
 
     if !is_admin && requires_admin(cmd, &parsed) {

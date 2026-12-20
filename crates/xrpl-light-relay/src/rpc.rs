@@ -596,6 +596,7 @@ fn sanitize_forwarded_rpc_params(
             if matches!(
                 k.as_str(),
                 "id" | "command"
+                    | "subcommand"
                     | "accounts"
                     | "full"
                     | "vetoed"
@@ -1481,6 +1482,50 @@ pub(super) async fn proxy_rippled_rpc(
     id: &serde_json::Value,
 ) -> (serde_json::Value, RpcBackend) {
     proxy_rippled_rpc_inner(state, cmd, ws_req, id, false).await
+}
+
+/// Executes a WS `path_find` (`create` or `status`) by proxying `ripple_path_find` and
+/// annotating successful responses with `"full_reply": true`.
+pub(super) async fn run_ws_path_find_request(
+    state: &Arc<AppState>,
+    pf_params: &serde_json::Value,
+    id: &serde_json::Value,
+) -> (serde_json::Value, RpcBackend) {
+    let (mut resp, backend) =
+        proxy_rippled_rpc_inner(state, "ripple_path_find", pf_params, id, false).await;
+    if resp.get("status").and_then(|s| s.as_str()) == Some("success") {
+        if let Some(res_obj) = resp.get_mut("result").and_then(|r| r.as_object_mut()) {
+            res_obj.insert("full_reply".to_owned(), serde_json::Value::Bool(true));
+        }
+    }
+    (resp, backend)
+}
+
+/// Re-runs an active WS `path_find` on a new `ledgerClosed` event and formats the
+/// `{"type": "path_find", "full_reply": true, ...}` push notification.
+pub(super) async fn run_ws_path_find_update(
+    state: &Arc<AppState>,
+    pf_params: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let (resp, _) = proxy_rippled_rpc_inner(
+        state,
+        "ripple_path_find",
+        pf_params,
+        &serde_json::Value::Null,
+        false,
+    )
+    .await;
+    if resp.get("status").and_then(|s| s.as_str()) != Some("success") {
+        return None;
+    }
+    let mut map = resp.get("result")?.as_object()?.clone();
+    map.remove("status");
+    map.insert(
+        "type".to_owned(),
+        serde_json::Value::String("path_find".to_owned()),
+    );
+    map.insert("full_reply".to_owned(), serde_json::Value::Bool(true));
+    Some(serde_json::Value::Object(map))
 }
 
 async fn proxy_rippled_rpc_inner(

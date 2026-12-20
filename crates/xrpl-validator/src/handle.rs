@@ -307,6 +307,10 @@ pub(crate) enum NodeCommand {
         params: Value,
         reply: oneshot::Sender<Result<Value, RpcError>>,
     },
+    Manifest {
+        params: Value,
+        reply: oneshot::Sender<Result<Value, RpcError>>,
+    },
     ConnectPeer {
         addr: SocketAddr,
         reply: oneshot::Sender<Result<PeerId, ValidatorError>>,
@@ -724,6 +728,9 @@ impl ValidatorHandle {
         if method == "channel_verify" {
             return crate::rpc::niche::channel_verify(&params);
         }
+        if method == "channel_authorize" {
+            return crate::rpc::niche::channel_authorize(&params);
+        }
         if method == "version" {
             return Ok(crate::rpc::niche::version_rpc());
         }
@@ -851,6 +858,7 @@ impl ValidatorHandle {
             "transaction_entry" => NodeCommand::Tx { params, reply: tx },
             "submit" => NodeCommand::Submit { params, reply: tx },
             "feature" => NodeCommand::Feature { params, reply: tx },
+            "manifest" => NodeCommand::Manifest { params, reply: tx },
             m if crate::rpc::niche::is_niche_state_method(m) => NodeCommand::NicheRpc {
                 method: m.to_owned(),
                 params,

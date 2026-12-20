@@ -463,7 +463,15 @@ fn evaluate_source_issue(
             false,
             domain,
         ) {
-            if deliver_all || out_amt >= deliver {
+            if deliver_all {
+                update_best(&mut best, in_amt, out_amt, vec![path.clone()], deliver_all);
+                if !out_amt.is_zero()
+                    && !out_amt.is_negative()
+                    && partial_paths.len() < MAX_PATHS_PER_ALTERNATIVE
+                {
+                    partial_paths.push(path);
+                }
+            } else if out_amt >= deliver {
                 update_best(&mut best, in_amt, out_amt, vec![path], deliver_all);
             } else if !out_amt.is_zero()
                 && !out_amt.is_negative()
@@ -474,8 +482,11 @@ fn evaluate_source_issue(
         }
     }
 
-    // 5) If no single path filled 100%, test combined multi-strand PathSet (up to kMaxPaths = 4).
-    if best.is_none() && !partial_paths.is_empty() {
+    // 5) Test combined multi-strand PathSet (up to kMaxPaths = 4):
+    //    - for fixed delivery, when no single path filled 100%;
+    //    - for deliver_all, whenever positive-output candidate paths exist so independent
+    //      routes combine liquidity and compete against single paths via `update_best`.
+    if (deliver_all || best.is_none()) && !partial_paths.is_empty() {
         let ps = PathSet(partial_paths.clone());
         if let Some((in_amt, out_amt)) = price_candidate(
             view,
@@ -1111,6 +1122,63 @@ mod tests {
             alts.len(),
             6,
             "expected all 6 source currencies (XRP + 5 IOUs) without 4-alt truncation: {res}"
+        );
+    }
+
+    #[test]
+    fn pathfind_deliver_all_combines_multi_path_liquidity() {
+        use xrpl_crypto::{KeyType, Seed};
+
+        let (mut view, header, alice, bob, gw, mm) = setup_dex_view();
+        let mm_pk = Seed::from_bytes([0x44; 16])
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap()
+            .0
+             .0
+            .as_bytes()
+            .to_vec();
+
+        // Add a direct USD -> EUR offer selling 60 EUR for 60 USD.
+        // Together with the existing USD -> XRP -> EUR bridge (50 EUR capacity) and mm's 100 EUR
+        // balance, single paths deliver at most 60 EUR (direct) or 50 EUR (XRP bridge), while
+        // the combined multi-path deliver-all delivers 60 + 40 = 100 EUR.
+        let mut o3 = STObject::new();
+        o3.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
+        o3.set_account(sf::ACCOUNT, mm).unwrap();
+        o3.set_u32(sf::SEQUENCE, 5).unwrap();
+        o3.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+        o3.set_vl(sf::SIGNING_PUB_KEY, mm_pk).unwrap();
+        o3.set_amount(sf::TAKER_GETS, iou(eur(), gw, "60")).unwrap();
+        o3.set_amount(sf::TAKER_PAYS, iou(usd(), gw, "60")).unwrap();
+        let r = apply_transaction(&mut view, o3, ApplyFlags::PREVERIFIED_SIG).unwrap();
+        assert!(r.ter.is_tes_success(), "offer setup failed: {:?}", r.ter);
+
+        let params = json!({
+            "source_account": alice.to_base58(),
+            "destination_account": bob.to_base58(),
+            "destination_amount": {
+                "currency": "EUR",
+                "issuer": gw.to_base58(),
+                "value": "-1"
+            },
+            "send_max": {
+                "currency": "USD",
+                "issuer": gw.to_base58(),
+                "value": "100"
+            }
+        });
+        let res = ripple_path_find_on_view(&view, &header, false, true, &params).unwrap();
+        let alts = res["alternatives"].as_array().unwrap();
+        assert_eq!(alts.len(), 1, "expected 1 USD->EUR alternative: {res}");
+        assert_eq!(alts[0]["source_amount"]["currency"], "USD");
+        assert_eq!(alts[0]["source_amount"]["value"], "100");
+        assert_eq!(alts[0]["destination_amount"]["currency"], "EUR");
+        assert_eq!(alts[0]["destination_amount"]["value"], "100");
+        let paths = alts[0]["paths_computed"].as_array().unwrap();
+        assert!(
+            !paths.is_empty(),
+            "expected combined paths_computed including XRP bridge: {res}"
         );
     }
 }

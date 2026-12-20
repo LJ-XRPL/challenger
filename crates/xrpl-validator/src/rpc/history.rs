@@ -2859,6 +2859,7 @@ mod tx;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use sign::decode_xrpl_base58_seed;
 pub(crate) use sign::sign_rpc;
 pub(crate) use tx::{
     account_tx, account_tx_from_store, apply_v2_payment_deliver_max,

@@ -1943,10 +1943,11 @@ impl LakehouseReader {
 
         let mut base = hi_base;
         let mut scanned = 0usize;
+        let mut lowest_scanned_base: Option<u32> = None;
         let max_shards = if skip_delta_scan {
             0
         } else if cp_seq.is_some() {
-            24
+            64
         } else {
             80
         };
@@ -1959,6 +1960,7 @@ impl LakehouseReader {
                     break;
                 }
                 batch_bases.push(base);
+                lowest_scanned_base = Some(base);
                 scanned += 1;
                 if base < PACK_SIZE {
                     base = 0;
@@ -2014,6 +2016,22 @@ impl LakehouseReader {
             }
             if base == 0 {
                 break;
+            }
+        }
+
+        // Fail closed if the delta scan hit max_shards before reaching cp_seq and Bloom
+        // cannot rule out activity in the un-scanned gap [cp_seq + 1, lowest_scanned_base - 1].
+        if cp_seq.is_some() && !skip_delta_scan {
+            let unscanned_gap = match lowest_scanned_base {
+                Some(lsb) if lsb > lo_base => {
+                    self.bloom_might_contain_range(lo_bound, lsb.saturating_sub(1), &acct_bytes)
+                        .await
+                }
+                None if hi >= lo_bound => true,
+                _ => false,
+            };
+            if unscanned_gap {
+                return Ok(None);
             }
         }
 
@@ -2196,6 +2214,13 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi > cp_seq
+            && self
+                .bloom_might_contain_range(cp_seq.saturating_add(1), hi, acct.as_bytes())
+                .await
+        {
+            return Ok(None);
+        }
         let cap = limit.clamp(1, 400);
         let raw_objs = self
             .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), cap * 2)
@@ -2259,6 +2284,13 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi > cp_seq
+            && self
+                .bloom_might_contain_range(cp_seq.saturating_add(1), hi, acct.as_bytes())
+                .await
+        {
+            return Ok(None);
+        }
         let cap = limit.clamp(1, 400);
         let raw_objs = self
             .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), cap * 2)
@@ -2323,7 +2355,7 @@ impl LakehouseReader {
         cp_seq: u32,
         amm_acct: AccountId,
         asset: &Value,
-    ) -> Value {
+    ) -> Result<Value, String> {
         let cur_str = asset
             .get("currency")
             .and_then(Value::as_str)
@@ -2336,22 +2368,21 @@ impl LakehouseReader {
             let h = Sha512::digest(buf);
             let mut keylet = [0u8; 32];
             keylet.copy_from_slice(&h[..32]);
-            if let Ok(Some(bytes)) = self.get_checkpoint_entry(cp_seq, keylet).await {
-                if let Ok(sle) = decode_stobject(&bytes) {
-                    if let Some(bal) = sle.get_amount(&xrpl_codec::sf::BALANCE) {
-                        return xrpl_codec::amount_to_json(&bal);
-                    }
-                }
-            }
-            return Value::String("0".to_owned());
+            let Some(bytes) = self.get_checkpoint_entry(cp_seq, keylet).await? else {
+                return Err(format!("missing AMM AccountRoot at checkpoint {cp_seq}"));
+            };
+            let sle =
+                decode_stobject(&bytes).map_err(|e| format!("decode AMM AccountRoot: {e}"))?;
+            let bal = sle
+                .get_amount(&xrpl_codec::sf::BALANCE)
+                .ok_or_else(|| "AMM AccountRoot missing Balance".to_owned())?;
+            return Ok(xrpl_codec::amount_to_json(&bal));
         }
 
-        let Some((iss_b, cur_b)) = encode_issue_parts(asset) else {
-            return Value::Null;
-        };
-        let Ok(issuer) = AccountId::from_slice(&iss_b) else {
-            return Value::Null;
-        };
+        let (iss_b, cur_b) =
+            encode_issue_parts(asset).ok_or_else(|| "invalid AMM asset".to_owned())?;
+        let issuer =
+            AccountId::from_slice(&iss_b).map_err(|e| format!("invalid AMM issuer: {e}"))?;
         let (lo, hi) = if amm_acct.as_bytes() < issuer.as_bytes() {
             (amm_acct.as_bytes(), issuer.as_bytes())
         } else {
@@ -2366,31 +2397,32 @@ impl LakehouseReader {
         let h = Sha512::digest(buf);
         let mut rs_keylet = [0u8; 32];
         rs_keylet.copy_from_slice(&h[..32]);
-        if let Ok(Some(bytes)) = self.get_checkpoint_entry(cp_seq, rs_keylet).await {
-            if let Ok(line) = decode_stobject(&bytes) {
-                if let (Some(low_lim), Some(bal)) = (
-                    line.get_amount(&xrpl_codec::sf::LOW_LIMIT),
-                    line.get_amount(&xrpl_codec::sf::BALANCE),
-                ) {
-                    if let xrpl_codec::Issue::Iou {
-                        issuer: low_acct, ..
-                    } = low_lim.issue()
-                    {
-                        let signed = if low_acct == amm_acct { bal } else { bal.neg() };
-                        let mut j = xrpl_codec::amount_to_json(&signed);
-                        if let Some(m) = j.as_object_mut() {
-                            m.insert("issuer".to_owned(), Value::String(issuer.to_base58()));
-                        }
-                        return j;
-                    }
-                }
-            }
+        let Some(bytes) = self.get_checkpoint_entry(cp_seq, rs_keylet).await? else {
+            return Ok(json!({
+                "currency": cur_str,
+                "issuer": issuer.to_base58(),
+                "value": "0",
+            }));
+        };
+        let line = decode_stobject(&bytes).map_err(|e| format!("decode AMM RippleState: {e}"))?;
+        let low_lim = line
+            .get_amount(&xrpl_codec::sf::LOW_LIMIT)
+            .ok_or_else(|| "AMM RippleState missing LowLimit".to_owned())?;
+        let bal = line
+            .get_amount(&xrpl_codec::sf::BALANCE)
+            .ok_or_else(|| "AMM RippleState missing Balance".to_owned())?;
+        let xrpl_codec::Issue::Iou {
+            issuer: low_acct, ..
+        } = low_lim.issue()
+        else {
+            return Err("AMM RippleState LowLimit is not IOU".to_owned());
+        };
+        let signed = if low_acct == amm_acct { bal } else { bal.neg() };
+        let mut j = xrpl_codec::amount_to_json(&signed);
+        if let Some(m) = j.as_object_mut() {
+            m.insert("issuer".to_owned(), Value::String(issuer.to_base58()));
         }
-        json!({
-            "currency": cur_str,
-            "issuer": issuer.to_base58(),
-            "value": "0",
-        })
+        Ok(j)
     }
 
     /// Serves a historical XRPL `amm_info` RPC request at `target_seq` via a single
@@ -2432,10 +2464,10 @@ impl LakehouseReader {
         };
         let amm_json = stobject_to_json(&sle_obj).map_err(|e| format!("AMM json: {e}"))?;
 
-        let (bal1, bal2) = tokio::join!(
+        let (bal1, bal2) = tokio::try_join!(
             self.fetch_amm_pool_balance(cp_seq, amm_acct, asset1),
             self.fetch_amm_pool_balance(cp_seq, amm_acct, asset2),
-        );
+        )?;
         let lp_token = sle_obj
             .get_amount(&xrpl_codec::sf::LP_TOKEN_BALANCE)
             .map(|a| xrpl_codec::amount_to_json(&a))
@@ -2451,18 +2483,20 @@ impl LakehouseReader {
 
         if let Some(slot) = amm_json.get("AuctionSlot") {
             if slot.get("Account").or_else(|| slot.get("account")).is_some() {
-                let ref_time = self
+                if let Some(ref_time) = self
                     .get_ledger(cp_seq)
                     .await
                     .ok()
                     .flatten()
                     .filter(|bl| bl.header.len() == 118)
                     .map(|bl| u32::from_be_bytes(bl.header[112..116].try_into().unwrap()))
-                    .unwrap_or(0);
-                amm_out.insert(
-                    "auction_slot".to_owned(),
-                    lh_format_amm_auction_slot(slot, ref_time),
-                );
+                    .filter(|&t| t > 0)
+                {
+                    amm_out.insert(
+                        "auction_slot".to_owned(),
+                        lh_format_amm_auction_slot(slot, ref_time),
+                    );
+                }
             }
         }
         if let Some(votes) = amm_json.get("VoteSlots") {
@@ -2552,6 +2586,13 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi > cp_seq
+            && self
+                .bloom_might_contain_range(cp_seq.saturating_add(1), hi, acct.as_bytes())
+                .await
+        {
+            return Ok(None);
+        }
         let cap = limit.clamp(1, 400);
         let all = self
             .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), cap * 2)
@@ -2645,6 +2686,13 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi > cp_seq
+            && self
+                .bloom_might_contain_range(cp_seq.saturating_add(1), hi, acct.as_bytes())
+                .await
+        {
+            return Ok(None);
+        }
         let all = self
             .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 8_192)
             .await;
@@ -2719,6 +2767,13 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi > cp_seq
+            && self
+                .bloom_might_contain_range(cp_seq.saturating_add(1), hi, acct.as_bytes())
+                .await
+        {
+            return Ok(None);
+        }
         let cap = limit.clamp(1, 400);
         let mut lo_k = [0u8; 32];
         lo_k[..20].copy_from_slice(acct.as_bytes());
@@ -2800,6 +2855,13 @@ impl LakehouseReader {
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
         };
+        if hi > cp_seq
+            && self
+                .bloom_might_contain_range(cp_seq.saturating_add(1), hi, acct.as_bytes())
+                .await
+        {
+            return Ok(None);
+        }
         let all = self
             .fetch_owner_directory_objects(cp_seq, *acct.as_bytes(), 8_192)
             .await;
@@ -3012,9 +3074,21 @@ impl LakehouseReader {
             let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
             let lo_bound = cp_seq.map(|c| c + 1).unwrap_or(32_570);
             let lo_base = (lo_bound / PACK_SIZE) * PACK_SIZE;
+            let skip_delta_scan = cp_seq.is_some()
+                && !self
+                    .bloom_might_contain_range(lo_bound, hi, &acct_bytes)
+                    .await;
             let mut base = hi_base;
             let mut scanned_shards = 0usize;
-            let max_shards = if cp_seq.is_some() { 16 } else { 48 };
+            let mut lowest_scanned_base: Option<u32> = None;
+            let mut hit_ledger_cap = false;
+            let max_shards = if skip_delta_scan {
+                0
+            } else if cp_seq.is_some() {
+                64
+            } else {
+                48
+            };
             const MAX_LINES_LEDGERS: usize = 32;
             const BATCH: usize = 8;
 
@@ -3028,6 +3102,7 @@ impl LakehouseReader {
                         break;
                     }
                     batch_bases.push(base);
+                    lowest_scanned_base = Some(base);
                     scanned_shards += 1;
                     if base < PACK_SIZE {
                         base = 0;
@@ -3059,6 +3134,7 @@ impl LakehouseReader {
                     let Some(seqs) = seqs_opt else { continue };
                     for seq in seqs {
                         if scanned_ledgers >= MAX_LINES_LEDGERS {
+                            hit_ledger_cap = true;
                             break;
                         }
                         let Ok(Some(bl)) = self.get_ledger(seq).await else {
@@ -3067,9 +3143,33 @@ impl LakehouseReader {
                         scanned_ledgers += 1;
                         collect_ripple_states_from_ledger(&bl, account_str, &mut lines_map);
                     }
+                    if hit_ledger_cap {
+                        break;
+                    }
                 }
                 if base == 0 {
                     break;
+                }
+            }
+
+            // Fail closed if the delta scan hit max_shards or MAX_LINES_LEDGERS before reaching
+            // cp_seq, leaving an un-scanned gap where Bloom cannot rule out activity.
+            if cp_seq.is_some() && !skip_delta_scan {
+                let unscanned_gap = hit_ledger_cap
+                    || match lowest_scanned_base {
+                        Some(lsb) if lsb > lo_base => {
+                            self.bloom_might_contain_range(
+                                lo_bound,
+                                lsb.saturating_sub(1),
+                                &acct_bytes,
+                            )
+                            .await
+                        }
+                        None if hi >= lo_bound => true,
+                        _ => false,
+                    };
+                if unscanned_gap {
+                    return Ok(None);
                 }
             }
         }

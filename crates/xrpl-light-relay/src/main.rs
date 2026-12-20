@@ -3401,6 +3401,8 @@ async fn handle_ws_client(
     let mut rpc_sub_accounts: HashSet<String> = HashSet::new();
     let mut rpc_sub_accounts_proposed: HashSet<String> = HashSet::new();
     let mut rpc_api_version: u32 = 1;
+    let mut active_path_find: Option<serde_json::Value> = None;
+    let path_find_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut stream_sub_guard = StreamSubGuard {
         state: Arc::clone(&state),
         registered: false,
@@ -3556,7 +3558,7 @@ async fn handle_ws_client(
                         frame: bytes,
                         txn_count,
                     }) => {
-                        if !rpc_mode || !rpc_sub_ledger {
+                        if !rpc_mode || (!rpc_sub_ledger && active_path_find.is_none()) {
                             continue;
                         }
                         if bytes.len() >= 119 && bytes[0] == BIN_TAG_LEDGER_HEADER {
@@ -3564,33 +3566,73 @@ async fn handle_ws_client(
                             let seq = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
                             if seq > last_rpc_seq {
                                 last_rpc_seq = seq;
-                                if let Ok(hdr) = xrpl_light_core::decode_header_bytes(raw) {
-                                    if !seen_ledger_hashes.contains(&hdr.hash) {
-                                        if seen_ledger_hashes.len() >= 32 {
-                                            seen_ledger_hashes.pop_front();
+                                if rpc_sub_ledger {
+                                    if let Ok(hdr) = xrpl_light_core::decode_header_bytes(raw) {
+                                        if !seen_ledger_hashes.contains(&hdr.hash) {
+                                            if seen_ledger_hashes.len() >= 32 {
+                                                seen_ledger_hashes.pop_front();
+                                            }
+                                            seen_ledger_hashes.push_back(hdr.hash);
                                         }
-                                        seen_ledger_hashes.push_back(hdr.hash);
+                                        let fees = state
+                                            .verified_fee_cache
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.map(|(_, f)| f))
+                                            .unwrap_or_default();
+                                        let ev = serde_json::json!({
+                                            "type": "ledgerClosed",
+                                            "ledger_index": hdr.ledger_seq,
+                                            "ledger_hash": hex::encode_upper(hdr.hash),
+                                            "ledger_time": hdr.close_time,
+                                            "fee_base": fees.fee_base,
+                                            "fee_ref": fees.fee_ref,
+                                            "reserve_base": fees.reserve_base,
+                                            "reserve_inc": fees.reserve_inc,
+                                            "txn_count": txn_count,
+                                            "validated_ledgers": rpc::format_complete_ledgers(&state, hdr.ledger_seq),
+                                        });
+                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
+                                            break;
+                                        }
                                     }
-                                    let fees = state
-                                        .verified_fee_cache
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.map(|(_, f)| f))
-                                        .unwrap_or_default();
-                                    let ev = serde_json::json!({
-                                        "type": "ledgerClosed",
-                                        "ledger_index": hdr.ledger_seq,
-                                        "ledger_hash": hex::encode_upper(hdr.hash),
-                                        "ledger_time": hdr.close_time,
-                                        "fee_base": fees.fee_base,
-                                        "fee_ref": fees.fee_ref,
-                                        "reserve_base": fees.reserve_base,
-                                        "reserve_inc": fees.reserve_inc,
-                                        "txn_count": txn_count,
-                                        "validated_ledgers": rpc::format_complete_ledgers(&state, hdr.ledger_seq),
-                                    });
-                                    if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
-                                        break;
+                                }
+                                if let Some(pf_params) = active_path_find.clone() {
+                                    if path_find_busy
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::AcqRel,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                    {
+                                        let st = Arc::clone(&state);
+                                        let reply_tx = direct_tx.clone();
+                                        let mut closed_rx = ws_closed_rx.clone();
+                                        let busy = Arc::clone(&path_find_busy);
+                                        tokio::spawn(async move {
+                                            struct ResetBusy(Arc<std::sync::atomic::AtomicBool>);
+                                            impl Drop for ResetBusy {
+                                                fn drop(&mut self) {
+                                                    self.0.store(false, Ordering::Release);
+                                                }
+                                            }
+                                            let _guard = ResetBusy(busy);
+                                            if reply_tx.is_closed() {
+                                                return;
+                                            }
+                                            let push_opt = tokio::select! {
+                                                biased;
+                                                _ = closed_rx.changed() => return,
+                                                out = rpc::run_ws_path_find_update(&st, &pf_params) => out,
+                                            };
+                                            if let Some(ev) = push_opt {
+                                                if !reply_tx.is_closed() {
+                                                    let _ = reply_tx.try_send(ev.to_string());
+                                                }
+                                            }
+                                        });
                                     }
                                 }
                             }
@@ -3871,7 +3913,8 @@ async fn handle_ws_client(
                                                     || rpc_sub_transactions
                                                     || rpc_sub_transactions_proposed
                                                     || !rpc_sub_accounts.is_empty()
-                                                    || !rpc_sub_accounts_proposed.is_empty(),
+                                                    || !rpc_sub_accounts_proposed.is_empty()
+                                                    || active_path_find.is_some(),
                                             );
                                             debug!(
                                                 %ip,
@@ -3914,7 +3957,8 @@ async fn handle_ws_client(
                                                     || rpc_sub_transactions
                                                     || rpc_sub_transactions_proposed
                                                     || !rpc_sub_accounts.is_empty()
-                                                    || !rpc_sub_accounts_proposed.is_empty(),
+                                                    || !rpc_sub_accounts_proposed.is_empty()
+                                                    || active_path_find.is_some(),
                                             );
                                             debug!(
                                                 %ip,
@@ -3925,6 +3969,247 @@ async fn handle_ws_client(
                                                 accounts_proposed = rpc_sub_accounts_proposed.len(),
                                                 "updated WS RPC unsubscribe state"
                                             );
+                                        } else if cmd == "path_find" {
+                                            let id = val
+                                                .get("id")
+                                                .cloned()
+                                                .unwrap_or(serde_json::Value::Null);
+                                            let subcmd = val
+                                                .get("subcommand")
+                                                .and_then(|s| s.as_str());
+                                            match subcmd {
+                                                Some("create") => {
+                                                    let valid_src = val
+                                                        .get("source_account")
+                                                        .and_then(|v| v.as_str())
+                                                        .is_some_and(|s| !s.is_empty());
+                                                    if !valid_src {
+                                                        let err_j = serde_json::json!({
+                                                            "id": id,
+                                                            "status": "error",
+                                                            "type": "response",
+                                                            "error": "invalidParams",
+                                                            "error_message": "Missing field 'source_account'."
+                                                        })
+                                                        .to_string();
+                                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    }
+                                                    if val.get("destination_amount").is_none() {
+                                                        let err_j = serde_json::json!({
+                                                            "id": id,
+                                                            "status": "error",
+                                                            "type": "response",
+                                                            "error": "invalidParams",
+                                                            "error_message": "Missing field 'destination_amount'."
+                                                        })
+                                                        .to_string();
+                                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    }
+                                                    let mut pf_map =
+                                                        val.as_object().cloned().unwrap_or_default();
+                                                    pf_map.remove("command");
+                                                    pf_map.remove("id");
+                                                    pf_map.remove("subcommand");
+                                                    let pf_params =
+                                                        serde_json::Value::Object(pf_map);
+                                                    active_path_find = Some(pf_params.clone());
+                                                    stream_sub_guard.set_active(
+                                                        rpc_sub_ledger
+                                                            || rpc_sub_transactions
+                                                            || rpc_sub_transactions_proposed
+                                                            || !rpc_sub_accounts.is_empty()
+                                                            || !rpc_sub_accounts_proposed.is_empty()
+                                                            || active_path_find.is_some(),
+                                                    );
+                                                    let Ok(conn_permit) =
+                                                        Arc::clone(&conn_inflight)
+                                                            .try_acquire_owned()
+                                                    else {
+                                                        state
+                                                            .rate_limited_requests
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        let err_j = serde_json::json!({
+                                                            "id": id,
+                                                            "status": "error",
+                                                            "error": "slowDown",
+                                                            "error_message": "too many concurrent requests on this connection"
+                                                        })
+                                                        .to_string();
+                                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    };
+                                                    let st = Arc::clone(&state);
+                                                    let reply_tx = direct_tx.clone();
+                                                    let mut closed_rx = ws_closed_rx.clone();
+                                                    tokio::spawn(async move {
+                                                        let _conn_permit = conn_permit;
+                                                        if reply_tx.is_closed() {
+                                                            return;
+                                                        }
+                                                        let t0 = Instant::now();
+                                                        let (res, backend) = tokio::select! {
+                                                            biased;
+                                                            _ = closed_rx.changed() => return,
+                                                            out = rpc::run_ws_path_find_request(&st, &pf_params, &id) => out,
+                                                        };
+                                                        if reply_tx.is_closed() {
+                                                            return;
+                                                        }
+                                                        let ok = res
+                                                            .get("status")
+                                                            .and_then(|s| s.as_str())
+                                                            == Some("success");
+                                                        st.rpc_telemetry.record_with_backend(
+                                                            "path_find",
+                                                            backend,
+                                                            ok,
+                                                            t0.elapsed().as_millis() as u32,
+                                                        );
+                                                        let _ = reply_tx.send(res.to_string()).await;
+                                                    });
+                                                    continue;
+                                                }
+                                                Some("status") => {
+                                                    let Some(pf_params) = active_path_find.clone()
+                                                    else {
+                                                        let err_j = serde_json::json!({
+                                                            "id": id,
+                                                            "status": "error",
+                                                            "type": "response",
+                                                            "error": "noCurrent",
+                                                            "error_code": 18,
+                                                            "error_message": "No path_find request is currently active."
+                                                        })
+                                                        .to_string();
+                                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    };
+                                                    let Ok(conn_permit) =
+                                                        Arc::clone(&conn_inflight)
+                                                            .try_acquire_owned()
+                                                    else {
+                                                        state
+                                                            .rate_limited_requests
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        let err_j = serde_json::json!({
+                                                            "id": id,
+                                                            "status": "error",
+                                                            "error": "slowDown",
+                                                            "error_message": "too many concurrent requests on this connection"
+                                                        })
+                                                        .to_string();
+                                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    };
+                                                    let st = Arc::clone(&state);
+                                                    let reply_tx = direct_tx.clone();
+                                                    let mut closed_rx = ws_closed_rx.clone();
+                                                    tokio::spawn(async move {
+                                                        let _conn_permit = conn_permit;
+                                                        if reply_tx.is_closed() {
+                                                            return;
+                                                        }
+                                                        let t0 = Instant::now();
+                                                        let (res, backend) = tokio::select! {
+                                                            biased;
+                                                            _ = closed_rx.changed() => return,
+                                                            out = rpc::run_ws_path_find_request(&st, &pf_params, &id) => out,
+                                                        };
+                                                        if reply_tx.is_closed() {
+                                                            return;
+                                                        }
+                                                        let ok = res
+                                                            .get("status")
+                                                            .and_then(|s| s.as_str())
+                                                            == Some("success");
+                                                        st.rpc_telemetry.record_with_backend(
+                                                            "path_find",
+                                                            backend,
+                                                            ok,
+                                                            t0.elapsed().as_millis() as u32,
+                                                        );
+                                                        let _ = reply_tx.send(res.to_string()).await;
+                                                    });
+                                                    continue;
+                                                }
+                                                Some("close") => {
+                                                    let resp_j = if active_path_find.take().is_some()
+                                                    {
+                                                        stream_sub_guard.set_active(
+                                                            rpc_sub_ledger
+                                                                || rpc_sub_transactions
+                                                                || rpc_sub_transactions_proposed
+                                                                || !rpc_sub_accounts.is_empty()
+                                                                || !rpc_sub_accounts_proposed
+                                                                    .is_empty(),
+                                                        );
+                                                        serde_json::json!({
+                                                            "id": id,
+                                                            "status": "success",
+                                                            "type": "response",
+                                                            "result": {
+                                                                "closed": true,
+                                                                "status": "success"
+                                                            }
+                                                        })
+                                                        .to_string()
+                                                    } else {
+                                                        serde_json::json!({
+                                                            "id": id,
+                                                            "status": "error",
+                                                            "type": "response",
+                                                            "error": "noCurrent",
+                                                            "error_code": 18,
+                                                            "error_message": "No path_find request is currently active."
+                                                        })
+                                                        .to_string()
+                                                    };
+                                                    if !ws_send_timeout(&state, &mut ws_tx, Message::Text(resp_j)).await {
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                                Some(other) => {
+                                                    let err_j = serde_json::json!({
+                                                        "id": id,
+                                                        "status": "error",
+                                                        "type": "response",
+                                                        "error": "invalidParams",
+                                                        "error_message": format!("Invalid subcommand '{other}'.")
+                                                    })
+                                                    .to_string();
+                                                    if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                                None => {
+                                                    let err_j = serde_json::json!({
+                                                        "id": id,
+                                                        "status": "error",
+                                                        "type": "response",
+                                                        "error": "invalidParams",
+                                                        "error_message": "Missing field 'subcommand'."
+                                                    })
+                                                    .to_string();
+                                                    if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                            }
                                         }
                                         if let Some((raw_reply, backend)) =
                                             try_sync_ws_cheap_cache(&state, cmd, &val)

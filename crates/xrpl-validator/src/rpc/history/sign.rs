@@ -8,7 +8,7 @@ pub(super) const ED25519_SEED_PREFIX: [u8; 3] = [0x01, 0xE1, 0x4B];
 
 /// Decodes a Base58Check XRPL seed (`0x21` family seed `s...` or `0x01E14B` Ed25519 seed `sEd...`).
 /// Returns `(Seed, is_ed25519_scoped_seed)`.
-fn decode_xrpl_base58_seed(encoded: &str) -> Result<(xrpl_crypto::Seed, bool), RpcError> {
+pub(crate) fn decode_xrpl_base58_seed(encoded: &str) -> Result<(xrpl_crypto::Seed, bool), RpcError> {
     if let Ok(seed) = xrpl_crypto::Seed::from_base58(encoded) {
         return Ok((seed, false));
     }

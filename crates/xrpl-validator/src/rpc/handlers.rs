@@ -349,6 +349,9 @@ impl NodeRuntime {
             NodeCommand::Feature { params, reply } => {
                 let _ = reply.send(self.handle_feature_rpc(&params));
             }
+            NodeCommand::Manifest { params, reply } => {
+                let _ = reply.send(self.handle_manifest_rpc(&params));
+            }
             NodeCommand::ConnectPeer { addr, reply } => {
                 let res = self
                     .overlay
@@ -1353,5 +1356,81 @@ impl NodeRuntime {
         res.insert("status".to_owned(), Value::String("success".to_owned()));
         res.insert(id_hex, entry);
         Ok(Value::Object(res))
+    }
+
+    fn handle_manifest_rpc(&self, params: &Value) -> Result<Value, RpcError> {
+        let Some(pk_val) = params.get("public_key") else {
+            return Err(RpcError::invalid_params("Missing field 'public_key'."));
+        };
+        let Some(pk_str) = pk_val.as_str() else {
+            return Err(RpcError::invalid_params(
+                "Invalid field 'public_key', not string.",
+            ));
+        };
+
+        let pk = xrpl_crypto::NodePublicKey::from_base58(pk_str)
+            .ok()
+            .or_else(|| {
+                if pk_str.len() == 66 {
+                    hex::decode(pk_str)
+                        .ok()
+                        .and_then(|bytes| xrpl_crypto::NodePublicKey::from_slice(&bytes).ok())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| RpcError::invalid_params("Invalid field 'public_key'."))?;
+
+        // Check local validator manifest if configured via `[validator_token]`.
+        if let Some(raw) = self
+            .cfg
+            .validator_keys
+            .as_ref()
+            .and_then(|id| id.manifest.as_deref())
+        {
+            if let Ok(obj) = deserialize(raw) {
+                let master = obj
+                    .get_vl(&sf::PUBLIC_KEY)
+                    .and_then(|b| xrpl_crypto::NodePublicKey::from_slice(b).ok());
+                let ephemeral = obj
+                    .get_vl(&sf::SIGNING_PUB_KEY)
+                    .and_then(|b| xrpl_crypto::NodePublicKey::from_slice(b).ok());
+                if let (Some(mk), Some(ek)) = (master, ephemeral) {
+                    if pk == mk || pk == ek {
+                        let mut details = serde_json::Map::new();
+                        details.insert(
+                            "master_key".to_owned(),
+                            Value::String(mk.to_base58()),
+                        );
+                        details.insert(
+                            "ephemeral_key".to_owned(),
+                            Value::String(ek.to_base58()),
+                        );
+                        if let Some(seq) = obj.get_u32(&sf::SEQUENCE) {
+                            details.insert("seq".to_owned(), json!(seq));
+                        }
+                        if let Some(domain_bytes) = obj.get_vl(&sf::DOMAIN) {
+                            if let Ok(domain) = std::str::from_utf8(domain_bytes) {
+                                details.insert(
+                                    "domain".to_owned(),
+                                    Value::String(domain.to_owned()),
+                                );
+                            }
+                        }
+                        return Ok(json!({
+                            "requested": pk_str,
+                            "details": Value::Object(details),
+                            "manifest": xrpl_overlay::encode_base64(raw),
+                            "status": "success",
+                        }));
+                    }
+                }
+            }
+        }
+
+        Ok(json!({
+            "requested": pk_str,
+            "status": "success",
+        }))
     }
 }
