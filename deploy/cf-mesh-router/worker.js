@@ -1,5 +1,5 @@
 // Challenger Mesh Global Edge Geo-Router (Cloudflare Worker)
-// Routes wss://mesh.lukejudges.com & https://mesh.lukejudges.com dynamically across
+// Routes wss://mesh.challenger.sh & https://mesh.challenger.sh dynamically across
 // core + verified community light relays from /network.json using an online
 // contextual-bandit (Mini-Jev linear UCB + EWMA RTT/error tracker + Haversine geo).
 
@@ -465,7 +465,7 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
     });
   }
   const cache = caches.default;
-  const cacheKey = new Request(`https://mesh.lukejudges.com/archive/ledger/${seq}`, { method: "GET" });
+  const cacheKey = new Request(`https://mesh.challenger.sh/archive/ledger/${seq}`, { method: "GET" });
   const cached = await cache.match(cacheKey);
   if (cached) {
     const hit = new Response(cached.body, cached);
@@ -480,7 +480,7 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
 
   // Cache the immutable 12 KB pack footer at Cloudflare Edge so cold ledger reads
   // only cost 1 R2 Class B GET instead of 2!
-  const footCacheKey = new Request(`https://mesh.lukejudges.com/__internal/footer/${key}`, { method: "GET" });
+  const footCacheKey = new Request(`https://mesh.challenger.sh/__internal/footer/${key}`, { method: "GET" });
   let footBuf;
   const cachedFoot = await cache.match(footCacheKey);
   if (cachedFoot) {
@@ -677,7 +677,7 @@ export default {
       const cache = caches.default;
       const isWholeBloom = !rangeHeader && name.endsWith(".bloom.zst");
       const bloomCacheKey = isWholeBloom
-        ? new Request(`https://mesh.lukejudges.com/archive/state_v3/${name}`, { method: "GET" })
+        ? new Request(`https://mesh.challenger.sh/archive/state_v3/${name}`, { method: "GET" })
         : null;
       if (bloomCacheKey) {
         const hit = await cache.match(bloomCacheKey);
@@ -904,12 +904,12 @@ export default {
               });
               const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(canonical));
               const hashHex = toHex(new Uint8Array(digest));
-              rpcCacheKey = new Request(`https://mesh.lukejudges.com/__edge_rpc_cache/v2/${hashHex}`, {
+              rpcCacheKey = new Request(`https://mesh.challenger.sh/__edge_rpc_cache/v2/${hashHex}`, {
                 method: "GET",
               });
               rpcCacheMode = "immutable";
             } else {
-              rpcCacheKey = new Request(`https://mesh.lukejudges.com/__edge_rpc_cache/v1-tip/${method}`, {
+              rpcCacheKey = new Request(`https://mesh.challenger.sh/__edge_rpc_cache/v1-tip/${method}`, {
                 method: "GET",
               });
               rpcCacheMode = "micro";

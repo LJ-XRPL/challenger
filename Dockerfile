@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY experimental ./experimental
 COPY tools ./tools
 COPY fixtures ./fixtures
 
