@@ -48,6 +48,7 @@ dependencies = [
  "serde_json",
  "xrpl-bonneville",
  "xrpl-codec",
+ "xrpl-consensus",
  "xrpl-crypto",
  "xrpl-shamap",
  "xrpl-tx-engine",
@@ -702,6 +703,20 @@ dependencies = [
  "serde_json",
  "thiserror",
  "xrpl-crypto",
+]
+
+[[package]]
+name = "xrpl-consensus"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rayon",
+ "serde",
+ "thiserror",
+ "tracing",
+ "xrpl-codec",
+ "xrpl-crypto",
+ "xrpl-shamap",
 ]
 
 [[package]]
