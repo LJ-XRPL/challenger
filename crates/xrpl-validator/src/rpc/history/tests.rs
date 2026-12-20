@@ -1,0 +1,1046 @@
+    use super::*;
+    use xrpl_codec::{serialize, write_vl, STArray, TransactionType};
+    use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore};
+    use xrpl_shamap::compute_ledger_header_hash;
+
+    #[test]
+    fn nft_history_orders_borrowed_entries_on_cold_and_cached_reads() {
+        let store = MemoryNodeStore::new();
+        let cache = RecentTxCache::default();
+        let id = Hash256([0x42; 32]);
+        let mut map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        for index in 0..2 {
+            let (key, payload) = make_tx_with_meta(AccountId([1; 20]), index, index + 1);
+            let mut cursor = payload.as_slice();
+            let mut tx = deserialize(read_vl(&mut cursor).unwrap()).unwrap();
+            tx.set_h256(sf::NFTOKEN_ID, id).unwrap();
+            let mut data = Vec::new();
+            write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
+            data.extend_from_slice(cursor);
+            map.put(key, data).unwrap();
+        }
+        let mut header = LedgerHeader {
+            ledger_seq: 10,
+            tx_hash: map.root_hash(),
+            validated: true,
+            ..Default::default()
+        };
+        header.hash = compute_ledger_header_hash(&header);
+        let hash = Hash256(header.hash);
+        save_ledger_header_and_tx_map(&store, &header, &map).unwrap();
+        let read = |forward, binary| {
+            nft_history_from_store(
+                &store,
+                &cache,
+                &[(10, hash)],
+                &json!({
+                    "nft_id": id.to_string(), "api_version": 2, "limit": 1,
+                    "forward": forward, "binary": binary
+                }),
+            )
+            .unwrap()["transactions"]
+                .clone()
+        };
+        let newest = read(false, false);
+        assert_eq!(newest.as_array().unwrap().len(), 1);
+        assert_eq!(newest[0]["meta"]["TransactionIndex"], 1);
+        cache.insert(hash, header, map);
+        assert_eq!(read(false, false), newest);
+        let oldest = read(true, true);
+        let blob = hex::decode(oldest[0]["meta_blob"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            deserialize(&blob).unwrap().get_u32(&sf::TRANSACTION_INDEX),
+            Some(0)
+        );
+    }
+
+    fn make_tx_with_meta(account: AccountId, tx_index: u32, seq: u32) -> ([u8; 32], Vec<u8>) {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, account).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_amount(
+            sf::FEE,
+            STAmount::Xrp {
+                drops: 10,
+                negative: false,
+            },
+        )
+        .unwrap();
+        let tx_bytes = serialize(&tx).unwrap();
+
+        let mut fields = STObject::new();
+        fields.set_account(sf::ACCOUNT, account).unwrap();
+        let mut node = STObject::new();
+        node.set_object(sf::FINAL_FIELDS, fields).unwrap();
+        let mut meta = STObject::new();
+        meta.set_u32(sf::TRANSACTION_INDEX, tx_index).unwrap();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, STArray(vec![(sf::MODIFIED_NODE, node)]))
+            .unwrap();
+        let meta_bytes = serialize(&meta).unwrap();
+
+        let mut payload = Vec::new();
+        write_vl(&tx_bytes, &mut payload).unwrap();
+        write_vl(&meta_bytes, &mut payload).unwrap();
+        let mut key = [0u8; 32];
+        key[0] = tx_index as u8;
+        key[31] = seq as u8;
+        (key, payload)
+    }
+
+    #[test]
+    fn format_ledger_tx_entry_schemas() {
+        let acct = AccountId([0x11; 20]);
+        let (key, payload) = make_tx_with_meta(acct, 0, 1);
+
+        let hash_only = format_ledger_tx_entry(
+            &key,
+            &payload,
+            SHAMapKind::TransactionWithMeta,
+            42,
+            500,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hash_only, Value::String(hex::encode_upper(key)));
+
+        let expanded = format_ledger_tx_entry(
+            &key,
+            &payload,
+            SHAMapKind::TransactionWithMeta,
+            42,
+            500,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(expanded["TransactionType"], "AccountSet");
+        assert_eq!(expanded["ledger_index"], 42);
+        assert_eq!(expanded["validated"], true);
+        assert!(expanded["metaData"].is_object());
+
+        let binary = format_ledger_tx_entry(
+            &key,
+            &payload,
+            SHAMapKind::TransactionWithMeta,
+            42,
+            500,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(binary["tx_blob"].is_string());
+        assert!(binary["meta"].is_string());
+        assert_eq!(binary["ledger_index"], 42);
+    }
+
+    #[test]
+    fn account_tx_mpt_issuer_and_incomplete_index() {
+        let issuer = AccountId([0x5a; 20]);
+        let mut id = [1; 24];
+        id[4..].copy_from_slice(issuer.as_bytes());
+        for (kind, fields_key, field) in [
+            (sf::CREATED_NODE, sf::NEW_FIELDS, sf::TAKER_GETS),
+            (sf::MODIFIED_NODE, sf::FINAL_FIELDS, sf::TAKER_PAYS),
+        ] {
+            let mut fields = STObject::new();
+            fields
+                .set_amount(field, STAmount::mpt(1, false, id).unwrap())
+                .unwrap();
+            let mut node = STObject::new();
+            node.set_object(fields_key, fields).unwrap();
+            let mut meta = STObject::new();
+            meta.set_array(sf::AFFECTED_NODES, STArray(vec![(kind, node)]))
+                .unwrap();
+            assert_eq!(affected_accounts(&meta).collect::<Vec<_>>(), vec![issuer]);
+        }
+
+        let store = MemoryNodeStore::new();
+        let cache = RecentTxCache::default();
+        let hash = Hash256([4; 32]);
+        let mut map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        map.put([2; 32], vec![1, 0, 3]).unwrap();
+        cache.insert(hash, LedgerHeader::default(), map);
+        let params = json!({"account": issuer.to_base58()});
+        assert!(account_tx_from_store(0, &store, &cache, &[(10, hash)], &params).is_err());
+        assert_eq!(cache.ledger_may_touch_account(&hash, &issuer), None);
+    }
+
+    #[test]
+    fn account_tx_from_store_roundtrip_and_pagination() {
+        let store = MemoryNodeStore::new();
+        let cache = RecentTxCache::default();
+        let acct = AccountId([0x22; 20]);
+
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        let (k0, p0) = make_tx_with_meta(acct, 0, 1);
+        let (k1, p1) = make_tx_with_meta(acct, 1, 2);
+        tx_map.put(k0, p0).unwrap();
+        tx_map.put(k1, p1).unwrap();
+        let tx_hash = tx_map.root_hash();
+
+        let mut header = LedgerHeader {
+            ledger_seq: 10,
+            drops: 100_000_000_000,
+            parent_hash: [0u8; 32],
+            tx_hash,
+            account_hash: [0u8; 32],
+            parent_close_time: 100,
+            close_time: 104,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            accepted: true,
+            validated: true,
+        };
+        header.hash = compute_ledger_header_hash(&header);
+        save_ledger_header_and_tx_map(&store, &header, &tx_map).unwrap();
+
+        let recent = vec![(10u32, Hash256(header.hash))];
+        let p1_res = account_tx_from_store(
+            0,
+            &store,
+            &cache,
+            &recent,
+            &json!({"account": acct.to_base58(), "limit": 1, "forward": true}),
+        )
+        .unwrap();
+        assert_eq!(p1_res["transactions"].as_array().unwrap().len(), 1);
+        assert_eq!(p1_res["transactions"][0]["tx"]["Sequence"], 1);
+        assert_eq!(p1_res["marker"], json!({"ledger": 10, "seq": 1}));
+
+        let first = &p1_res["transactions"][0];
+        assert_eq!(first["tx"]["inLedger"], 10);
+        assert_eq!(first["tx"]["hash"], hex::encode_upper(k0));
+        assert!(first.get("hash").is_none());
+        assert_eq!(
+            cache.ledger_may_touch_account(&Hash256(header.hash), &acct),
+            Some(true)
+        );
+        for binary in [true, false] {
+            let params = json!({
+                "account": acct.to_base58(), "api_version": 2, "binary": binary, "limit": 1
+            });
+            let page = account_tx_from_store(99, &store, &cache, &recent, &params).unwrap();
+            assert_eq!(page["marker"], json!({"ledger": 10, "seq": 0}));
+            let entry = &page["transactions"][0];
+            assert_eq!(entry["ledger_index"], 10);
+            assert!(entry.get("tx").is_none());
+            if binary {
+                assert!(entry["meta_blob"].is_string());
+                assert!(entry["tx_blob"].is_string());
+                assert!(entry.get("meta").is_none());
+                assert!(entry.get("hash").is_none());
+            } else {
+                assert_eq!(entry["tx_json"]["Sequence"], 2);
+                assert_eq!(entry["tx_json"]["date"], 104);
+                assert_eq!(entry["tx_json"]["ctid"], "C000000A00010063");
+                assert_eq!(entry["hash"], hex::encode_upper(k1));
+                assert_eq!(entry["ledger_hash"], hex::encode_upper(header.hash));
+                assert_eq!(entry["close_time_iso"], "2000-01-01T00:01:44Z");
+            }
+        }
+
+        let p2_res = account_tx_from_store(
+            0,
+            &store,
+            &cache,
+            &recent,
+            &json!({
+                "account": acct.to_base58(),
+                "limit": 5,
+                "forward": true,
+                "marker": p1_res["marker"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(p2_res["transactions"].as_array().unwrap().len(), 1);
+        assert_eq!(p2_res["transactions"][0]["tx"]["Sequence"], 2);
+        assert!(p2_res.get("marker").is_none());
+    }
+
+    #[test]
+    fn sign_rpc_produces_verifiable_tx_blob_and_ripple_path_find_quotes_direct_xrp() {
+        // 1. Test `sign_rpc` with both secp256k1 and ed25519 keys
+        for key_type in ["secp256k1", "ed25519"] {
+            let res = sign_rpc(
+                &json!({
+                    "secret": "masterpassphrase",
+                    "key_type": key_type,
+                    "tx_json": {
+                        "TransactionType": "Payment",
+                        "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+                        "Amount": "1000000",
+                        "Sequence": 1
+                    }
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(res["status"], "success");
+            let blob_hex = res["tx_blob"].as_str().unwrap();
+            let raw = hex::decode(blob_hex).unwrap();
+            let decoded = deserialize(&raw).unwrap();
+            assert!(xrpl_codec::verify_transaction_signature(&decoded).unwrap());
+            assert_eq!(
+                res["tx_json"]["hash"].as_str().unwrap(),
+                xrpl_codec::transaction_id(&decoded).unwrap().to_string()
+            );
+        }
+
+        // 2. Test `ripple_path_find` over a LedgerSnapshot with a funded AccountRoot
+        let src = AccountId([0x11; 20]);
+        let dst = AccountId([0x22; 20]);
+        let mut root_sle = STObject::new();
+        root_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        root_sle.set_account(sf::ACCOUNT, src).unwrap();
+        root_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        root_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        state_map
+            .put(
+                Keylet::account(&src).key.0,
+                xrpl_codec::serialize(&root_sle).unwrap(),
+            )
+            .unwrap();
+        let snap = LedgerSnapshot {
+            header: LedgerHeader {
+                ledger_seq: 42,
+                account_hash: state_map.root_hash(),
+                validated: true,
+                ..Default::default()
+            },
+            state_map,
+            tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+        };
+        let pf = ripple_path_find(
+            &snap,
+            &json!({
+                "source_account": src.to_base58(),
+                "destination_account": dst.to_base58(),
+                "destination_amount": "10000000"
+            }),
+        )
+        .unwrap();
+        assert_eq!(pf["status"], "success");
+        assert_eq!(pf["validated"], true);
+        let alts = pf["alternatives"].as_array().unwrap();
+        assert_eq!(alts.len(), 1);
+        assert_eq!(alts[0]["source_amount"], "10000000");
+        assert_eq!(alts[0]["paths_computed"], json!([]));
+    }
+
+    #[test]
+    fn delivered_amount_follows_rippled_insert_delivered_amount_rules() {
+        let src = AccountId([0x33; 20]);
+        let dst = AccountId([0x44; 20]);
+        let header = LedgerHeader {
+            ledger_seq: 77,
+            close_time: 500,
+            validated: true,
+            ..Default::default()
+        };
+
+        let encode_pair = |tx: &STObject, meta: &STObject| -> Vec<u8> {
+            let tx_b = serialize(tx).unwrap();
+            let meta_b = serialize(meta).unwrap();
+            let mut buf = Vec::new();
+            write_vl(&tx_b, &mut buf).unwrap();
+            write_vl(&meta_b, &mut buf).unwrap();
+            buf
+        };
+
+        let mut base_payment = STObject::new();
+        base_payment
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        base_payment.set_account(sf::ACCOUNT, src).unwrap();
+        base_payment.set_account(sf::DESTINATION, dst).unwrap();
+        base_payment.set_u32(sf::SEQUENCE, 1).unwrap();
+        base_payment
+            .set_amount(sf::FEE, STAmount::xrp(12).unwrap())
+            .unwrap();
+        base_payment
+            .set_amount(sf::AMOUNT, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+
+        // 1. Full Payment + tesSUCCESS (0) -> delivered_amount == Amount
+        let mut meta_ok = STObject::new();
+        meta_ok.set_u32(sf::TRANSACTION_INDEX, 0).unwrap();
+        meta_ok.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta_ok
+            .set_array(sf::AFFECTED_NODES, STArray(vec![]))
+            .unwrap();
+        let p_full = encode_pair(&base_payment, &meta_ok);
+        let out_full = format_tx_entry(&header, &Hash256([1u8; 32]), &p_full, false).unwrap();
+        assert_eq!(out_full["delivered_amount"], "50000000");
+        assert_eq!(out_full["meta"]["delivered_amount"], "50000000");
+
+        let lgr_full = format_ledger_tx_entry(
+            &[1u8; 32],
+            &p_full,
+            SHAMapKind::TransactionWithMeta,
+            77,
+            500,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(lgr_full["delivered_amount"], "50000000");
+        assert_eq!(lgr_full["metaData"]["delivered_amount"], "50000000");
+
+        // 2. Partial Payment WITH DeliveredAmount -> delivered_amount == DeliveredAmount (not Amount!)
+        let mut partial_tx = base_payment.clone();
+        partial_tx.set_u32(sf::FLAGS, 0x0002_0000).unwrap();
+        let mut meta_partial = meta_ok.clone();
+        meta_partial
+            .set_amount(sf::DELIVERED_AMOUNT, STAmount::xrp(12_345).unwrap())
+            .unwrap();
+        let p_partial = encode_pair(&partial_tx, &meta_partial);
+        let out_partial = format_tx_entry(&header, &Hash256([2u8; 32]), &p_partial, false).unwrap();
+        assert_eq!(out_partial["delivered_amount"], "12345");
+        assert_eq!(out_partial["meta"]["delivered_amount"], "12345");
+
+        // 3. Partial Payment WITHOUT DeliveredAmount pre-cutoff -> "unavailable"
+        let p_unavail = encode_pair(&partial_tx, &meta_ok);
+        let out_unavail = format_tx_entry(&header, &Hash256([3u8; 32]), &p_unavail, false).unwrap();
+        assert_eq!(out_unavail["delivered_amount"], "unavailable");
+        assert_eq!(out_unavail["meta"]["delivered_amount"], "unavailable");
+
+        // 3b. Partial Payment WITHOUT DeliveredAmount at ledger_seq >= 4_594_095 -> tx.Amount
+        let post_seq_header = LedgerHeader {
+            ledger_seq: 4_594_095,
+            close_time: 500,
+            validated: true,
+            ..Default::default()
+        };
+        let out_post_seq =
+            format_tx_entry(&post_seq_header, &Hash256([4u8; 32]), &p_unavail, false).unwrap();
+        assert_eq!(out_post_seq["delivered_amount"], "50000000");
+
+        // 3c. Partial Payment WITHOUT DeliveredAmount at close_time > 446_000_000 -> tx.Amount
+        let post_time_header = LedgerHeader {
+            ledger_seq: 100,
+            close_time: 446_000_001,
+            validated: true,
+            ..Default::default()
+        };
+        let out_post_time =
+            format_tx_entry(&post_time_header, &Hash256([5u8; 32]), &p_unavail, false).unwrap();
+        assert_eq!(out_post_time["delivered_amount"], "50000000");
+
+        // 3d. AccountDelete without DeliveredAmount -> "unavailable"
+        let mut acct_del = STObject::new();
+        acct_del
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountDelete as u16)
+            .unwrap();
+        acct_del.set_account(sf::ACCOUNT, src).unwrap();
+        acct_del.set_account(sf::DESTINATION, dst).unwrap();
+        acct_del.set_u32(sf::SEQUENCE, 1).unwrap();
+        acct_del
+            .set_amount(sf::FEE, STAmount::xrp(2_000_000).unwrap())
+            .unwrap();
+        let p_del = encode_pair(&acct_del, &meta_ok);
+        let out_del =
+            format_tx_entry(&post_seq_header, &Hash256([6u8; 32]), &p_del, false).unwrap();
+        assert_eq!(out_del["delivered_amount"], "unavailable");
+
+        // 4. Failed Payment (tecPATH_PARTIAL = 101 != 0) -> delivered_amount MUST be absent!
+        let mut meta_tec = meta_ok.clone();
+        meta_tec.set_u8(sf::TRANSACTION_RESULT, 101).unwrap();
+        let p_tec = encode_pair(&base_payment, &meta_tec);
+        let out_tec = format_tx_entry(&header, &Hash256([4u8; 32]), &p_tec, false).unwrap();
+        assert!(out_tec.get("delivered_amount").is_none());
+        assert!(out_tec["meta"].get("delivered_amount").is_none());
+    }
+
+    #[test]
+    fn sign_rpc_enforces_strict_seed_s_ed_fee_cap_and_network_id() {
+        let tx_template = json!({
+            "TransactionType": "Payment",
+            "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "Amount": "1000000",
+            "Sequence": 1
+        });
+
+        // 1. `seed` parameter MUST reject non-base58 strings (never fall back to brainwallet)
+        let err = sign_rpc(
+            &json!({ "seed": "not-a-valid-base58-seed", "tx_json": tx_template }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("badSeed"), "unexpected err: {err:?}");
+
+        // 2. `secret` starting with 's' MUST reject typoed seed (never fall back to brainwallet)
+        let valid_seed = xrpl_crypto::Seed::from_bytes([0x42; 16]).to_base58();
+        assert!(valid_seed.starts_with('s'));
+        let mut typo_seed = valid_seed.clone();
+        typo_seed.pop();
+        typo_seed.push('r');
+        let err_typo = sign_rpc(
+            &json!({ "secret": typo_seed, "tx_json": tx_template }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_typo.message.contains("badSeed"));
+
+        // 3. Encode an Ed25519 `sEd...` seed ([0x01, 0xE1, 0x4B] + 16-byte entropy + 4-byte checksum)
+        let entropy = [0x77u8; 16];
+        let mut raw = Vec::from(ED25519_SEED_PREFIX);
+        raw.extend_from_slice(&entropy);
+        let chk = xrpl_crypto::sha256(&xrpl_crypto::sha256(&raw));
+        raw.extend_from_slice(&chk[..4]);
+        let alpha = xrpl_crypto::XRPL_ALPHABET;
+        let mut digits = [0u8; 40];
+        let mut dlen = 0usize;
+        for &b in &raw {
+            let mut carry = u32::from(b);
+            let mut i = 0usize;
+            while i < dlen || carry != 0 {
+                let idx = digits.len() - 1 - i;
+                carry += 256 * u32::from(digits[idx]);
+                digits[idx] = (carry % 58) as u8;
+                carry /= 58;
+                i += 1;
+            }
+            dlen = i;
+        }
+        let s_ed: String = digits[digits.len() - dlen..]
+            .iter()
+            .map(|&d| alpha[usize::from(d)] as char)
+            .collect();
+        assert!(s_ed.starts_with("sEd"), "encoded={s_ed}");
+
+        // Rejects explicit secp256k1 on sEd...
+        let err_kt = sign_rpc(
+            &json!({ "seed": s_ed, "key_type": "secp256k1", "tx_json": tx_template }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_kt.message.contains("Ed25519"));
+
+        // Defaults to Ed25519 when key_type omitted on sEd... and matches exact entropy derivation
+        let ok_sed = sign_rpc(
+            &json!({ "seed": s_ed, "tx_json": tx_template }),
+            None,
+            Some(21337),
+        )
+        .unwrap();
+        let expected_acct = xrpl_crypto::Seed::from_bytes(entropy)
+            .derive_account_keypair(xrpl_crypto::KeyType::Ed25519)
+            .unwrap()
+            .0
+            .account_id()
+            .to_base58();
+        assert_eq!(ok_sed["tx_json"]["Account"], expected_acct);
+        assert_eq!(ok_sed["tx_json"]["NetworkID"], 21337);
+
+        // 4. Rejects Fee > 1_000_000 drops unless max_fee_drops overrides
+        let mut high_fee_tx = tx_template;
+        high_fee_tx["Fee"] = json!("2000000");
+        let err_fee = sign_rpc(
+            &json!({ "seed": valid_seed, "tx_json": high_fee_tx }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_fee.message.contains("exceeds safety cap"));
+
+        let ok_override = sign_rpc(
+            &json!({ "seed": valid_seed, "max_fee_drops": 2_500_000, "tx_json": high_fee_tx }),
+            None,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(ok_override["status"], "success");
+        assert!(ok_override["tx_json"].get("NetworkID").is_none());
+
+        // 5. DeliverMax alias normalization & conflict rejection
+        let deliver_max_only = json!({
+            "TransactionType": "Payment",
+            "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "DeliverMax": "123456",
+            "Sequence": 1,
+            "Fee": "12",
+        });
+        let ok_dm = sign_rpc(
+            &json!({ "seed": valid_seed, "tx_json": deliver_max_only }),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok_dm["tx_json"]["Amount"], "123456");
+        assert!(ok_dm["tx_json"].get("DeliverMax").is_none());
+
+        let conflicting_dm = json!({
+            "TransactionType": "Payment",
+            "Destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "Amount": "123456",
+            "DeliverMax": "654321",
+            "Sequence": 1,
+            "Fee": "12",
+        });
+        let err_dm = sign_rpc(
+            &json!({ "seed": valid_seed, "tx_json": conflicting_dm }),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_dm.message.contains("DeliverMax"));
+    }
+
+    #[test]
+    fn rpc_api_v2_envelopes_ctid_iso_and_deliver_max() {
+        assert_eq!(ripple_epoch_to_iso(0), "2000-01-01T00:00:00Z");
+        assert_eq!(ripple_epoch_to_iso(86_400), "2000-01-02T00:00:00Z");
+        assert_eq!(
+            format_ctid(0x03B9_ACA0, 0x0007, 0x0000).as_deref(),
+            Some("C3B9ACA000070000")
+        );
+        assert_eq!(parse_api_version(&json!({})).unwrap(), 1);
+        assert_eq!(parse_api_version(&json!({"api_version": 2})).unwrap(), 2);
+        assert!(parse_api_version(&json!({"api_version": 3})).is_err());
+
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, AccountId([0x11; 20])).unwrap();
+        tx.set_account(sf::DESTINATION, AccountId([0x22; 20]))
+            .unwrap();
+        tx.set_amount(sf::AMOUNT, STAmount::xrp(500_000).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(12).unwrap()).unwrap();
+
+        let mut meta = STObject::new();
+        meta.set_u8(sf::TRANSACTION_RESULT, 0).unwrap();
+        meta.set_u32(sf::TRANSACTION_INDEX, 7).unwrap();
+        meta.set_array(sf::AFFECTED_NODES, STArray::new()).unwrap();
+
+        let mut payload = Vec::new();
+        xrpl_codec::write_vl(&serialize(&tx).unwrap(), &mut payload).unwrap();
+        xrpl_codec::write_vl(&serialize(&meta).unwrap(), &mut payload).unwrap();
+
+        let header = LedgerHeader {
+            ledger_seq: 100_000_000,
+            close_time: 86_400,
+            hash: [0xAA; 32],
+            ..LedgerHeader::default()
+        };
+
+        // API v2 JSON `tx` response
+        let v2_json =
+            format_tx_entry_versioned(&header, &Hash256([0x55; 32]), &payload, false, 2, 0)
+                .unwrap();
+        assert_eq!(v2_json["status"], "success");
+        assert_eq!(v2_json["close_time_iso"], "2000-01-02T00:00:00Z");
+        assert_eq!(v2_json["ledger_hash"], hex::encode_upper([0xAA; 32]));
+        assert!(v2_json["ctid"].as_str().unwrap().starts_with('C'));
+        assert_eq!(v2_json["tx_json"]["DeliverMax"], "500000");
+        assert!(v2_json["tx_json"].get("Amount").is_none());
+        assert!(v2_json["tx_json"].get("delivered_amount").is_none());
+        assert_eq!(v2_json["meta"]["delivered_amount"], "500000");
+
+        // API v2 binary `tx` response
+        let v2_bin =
+            format_tx_entry_versioned(&header, &Hash256([0x55; 32]), &payload, true, 2, 0).unwrap();
+        assert!(v2_bin.get("tx_blob").is_some());
+        assert!(v2_bin.get("meta_blob").is_some());
+        assert!(v2_bin.get("tx").is_none());
+        assert_eq!(v2_bin["close_time_iso"], "2000-01-02T00:00:00Z");
+
+        // API v2 `ledger(expand: true)` entry
+        let lgr_v2 = format_ledger_tx_entry_versioned(
+            &[0x55; 32],
+            &payload,
+            SHAMapKind::TransactionWithMeta,
+            100_000_000,
+            86_400,
+            true,
+            true,
+            false,
+            2,
+            0,
+        )
+        .unwrap();
+        assert_eq!(lgr_v2["tx_json"]["DeliverMax"], "500000");
+        assert_eq!(lgr_v2["meta"]["delivered_amount"], "500000");
+        assert!(lgr_v2.get("metaData").is_none());
+    }
+
+    #[test]
+    fn account_lines_objects_pagination_and_account_info_signer_lists() {
+        let acct = AccountId([0x11; 20]);
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+
+        let mut acct_sle = STObject::new();
+        acct_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap())
+            .unwrap();
+        acct_sle
+            .set_u32(
+                sf::FLAGS,
+                LSF_DEFAULT_RIPPLE | LSF_ALLOW_TRUST_LINE_CLAWBACK | LSF_DISALLOW_INCOMING_CHECK,
+            )
+            .unwrap();
+        acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        acct_sle.set_u32(sf::OWNER_COUNT, 7).unwrap();
+        state_map
+            .put(
+                *Keylet::account(&acct).key.as_bytes(),
+                serialize(&acct_sle).unwrap(),
+            )
+            .unwrap();
+
+        let mut sl_sle = STObject::new();
+        sl_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::SignerList.as_u16())
+            .unwrap();
+        sl_sle.set_u32(sf::SIGNER_QUORUM, 2).unwrap();
+        sl_sle.set_u32(sf::SIGNER_LIST_ID, 0).unwrap();
+        state_map
+            .put(
+                *Keylet::signers(&acct).key.as_bytes(),
+                serialize(&sl_sle).unwrap(),
+            )
+            .unwrap();
+
+        // Create 7 RippleState trustlines split across 2 owner-directory pages (4 + 3).
+        let usd = Currency::from_iso("USD").unwrap();
+        let mut page0_keys = Vec::new();
+        let mut page1_keys = Vec::new();
+        for i in 0u8..7 {
+            let peer = AccountId([0x20 + i; 20]);
+            let line_key = Hash256([0xA0 + i; 32]);
+            let mut rs = STObject::new();
+            rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+                .unwrap();
+            rs.set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(1000, 0, false, usd, acct).unwrap(),
+            )
+            .unwrap();
+            rs.set_amount(sf::HIGH_LIMIT, STAmount::zero_iou(usd, peer).unwrap())
+                .unwrap();
+            rs.set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(u64::from(i + 1), 0, false, usd, acct).unwrap(),
+            )
+            .unwrap();
+            state_map
+                .put(*line_key.as_bytes(), serialize(&rs).unwrap())
+                .unwrap();
+            if i < 4 {
+                page0_keys.push(line_key);
+            } else {
+                page1_keys.push(line_key);
+            }
+        }
+
+        let root_dir_key = Keylet::owner_dir(&acct).key;
+        let page1_dir_key = Keylet::page(root_dir_key, 1).key;
+
+        let mut dir0 = STObject::new();
+        dir0.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+        dir0.set_account(sf::OWNER, acct).unwrap();
+        dir0.set_h256(sf::ROOT_INDEX, root_dir_key).unwrap();
+        dir0.set_u64(sf::INDEX_NEXT, 1).unwrap();
+        dir0.set_vector256(sf::INDEXES, page0_keys).unwrap();
+        state_map
+            .put(*root_dir_key.as_bytes(), serialize(&dir0).unwrap())
+            .unwrap();
+
+        let mut dir1 = STObject::new();
+        dir1.set_u16(
+            sf::LEDGER_ENTRY_TYPE,
+            LedgerEntryType::DirectoryNode.as_u16(),
+        )
+        .unwrap();
+        dir1.set_account(sf::OWNER, acct).unwrap();
+        dir1.set_h256(sf::ROOT_INDEX, root_dir_key).unwrap();
+        dir1.set_u64(sf::INDEX_PREVIOUS, 0).unwrap();
+        dir1.set_vector256(sf::INDEXES, page1_keys).unwrap();
+        state_map
+            .put(*page1_dir_key.as_bytes(), serialize(&dir1).unwrap())
+            .unwrap();
+
+        let snap = LedgerSnapshot {
+            header: LedgerHeader {
+                ledger_seq: 42,
+                validated: true,
+                ..LedgerHeader::default()
+            },
+            state_map,
+            tx_map: SHAMap::new(SHAMapKind::TransactionWithMeta),
+        };
+
+        // 1. account_lines pagination (limit 3 across 7 lines -> 3 + 3 + 1)
+        let mut collected_peers = Vec::new();
+        let mut marker: Option<Value> = None;
+        let mut pages = 0usize;
+        loop {
+            let mut req = json!({ "account": acct.to_base58(), "limit": 3 });
+            if let Some(m) = marker.take() {
+                req["marker"] = m;
+            }
+            let res = account_lines(&snap, &req).unwrap();
+            assert_eq!(res["limit"], 3);
+            let lines = res["lines"].as_array().unwrap();
+            for l in lines {
+                collected_peers.push(l["account"].as_str().unwrap().to_owned());
+            }
+            pages += 1;
+            if let Some(m) = res.get("marker") {
+                marker = Some(m.clone());
+            } else {
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(collected_peers.len(), 7);
+        assert_eq!(
+            collected_peers.iter().collect::<HashSet<_>>().len(),
+            7,
+            "no duplicate lines across pages"
+        );
+
+        // 2. account_objects exact limit (limit 5 -> 5 + 2)
+        let obj_p1 =
+            account_objects(&snap, &json!({ "account": acct.to_base58(), "limit": 5 })).unwrap();
+        assert_eq!(obj_p1["limit"], 5);
+        assert_eq!(obj_p1["account_objects"].as_array().unwrap().len(), 5);
+        let obj_marker = obj_p1["marker"].as_str().unwrap().to_owned();
+        let obj_p2 = account_objects(
+            &snap,
+            &json!({ "account": acct.to_base58(), "limit": 5, "marker": obj_marker }),
+        )
+        .unwrap();
+        assert_eq!(obj_p2["account_objects"].as_array().unwrap().len(), 2);
+        assert!(obj_p2.get("marker").is_none());
+
+        // Malformed marker is rejected
+        assert!(account_lines(
+            &snap,
+            &json!({ "account": acct.to_base58(), "marker": "bad" })
+        )
+        .is_err());
+        assert!(account_objects(
+            &snap,
+            &json!({ "account": acct.to_base58(), "marker": "bad" })
+        )
+        .is_err());
+
+        // 3. account_info flags (all 15) + signer_lists in API v1 and v2
+        let info_v1 = unwrap_no_miss(account_info_read(
+            &snap,
+            &json!({ "account": acct.to_base58(), "signer_lists": true }),
+        ))
+        .unwrap();
+        assert_eq!(info_v1["account_flags"].as_object().unwrap().len(), 15);
+        assert_eq!(info_v1["account_flags"]["defaultRipple"], true);
+        assert_eq!(info_v1["account_flags"]["allowTrustLineClawback"], true);
+        assert_eq!(info_v1["account_flags"]["disallowIncomingCheck"], true);
+        assert_eq!(info_v1["account_flags"]["noFreeze"], false);
+        assert_eq!(
+            info_v1["account_data"]["signer_lists"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(info_v1.get("signer_lists").is_none());
+
+        let info_v2 = unwrap_no_miss(account_info_read(
+            &snap,
+            &json!({ "account": acct.to_base58(), "signer_lists": true, "api_version": 2 }),
+        ))
+        .unwrap();
+        assert_eq!(info_v2["signer_lists"].as_array().unwrap().len(), 1);
+        assert!(info_v2["account_data"].get("signer_lists").is_none());
+    }
+
+    #[test]
+    fn fast_format_ripple_state_matches_full_codec() {
+        let low = AccountId([0x11; 20]);
+        let high = AccountId([0x22; 20]);
+        let other = AccountId([0x33; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+
+        let mut rs = STObject::new();
+        rs.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16())
+            .unwrap();
+        rs.set_u32(
+            sf::FLAGS,
+            0x0010_0000 | 0x0080_0000, // low no_ripple + high freeze
+        )
+        .unwrap();
+        rs.set_u32(sf::LOW_QUALITY_IN, 100).unwrap();
+        rs.set_u32(sf::LOW_QUALITY_OUT, 200).unwrap();
+        rs.set_u32(sf::HIGH_QUALITY_IN, 300).unwrap();
+        rs.set_u32(sf::HIGH_QUALITY_OUT, 400).unwrap();
+        rs.set_amount(
+            sf::LOW_LIMIT,
+            STAmount::iou_from_u64(5000, 0, false, usd, low).unwrap(),
+        )
+        .unwrap();
+        rs.set_amount(
+            sf::HIGH_LIMIT,
+            STAmount::iou_from_u64(2500, 0, false, usd, high).unwrap(),
+        )
+        .unwrap();
+        let mut acct_one = [0u8; 20];
+        acct_one[19] = 1;
+        rs.set_amount(
+            sf::BALANCE,
+            STAmount::iou_from_u64(12345, -2, false, usd, AccountId(acct_one)).unwrap(),
+        )
+        .unwrap();
+
+        let raw = serialize(&rs).unwrap();
+        let decoded = deserialize(&raw).unwrap();
+
+        let low_line = format_ripple_state(&decoded, low, None).unwrap();
+        let high_line = format_ripple_state(&decoded, high, None).unwrap();
+        assert_eq!(low_line["balance"], "123.45");
+        assert_eq!(low_line["limit"], "5000");
+        assert_eq!(low_line["limit_peer"], "2500");
+        assert_eq!(high_line["balance"], "-123.45");
+        assert_eq!(high_line["limit"], "2500");
+        assert_eq!(high_line["limit_peer"], "5000");
+
+        assert_eq!(
+            fast_format_ripple_state(&raw, low, None),
+            Some(Some(low_line))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw, high, None),
+            Some(Some(high_line))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw, low, Some(high)),
+            Some(format_ripple_state(&decoded, low, Some(high)))
+        );
+        assert_eq!(fast_format_ripple_state(&raw, low, Some(other)), Some(None));
+
+        // Zero balance must format as "0" (never "-0" or "0/USD/...") from both perspectives.
+        let mut rs_zero = rs.clone();
+        rs_zero
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(0, 0, false, usd, AccountId(acct_one)).unwrap(),
+            )
+            .unwrap();
+        let raw_zero = serialize(&rs_zero).unwrap();
+        let decoded_zero = deserialize(&raw_zero).unwrap();
+        let zero_low = format_ripple_state(&decoded_zero, low, None).unwrap();
+        let zero_high = format_ripple_state(&decoded_zero, high, None).unwrap();
+        assert_eq!(zero_low["balance"], "0");
+        assert_eq!(zero_high["balance"], "0");
+        assert_eq!(
+            fast_format_ripple_state(&raw_zero, low, None),
+            Some(Some(zero_low))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw_zero, high, None),
+            Some(Some(zero_high))
+        );
+
+        // Negative stored balance flips sign cleanly for the high account.
+        let mut rs_neg = rs.clone();
+        rs_neg
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(12345, -2, true, usd, AccountId(acct_one)).unwrap(),
+            )
+            .unwrap();
+        let raw_neg = serialize(&rs_neg).unwrap();
+        let decoded_neg = deserialize(&raw_neg).unwrap();
+        let neg_low = format_ripple_state(&decoded_neg, low, None).unwrap();
+        let neg_high = format_ripple_state(&decoded_neg, high, None).unwrap();
+        assert_eq!(neg_low["balance"], "-123.45");
+        assert_eq!(neg_high["balance"], "123.45");
+        assert_eq!(
+            fast_format_ripple_state(&raw_neg, low, None),
+            Some(Some(neg_low))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw_neg, high, None),
+            Some(Some(neg_high))
+        );
+
+        // Extreme scientific-notation exponents and zero limits must format numerically.
+        let mut rs_sci = rs.clone();
+        rs_sci
+            .set_amount(
+                sf::LOW_LIMIT,
+                STAmount::iou_from_u64(0, 0, false, usd, low).unwrap(),
+            )
+            .unwrap();
+        rs_sci
+            .set_amount(
+                sf::BALANCE,
+                STAmount::iou_from_u64(1_000_000_000_000_000, -96, false, usd, AccountId(acct_one))
+                    .unwrap(),
+            )
+            .unwrap();
+        let raw_sci = serialize(&rs_sci).unwrap();
+        let decoded_sci = deserialize(&raw_sci).unwrap();
+        let sci_low = format_ripple_state(&decoded_sci, low, None).unwrap();
+        let sci_high = format_ripple_state(&decoded_sci, high, None).unwrap();
+        assert_eq!(sci_low["limit"], "0");
+        assert_eq!(sci_low["balance"], "1000000000000000e-96");
+        assert_eq!(sci_high["balance"], "-1000000000000000e-96");
+        assert_eq!(
+            fast_format_ripple_state(&raw_sci, low, None),
+            Some(Some(sci_low))
+        );
+        assert_eq!(
+            fast_format_ripple_state(&raw_sci, high, None),
+            Some(Some(sci_high))
+        );
+
+        // Non-RippleState entry must return Some(None) without fallback.
+        let mut acct_root = STObject::new();
+        acct_root
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        let raw_acct = serialize(&acct_root).unwrap();
+        assert_eq!(fast_format_ripple_state(&raw_acct, low, None), Some(None));
+
+        // Malformed / truncated / trailing garbage must return None (triggering full codec).
+        let mut truncated = raw.clone();
+        truncated.pop();
+        assert_eq!(fast_format_ripple_state(&truncated, low, None), None);
+
+        let mut trailing = raw.clone();
+        trailing.extend_from_slice(&[0x71, 0x05, 0xAA]); // truncated VL field
+        assert_eq!(fast_format_ripple_state(&trailing, low, None), None);
+
+        // Duplicate / out-of-order field must return None (triggering full codec rejection).
+        let mut dup = raw.clone();
+        dup.extend_from_slice(&[0x22, 0x00, 0x00, 0x00, 0x00]); // duplicate FLAGS (type 2, field 2)
+        assert_eq!(fast_format_ripple_state(&dup, low, None), None);
+    }

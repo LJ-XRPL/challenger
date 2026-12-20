@@ -12,7 +12,7 @@ use xrpl_overlay::PeerId;
 use xrpl_shamap::LedgerHeader;
 
 use crate::error::{RpcError, ValidatorError};
-use crate::history_rpc::{self, AccountJsonCache, RecentTxCache};
+use crate::rpc::history::{self as history_rpc, AccountJsonCache, RecentTxCache};
 use crate::ledger_store::LedgerManager;
 use crate::rpc::RpcRuntimeMetrics;
 use crate::telemetry::TelemetrySnapshot;
@@ -722,13 +722,13 @@ impl ValidatorHandle {
         // cold-disk misses automatically fall back to `spawn_blocking` so async workers
         // never block on disk I/O.
         if method == "channel_verify" {
-            return crate::niche_rpc::channel_verify(&params);
+            return crate::rpc::niche::channel_verify(&params);
         }
         if method == "version" {
-            return Ok(crate::niche_rpc::version_rpc());
+            return Ok(crate::rpc::niche::version_rpc());
         }
         if method == "server_definitions" {
-            return Ok(crate::niche_rpc::server_definitions_rpc(&params));
+            return Ok(crate::rpc::niche::server_definitions_rpc(&params));
         }
         if matches!(
             method,
@@ -740,7 +740,7 @@ impl ValidatorHandle {
                 | "ledger_entry"
                 | "account_objects"
                 | "account_lines"
-        ) || crate::niche_rpc::is_niche_state_method(method)
+        ) || crate::rpc::niche::is_niche_state_method(method)
         {
             if self.cmd_tx.is_closed() {
                 return Err(RpcError::bad_syntax("validator node has shut down"));
@@ -780,7 +780,7 @@ impl ValidatorHandle {
                     "book_offers" => {
                         history_rpc::book_offers_from_snapshot(&header, &snap, true, &params_owned)
                     }
-                    "ripple_path_find" => crate::pathfind_rpc::ripple_path_find_from_snapshot(
+                    "ripple_path_find" => crate::rpc::pathfind::ripple_path_find_from_snapshot(
                         &header,
                         snap,
                         rules,
@@ -788,7 +788,7 @@ impl ValidatorHandle {
                         true,
                         &params_owned,
                     ),
-                    "simulate" => crate::simulate_rpc::simulate_from_snapshot(
+                    "simulate" => crate::rpc::simulate::simulate_from_snapshot(
                         &header,
                         snap,
                         rules,
@@ -812,8 +812,8 @@ impl ValidatorHandle {
                         true,
                         &params_owned,
                     ),
-                    m if crate::niche_rpc::is_niche_state_method(m) => {
-                        crate::niche_rpc::run_niche_from_snapshot(
+                    m if crate::rpc::niche::is_niche_state_method(m) => {
+                        crate::rpc::niche::run_niche_from_snapshot(
                             m,
                             &header,
                             snap,
@@ -851,7 +851,7 @@ impl ValidatorHandle {
             "transaction_entry" => NodeCommand::Tx { params, reply: tx },
             "submit" => NodeCommand::Submit { params, reply: tx },
             "feature" => NodeCommand::Feature { params, reply: tx },
-            m if crate::niche_rpc::is_niche_state_method(m) => NodeCommand::NicheRpc {
+            m if crate::rpc::niche::is_niche_state_method(m) => NodeCommand::NicheRpc {
                 method: m.to_owned(),
                 params,
                 reply: tx,

@@ -45,7 +45,7 @@ impl NodeRuntime {
                     self.try_resolve_bonneville_snapshot(&params, "validated")
                 {
                     tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::history_rpc::ledger_data_from_snapshot(
+                        let _ = reply.send(crate::rpc::history::ledger_data_from_snapshot(
                             &header, &snap, validated, &params,
                         ));
                     });
@@ -58,7 +58,7 @@ impl NodeRuntime {
                         }
                         Ok((snap, false, _)) => {
                             tokio::task::spawn_blocking(move || {
-                                let _ = reply.send(crate::history_rpc::ledger_data(&snap, &params));
+                                let _ = reply.send(crate::rpc::history::ledger_data(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -72,7 +72,7 @@ impl NodeRuntime {
                     self.try_resolve_bonneville_snapshot(&params, "validated")
                 {
                     tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::history_rpc::ledger_entry_from_snapshot(
+                        let _ = reply.send(crate::rpc::history::ledger_entry_from_snapshot(
                             &header, &snap, validated, &params,
                         ));
                     });
@@ -81,7 +81,7 @@ impl NodeRuntime {
                         Ok((snap, _, _)) => {
                             tokio::task::spawn_blocking(move || {
                                 let _ =
-                                    reply.send(crate::history_rpc::ledger_entry(&snap, &params));
+                                    reply.send(crate::rpc::history::ledger_entry(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -91,10 +91,10 @@ impl NodeRuntime {
                 }
             }
             NodeCommand::Tx { params, reply } => {
-                let _ = reply.send(crate::history_rpc::tx_lookup(&mut self.ledger_mgr, &params));
+                let _ = reply.send(crate::rpc::history::tx_lookup(&mut self.ledger_mgr, &params));
             }
             NodeCommand::AccountTx { params, reply } => {
-                let _ = reply.send(crate::history_rpc::account_tx(
+                let _ = reply.send(crate::rpc::history::account_tx(
                     &mut self.ledger_mgr,
                     &params,
                 ));
@@ -104,7 +104,7 @@ impl NodeRuntime {
                     self.try_resolve_bonneville_snapshot(&params, "validated")
                 {
                     tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::history_rpc::account_info_from_snapshot(
+                        let _ = reply.send(crate::rpc::history::account_info_from_snapshot(
                             &header, &snap, validated, &params,
                         ));
                     });
@@ -117,7 +117,7 @@ impl NodeRuntime {
                     self.try_resolve_bonneville_snapshot(&params, "validated")
                 {
                     tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::history_rpc::account_objects_from_snapshot(
+                        let _ = reply.send(crate::rpc::history::account_objects_from_snapshot(
                             &header, &snap, validated, &params,
                         ));
                     });
@@ -126,7 +126,7 @@ impl NodeRuntime {
                         Ok((snap, _, _)) => {
                             tokio::task::spawn_blocking(move || {
                                 let _ =
-                                    reply.send(crate::history_rpc::account_objects(&snap, &params));
+                                    reply.send(crate::rpc::history::account_objects(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -140,7 +140,7 @@ impl NodeRuntime {
                     self.try_resolve_bonneville_snapshot(&params, "validated")
                 {
                     tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::history_rpc::account_lines_from_snapshot(
+                        let _ = reply.send(crate::rpc::history::account_lines_from_snapshot(
                             &header, &snap, validated, &params,
                         ));
                     });
@@ -149,7 +149,7 @@ impl NodeRuntime {
                         Ok((snap, _, _)) => {
                             tokio::task::spawn_blocking(move || {
                                 let _ =
-                                    reply.send(crate::history_rpc::account_lines(&snap, &params));
+                                    reply.send(crate::rpc::history::account_lines(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -163,7 +163,7 @@ impl NodeRuntime {
                     self.try_resolve_bonneville_snapshot(&params, "validated")
                 {
                     tokio::task::spawn_blocking(move || {
-                        let _ = reply.send(crate::history_rpc::book_offers_from_snapshot(
+                        let _ = reply.send(crate::rpc::history::book_offers_from_snapshot(
                             &header, &snap, validated, &params,
                         ));
                     });
@@ -171,7 +171,7 @@ impl NodeRuntime {
                     match self.resolve_target_ledger(&params, "validated") {
                         Ok((snap, _, _)) => {
                             tokio::task::spawn_blocking(move || {
-                                let _ = reply.send(crate::history_rpc::book_offers(&snap, &params));
+                                let _ = reply.send(crate::rpc::history::book_offers(&snap, &params));
                             });
                         }
                         Err(e) => {
@@ -191,7 +191,7 @@ impl NodeRuntime {
                         let rules =
                             crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
                                 .unwrap_or(fallback_rules);
-                        let result = crate::simulate_rpc::simulate_from_snapshot(
+                        let result = crate::rpc::simulate::simulate_from_snapshot(
                             &header, snap, rules, fees, network_id, validated, &params,
                         );
                         let _ = reply.send(result);
@@ -206,7 +206,7 @@ impl NodeRuntime {
                             let fees = self.ledger_mgr.fees();
                             let network_id = self.cfg.network_id;
                             tokio::task::spawn_blocking(move || {
-                                let result = crate::simulate_rpc::simulate_from_ledger_snapshot(
+                                let result = crate::rpc::simulate::simulate_from_ledger_snapshot(
                                     &snap, is_open, validated, rules, fees, network_id, &params,
                                 );
                                 let _ = reply.send(result);
@@ -228,7 +228,7 @@ impl NodeRuntime {
                         let rules =
                             crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
                                 .unwrap_or(fallback_rules);
-                        let result = crate::pathfind_rpc::ripple_path_find_from_snapshot(
+                        let result = crate::rpc::pathfind::ripple_path_find_from_snapshot(
                             &header, snap, rules, fees, validated, &params,
                         );
                         let _ = reply.send(result);
@@ -243,7 +243,7 @@ impl NodeRuntime {
                             let fees = self.ledger_mgr.fees();
                             tokio::task::spawn_blocking(move || {
                                 let result =
-                                    crate::pathfind_rpc::ripple_path_find_from_ledger_snapshot(
+                                    crate::rpc::pathfind::ripple_path_find_from_ledger_snapshot(
                                         &snap, is_open, validated, rules, fees, &params,
                                     );
                                 let _ = reply.send(result);
@@ -269,7 +269,7 @@ impl NodeRuntime {
                         let rules =
                             crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
                                 .unwrap_or(fallback_rules);
-                        let result = crate::niche_rpc::run_niche_from_snapshot(
+                        let result = crate::rpc::niche::run_niche_from_snapshot(
                             &method, &header, snap, rules, fees, validated, &params,
                         );
                         let _ = reply.send(result);
@@ -291,7 +291,7 @@ impl NodeRuntime {
                                     fees,
                                     true,
                                 );
-                                let result = crate::niche_rpc::run_niche_on_view(
+                                let result = crate::rpc::niche::run_niche_on_view(
                                     &method,
                                     &view,
                                     &snap.header,
@@ -387,7 +387,7 @@ impl NodeRuntime {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let time_iso = crate::history_rpc::unix_secs_to_iso(now_unix);
+        let time_iso = crate::rpc::history::unix_secs_to_iso(now_unix);
         let uptime_s = self.boot_instant.elapsed().as_secs();
         let state_dur_us = self.boot_instant.elapsed().as_micros().to_string();
         let published_ledger = if val_seq > 0 {
@@ -447,7 +447,7 @@ impl NodeRuntime {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let time_iso = crate::history_rpc::unix_secs_to_iso(now_unix);
+        let time_iso = crate::rpc::history::unix_secs_to_iso(now_unix);
         let uptime_s = self.boot_instant.elapsed().as_secs();
         let state_dur_us = self.boot_instant.elapsed().as_micros().to_string();
         let published_ledger = if val_seq > 0 {
@@ -799,7 +799,7 @@ impl NodeRuntime {
     }
 
     fn handle_ledger_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let api_version = crate::history_rpc::parse_api_version(params)?;
+        let api_version = crate::rpc::history::parse_api_version(params)?;
         let net_id = self.cfg.network_id.unwrap_or(0);
         let full = params.get("full").and_then(Value::as_bool).unwrap_or(false);
         let transactions = full
@@ -865,7 +865,7 @@ impl NodeRuntime {
             ledger_map.insert("close_time".to_owned(), json!(header.close_time));
             ledger_map.insert(
                 "close_time_iso".to_owned(),
-                Value::String(crate::history_rpc::ripple_epoch_to_iso(header.close_time)),
+                Value::String(crate::rpc::history::ripple_epoch_to_iso(header.close_time)),
             );
             ledger_map.insert(
                 "close_time_resolution".to_owned(),
@@ -897,7 +897,7 @@ impl NodeRuntime {
                         "ledger has too many transactions for inline expansion; query by tx hash or ledger_data",
                     ));
                 }
-                txs_json.push(crate::history_rpc::format_ledger_tx_entry_versioned(
+                txs_json.push(crate::rpc::history::format_ledger_tx_entry_versioned(
                     key,
                     payload,
                     tx_map.kind(),
@@ -1034,7 +1034,7 @@ impl NodeRuntime {
             m.insert("index".to_owned(), Value::String(keylet.key.to_string()));
         }
 
-        let account_flags = crate::history_rpc::format_account_flags(flags);
+        let account_flags = crate::rpc::history::format_account_flags(flags);
 
         let mut top_signer_lists: Option<Vec<Value>> = None;
         if include_signer_lists {
@@ -1077,7 +1077,7 @@ impl NodeRuntime {
     }
 
     pub(crate) async fn handle_submit_rpc(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let api_version = crate::history_rpc::parse_api_version(params)?;
+        let api_version = crate::rpc::history::parse_api_version(params)?;
         let tx_blob_hex = params
             .get("tx_blob")
             .and_then(Value::as_str)
@@ -1097,7 +1097,7 @@ impl NodeRuntime {
             m.insert("hash".to_owned(), Value::String(tx_id.to_string()));
         }
         if api_version >= 2 {
-            crate::history_rpc::apply_v2_payment_deliver_max(&mut tx_json);
+            crate::rpc::history::apply_v2_payment_deliver_max(&mut tx_json);
         }
 
         let fail_hard = params

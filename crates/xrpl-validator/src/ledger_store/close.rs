@@ -819,7 +819,7 @@ impl CloseLedgerJob {
                         .store(diff_count, Ordering::Relaxed);
                     header
                 };
-                crate::niche_rpc::record_gateway_ledger_delta(
+                crate::rpc::niche::record_gateway_ledger_delta(
                     header.parent_hash,
                     header.hash,
                     &changes,

@@ -486,7 +486,7 @@ fn commit_flat_locked(
         match flat.apply_ledger(seq, &header_raw, &changes) {
             Ok(_) => {
                 if contiguous_parent {
-                    crate::niche_rpc::record_gateway_ledger_delta(
+                    crate::rpc::niche::record_gateway_ledger_delta(
                         header.parent_hash,
                         header.hash,
                         &changes,

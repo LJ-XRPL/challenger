@@ -1,5 +1,11 @@
 //! Zero-dependency Tokio HTTP/1.1 JSON-RPC, Telemetry, Prometheus Metrics, and Web Dashboard server (`[port_rpc_admin_local]`).
 
+pub(crate) mod handlers;
+pub(crate) mod history;
+pub(crate) mod niche;
+pub(crate) mod pathfind;
+pub(crate) mod simulate;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
