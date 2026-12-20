@@ -8,6 +8,7 @@ All numbers below distinguish **controlled single-machine runs** from **live pro
 
 | Suite | Focus | Reference Baselines | How to Run |
 |---|---|---|---|
+| [`bench/compare`](compare/README.md) ([full report](compare/REPORT.md)) | Head-to-head multi-node RPC scaling, Peak RSS, restart, and architectural matrix | `xrpld 3.4.1`, `xahaud`, Clio 2.8.0 | `python3 bench/compare/rpc_matrix.py --target challenger=<url> --target xrpld=<url> --target xahaud=<url> --target clio=<url>` |
 | [`bench/suite`](suite/REPORT.md) ([`results.json`](suite/results.json)) | Differentiated 27-benchmark subsystem suite: crypto, binary codec, IOU math, 50k SHAMap & Merkle proofs, TxEngine Payments + CLOB DEX crossing, Bonneville lock-free snapshots, and Pitwall corpus | Reproducible single-command Rust harness | `cargo run --release --manifest-path bench/suite/Cargo.toml -- --json bench/suite/results.json` |
 | [`bench/storebench`](storebench/README.md) ([full report](storebench/REPORT.md)) | Storage engine (W1-W6: bulk load, Mainnet ledger replay, cold/warm reads, `succ` scans, node-by-ID/hash, cold restart, write amp, disk, RSS) | `rippled` NuDB, RocksDB (linked via C++ shims) | `bash bench/storebench/scripts/run_bench.sh <data-dir> <work-dir>` |
 | [`bench/node`](node/README.md) | 6-stage whole-node baseline (peer sync, Pitwall replay, mixed RPC, consensus, graceful/SIGKILL restart-to-RPC, compaction) | `xrpld` (NuDB & RocksDB) | `XRPLD_BIN=/path/to/xrpld bash bench/node/run-baselines.sh` |
@@ -67,7 +68,7 @@ xychart-beta
     line "Clio 2.8.0 (Cassandra)" [1415, 4943, 8175, 8602]
 ```
 
-Full interactive breakdown: [challenger.lukejudges.com/benchmarks](https://challenger.lukejudges.com/benchmarks).
+Full side-by-side report & reproducible driver: [`bench/compare/REPORT.md`](compare/REPORT.md) · [`bench/compare/rpc_matrix.py`](compare/rpc_matrix.py) · [challenger.lukejudges.com/benchmarks](https://challenger.lukejudges.com/benchmarks).
 
 ---
 
