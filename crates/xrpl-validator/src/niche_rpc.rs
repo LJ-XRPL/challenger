@@ -7,13 +7,15 @@
 //! (or resolved [`OpenView`]) with zero consensus event-loop hop.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use xrpl_bonneville::StateSnapshot;
 use xrpl_codec::{
-    amount_to_json, sf, stobject_to_json, ter_code_to_name, Currency, Issue, LedgerEntryType,
-    STAmount, STType, TransactionType, ALL_FIELDS,
+    amount_to_json, deserialize, sf, stobject_to_json, ter_code_to_name, Currency, Issue,
+    LedgerEntryType, STAmount, STObject, STType, TransactionType, ALL_FIELDS,
 };
 use xrpl_crypto::{sha512_half, AccountId, AccountPublicKey, Hash256, HashPrefix, PublicKey};
 use xrpl_shamap::LedgerHeader;
@@ -61,6 +63,11 @@ pub(crate) fn run_niche_from_snapshot(
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    if method == "gateway_balances" {
+        let mut res = gateway_balances_from_snapshot(&snap, params)?;
+        attach_ledger_meta(&mut res, header, false, validated);
+        return Ok(res);
+    }
     let view = open_view_from_bonneville(header, snap, rules, fees);
     run_niche_on_view(method, &view, header, false, validated, params)
 }
@@ -1059,17 +1066,90 @@ fn account_nfts(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     Ok(res)
 }
 
-fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
-    let account = parse_account_field(params, "account")?;
-    if view
-        .read(&Keylet::account(&account))
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return Err(RpcError::act_not_found("Account not found."));
-    }
+#[derive(Default)]
+struct GatewayBalancesAcc {
+    obligations: BTreeMap<String, f64>,
+    balances: BTreeMap<String, Vec<Value>>,
+    assets: BTreeMap<String, Vec<Value>>,
+}
 
+struct GatewayLineContribution {
+    peer: AccountId,
+    currency: String,
+    acct_bal_val: f64,
+}
+
+fn extract_gateway_line_contribution(
+    sle: &STObject,
+    account: AccountId,
+) -> Option<GatewayLineContribution> {
+    if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::RippleState as u16) {
+        return None;
+    }
+    let (low_lim, high_lim, bal) = (
+        sle.get_amount(&sf::LOW_LIMIT)?,
+        sle.get_amount(&sf::HIGH_LIMIT)?,
+        sle.get_amount(&sf::BALANCE)?,
+    );
+    let (
+        Issue::Iou {
+            issuer: low_acct, ..
+        },
+        Issue::Iou {
+            issuer: high_acct, ..
+        },
+        Some(cur),
+    ) = (low_lim.issue(), high_lim.issue(), bal.currency())
+    else {
+        return None;
+    };
+    let (peer, acct_bal_val) = if low_acct == account {
+        (high_acct, amount_to_f64(&bal))
+    } else if high_acct == account {
+        (low_acct, -amount_to_f64(&bal))
+    } else {
+        return None;
+    };
+    if acct_bal_val == 0.0 {
+        return None;
+    }
+    Some(GatewayLineContribution {
+        peer,
+        currency: cur.to_string(),
+        acct_bal_val,
+    })
+}
+
+fn apply_gateway_contribution(
+    c: GatewayLineContribution,
+    hotwallets: &HashSet<AccountId>,
+    acc: &mut GatewayBalancesAcc,
+) {
+    if c.acct_bal_val < 0.0 {
+        let owed = -c.acct_bal_val;
+        if hotwallets.contains(&c.peer) {
+            acc.balances
+                .entry(c.peer.to_base58())
+                .or_default()
+                .push(json!({
+                    "currency": c.currency,
+                    "value": format!("{owed}"),
+                }));
+        } else {
+            *acc.obligations.entry(c.currency).or_insert(0.0) += owed;
+        }
+    } else if c.acct_bal_val > 0.0 {
+        acc.assets
+            .entry(c.peer.to_base58())
+            .or_default()
+            .push(json!({
+                "currency": c.currency,
+                "value": format!("{}", c.acct_bal_val),
+            }));
+    }
+}
+
+fn parse_hotwallets(params: &Value) -> HashSet<AccountId> {
     let mut hotwallets: HashSet<AccountId> = HashSet::new();
     if let Some(hw) = params.get("hotwallet") {
         if let Some(s) = hw.as_str() {
@@ -1086,10 +1166,198 @@ fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
             }
         }
     }
+    hotwallets
+}
 
-    let mut obligations: BTreeMap<String, f64> = BTreeMap::new();
-    let mut balances: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut assets: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+fn accumulate_gateway_ripple_state(
+    sle: &STObject,
+    account: AccountId,
+    hotwallets: &HashSet<AccountId>,
+    acc: &mut GatewayBalancesAcc,
+) {
+    if let Some(c) = extract_gateway_line_contribution(sle, account) {
+        apply_gateway_contribution(c, hotwallets, acc);
+    }
+}
+
+fn finish_gateway_balances(account: AccountId, acc: GatewayBalancesAcc) -> Value {
+    let mut res = serde_json::Map::new();
+    res.insert("account".to_owned(), Value::String(account.to_base58()));
+    if !acc.obligations.is_empty() {
+        let mut obs = serde_json::Map::new();
+        for (k, v) in acc.obligations {
+            obs.insert(k, Value::String(format!("{v}")));
+        }
+        res.insert("obligations".to_owned(), Value::Object(obs));
+    }
+    if !acc.balances.is_empty() {
+        res.insert("balances".to_owned(), json!(acc.balances));
+    }
+    if !acc.assets.is_empty() {
+        res.insert("assets".to_owned(), json!(acc.assets));
+    }
+    Value::Object(res)
+}
+
+fn gateway_scan_pool() -> Result<&'static rayon::ThreadPool, RpcError> {
+    static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+    match POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(16)
+            .thread_name(|i| format!("gw-bal-{i}"))
+            .build()
+            .map_err(|e| format!("failed to initialize gateway_balances thread pool: {e}"))
+    }) {
+        Ok(pool) => Ok(pool),
+        Err(msg) => Err(RpcError::internal(msg.clone())),
+    }
+}
+
+const MAX_CONCURRENT_GATEWAY_SCANS: usize = 4;
+const MAX_AGGREGATE_DIR_PAGES: usize = 262_144;
+
+struct GatewayScanPermit(&'static AtomicUsize);
+
+impl Drop for GatewayScanPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_gateway_scan_permit() -> Result<GatewayScanPermit, RpcError> {
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    let mut cur = IN_FLIGHT.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_GATEWAY_SCANS {
+            return Err(RpcError::internal(
+                "gateway_balances concurrency limit reached; retry shortly.",
+            ));
+        }
+        match IN_FLIGHT.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(GatewayScanPermit(&IN_FLIGHT)),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// High-throughput parallel `gateway_balances` directly over a lock-free Bonneville
+/// [`StateSnapshot`], raising NVMe queue depth from 1 to 16 across an isolated thread pool
+/// while accumulating balances in exact serial directory order.
+fn gateway_balances_from_snapshot(snap: &StateSnapshot, params: &Value) -> Result<Value, RpcError> {
+    let account = parse_account_field(params, "account")?;
+    if snap
+        .get(&Keylet::account(&account).key.0)
+        .map_err(|e| RpcError::internal(format!("account lookup failed: {e}")))?
+        .is_none()
+    {
+        return Err(RpcError::act_not_found("Account not found."));
+    }
+    let hotwallets = parse_hotwallets(params);
+    let _permit = try_acquire_gateway_scan_permit()?;
+    let pool = gateway_scan_pool()?;
+
+    // Phase 1: Collect item keys across owner-directory pages.
+    let root_key = Keylet::owner_dir(&account).key;
+    let mut page_idx = 0u64;
+    let mut visited = HashSet::new();
+    let mut keys: Vec<Hash256> = Vec::new();
+    let mut completed = false;
+    for _ in 0..MAX_AGGREGATE_DIR_PAGES {
+        if !visited.insert(page_idx) {
+            completed = true;
+            break;
+        }
+        let dir_key = if page_idx == 0 {
+            root_key
+        } else {
+            Keylet::page(root_key, page_idx).key
+        };
+        let Some(raw_dir) = snap
+            .get(&dir_key.0)
+            .map_err(|e| RpcError::internal(format!("directory read failed: {e}")))?
+        else {
+            completed = true;
+            break;
+        };
+        let dir = deserialize(&raw_dir)
+            .map_err(|e| RpcError::internal(format!("directory decode failed: {e}")))?;
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            if keys.len().saturating_add(indexes.len()) > MAX_AGGREGATE_SCAN_ENTRIES {
+                return Err(RpcError::internal(
+                    "gateway_balances exceeded maximum owner directory entry limit.",
+                ));
+            }
+            keys.extend_from_slice(indexes);
+        }
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => page_idx = next,
+            _ => {
+                completed = true;
+                break;
+            }
+        }
+    }
+    if !completed {
+        return Err(RpcError::internal(
+            "gateway_balances exceeded maximum owner directory page limit.",
+        ));
+    }
+
+    // Phase 2: Parallel fetch + RippleState pre-filter + field extraction.
+    // Individual contributions are returned in original directory order and summed
+    // sequentially below so floating-point results match serial execution bit-for-bit.
+    let ripple_state_type = LedgerEntryType::RippleState as u16;
+    let chunk_results: Result<Vec<Vec<GatewayLineContribution>>, RpcError> = pool.install(|| {
+        keys.par_chunks(128)
+            .map(|chunk| {
+                let mut local = Vec::new();
+                for key in chunk {
+                    let Some(raw) = snap
+                        .get(&key.0)
+                        .map_err(|e| RpcError::internal(format!("state read failed: {e}")))?
+                    else {
+                        continue;
+                    };
+                    // Canonical XRPL binary always starts with LedgerEntryType (0x11, hi, lo).
+                    if raw.len() >= 3
+                        && raw[0] == 0x11
+                        && u16::from_be_bytes([raw[1], raw[2]]) != ripple_state_type
+                    {
+                        continue;
+                    }
+                    let sle = deserialize(&raw)
+                        .map_err(|e| RpcError::internal(format!("state decode failed: {e}")))?;
+                    if let Some(c) = extract_gateway_line_contribution(&sle, account) {
+                        local.push(c);
+                    }
+                }
+                Ok(local)
+            })
+            .collect()
+    });
+
+    let mut total = GatewayBalancesAcc::default();
+    for chunk in chunk_results? {
+        for c in chunk {
+            apply_gateway_contribution(c, &hotwallets, &mut total);
+        }
+    }
+    Ok(finish_gateway_balances(account, total))
+}
+
+fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
+    let account = parse_account_field(params, "account")?;
+    if view
+        .read(&Keylet::account(&account))
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return Err(RpcError::act_not_found("Account not found."));
+    }
+
+    let hotwallets = parse_hotwallets(params);
+    let mut acc = GatewayBalancesAcc::default();
     let mut scanned = 0usize;
 
     dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
@@ -1097,69 +1365,12 @@ fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
         if scanned > MAX_AGGREGATE_SCAN_ENTRIES {
             return Ok(false);
         }
-        if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
-            if let (Some(low_lim), Some(high_lim), Some(bal)) = (
-                sle.get_amount(&sf::LOW_LIMIT),
-                sle.get_amount(&sf::HIGH_LIMIT),
-                sle.get_amount(&sf::BALANCE),
-            ) {
-                if let (
-                    Issue::Iou {
-                        issuer: low_acct, ..
-                    },
-                    Issue::Iou {
-                        issuer: high_acct, ..
-                    },
-                    Some(cur),
-                ) = (low_lim.issue(), high_lim.issue(), bal.currency())
-                {
-                    let (peer, acct_bal_val) = if low_acct == account {
-                        (high_acct, amount_to_f64(&bal))
-                    } else if high_acct == account {
-                        (low_acct, -amount_to_f64(&bal))
-                    } else {
-                        return Ok(true);
-                    };
-                    let cur_s = cur.to_string();
-                    if acct_bal_val < 0.0 {
-                        let owed = -acct_bal_val;
-                        if hotwallets.contains(&peer) {
-                            balances.entry(peer.to_base58()).or_default().push(json!({
-                                "currency": cur_s,
-                                "value": format!("{owed}"),
-                            }));
-                        } else {
-                            *obligations.entry(cur_s).or_insert(0.0) += owed;
-                        }
-                    } else if acct_bal_val > 0.0 {
-                        assets.entry(peer.to_base58()).or_default().push(json!({
-                            "currency": cur_s,
-                            "value": format!("{acct_bal_val}"),
-                        }));
-                    }
-                }
-            }
-        }
+        accumulate_gateway_ripple_state(sle, account, &hotwallets, &mut acc);
         Ok(true)
     })
     .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
-    let mut res = serde_json::Map::new();
-    res.insert("account".to_owned(), Value::String(account.to_base58()));
-    if !obligations.is_empty() {
-        let mut obs = serde_json::Map::new();
-        for (k, v) in obligations {
-            obs.insert(k, Value::String(format!("{v}")));
-        }
-        res.insert("obligations".to_owned(), Value::Object(obs));
-    }
-    if !balances.is_empty() {
-        res.insert("balances".to_owned(), json!(balances));
-    }
-    if !assets.is_empty() {
-        res.insert("assets".to_owned(), json!(assets));
-    }
-    Ok(Value::Object(res))
+    Ok(finish_gateway_balances(account, acc))
 }
 
 fn amount_to_f64(amt: &STAmount) -> f64 {
