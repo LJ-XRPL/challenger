@@ -1811,10 +1811,7 @@ fn verify_shamap_path(
             if found_kind == kind
                 && path.len() >= 2
                 && path.len() <= 65
-                && matches!(
-                    kind,
-                    SHAMapKind::State | SHAMapKind::TransactionWithMeta
-                )
+                && matches!(kind, SHAMapKind::State | SHAMapKind::TransactionWithMeta)
             {
                 let mut framed = Vec::new();
                 let mut all_fit = true;
@@ -1844,7 +1841,7 @@ fn verify_shamap_path(
                     return Ok(Some(data));
                 }
             }
-            let _ = data;
+            let _ = (found_kind, data);
             SHAMapProofOutcome::Included
         }
         xrpl_shamap::DecodedNode::Leaf { key: found_key, .. } => {

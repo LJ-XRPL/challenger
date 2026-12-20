@@ -180,7 +180,11 @@ pub fn shared_prefix_len(a: &[u8; 32], b: &[u8; 32]) -> usize {
     {
         for (i, (&ba, &bb)) in a.iter().zip(b.iter()).enumerate() {
             if ba != bb {
-                return if (ba >> 4) == (bb >> 4) { i * 2 + 1 } else { i * 2 };
+                return if (ba >> 4) == (bb >> 4) {
+                    i * 2 + 1
+                } else {
+                    i * 2
+                };
             }
         }
         64

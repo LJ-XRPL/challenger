@@ -97,10 +97,8 @@ pub fn decode_vl_len(input: &mut &[u8]) -> Result<usize, CodecError> {
             let b1 = input[1];
             let b2 = input[2];
             *input = &input[3..];
-            let len = 12_481
-                + (usize::from(b0) - 241) * 65_536
-                + usize::from(b1) * 256
-                + usize::from(b2);
+            let len =
+                12_481 + (usize::from(b0) - 241) * 65_536 + usize::from(b1) * 256 + usize::from(b2);
             if len > MAX_VL_LEN {
                 return Err(CodecError::VlLengthTooLarge(len));
             }
