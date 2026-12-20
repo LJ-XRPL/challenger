@@ -15,8 +15,8 @@ pub use account::AccountId;
 pub use base58::{decode_base58_token, encode_base58_token, TokenType, XRPL_ALPHABET};
 pub use error::CryptoError;
 pub use hash::{
-    ripemd160, ripesha, sha256, sha512_half, sha512_half_chunks, sha512_half_prefixed, Hash256,
-    HashPrefix,
+    ripemd160, ripesha, sha256, sha512_backend, sha512_half, sha512_half_chunks,
+    sha512_half_prefixed, Hash256, HashPrefix,
 };
 pub use keys::{
     ecdsa_canonicality, AccountPrivateKey, AccountPublicKey, EcdsaCanonicality, KeyType,

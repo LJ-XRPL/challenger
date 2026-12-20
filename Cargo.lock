@@ -2412,6 +2412,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+ "xrpl-ffi-rattle-bridge",
 ]
 
 [[package]]
@@ -2425,6 +2426,10 @@ dependencies = [
  "serde_json",
  "xrpl-decider",
 ]
+
+[[package]]
+name = "xrpl-ffi-rattle-bridge"
+version = "0.0.0"
 
 [[package]]
 name = "xrpl-light-client"

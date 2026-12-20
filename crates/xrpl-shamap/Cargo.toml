@@ -9,6 +9,10 @@ repository.workspace = true
 readme = "README.md"
 description = "XRP Ledger SHAMap: 16-way Merkle radix tree, copy-on-write snapshots, diffs, proofs and ledger header hashing."
 
+[features]
+default = []
+rattle-native = ["xrpl-crypto/rattle-native"]
+
 [dependencies]
 xrpl-crypto.workspace = true
 hex.workspace = true

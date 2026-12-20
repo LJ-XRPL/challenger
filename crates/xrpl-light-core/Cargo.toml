@@ -9,6 +9,10 @@ repository.workspace = true
 readme = "README.md"
 description = "Pure-Rust, zero-trust XRPL light-client verifier shared by WASM, desktop local RPC, and mobile UniFFI."
 
+[features]
+default = []
+rattle-native = ["xrpl-crypto/rattle-native", "xrpl-shamap/rattle-native"]
+
 [dependencies]
 base64 = "0.22"
 hex.workspace = true

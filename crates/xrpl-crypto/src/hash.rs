@@ -118,10 +118,34 @@ pub fn sha512_half_chunks(chunks: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+/// Returns the active prefixed `SHA-512Half` kernel backend name:
+/// - `"rattle-native"` when compiled with `--features rattle-native` on `x86_64-linux` (`gnu`/`musl`)
+/// - `"rustc"` when compiled with `--features rattle-native` on any other target (portable fallback)
+/// - `"sha2"` on default builds
+#[must_use]
+pub const fn sha512_backend() -> &'static str {
+    #[cfg(feature = "rattle-native")]
+    {
+        xrpl_ffi_rattle_bridge::BACKEND
+    }
+    #[cfg(not(feature = "rattle-native"))]
+    {
+        "sha2"
+    }
+}
+
 /// Computes `SHA-512(prefix_be_4b || chunks[0] || ...)[..32]`.
 #[must_use]
 #[inline]
 pub fn sha512_half_prefixed(prefix: HashPrefix, chunks: &[&[u8]]) -> [u8; 32] {
+    #[cfg(feature = "rattle-native")]
+    match chunks {
+        [] => return xrpl_ffi_rattle_bridge::sha512_half(&prefix.as_bytes(), &[], &[]),
+        [a] => return xrpl_ffi_rattle_bridge::sha512_half(&prefix.as_bytes(), a, &[]),
+        [a, b] => return xrpl_ffi_rattle_bridge::sha512_half(&prefix.as_bytes(), a, b),
+        _ => {}
+    }
+
     let mut total_len = 4usize;
     let mut fits = true;
     for chunk in chunks {
@@ -422,5 +446,60 @@ mod tests {
             elapsed2,
             elapsed2.as_nanos() as f64 / f64::from(iters)
         );
+    }
+
+    #[test]
+    fn test_sha512_half_prefixed_matches_sha2_for_all_arities() {
+        let prefixes = [
+            HashPrefix::InnerNode,
+            HashPrefix::LeafNode,
+            HashPrefix::TxNode,
+            HashPrefix::LedgerMaster,
+        ];
+        let a = [0xABu8; 512];
+        let b = [0xCDu8; 32];
+        let c = [0xEFu8; 17];
+        let empty: &[u8] = &[];
+        for prefix in prefixes {
+            for chunks in [
+                &[][..],
+                &[empty][..],
+                &[&a[..]][..],
+                &[empty, &b[..]][..],
+                &[&a[..], empty][..],
+                &[&a[..], &b[..]][..],
+                &[&a[..], &b[..], &c[..]][..],
+            ] {
+                let got = sha512_half_prefixed(prefix, chunks);
+                let mut h = Sha512::new();
+                h.update(prefix.as_bytes());
+                for chunk in chunks {
+                    h.update(chunk);
+                }
+                let digest = h.finalize();
+                assert_eq!(
+                    &got[..],
+                    &digest[..32],
+                    "mismatch for prefix {prefix:?}, {} chunks",
+                    chunks.len()
+                );
+            }
+            // SHA-512 block/padding boundaries (128-byte block, 16-byte length trailer, 4-byte prefix).
+            for len in [0usize, 1, 107, 108, 123, 124, 125, 128, 256] {
+                let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31)).collect();
+                let got = sha512_half_prefixed(prefix, &[&payload]);
+                let mut h = Sha512::new();
+                h.update(prefix.as_bytes());
+                h.update(&payload);
+                let digest = h.finalize();
+                assert_eq!(
+                    &got[..],
+                    &digest[..32],
+                    "boundary mismatch for prefix {prefix:?}, len={len}"
+                );
+            }
+        }
+        let backend = sha512_backend();
+        assert!(matches!(backend, "sha2" | "rustc" | "rattle-native"));
     }
 }

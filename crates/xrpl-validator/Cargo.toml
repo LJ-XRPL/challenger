@@ -15,6 +15,9 @@ path = "src/main.rs"
 
 [features]
 decider = ["dep:xrpl-decider"]
+# Experimental: enable Rattle-verified native O3 kernels on x86_64-linux (with automatic
+# portable `rustc` fallback on all cross-compile targets).
+rattle-native = ["xrpl-crypto/rattle-native", "xrpl-shamap/rattle-native"]
 
 [dependencies]
 xrpl-crypto.workspace = true

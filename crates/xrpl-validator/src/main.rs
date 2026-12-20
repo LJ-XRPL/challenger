@@ -121,7 +121,15 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if cli.version {
-        println!("xrpl-validator {}", env!("CARGO_PKG_VERSION"));
+        let sha_backend = xrpl_crypto::sha512_backend();
+        if sha_backend != "sha2" {
+            println!(
+                "xrpl-validator {} (rattle-native: {sha_backend})",
+                env!("CARGO_PKG_VERSION"),
+            );
+        } else {
+            println!("xrpl-validator {}", env!("CARGO_PKG_VERSION"));
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -134,6 +142,14 @@ async fn main() -> ExitCode {
     };
 
     init_tracing(&cli, &cfg);
+
+    let sha_backend = xrpl_crypto::sha512_backend();
+    if sha_backend != "sha2" {
+        tracing::info!(
+            backend = sha_backend,
+            "experimental rattle-native kernel backend enabled"
+        );
+    }
 
     if let Some(ref snapshot_src) = cli.bootstrap_snapshot {
         match xrpl_validator::ops::snapshot::bootstrap_snapshot_into_db(

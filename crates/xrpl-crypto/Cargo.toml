@@ -12,6 +12,10 @@ description = "XRP Ledger cryptography: SHA-512Half, hash prefixes, Base58Check,
 [features]
 default = []
 pq = ["dep:fips204"]
+# Experimental: route prefixed SHA-512Half kernels through the Rattle-verified
+# `xrpl-ffi-rattle-bridge` (native O3 FFI on x86_64-linux with RATTLE_FFI_DIR;
+# automatic portable `rustc` fallback on all other targets).
+rattle-native = ["dep:xrpl-ffi-rattle-bridge", "xrpl-ffi-rattle-bridge/rattle-native"]
 
 [dependencies]
 sha2.workspace = true
@@ -23,6 +27,7 @@ hex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 fips204 = { workspace = true, optional = true }
+xrpl-ffi-rattle-bridge = { path = "../../experimental/rattle/xrpl-ffi-rattle/rust-bridge", optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
