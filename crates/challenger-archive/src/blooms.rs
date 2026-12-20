@@ -42,6 +42,9 @@ pub async fn run_build_blooms(
     zstd_level: i32,
     overwrite: bool,
 ) -> Result<(), String> {
+    if window == 0 {
+        return Err("bloom window must be non-zero".into());
+    }
     let start_win = (from_seq / window) * window;
     let end_win = (to_seq / window) * window;
     let t_all = Instant::now();
@@ -51,7 +54,10 @@ pub async fn run_build_blooms(
     while win <= end_win {
         let bloom_key = format!("state_v3/{win:09}.bloom.zst");
         if !overwrite && store.exists(&bloom_key).await.unwrap_or(false) {
-            win += window;
+            let Some(next) = win.checked_add(window) else {
+                break;
+            };
+            win = next;
             continue;
         }
 
@@ -69,7 +75,9 @@ pub async fn run_build_blooms(
             let end_i = (s_idx + BATCH).min(shard_count);
             let mut handles = Vec::with_capacity((end_i - s_idx) as usize);
             for i in s_idx..end_i {
-                let base = win + i * 1000;
+                let Some(base) = i.checked_mul(1000).and_then(|off| win.checked_add(off)) else {
+                    break;
+                };
                 if base < 32_000 {
                     continue;
                 }
@@ -79,30 +87,32 @@ pub async fn run_build_blooms(
                     for attempt in 1..=3 {
                         match st.get(&key).await {
                             Ok(Some(comp)) => {
-                                let accts = tokio::task::spawn_blocking(move || {
+                                let res = tokio::task::spawn_blocking(move || {
                                     extract_accounts_from_roar(&comp)
                                 })
                                 .await
-                                .ok()
-                                .and_then(|r| r.ok())
-                                .unwrap_or_default();
-                                return Some(accts);
+                                .map_err(|e| format!("join error decoding {key}: {e}"))?;
+                                return res.map(Some);
                             }
-                            Ok(None) => return None,
+                            Ok(None) => return Ok(None),
                             Err(e) => {
                                 if attempt == 3 {
                                     warn!(key, err = %e, "failed acct_idx_v3 fetch");
+                                    return Err(format!("failed acct_idx_v3 fetch {key}: {e}"));
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(250 * attempt))
                                     .await;
                             }
                         }
                     }
-                    None
+                    Ok(None)
                 }));
             }
             for h in handles {
-                if let Ok(Some(accts)) = h.await {
+                let maybe_accts = h
+                    .await
+                    .map_err(|e| format!("bloom shard task panicked: {e}"))??;
+                if let Some(accts) = maybe_accts {
                     shards_found += 1;
                     unique_insertions += accts.len() as u64;
                     for a in &accts {
@@ -132,7 +142,10 @@ pub async fn run_build_blooms(
                 "uploaded CHALBLOOM v1 window to R2"
             );
         }
-        win += window;
+        let Some(next) = win.checked_add(window) else {
+            break;
+        };
+        win = next;
     }
 
     info!(
@@ -162,14 +175,14 @@ fn extract_accounts_from_roar(comp: &[u8]) -> Result<Vec<[u8; 20]>, String> {
     let mut pos = 12usize;
     for _ in 0..count {
         if raw.len().saturating_sub(pos) < 24 {
-            break;
+            return Err("truncated CHALROAR entry header".into());
         }
         let mut acct = [0u8; 20];
         acct.copy_from_slice(&raw[pos..pos + 20]);
         let blen = u32::from_le_bytes(raw[pos + 20..pos + 24].try_into().unwrap()) as usize;
         pos += 24;
         if raw.len().saturating_sub(pos) < blen {
-            break;
+            return Err("truncated CHALROAR bitmap payload".into());
         }
         out.push(acct);
         pos += blen;

@@ -112,6 +112,14 @@ pub enum GetLedgerReply {
         snap: Box<xrpl_nodestore::LedgerSnapshot>,
         use_v2_3: bool,
     },
+    /// Serve a resident `SHAMap` (`LiTsCandidate` or `LiTxNode`) on a blocking worker
+    /// thread so large tree traversals never stall the consensus event loop.
+    OffloadMap {
+        hash: Hash256,
+        seq: u32,
+        map: Box<SHAMap>,
+        use_v2_3: bool,
+    },
     /// Serve `LiAsNode` lookups directly from Bonneville `FlatState` on a blocking worker
     /// thread so `Mutex<FlatState>` contention and log `pread`s never stall `overlay_bulk`.
     OffloadFlat {
@@ -736,6 +744,40 @@ impl SyncEngine {
         }
     }
 
+    /// Builds a `TMLedgerData` reply from a resident `SHAMap` (`LiTsCandidate` or `LiTxNode`).
+    pub(crate) fn reply_from_map(
+        hash: Hash256,
+        seq: u32,
+        map: &SHAMap,
+        req: &TMGetLedger,
+        use_v2_3: bool,
+    ) -> TMLedgerData {
+        let cookie = req.request_cookie.map(|c| c as u32);
+        let Ok(node_ids) = req.parsed_node_ids() else {
+            return TMLedgerData {
+                ledger_hash: hash,
+                ledger_seq: seq,
+                info_type: req.itype,
+                nodes: Vec::new(),
+                request_cookie: cookie,
+                error: Some(TMReplyError::ReBadRequest),
+            };
+        };
+        let depth = req.query_depth.unwrap_or(0);
+        match TMLedgerData::from_shamap_nodes(hash, seq, req.itype, map, &node_ids, depth, use_v2_3)
+        {
+            Ok(data) => data.with_request_cookie(cookie),
+            Err(_) => TMLedgerData {
+                ledger_hash: hash,
+                ledger_seq: seq,
+                info_type: req.itype,
+                nodes: Vec::new(),
+                request_cookie: cookie,
+                error: Some(TMReplyError::ReNoNode),
+            },
+        }
+    }
+
     /// Serves an inbound [`TMGetLedger`] request from local [`LedgerManager`] state
     /// (resolving any non-resident ledger inline — primarily used in tests).
     pub fn build_get_ledger_reply(
@@ -749,6 +791,12 @@ impl SyncEngine {
             GetLedgerReply::OffloadSnapshot { snap, use_v2_3 } => {
                 reply_from_snapshot(&snap, req, use_v2_3)
             }
+            GetLedgerReply::OffloadMap {
+                hash,
+                seq,
+                map,
+                use_v2_3,
+            } => Self::reply_from_map(hash, seq, &map, req, use_v2_3),
             GetLedgerReply::Offload { hash, use_v2_3, .. } => {
                 let store = ledger_mgr.node_store();
                 serve_get_ledger_from_store(store.as_ref(), hash, req, use_v2_3)
@@ -833,7 +881,7 @@ impl SyncEngine {
                     error: Some(TMReplyError::ReNoLedger),
                 });
             };
-            let Ok(node_ids) = req.parsed_node_ids() else {
+            let Ok(_node_ids) = req.parsed_node_ids() else {
                 return GetLedgerReply::Ready(TMLedgerData {
                     ledger_hash: tx_set_hash,
                     ledger_seq: 0,
@@ -843,28 +891,12 @@ impl SyncEngine {
                     error: Some(TMReplyError::ReBadRequest),
                 });
             };
-            let depth = req.query_depth.unwrap_or(0);
-            return GetLedgerReply::Ready(
-                match TMLedgerData::from_shamap_nodes(
-                    tx_set_hash,
-                    0,
-                    TMLedgerInfoType::LiTsCandidate,
-                    tx_set.shamap(),
-                    &node_ids,
-                    depth,
-                    use_v2_3,
-                ) {
-                    Ok(data) => data.with_request_cookie(cookie),
-                    Err(_) => TMLedgerData {
-                        ledger_hash: tx_set_hash,
-                        ledger_seq: 0,
-                        info_type: TMLedgerInfoType::LiTsCandidate,
-                        nodes: Vec::new(),
-                        request_cookie: cookie,
-                        error: Some(TMReplyError::ReNoNode),
-                    },
-                },
-            );
+            return GetLedgerReply::OffloadMap {
+                hash: tx_set_hash,
+                seq: 0,
+                map: Box::new(tx_set.shamap().clone()),
+                use_v2_3,
+            };
         }
 
         let target_hash = if let Some(hash) = req.ledger_hash {
@@ -945,31 +977,15 @@ impl SyncEngine {
             };
         }
 
-        // Fast path: serve `LiTxNode` from the lightweight resident `flat_tx_cache`.
+        // Fast path: serve `LiTxNode` from the lightweight resident `flat_tx_cache` off-loop.
         if req.itype == TMLedgerInfoType::LiTxNode {
             if let Some(tx_map) = ledger_mgr.get_resident_tx_map(&hash) {
-                let depth = req.query_depth.unwrap_or(0);
-                return GetLedgerReply::Ready(
-                    match TMLedgerData::from_shamap_nodes(
-                        hash,
-                        header.ledger_seq,
-                        req.itype,
-                        &tx_map,
-                        &node_ids,
-                        depth,
-                        use_v2_3,
-                    ) {
-                        Ok(data) => data.with_request_cookie(cookie),
-                        Err(_) => TMLedgerData {
-                            ledger_hash: hash,
-                            ledger_seq: header.ledger_seq,
-                            info_type: req.itype,
-                            nodes: Vec::new(),
-                            request_cookie: cookie,
-                            error: Some(TMReplyError::ReNoNode),
-                        },
-                    },
-                );
+                return GetLedgerReply::OffloadMap {
+                    hash,
+                    seq: header.ledger_seq,
+                    map: Box::new(tx_map),
+                    use_v2_3,
+                };
             }
         }
 

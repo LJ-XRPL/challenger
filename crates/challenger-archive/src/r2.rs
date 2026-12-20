@@ -170,7 +170,12 @@ impl ObjectStore {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                let tmp = path.with_extension("tmp");
+                static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let tmp = path.with_extension(format!(
+                    "tmp.{}.{}",
+                    std::process::id(),
+                    TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
                 tokio::fs::write(&tmp, &body)
                     .await
                     .map_err(|e| e.to_string())?;

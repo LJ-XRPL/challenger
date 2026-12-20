@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -302,6 +303,7 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
     }
 
     let mut ranges = Vec::with_capacity(block_count.min(65_536));
+    let mut prev_end = 0usize;
     for i in 0..block_count {
         let p = index_offset + i * 44;
         let off = usize::try_from(u64::from_le_bytes(blob[p + 32..p + 40].try_into().unwrap()))
@@ -310,17 +312,25 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
         let end = off
             .checked_add(len)
             .ok_or_else(|| "CHALSTATE block range overflow".to_string())?;
-        if end > t_off {
-            return Err("CHALSTATE block range out of bounds".into());
+        if end > index_offset || off < prev_end {
+            return Err("CHALSTATE block range out of bounds or overlapping".into());
         }
+        prev_end = end;
         ranges.push((off, end));
     }
 
     let decoded_blocks: Result<Vec<Vec<([u8; 32], Vec<u8>)>>, String> = ranges
         .par_iter()
         .map(|&(off, end)| {
-            let raw = zstd::bulk::decompress(&blob[off..end], 32 * 1024 * 1024)
+            let mut dec = zstd::stream::Decoder::new(&blob[off..end])
                 .map_err(|e| format!("zstd resume block: {e}"))?;
+            let mut raw = Vec::new();
+            std::io::Read::take(&mut dec, 32 * 1024 * 1024 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("zstd resume block: {e}"))?;
+            if raw.len() > 32 * 1024 * 1024 {
+                return Err("CHALSTATE block exceeds 32 MiB decompressed limit".into());
+            }
             let mut items = Vec::with_capacity(STATE_BLOCK_ENTRIES);
             let mut p = 0usize;
             while p + 36 <= raw.len() {
@@ -329,10 +339,13 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
                 let vlen = u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
                 p += 36;
                 if vlen > raw.len().saturating_sub(p) {
-                    break;
+                    return Err("truncated CHALSTATE block record".into());
                 }
                 items.push((k, raw[p..p + vlen].to_vec()));
                 p += vlen;
+            }
+            if p != raw.len() {
+                return Err("trailing bytes in CHALSTATE block".into());
             }
             Ok(items)
         })
@@ -341,8 +354,16 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
     let mut map = HashMap::with_capacity(entry_count.clamp(1024, 1_048_576));
     for blk in decoded_blocks? {
         for (k, v) in blk {
-            map.insert(k, v);
+            if map.insert(k, v).is_some() {
+                return Err("duplicate key in CHALSTATE checkpoint".into());
+            }
         }
+    }
+    if map.len() != entry_count {
+        return Err(format!(
+            "CHALSTATE entry count mismatch: expected {entry_count}, decoded {}",
+            map.len()
+        ));
     }
     Ok(map)
 }
@@ -423,32 +444,43 @@ fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<(u32, Vec<StateOp
         return Err("CHALPACK directory truncated".into());
     }
     let dir_start = t_off - dir_bytes;
-    let mut slices: Vec<&[u8]> = Vec::with_capacity(count.min(65_536));
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(count.min(65_536));
     for i in 0..count {
         let p = dir_start + i * DIR_ENTRY_BYTES;
-        let Ok(off) = usize::try_from(u64::from_le_bytes(pack[p..p + 8].try_into().unwrap()))
-        else {
-            continue;
-        };
+        let off = usize::try_from(u64::from_le_bytes(pack[p..p + 8].try_into().unwrap()))
+            .map_err(|_| "CHALPACK slot offset overflow".to_string())?;
         let len = u32::from_le_bytes(pack[p + 8..p + 12].try_into().unwrap()) as usize;
         if len > 0 {
-            if let Some(end) = off.checked_add(len) {
-                if end <= dir_start {
-                    slices.push(&pack[off..end]);
-                }
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| "CHALPACK slot range overflow".to_string())?;
+            if end > dir_start {
+                return Err("CHALPACK slot range out of bounds".into());
             }
+            spans.push((off, end));
         }
     }
+    spans.sort_unstable_by_key(|&(off, _)| off);
+    for w in spans.windows(2) {
+        if w[1].0 < w[0].1 {
+            return Err("CHALPACK overlapping slot ranges".into());
+        }
+    }
+    let slices: Vec<&[u8]> = spans.iter().map(|&(off, end)| &pack[off..end]).collect();
 
     // Parallel zstd decompression + tx meta decode + SLE encode across all CPU cores!
     let ledgers: Result<Vec<(u32, Vec<StateOp>)>, String> = slices
         .par_iter()
         .map(|comp| {
-            let mut dec = zstd::bulk::Decompressor::with_dictionary(dict)
+            let mut dec = zstd::stream::Decoder::with_dictionary(*comp, dict)
                 .map_err(|e| format!("zstd dict: {e}"))?;
-            let raw = dec
-                .decompress(comp, 32 * 1024 * 1024)
+            let mut raw = Vec::new();
+            std::io::Read::take(&mut dec, 32 * 1024 * 1024 + 1)
+                .read_to_end(&mut raw)
                 .map_err(|e| format!("zstd decompress: {e}"))?;
+            if raw.len() > 32 * 1024 * 1024 {
+                return Err("CHALPACK ledger exceeds 32 MiB decompressed limit".into());
+            }
             let bl = decode_binary_ledger(&raw)?;
             let ops = extract_ledger_ops(&bl);
             Ok((bl.seq, ops))

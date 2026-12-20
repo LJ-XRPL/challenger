@@ -25,7 +25,7 @@ use crate::helpers::{read_account, QUALITY_ONE};
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{
-    is_master_key_used, ApplyContext, PreclaimContext, PreflightContext, Transactor,
+    is_master_key_used_with_rules, ApplyContext, PreclaimContext, PreflightContext, Transactor,
 };
 use crate::view::{ApplyView, ReadView};
 
@@ -162,7 +162,7 @@ impl Transactor for AccountSet {
         let tx = ctx.tx;
         let set_flag = tx.get_u32(&sf::SET_FLAG).unwrap_or(0);
         let clear_flag = tx.get_u32(&sf::CLEAR_FLAG).unwrap_or(0);
-        let sig_with_master = is_master_key_used(tx);
+        let sig_with_master = is_master_key_used_with_rules(tx, ctx.view.rules());
 
         let flags_in = sle.flags();
         let mut flags_out = flags_in;

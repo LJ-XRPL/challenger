@@ -792,20 +792,31 @@ fn extract_register_client_ip(
         .map(|ci| ci.0.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     if is_private_or_loopback_ip(peer_ip) {
-        if let Some(ip) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return ip;
+        if std::env::var("CHALLENGER_MESH_TRUST_CF").as_deref() == Ok("1") {
+            let mut cf_vals = headers.get_all("cf-connecting-ip").iter();
+            if let (Some(first), None) = (cf_vals.next(), cf_vals.next()) {
+                if let Some(ip) = first
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.trim().parse::<IpAddr>().ok())
+                {
+                    return ip;
+                }
+            }
         }
-        if let Some(ip) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return ip;
+        let xff_vals: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        for hdr in xff_vals.iter().rev() {
+            for part in hdr.rsplit(',').map(str::trim) {
+                if let Ok(ip) = part.parse::<IpAddr>() {
+                    if !is_private_or_loopback_ip(ip) {
+                        return ip;
+                    }
+                }
+            }
         }
     }
     peer_ip
@@ -1189,19 +1200,31 @@ fn probe_https_health_blocking(
     tls.write_all(req.as_bytes())
         .map_err(|e| format!("http write failed: {e}"))?;
 
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     loop {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return Err("http probe wall-clock deadline exceeded".to_string());
+        };
+        if rem.is_zero() {
+            return Err("http probe wall-clock deadline exceeded".to_string());
+        }
+        let _ = tls.get_ref().set_read_timeout(Some(rem));
         match tls.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = PROBE_MAX_RESPONSE_BYTES.saturating_sub(buf.len());
-                if remaining == 0 {
-                    break;
+                if buf.len().saturating_add(n) > PROBE_MAX_RESPONSE_BYTES {
+                    return Err("http probe response exceeded size limit".to_string());
                 }
-                buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                buf.extend_from_slice(&chunk[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err("http probe read timed out".to_string());
+            }
             Err(e) => return Err(format!("http read failed: {e}")),
         }
     }
@@ -1268,19 +1291,24 @@ async fn run_probe_cycle(state: &Arc<AppState>) {
     for (id, health_url, is_seed) in targets {
         let sem = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
-            let _permit = match sem.acquire_owned().await {
+            let permit = match sem.acquire_owned().await {
                 Ok(p) => p,
                 Err(e) => return (id, Err(format!("probe semaphore closed: {e}"))),
             };
             let url_for_task = health_url.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                probe_https_health_blocking(&url_for_task, is_seed)
-            })
+            let res = tokio::time::timeout(
+                PROBE_TIMEOUT + Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    probe_https_health_blocking(&url_for_task, is_seed)
+                }),
+            )
             .await;
             let outcome = match res {
-                Ok(Ok(o)) => Ok(o),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(format!("probe task join error: {e}")),
+                Ok(Ok(Ok(o))) => Ok(o),
+                Ok(Ok(Err(e))) => Err(e),
+                Ok(Err(e)) => Err(format!("probe task join error: {e}")),
+                Err(_) => Err("probe task wall-clock timeout".to_string()),
             };
             (id, outcome)
         }));

@@ -10,8 +10,8 @@ use crate::helpers::read_account;
 use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::transactor::{
-    default_base_fee, is_master_key_used, ApplyContext, PreclaimContext, PreflightContext,
-    Transactor,
+    default_base_fee, is_master_key_used_with_rules, ApplyContext, PreclaimContext,
+    PreflightContext, Transactor,
 };
 use crate::view::ApplyView;
 
@@ -33,7 +33,7 @@ impl Transactor for SetRegularKey {
     }
 
     fn calculate_base_fee(&self, ctx: &PreclaimContext<'_>) -> u64 {
-        if is_master_key_used(ctx.tx) {
+        if is_master_key_used_with_rules(ctx.tx, ctx.view.rules()) {
             if let Some(acct) = ctx.tx.get_account(&sf::ACCOUNT) {
                 if let Ok(Some(sle)) = read_account(ctx.view, &acct) {
                     if !sle.is_flag(LSF_PASSWORD_SPENT) {

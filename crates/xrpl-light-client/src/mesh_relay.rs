@@ -987,15 +987,26 @@ fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
 }
 
 fn extract_client_ip(headers: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
+    let trust_cf = std::env::var("CHALLENGER_TRUST_CF_HEADERS").as_deref() == Ok("1");
+    extract_client_ip_with_cf(headers, peer, trust_cf)
+}
+
+fn extract_client_ip_with_cf(
+    headers: &HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    trust_cf: bool,
+) -> Option<IpAddr> {
     let peer_ip = peer.map(|ConnectInfo(addr)| addr.ip().to_canonical())?;
     if !is_trusted_proxy_ip(peer_ip) {
         return Some(peer_ip);
     }
-    if let Some(cf_ip) = single_header_str(headers, "cf-connecting-ip") {
-        if let Ok(ip) = cf_ip.trim().parse::<IpAddr>() {
-            let canon = ip.to_canonical();
-            if is_valid_forwarded_client_ip(canon) {
-                return Some(canon);
+    if trust_cf {
+        if let Some(cf_ip) = single_header_str(headers, "cf-connecting-ip") {
+            if let Ok(ip) = cf_ip.trim().parse::<IpAddr>() {
+                let canon = ip.to_canonical();
+                if is_valid_forwarded_client_ip(canon) {
+                    return Some(canon);
+                }
             }
         }
     }
@@ -1661,11 +1672,13 @@ mod tests {
         ));
         let proxy_ip: IpAddr = "127.0.0.1".parse().unwrap();
 
-        // Single valid cf-connecting-ip is accepted.
+        // By default (trust_cf=false), cf-connecting-ip is ignored to prevent spoofing behind Caddy/nginx.
         let mut h = HeaderMap::new();
         h.insert("cf-connecting-ip", "203.0.113.5".parse().unwrap());
+        assert_eq!(extract_client_ip_with_cf(&h, proxy, false), Some(proxy_ip));
+        // When trust_cf=true, a single valid cf-connecting-ip is accepted.
         assert_eq!(
-            extract_client_ip(&h, proxy),
+            extract_client_ip_with_cf(&h, proxy, true),
             Some("203.0.113.5".parse().unwrap())
         );
 
@@ -1675,7 +1688,7 @@ mod tests {
             dup.append(name, "203.0.113.1".parse().unwrap());
             dup.append(name, "203.0.113.2".parse().unwrap());
             assert_eq!(
-                extract_client_ip(&dup, proxy),
+                extract_client_ip_with_cf(&dup, proxy, true),
                 Some(proxy_ip),
                 "duplicate {name} must be rejected"
             );
@@ -1687,7 +1700,7 @@ mod tests {
                 let mut h = HeaderMap::new();
                 h.insert(name, synthetic.parse().unwrap());
                 assert_eq!(
-                    extract_client_ip(&h, proxy),
+                    extract_client_ip_with_cf(&h, proxy, true),
                     Some(proxy_ip),
                     "RFC 2544 IP {synthetic} in {name} must be rejected"
                 );

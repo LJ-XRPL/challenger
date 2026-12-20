@@ -389,6 +389,13 @@ pub fn check_permission(view: &dyn ReadView, tx: &STObject) -> Result<TER, TxEng
 /// signed transactions, or missing/malformed `Account`/`SigningPubKey`.
 #[must_use]
 pub fn is_master_key_used(tx: &STObject) -> bool {
+    is_master_key_used_with_rules(tx, &Rules::empty())
+}
+
+/// Rules-aware variant of [`is_master_key_used`] that also recognizes post-quantum wire
+/// public keys when `feature = "pq"` and the `Quantum` amendment are enabled.
+#[must_use]
+pub fn is_master_key_used_with_rules(tx: &STObject, rules: &Rules) -> bool {
     let Some(acct) = tx.get_account(&sf::ACCOUNT) else {
         return false;
     };
@@ -396,7 +403,7 @@ pub fn is_master_key_used(tx: &STObject) -> bool {
     if spk.is_empty() {
         return false;
     }
-    PublicKey::from_slice(spk).is_ok_and(|pk| pk.account_id() == acct)
+    signing_pubkey_account_id(spk, rules) == Some(acct)
 }
 
 pub(crate) fn check_simulate_keys(tx: &STObject) -> TER {

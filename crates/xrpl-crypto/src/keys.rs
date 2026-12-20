@@ -74,14 +74,8 @@ pub(crate) fn secret_sha512_half(chunks: &[&[u8]]) -> Zeroizing<[u8; 32]> {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use k256::elliptic_curve::subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 /// Cryptographic signature algorithms supported by XRPL.

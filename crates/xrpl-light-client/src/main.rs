@@ -1193,6 +1193,9 @@ async fn run_overlay_loop(
                 }
                 PeerMessage::StatusChange(st) => {
                     if let Some(lh) = st.ledger_hash {
+                        if requested_headers.len() > 512 {
+                            requested_headers.clear();
+                        }
                         if requested_headers.insert(lh) {
                             request_ledger_header(&state.overlay, peer_id, lh).await;
                         }

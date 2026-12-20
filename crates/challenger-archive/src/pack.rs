@@ -69,12 +69,10 @@ pub fn encode_pack_with_codec(
     let compressed: Result<Vec<(usize, Vec<u8>)>, String> = entries
         .par_iter()
         .map(|e| {
-            if e.seq < base_seq || e.seq >= base_seq + count {
+            if e.seq.checked_sub(base_seq).is_none_or(|d| d >= count) {
                 return Err(format!(
-                    "ledger seq {} outside pack range [{}..{})",
-                    e.seq,
-                    base_seq,
-                    base_seq + count
+                    "ledger seq {} outside pack range [{}..+{})",
+                    e.seq, base_seq, count
                 ));
             }
             let idx = (e.seq - base_seq) as usize;
@@ -114,7 +112,8 @@ pub fn encode_pack_with_codec(
         Vec::with_capacity(total_body + (count as usize) * DIR_ENTRY_BYTES + TRAILER_BYTES);
     for (idx, buf) in compressed {
         let offset = out.len() as u64;
-        let len = buf.len() as u32;
+        let len =
+            u32::try_from(buf.len()).map_err(|_| "compressed ledger exceeds 4 GiB".to_string())?;
         out.extend_from_slice(&buf);
         slots[idx] = DirSlot { offset, len };
     }
@@ -222,7 +221,15 @@ pub fn read_ledger_from_pack_with_dict(
     let end = start
         .checked_add(slot.len as usize)
         .ok_or_else(|| "slot range overflow".to_string())?;
-    if end > pack_bytes.len() {
+    let dir_bytes = (footer.count as usize)
+        .checked_mul(DIR_ENTRY_BYTES)
+        .and_then(|n| n.checked_add(TRAILER_BYTES))
+        .ok_or_else(|| "pack directory size overflow".to_string())?;
+    let dir_start = pack_bytes
+        .len()
+        .checked_sub(dir_bytes)
+        .ok_or_else(|| "pack directory out of bounds".to_string())?;
+    if end > dir_start {
         return Err("slot range out of bounds".into());
     }
     let plain = if footer.version == PACK_VERSION_GZIP {
