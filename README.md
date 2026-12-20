@@ -2,7 +2,7 @@
 
 ![Challenger](docs/assets/challenger-hero.jpg)
 
-Challenger is a Rust implementation of the XRP Ledger validator, built against [`rippled`](https://github.com/XRPLF/rippled) as the reference. Run a node, verify balances and transaction finality on your phone, or replay a ledger and compare the results byte for byte.
+A Rust XRP Ledger stack built against [`rippled`](https://github.com/XRPLF/rippled): validator node and Bonneville flat-state engine, trustless browser/mobile/native light clients and Mesh relays, Lakehouse full-history R2 archive, ephemeral Mainnet-fork MCP sandboxes, and formal verification.
 
 **Public beta** · No external security audit yet · [Security](SECURITY.md) · [Verification status](docs/STATUS.md)
 
@@ -241,13 +241,14 @@ The [Cargo workspace](Cargo.toml) has 18 members, version `0.1.0`, Rust edition 
 | [`xrpl-light-relay`](crates/xrpl-light-relay) | XRPL/2.3 to WebSocket relay, hedged proof requests, and edge submission checks |
 | [`xrpl-light-wasm`](crates/xrpl-light-wasm) | Browser verifier and [JavaScript SDK](light/challenger-light.js) |
 | [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI bindings for Swift on iOS and Kotlin on Android |
-| [`challenger-mesh`](crates/challenger-mesh) | Relay directory, signed registration, and health probes |
+| [`challenger-mesh`](crates/challenger-mesh) · [JS router](sdk/challenger-mesh/README.md) | Relay directory, signed registration, health probes, and on-device mesh router |
 | [`challenger-archive`](crates/challenger-archive) | Lakehouse packer, checkpoints, and transaction and account indexes |
 | [`xrpl-mcp`](crates/xrpl-mcp) | `challenger-mcp` server, OpenAPI, simulation, and sandbox sessions |
 | [`xrpl-pitwall`](tools/xrpl-pitwall) | Differential execution, minimized reproducers, and offline verification |
 | [`xrpl-formal`](crates/xrpl-formal) · [fuzz targets](crates/xrpl-formal/fuzz) | Symbolic checks, theorem proofs, model checking, and memory safety tests |
 | [`storebench`](bench/storebench) · [native bindings](bench/storebench/native) | Bonneville storage comparisons with NuDB and RocksDB |
 | [`experimental/rattle`](experimental/rattle/README.md) | 9 Rattle + AnTT verified kernels and differential harnesses outside the production build |
+| [`zero-os`](zero-os/README.md) | Experimental 20 KB pure x86-64 assembly bare-metal XRPL Light Client OS |
 
 ## Component Breakdown
 
@@ -317,7 +318,7 @@ flowchart LR
 |---|---|
 | [Installable PWA](light/) | A Web Worker runs the Rust/WASM verifier on phones, tablets, and desktops. Relays forward frames, with multi-relay failover and broadcast fan-out to resist censorship. |
 | [Native client](crates/xrpl-light-client) | Peers directly with `rippled` hubs. One `TMGetLedger(LiAsNode)` request retrieves a proof path in one round trip. |
-| [`xrpl.js` adapter](sdk/challenger-light-xrpl/README.md) and [mobile bindings](crates/xrpl-light-ffi) | Integrate the verifier into JavaScript, Swift, or Kotlin applications. |
+| [`xrpl.js` adapter](sdk/challenger-light-xrpl/README.md), [Mesh JS/TS router](sdk/challenger-mesh/README.md), and [mobile bindings](crates/xrpl-light-ffi) | Integrate verification into JavaScript, Swift, or Kotlin apps, with multi-relay routing in JS/TS. |
 
 The [core README](crates/xrpl-light-core/README.md) and [Light guide](docs/LIGHT.md) report 290 KB and 295 KB WASM builds respectively. The [checked-in module](light/pkg/xrpl_light_wasm_bg.wasm) is 517,021 bytes before compression.
 
@@ -417,7 +418,7 @@ The [E2E suite](docs/TESTING.md) runs **22 harness self-tests** and **114 local-
 
 | Guide | What it covers |
 |---|---|
-| [Operating guide](docs/OPERATING.md) | Builds, startup, dashboard, restarts, troubleshooting, and security |
+| [Operating guide](docs/OPERATING.md) · [Grafana & Prometheus](deploy/grafana/README.md) | Builds, startup, dashboard, observability pack, restarts, troubleshooting, and security |
 | [Configuration](docs/CONFIGURATION.md) · [Example config](challenger-example.cfg) | Config sections, CLI flags, and environment variables |
 | [HTTP and JSON-RPC](docs/API.md) | Methods, telemetry schema, and Prometheus metrics |
 | [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, transaction flow, and state machines |
@@ -427,7 +428,7 @@ The [E2E suite](docs/TESTING.md) runs **22 harness self-tests** and **114 local-
 | [Challenger MCP](docs/AI_MCP.md) | Hosted and local clients, tool catalog, sandboxes, and signing handoff |
 | [Pitwall](tools/xrpl-pitwall/README.md) | Differential execution, lazy state slicing, and golden fixtures |
 | [Formal verification](crates/xrpl-formal/README.md) · [Proof ledger](crates/xrpl-formal/PROOFS.md) | Toolchains, proof scope, and results |
-| [Testing](docs/TESTING.md) | Test layers, E2E coverage, and adding tests |
+| [Testing](docs/TESTING.md) · [E2E suite](e2e/README.md) · [Confidential MPT vectors](fixtures/confidential/README.md) | Test layers, opaque-box E2E harness, reference proof vectors, and adding tests |
 | [Status](docs/STATUS.md) | Implementation, live evidence, and known gaps |
 | [Alphanet archive](docs/ALPHANET.md) | Historical setup and observer guide for the paused network |
 | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | Change guidelines and vulnerability reporting |
