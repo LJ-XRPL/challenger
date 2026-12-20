@@ -498,6 +498,153 @@ impl SegmentTable {
     pub(crate) fn read(&self, loc: Loc) -> Result<OwnedRecord, FlatStateError> {
         self.read_from_disk(loc)
     }
+
+    /// Coalesced zero-copy batch reader for a slice of `(orig_idx, key, loc)` tuples sorted
+    /// by `loc` ascending. Serves RAM-cached records immediately and coalesces nearby uncached
+    /// records in the same segment (gap <= 32 KiB, window <= 256 KiB) into a single sequential
+    /// `read_exact_at` syscall with full CRC32C verification.
+    pub(crate) fn visit_coalesced_locs<F>(
+        &self,
+        sorted_locs: &[(usize, Key, u64)],
+        mut on_blob: F,
+    ) -> Result<(), FlatStateError>
+    where
+        F: FnMut(usize, Key, &[u8]) -> Result<(), FlatStateError>,
+    {
+        const MAX_GAP: u64 = 32 * 1024;
+        const MAX_WINDOW: u64 = 256 * 1024;
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < sorted_locs.len() {
+            let (orig_idx, key, loc_raw) = sorted_locs[i];
+            let loc = Loc(loc_raw);
+            if let Some(rec) = self.cache.get(loc) {
+                if rec.key == key {
+                    if rec.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    on_blob(orig_idx, key, &rec.blob)?;
+                }
+                i += 1;
+                continue;
+            }
+            let Some(first_len) = loc.len_hint() else {
+                let rec = self.read_cached_or_disk(loc)?;
+                if rec.key == key {
+                    if rec.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    on_blob(orig_idx, key, &rec.blob)?;
+                }
+                i += 1;
+                continue;
+            };
+            let seg_id = loc.seg();
+            let Some((handle, seg_len)) = seg_id
+                .checked_sub(self.first_id)
+                .and_then(|idx| self.segs.get(idx as usize))
+                .and_then(|s| s.as_ref())
+            else {
+                return Err(FlatStateError::corrupt(format!(
+                    "location points at missing segment {seg_id}"
+                )));
+            };
+            let win_start = loc.off();
+            let Some(mut win_end) = win_start.checked_add(first_len as u64) else {
+                return Err(FlatStateError::corrupt("record offset overflow"));
+            };
+            if win_end > *seg_len {
+                let rec = self.read_cached_or_disk(loc)?;
+                if rec.key == key {
+                    if rec.is_tombstone() {
+                        return Err(FlatStateError::corrupt("tree leaf points at a tombstone"));
+                    }
+                    on_blob(orig_idx, key, &rec.blob)?;
+                }
+                i += 1;
+                continue;
+            }
+
+            // Extend window across consecutive uncached items in the same segment.
+            let mut j = i + 1;
+            while j < sorted_locs.len() {
+                let next_loc = Loc(sorted_locs[j].2);
+                if next_loc.seg() != seg_id {
+                    break;
+                }
+                if self.cache.get(next_loc).is_some() {
+                    break;
+                }
+                let Some(next_len) = next_loc.len_hint() else {
+                    break;
+                };
+                let next_off = next_loc.off();
+                let Some(next_end) = next_off.checked_add(next_len as u64) else {
+                    break;
+                };
+                if next_off < win_start || next_end > *seg_len {
+                    break;
+                }
+                let gap = next_off.saturating_sub(win_end);
+                if gap > MAX_GAP || next_end - win_start > MAX_WINDOW {
+                    break;
+                }
+                if next_end > win_end {
+                    win_end = next_end;
+                }
+                j += 1;
+            }
+
+            let span = (win_end - win_start) as usize;
+            buf.resize(span, 0);
+            handle.file.read_exact_at(&mut buf, win_start)?;
+
+            for &(item_idx, item_key, item_loc_raw) in &sorted_locs[i..j] {
+                let item_loc = Loc(item_loc_raw);
+                let rel = (item_loc.off() - win_start) as usize;
+                let hint = item_loc.len_hint().unwrap_or(0);
+                let slice = &buf[rel..(rel + hint).min(buf.len())];
+                match parse_record(slice) {
+                    Parsed::Record(rec) => {
+                        if rec.padded_len != hint {
+                            return Err(FlatStateError::corrupt(
+                                "record length disagrees with location hint",
+                            ));
+                        }
+                        if rec.key == item_key {
+                            if rec.is_tombstone() {
+                                return Err(FlatStateError::corrupt(
+                                    "tree leaf points at a tombstone",
+                                ));
+                            }
+                            on_blob(item_idx, item_key, rec.blob)?;
+                        }
+                    }
+                    Parsed::NeedMore(_) => {
+                        let rec = self.read_cached_or_disk(item_loc)?;
+                        if rec.key == item_key {
+                            if rec.is_tombstone() {
+                                return Err(FlatStateError::corrupt(
+                                    "tree leaf points at a tombstone",
+                                ));
+                            }
+                            on_blob(item_idx, item_key, &rec.blob)?;
+                        }
+                    }
+                    Parsed::Bad(reason) => {
+                        return Err(FlatStateError::corrupt(format!(
+                            "segment {} off {}: {reason}",
+                            seg_id,
+                            item_loc.off()
+                        )));
+                    }
+                }
+            }
+            i = j;
+        }
+        Ok(())
+    }
 }
 
 /// One open segment file plus its bookkeeping.

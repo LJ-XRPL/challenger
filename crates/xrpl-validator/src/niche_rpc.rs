@@ -1203,7 +1203,7 @@ pub(crate) fn gateway_scan_pool() -> Result<&'static rayon::ThreadPool, RpcError
     static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
     match POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(32)
+            .num_threads(48)
             .thread_name(|i| format!("gw-bal-{i}"))
             .build()
             .map_err(|e| format!("failed to initialize gateway_balances thread pool: {e}"))
@@ -1897,10 +1897,10 @@ fn gateway_balances_from_snapshot(
     let _permit = try_acquire_gateway_scan_permit()?;
     let pool = gateway_scan_pool()?;
 
-    // Phase 1: Collect item keys across owner-directory pages using speculative 32-page
+    // Phase 1: Collect item keys across owner-directory pages using speculative 128-page
     // parallel Loc-sorted batch prefetching + zero-alloc DirectoryNode fast-scanner.
     // Strictly follows `INDEX_NEXT` so sparse/fragmented directories remain 100% exact.
-    const DIR_PREFETCH_BATCH: u64 = 32;
+    const DIR_PREFETCH_BATCH: u64 = 128;
     let root_key = Keylet::owner_dir(&account).key;
     let mut page_idx = 0u64;
     let mut visited = HashSet::new();
@@ -2015,11 +2015,11 @@ fn gateway_balances_from_snapshot(
     }
 
     // Phase 2: Pure-RAM Loc resolution + sort by physical disk offset (Loc) for
-    // sequential NVMe/page-cache reads, then parallel QD=32 zero-copy fetch & scan.
-    let mut located: Vec<(usize, Hash256, u64)> = Vec::with_capacity(keys.len());
+    // coalesced 256 KiB sequential NVMe reads across 48 threads with zero-copy scanning.
+    let mut located: Vec<(usize, [u8; 32], u64)> = Vec::with_capacity(keys.len());
     for (orig_idx, key) in keys.into_iter().enumerate() {
         if let Some(loc) = snap.find_loc(&key.0) {
-            located.push((orig_idx, key, loc));
+            located.push((orig_idx, key.0, loc));
         }
     }
     located.sort_unstable_by_key(|&(_, _, loc)| loc);
@@ -2027,28 +2027,33 @@ fn gateway_balances_from_snapshot(
     type IndexedContribution = (usize, Hash256, GatewayLineContribution);
     let chunk_results: Result<Vec<Vec<IndexedContribution>>, RpcError> = pool.install(|| {
         located
-            .par_chunks(128)
+            .par_chunks(256)
             .map(|chunk| {
                 let mut local = Vec::new();
-                for &(orig_idx, key, loc) in chunk {
-                    let Some(raw) = snap
-                        .get_arc_by_loc(&key.0, loc)
-                        .map_err(|e| RpcError::internal(format!("state read failed: {e}")))?
-                    else {
-                        continue;
-                    };
-                    let contrib = match fast_extract_gateway_line_contribution(&raw, account) {
+                let mut decode_err: Option<RpcError> = None;
+                snap.visit_sorted_locs(chunk, |orig_idx, key_bytes, raw| {
+                    if decode_err.is_some() {
+                        return Ok(());
+                    }
+                    let contrib = match fast_extract_gateway_line_contribution(raw, account) {
                         Some(opt) => opt,
-                        None => {
-                            let sle = deserialize(&raw).map_err(|e| {
-                                RpcError::internal(format!("state decode failed: {e}"))
-                            })?;
-                            extract_gateway_line_contribution(&sle, account)
-                        }
+                        None => match deserialize(raw) {
+                            Ok(sle) => extract_gateway_line_contribution(&sle, account),
+                            Err(e) => {
+                                decode_err =
+                                    Some(RpcError::internal(format!("state decode failed: {e}")));
+                                return Ok(());
+                            }
+                        },
                     };
                     if let Some(c) = contrib {
-                        local.push((orig_idx, key, c));
+                        local.push((orig_idx, Hash256::from_bytes(key_bytes), c));
                     }
+                    Ok(())
+                })
+                .map_err(|e| RpcError::internal(format!("state read failed: {e}")))?;
+                if let Some(err) = decode_err {
+                    return Err(err);
                 }
                 Ok(local)
             })

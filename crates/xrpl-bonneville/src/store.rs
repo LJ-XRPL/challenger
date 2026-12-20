@@ -131,6 +131,21 @@ impl StateSnapshot {
         Ok(Some(Arc::clone(&rec.blob)))
     }
 
+    /// Coalesced zero-copy batch read for `(orig_idx, key, loc)` tuples sorted by `loc`
+    /// ascending (each `loc` obtained from [`StateSnapshot::find_loc`] on this snapshot).
+    /// Nearby uncached records in the same segment are read in a single sequential `pread`
+    /// window (up to 256 KiB) with full CRC32C and key verification.
+    pub fn visit_sorted_locs<F>(
+        &self,
+        sorted_locs: &[(usize, Key, u64)],
+        on_blob: F,
+    ) -> Result<(), FlatStateError>
+    where
+        F: FnMut(usize, Key, &[u8]) -> Result<(), FlatStateError>,
+    {
+        self.segments.visit_coalesced_locs(sorted_locs, on_blob)
+    }
+
     /// Lock-free point lookup of `key` in this immutable snapshot (served from the
     /// sharded hot-record cache on hit, or `pread` + CRC32C on miss).
     pub fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, FlatStateError> {
