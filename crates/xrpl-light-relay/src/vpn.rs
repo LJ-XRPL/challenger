@@ -548,10 +548,19 @@ impl VpnExitState {
             ));
         }
 
+        // Rate-limit BEFORE admission/renewal token checks so unauthenticated callers cannot
+        // brute-force Bearer tokens or probe active WireGuard sessions without throttling.
+        self.check_rate_limit(peer_ip)?;
+
         // Fail-closed admission control: require either --vpn-access-token or explicit --vpn-free-preview.
         if let Some(ref expected) = self.config.access_token {
             let supplied = bearer_token.unwrap_or("");
-            let is_access_ok = ct_eq_bytes(supplied.as_bytes(), expected.as_bytes());
+            // Compare fixed-length SHA-256 digests in constant time to avoid leaking token length.
+            let is_access_ok = !supplied.is_empty()
+                && ct_eq_bytes(
+                    &sha256_bytes(supplied.as_bytes()),
+                    &sha256_bytes(expected.as_bytes()),
+                );
             if !is_access_ok && !self.verify_renewal_token(req.client_wg_pubkey.trim(), supplied) {
                 return Err((
                     401,
@@ -566,8 +575,6 @@ impl VpnExitState {
                 "exit node requires --vpn-access-token or explicit --vpn-free-preview".to_string(),
             ));
         }
-
-        self.check_rate_limit(peer_ip)?;
 
         let client_pubkey = req.client_wg_pubkey.trim().to_string();
         if !is_valid_wg_pubkey_b64(&client_pubkey) {
@@ -1006,9 +1013,12 @@ pub fn is_valid_wg_interface(s: &str) -> bool {
 /// - Exact canonical Base64 decoding to 32 bytes (re-encode matches input byte-for-byte)
 /// - Rejects all-zero and known Curve25519 low-order / small-subgroup points.
 pub fn is_valid_wg_pubkey_b64(s: &str) -> bool {
-    let Some(decoded) = b64_decode_32_canonical(s) else {
+    let Some(mut decoded) = b64_decode_32_canonical(s) else {
         return false;
     };
+    // Per RFC 7748 Section 5, X25519 clears bit 255 before scalar multiplication;
+    // mask bit 255 here so setting the MSB cannot bypass the low-order point check.
+    decoded[31] &= 0x7f;
     !CURVE25519_LOW_ORDER_POINTS
         .iter()
         .any(|bad| ct_eq_bytes(&decoded, bad))
@@ -1185,6 +1195,14 @@ mod tests {
         let mut one = [0u8; 32];
         one[0] = 1;
         assert!(!is_valid_wg_pubkey_b64(&b64_encode(&one)));
+
+        // Setting bit 255 on a low-order point must still be rejected (RFC 7748 Section 5).
+        let mut zero_msb = [0u8; 32];
+        zero_msb[31] = 0x80;
+        assert!(!is_valid_wg_pubkey_b64(&b64_encode(&zero_msb)));
+        let mut one_msb = one;
+        one_msb[31] = 0x80;
+        assert!(!is_valid_wg_pubkey_b64(&b64_encode(&one_msb)));
 
         let mut non_canon = valid.into_bytes();
         non_canon[42] = b'B';
