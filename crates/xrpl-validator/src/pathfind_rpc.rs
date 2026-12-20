@@ -34,6 +34,9 @@ use crate::ledger_store::open_view_from_bonneville;
 const MAX_SOURCE_CURRENCIES: usize = 18;
 /// Maximum trustlines scanned per account in `LineCache` to bound CPU on large gateway accounts.
 const MAX_LINES_PER_ACCOUNT: usize = 256;
+/// Maximum total owner-directory entries inspected per account before stopping (prevents DoS on
+/// non-trustline-heavy accounts while still allowing 16x headroom over `MAX_LINES_PER_ACCOUNT`).
+const MAX_OWNER_DIR_SCAN: usize = 4096;
 /// Maximum alternatives returned in `ripple_path_find` (matches `rippled`).
 const MAX_ALTERNATIVES: usize = 4;
 /// Maximum intermediate IOU bridge candidates tested per source currency.
@@ -63,11 +66,13 @@ impl LineCache {
     fn get_lines(&mut self, view: &OpenView, account: AccountId) -> &[CachedLine] {
         self.lines.entry(account).or_insert_with(|| {
             let mut out = Vec::new();
+            let mut scanned = 0usize;
             let owner_dir = Keylet::owner_dir(&account);
             if let Err(e) = dir_for_each(view, &owner_dir, |_key, sle| {
-                if out.len() >= MAX_LINES_PER_ACCOUNT {
+                if out.len() >= MAX_LINES_PER_ACCOUNT || scanned >= MAX_OWNER_DIR_SCAN {
                     return Ok(false);
                 }
+                scanned += 1;
                 if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16)
                 {
                     if let (Some(low_lim), Some(high_lim), Some(bal)) = (

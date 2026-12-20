@@ -421,11 +421,7 @@ async fn handle_http_connection(
             return;
         }
         let cross_origin = req.origin.as_deref().is_some_and(|o| !is_local_origin(o));
-        let req_is_admin = if is_admin && is_loopback_peer && cross_origin {
-            false
-        } else {
-            is_admin
-        };
+        let req_is_admin = is_admin && !cross_origin;
 
         if req.method == HttpMethod::Get {
             let full_path = std::str::from_utf8(&buf[req.path_range.clone()]).unwrap_or("/");
@@ -513,6 +509,19 @@ async fn handle_http_connection(
                     .await
                 }
                 "/api/events" => {
+                    if !req_is_admin {
+                        let _ = write_http_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            "application/json; charset=utf-8",
+                            None,
+                            br#"{"error":"no_permission"}"#,
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
                     let Ok(_stream_permit) = Arc::clone(&streams).try_acquire_owned() else {
                         let _ = write_http_response(
                             &mut stream,
@@ -530,7 +539,18 @@ async fn handle_http_connection(
                     return;
                 }
                 "/api/telemetry" => {
-                    if !force_live {
+                    if !req_is_admin {
+                        write_http_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            "application/json; charset=utf-8",
+                            None,
+                            br#"{"error":"no_permission"}"#,
+                            false,
+                        )
+                        .await
+                    } else if !force_live {
                         if let Some(cached) = handle.cached_telemetry() {
                             write_http_response(
                                 &mut stream,
@@ -610,7 +630,18 @@ async fn handle_http_connection(
                     }
                 }
                 "/metrics" => {
-                    if let Some(cached) = handle.cached_telemetry() {
+                    if !req_is_admin {
+                        write_http_response(
+                            &mut stream,
+                            403,
+                            "Forbidden",
+                            "application/json; charset=utf-8",
+                            None,
+                            br#"{"error":"no_permission"}"#,
+                            false,
+                        )
+                        .await
+                    } else if let Some(cached) = handle.cached_telemetry() {
                         write_http_response(
                             &mut stream,
                             200,

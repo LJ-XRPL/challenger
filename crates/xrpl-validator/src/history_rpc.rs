@@ -2372,11 +2372,19 @@ pub(crate) fn nft_history_from_store(
 
     let needle = nft_id.as_bytes();
     let mut txs = Vec::new();
-    for step in 0..=end - start {
+    let mut matching_seqs: Vec<u32> = seq_to_hash
+        .keys()
+        .copied()
+        .filter(|&seq| seq >= start && seq <= end)
+        .collect();
+    matching_seqs.sort_unstable();
+    if !forward {
+        matching_seqs.reverse();
+    }
+    for seq in matching_seqs {
         if txs.len() >= limit {
             break;
         }
-        let seq = if forward { start + step } else { end - step };
         let Some(&ledger_hash) = seq_to_hash.get(&seq) else {
             continue;
         };

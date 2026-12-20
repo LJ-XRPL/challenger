@@ -177,7 +177,7 @@ async fn verify_proof_for_cache(state: &AppState, resp: &TMProofPathResponse) ->
     if !ev.is_quorum_validated(lh) {
         return None;
     }
-    let verified = match resp.map_type {
+    let res = match resp.map_type {
         TMLedgerMapType::LmAccountState => ev
             .verify_state_proof_bytes(
                 lh,
@@ -185,7 +185,7 @@ async fn verify_proof_for_cache(state: &AppState, resp: &TMProofPathResponse) ->
                 resp.key.as_bytes(),
                 &resp.path,
             )
-            .is_ok(),
+            .map(|_| ()),
         TMLedgerMapType::LmTransaction => ev
             .verify_tx_proof_bytes(
                 lh,
@@ -193,9 +193,14 @@ async fn verify_proof_for_cache(state: &AppState, resp: &TMProofPathResponse) ->
                 resp.key.as_bytes(),
                 &resp.path,
             )
-            .is_ok(),
+            .map(|_| ()),
     };
-    Some(verified)
+    match res {
+        Ok(_) => Some(true),
+        // Missing header (in-flight LiBase) is not a corrupt peer proof.
+        Err(xrpl_light_core::LightError::NotReady(_)) => None,
+        Err(_) => Some(false),
+    }
 }
 
 pub(super) async fn run_overlay_loop(

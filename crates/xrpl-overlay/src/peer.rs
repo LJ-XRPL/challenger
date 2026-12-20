@@ -359,6 +359,8 @@ impl PeerTable {
 struct PeerControlLimiter {
     status_window: Option<(Instant, u32)>,
     endpoints_window: Option<(Instant, u32)>,
+    manifests_window: Option<(Instant, u32)>,
+    vl_window: Option<(Instant, u32)>,
 }
 
 impl PeerControlLimiter {
@@ -385,6 +387,14 @@ impl PeerControlLimiter {
 
     fn allow_endpoints(&mut self) -> bool {
         Self::check(&mut self.endpoints_window, 4, Duration::from_secs(10))
+    }
+
+    fn allow_manifests(&mut self) -> bool {
+        Self::check(&mut self.manifests_window, 8, Duration::from_secs(10))
+    }
+
+    fn allow_validator_list_collection(&mut self) -> bool {
+        Self::check(&mut self.vl_window, 4, Duration::from_secs(10))
     }
 }
 
@@ -771,6 +781,7 @@ async fn run_peer_session<S>(
 
     let mut pending_ping: Option<(u32, Instant)> = None;
     let mut control_limiter = PeerControlLimiter::default();
+    let mut read_buf_oversized = read_buf.capacity() > 1024 * 1024;
     let mut last_ping_sent: Option<Instant> = None;
     let tick_period = compute_tick_period(ping_interval, ping_timeout);
     let mut ticker = tokio::time::interval(tick_period);
@@ -785,6 +796,7 @@ async fn run_peer_session<S>(
         peer_id,
         public_key,
         &mut read_buf,
+        &mut read_buf_oversized,
         &mut pending_ping,
         &mut control_limiter,
         &info,
@@ -880,6 +892,7 @@ async fn run_peer_session<S>(
                             peer_id,
                             public_key,
                             &mut read_buf,
+                            &mut read_buf_oversized,
                             &mut pending_ping,
                             &mut control_limiter,
                             &info,
@@ -1037,6 +1050,7 @@ async fn process_buffered_frames(
     peer_id: PeerId,
     public_key: NodePublicKey,
     read_buf: &mut BytesMut,
+    read_buf_oversized: &mut bool,
     pending_ping: &mut Option<(u32, Instant)>,
     control_limiter: &mut PeerControlLimiter,
     info: &Arc<RwLock<PeerInfo>>,
@@ -1050,19 +1064,19 @@ async fn process_buffered_frames(
     tx_dedup: Option<&TxDedupFilter>,
     trusted_signers: &std::sync::RwLock<Option<std::collections::HashSet<Vec<u8>>>>,
 ) -> Result<(), String> {
-    let mut saw_oversized_buf = read_buf.capacity() > 1024 * 1024;
     loop {
         if *shutdown_rx.borrow() || *manager_shutdown_rx.borrow() {
             return Err("local shutdown".to_owned());
         }
-        saw_oversized_buf |= read_buf.capacity() > 1024 * 1024;
+        *read_buf_oversized |= read_buf.capacity() > 1024 * 1024;
         let decoded = match try_decode_frame(read_buf) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                if saw_oversized_buf && read_buf.len() <= 64 * 1024 {
+                if *read_buf_oversized && read_buf.len() <= 64 * 1024 {
                     let mut fresh = BytesMut::with_capacity(64 * 1024);
                     fresh.extend_from_slice(read_buf);
                     *read_buf = fresh;
+                    *read_buf_oversized = false;
                 }
                 return Ok(());
             }
@@ -1141,6 +1155,21 @@ async fn process_buffered_frames(
             PeerMessage::Endpoints(_) => {
                 if !control_limiter.allow_endpoints() {
                     tracing::trace!(%peer_id, "rate-limiting excess TMEndpoints at peer edge");
+                    continue;
+                }
+            }
+            PeerMessage::Manifests(_) => {
+                if !control_limiter.allow_manifests() {
+                    tracing::trace!(%peer_id, "rate-limiting excess TMManifests at peer edge");
+                    continue;
+                }
+            }
+            PeerMessage::ValidatorListCollection(_) => {
+                if !control_limiter.allow_validator_list_collection() {
+                    tracing::trace!(
+                        %peer_id,
+                        "rate-limiting excess TMValidatorListCollection at peer edge"
+                    );
                     continue;
                 }
             }
@@ -1668,10 +1697,12 @@ mod tests {
 
         let pings_sent = AtomicU64::new(0);
         let mut limiter = PeerControlLimiter::default();
+        let mut oversized = false;
         process_buffered_frames(
             peer_id,
             peer_pk,
             &mut buf,
+            &mut oversized,
             &mut pending_ping,
             &mut limiter,
             &info,
@@ -1789,10 +1820,12 @@ mod tests {
         }
         let pings_sent = AtomicU64::new(0);
         let mut limiter1 = PeerControlLimiter::default();
+        let mut oversized1 = false;
         process_buffered_frames(
             PeerId(1),
             pk1,
             &mut buf1,
+            &mut oversized1,
             &mut ping1,
             &mut limiter1,
             &info1,
@@ -1874,10 +1907,12 @@ mod tests {
         .unwrap();
 
         let mut limiter2 = PeerControlLimiter::default();
+        let mut oversized2 = false;
         process_buffered_frames(
             PeerId(2),
             pk2,
             &mut buf2,
+            &mut oversized2,
             &mut ping2,
             &mut limiter2,
             &info2,

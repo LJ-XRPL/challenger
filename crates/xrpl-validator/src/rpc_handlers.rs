@@ -181,43 +181,77 @@ impl NodeRuntime {
                 }
             }
             NodeCommand::Simulate { params, reply } => {
-                match self.resolve_target_ledger(&params, "validated") {
-                    Ok((snap, is_open, validated)) => {
-                        let rules = self
-                            .ledger_mgr
-                            .rules_for_snapshot(&snap)
-                            .unwrap_or_else(|_| self.ledger_mgr.rules());
-                        let fees = self.ledger_mgr.fees();
-                        let network_id = self.cfg.network_id;
-                        tokio::task::spawn_blocking(move || {
-                            let result = crate::simulate_rpc::simulate_from_ledger_snapshot(
-                                &snap, is_open, validated, rules, fees, network_id, &params,
-                            );
-                            let _ = reply.send(result);
-                        });
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    let fallback_rules = self.ledger_mgr.rules();
+                    let fees = self.ledger_mgr.fees();
+                    let network_id = self.cfg.network_id;
+                    tokio::task::spawn_blocking(move || {
+                        let rules =
+                            crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
+                                .unwrap_or(fallback_rules);
+                        let result = crate::simulate_rpc::simulate_from_snapshot(
+                            &header, snap, rules, fees, network_id, validated, &params,
+                        );
+                        let _ = reply.send(result);
+                    });
+                } else {
+                    match self.resolve_target_ledger(&params, "validated") {
+                        Ok((snap, is_open, validated)) => {
+                            let rules = self
+                                .ledger_mgr
+                                .rules_for_snapshot(&snap)
+                                .unwrap_or_else(|_| self.ledger_mgr.rules());
+                            let fees = self.ledger_mgr.fees();
+                            let network_id = self.cfg.network_id;
+                            tokio::task::spawn_blocking(move || {
+                                let result = crate::simulate_rpc::simulate_from_ledger_snapshot(
+                                    &snap, is_open, validated, rules, fees, network_id, &params,
+                                );
+                                let _ = reply.send(result);
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
                     }
                 }
             }
             NodeCommand::RipplePathFind { params, reply } => {
-                match self.resolve_target_ledger(&params, "validated") {
-                    Ok((snap, is_open, validated)) => {
-                        let rules = self
-                            .ledger_mgr
-                            .rules_for_snapshot(&snap)
-                            .unwrap_or_else(|_| self.ledger_mgr.rules());
-                        let fees = self.ledger_mgr.fees();
-                        tokio::task::spawn_blocking(move || {
-                            let result = crate::pathfind_rpc::ripple_path_find_from_ledger_snapshot(
-                                &snap, is_open, validated, rules, fees, &params,
-                            );
-                            let _ = reply.send(result);
-                        });
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    let fallback_rules = self.ledger_mgr.rules();
+                    let fees = self.ledger_mgr.fees();
+                    tokio::task::spawn_blocking(move || {
+                        let rules =
+                            crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
+                                .unwrap_or(fallback_rules);
+                        let result = crate::pathfind_rpc::ripple_path_find_from_snapshot(
+                            &header, snap, rules, fees, validated, &params,
+                        );
+                        let _ = reply.send(result);
+                    });
+                } else {
+                    match self.resolve_target_ledger(&params, "validated") {
+                        Ok((snap, is_open, validated)) => {
+                            let rules = self
+                                .ledger_mgr
+                                .rules_for_snapshot(&snap)
+                                .unwrap_or_else(|_| self.ledger_mgr.rules());
+                            let fees = self.ledger_mgr.fees();
+                            tokio::task::spawn_blocking(move || {
+                                let result =
+                                    crate::pathfind_rpc::ripple_path_find_from_ledger_snapshot(
+                                        &snap, is_open, validated, rules, fees, &params,
+                                    );
+                                let _ = reply.send(result);
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
                     }
                 }
             }
@@ -225,37 +259,55 @@ impl NodeRuntime {
                 method,
                 params,
                 reply,
-            } => match self.resolve_target_ledger(&params, "validated") {
-                Ok((snap, is_open, validated)) => {
-                    let rules = self
-                        .ledger_mgr
-                        .rules_for_snapshot(&snap)
-                        .unwrap_or_else(|_| self.ledger_mgr.rules());
+            } => {
+                if let Some((header, snap, validated)) =
+                    self.try_resolve_bonneville_snapshot(&params, "validated")
+                {
+                    let fallback_rules = self.ledger_mgr.rules();
                     let fees = self.ledger_mgr.fees();
                     tokio::task::spawn_blocking(move || {
-                        let view = OpenView::from_maps(
-                            snap.header.clone(),
-                            snap.state_map.clone(),
-                            snap.tx_map.clone(),
-                            rules,
-                            fees,
-                            true,
-                        );
-                        let result = crate::niche_rpc::run_niche_on_view(
-                            &method,
-                            &view,
-                            &snap.header,
-                            is_open,
-                            validated,
-                            &params,
+                        let rules =
+                            crate::ledger_store::LedgerManager::rules_for_state_snapshot(&snap)
+                                .unwrap_or(fallback_rules);
+                        let result = crate::niche_rpc::run_niche_from_snapshot(
+                            &method, &header, snap, rules, fees, validated, &params,
                         );
                         let _ = reply.send(result);
                     });
+                } else {
+                    match self.resolve_target_ledger(&params, "validated") {
+                        Ok((snap, is_open, validated)) => {
+                            let rules = self
+                                .ledger_mgr
+                                .rules_for_snapshot(&snap)
+                                .unwrap_or_else(|_| self.ledger_mgr.rules());
+                            let fees = self.ledger_mgr.fees();
+                            tokio::task::spawn_blocking(move || {
+                                let view = OpenView::from_maps(
+                                    snap.header.clone(),
+                                    snap.state_map.clone(),
+                                    snap.tx_map.clone(),
+                                    rules,
+                                    fees,
+                                    true,
+                                );
+                                let result = crate::niche_rpc::run_niche_on_view(
+                                    &method,
+                                    &view,
+                                    &snap.header,
+                                    is_open,
+                                    validated,
+                                    &params,
+                                );
+                                let _ = reply.send(result);
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
                 }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
-            },
+            }
             NodeCommand::SubmitMultisigned { params, reply } => {
                 let res = if self.bootstrap.is_some() {
                     Err(RpcError::lgr_not_found("Waiting for the bootstrap ledger"))
@@ -514,38 +566,38 @@ impl NodeRuntime {
         if has_hash && has_index {
             return None;
         }
-        let (header, snap) =
-            if let Some(hash_str) = params.get("ledger_hash").and_then(Value::as_str) {
-                let hash: Hash256 = hash_str.parse().ok()?;
-                self.ledger_mgr.state_snapshot_for_hash(&hash)?
-            } else {
-                match params.get("ledger_index") {
-                    None => match default_label {
-                        "validated" => self.ledger_mgr.validated_state_snapshot()?,
-                        "closed" => self
-                            .ledger_mgr
-                            .state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?,
-                        _ => return None,
-                    },
-                    Some(Value::Number(num)) => {
-                        let seq = u32::try_from(num.as_u64()?).ok()?;
-                        self.ledger_mgr.state_snapshot_for_seq(seq)?
-                    }
-                    Some(Value::String(s)) => {
-                        if let Ok(seq) = s.parse::<u32>() {
-                            self.ledger_mgr.state_snapshot_for_seq(seq)?
-                        } else if s == "validated" {
-                            self.ledger_mgr.validated_state_snapshot()?
-                        } else if s == "closed" {
-                            self.ledger_mgr
-                                .state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?
-                        } else {
-                            return None;
-                        }
-                    }
-                    Some(_) => return None,
+        let (header, snap) = if let Some(hash_val) = params.get("ledger_hash") {
+            let hash_str = hash_val.as_str()?;
+            let hash: Hash256 = hash_str.parse().ok()?;
+            self.ledger_mgr.state_snapshot_for_hash(&hash)?
+        } else {
+            match params.get("ledger_index") {
+                None => match default_label {
+                    "validated" => self.ledger_mgr.validated_state_snapshot()?,
+                    "closed" => self
+                        .ledger_mgr
+                        .state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?,
+                    _ => return None,
+                },
+                Some(Value::Number(num)) => {
+                    let seq = u32::try_from(num.as_u64()?).ok()?;
+                    self.ledger_mgr.state_snapshot_for_seq(seq)?
                 }
-            };
+                Some(Value::String(s)) => {
+                    if let Ok(seq) = s.parse::<u32>() {
+                        self.ledger_mgr.state_snapshot_for_seq(seq)?
+                    } else if s == "validated" {
+                        self.ledger_mgr.validated_state_snapshot()?
+                    } else if s == "closed" {
+                        self.ledger_mgr
+                            .state_snapshot_for_hash(&self.ledger_mgr.lcl().1)?
+                    } else {
+                        return None;
+                    }
+                }
+                Some(_) => return None,
+            }
+        };
         let validated = header.validated;
         Some((header, snap, validated))
     }

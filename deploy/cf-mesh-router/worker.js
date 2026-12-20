@@ -590,10 +590,25 @@ export default {
         },
       });
     }
-    const normPath = new URL(
-      decodedPath.replace(/\/+/g, "/"),
-      "https://example.invalid"
-    ).pathname;
+    let normPath;
+    try {
+      if (decodedPath.includes("\\")) {
+        throw new Error("backslash in path");
+      }
+      normPath = new URL(
+        decodedPath.replace(/\/+/g, "/"),
+        "https://example.invalid"
+      ).pathname;
+    } catch {
+      return new Response("Bad Request", {
+        status: 400,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
     if (normPath === "/metrics" || normPath.startsWith("/metrics/")) {
       return new Response("Forbidden", {
         status: 403,
@@ -770,13 +785,14 @@ export default {
       const wsCandidates = targetPath === "/rpc"
         ? ranked.filter((c) => isTrustedCoreOrigin(c.node.url))
         : ranked;
-      for (const cand of wsCandidates) {
+      for (const cand of wsCandidates.slice(0, 8)) {
         const base = cand.node.url.replace(/\/$/, "");
         const t0 = Date.now();
         try {
           const resp = await fetch(`${base}${targetPath}${url.search}`, {
             method: "GET",
             headers: await buildForwardHeaders(request, env, base),
+            redirect: "manual",
             signal: AbortSignal.timeout(3500),
           });
           const rtt = Date.now() - t0;
@@ -784,6 +800,11 @@ export default {
             const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
             updateBandit(cand.node.id, cand.x, reward, rtt, true);
             return resp;
+          }
+          if (resp.status >= 300 && resp.status < 400) {
+            try { await resp.body?.cancel(); } catch {}
+            updateBandit(cand.node.id, cand.x, -1.0, rtt, false);
+            continue;
           }
           // Never penalize the bandit or fail over on client-induced 4xx (prevents WS 4xx toxicity DoS).
           if (resp.status >= 400 && resp.status < 500) {

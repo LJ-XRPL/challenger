@@ -2040,6 +2040,8 @@ async fn main() {
     let (overlay, event_rx) = OverlayManager::start(overlay_cfg)
         .await
         .expect("failed to start XRPL overlay manager");
+    // Fail closed at the peer edge until the first signed UNL document is verified.
+    overlay.set_trusted_signers(Some(HashSet::new()));
 
     let (broadcast_tx, _) = broadcast::channel::<BroadcastItem>(4096);
     let edge_verifier =
@@ -3417,7 +3419,15 @@ async fn handle_ws_client(
                                                 }
                                             }
                                             if let Some(arr) = val.get("accounts").and_then(|a| a.as_array()) {
-                                                for acct in arr.iter().filter_map(|x| x.as_str()) {
+                                                for acct in arr
+                                                    .iter()
+                                                    .filter_map(|x| x.as_str())
+                                                    .filter(|s| {
+                                                        s.len() <= 40
+                                                            && xrpl_crypto::AccountId::from_base58(s)
+                                                                .is_ok()
+                                                    })
+                                                {
                                                     if rpc_sub_accounts.len() >= MAX_WS_SUB_ACCOUNTS {
                                                         break;
                                                     }

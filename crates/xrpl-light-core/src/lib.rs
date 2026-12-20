@@ -1929,7 +1929,13 @@ pub fn amm_keylet_bytes(
 ) -> Result<[u8; 32], LightError> {
     let a1 = encode_issue_40b_amm(asset1_currency, asset1_issuer)?;
     let a2 = encode_issue_40b_amm(asset2_currency, asset2_issuer)?;
-    let (lo, hi) = if a1 <= a2 { (a1, a2) } else { (a2, a1) };
+    // Canonical XRPL AMM keylet orders issues by (currency, issuer) (matching rippled Issue::compare
+    // and xrpl-tx-engine), then hashes 0x00 'A' || acc_lo || cur_lo || acc_hi || cur_hi.
+    let (lo, hi) = if (&a1[20..40], &a1[0..20]) <= (&a2[20..40], &a2[0..20]) {
+        (a1, a2)
+    } else {
+        (a2, a1)
+    };
     Ok(sha512_half_chunks(&[&[0x00, b'A'], &lo, &hi]))
 }
 

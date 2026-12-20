@@ -640,6 +640,26 @@ struct ParsedAccountTxParams {
     marker: Option<(u32, u32)>,
 }
 
+/// Restricts `api_version` to supported XRPL API versions (1 or 2), defaulting to 1.
+pub(crate) fn parse_api_version(req: &serde_json::Value) -> u32 {
+    req.get("api_version")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n == 1 || n == 2)
+        .map(|n| n as u32)
+        .unwrap_or(1)
+}
+
+/// Only cache hub responses that explicitly succeeded and (for ledger-scoped commands) are validated.
+fn is_cacheable_hub_result(cmd: &str, result: &serde_json::Value) -> bool {
+    let is_validated = result
+        .get("validated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let non_ledger_cmd = matches!(cmd, "channel_verify" | "manifest" | "server_definitions");
+    result.get("status").and_then(|s| s.as_str()) == Some("success")
+        && (is_validated || non_ledger_cmd)
+}
+
 fn parse_account_tx_params(ws_req: &serde_json::Value) -> ParsedAccountTxParams {
     let parse_ledger_bound = |key: &str| -> Option<u32> {
         ws_req
@@ -662,11 +682,7 @@ fn parse_account_tx_params(ws_req: &serde_json::Value) -> ParsedAccountTxParams 
         .get("forward")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let api_version = ws_req
-        .get("api_version")
-        .and_then(|v| v.as_u64())
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(1);
+    let api_version = parse_api_version(ws_req);
     let marker = ws_req.get("marker").and_then(|m| {
         let l = m
             .get("ledger")
@@ -774,7 +790,9 @@ fn hub_read_cache_key(
             }
         };
     }
-    if param_obj.contains_key("ledger_hash") {
+    if param_obj.contains_key("ledger_hash")
+        || param_obj.get("queue").and_then(|v| v.as_bool()) == Some(true)
+    {
         return None;
     }
     let mut is_immutable_historical = false;
@@ -1981,11 +1999,7 @@ async fn proxy_rippled_rpc_inner(
                     .get("binary")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let api_ver = ws_req
-                    .get("api_version")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as u32)
-                    .unwrap_or(1);
+                let api_ver = parse_api_version(ws_req);
                 if let Some(res) = lh.get_cached_tx(txh, binary, api_ver).await {
                     return (
                         serde_json::json!({
@@ -2296,14 +2310,16 @@ async fn proxy_rippled_rpc_inner(
                                                 }
                                                 if is_singleflight_leader {
                                                     if let Some(ref key) = hub_cache_key {
-                                                        store_hub_read_cache(
-                                                            state,
-                                                            key,
-                                                            tip_seq,
-                                                            RpcBackend::Hub,
-                                                            &stitched,
-                                                        )
-                                                        .await;
+                                                        if is_cacheable_hub_result(cmd, &stitched) {
+                                                            store_hub_read_cache(
+                                                                state,
+                                                                key,
+                                                                tip_seq,
+                                                                RpcBackend::Hub,
+                                                                &stitched,
+                                                            )
+                                                            .await;
+                                                        }
                                                     }
                                                 }
                                                 return (
@@ -2330,14 +2346,16 @@ async fn proxy_rippled_rpc_inner(
                         if !empty_acct_tx || state.lakehouse.is_none() {
                             if is_singleflight_leader {
                                 if let Some(ref key) = hub_cache_key {
-                                    store_hub_read_cache(
-                                        state,
-                                        key,
-                                        tip_seq,
-                                        RpcBackend::Hub,
-                                        result,
-                                    )
-                                    .await;
+                                    if is_cacheable_hub_result(cmd, result) {
+                                        store_hub_read_cache(
+                                            state,
+                                            key,
+                                            tip_seq,
+                                            RpcBackend::Hub,
+                                            result,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                             return (
@@ -2403,11 +2421,7 @@ async fn proxy_rippled_rpc_inner(
                         .get("binary")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let api_ver = ws_req
-                        .get("api_version")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32)
-                        .unwrap_or(1);
+                    let api_ver = parse_api_version(ws_req);
                     if let Some(res) = lh
                         .handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver)
                         .await

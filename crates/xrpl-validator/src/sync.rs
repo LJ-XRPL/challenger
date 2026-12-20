@@ -132,39 +132,46 @@ pub fn serve_get_ledger_from_flat(
     cookie: Option<u32>,
     use_v2_3: bool,
 ) -> TMLedgerData {
-    let Ok(guard) = flat.lock() else {
-        return TMLedgerData {
-            ledger_hash: hash,
-            ledger_seq: header.ledger_seq,
-            info_type: TMLedgerInfoType::LiAsNode,
-            nodes: Vec::new(),
-            request_cookie: cookie,
-            error: Some(TMReplyError::ReNoLedger),
+    // Cap per-request node lookups to 256 (matching rippled) and release the FlatState
+    // mutex every 16 nodes so untrusted P2P peers cannot starve consensus ledger commits.
+    const MAX_FLAT_REPLY_NODES: usize = 256;
+    const FLAT_LOCK_CHUNK: usize = 16;
+    let capped = &node_ids[..node_ids.len().min(MAX_FLAT_REPLY_NODES)];
+    let mut nodes = Vec::with_capacity(capped.len());
+    for chunk in capped.chunks(FLAT_LOCK_CHUNK) {
+        let Ok(guard) = flat.lock() else {
+            return TMLedgerData {
+                ledger_hash: hash,
+                ledger_seq: header.ledger_seq,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: Vec::new(),
+                request_cookie: cookie,
+                error: Some(TMReplyError::ReNoLedger),
+            };
         };
-    };
-    if guard.root_at(header.ledger_seq) != Some(header.account_hash) {
-        return TMLedgerData {
-            ledger_hash: hash,
-            ledger_seq: header.ledger_seq,
-            info_type: TMLedgerInfoType::LiAsNode,
-            nodes: Vec::new(),
-            request_cookie: cookie,
-            error: Some(TMReplyError::ReNoLedger),
-        };
-    }
-    let mut nodes = Vec::with_capacity(node_ids.len());
-    for nid in node_ids {
-        let raw = nid.to_bytes();
-        let mut path = [0u8; 32];
-        path.copy_from_slice(&raw[..32]);
-        let b_id = xrpl_bonneville::NodeId {
-            depth: raw[32],
-            path,
-        };
-        if let Ok(Some(nodedata)) = guard.node_by_id(header.ledger_seq, &b_id) {
-            nodes.push(xrpl_overlay::TMLedgerNode::from_shamap_node(
-                nid, nodedata, use_v2_3,
-            ));
+        if guard.root_at(header.ledger_seq) != Some(header.account_hash) {
+            return TMLedgerData {
+                ledger_hash: hash,
+                ledger_seq: header.ledger_seq,
+                info_type: TMLedgerInfoType::LiAsNode,
+                nodes: Vec::new(),
+                request_cookie: cookie,
+                error: Some(TMReplyError::ReNoLedger),
+            };
+        }
+        for nid in chunk {
+            let raw = nid.to_bytes();
+            let mut path = [0u8; 32];
+            path.copy_from_slice(&raw[..32]);
+            let b_id = xrpl_bonneville::NodeId {
+                depth: raw[32],
+                path,
+            };
+            if let Ok(Some(nodedata)) = guard.node_by_id(header.ledger_seq, &b_id) {
+                nodes.push(xrpl_overlay::TMLedgerNode::from_shamap_node(
+                    nid, nodedata, use_v2_3,
+                ));
+            }
         }
     }
     TMLedgerData {

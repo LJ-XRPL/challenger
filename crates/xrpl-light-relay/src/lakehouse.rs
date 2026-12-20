@@ -633,11 +633,7 @@ impl LakehouseReader {
             .unwrap_or(false);
         let expand = req.get("expand").and_then(|v| v.as_bool()).unwrap_or(false);
         let binary = req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
-        let api_version = req
-            .get("api_version")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as u32)
-            .unwrap_or(1);
+        let api_version = crate::rpc::parse_api_version(req);
         Ok(Some(format_ledger_rpc_response(
             &bl,
             include_txs,
@@ -1004,7 +1000,10 @@ impl LakehouseReader {
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(v) = resp.json::<Value>().await else {
+            let Ok(body_bytes) = read_response_bounded(resp, 8 * 1024 * 1024).await else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&body_bytes) else {
                 continue;
             };
             let Some(result) = v.get("result") else {
@@ -1026,6 +1025,15 @@ impl LakehouseReader {
                         return Some(res);
                     }
                 }
+            }
+            // Only cache and return an external hint fallback when it is explicitly validated
+            // and matches the requested transaction hash.
+            let hash_ok = result
+                .get("hash")
+                .and_then(|h| h.as_str())
+                .is_some_and(|h| h.eq_ignore_ascii_case(&cache_key.0));
+            if result.get("validated").and_then(|b| b.as_bool()) != Some(true) || !hash_ok {
+                continue;
             }
             self.tx_cache
                 .write()

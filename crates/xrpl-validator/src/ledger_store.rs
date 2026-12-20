@@ -1777,6 +1777,22 @@ impl LedgerManager {
         Ok(Rules::from_ids(ids))
     }
 
+    /// Returns the amendment [`Rules`] active inside a Bonneville [`xrpl_bonneville::StateSnapshot`].
+    pub fn rules_for_state_snapshot(snap: &xrpl_bonneville::StateSnapshot) -> Option<Rules> {
+        let bytes = match snap.get(Keylet::amendments().key.as_bytes()).ok()? {
+            Some(b) => b,
+            None => {
+                return Some(Rules::from_ids(
+                    xrpl_tx_engine::amendments::retired_amendment_ids(),
+                ));
+            }
+        };
+        let sle = xrpl_codec::deserialize(&bytes).ok()?;
+        let mut ids = read_enabled_amendments(&sle);
+        ids.extend(xrpl_tx_engine::amendments::retired_amendment_ids());
+        Some(Rules::from_ids(ids))
+    }
+
     /// Reads active disabled validators; pending UNL changes are not effective yet.
     pub(crate) fn negative_unl(snap: &LedgerSnapshot) -> Result<HashSet<[u8; 20]>, ValidatorError> {
         let Some(raw) = snap

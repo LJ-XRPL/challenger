@@ -7,7 +7,7 @@
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use openssl::ssl::{Ssl, SslConnector, SslMethod};
+use openssl::ssl::{SslConnector, SslMethod};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -212,8 +212,15 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
         }
         _ => (host_port.to_owned(), if https { 443 } else { 80 }),
     };
-    if host.is_empty() {
-        return Err(format!("empty host in telemetry URL: {url}"));
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!("invalid host or path in telemetry URL: {url}"));
     }
     Ok((https, host, port, path))
 }
@@ -251,9 +258,11 @@ pub async fn send_beacon(url: &str, body: &[u8]) -> Result<u16, String> {
                 }
             }
             let connector = builder.build();
-            let mut ssl = Ssl::new(connector.context()).map_err(|e| format!("ssl new: {e}"))?;
-            ssl.set_hostname(&host)
-                .map_err(|e| format!("ssl sni: {e}"))?;
+            let ssl = connector
+                .configure()
+                .map_err(|e| format!("ssl configure: {e}"))?
+                .into_ssl(&host)
+                .map_err(|e| format!("ssl into_ssl: {e}"))?;
             let mut tls = SslStream::new(ssl, tcp).map_err(|e| format!("ssl stream: {e}"))?;
             Pin::new(&mut tls)
                 .connect()

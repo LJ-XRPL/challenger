@@ -611,7 +611,8 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(200)
-        .min(MAX_SCAN_ENTRIES as u64) as usize;
+        .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
+    let marker = parse_dir_page_marker(params)?;
 
     if view
         .read(&Keylet::account(&account))
@@ -623,10 +624,7 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
     }
 
     let mut channels = Vec::new();
-    dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
-        if channels.len() >= limit {
-            return Ok(false);
-        }
+    let next_marker = owner_dir_for_each_paginated(view, &account, marker, limit, |key, sle| {
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::PayChannel as u16) {
             let src = sle.get_account(&sf::ACCOUNT);
             let dst = sle.get_account(&sf::DESTINATION);
@@ -670,14 +668,18 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
                 channels.push(Value::Object(ch));
             }
         }
-        Ok(true)
-    })
-    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
+    })?;
 
-    Ok(json!({
-        "account": account.to_base58(),
-        "channels": channels,
-    }))
+    let mut out = serde_json::Map::new();
+    out.insert("account".to_owned(), Value::String(account.to_base58()));
+    out.insert("channels".to_owned(), Value::Array(channels));
+    if let Some((m_key, m_page)) = next_marker {
+        out.insert(
+            "marker".to_owned(),
+            Value::String(format!("{m_key},{m_page}")),
+        );
+    }
+    Ok(Value::Object(out))
 }
 
 fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
@@ -695,31 +697,11 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
         .and_then(Value::as_u64)
         .unwrap_or(200)
         .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
-    let marker_key = match params.get("marker").and_then(Value::as_str) {
-        Some(m) => Some(
-            m.parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("Invalid field 'marker'."))?,
-        ),
-        None => None,
-    };
+    let marker = parse_dir_page_marker(params)?;
 
     let mut recv = BTreeSet::new();
     let mut send = BTreeSet::new();
-    let mut scanned = 0usize;
-    let mut passed_marker = marker_key.is_none();
-    let mut next_marker: Option<Hash256> = None;
-    dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
-        if !passed_marker {
-            if Some(key) == marker_key.as_ref() {
-                passed_marker = true;
-            }
-            return Ok(true);
-        }
-        if scanned >= limit {
-            next_marker = Some(*key);
-            return Ok(false);
-        }
-        scanned += 1;
+    let next_marker = owner_dir_for_each_paginated(view, &account, marker, limit, |_key, sle| {
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
             if let (Some(low_lim), Some(high_lim), Some(bal)) = (
                 sle.get_amount(&sf::LOW_LIMIT),
@@ -755,9 +737,7 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
                 }
             }
         }
-        Ok(true)
-    })
-    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
+    })?;
 
     let mut out = serde_json::Map::new();
     out.insert(
@@ -768,10 +748,101 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
         "send_currencies".to_owned(),
         json!(send.into_iter().collect::<Vec<_>>()),
     );
-    if let Some(m) = next_marker {
-        out.insert("marker".to_owned(), Value::String(m.to_string()));
+    if let Some((m_key, m_page)) = next_marker {
+        out.insert(
+            "marker".to_owned(),
+            Value::String(format!("{m_key},{m_page}")),
+        );
     }
     Ok(Value::Object(out))
+}
+
+fn owner_dir_for_each_paginated<F>(
+    view: &OpenView,
+    account: &AccountId,
+    marker: Option<(Hash256, u64)>,
+    limit: usize,
+    mut f: F,
+) -> Result<Option<(Hash256, u64)>, RpcError>
+where
+    F: FnMut(Hash256, &STObject),
+{
+    let root_key = Keylet::owner_dir(account).key;
+    let (mut page_idx, mut resume_obj) = match marker {
+        Some((obj_key, pg)) => (pg, Some(obj_key)),
+        None => (0u64, None),
+    };
+    let mut visited = HashSet::new();
+    let mut scanned = 0usize;
+    let mut next_marker: Option<(Hash256, u64)> = None;
+    let mut first_page = true;
+
+    for _ in 0..256 {
+        if !visited.insert(page_idx) {
+            break;
+        }
+        let page_kl = if page_idx == 0 {
+            Keylet::unchecked(root_key)
+        } else {
+            Keylet::page(root_key, page_idx)
+        };
+        let Some(dir) = view
+            .read(&page_kl)
+            .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+        else {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            break;
+        };
+        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            break;
+        }
+        first_page = false;
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            let start_idx = match resume_obj.take() {
+                Some(target) => indexes
+                    .iter()
+                    .position(|k| *k == target)
+                    .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?,
+                None => 0,
+            };
+            let mut stopped = false;
+            for &key in &indexes[start_idx..] {
+                if scanned >= limit {
+                    next_marker = Some((key, page_idx));
+                    stopped = true;
+                    break;
+                }
+                scanned += 1;
+                if let Some(sle) = view
+                    .read(&Keylet::unchecked(key))
+                    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+                {
+                    f(key, &sle);
+                }
+            }
+            if stopped {
+                break;
+            }
+        } else {
+            resume_obj = None;
+        }
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => {
+                if scanned >= limit {
+                    next_marker = peek_next_view_dir_entry(view, root_key, next, &mut visited)?;
+                    break;
+                }
+                page_idx = next;
+            }
+            _ => break,
+        }
+    }
+    Ok(next_marker)
 }
 
 fn parse_dir_page_marker(params: &Value) -> Result<Option<(Hash256, u64)>, RpcError> {
@@ -801,30 +872,35 @@ fn peek_next_view_dir_entry(
     root_key: Hash256,
     start_page: u64,
     visited: &mut HashSet<u64>,
-) -> Option<(Hash256, u64)> {
+) -> Result<Option<(Hash256, u64)>, RpcError> {
     let mut page_idx = start_page;
     for _ in 0..32 {
         if !visited.insert(page_idx) {
-            return None;
+            return Ok(None);
         }
         let page_kl = if page_idx == 0 {
             Keylet::unchecked(root_key)
         } else {
             Keylet::page(root_key, page_idx)
         };
-        let dir = view.read(&page_kl).ok().flatten()?;
+        let Some(dir) = view
+            .read(&page_kl)
+            .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+        else {
+            return Ok(None);
+        };
         if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
-            return None;
+            return Ok(None);
         }
         if let Some(first) = dir.get_vector256(&sf::INDEXES).and_then(|v| v.first()) {
-            return Some((*first, page_idx));
+            return Ok(Some((*first, page_idx)));
         }
         match dir.get_u64(&sf::INDEX_NEXT) {
             Some(next) if next != 0 => page_idx = next,
-            _ => return None,
+            _ => return Ok(None),
         }
     }
-    None
+    Ok(None)
 }
 
 fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
@@ -868,7 +944,10 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         } else {
             Keylet::page(root_key, page_idx)
         };
-        let Some(dir) = view.read(&page_kl).ok().flatten() else {
+        let Some(dir) = view
+            .read(&page_kl)
+            .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?
+        else {
             if first_page && resume_obj.is_some() {
                 return Err(RpcError::invalid_params("Invalid marker."));
             }
@@ -930,7 +1009,7 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         match dir.get_u64(&sf::INDEX_NEXT) {
             Some(next) if next != 0 => {
                 if offers.len() >= limit || scanned >= max_scan {
-                    next_marker = peek_next_view_dir_entry(view, root_key, next, &mut visited);
+                    next_marker = peek_next_view_dir_entry(view, root_key, next, &mut visited)?;
                     break;
                 }
                 page_idx = next;
@@ -2216,28 +2295,8 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_u64)
         .unwrap_or(300)
         .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
-    let marker_key = match params.get("marker").and_then(Value::as_str) {
-        Some(m) => Some(
-            m.parse::<Hash256>()
-                .map_err(|_| RpcError::invalid_params("Invalid field 'marker'."))?,
-        ),
-        None => None,
-    };
-    let mut scanned = 0usize;
-    let mut passed_marker = marker_key.is_none();
-    let mut next_marker: Option<Hash256> = None;
-    dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
-        if !passed_marker {
-            if Some(key) == marker_key.as_ref() {
-                passed_marker = true;
-            }
-            return Ok(true);
-        }
-        if scanned >= limit {
-            next_marker = Some(*key);
-            return Ok(false);
-        }
-        scanned += 1;
+    let marker = parse_dir_page_marker(params)?;
+    let next_marker = owner_dir_for_each_paginated(view, &account, marker, limit, |_key, sle| {
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
             if let (Some(low_lim), Some(high_lim), Some(bal)) = (
                 sle.get_amount(&sf::LOW_LIMIT),
@@ -2274,14 +2333,15 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
                 }
             }
         }
-        Ok(true)
-    })
-    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
+    })?;
 
     let mut out = serde_json::Map::new();
     out.insert("problems".to_owned(), json!(problems));
-    if let Some(m) = next_marker {
-        out.insert("marker".to_owned(), Value::String(m.to_string()));
+    if let Some((m_key, m_page)) = next_marker {
+        out.insert(
+            "marker".to_owned(),
+            Value::String(format!("{m_key},{m_page}")),
+        );
     }
     Ok(Value::Object(out))
 }
