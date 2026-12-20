@@ -8,6 +8,7 @@ All numbers below distinguish **controlled single-machine runs** from **live pro
 
 | Suite | Focus | Reference Baselines | How to Run |
 |---|---|---|---|
+| [`bench/suite`](suite/REPORT.md) ([`results.json`](suite/results.json)) | Differentiated 27-benchmark subsystem suite: crypto, binary codec, IOU math, 50k SHAMap & Merkle proofs, TxEngine Payments + CLOB DEX crossing, Bonneville lock-free snapshots, and Pitwall corpus | Reproducible single-command Rust harness | `cargo run --release --manifest-path bench/suite/Cargo.toml -- --json bench/suite/results.json` |
 | [`bench/storebench`](storebench/README.md) ([full report](storebench/REPORT.md)) | Storage engine (W1-W6: bulk load, Mainnet ledger replay, cold/warm reads, `succ` scans, node-by-ID/hash, cold restart, write amp, disk, RSS) | `rippled` NuDB, RocksDB (linked via C++ shims) | `bash bench/storebench/scripts/run_bench.sh <data-dir> <work-dir>` |
 | [`bench/node`](node/README.md) | 6-stage whole-node baseline (peer sync, Pitwall replay, mixed RPC, consensus, graceful/SIGKILL restart-to-RPC, compaction) | `xrpld` (NuDB & RocksDB) | `XRPLD_BIN=/path/to/xrpld bash bench/node/run-baselines.sh` |
 | [`deploy/grafana/k6-mesh-global-bench.js`](../deploy/grafana/k6-mesh-global-bench.js) | Global Light Mesh relay throughput, cold-state replay, and tail latency | Multi-region relay paths | `k6 run deploy/grafana/k6-mesh-global-bench.js` |
