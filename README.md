@@ -160,6 +160,65 @@ The end-to-end suite drives the compiled binary only through its config file, HT
 
 Each crate's README is also its rustdoc front page: `cargo doc --workspace --no-deps --open`.
 
+## Contributors
+
+Huge thanks to everyone contributing code, reviews, testing, and XRPL ecosystem feedback to Challenger:
+
+<table>
+  <tr>
+    <td align="center" width="160">
+      <a href="https://github.com/naory">
+        <img src="https://avatars.githubusercontent.com/u/651240?s=128&v=4" width="64" height="64" alt="@naory" /><br />
+        <sub><b>@naory</b></sub>
+      </a><br />
+      <sub>Light <code>tx_set</code> RPC, Mesh Fleet TUI staleness &amp; identity, MCP sandbox Ed25519</sub>
+    </td>
+    <td align="center" width="160">
+      <a href="https://github.com/BWCoast">
+        <img src="https://avatars.githubusercontent.com/u/199845930?s=128&v=4" width="64" height="64" alt="@BWCoast" /><br />
+        <sub><b>@BWCoast</b></sub>
+      </a><br />
+      <sub>Light-client TUI flicker fix, workspace <code>fmt</code> &amp; <code>clippy -D warnings</code> gate</sub>
+    </td>
+    <td align="center" width="160">
+      <a href="https://github.com/FaGuoMa">
+        <img src="https://avatars.githubusercontent.com/u/15962671?s=128&v=4" width="64" height="64" alt="@FaGuoMa" /><br />
+        <sub><b>@FaGuoMa</b></sub>
+      </a><br />
+      <sub>Alphanet observer guide, beta security &amp; ops docs, review findings</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="160">
+      <a href="https://github.com/maxthefrenchguy">
+        <img src="https://avatars.githubusercontent.com/u/123536709?s=128&v=4" width="64" height="64" alt="@maxthefrenchguy" /><br />
+        <sub><b>@maxthefrenchguy</b></sub>
+      </a><br />
+      <sub>Challenger Mesh community relay &amp; repo contributions</sub>
+    </td>
+    <td align="center" width="160">
+      <a href="https://github.com/ajkagy">
+        <img src="https://avatars.githubusercontent.com/u/6597970?s=128&v=4" width="64" height="64" alt="@ajkagy" /><br />
+        <sub><b>Adam Kagy</b> (<code>@ajkagy</code>)</sub>
+      </a><br />
+      <sub>XRPL community testing, feedback &amp; ecosystem support</sub>
+    </td>
+    <td align="center" width="160">
+      <a href="https://github.com/danielwwf">
+        <img src="https://avatars.githubusercontent.com/u/30388756?s=128&v=4" width="64" height="64" alt="@danielwwf" /><br />
+        <sub><b>Daniel Keller</b> (<code>@danielwwf</code>)</sub>
+      </a><br />
+      <sub>XRPL protocol feedback, testing &amp; ecosystem support</sub>
+    </td>
+  </tr>
+</table>
+
+<a href="https://github.com/LJ-XRPL/challenger/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=LJ-XRPL/challenger" alt="Challenger contributors" />
+</a>
+
+Want to contribute? See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Licence
 
 [MIT](LICENSE). This is an independent project and is not affiliated with or endorsed by Ripple or the XRP Ledger Foundation.
