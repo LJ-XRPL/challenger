@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use xrpl_bonneville::StateSnapshot;
 use xrpl_codec::{
@@ -1172,17 +1173,177 @@ pub(crate) fn account_objects_from_snapshot(
     ))
 }
 
-/// Lock-free `account_lines` served directly from an immutable Bonneville [`StateSnapshot`].
+/// Lock-free `account_lines` served directly from an immutable Bonneville [`StateSnapshot`]
+/// with `Loc`-sorted parallel batch `pread`s for fast cold pagination.
 pub(crate) fn account_lines_from_snapshot(
     header: &LedgerHeader,
     snap: &StateSnapshot,
     validated: bool,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    unwrap_no_miss(account_lines_read(
-        &SnapshotView(header, snap, validated),
-        params,
-    ))
+    let account = parse_account(params.get("account"), "account")?;
+    if snap
+        .get(&Keylet::account(&account).key.0)
+        .map_err(syntax)?
+        .is_none()
+    {
+        return Err(RpcError::act_not_found("Account not found."));
+    }
+    let peer_filter = params
+        .get("peer")
+        .map(|v| parse_account(Some(v), "peer"))
+        .transpose()?;
+    let lim = limit(params, 400)?.clamp(1, 400);
+    // For small limits, use the serial path so we stop immediately on the first `lim` matches
+    // without over-reading 200 candidates.
+    if lim < 32 {
+        return unwrap_no_miss(account_lines_read(
+            &SnapshotView(header, snap, validated),
+            params,
+        ));
+    }
+    let root_key = Keylet::owner_dir(&account).key;
+    let (mut cur_page_idx, mut resume_obj) = match parse_dir_page_marker(params)? {
+        Some((obj_key, page_idx)) => (page_idx, Some(obj_key)),
+        None => (0u64, None),
+    };
+    let max_scan = lim.clamp(200, 400);
+
+    // Phase 1: Collect up to `max_scan` candidate keys from owner-directory pages.
+    let mut visited = HashSet::new();
+    let mut candidates: Vec<(usize, Hash256, u64)> = Vec::with_capacity(max_scan);
+    let mut overflow_cursor: Option<(Hash256, u64)> = None;
+    let mut first_page = true;
+
+    for _ in 0..256 {
+        let dir_key = if cur_page_idx == 0 {
+            root_key
+        } else {
+            Keylet::page(root_key, cur_page_idx).key
+        };
+        if !visited.insert(dir_key) {
+            break;
+        }
+        let Some(raw_dir) = snap.get(&dir_key.0).map_err(syntax)? else {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            break;
+        };
+        let dir = deserialize(&raw_dir).map_err(syntax)?;
+        if dir.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(LedgerEntryType::DirectoryNode.as_u16()) {
+            if first_page && resume_obj.is_some() {
+                return Err(RpcError::invalid_params("Invalid marker."));
+            }
+            break;
+        }
+        first_page = false;
+
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            let start_idx = match resume_obj.take() {
+                Some(target) => indexes
+                    .iter()
+                    .position(|k| *k == target)
+                    .ok_or_else(|| RpcError::invalid_params("Invalid marker."))?,
+                None => 0,
+            };
+            let mut hit_cap = false;
+            for &key in &indexes[start_idx..] {
+                if candidates.len() >= max_scan {
+                    overflow_cursor = Some((key, cur_page_idx));
+                    hit_cap = true;
+                    break;
+                }
+                let idx = candidates.len();
+                candidates.push((idx, key, cur_page_idx));
+            }
+            if hit_cap {
+                break;
+            }
+        } else if resume_obj.is_some() {
+            return Err(RpcError::invalid_params("Invalid marker."));
+        }
+
+        match dir.get_u64(&sf::INDEX_NEXT) {
+            Some(next) if next != 0 => {
+                if candidates.len() >= max_scan {
+                    let view = SnapshotView(header, snap, validated);
+                    if let Some(cur) =
+                        unwrap_no_miss(peek_next_dir_entry(&view, root_key, next, &mut visited))?
+                    {
+                        overflow_cursor = Some((cur.obj_key, cur.page_idx));
+                    }
+                    break;
+                }
+                cur_page_idx = next;
+            }
+            _ => break,
+        }
+    }
+
+    // Phase 2: Resolve Locs in RAM, sort by physical disk offset, and parallel-read at QD=32.
+    let mut located: Vec<(usize, Hash256, u64)> = Vec::with_capacity(candidates.len());
+    for &(orig_idx, key, _) in &candidates {
+        if let Some(loc) = snap.find_loc(&key.0) {
+            located.push((orig_idx, key, loc));
+        }
+    }
+    located.sort_unstable_by_key(|&(_, _, loc)| loc);
+
+    let ripple_state_type = LedgerEntryType::RippleState as u16;
+    let pool = crate::niche_rpc::gateway_scan_pool()?;
+    let decoded: Result<Vec<(usize, Option<Value>)>, RpcError> = pool.install(|| {
+        located
+            .par_iter()
+            .map(|&(orig_idx, key, loc)| {
+                let Some(raw) = snap.get_arc_by_loc(&key.0, loc).map_err(syntax)? else {
+                    return Ok((orig_idx, None));
+                };
+                if raw.len() >= 3
+                    && raw[0] == 0x11
+                    && u16::from_be_bytes([raw[1], raw[2]]) != ripple_state_type
+                {
+                    return Ok((orig_idx, None));
+                }
+                let sle = deserialize(&raw).map_err(syntax)?;
+                Ok((orig_idx, format_ripple_state(&sle, account, peer_filter)))
+            })
+            .collect()
+    });
+    let mut formatted_by_idx: Vec<Option<Value>> = vec![None; candidates.len()];
+    for (orig_idx, opt_val) in decoded? {
+        formatted_by_idx[orig_idx] = opt_val;
+    }
+
+    let mut lines = Vec::with_capacity(lim.min(candidates.len()));
+    let mut next_marker: Option<(Hash256, u64)> = None;
+    for (idx, opt_val) in formatted_by_idx.into_iter().enumerate() {
+        if lines.len() >= lim {
+            let (_, key, pg) = candidates[idx];
+            next_marker = Some((key, pg));
+            break;
+        }
+        if let Some(entry) = opt_val {
+            lines.push(entry);
+        }
+    }
+    if next_marker.is_none() {
+        next_marker = overflow_cursor;
+    }
+
+    let mut res = json!({
+        "status": "success",
+        "account": account.to_base58(),
+        "lines": lines,
+        "ledger_hash": header.hash256().to_string(),
+        "ledger_index": header.ledger_seq,
+        "limit": lim,
+        "validated": validated,
+    });
+    if let Some((obj_key, pg)) = next_marker {
+        res["marker"] = json!(format!("{},{}", hex::encode_upper(obj_key.as_bytes()), pg));
+    }
+    Ok(res)
 }
 
 /// Lock-free `book_offers` served directly from an immutable Bonneville [`StateSnapshot`].

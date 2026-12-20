@@ -1199,7 +1199,7 @@ fn finish_gateway_balances(account: AccountId, acc: GatewayBalancesAcc) -> Value
     Value::Object(res)
 }
 
-fn gateway_scan_pool() -> Result<&'static rayon::ThreadPool, RpcError> {
+pub(crate) fn gateway_scan_pool() -> Result<&'static rayon::ThreadPool, RpcError> {
     static POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
     match POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
@@ -1218,8 +1218,9 @@ const MAX_AGGREGATE_DIR_PAGES: usize = 262_144;
 const GATEWAY_BALANCES_CACHE_CAP: usize = 16;
 const MAX_CACHED_HOTWALLETS: usize = 64;
 const MAX_CACHED_GATEWAY_JSON_BYTES: usize = 262_144;
-const MAX_GATEWAY_DELTA_RING: usize = 32;
+const MAX_GATEWAY_DELTA_RING: usize = 256;
 const MAX_CHANGES_PER_DELTA: usize = 16_384;
+const MAX_DELTA_RING_TOTAL_CHANGES: usize = 131_072;
 const MAX_INCREMENTAL_GATEWAYS: usize = 8;
 const MAX_INCREMENTAL_TOTAL_LINES: usize = 400_000;
 
@@ -1480,8 +1481,16 @@ pub(crate) fn record_gateway_ledger_delta(
         {
             return;
         }
-        if ring.len() >= MAX_GATEWAY_DELTA_RING {
-            ring.pop_front();
+        let mut total_changes: usize = ring.iter().map(|d| d.changes.len()).sum();
+        while ring.len() >= MAX_GATEWAY_DELTA_RING
+            || (total_changes.saturating_add(parsed_changes.len()) > MAX_DELTA_RING_TOTAL_CHANGES
+                && !ring.is_empty())
+        {
+            if let Some(evicted) = ring.pop_front() {
+                total_changes = total_changes.saturating_sub(evicted.changes.len());
+            } else {
+                break;
+            }
         }
         ring.push_back(GatewayLedgerDelta {
             parent_hash,
@@ -1571,6 +1580,9 @@ fn try_incremental_gateway_balances(
                                 match line.contribution_for(account) {
                                     Some(c) => {
                                         entry.lines.insert(*key, c);
+                                        if entry.lines.len() > MAX_INCREMENTAL_TOTAL_LINES {
+                                            break;
+                                        }
                                     }
                                     None => {
                                         entry.lines.remove(key);
@@ -1579,6 +1591,9 @@ fn try_incremental_gateway_balances(
                             }
                         }
                     }
+                }
+                if entry.lines.len() > MAX_INCREMENTAL_TOTAL_LINES {
+                    break;
                 }
             }
             entry.ledger_hash = target_hash;
@@ -1882,33 +1897,79 @@ fn gateway_balances_from_snapshot(
     let _permit = try_acquire_gateway_scan_permit()?;
     let pool = gateway_scan_pool()?;
 
-    // Phase 1: Collect item keys across owner-directory pages using zero-copy Loc reads
-    // and the zero-alloc DirectoryNode binary fast-scanner (falling back to full codec).
+    // Phase 1: Collect item keys across owner-directory pages using speculative 32-page
+    // parallel Loc-sorted batch prefetching + zero-alloc DirectoryNode fast-scanner.
+    // Strictly follows `INDEX_NEXT` so sparse/fragmented directories remain 100% exact.
+    const DIR_PREFETCH_BATCH: u64 = 32;
     let root_key = Keylet::owner_dir(&account).key;
     let mut page_idx = 0u64;
     let mut visited = HashSet::new();
     let mut keys: Vec<Hash256> = Vec::new();
+    type PrefetchedDirMap = std::collections::HashMap<u64, Result<Option<Arc<[u8]>>, RpcError>>;
+    let mut prefetched: PrefetchedDirMap = std::collections::HashMap::new();
     let mut completed = false;
     for _ in 0..MAX_AGGREGATE_DIR_PAGES {
         if !visited.insert(page_idx) {
             completed = true;
             break;
         }
-        let dir_key = if page_idx == 0 {
-            root_key
+        let raw_dir = if let Some(hit) = prefetched.remove(&page_idx) {
+            let Some(raw) = hit? else {
+                completed = true;
+                break;
+            };
+            raw
         } else {
-            Keylet::page(root_key, page_idx).key
-        };
-        let Some(dir_loc) = snap.find_loc(&dir_key.0) else {
-            completed = true;
-            break;
-        };
-        let Some(raw_dir) = snap
-            .get_arc_by_loc(&dir_key.0, dir_loc)
-            .map_err(|e| RpcError::internal(format!("directory read failed: {e}")))?
-        else {
-            completed = true;
-            break;
+            prefetched.clear();
+            let mut batch: Vec<(u64, Hash256, u64)> =
+                Vec::with_capacity(DIR_PREFETCH_BATCH as usize);
+            for offset in 0..DIR_PREFETCH_BATCH {
+                let Some(p) = page_idx.checked_add(offset) else {
+                    break;
+                };
+                if visited.contains(&p) && p != page_idx {
+                    continue;
+                }
+                let dk = if p == 0 {
+                    root_key
+                } else {
+                    Keylet::page(root_key, p).key
+                };
+                if let Some(loc) = snap.find_loc(&dk.0) {
+                    batch.push((p, dk, loc));
+                } else if offset == 0 {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                completed = true;
+                break;
+            }
+            batch.sort_unstable_by_key(|&(_, _, loc)| loc);
+            type PrefetchedPage = (u64, Result<Option<Arc<[u8]>>, RpcError>);
+            let fetched: Vec<PrefetchedPage> = pool.install(|| {
+                batch
+                    .par_iter()
+                    .map(|&(p, dk, loc)| {
+                        let res = snap
+                            .get_arc_by_loc(&dk.0, loc)
+                            .map_err(|e| RpcError::internal(format!("directory read failed: {e}")));
+                        (p, res)
+                    })
+                    .collect()
+            });
+            for (p, res) in fetched {
+                prefetched.insert(p, res);
+            }
+            let Some(hit) = prefetched.remove(&page_idx) else {
+                completed = true;
+                break;
+            };
+            let Some(raw) = hit? else {
+                completed = true;
+                break;
+            };
+            raw
         };
         if let Some((next_opt, indexes_raw)) = fast_parse_directory_node(&raw_dir) {
             let count = indexes_raw.len() / 32;

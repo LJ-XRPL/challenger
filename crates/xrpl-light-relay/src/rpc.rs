@@ -740,8 +740,33 @@ fn hub_read_cache_key(
             | "ledger"
             | "ledger_data"
             | "ledger_entry"
+            | "server_definitions"
     ) {
         return None;
+    }
+    if cmd == "server_definitions" {
+        // Only cache clean `server_definitions` queries (no arbitrary/junk params that could
+        // pollute the shared relay cache).
+        let only_allowed = param_obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "hash" | "api_version"));
+        if !only_allowed {
+            return None;
+        }
+        return match param_obj.get("hash") {
+            None => Some("hist:server_definitions:full".to_owned()),
+            Some(v) => {
+                let h = v.as_str()?;
+                if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Some(format!(
+                        "hist:server_definitions:{}",
+                        h.to_ascii_uppercase()
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
     }
     if param_obj.contains_key("ledger_hash") {
         return None;
